@@ -49,13 +49,16 @@ and times it::
 from __future__ import annotations
 
 import functools
+from itertools import starmap
 import os
 import sys
 
 from pretuned_kernels.megakernels import _topk
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
+from pretuned_kernels.megakernels.qwen3_8_tp1 import _hc
 from pretuned_kernels.megakernels.qwen3_8_tp1 import _qsa
+from pretuned_kernels.megakernels.qwen3_8_tp1 import hc_tp1
 import torch
 
 import helion
@@ -1058,6 +1061,29 @@ def q38_qsa_out(
     fold: hl.constexpr = False,  # on: the output is o_sum's FP32 sums (the next HC write rounds them), no reduce
     decode: hl.constexpr = False,  # an MTP draft decode step (``q38_qsa_front``'s)
     tail_w: hl.constexpr = 0,
+    # ``hc`` (with ``fold``): the HC launch after the attention folded in (hc_tp1's roots with write + inject + read
+    # + route, on o_sum as the block output); the tensors are hc_tp1.kernel_args' (``out_args``' ``hc``)
+    hc: hl.constexpr = False,
+    hc_route: hl.constexpr = False,  # (``hc``) hc_tp1's ``route`` image: the router logits of x into h_route_logits
+    h_r=None,  # [T, 4, 2560] bf16: the residual streams in
+    h_r_c=None,  # [T, 20, 512] bf16: the same, by chunk
+    h_out_c=None,  # [T, 5, 512] fp32: o_sum by chunk (a view of o_sum)
+    h_qlog=None,  # [T, 4, 80] fp32: this write's gate logit partials
+    h_w1=None,  # [4, 2560] bf16: the read's hc_norm.weight
+    h_w1_f=None,  # [10240] bf16: the same, flat
+    h_wd_c=None,  # [320, 20, 512] bf16: input_mix_weight_down by chunk
+    h_wu_p=None,  # [4, 2560, 320] bf16: input_mix_weight_up by branch
+    h_inj=None,  # [4, 4, 2560] bf16: the read's block_inject_weight
+    h_y_c=None,  # [T, 20, 512] bf16 scratch
+    h_d_part=None,  # [T, 320, 20] fp32 scratch
+    h_sq_part=None,  # [T, 20] fp32 scratch
+    h_tvec=None,  # [T, 320] bf16 scratch
+    h_r_new_c=None,  # [T, 20, 512] bf16 out: R'
+    h_x=None,  # [T, 2560] bf16 out: the FFN's input
+    h_qlog_out=None,  # [T, 4, 80] fp32 out: the next write's gate logit partials
+    h_sq_rep=None,  # [T, 5, 20] fp32 scratch
+    h_router=None,  # [512, 2560] bf16: the next MoE block's router weight
+    h_route_logits=None,  # [rows, 512] fp32: x router^T added in (hc_tp1's ``route`` contract)
 ) -> None:
     kc, tokens = g_parts.size(0), g_parts.size(1)
     w = tokens // att_ws.size(0)  # rows per request
@@ -1072,6 +1098,12 @@ def q38_qsa_out(
     assert not decode or w == 1
     head_dim = 256
     page = 64
+    assert not hc or (fold and not decode)
+    # (``hc``: hc_tp1's tiles at these rows)
+    h_tokb = 8 if tokens <= 8 else (16 if tokens <= 16 else 32)
+    h_own_y = 1 < tokens <= 8
+    h_ft_rows = 16 if h_own_y else 32
+    h_prep_rows = 4 if tokens <= 16 else 8
 
     hl.pdl_wait()
     hl.prefetch_code()
@@ -1222,6 +1254,115 @@ def q38_qsa_out(
                 rd_acc = rd_acc + op_parts[rd_c, rd_t, rd_n]
             out[rd_t, rd_n] = rd_acc.to(torch.bfloat16)
 
+    # (``hc``) hc_tp1's roots (see there), the block output o_sum's FP32 sums read once complete: the prep (R', and
+    # y / sum of squares at 1 and 16-32 rows), the down partials, the finalize, the up (x, the next write's gate
+    # logit partials, the next MoE's router logits)
+    for hp_c, hp_t in hl.tile([20, tokens], block_size=[1, h_prep_rows]):
+        if hc:
+            _hc.prep(
+                hp_c,
+                hp_t,
+                h_r_c,
+                h_out_c,
+                h_qlog,
+                h_w1_f,
+                h_r_new_c,
+                h_y_c,
+                h_sq_part,
+                write=True,
+                read=not h_own_y,
+            )
+
+    for hd_n, hd_c, hd_t in hl.tile([320, 20, tokens], block_size=[64, 1, h_tokb]):
+        if hc:
+            if not h_own_y:
+                hd_acc = hl.zeros([hd_n, hd_t], dtype=torch.float32)
+                for hd_k in hl.tile(512, block_size=128):
+                    hd_acc = hl.dot(
+                        hl.load(
+                            h_wd_c,
+                            [hd_n, hd_c.begin, hd_k],
+                            eviction_policy="evict_first",
+                        ),
+                        h_y_c[hd_t, hd_c.begin, hd_k].T,
+                        acc=hd_acc,
+                    )
+                h_d_part[hd_t, hd_n, hd_c.begin] = hd_acc.T
+            else:
+                hd_g = hc_tp1._chunk_gate(hd_c.begin, hd_t, h_qlog)
+                hd_acc = hl.zeros([hd_n, hd_t], dtype=torch.float32)
+                hd_sq = hl.zeros([hd_t], dtype=torch.float32)
+                for hd_k in hl.tile(512, block_size=128):
+                    hd_rv = (
+                        (
+                            h_r_c[hd_t, hd_c.begin, hd_k].to(torch.float32)
+                            + hd_g[:, None]
+                            * _hc.block_out(h_out_c[hd_t, hd_c.begin % 5, hd_k])
+                        )
+                        .to(torch.bfloat16)
+                        .to(torch.float32)
+                    )
+                    hd_sq = hd_sq + torch.sum(hd_rv * hd_rv, dim=1)
+                    hd_w1 = 1.0 + hl.load(
+                        h_w1_f, [hd_c.begin * _hc.CHUNK_K + hd_k.index]
+                    ).to(torch.float32)
+                    hd_acc = hl.dot(
+                        hl.load(
+                            h_wd_c,
+                            [hd_n, hd_c.begin, hd_k],
+                            eviction_policy="evict_first",
+                        ),
+                        (hd_rv * hd_w1[None, :]).to(torch.bfloat16).T,
+                        acc=hd_acc,
+                    )
+                h_d_part[hd_t, hd_n, hd_c.begin] = hd_acc.T
+                h_sq_part[hd_t, hd_c.begin] = hd_sq
+                h_sq_rep[hd_t, hd_n.begin // 64, hd_c.begin] = hd_sq
+
+    for hf_n, hf_t in hl.tile([320, tokens], block_size=[h_ft_rows, 8]):
+        if hc:
+            if not h_own_y:
+                _hc.finalize(hf_n, hf_t, h_d_part, h_sq_part, h_tvec)
+            else:
+                hc_tp1._finalize_rep(hf_n, hf_t, h_d_part, h_sq_rep, h_tvec)
+
+    for hu_c, hu_t in hl.tile([2560, tokens], block_size=[32, h_tokb]):
+        if hc:
+            hu_xn = _hc.up_inputs(
+                hu_c, hu_t, h_r, o_sum, h_qlog, h_w1, h_sq_part, write=True
+            )
+            h_qlog_out[hu_t, :, hu_c.id] = _hc.up_logits(hu_xn, hu_c, h_inj)
+            hu_acc = hl.zeros([128, hu_t], dtype=torch.float32)
+            for hu_k in hl.tile(320, block_size=64):
+                hu_acc = hl.dot(
+                    hl.load(
+                        h_wu_p, [slice(None), hu_c, hu_k], eviction_policy="evict_first"
+                    ).reshape(128, 64),
+                    h_tvec[hu_t, hu_k].T,
+                    acc=hu_acc,
+                )
+            if hc_route:
+                hu_x = _hc.up_mix(hu_acc, hu_xn)
+                h_x[hu_t, hu_c] = hu_x
+                for hu_e in hl.tile(512, block_size=128):
+                    if h_tokb == 8:  # (hc_tp1's two forms)
+                        hu_l = hl.dot(
+                            hl.load(
+                                h_router, [hu_e, hu_c], eviction_policy="evict_first"
+                            ),
+                            hu_x.T,
+                        ).T
+                    else:
+                        hu_l = hl.dot(
+                            hu_x,
+                            hl.load(
+                                h_router, [hu_e, hu_c], eviction_policy="evict_first"
+                            ).T,
+                        )
+                    hl.atomic_add(h_route_logits, [hu_t, hu_e], hu_l)
+            else:
+                h_x[hu_t, hu_c] = _hc.up_mix(hu_acc, hu_xn)
+
 
 # ---------------------------------------------------------------- host side
 
@@ -1229,6 +1370,8 @@ FRONT_RING = frozenset(
     ["x", "w_q", "w_kv", "w_idx", "xg", "w_g", "k_pages", "v_halves"]
 )
 OUT_RING = frozenset(["w_o"])
+# (``hc``: hc_tp1's ring operands under the out MK's names)
+OUT_HC_RING = OUT_RING | frozenset(["h_wd_c", "h_y_c", "h_wu_p", "h_tvec", "h_router"])
 
 
 def _mk_config(ring, stages, warps=4, pipe=0, pipeline="dynamic"):
@@ -1285,6 +1428,20 @@ front_config_wide = _mk_config(
 )
 out_config = _mk_config(OUT_RING, _env("Q38_QSA_OSTAGES", "5"))
 out_config_wide = _mk_config(OUT_RING, _env("Q38_QSA_OSTAGES_WIDE", "4"))
+# (``hc`` past 16 rows: 3 stages (4 of the w_o lane's 32 KB beside the HC's tcgen05 ring would not fit) and 8 warps
+# (at 4 the partition sat at 255 registers with an 8 B spill at 32 rows and ran the HC roots ~3.5 us/layer slower;
+# at 20 / 24 rows 8 B remain, as in q38_hc's own images there; 8 warps at up to 16 rows lose ~1.3 us/layer)
+out_hc_config = _mk_config(OUT_HC_RING, _env("Q38_QSA_OSTAGES", "5"))
+out_hc_config_wide = _mk_config(OUT_HC_RING, _env("Q38_QSA_OSTAGES_WIDE", "4"))
+out_hc_config_x = _mk_config(
+    OUT_HC_RING, _env("Q38_QSA_OSTAGES_HC_X", "3"), _env("Q38_QSA_HC_WARPS_X", "8")
+)
+# The row counts whose out MK runs the ``hc`` image (the caller's choice): on where the fold measured neutral or better
+# against the out MK + q38_hc launches (QSA chain, 12-12, pad-rotated, us/layer: B = 1..8 -0.96 / -0.25 / -0.77 /
+# +0.14 / +0.30 / +1.47 / +1.05 / +1.70; one 128K request -1.27), off past 20 rows (the 8-warp image).
+HC_ROWS = frozenset(
+    int(v) for v in os.environ.get("Q38_QSA_HC_ROWS", "4,8,12,16,20").split(",") if v
+)
 
 
 def prepared_weights(w: dict) -> dict:
@@ -1465,8 +1622,41 @@ def _no_sel(device):
     return torch.zeros(1, dtype=torch.int32, device=device)
 
 
-def out_args(x, pw, md, sc, out, fold=None, decode=False, tail_w=0) -> tuple:
-    """``q38_qsa_out``'s arguments (``front_args``' names; ``out`` [T, 2560] BF16)."""
+def out_args(x, pw, md, sc, out, fold=None, decode=False, tail_w=0, hc=None) -> tuple:
+    """``q38_qsa_out``'s arguments (``front_args``' names; ``out`` [T, 2560] BF16). ``hc`` = (r [T, 10240] BF16,
+    qlog [T, 4, 80] FP32, the read's prepared weights (``_hc.prepared``), outs = (r_new, x, qlog_out)
+    (``hc_tp1.new_outputs``), route = (router [512, 2560] BF16, route_logits [rows, 512] FP32) or None): the HC
+    launch after the attention folded in (the fold image; hc_tp1.kernel_args' contract, the block output = o_sum's
+    FP32 sums)."""
+    if hc is not None:
+        assert not decode and (FOLD if fold is None else bool(fold))
+        r, qlog, hw, outs, route = hc
+        tokens = r.size(0)
+        hs = _hc.scratch(r.device, tokens)
+        chunks = (tokens, _hc.CHUNKS, _hc.CHUNK_K)
+        tail = (
+            False,
+            0,
+            True,
+            route is not None,
+            r.view(tokens, _hc.BRANCHES, _hc.HIDDEN),
+            r.view(chunks),
+            sc["o_sum"].view(tokens, _hc.CHUNKS // _hc.BRANCHES, _hc.CHUNK_K),
+            qlog,
+            hw["w1"],
+            hw["w1"].view(-1),
+            hw["wd"],
+            hw["wu"],
+            hw["inj"],
+            *(hs[n] for n in _hc.SCRATCH_ORDER),
+            outs[0].view(chunks),
+            outs[1],
+            outs[2],
+            hc_tp1._sq_rep(r.device, tokens),
+            *(route if route is not None else ()),
+        )
+    else:
+        tail = (True, int(tail_w)) if decode else ()
     return (
         md["row_len"],
         md["comp_lens"],
@@ -1484,7 +1674,7 @@ def out_args(x, pw, md, sc, out, fold=None, decode=False, tail_w=0) -> tuple:
         sc["o_sum"],
         _mg_cfg(out.device, out.shape[0]),
         FOLD if fold is None else bool(fold),
-        *((True, int(tail_w)) if decode else ()),
+        *tail,
     )
 
 
@@ -1573,6 +1763,14 @@ def compile_front(args):
 
 
 def compile_out(args):
+    if len(args) > 18 and args[18] is True:  # (``hc``)
+        rows = args[0].shape[0]
+        cfg = (
+            out_hc_config
+            if rows <= 8
+            else (out_hc_config_wide if rows <= 16 else out_hc_config_x)
+        )
+        return compiled(q38_qsa_out, cfg, args)
     return compiled(
         q38_qsa_out, out_config if args[0].shape[0] <= 8 else out_config_wide, args
     )  # (args[0]: row_len [T])
@@ -1797,6 +1995,126 @@ def _sentinel(sc: dict, names, pad: int = 1024) -> list:
     return pads
 
 
+def hc_check(
+    cases=(
+        (900,),
+        (900, 3000),
+        (900, 2100, 4000),
+        (900, 2500, 4000, 5000),
+        (900, 1500, 2600, 3500, 5000),
+        (900, 1500, 2100, 2600, 3500, 5000),
+        (900, 1500, 2100, 2600, 3000, 3500, 5000),
+        (900, 1500, 2100, 2600, 3000, 3500, 4000, 5000),
+    ),
+    verbose: bool = True,
+) -> bool:
+    """The ``hc`` images (the HC launch folded into the out MK; route on / off) against hc_tp1's images on the same
+    o_sum (the fused launch's own FP32 sums): R' bitwise; x within 1e-4 and the next write's gate logit partials
+    within 1e-6 (FP32 sums whose order follows the partition's layout: 1-ulp flips, e.g. one x element at 12 / 20 / 28
+    rows, a token tile past T); the router logits within 1e-4 (FP32 atomics on that x); o_sum against the plain fold
+    image's within 1e-5; a rerun with the HC scratch NaN-filled bitwise."""
+    dev = torch.device("cuda")
+    w = _synthetic_weights(dev)
+    pw = prepared_weights(w)
+    cos_sin = _qsa.rope_cache(65536, dev)
+    amap = _qsa.axis_map(dev)
+    hw = _hc.prepared(hc_tp1.synthetic(29, dev))
+    router = (
+        torch.randn(
+            512,
+            _qsa.HIDDEN,
+            device=dev,
+            generator=torch.Generator(device=dev).manual_seed(3),
+        )
+        * 0.02
+    ).to(torch.bfloat16)
+    ok = True
+    for prefixes in cases:
+        st0, md, positions = _synthetic_state(dev, list(prefixes))
+        T = _qsa.W * len(prefixes)
+        g = torch.Generator(device=dev).manual_seed(5)
+        x = torch.randn(T, _qsa.HIDDEN, generator=g, device=dev).to(torch.bfloat16)
+        r = (torch.randn(T, 4 * _qsa.HIDDEN, generator=g, device=dev) * 4).to(
+            torch.bfloat16
+        )
+        qlog = hc_tp1.random_qlog(T, 17, dev)
+        sc = scratch(dev, T, md["page_table"].shape[1] * _qsa.CPAGE)
+        out = torch.empty(T, _qsa.HIDDEN, dtype=torch.bfloat16, device=dev)
+        logits = torch.zeros(max(T, 8), 512, device=dev)
+
+        def front(st0=st0, md=md, positions=positions, x=x, sc=sc):
+            st = {k: v.clone() for k, v in st0.items()}
+            fa = front_args(x, pw, cos_sin, amap, positions, st, md, sc, True)
+            compile_front(fa)(*fa)
+
+        front()  # the plain fold image's sums
+        oa = out_args(x, pw, md, sc, out, True)
+        compile_out(oa)(*oa)
+        torch.cuda.synchronize()
+        o_plain = sc["o_sum"].clone()
+        for route_on in (True, False):
+            route = (router, logits) if route_on else None
+            outs = hc_tp1.new_outputs(r)
+            front()
+            logits.zero_()
+            ha = out_args(x, pw, md, sc, out, True, hc=(r, qlog, hw, outs, route))
+            kern = compile_out(ha)
+            kern(*ha)
+            torch.cuda.synchronize()
+            got = [o.clone() for o in outs] + [logits.clone()]
+            o_hc = sc["o_sum"].clone()
+            ref_outs = hc_tp1.new_outputs(r)  # hc_tp1 on the same sums
+            ref_logits = torch.zeros_like(logits)
+            hargs = hc_tp1.kernel_args(
+                r,
+                o_hc,
+                qlog,
+                hw,
+                ref_outs,
+                route=(router, ref_logits) if route_on else None,
+            )
+            hc_tp1.compile_kernel(hargs)(*hargs)
+            torch.cuda.synchronize()
+            same = torch.equal(got[0], ref_outs[0])
+            same &= _errors(got[1], ref_outs[1])[1] <= 1e-4
+            same &= _errors(got[2], ref_outs[2])[1] <= 1e-6
+            if not same and verbose:
+                for name, a, b in zip(
+                    ("R'", "x", "qlog'"), got[:3], ref_outs, strict=True
+                ):
+                    d = (a.float() - b.float()).abs()
+                    print(
+                        f"  {name}: {int((d > 0).sum())}/{d.numel()} differ, max {float(d.max()):.3g}, rel "
+                        f"{_errors(a, b)[1]:.2g}",
+                        flush=True,
+                    )
+            lrel = _errors(got[3][:T], ref_logits[:T])[1] if route_on else 0.0
+            zero = route_on or not bool(got[3].any())
+            orel = _errors(o_hc, o_plain)[1]
+            for buf in _hc.scratch(dev, T).values():  # a rerun with the HC scratch NaN
+                buf.fill_(float("nan"))
+            hc_tp1._sq_rep(dev, T).fill_(float("nan"))
+            front()
+            logits.zero_()
+            kern(*ha)
+            torch.cuda.synchronize()
+            rerun = all(starmap(torch.equal, zip(outs, got[:3], strict=True)))
+            if route_on:
+                rerun &= _errors(logits[:T], got[3][:T])[1] <= 1e-5
+            case_ok = same and lrel <= 1e-4 and zero and orel <= 1e-5 and rerun
+            ok &= case_ok
+            if verbose:
+                print(
+                    f"q38_qsa hc B={len(prefixes)} T={T} route={int(route_on)}: R' bitwise, x + qlog' "
+                    f"{'ok' if same else 'DIFFER'}, logits rel {lrel:.2g}{'' if zero else ' (WRITTEN)'}, o_sum vs "
+                    f"fold rel {orel:.2g}, NaN-scratch rerun {'same' if rerun else 'DIFFER'} {'ok' if case_ok else 'FAIL'}",
+                    flush=True,
+                )
+    if verbose:
+        print(f"q38_qsa hc check {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
+
+
 def benchmark(layers: int = 12, reps: int = 4) -> None:
     """The chain of ``layers`` distinct synthetic layers in one CUDA graph (cold
     weights), us per layer, at 1 / 2 / 4 / 8 requests."""
@@ -1850,6 +2168,8 @@ def benchmark(layers: int = 12, reps: int = 4) -> None:
 def main(check_only: bool = False) -> None:
     if not correctness_check():
         raise AssertionError("q38_qsa differs from its reference")
+    if not hc_check():
+        raise AssertionError("q38_qsa's hc image differs from hc_tp1")
     if not check_only:
         benchmark()
 
