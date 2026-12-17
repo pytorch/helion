@@ -820,6 +820,108 @@ class TritonBackend(Backend):
             return None
         return 64.0
 
+    def autotune_config_is_viable(
+        self, config_spec: ConfigSpec, config: Config
+    ) -> bool:
+        """Screen out candidates that violate proven GPU hardware limits.
+
+        Only rejects configurations that cannot compile on the target hardware:
+        - ``num_warps > 32`` exceeds the 1024 threads/CTA hardware limit
+          (applies to both Triton and TileIR backends).
+        - On NVIDIA Blackwell datacenter GPUs with TMEM (SM100 / SM103,
+          excluding ROCm ``gfx1030`` and SM120 GeForce Blackwell which lack
+          ``tcgen05``/TMEM), a Triton warpgroup-or-larger (``num_warps >= 4``)
+          homogeneous bf16/fp16 matmul tile lowered to ``tcgen05`` whose proven
+          minimum TMEM column footprint exceeds the ``512 * num_ctas`` cluster
+          hardware TMEM budget (512 columns/CTA).
+        """
+        raw_num_warps = config.config.get("num_warps")
+        if type(raw_num_warps) is int and raw_num_warps > 32:
+            return False
+
+        if not self.uses_triton_compiler or _compat.is_hip():
+            return True
+
+        capability = config_spec.target_device_capability
+        if capability not in ((10, 0), (10, 3)) or not config_spec.matmul_facts:
+            return True
+
+        # Triton only lowers tl.dot to tcgen05/TMEM at warpgroup size (>= 4 warps).
+        effective_num_warps = 4 if raw_num_warps is None else raw_num_warps
+        if type(effective_num_warps) is not int or effective_num_warps < 4:
+            return True
+
+        raw_block_sizes = config.config.get("block_sizes")
+        block_sizes_seq: Sequence[object] = (
+            raw_block_sizes if isinstance(raw_block_sizes, (list, tuple)) else ()
+        )
+        tunable = (
+            config_spec.block_sizes.valid_block_ids()
+            if block_sizes_seq
+            else frozenset()
+        )
+        kmf = config_spec.kernel_matmul_fact
+        all_dot_outs_32bit = False
+        if kmf is not None and kmf.attribution_complete:
+            steps = kmf.live_tile_steps
+            if steps:
+                step_dot_outs = [
+                    t.itemsize for step in steps for t in step if t.kind == "dot_out"
+                ]
+            elif len(config_spec.matmul_facts) == 1:
+                step_dot_outs = [
+                    t.itemsize for t in kmf.live_dot_outputs if t.kind == "dot_out"
+                ]
+            else:
+                step_dot_outs = []
+            all_dot_outs_32bit = bool(step_dot_outs) and all(
+                width >= 4 for width in step_dot_outs
+            )
+
+        def _resolve_axis(
+            block_id: int | None, static_extent: int | None
+        ) -> int | None:
+            # Never fall back to ``static_extent`` when ``block_id`` is present:
+            # ``MatmulFact.static_{m,n,k}`` holds the full problem extent, not
+            # the tile size of a fixed or config-derived block_id.
+            if block_id is None:
+                return static_extent
+            if block_sizes_seq and block_id in tunable:
+                idx = config_spec.block_sizes.block_id_to_index(block_id)
+                if idx < len(block_sizes_seq):
+                    val = block_sizes_seq[idx]
+                    if type(val) is int:
+                        return val
+            return None
+
+        raw_num_ctas = config.config.get("num_ctas", 1)
+        num_ctas = (
+            raw_num_ctas if type(raw_num_ctas) is int and raw_num_ctas >= 1 else 1
+        )
+        max_tmem_cols = 512 * num_ctas
+
+        for fact in config_spec.matmul_facts:
+            # Only screen homogeneous bf16/fp16 dots that Triton lowers through
+            # tcgen05 TMEM (exclude fp32/IEEE SIMT FMA and mixed dtypes).
+            if fact.lhs_dtype != fact.rhs_dtype or fact.lhs_dtype not in (
+                torch.bfloat16,
+                torch.float16,
+            ):
+                continue
+            bm = _resolve_axis(fact.m_block_id, fact.static_m)
+            bn = _resolve_axis(fact.n_block_id, fact.static_n)
+            bk = _resolve_axis(fact.k_block_id, fact.static_k)
+            if bm is None or bn is None or bm < 128 or (bk is not None and bk < 16):
+                continue
+            # tcgen05 hardware only supports fp32 accumulators for bf16 inputs;
+            # for fp16 only assume 32-bit TMEM columns when every dot output in
+            # the kernel is proven >= 4 bytes wide.
+            is_32bit_acc = fact.lhs_dtype == torch.bfloat16 or all_dot_outs_32bit
+            min_tmem_cols = (bm // 128) * (bn if is_32bit_acc else bn // 2)
+            if min_tmem_cols > max_tmem_cols:
+                return False
+        return True
+
     def setup_compile_cache_dir(self, device_index: int) -> None:
         if "TRITON_CACHE_DIR" not in os.environ:
             from ...autotuner.local_cache import helion_triton_cache_dir
