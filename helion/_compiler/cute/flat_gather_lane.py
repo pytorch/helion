@@ -42,6 +42,7 @@ from torch._dynamo.source import LocalSource
 from torch.fx import Node
 
 from ..._compat import shape_env_size_hint
+from ..._utils import eval_guard_source
 from ...language import _tracing_ops
 from ...language import memory_ops
 from ...language import tile_ops
@@ -1476,7 +1477,9 @@ def _factor_prepared_guard(
             continue
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
         checks.append(f"{source} % {_FACTOR_MODULUS} == {residue}")
-    return eval(f"lambda args: {' and '.join(checks) or 'True'}", namespace)
+    return eval_guard_source(
+        f"lambda args: {' and '.join(checks) or 'True'}", namespace
+    )
 
 
 def flat_gather_int_factor_sources(
