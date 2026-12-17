@@ -656,6 +656,53 @@ class TestInbandCodegen(TestCase):
             self.assertIn(expected, line)
             self.assertEqual("_scatter_cover(" in code, variant == "")
 
+    def test_guard_skipped_scatter_records_across_lanes(self) -> None:
+        """The guard's skipped tasks of a row scatter record their done words a
+        task a lane: one store over the CTA's threads (a worker's skipped tasks
+        are its 148 workers apart), predicated on the root's end, no loop over
+        the tasks; past a task a thread, a loop over chunks of 148 * 128."""
+        group = fake_world(4)
+        for tokens, chunked in ((4, False), (10000, True)):
+            args = (
+                torch.zeros(32, 64, dtype=torch.bfloat16),
+                torch.zeros(tokens, 8, 64, dtype=torch.bfloat16),
+                torch.zeros(tokens, 8, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+                group,
+                "",
+            )
+            with self.subTest(tokens=tokens), cuda_metadata_trace():
+                code = cpu_bind(scatter_mask_kernel, args).to_triton_code()
+                self.assertNotIn("for tile_dependency_skipped_task ", code)
+                first = (
+                    "0 + tl.program_id(0) + tl.maximum(tile_dependency_live_tasks - "
+                    "tl.program_id(0) + 147, 0) // 148 * 148"
+                )
+                lanes = "148 * tl.arange(0, 128)"
+                if chunked:
+                    self.assertIn(
+                        f"for tile_dependency_skipped_chunk in range({first}, 20000, "
+                        "18944):",
+                        code,
+                    )
+                    self.assertIn(
+                        f"tile_dependency_skipped_lanes = "
+                        f"tile_dependency_skipped_chunk + {lanes}",
+                        code,
+                    )
+                else:
+                    self.assertNotIn("tile_dependency_skipped_chunk", code)
+                    self.assertIn(
+                        f"tile_dependency_skipped_lanes = {first} + {lanes}", code
+                    )
+                self.assertEqual(
+                    code.count(
+                        "4294967295, tl.uint64), (tile_dependency_skipped_lanes < "
+                        f"{2 * tokens}).to(tl.int32)]"
+                    ),
+                    1,
+                )
+
     def test_bounded_wait(self) -> None:
         """``wait_deadline_s`` bounds each poll's CTA vote loop: a clock read on
         its stale trips, a second CTA vote on the deadline and the record
