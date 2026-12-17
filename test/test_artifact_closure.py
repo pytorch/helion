@@ -161,6 +161,20 @@ def test_inlined_helpers_have_separate_globals() -> None:
     with pytest.raises(ValueError, match="unbound global names: .*other_module"):
         close_artifact_source(altered)
 
+    # Only the compiler's exact initializer and private invocation are exempt.
+    edited = source.replace(
+        "    import torch\n", "    import torch\n    leaked = original_kernel\n", 1
+    )
+    with pytest.raises(ValueError, match="unbound global names: .*original_kernel"):
+        close_artifact_source(edited)
+    direct = source.replace(
+        "types.FunctionType(_define_helion_triton_helpers.__code__, "
+        "vars(helion_triton_helpers))()",
+        "_define_helion_triton_helpers()",
+    )
+    with pytest.raises(ValueError, match="unbound global names: .*_promote_to_32_bits"):
+        close_artifact_source(direct)
+
 
 @pytest.mark.parametrize(
     "body",
