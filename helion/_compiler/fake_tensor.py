@@ -50,6 +50,24 @@ def _is_scalar_type(schema_type: object) -> bool:
     return isinstance(schema_type, torch.NumberType)
 
 
+# The ops that lay a tensor out by strides they are given
+# (``CompileEnvironment.lays_out_by_strides``).
+_LAYOUT_BY_STRIDES = frozenset(
+    (
+        torch.ops.aten.as_strided,
+        torch.ops.aten.as_strided_,
+        torch.ops.aten._reshape_alias,
+        torch.ops.aten.set_,
+        torch.ops.prims.as_strided,
+    )
+)
+# The namespaces of torch's own ops, whose fake implementations lay a view
+# out by strides only as the view's own semantics do (an ``as_strided``
+# replay of ``view``), which take no stride of a dimension of one element
+# into another dimension.
+_TORCH_NAMESPACES = frozenset(("aten", "prims"))
+
+
 def create_fake_tensor_mode(shape_env: ShapeEnv) -> FakeTensorMode:
     """A fake tensor mode that keeps tile provenance when it rebuilds cached
     tensor metadata, and that computes the metadata of a subtraction scaled
@@ -216,5 +234,35 @@ def create_fake_tensor_mode(shape_env: ShapeEnv) -> FakeTensorMode:
             result.constant = None
         return result
 
-    mode.dispatch = dispatch_with_a_bool_for_a_power
+    by_power = dispatch_with_a_bool_for_a_power
+    # The namespaces of the ops whose dispatch is running: an op's fake
+    # implementation dispatches the ops it decomposes into (a view replayed
+    # as ``as_strided``) within it.
+    enclosing: list[str] = []
+
+    def dispatch_noting_a_layout_by_strides(
+        func: OpOverload,
+        types: Sequence[type],
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        """Note an op that lays a tensor out by strides it gives
+        (``CompileEnvironment.lays_out_by_strides``): one the traced code
+        calls, however it reached it (an alias too), or one an operator other
+        than torch's own dispatches in its implementation; not one that only
+        torch's ops dispatch in theirs."""
+        if func.overloadpacket in _LAYOUT_BY_STRIDES and not (
+            enclosing and all(name in _TORCH_NAMESPACES for name in enclosing)
+        ):
+            from .compile_environment import CompileEnvironment
+
+            if CompileEnvironment.has_current():
+                CompileEnvironment.current().lays_out_by_strides = True
+        enclosing.append(func.namespace)
+        try:
+            return by_power(func, types, args, kwargs)
+        finally:
+            enclosing.pop()
+
+    mode.dispatch = dispatch_noting_a_layout_by_strides
     return mode

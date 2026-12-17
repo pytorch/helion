@@ -569,6 +569,7 @@ if TYPE_CHECKING:
     from .ast_extension import ExtendedAST
     from .autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from .backend import Backend
+    from .device_ir import DeviceIR
     from .pallas.compact_worklist import CompactWorklistPlan
     from .pallas.compact_worklist import ResidentCacheDecision
     from .pallas.compact_worklist import ResidentPrepHoist
@@ -1076,6 +1077,14 @@ class CompileEnvironment:
         ] = contextvars.ContextVar(
             f"helion_call_fact_context_{id(self)}", default="bound"
         )
+        # Whether every call of the code being generated enters the generated
+        # host function, which runs the host code's asserts first: off while
+        # code is generated for a module that may launch the device code
+        # without it (``without_per_call_facts``), such as Inductor's render
+        # into a ``torch.compile`` graph or a dependency-free export.
+        self._host_function_runs: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            f"helion_host_function_runs_{id(self)}", default=True
+        )
         self._input_alignment_limit: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
                 f"helion_input_alignment_limit_{id(self)}",
@@ -1206,6 +1215,21 @@ class CompileEnvironment:
         # kernel.
         self.keyed_size_equalities: set[tuple[sympy.Symbol, sympy.Expr]] = set()
         self.specialized_strides: set[TensorPropertySource] = set()
+        # The tensor inputs the host code asserts contiguous before any device
+        # code runs (``assert x.is_contiguous()`` among its leading simple
+        # statements, ``_record_asserted_contiguity``), and those of them
+        # whose contiguity a layout proof reads (``register_asserted_contiguity``):
+        # every call that reaches the device code through the generated host
+        # function passes each of them contiguous, so its traced strides (the
+        # contiguous strides of its sizes) and those of its views hold there
+        # (``layout_is_asserted_contiguous``).
+        self.asserted_contiguous: set[Source] = set()
+        self.asserted_contiguity_used: set[Source] = set()
+        # Whether an op that lays a tensor out by strides it is given
+        # (``as_strided``, ``set_``) ran in a trace of this binding: such a
+        # layout can read the stride of a dimension of one element, which
+        # contiguity leaves open, so no assert of contiguity is read.
+        self.lays_out_by_strides = False
         # Config-backed values created by hl.register_tunable().
         self.tunable_symbols: set[sympy.Symbol] = set()
         # Revisit a declaration with the same symbol after validating its
@@ -1546,18 +1570,26 @@ class CompileEnvironment:
 
     @contextlib.contextmanager
     def without_per_call_facts(
-        self, *, static_aot: bool = False
+        self, *, static_aot: bool = False, keeps_host_function: bool = False
     ) -> typing.Iterator[None]:
         """Generate code for a module that is launched without this
-        binding's dispatch (``per_call_facts_enforced``)."""
+        binding's dispatch (``per_call_facts_enforced``).  With
+        ``keeps_host_function`` every call of the module still enters the
+        generated host function (an ahead-of-time cache's export, which
+        dispatches to each variant's), so the host code's asserts hold
+        (``layout_is_asserted_contiguous``)."""
         token = self._call_fact_context.set(
             "static_aot"
             if static_aot and self._call_fact_context.get() != "unbound"
             else "unbound"
         )
+        host_token = self._host_function_runs.set(
+            keeps_host_function and self._host_function_runs.get()
+        )
         try:
             yield
         finally:
+            self._host_function_runs.reset(host_token)
             self._call_fact_context.reset(token)
 
     @contextlib.contextmanager
@@ -2543,15 +2575,18 @@ class CompileEnvironment:
         (``allocation_is_non_overlapping``), or each dimension's stride,
         smallest first, passes the offsets the dimensions with smaller strides
         reach.  Symbolic strides count when the generated wrapper lays the
-        tensor out from its sizes; the order is taken only where it is
-        provable, never guarded."""
+        tensor out from its sizes, or when the host code asserts the inputs
+        that own its storage contiguous (``layout_is_asserted_contiguous``);
+        the order is taken only where it is provable, never guarded."""
         from torch.fx.experimental.symbolic_shapes import statically_known_true
 
         if self.allocation_is_non_overlapping(tensor):
             return True
         if not self.traced_strides_hold(tensor):
             return False
-        exact = self.tensor_layout_is_symbolically_exact(tensor)
+        exact = self.tensor_layout_is_symbolically_exact(
+            tensor
+        ) or self.layout_is_asserted_contiguous(tensor)
         dims: list[tuple[int | torch.SymInt, int | torch.SymInt]] = []
         for dim, size in enumerate(tensor.size()):
             if statically_known_true(size == 1):
@@ -2584,6 +2619,178 @@ class CompileEnvironment:
                 return False
             reach = reach + (size - 1) * stride
         return True
+
+    def _storage_input_owners(
+        self, tensor: torch.Tensor
+    ) -> list[tuple[torch.Tensor, Source]] | None:
+        """The tensor inputs whose storage ``tensor`` views, with their
+        sources; None when it views none, when one has no single source, or
+        when the host changed the storage's metadata or provenance since the
+        bind (``mark_runtime_tensor_layout``)."""
+        storage = tensor.untyped_storage()
+        if (
+            storage in self._invalidated_storage_provenance
+            or storage in self._runtime_layout_storages
+        ):
+            return None
+        owners = [
+            (input_tensor, source)
+            for input_tensor, source in self.input_sources.items()
+            if input_tensor.untyped_storage() == storage
+        ]
+        if not owners or any(
+            id(input_tensor) in self._ambiguous_tensor_input_source_ids
+            for input_tensor, _source in owners
+        ):
+            return None
+        return owners
+
+    def layout_is_asserted_contiguous(self, tensor: torch.Tensor) -> bool:
+        """Whether the host code's asserts fix ``tensor``'s traced layout:
+        each input that owns its storage is asserted contiguous and its
+        contiguity is read (``asserted_contiguity_used``), so in every call
+        that reaches the device code through the generated host function its
+        strides are the contiguous strides of its sizes, as traced, and a
+        view's are the same expressions of them.  Not for a module that may
+        launch the device code without that function
+        (``without_per_call_facts``), nor where Inductor renders the kernel
+        into a dynamic-shape graph (``dispatch_guards_enforced``)."""
+        if not (
+            self.asserted_contiguity_used
+            and self.dispatch_guards_enforced
+            and self._host_function_runs.get()
+        ):
+            return False
+        owners = self._storage_input_owners(tensor)
+        return owners is not None and all(
+            source in self.asserted_contiguity_used for _input_tensor, source in owners
+        )
+
+    def _record_asserted_contiguity(self, body: Sequence[ast.stmt]) -> None:
+        """Record the tensor inputs the host code ``body`` asserts contiguous
+        before any device code runs (``asserted_contiguous``): an ``assert
+        x.is_contiguous()`` on the input itself among its leading simple
+        statements, before the first loop, branch or other compound
+        statement, ``return`` or ``raise``.  Like ``assert a == b``
+        (``constrain_assert_equal``), the fact holds for the calls the assert
+        checks, which ``python -O`` does not.
+
+        None where the host code reads a stride (``x.stride``,
+        ``getattr(x, "stride")``, ``as_strided``, ``as_strided_``, ``set_``
+        by name) or its trace calls an op that lays a tensor out by strides
+        it gives (``lays_out_by_strides``, an alias of one included):
+        contiguity leaves the stride of a dimension of one element open,
+        which only such a layout can read; torch's views take no stride of a
+        dimension of one element into another dimension."""
+        from .ast_extension import ExtendedAST
+        from .type_info import TensorType
+
+        names = ("stride", "as_strided", "as_strided_", "set_")
+        module = ast.Module(body=list(body), type_ignores=[])
+        if self.lays_out_by_strides or any(
+            (isinstance(node, ast.Attribute) and node.attr in names)
+            or (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in names
+            )
+            for node in ast.walk(module)
+        ):
+            return
+        simple = (ast.Assert, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr)
+        for statement in body:
+            if not isinstance(statement, simple):
+                break
+            if not isinstance(statement, ast.Assert):
+                continue
+            test = statement.test
+            if not (
+                isinstance(test, ast.Call)
+                and not test.args
+                and not test.keywords
+                and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "is_contiguous"
+                and isinstance(test.func.value, ExtendedAST)
+            ):
+                continue
+            info = test.func.value._type_info
+            if not isinstance(info, TensorType):
+                continue
+            source = self.input_sources.get(info.fake_value)
+            if source is not None and isinstance(source, LocalSource):
+                self.asserted_contiguous.add(source)
+
+    @staticmethod
+    def _traced_contiguous(tensor: torch.Tensor) -> bool:
+        """Whether ``tensor``'s traced strides are provably the contiguous
+        strides of its sizes (a dimension of one element takes any), with no
+        guard."""
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        expected: int | torch.SymInt = 1
+        for size, stride in zip(
+            reversed(tensor.size()), reversed(tensor.stride()), strict=True
+        ):
+            if not (
+                statically_known_true(size == 1)
+                or statically_known_true(stride == expected)
+            ):
+                return False
+            expected = expected * size
+        return True
+
+    def register_asserted_contiguity(self, device_ir: DeviceIR) -> None:
+        """Read the host code's asserts of contiguity
+        (``asserted_contiguous``) where a tensor the device code writes has a
+        layout that only its owners' contiguity proves non-overlapping
+        (``layout_is_non_overlapping``): the barrier walks prove two accesses
+        of a tensor apart only in such a layout, and a dynamic-shape
+        binding's key leaves input strides open (an expanded view's 0
+        included).  Such owners join ``asserted_contiguity_used``, which
+        ``Backend.reads_inductor_call_facts`` counts.
+
+        At the bind, for a backend whose barrier walks read the layout."""
+        from torch.fx import Node
+
+        from .host_function import HostFunction
+        from .loop_dependency_checker import graph_accesses
+
+        backend = self.backend
+        if self.settings.static_shapes or not (
+            backend.supports_inter_loop_barriers
+            or backend.supports_intra_loop_barriers(in_divergent_control_flow=False)
+        ):
+            return
+        self._record_asserted_contiguity(HostFunction.current().body)
+        if not self.asserted_contiguous:
+            return
+        seen: set[int] = set()
+        for root in device_ir.root_ids:
+            for access in graph_accesses(device_ir.graphs, root).accesses:
+                if access.kind == "read":
+                    continue
+                target = access.node.args[0] if access.node.args else None
+                value = target.meta.get("val") if isinstance(target, Node) else None
+                if not isinstance(value, torch.Tensor) or id(value) in seen:
+                    continue
+                seen.add(id(value))
+                if self.layout_is_non_overlapping(value):
+                    continue
+                owners = self._storage_input_owners(value)
+                if owners is None or not all(
+                    source in self.asserted_contiguous
+                    and self._traced_contiguous(input_tensor)
+                    for input_tensor, source in owners
+                ):
+                    continue
+                added = {source for _input_tensor, source in owners}
+                added -= self.asserted_contiguity_used
+                self.asserted_contiguity_used |= added
+                if not self.layout_is_non_overlapping(value):
+                    self.asserted_contiguity_used -= added
 
     def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
         return tensor.untyped_storage() in self._runtime_layout_storages

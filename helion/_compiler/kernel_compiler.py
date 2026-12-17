@@ -92,6 +92,9 @@ class KernelCompiler:
                 resolve_stable_tensor_aliases(hf)
                 self.lower(hf)
                 self.env.check_config_values_unspecialized()
+                # Before ``reads_inductor_call_facts`` reads it, and before
+                # any code is generated.
+                self.env.register_asserted_contiguity(hf.device_ir)
             return hf
         finally:
             self.env.clear_container_identities()
