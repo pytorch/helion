@@ -27,11 +27,8 @@ timing it.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import math
 import os
-from pathlib import Path
-import pickle
 import random
 from typing import TYPE_CHECKING
 from typing import cast
@@ -196,11 +193,8 @@ class ConfigModelSearch(BaseSearch):
                     "HELION_CONFIG_MODEL to a saved ConfigModel"
                 )
         if isinstance(model, str):
-            data = Path(model).read_bytes()
             model = ConfigModel.load(model)
-        else:
-            data = pickle.dumps(model)
-        self.model_digest = hashlib.sha256(data).hexdigest()
+        self.model_digest = model.digest
         self.model = model
         self.top_k = top_k
         self.config_gen: ConfigGeneration = self.config_spec.create_config_generation(

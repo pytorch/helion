@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import numpy as np
 import pytest
 import torch
 
@@ -20,6 +21,7 @@ from helion.autotuner.config_model.features import config_features
 from helion.autotuner.config_model.features import kernel_features
 from helion.autotuner.config_model.features import knob_by_axis
 from helion.autotuner.config_model.model import ConfigModel
+from helion.autotuner.config_model.model import TreeEnsemble
 from helion.autotuner.config_model.search import ConfigModelSearch
 from helion.autotuner.config_model.search import rank_configs
 from helion.autotuner.local_cache import _search_policy_hash
@@ -314,9 +316,97 @@ class TestModel(unittest.TestCase):
             scores = model.score(features, [{"block_sizes": [16, b]} for b in (8, 128)])
             self.assertLess(scores[1], scores[0], kind)
             with tempfile.TemporaryDirectory() as tmp:
-                model.save(Path(tmp) / "m.pkl")
-                loaded = ConfigModel.load(Path(tmp) / "m.pkl")
+                model.save(Path(tmp) / "m.json")
+                loaded = ConfigModel.load(Path(tmp) / "m.json")
             self.assertEqual(loaded.feature_names, model.feature_names)
+            self.assertEqual(loaded.training["kind"], kind)
+            configs = [{"block_sizes": [16, b]} for b in (8, 32, 128)]
+            np.testing.assert_array_equal(
+                loaded.score(features, configs), model.score(features, configs)
+            )
+
+    def test_trees_predict_what_scikit_learn_predicts(self) -> None:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+        from sklearn.tree import DecisionTreeRegressor
+
+        rng = np.random.default_rng(0)
+        x = rng.normal(size=(400, 5))
+        y = x[:, 0] * 2 + np.sin(x[:, 1]) + (x[:, 2] > 0)
+        # Missing values, which each split sends one way.
+        x[rng.random(x.shape) < 0.2] = np.nan
+        probe = rng.normal(size=(200, 5))
+        probe[rng.random(probe.shape) < 0.3] = np.nan
+        for regressor in (
+            HistGradientBoostingRegressor(max_iter=20, random_state=0),
+            DecisionTreeRegressor(max_depth=6, random_state=0),
+        ):
+            regressor.fit(x, y)
+            ensemble = TreeEnsemble.from_sklearn(regressor)
+            # And rows at each split's threshold and just above it, where a
+            # comparison in another precision would go the other way.
+            edges = [probe]
+            for tree in ensemble.trees:
+                for feature, threshold in zip(
+                    tree.feature, tree.threshold, strict=True
+                ):
+                    if abs(threshold) == np.finfo(np.float64).max:
+                        continue  # a split of missing values from the rest
+                    for value in (threshold, np.nextafter(threshold, np.inf)):
+                        row = probe[:1].copy()
+                        row[0, feature] = value
+                        edges.append(row)
+            rows = np.concatenate(edges)
+            np.testing.assert_array_equal(
+                ensemble.predict(rows), regressor.predict(rows)
+            )
+
+    def test_load_refuses_files_it_cannot_read(self) -> None:
+        features = _features()
+        model = ConfigModel.fit(
+            [_kernel("k", {8: 2.0, 64: 1.0}, features)], kind="tree"
+        )
+        data = json.loads(model.to_json())
+
+        def tree(feature: int, left: int) -> dict[str, list[float]]:
+            # One split, its right child leaf 1.
+            return {
+                "feature": [feature],
+                "threshold": [0.0],
+                "missing_left": [1],
+                "left": [left],
+                "right": [-2],
+                "leaf_value": [1.0, 2.0],
+            }
+
+        for change, message in (
+            ({"format": "other"}, "not a Helion config model"),
+            ({"format_version": 0}, "format version"),
+            ({"features_version": 0}, "features version"),
+            # A child at or above its parent: a walk from the root may loop.
+            ({"trees": [tree(0, left=0)]}, "out of order"),
+            ({"trees": [tree(0, left=-3)]}, "out of order"),
+            ({"trees": [tree(len(data["feature_names"]), left=-1)]}, "does not name"),
+            ({"uses_surface": "false"}, "valid 'uses_surface'"),
+            ({"baseline": None}, "valid 'baseline'"),
+            (
+                {"trees": [{**tree(0, left=-1), "leaf_value": [1.0, float("nan")]}]},
+                "not finite",
+            ),
+            ({"trees": [{"feature": []}]}, "without the arrays"),
+            ({"baseline": 10**400}, "valid 'baseline'"),
+            (
+                {"trees": [{**tree(0, left=-1), "leaf_value": [1.0, 10**400]}]},
+                "no list",
+            ),
+            ({"trees": [{**tree(0, left=-1), "feature": 0}]}, "no list"),
+            ({"trees": [{**tree(0, left=-1), "left": [None]}]}, "no list"),
+            (
+                {"trees": [{**tree(0, left=-1), "threshold": [float("inf")]}]},
+                "not finite",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                ConfigModel.from_json(json.dumps({**data, **change}))
 
     def test_rank_configs_returns_scored_candidates(self) -> None:
         features = _features()
