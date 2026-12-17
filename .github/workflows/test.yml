@@ -299,7 +299,7 @@ jobs:
           # index names; retry the install, refreshing the index first each
           # time. The step stops if clang is still missing, before CMake
           # fails for want of a compiler.
-          retry bash -c "apt-get update && apt-get install -y git clang-20 clang++-20 zlib1g-dev"
+          retry bash -c "apt-get update && apt-get install -y --no-install-recommends git clang-20 zlib1g-dev"
           export CC=clang-20
           export CXX=clang++-20
           mkdir -p /tmp/$USER
