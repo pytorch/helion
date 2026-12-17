@@ -1041,6 +1041,12 @@ class TestReport(unittest.TestCase):
         self.assertIn("| Helion | 2.52x | 2/3 | 2.52x |", plots)
         self.assertIn("| MLX | 1.59x | 2/3 | 1.59x |", plots)
         self.assertIn("Shapes: Helion 3 of 3;", plots)
+        # Plot 1's Suite column, each operator counted once, beside the table's
+        # per-shape figures.
+        self.assertIn(
+            "Each operator counted once instead of each shape (the geomean of the ",
+            plots,
+        )
         # The shape Helion trails eager on, its GPU time trailing too: no
         # host-side cause is named.
         self.assertIn(
@@ -1221,6 +1227,7 @@ class TestPlot1(unittest.TestCase):
                 "rope",
                 "cross_entropy",
                 "layer_norm-bwd",
+                "all 6 operators",
             ],
         )
         rows = ax.get_yticklabels()
@@ -1238,6 +1245,14 @@ class TestPlot1(unittest.TestCase):
         for value in ("89.9×", "11.6×", "38.4×", "2.42×", "2.44×", "0.48×", "1.47×"):
             self.assertIn(value, texts)
         self.assertEqual(texts.count("—"), 2)
+        # The last column, set apart: each system's geomean over the operators, each
+        # counted once, top to bottom in the rows' order, under "Suite"; a system
+        # without a value on every operator says on how many.
+        suite_x = len(ax.get_xticks()) - 1 + report.SCORE_SUITE_GAP + 0.5
+        self.assertEqual(
+            [t.get_text() for t in ax.texts if t.get_position()[0] == suite_x],
+            ["6.39×", "3.59×", "5 of 6", "4.55×", "5 of 6 ‡", "Suite"],
+        )
         # The cell colors: white at 1x, green faster, red slower, saturating.
         self.assertEqual(report.score_color(1.0)[0], (1.0, 1.0, 1.0))
         self.assertEqual(
@@ -1264,28 +1279,105 @@ class TestPlot1(unittest.TestCase):
         # The text from the data.
         notes = " ".join(t.get_text() for t in fig.texts)
         self.assertIn("Helion faster than torch eager on 155 of 165 shapes", notes)
-        self.assertIn("its composed ops for cross_entropy", notes)
-        self.assertIn("mx.compile for the fused chains (†)", notes)
-        self.assertNotIn("mx.fast.rope for RoPE", notes)
+        # A short footnote: what a cell and the Suite column are, what each system
+        # is, and what PyTorch's cells of the quantized operators ran.
+        self.assertIn("Suite: geomean over operators.", notes)
         self.assertIn(
-            "q6k_matmul's third cell (orange outline): llama.cpp b13311's Q6_K kernels.",
+            'torch.compile: Inductor, mode="max-autotune-no-cudagraphs", '
+            "fullgraph=True.",
             notes,
         )
-        self.assertIn("int4_gemm, q6k_matmul: torch eager and torch.compile run", notes)
-        # What ran: torch.compile's mode, and the int4 formats' bytes.
-        self.assertIn('mode="max-autotune-no-cudagraphs", fullgraph=True', notes)
         self.assertIn(
-            "PyTorch's int4 MPS kernel (_weight_int4pack_mm) has its own packed "
-            "layout, which these eager arms do not use.",
+            "MLX: own kernels, else composed ops; †: its composed ops under mx.compile.",
             notes,
         )
-        self.assertIn(report.INT4_GEMM_BYTES, notes)
-
+        self.assertIn(
+            "Orange outline: llama.cpp b13311's Q6_K kernels, which MLX's Suite "
+            "value (‡) includes.",
+            notes,
+        )
+        self.assertIn(
+            "PyTorch has no Q6_K kernel: q6k_matmul's torch cells dequantize on "
+            "every call.",
+            notes,
+        )
+        self.assertIn(
+            "4-bit operators: torch eager and torch.compile dequantize on every call.",
+            notes,
+        )
+        self.assertIn(
+            "int4_gemm: Helion's format has no scales (0.5 bytes per weight; MLX's "
+            "0.5625).",
+            notes,
+        )
+        self.assertNotIn("_weight_int4pack_mm", notes)
         self.assertIn("torch.compile on int4_gemm (wrong results)", notes)
         # Footnote lines fit the figure.
         width = fig.get_window_extent(renderer).width
         for t in fig.texts:
             self.assertLess(t.get_window_extent(renderer).x1, width, t.get_text())
+
+    def test_plot1_suite_cell_fits_at_23_operators(self) -> None:
+        # At the suite's width (23 operators), the Suite column's value, tag and
+        # mark stay inside their cell.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        def op(kernel: str, mlx_as: str, **values: float) -> dict:
+            return {
+                "kernel": kernel,
+                "mlx_as": mlx_as,
+                "shapes": 1,
+                "values": {k: [v] for k, v in values.items()},
+                "why": {},
+            }
+
+        ops = [
+            op(f"op{i}", "MLX", helion=1.5, torch_compile=1.2, mlx=1.1)
+            for i in range(21)
+        ]
+        ops += [
+            op("rope", "MLX", helion=3.9, torch_compile=3.3),
+            op(
+                "q6k_matmul",
+                report.Q6K_B13311,
+                helion=72.4,
+                torch_compile=8.4,
+                mlx=64.2,
+            ),
+        ]
+        figs = []
+
+        def keep(fig: object, out: Path, name: str) -> str:
+            figs.append(fig)
+            return name
+
+        with patch.object(report, "save", keep):
+            report.plot_operator_scorecard(
+                ops, {"helion": {"wins": 23, "n": 23}}, Path("."), "Apple M5 Max", {}
+            )
+        (fig,) = figs
+        self.addCleanup(plt.close, fig)
+        ax = fig.axes[0]
+        renderer = fig.canvas.get_renderer()
+        x0 = len(ops) + report.SCORE_SUITE_GAP
+        left = ax.transData.transform((x0, 0))[0]
+        right = ax.transData.transform((x0 + 1, 0))[0]
+        inside = [
+            t
+            for t in ax.texts
+            if x0 < t.get_position()[0] < x0 + 1 and t.get_text() != "Suite"
+        ]
+        self.assertEqual(
+            sorted(t.get_text() for t in inside),
+            sorted(["1.85×", "1.36×", "1.32×", "22 of 23 ‡"]),
+        )
+        boxes = {t.get_text(): t.get_window_extent(renderer) for t in inside}
+        for text, box in boxes.items():
+            with self.subTest(text=text):
+                self.assertTrue(left < box.x0 and box.x1 < right, (box, left, right))
+        # The MLX value and its tag below it do not overlap.
+        self.assertFalse(boxes["1.32×"].overlaps(boxes["22 of 23 ‡"]))
 
     def test_plot1_notes_follow_the_records(self) -> None:
         from benchmarks.metal.campaign import claims
@@ -1294,6 +1386,7 @@ class TestPlot1(unittest.TestCase):
         from benchmarks.metal.ops import rope
 
         # The fixed notes state what the operators' code does.
+        self.assertEqual(report.INT4_MLX_BYTES, 0.5 + 4 / int4_gemm.GROUP)
         self.assertIn(
             f"per {int4_gemm.GROUP} weights ({0.5 + 4 / int4_gemm.GROUP:g})",
             report.INT4_GEMM_BYTES,
@@ -1390,6 +1483,75 @@ class TestPlot1(unittest.TestCase):
             "Helion and MLX read the packed weight",
             report.quantized_line(["int4_gemm"], {}),
         )
+        # The short footnote sums the 4-bit operators' counts per system; with no
+        # cell on PyTorch's int4 kernel (records from before manifest llm-6) it
+        # says they dequantize on every call.
+        four = ["int4_gemm", "qmm_affine4", "qmv_affine4"]
+        eager = (n(8, 4, 0), n(15, 12, 0), n(6, 6, 0))
+        compiled = (n(8, 4, 0), n(15, 9, 1), n(6, 6, 0))
+        counts = {
+            "torch_eager": dict(zip(four, eager, strict=True)),
+            "torch_compile": dict(zip(four, compiled, strict=True)),
+        }
+        self.assertIn(
+            "4-bit operators: torch runs PyTorch's int4 kernel up to a row cutoff and "
+            "dequantizes past it (torch eager: the kernel on 22 of 29 shapes; "
+            "torch.compile: the kernel on 19 of 29 shapes, no kernel names on 1).",
+            report.quantized_brief(four, counts),
+        )
+        none = {s: dict.fromkeys(four, n(2, 0, 0)) for s in counts}
+        self.assertIn(
+            "4-bit operators: torch eager and torch.compile dequantize on every call.",
+            report.quantized_brief(four, none),
+        )
+        # Cells that recorded no kernel names are not counted as dequantizing, nor
+        # as on the int4 kernel; a system without a timing is named.
+        unnamed = {s: {"qmv_affine4": n(1, 0, 1)} for s in counts}
+        self.assertIn(
+            "4-bit operators: no torch cell recorded PyTorch's int4 kernel (torch "
+            "eager: no kernel names on 1 of 1 shapes; torch.compile: no kernel names "
+            "on 1 of 1 shapes).",
+            report.quantized_brief(["qmv_affine4"], unnamed),
+        )
+        untimed = {
+            "torch_eager": {"int4_gemm": n(1, 0, 0)},
+            "torch_compile": {"int4_gemm": n(0, 0, 0)},
+        }
+        self.assertIn(
+            "4-bit operators: torch eager dequantizes on every call. No timing: "
+            "torch.compile on int4_gemm.",
+            report.quantized_brief(["int4_gemm"], untimed),
+        )
+        self.assertIn(
+            f"MLX's {report.INT4_MLX_BYTES:g})",
+            report.quantized_brief(["int4_gemm"], none),
+        )
+
+        # The short MLX note follows the cells a run drew.
+        def drawn(kernel: str, mlx_as: str) -> dict:
+            return {"kernel": kernel, "mlx_as": mlx_as, "values": {"mlx": [2.0]}}
+
+        for cells, note in (
+            ([drawn("rope", "mx.fast.rope")], "MLX: own kernels."),
+            (
+                [drawn("cross_entropy", report.MLX_OPS), drawn("rope", "mx.fast.rope")],
+                "MLX: own kernels, else composed ops.",
+            ),
+            (
+                [drawn("jsd", "mx.compile")],
+                "MLX: its composed ops under mx.compile (†).",
+            ),
+            (
+                [drawn("q6k_matmul", report.Q6K_B13311)],
+                (
+                    "Orange outline: llama.cpp b13311's Q6_K kernels, which MLX's "
+                    "Suite value (‡) includes."
+                ),
+            ),
+            ([], ""),
+        ):
+            with self.subTest(note=note):
+                self.assertEqual(report.mlx_brief(cells), note)
         # The regime figures take the shapes timed in both regimes, as
         # reported and held to one, against torch eager and against MLX
         # (mx.compile for the fused chains).
@@ -1536,6 +1698,92 @@ class TestPlot1(unittest.TestCase):
         no_gpu = i4(2, 8192, 7168, 0.96, None)
         self.assertEqual(
             claim(claims.I4_FEW, sweep[0], no_gpu, *sweep[2:]), ("0.87-1.15x", "–")
+        )
+
+
+@unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "needs matplotlib")
+class TestPlot3(unittest.TestCase):
+    def test_inductor_label(self) -> None:
+        from benchmarks.metal.campaign import report
+
+        self.assertEqual(
+            report.inductor_label({"id": "var_mean_mean_5a1b8c788e4b"}), "var_mean_mean"
+        )
+
+    def test_plot3_graphs_along_x(self) -> None:
+        from benchmarks.metal.campaign import report
+        import matplotlib.colors
+        import matplotlib.pyplot as plt
+
+        t3 = {
+            "numbers": {
+                "qualified": 3,
+                "geomean": 1.6,
+                "wins": 2,
+                "families": {
+                    "pointwise": {"n": 1, "geomean": 0.9, "wins": 0},
+                    "norms (statistics)": {"n": 2, "geomean": 2.4, "wins": 2},
+                },
+            }
+        }
+
+        def graph(gid: str, fam: str, wall: float, gpu: float) -> dict:
+            return {
+                "id": gid,
+                "family": fam,
+                "speedup": wall,
+                "gpu_speedup": gpu,
+            }
+
+        graphs = [
+            graph("pointwise_aa11", "pointwise", 0.9, 1.2),
+            graph("var_mean_bb22", "norms (statistics)", 2.0, 3.0),
+            graph("mean_var_cc33", "norms (statistics)", 2.9, 4.0),
+        ]
+        figs = []
+
+        def keep(fig: object, out: Path, name: str) -> str:
+            figs.append(fig)
+            return name
+
+        with patch.object(report, "save", keep):
+            name = report.plot_inductor(t3, graphs, Path("."), "Apple M5 Max")
+        self.assertEqual(name, "plot3_inductor.png")
+        (fig,) = figs
+        self.addCleanup(plt.close, fig)
+        (ax,) = fig.axes
+        # Families by geomean, graphs by speedup within each, along the x-axis.
+        self.assertEqual(
+            [t.get_text() for t in ax.get_xticklabels()],
+            ["mean_var", "var_mean", "pointwise"],
+        )
+        # One bar per graph, wall time only, in Helion's color.
+        self.assertEqual(
+            [round(b.get_height(), 2) for b in ax.patches], [2.9, 2.0, 0.9]
+        )
+        self.assertEqual(
+            {matplotlib.colors.to_hex(b.get_facecolor()) for b in ax.patches},
+            {report.HELION_C},
+        )
+        # Stock Inductor's 1x line in Inductor's color.
+        ones = [ln for ln in ax.get_lines() if list(ln.get_ydata()) == [1.0, 1.0]]
+        self.assertEqual(
+            [matplotlib.colors.to_hex(ln.get_color()) for ln in ones],
+            [report.INDUCTOR_C],
+        )
+        # Every bar prints its value; Helion slower in red.
+        values = {t.get_text(): t for t in ax.texts if t.get_rotation() == 90}
+        self.assertEqual(set(values), {"2.90×", "2.00×", "0.90×"})
+        self.assertEqual(
+            matplotlib.colors.to_hex(values["0.90×"].get_color()), report.LOSS_C
+        )
+        heads = [t.get_text() for t in ax.texts if "faster" in t.get_text()]
+        self.assertEqual(
+            heads,
+            [
+                "norms\n(statistics)\n2 graphs, 2 faster\ngeomean 2.40×",
+                "pointwise\n1 graph, 0 faster\ngeomean 0.90×",
+            ],
         )
 
 
