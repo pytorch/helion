@@ -2099,15 +2099,23 @@ class PeerState:
         return f"{mirror.offset} + tl.cast({self.epoch} & 1, tl.int64) * {mirror.words}"
 
     def every_rank_store(
-        self, device_function: DeviceFunction, offset: str, value: str, threads: int
+        self,
+        device_function: DeviceFunction,
+        offset: str,
+        value: str,
+        threads: int,
+        live: str | None = None,
     ) -> ast.stmt:
         """Store the tagged word ``value`` at word ``offset`` of every rank's
         state (relaxed, system scope) from one thread of ``threads``: through
         the hoisted bases (reloading the base table put an L2 round trip ahead
         of each store) and over a lane per thread (a shorter lane vector
-        replicates over the threads, each copy storing again).  A publication
+        replicates over the threads, each copy storing again).  With ``live``
+        (a lane vector's predicate, ``offset`` a vector over the same
+        ``threads`` lanes) each live lane stores its own word.  A publication
         (``SyncRole`` release)."""
         world = len(self.bases)
+        predicate = f"tl.arange(0, {threads}) == 0" if live is None else live
         stores = " ".join(
             f"@p st.relaxed.sys.global.u64 [${i + 1}], ${world + 1};"
             for i in range(world)
@@ -2120,7 +2128,7 @@ class PeerState:
             f"'{{ .reg .pred p; setp.ne.b32 p, ${world + 2}, 0; {stores} "
             f"mov.u32 $0, 0; }}', '=r{',l' * (world + 1)},r', "
             f"[{addresses}, tl.cast({value}, tl.uint64), "
-            f"(tl.arange(0, {threads}) == 0).to(tl.int32)], "
+            f"({predicate}).to(tl.int32)], "
             "dtype=tl.int32, is_pure=False, pack=1)"
         )
 
@@ -6306,29 +6314,72 @@ def emit_cross_loop_schedule(
                 "release" if root in carrying_producers else "relaxed",
             )
         )
+        # The records (scatter done words, presence marks) of the worker's
+        # skipped tasks (launch_worker_count apart): one task a lane, in chunks
+        # of ``threads`` tasks.  A lane past the root's end computes another
+        # task's words; its predicate keeps it from storing.
+        lane_tasks = device_function.new_var("tile_dependency_skipped_lanes", dce=True)
+        lane_coordinates = execution_coordinates(
+            root, f"({lane_tasks}) - {segment_begin}"
+        )
+        live_lanes = f"({lane_tasks}) < {segment_end}"
+        records: list[ast.stmt] = []
         if scatter_root is not None:
             assert peer is not None
-            body.append(
+            records.append(
                 peer.every_rank_store(
                     device_function,
                     f"{scatter_root.done} + tl.cast({peer.epoch} & 1, tl.int64) * "
                     f"{world_size * scatter_root.tasks} + {peer.rank} * "
-                    f"{scatter_root.tasks} + {scatter_root.task(coordinates)}",
+                    f"{scatter_root.tasks} + {scatter_root.task(lane_coordinates)}",
                     f"({peer.epoch} << 32) | 0xFFFFFFFF",
                     threads,
+                    live_lanes,
                 )
             )
         marks = [
             peer.every_rank_store(
                 device_function,
                 f"{peer.mirror(allocation_id)} + "
-                f"{skipped_presence_word(store, mirror, coordinates)}",
+                f"{skipped_presence_word(store, mirror, lane_coordinates)}",
                 f"{peer.epoch} << 32",
                 threads,
+                live_lanes,
             )
             for allocation_id, store, mirror in marked
             if peer is not None
         ]
+        chunks = -(
+            -static_pipeline_plan.execution_orders[root].task_count
+            // (launch_worker_count * threads)
+        )
+
+        def across_lanes(statements: list[ast.stmt]) -> list[ast.stmt]:
+            if not statements:
+                return []
+            lane = f"{launch_worker_count} * tl.arange(0, {threads})"
+            if chunks == 1:
+                return [
+                    statement_from_string(f"{lane_tasks} = {first} + {lane}"),
+                    *statements,
+                ]
+            chunk = device_function.new_var("tile_dependency_skipped_chunk")
+            return [
+                create(
+                    ast.For,
+                    target=create(ast.Name, id=chunk, ctx=ast.Store()),
+                    iter=expr_from_string(
+                        f"range({first}, {segment_end}, "
+                        f"{launch_worker_count * threads})"
+                    ),
+                    body=[
+                        statement_from_string(f"{lane_tasks} = {chunk} + {lane}"),
+                        *statements,
+                    ],
+                    orelse=[],
+                    type_comment=None,
+                )
+            ]
 
         def over_skipped(statements: list[ast.stmt]) -> list[ast.stmt]:
             if not statements:
@@ -6346,7 +6397,11 @@ def emit_cross_loop_schedule(
                 )
             ]
 
-        return over_skipped(marks), [*over_skipped(body), *trailer]
+        return across_lanes(marks), [
+            *over_skipped(body),
+            *across_lanes(records),
+            *trailer,
+        ]
 
     def skipped_keys_by_tile(
         root: int, readiness_producer: ReadinessProducer
