@@ -1,4 +1,4 @@
-"""References of ``helion_grouped``: the BF16 grouped projections.
+"""Eager references for BF16 grouped projections with and without a gather.
 
 Each kernel contracts the live rows of every local expert, the runs that the
 offsets delimit, with that expert's weight; the eager programs do it with
@@ -53,12 +53,16 @@ def runs(offsets: torch.Tensor, rows: int) -> list[tuple[int, int]]:
     return list(itertools.pairwise(bounds))
 
 
-def _operands(arguments: Arguments, seed: int) -> None:
-    """``a`` in (-1, 1) and ``weight`` in (-1, 1) / sqrt(K): H1 of order one.
+def _operands(
+    arguments: Arguments, seed: int, source: torch.Tensor | None = None
+) -> None:
+    """Fill the input or its gather source in (-1, 1) and the weights in
+    (-1, 1) / sqrt(K), giving H1 values of order one.
     Stored offsets that delimit no row (a binding captured before its layout
     was written) become balanced runs over the packed rows."""
     generator = torch.Generator().manual_seed(seed)
-    a, weight, offsets = arguments["a"], arguments["weight"], arguments["offsets"]
+    a = arguments["a"] if source is None else source
+    weight, offsets = arguments["weight"], arguments["offsets"]
     if int(offsets[-1]) == 0:
         experts = offsets.numel() - 1
         offsets.copy_(torch.arange(experts + 1) * (a.size(0) // experts))
@@ -127,8 +131,16 @@ class ProjectGatedMma(_bindings.Reference):
         _operands(arguments, seed)
 
     def eager(self, arguments: Arguments) -> Callable[[], object]:
-        a, weight, offsets, *gate = arguments.values
-        *gate, stored = gate
+        return self._projection(*arguments.values)
+
+    @staticmethod
+    def _projection(
+        a: torch.Tensor,
+        weight: torch.Tensor,
+        offsets: torch.Tensor,
+        *activation: float | bool,
+    ) -> Callable[[], torch.Tensor]:
+        *gate, stored = activation
         live = runs(offsets, a.size(0))
         half = weight.size(1) // 2
 
@@ -153,7 +165,62 @@ class ProjectGatedMma(_bindings.Reference):
         return program
 
     def written(self, arguments: Arguments, result: object) -> object:
-        return result[: runs(arguments["offsets"], arguments["a"].size(0))[-1][1]]
+        return result[: runs(arguments["offsets"], result.size(0))[-1][1]]
+
+
+@_bindings.register
+class GatherProjectGated(ProjectGatedMma):
+    """Gather rows by address, then apply the same gated W13 projection."""
+
+    kernel = "helion_bf16_gather_project._gather_project_gated"
+    writes_pointers = True
+    pointer_fields: ClassVar = {"ptrs": "offsets"}
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        dense, ptrs = arguments["dense"], arguments["ptrs"]
+        source = torch.empty_like(dense)
+        _operands(arguments, seed, source)
+        live = runs(arguments["offsets"], dense.size(0))[-1][1]
+        assert live <= arguments["capacity"] <= ptrs.numel()
+        if arguments["clamped"] and live:
+            # One source row takes the gate above its upper bound and the
+            # first two up features beyond opposite ends of their range.
+            source[0].zero_()
+            source[0, 0] = 2 * arguments["limit"]
+            weight = arguments["weight"]
+            up = weight.size(1) // 2 if arguments["stored"] else 8
+            weight[:, :2, 0] = 1
+            weight[:, up, 0] = 1
+            weight[:, up + 1, 0] = -1
+        index = torch.randperm(live, generator=torch.Generator().manual_seed(seed)).to(
+            dense.device
+        )
+        arguments.extra.update(source=source, index=index)
+        ptrs.zero_()
+        ptrs[:live] = (
+            source.data_ptr() + index * source.stride(0) * source.element_size()
+        )
+        dense.fill_(37)
+
+    def eager(self, arguments: Arguments) -> Callable[[], torch.Tensor]:
+        dense, _, _, offsets, arena, byte_offset, weight, _, save, *gate = (
+            arguments.values
+        )
+        project = self._projection(dense, weight, offsets, *gate)
+        source, index = arguments.extra["source"], arguments.extra["index"]
+        live = dense[: index.numel()]
+        saved = None
+        if save:
+            start = int(byte_offset[0]) // arena.element_size()
+            saved = arena.narrow(0, start, live.numel()).view_as(live)
+
+        def program() -> torch.Tensor:
+            torch.index_select(source, 0, index, out=live)
+            if saved is not None:
+                saved.copy_(live)
+            return project()
+
+        return program
 
 
 @_bindings.register
