@@ -7,8 +7,7 @@ Backend: explicit per-binding tables (``bindings/<module>.json``)
 The initial 362 bindings came from two-rank BF16, MXFP8 and NVFP4 runs
 on NVIDIA GB300 (sm103). Those runs recorded 282 search selections, 52
 kernel-declared configs and 28 Helion defaults. Subsequent measurements
-selected two A/B stages for the BF16 decode W2 weight gradient and tuned
-the G8 MXFP8 W13 projection for smoke and decode inference. The G8 W13
+tuned the G8 MXFP8 W13 projection for smoke and decode inference. The G8 W13
 that reads prepared SiTU factors has smoke, decode, upstream and large-batch
 presets. At 128 tokens per rank, Helion selected a five-stage schedule in a
 full search over six balanced, concentrated and padded rank inputs.
@@ -19,6 +18,10 @@ and 8 respectively.
 The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
 The BF16 clamped SwiGLU training projection also has a binding for a
 compact gather table with one pointer per received row.
+At 8 and 128 tokens per rank, BF16 training streams the W13 and W2
+weights in forward and input-gradient projections. Both weight gradients
+stream their output stores. The 128-token searches timed each contraction
+with the other five in the training sequence.
 For inference, GB300 measurements selected five stages for canonical
 MXFP8 W13 at 128 tokens per rank and for peer W2 at 8 tokens per rank.
 For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
