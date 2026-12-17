@@ -390,11 +390,11 @@ class DeviceIRStage(enum.Enum):
     REDUCTION_LOOPS_REGISTERED = "reduction_loops_registered"
     # After the multi-root shared-pid ``xyz`` disallow.
     AFTER_MULTI_ROOT_PID_RESTRICTION = "after_multi_root_pid_restriction"
-    # After ``DeviceIRAnalysis.build`` and the grid policy (``analysis`` set).
+    # After ``analysis.core.StructureAnalysis`` and the grid policy (``analysis`` set).
     AFTER_ANALYSIS = "after_analysis"
-    # After ``build_kernel_matmul_fact`` (``analysis`` set).
+    # After ``analysis.core.MatmulAnalysis`` (``analysis`` set).
     AFTER_KERNEL_MATMUL_FACT = "after_kernel_matmul_fact"
-    # After ``build_pointwise_facts``, the last lowering step (``analysis`` set).
+    # After ``analysis.core.PointwiseAnalysis``, the last lowering step (``analysis`` set).
     AFTER_POINTWISE_FACTS = "after_pointwise_facts"
 
 
