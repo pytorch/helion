@@ -25,7 +25,10 @@ _ARGS = (
 
 def _source(capability: tuple[int, int], block_sizes: list[int], stages: int) -> str:
     """The kernel's source for a modelled RTX 4090 (sm_89, 99 KiB of opt-in
-    shared memory per block), or another ``capability``."""
+    shared memory per block), or another ``capability``, under a warp config
+    that names no ``cute_mma_dag_loads`` route: the target's default, which
+    fetches the ring tiles by bulk tensor copies from sm_90 and by cp.async
+    packets below."""
     kernel = helion.kernel(
         nibble_linear_zero_point,
         backend="cute",
@@ -37,8 +40,6 @@ def _source(capability: tuple[int, int], block_sizes: list[int], stages: int) ->
         cute_mma_dag="warp",
         cute_mma_dag_warps=4,
         cute_mma_dag_stages=stages,
-        cute_mma_dag_loads="lane",
-        cute_mma_dag_slot_release="barrier",
     )
     with contextlib.ExitStack() as stack:
         if capability == (8, 9):
@@ -63,6 +64,9 @@ def test_fp32_pairs_are_packed_from_sm_100(
     source = _source(capability, [64, 64], 1)
     assert "_helion_mma_dag" in source
     assert ("_packed_f32x2" in source) == packed
+    # The bulk tensor copies (and their TensorMap parameters) are sm_90
+    # instructions: sm_89 loads the ring tiles by packets.
+    assert ("cuda.TensorMap" in source) is (capability >= (9, 0))
 
 
 def test_sm_89_takes_a_dynamic_ring_above_48_kib() -> None:
@@ -71,3 +75,4 @@ def test_sm_89_takes_a_dynamic_ring_above_48_kib() -> None:
     # holds only static arrays to 48 KiB.
     source = _source((8, 9), [64, 128], 2)
     assert "_helion_mma_dag.alloc_smem(" in source
+    assert "cp_async_bulk_tensor" not in source

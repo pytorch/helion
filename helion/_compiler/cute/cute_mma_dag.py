@@ -1020,6 +1020,20 @@ MMA_DAG_LOADS_LANE = "lane"
 # stay lane loads), ``lane`` keeps every lane's global pair loads (one sector
 # per lane per load) and the shared memory for occupancy.  Inert elsewhere.
 MMA_DAG_LOADS_CHOICES: tuple[str, ...] = (MMA_DAG_LOADS_TMA, MMA_DAG_LOADS_LANE)
+
+
+def mma_dag_loads_choices(capability: tuple[int, int] | None) -> tuple[str, ...]:
+    """The ``cute_mma_dag_loads`` routes of a target of ``capability``:
+    both from sm_90 on (and on a target of unknown capability), ``lane``
+    alone below.  The warp mode's ``tma`` route fetches its ring tiles by
+    bulk tensor copies (``plan_tma``), which a device below sm_90 has not
+    (libNVVM refuses them for sm_80); its ``mbarrier`` slot release and its
+    ``tma`` snapshot stores need them as well."""
+    if capability is not None and capability < (9, 0):
+        return (MMA_DAG_LOADS_LANE,)
+    return MMA_DAG_LOADS_CHOICES
+
+
 # How the warp mode's TMA ring hands a slot back for its refill.  ``barrier``
 # (the default): a CTA barrier after every iteration's reads, after which
 # thread 0 refills the slot.  ``mbarrier``: every warp arrives on the slot's
@@ -13626,6 +13640,7 @@ __all__ = [
     "mma_dag_layout_solution",
     "mma_dag_live_slots",
     "mma_dag_load_hints",
+    "mma_dag_loads_choices",
     "mma_dag_pass_chains",
     "mma_dag_planned_smem",
     "mma_dag_repair",
