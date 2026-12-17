@@ -465,7 +465,7 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
             and state.codegen.load_transform is None
             and (
                 ring_slot := device_fn.ring.codegen_load(
-                    state, tensor, [*subscript], extra_mask, strategy
+                    state, tensor, [*subscript], extra_mask, strategy, eviction_policy
                 )
             )
         ):

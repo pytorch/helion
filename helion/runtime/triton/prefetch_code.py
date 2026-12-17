@@ -25,10 +25,11 @@ from pathlib import Path
 import re
 import struct
 from typing import Any
-from typing import cast
 
 import triton
 import triton.language as tl
+
+from .stage_hooks import install
 
 # Compiled kernels are cached under a key that tracks this pass's source.
 _KEY = "helion_prefetch_code_" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -269,26 +270,4 @@ def _wrap_stages(stages: dict[str, Any]) -> None:
     )
 
 
-def _install() -> None:
-    # Triton calls the hook with no args for a cache key, else with
-    # (backend, stages, options, language, capability); keep any earlier hook.
-    prev: Any = triton.knobs.runtime.add_stages_inspection_hook
-    if getattr(prev, "prefetch_code_key", None) == _KEY:
-        return  # Installed already (a reload of this module).
-
-    def hook(*args: object) -> tuple[str, str] | None:
-        if not args:
-            if prev is None:
-                return _KEY, _KEY
-            key, digest = prev()
-            return key + _KEY, f"{digest}{_KEY}"
-        if prev is not None:
-            prev(*args)
-        _wrap_stages(cast("dict[str, Any]", args[1]))
-        return None
-
-    hook.prefetch_code_key = _KEY  # pyrefly: ignore[missing-attribute]
-    triton.knobs.runtime.add_stages_inspection_hook = hook  # pyrefly: ignore[bad-assignment]
-
-
-_install()
+install(__name__, _KEY, _wrap_stages)
