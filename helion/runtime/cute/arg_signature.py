@@ -331,15 +331,20 @@ class TensorArgFact:
 
     @staticmethod
     def of(index: int, tensor: torch.Tensor) -> TensorArgFact:
+        # Every launch that the relaunch tiers do not serve builds these
+        # facts for each tensor: the device is read once, and the sizes and
+        # strides are converted in one pass each (a generator per dimension
+        # doubled the cost of a launch's signature).
         data_ptr = int(tensor.data_ptr())
+        device = tensor.device
         return TensorArgFact(
             index=index,
             dtype=tensor.dtype,
-            device_type=tensor.device.type,
-            device_index=tensor.device.index,
+            device_type=device.type,
+            device_index=device.index,
             ndim=tensor.ndim,
-            shape=tuple(int(tensor.size(d)) for d in range(tensor.ndim)),
-            stride=tuple(int(tensor.stride(d)) for d in range(tensor.ndim)),
+            shape=tuple(map(int, tensor.shape)),
+            stride=tuple(map(int, tensor.stride())),
             data_ptr=data_ptr,
             alignment=pointer_alignment(data_ptr),
         )

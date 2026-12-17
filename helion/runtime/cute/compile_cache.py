@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -53,6 +54,9 @@ _CUTLASS_SHUTDOWN_PATCHED = False
 # Modules whose finalizer left their CUDA libraries loaded because a CUDA
 # graph capture may have been underway (``skipped_capture_unloads``).
 _SKIPPED_CAPTURE_UNLOADS = 0
+# Held while a compiled wrapper JITs its C-API twin
+# (``CompiledCuteLauncher.capi_function``), rarely and once per wrapper.
+_CAPI_JIT_LOCK = threading.Lock()
 
 
 def skipped_capture_unloads() -> int:
@@ -253,19 +257,37 @@ class CompiledCuteLauncher:
         FFI marshalling).  JIT the host module once more (~50ms, in memory)
         into the same object a cache hit produces; the TVM-FFI function keeps
         serving the slow path.
+
+        One JIT at a time (``_CAPI_JIT_LOCK``): the fast relaunch builds of
+        two launch metadata that share this wrapper can run on two threads,
+        and a twin JITed beside the one kept here would escape
+        ``unload_libraries``.
         """
         compiled = self._compiled
         if compiled is None or not is_tvm_ffi_compiled_function(compiled):
             return compiled
         twin = self._capi_compiled
         if twin is None:
-            twin = self._jit_cuda_dialect_function(
-                cast("Any", compiled).ir_module,
-                cast("Any", compiled).function_name,
-                has_gpu_module=bool(cast("Any", compiled).has_gpu_module),
-            )
-            self._capi_compiled = twin
+            with _CAPI_JIT_LOCK:
+                twin = self._capi_compiled
+                if twin is None:
+                    twin = self._jit_cuda_dialect_function(
+                        cast("Any", compiled).ir_module,
+                        cast("Any", compiled).function_name,
+                        has_gpu_module=bool(cast("Any", compiled).has_gpu_module),
+                    )
+                    self._capi_compiled = twin
         return twin
+
+    def jits_capi_function(self) -> bool:
+        """Whether ``capi_function`` would JIT the C-API twin: a fresh
+        TVM-FFI compile that has none yet."""
+        compiled = self._compiled
+        return (
+            self._capi_compiled is None
+            and compiled is not None
+            and is_tvm_ffi_compiled_function(compiled)
+        )
 
     def release_kernel(self, kernel: object) -> None:
         """Release what ``kernel`` has of this launcher, for an owner that

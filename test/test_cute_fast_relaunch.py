@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from typing import Any
 from typing import cast
 import unittest
@@ -25,10 +26,12 @@ from helion._testing.cute_mxfp8 import native_config as _mxfp8_config
 from helion._testing.cute_mxfp8 import packed_mxfp8 as _packed_mxfp8
 from helion._testing.cute_mxfp8 import packed_mxfp8_case as _mxfp8_case
 import helion.language as hl
+from helion.runtime.cute import launch_caches
 from helion.runtime.cute import launcher as cute_launcher
 from helion.runtime.cute.compile_cache import CompiledCuteLauncher
 from helion.runtime.cute.compile_cache import is_tvm_ffi_compiled_function
 from helion.runtime.cute.fast_relaunch import FASTPATH_MISS
+from helion.runtime.cute.fast_relaunch import FastRelaunchTable
 
 
 def _make_add_pair() -> helion.Kernel:
@@ -51,6 +54,36 @@ def _make_add_int() -> helion.Kernel:
         return out
 
     return add_int
+
+
+def _make_add_dynamic() -> helion.Kernel:
+    @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+    def add_dynamic(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + y[tile]
+        return out
+
+    return add_dynamic
+
+
+def _make_add_into() -> helion.Kernel:
+    @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+    def add_into(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + y[tile]
+
+    return add_into
+
+
+def _fresh_pair(n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    x = torch.randn(n, device=DEVICE)
+    return x, torch.randn_like(x)
+
+
+def _shape_of(state: object) -> tuple[int, ...]:
+    """The first tensor's shape that a fast relaunch state pins."""
+    return cast("Any", state).tensor_guards[0][4]
 
 
 def _cute_kernel(bound: helion.runtime.kernel.BoundKernel) -> object:
@@ -82,6 +115,10 @@ class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
             fastpath = cute_kernel._helion_cute_fastpath  # type: ignore[attr-defined]
             self.assertIsInstance(fastpath, cute_launcher._CuteFastRelaunch)
             self.assertIsNotNone(fastpath.packed_args)
+            # The build JITed the twin: a later build for this wrapper JITs
+            # nothing (the table builds its states after ``BUILD_AFTER``
+            # launches, not ``BUILD_AFTER_JIT``).
+            self.assertFalse(compiled.jits_capi_function())
             twin = compiled.capi_function()
             self.assertIsNot(twin, compiled._compiled)
             self.assertIs(compiled.capi_function(), twin)
@@ -468,6 +505,292 @@ class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
             cute_launcher._CuteFastRelaunch,
         )
         self.assertIsNotNone(compiled._capi_compiled)
+
+    def _kernel_with_states(
+        self, add: helion.Kernel, shapes: tuple[int, ...]
+    ) -> object:
+        """``add``'s ``@cute.kernel`` object with a fast relaunch state for
+        each of ``shapes``, from a fresh start (the generated module is
+        shared with the other tests of the process that compile its source):
+        the first shape's first launch builds its state, every other shape's
+        first marshalled launch (``BUILD_AFTER`` and ``BUILD_AFTER_JIT`` set
+        to one: each shape has a wrapper of its own, whose twin the build
+        JITs; ``test_cute_relaunch_table.py`` tests the counts), each of
+        fresh tensors; each shape is then launched once more, which its state
+        serves."""
+        x, y = _fresh_pair(shapes[0])
+        torch.testing.assert_close(add(x, y), x + y)
+        cute_kernel = _cute_kernel(add.bind((x, y)))
+        launch_caches.drop_relaunch_state(cute_kernel)
+        with (
+            patch.object(FastRelaunchTable, "BUILD_AFTER", 1),
+            patch.object(FastRelaunchTable, "BUILD_AFTER_JIT", 1),
+        ):
+            for index, n in enumerate(shapes):
+                for _repeat in range(2):
+                    x, y = _fresh_pair(n)
+                    torch.testing.assert_close(add(x, y), x + y)
+                    table = cute_kernel._helion_cute_fastpaths  # type: ignore[attr-defined]
+                    self.assertEqual(len(table.states), index + 1)
+                self.assertEqual(_shape_of(cute_kernel._helion_cute_fastpath), (n,))  # type: ignore[attr-defined]
+        return cute_kernel
+
+    def test_each_launch_shape_relaunches_through_its_own_state(self) -> None:
+        """One bound kernel launched at several shapes keeps a fast relaunch
+        state per shape, each a packed C-API relaunch; from then on launches
+        at any of the shapes, of fresh allocations, skip the marshalled
+        path, and the state that served last is tried first."""
+        add = _make_add_dynamic()
+        shapes = (256, 384, 512)
+        cute_kernel = self._kernel_with_states(add, shapes)
+        self.assertEqual(len(add._bound_kernels), 1)
+        table = cute_kernel._helion_cute_fastpaths  # type: ignore[attr-defined]
+        self.assertEqual(
+            sorted(_shape_of(state) for state in table.states),
+            [(256,), (384,), (512,)],
+        )
+        self.assertTrue(all(state.packed_args is not None for state in table.states))
+        with patch.object(
+            cute_launcher,
+            "_launch_cute_marshalled",
+            side_effect=AssertionError("relaunch fell back to the marshalled path"),
+        ):
+            for n in (*shapes, *reversed(shapes)) * 2:
+                x, y = _fresh_pair(n)
+                torch.testing.assert_close(add(x, y), x + y)
+                state = cute_kernel._helion_cute_fastpath  # type: ignore[attr-defined]
+                self.assertEqual(_shape_of(state), (n,))
+
+    def test_a_new_shape_of_a_baked_wrapper_builds_no_state_on_its_second_launch(
+        self,
+    ) -> None:
+        """A wrapper that bakes its layout is compiled for each shape, and a
+        state for a new shape would JIT that wrapper's C-API twin (tens of
+        milliseconds): the table builds it once the shape's marshalled
+        launches weigh ``BUILD_AFTER_JIT``, not ``BUILD_AFTER``, and then the
+        build JITs the twin.  (Every launch here has tensors of its own, kept
+        alive, so each takes the full marshalled path.)"""
+        add = _make_add_dynamic()
+        x, y = _fresh_pair(256)
+        torch.testing.assert_close(add(x, y), x + y)
+        cute_kernel = _cute_kernel(add.bind((x, y)))
+        launch_caches.drop_relaunch_state(cute_kernel)
+        torch.testing.assert_close(add(x, y), x + y)
+        table = cute_kernel._helion_cute_fastpaths  # type: ignore[attr-defined]
+        launchers = cute_kernel._helion_cute_compiled_launchers  # type: ignore[attr-defined]
+        before = set(launchers)
+        full = FastRelaunchTable.FULL_LAUNCH
+        launches = -(-FastRelaunchTable.BUILD_AFTER // full)
+        pairs = [_fresh_pair(448) for _ in range(launches + 2)]
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.dict(os.environ, {"CUTE_DSL_CACHE_DIR": cache_dir}),
+        ):
+            for x, y in pairs[:launches]:
+                torch.testing.assert_close(add(x, y), x + y)
+            (new,) = [launchers[key] for key in set(launchers) - before]
+            self.assertEqual(len(table.states), 1)
+            self.assertIsNone(new._capi_compiled)
+            self.assertTrue(new.jits_capi_function())
+            # The launch that brings the weight to ``BUILD_AFTER_JIT`` (set
+            # lower here: two more launches) builds.
+            with patch.object(
+                FastRelaunchTable, "BUILD_AFTER_JIT", launches * full + 2 * full
+            ):
+                for states, (x, y) in enumerate(pairs[launches:], 1):
+                    torch.testing.assert_close(add(x, y), x + y)
+                    self.assertEqual(len(table.states), states)
+            self.assertIsNotNone(new._capi_compiled)
+            self.assertFalse(new.jits_capi_function())
+            x, y = _fresh_pair(448)
+            with patch.object(
+                cute_launcher,
+                "_launch_cute_marshalled",
+                side_effect=AssertionError("relaunch fell back to the marshalled path"),
+            ):
+                torch.testing.assert_close(add(x, y), x + y)
+
+    def test_a_state_from_the_table_serves_under_cuda_graph_capture(self) -> None:
+        """A launch captured into a CUDA graph at a shape whose state is not
+        the kernel's current one is relaunched by that state on the capture
+        stream (no marshalled launch, the packed C-API entry), and the graph
+        replays it."""
+        add = _make_add_dynamic()
+        cute_kernel = self._kernel_with_states(add, (256, 384))
+        x, y = _fresh_pair(256)
+        torch.testing.assert_close(add(x, y), x + y)
+        table = cute_kernel._helion_cute_fastpaths  # type: ignore[attr-defined]
+        (other,) = [state for state in table.states if _shape_of(state) == (384,)]
+        self.assertIsNot(cute_kernel._helion_cute_fastpath, other)  # type: ignore[attr-defined]
+        static_x, static_y = _fresh_pair(384)
+        graph = torch.cuda.CUDAGraph()
+        with (
+            patch.object(
+                other.executor,
+                "run_compiled_program",
+                side_effect=AssertionError("packed relaunch fell back"),
+            ),
+            patch.object(
+                cute_launcher,
+                "_launch_cute_marshalled",
+                side_effect=AssertionError("relaunch fell back to the marshalled path"),
+            ),
+            torch.cuda.graph(graph),
+        ):
+            static_out = add(static_x, static_y)
+        self.assertIs(cute_kernel._helion_cute_fastpath, other)  # type: ignore[attr-defined]
+        static_x.copy_(torch.randn(384, device=DEVICE))
+        static_y.copy_(torch.randn(384, device=DEVICE))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(static_out, static_x + static_y)
+
+    def test_a_shape_relaunched_with_the_same_tensors_builds_its_state(self) -> None:
+        """A launch that repeats the last marshalled one, pointers included,
+        is served by the last-launch cache; it counts toward its metadata's
+        state for ``REPEAT_LAUNCH``, the first launch of the shape for
+        ``FULL_LAUNCH``, so the kernel builds the shape's state on the launch
+        that brings the weight to ``BUILD_AFTER`` (``BUILD_AFTER_JIT`` set to
+        that too: the shape's wrapper is its own, whose twin the build
+        JITs)."""
+        add_into = _make_add_into()
+        first = (*_fresh_pair(256), torch.empty(256, device=DEVICE))
+        add_into(*first)
+        cute_kernel = _cute_kernel(add_into.bind(first))
+        launch_caches.drop_relaunch_state(cute_kernel)
+        add_into(*first)
+        table = cute_kernel._helion_cute_fastpaths  # type: ignore[attr-defined]
+        self.assertEqual(len(table.states), 1)
+        second = (*_fresh_pair(384), torch.empty(384, device=DEVICE))
+        after = FastRelaunchTable.BUILD_AFTER
+        repeats = -(
+            -(after - FastRelaunchTable.FULL_LAUNCH) // FastRelaunchTable.REPEAT_LAUNCH
+        )
+        with patch.object(FastRelaunchTable, "BUILD_AFTER_JIT", after):
+            for launches in range(1, repeats + 2):
+                add_into(*second)
+                self.assertEqual(
+                    len(table.states), 1 if launches <= repeats else 2, launches
+                )
+        self.assertEqual(sorted(map(_shape_of, table.states)), [(256,), (384,)])
+        with patch.object(
+            cute_launcher,
+            "_launch_cute_marshalled",
+            side_effect=AssertionError("relaunch fell back to the marshalled path"),
+        ):
+            for args in (second, first, second):
+                args[2].zero_()
+                add_into(*args)
+                torch.testing.assert_close(args[2], args[0] + args[1])
+
+    def test_an_under_aligned_first_state_adopts_aligned_launches(self) -> None:
+        """A kernel whose first state is compiled for views at a 4-byte
+        offset, launched on aligned tensors of the shape: no wrapper of the
+        kernel is compiled for the aligned pointers, so the first state
+        adopts their launches, and no wrapper is compiled, no state built
+        and no launch marshalled for them.  Once the aligned wrapper is
+        loaded with its C-API function, a first state adopts nothing: the
+        aligned launches count toward a state of their own, built on the
+        ``BUILD_AFTER``-th of them (a lenient launch weighs
+        ``REPEAT_LAUNCH``, and the one at the threshold is marshalled)."""
+        add_into = _make_add_into()
+
+        def views(offset: int) -> tuple[torch.Tensor, ...]:
+            return tuple(
+                torch.randn(256 + 4, device=DEVICE)[offset : offset + 256]
+                for _ in range(3)
+            )
+
+        odd, aligned = views(1), views(0)
+        add_into(*odd)
+        cute_kernel = _cute_kernel(add_into.bind(odd))
+        launchers = cute_kernel._helion_cute_compiled_launchers  # type: ignore[attr-defined]
+        for _ in range(2):
+            launch_caches.drop_relaunch_state(cute_kernel)
+            add_into(*odd)
+            first = cute_kernel._helion_cute_fastpath  # type: ignore[attr-defined]
+            self.assertEqual(first.pointer_masks, (7, 7, 7))
+            table = cute_kernel._helion_cute_fastpaths  # type: ignore[attr-defined]
+            loaded = dict(launchers)
+            ready = first.wrapper_ready((16, 16, 16))
+            with patch.object(
+                cute_launcher,
+                "_launch_cute_marshalled",
+                side_effect=AssertionError("an adopted launch was marshalled"),
+            ):
+                for _ in range(1 if ready else FastRelaunchTable.BUILD_AFTER + 2):
+                    aligned[2].zero_()
+                    add_into(*aligned)
+                    torch.testing.assert_close(aligned[2], aligned[0] + aligned[1])
+            self.assertEqual(dict(launchers), loaded)
+            if not ready:
+                self.assertIs(cute_kernel._helion_cute_fastpath, first)  # type: ignore[attr-defined]
+                self.assertEqual(first.adopted, {(16, 16, 16)})
+                self.assertEqual(table.states, (first,))
+                # Load the aligned wrapper, a fresh compile, with its C-API
+                # function: a first aligned launch builds its state at once,
+                # which JITs the twin.
+                launch_caches.drop_relaunch_state(cute_kernel)
+                with (
+                    tempfile.TemporaryDirectory() as cache_dir,
+                    patch.dict(os.environ, {"CUTE_DSL_CACHE_DIR": cache_dir}),
+                ):
+                    add_into(*aligned)
+                (new,) = [launchers[key] for key in set(launchers) - set(loaded)]
+                self.assertTrue(first.wrapper_ready((16, 16, 16)))
+                # Neither without its twin nor unloaded.
+                for name in ("_capi_compiled", "_compiled"):
+                    kept = getattr(new, name)
+                    setattr(new, name, None)
+                    try:
+                        self.assertFalse(first.wrapper_ready((16, 16, 16)), name)
+                    finally:
+                        setattr(new, name, kept)
+                continue
+            self.assertFalse(first.adopted)
+            for launches in range(2, FastRelaunchTable.BUILD_AFTER + 2):
+                add_into(*aligned)
+                self.assertEqual(
+                    len(table.states),
+                    1 if launches < FastRelaunchTable.BUILD_AFTER else 2,
+                    launches,
+                )
+            current = cute_kernel._helion_cute_fastpath  # type: ignore[attr-defined]
+            self.assertEqual(current.pointer_masks, (15, 15, 15))
+            self.assertEqual(dict(launchers), loaded)
+        self.assertTrue(ready)
+
+    def test_threads_alternating_shapes_share_the_table(self) -> None:
+        """Two threads launching one kernel at two shapes in opposite order
+        promote states under each other; every launch is relaunched by the
+        state of its own shape and computes its own sum."""
+        add = _make_add_dynamic()
+        cute_kernel = self._kernel_with_states(add, (256, 384))
+        errors: list[BaseException] = []
+
+        def work(shapes: tuple[int, int]) -> None:
+            try:
+                for step in range(64):
+                    x, y = _fresh_pair(shapes[step % 2])
+                    torch.testing.assert_close(add(x, y), x + y)
+            except BaseException as error:
+                errors.append(error)
+
+        with patch.object(
+            cute_launcher,
+            "_launch_cute_marshalled",
+            side_effect=AssertionError("relaunch fell back to the marshalled path"),
+        ):
+            threads = [
+                threading.Thread(target=work, args=(order,))
+                for order in ((256, 384), (384, 256))
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(cute_kernel._helion_cute_fastpaths.states), 2)  # type: ignore[attr-defined]
 
 
 if __name__ == "__main__":

@@ -392,7 +392,9 @@ def _mock_cuda_driver(monkeypatch: pytest.MonkeyPatch) -> None:
         (0x1000, 0x2000, True),
         (0x1000, 0x2002, False),
         (0x1002, 0x2006, True),
-        (0x1002, 0x2000, True),
+        # A 16-byte pointer is the 16-byte wrapper's, which the marshalled
+        # path launches it through.
+        (0x1002, 0x2000, False),
     ],
 )
 def test_fast_relaunch_respects_compiled_alignment_before_patching(
@@ -1097,15 +1099,16 @@ def _hand_built_fastpath(
     """The relaunch state of the launch ``(a, 3, b, 0.0)`` over real CPU
     tensors, which the C++ guard takes: ``a`` of 64 FP32 elements at a
     16-byte boundary, behind a by-reference cell, and ``b`` of 8 int64
-    elements in a by-value slot beside the stream's."""
+    elements 8 bytes past one (compiled for an 8-byte alignment), in a
+    by-value slot beside the stream's."""
     pytest.importorskip("torch._C._dynamo.guards")
     _mock_cuda_driver(monkeypatch)
     a = torch.empty(64)
-    b = torch.empty(8, dtype=torch.int64)
+    b = torch.empty(9, dtype=torch.int64)[1:]
     args = (a, 3, b, 0.0)
     tensor_guards = (
         (0, "cpu", None, a.dtype, (64,), (1,), 16),
-        (2, "cpu", None, b.dtype, (8,), (1,), 1),
+        (2, "cpu", None, b.dtype, (8,), (1,), 8),
     )
     cell = ctypes.c_uint64(0)
     result = ctypes.c_int32(0)
@@ -1158,7 +1161,7 @@ def _fresh_launch(
     return (
         torch.empty(64) if a is None else a,
         scalar,
-        torch.empty(8, dtype=torch.int64) if b is None else b,
+        torch.empty(9, dtype=torch.int64)[1:] if b is None else b,
         zero,
     )
 
@@ -1176,13 +1179,16 @@ def test_a_packed_relaunch_is_written_out_as_straight_line_code(
     args = _fresh_launch()
     assert fastpath.launch(args) == (True, 0)
     assert entry.calls == [(args[0].data_ptr(), args[2].data_ptr(), 0xD00)]
-    # The compiled alignment of ``a`` (16 bytes) is tested on its pointer;
-    # ``b`` has none to keep.
+    # The compiled alignments are tested exactly on the pointers: ``a``
+    # (16 bytes) takes no other, and ``b`` (8 bytes) only a pointer whose
+    # lowest set bit is the eighth: an aligned one is another wrapper's.
     entry.calls.clear()
     assert fastpath.launch(_fresh_launch(a=torch.empty(65)[1:])) == (False, None)
-    odd = torch.empty(9, dtype=torch.int64)[1:]
-    assert fastpath.launch(_fresh_launch(b=odd)) == (True, 0)
-    assert [call[1] for call in entry.calls] == [odd.data_ptr()]
+    aligned = torch.empty(8, dtype=torch.int64)
+    assert fastpath.launch(_fresh_launch(b=aligned)) == (False, None)
+    offset = torch.empty(9, dtype=torch.int64)[1:]
+    assert fastpath.launch(_fresh_launch(b=offset)) == (True, 0)
+    assert [call[1] for call in entry.calls] == [offset.data_ptr()]
     # A scalar of another value, of another type, or a zero of the other
     # sign: the general method's normalizing guard declines each.
     entry.calls.clear()
@@ -1270,11 +1276,11 @@ def test_the_straight_line_relaunch_answers_as_the_general_method(
         return _relaunch_outcome(entry, launch, args)
 
     a = torch.empty(64)
-    b = torch.empty(8, dtype=torch.int64)
+    b = torch.empty(9, dtype=torch.int64)[1:]
     launches = [
         (a, 3, b, 0.0),
         (torch.empty(65)[1:], 3, b, 0.0),
-        (a, 3, torch.empty(9, dtype=torch.int64)[1:], 0.0),
+        (a, 3, torch.empty(8, dtype=torch.int64), 0.0),
         (a, 4, b, 0.0),
         (a, True, b, 0.0),
         (a, 3, b, -0.0),
