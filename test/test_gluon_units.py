@@ -3299,7 +3299,7 @@ class TestRowGathers(TestCase):
             "tl.store(e + x, y)\n"
             "p = n\n"
         )
-        gluon_pipeline._deferred_waits(module.body, {"d": 0, "e": 1, "o": 2})
+        gluon_pipeline.sink_waits(module.body, {"d": 0, "e": 1, "o": 2})
         self.assertEqual(
             ast.unparse(module).splitlines(),
             [
@@ -3323,6 +3323,127 @@ class TestRowGathers(TestCase):
                 "p = n",
             ],
         )
+
+    def test_takes_wait_past_work_that_waits_for_nothing(self) -> None:
+        """An accumulator ring's take (a blocking wait, with its count's step)
+        moves past the statements after it that wait for nothing (pure values,
+        plain loads, on-chip writes) to the first that reads its result or the
+        ring's names (another take of the ring: takes keep their order) or
+        might wait (a volatile load, a global store).  Only waits their
+        emitters recorded move (``gluon_ops.WaitRecord``)."""
+        take = "_helion_gluon.acc_take(acc{}, full{}, empty{}, t{})"
+        a, b = take.format(*"0000"), take.format(*"1111")
+        module = ast.parse(
+            f"s = {a}\n"
+            "t0 = t0 + 1\n"
+            "x = tl.load(p + i)\n"
+            "y = x * 2\n"
+            "_helion_gluon.acc_put(c, y)\n"
+            "z = s + y\n"
+            "for j in tl.range(4):\n"
+            f"    u = {b}\n"
+            "    t1 = t1 + 1\n"
+            "    v = tl.load(p + j, volatile=True)\n"
+            "    w = u + v\n"
+            f"    r = {a}\n"
+            "    t0 = t0 + 1\n"
+            "    q = j + 1\n"
+            f"    h = {a}\n"
+            "    t0 = t0 + 1\n"
+            "    k = q * 3\n"
+            "    tl.store(o + j, r + h + k)\n"
+        )
+        for call in ast.walk(module):
+            if isinstance(call, ast.Call) and ast.unparse(call.func).endswith("take"):
+                call._plan = gluon_ops.WaitRecord(blocking=True, counter=3)  # pyrefly: ignore [missing-attribute]
+        gluon_pipeline.sink_waits(module.body, {})
+        self.assertEqual(
+            ast.unparse(module).splitlines(),
+            [
+                "x = tl.load(p + i)",
+                "y = x * 2",
+                "_helion_gluon.acc_put(c, y)",
+                f"s = {a}",
+                "t0 = t0 + 1",
+                "z = s + y",
+                "for j in tl.range(4):",
+                f"    u = {b}",
+                "    t1 = t1 + 1",
+                "    v = tl.load(p + j, volatile=True)",
+                "    w = u + v",
+                "    q = j + 1",
+                "    k = q * 3",
+                f"    r = {a}",
+                "    t0 = t0 + 1",
+                f"    h = {a}",
+                "    t0 = t0 + 1",
+                "    tl.store(o + j, r + h + k)",
+            ],
+        )
+
+    @skipIfRefEager("checks generated code")
+    def test_profiled_takes_wait_where_served_ones_do(self) -> None:
+        """Timeline stamps stop no wait, and a take moves with its stamp
+        (megakernel_timeline_steps): the profiled body's served statements
+        are the unprofiled body's, the take past the bias computed after its
+        loop."""
+        x = torch.empty([512, 256], dtype=torch.bfloat16)
+        w = torch.empty([256, 256], dtype=torch.bfloat16)
+        b = torch.empty([256], dtype=torch.float32)
+        codes = []
+        for steps in (0, 4):
+            kernel = helion.kernel(
+                _scale_then_mm_bias.fn,
+                static_shapes=True,
+                backend="gluon",
+                megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                megakernel_timeline_steps=steps,
+            )
+            with gluon_cpu_codegen():
+                bound = kernel.bind((x, w, b))
+                slots = len(bound.config_spec.range_warp_specialize)
+                config = {
+                    **_RING,
+                    "block_sizes": [32, 128, 128, 64],
+                    "range_warp_specializes": [None] * (slots - 1) + [True],
+                    "cross_loop_pipeline": "dynamic",
+                }
+                codes.append(bound.to_triton_code(helion.Config(**config)))
+
+        def served(text: str) -> list[str]:
+            return [
+                line
+                for line in text.splitlines()
+                if "timeline" not in line and not line.lstrip().startswith("#")
+            ]
+
+        off, on = codes
+        self.assertIn("acc_take(", off)
+        self.assertNotEqual(on, off)
+        self.assertEqual(served(on), served(off))
+        take = next(i for i, line in enumerate(served(off)) if "acc_take(" in line)
+        self.assertIn("tl.load(b + ", "\n".join(served(off)[take - 4 : take]))
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _scale_then_mm_bias(
+    x: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """A root, then a dot whose result its body takes after computing a bias
+    (a megakernel: profiled with stamps)."""
+    m, k = x.size()
+    _, n = w.size()
+    xs = torch.empty_like(x)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(m):
+        xs[tile, :] = x[tile, :] * 2
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(xs[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        bias = b[tile_n] * 3.0
+        out[tile_m, tile_n] = acc + bias[None, :]
+    return out
 
 
 class TestPipelinedLoads(TestCase):

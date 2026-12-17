@@ -453,7 +453,7 @@ def _copied(smem, TRANSPOSED: gl.constexpr):  # pyrefly: ignore [bad-function-de
 @gluon.jit
 def copy_wait(copy, TRANSPOSED: gl.constexpr = None):  # pyrefly: ignore [bad-function-definition]
     """A deferred TMA copy's value (``_copied``) once it lands
-    (``gluon_pipeline._deferred_waits``)."""
+    (``gluon_pipeline.sink_waits``)."""
     smem, bar = copy
     mbarrier.wait(bar, phase=0)
     mbarrier.invalidate(bar)
@@ -1810,6 +1810,44 @@ class SharedValue:
 
 
 @dataclasses.dataclass(frozen=True)
+class WaitRecord:
+    """A wait for an asynchronous result, as its emitter states it, on the
+    waiting call (``ExtendedAST._plan``): ``gluon_pipeline.sink_waits`` moves
+    its statement down its block to the first statement that reads the
+    statement's result or the call's arguments, might write ``copied`` (a
+    copy's source: kernel arguments), or (``blocking``: it frees what they wait
+    for) might wait.  The step of argument ``counter`` (the next statement)
+    moves with it."""
+
+    blocking: bool = False
+    counter: int | None = None
+    copied: frozenset[int] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Stamp:
+    """A timeline stamp's statement (``ExtendedAST._plan``): it stamps the
+    statement right after it (``before``) or right before it.  No stamp stops
+    a wait, and a wait moves with the stamps after it
+    (``gluon_pipeline.sink_waits``): a profiled kernel runs the served order."""
+
+    before: bool
+
+
+def waiting(call: str, record: WaitRecord | None) -> ast.AST:
+    """Call ``call``, a wait ``record`` states (``WaitRecord``)."""
+    node = expr_from_string(call)
+    node._plan = record  # pyrefly: ignore [missing-attribute]
+    return node
+
+
+def wait_record(node: ast.AST) -> WaitRecord | None:
+    """The wait a call's emitter recorded on it (``WaitRecord``)."""
+    plan = getattr(node, "_plan", None)
+    return plan if isinstance(plan, WaitRecord) else None
+
+
+@dataclasses.dataclass(frozen=True)
 class TensorMemoryValue:
     """A tcgen05 dot's result left in its tensor memory ``tm`` for the dot that
     accumulates onto it (``chained``), read by nothing else."""
@@ -2328,6 +2366,7 @@ def codegen_tmem_dot(
     read = not in_place and not chained(device_function, node)
     barrier = device_function.new_var("tmem_done")
     prefix: list[str] = []
+    suffix: list[str | ast.stmt]
     # A dot in a loop issues asynchronously, on its own barrier ``own``: a
     # statement reading its result waits for it (a loop-resident accumulator's
     # commits once after the loop), and a restaged operand lives until then:
@@ -2414,9 +2453,13 @@ def codegen_tmem_dot(
             f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {tile})",
             f"{fresh} = 1",
         ]
+        take = waiting(
+            f"{ALIAS}.acc_take({buffers}, {full_barriers}, {empty}, {tile})",
+            WaitRecord(blocking=True, counter=3),
+        )
         suffix = [
             f"{ALIAS}.acc_commit({full_barriers}, {tile})",
-            f"{name} = {view(f'{ALIAS}.acc_take({buffers}, {full_barriers}, {empty}, {tile})', 1)}",
+            statement_from_string(f"{name} = {view('{take}', 1)}", take=take),
             f"{tile} = {tile} + 1",
         ]
     elif in_place:
@@ -2442,9 +2485,10 @@ def codegen_tmem_dot(
         )
         suffix = [f"{ALIAS}.acc_free({barrier})"]
         sync = not lazy
+    after = [s if isinstance(s, ast.stmt) else statement_from_string(s) for s in suffix]
     if loops:
         loops[-1].outer_prefix.extend(map(statement_from_string, prefix))
-        loops[-1].outer_suffix.extend(map(statement_from_string, suffix))
+        loops[-1].outer_suffix.extend(after)
     else:
         for statement in prefix:
             cg.add_statement(statement_from_string(statement))
@@ -2496,14 +2540,20 @@ def codegen_tmem_dot(
     # (An asynchronous MMA's result: once it completes.)
     wait = f", {own[0]}, {own[1]}" if lazy and read else ""
     wait += f", {tmem_ops}" if tmem_ops else ""
-    result = view(f"{ALIAS}.acc_get({tm}{wait})", 1)
+    get = f"{ALIAS}.acc_get({tm}{wait})"
+    result = view("{get}", 1)
     if (dtype := node.meta["val"].dtype) != torch.float32:
         result = f"{result}.to({CompileEnvironment.current().backend.dtype_str(dtype)})"
     if read:
-        cg.add_statement(statement_from_string(f"{name} = {result}"))
+        cg.add_statement(
+            statement_from_string(
+                f"{name} = {result}",
+                get=waiting(get, WaitRecord() if wait else None),
+            )
+        )
     if not loops:
-        for statement in suffix:
-            cg.add_statement(statement_from_string(statement))
+        for statement in after:
+            cg.add_statement(statement)
     return create(ast.Name, id=name, ctx=ast.Load()) if read else TensorMemoryValue(tm)
 
 
