@@ -634,9 +634,9 @@ def _load_args(load: ast.Call) -> list[ast.expr]:
     return [given.get(name, ast.Constant(None)) for name in names]
 
 
-def _plan(load: ast.AST) -> tuple[bool | None] | None:
+def _plan(load: ast.AST) -> gluon_ops.LoadPlan | None:
     """A load's ``gluon_ops.dot_input`` (``plan_load`` put it on the load's code)."""
-    return cast("tuple[bool | None] | None", getattr(load, "_plan", None))
+    return cast("gluon_ops.LoadPlan | None", getattr(load, "_plan", None))
 
 
 def _slot_dots(body: list[ast.stmt], names: Collection[str]) -> list[ast.Call]:

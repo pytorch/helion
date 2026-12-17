@@ -38,6 +38,7 @@ from helion._testing.distributed_kernels import remote_views
 from helion._testing.distributed_kernels import scatter_ring_kernel
 from helion._testing.distributed_kernels import tagged_ring_exchange_kernel
 from helion._testing.gluon_kernels import chained_state
+from helion._testing.gluon_kernels import chunked_gathered_attention
 from helion._testing.gluon_kernels import crossed_parts
 from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import dot_mm
@@ -51,6 +52,7 @@ from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
 from helion._testing.gluon_kernels import nvfp4_mm
+from helion._testing.gluon_kernels import paged_logits
 from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import running_max_dots
 from helion._testing.gluon_kernels import scale_then_chunked_wx
@@ -3447,6 +3449,159 @@ class TestRowGathers(TestCase):
                 self.assertNotIn("gather_tensor_descriptor", code)
                 self.assertIn(reason, "\n".join(logs.output))
 
+    @staticmethod
+    def _ring_code(
+        kernel: object,
+        args: tuple[object, ...],
+        stages: int,
+        query: str,
+        specialize: bool | None = True,
+    ) -> dict[str, str]:
+        """``kernel``'s code under the ring (its ``cache`` loads tensor
+        descriptors, its ``q`` loads ``query``, its loop warp-specialized by
+        ``specialize``), by function: the body, the producer, the host
+        (``""``)."""
+        bound = cast("helion.Kernel", kernel).bind(args)
+        indexing = {"cache": "tensor_descriptor", "q": query}
+        config = helion.Config(
+            **{
+                **_RING,
+                "block_sizes": [],
+                "num_warps": 4,
+                "num_stages": stages,
+                "range_warp_specializes": [specialize],
+                "indexing": [
+                    indexing.get(f.tensor_name, "pointer")
+                    for f in bound.config_spec.memory_op_facts
+                ],
+            }
+        )
+        code = bound.to_triton_code(config)
+        parts = re.split(r"\ndef _helion_\w+?_(body|producer0)\(", code)
+        functions = {"": parts[0]}
+        for name, text in zip(parts[1::2], parts[2::2], strict=True):
+            functions[name], _, rest = text.partition("\n@")
+            functions[""] += rest
+        return functions
+
+    @skipIfRefEager("generates code")
+    def test_rows_of_a_loaded_index_are_ring_loads(self) -> None:
+        """Under the ring a row gather whose rows a loaded index names is a ring
+        load: the producer loads the index itself and gathers into the step's
+        slot (``GATHER``) of a gather lane.  With the queries ring loads too,
+        the keys' two MMAs share one put of them (the scores dot ``KEEP``s the
+        slot, the P V dot frees it by the step it took); a query staged from
+        registers leaves the chained scores dot waiting for its MMA, so each
+        reader takes a slot of its own (the keys put twice).  The producer
+        loads the next task's index row at the top of each task (the first
+        ahead of its loop, masked past the loop's end) and takes the one it
+        loaded a task earlier."""
+        args = (
+            torch.empty([4096, 192], dtype=torch.bfloat16),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 192], dtype=torch.bfloat16),
+        )
+        for query, puts, gathers in (("tensor_descriptor", 4, 2), ("pointer", 3, 3)):
+            with self.subTest(query=query), gluon_cpu_codegen():
+                code = self._ring_code(gathered_attention, args, 3, query)
+                producer = code["producer0"]
+                # (Only the loaded row is carried: the first task's copy of its
+                # address names its own temporaries.)
+                head, loop = producer.split("for virtual_pid in ")
+                self.assertIn(
+                    "picked_ahead0 = tl.load(rows + (offset_0_first0 * 128 + "
+                    "(0 + indices_1_first0) * 1), virtual_pid_first0 < end_pid)",
+                    head,
+                )
+                self.assertIn(
+                    "picked_ahead0 = tl.load(rows + (offset_0_ahead0 * 128 + "
+                    "(0 + indices_1_ahead0) * 1), virtual_pid_ahead0 < end_pid)",
+                    loop,
+                )
+                self.assertNotIn("_ahead0 =", head.replace("picked_ahead0 =", ""))
+                self.assertIn("virtual_pid_ahead0 = virtual_pid + 1\n", loop)
+                self.assertLess(
+                    loop.index("picked_taken0 = picked_ahead0"),
+                    loop.index("picked_ahead0 = tl.load("),
+                )
+                self.assertIn("picked = picked_taken0\n", loop)
+                self.assertEqual(producer.count("_helion_ring.ring_put("), puts)
+                self.assertEqual(producer.count("GATHER=True)"), gathers)
+                self.assertIn("gather_buffer(cache_ring_desc_gather, 128, ", code[""])
+                self.assertIn("gather_view(_helion_ring_buf0, ", code[""])
+                self.assertIn("gather_rows=128)", code[""])
+                shared = query == "tensor_descriptor"
+                self.assertEqual(code["body"].count("KEEP=True"), shared)
+                self.assertEqual(
+                    bool(re.search(r"tmem_dot\([^\n]*, ring_taken, ", code["body"])),
+                    shared,
+                )
+
+    @skipIfRefEager("generates code")
+    def test_task_dots_on_ring_slots_issue_asynchronously(self) -> None:
+        """A sparse MLA split's chunks (``chunked_gathered_attention``), its dots
+        at the task's statements: each issues asynchronously, the scores chain
+        waited for once (its last dot's barrier, the others none) before the
+        softmax reads it, the four P V products back to back, each read
+        waiting where it is stored and then freeing its barrier.  At depth 5
+        each chunk is put once, its scores dot keeping the slot and its P V dot
+        freeing it; at depth 4 its four later steps would open under the first
+        chunk's slot, more than the ring's other slots: a slot a reader."""
+        args = (
+            torch.empty([4096, 576], dtype=torch.float8_e4m3fn),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 576], dtype=torch.float8_e4m3fn),
+        )
+        sync = gluon_ops.tmem_dot.arg_names.index("SYNC")  # pyrefly: ignore [missing-attribute]
+        for stages, puts, keeps in ((5, 10, 4), (6, 10, 4), (4, 14, 0)):
+            with self.subTest(num_stages=stages), gluon_cpu_codegen():
+                code = self._ring_code(
+                    chunked_gathered_attention, args, stages, "tensor_descriptor"
+                )
+                body = code["body"]
+                self.assertEqual(code["producer0"].count("ring_put("), puts)
+                self.assertEqual(body.count("KEEP=True"), keeps)
+                lines = body.splitlines()
+                dots = [i for i, line in enumerate(lines) if ".tmem_dot(" in line]
+                reads = [i for i, line in enumerate(lines) if ".acc_get(" in line]
+                self.assertEqual((len(dots), len(reads)), (9, 5))
+                for i in dots:
+                    call = ast.parse(lines[i].strip()).body[0]
+                    call = getattr(call, "value", call)
+                    call = getattr(call, "value", call)
+                    assert isinstance(call, ast.Call)
+                    self.assertEqual(ast.unparse(call.args[sync]), "False")
+                # The chain's one wait, after its five dots; the P V reads after
+                # all four P V dots.
+                self.assertLess(dots[4], reads[0])
+                self.assertLess(reads[0], dots[5])
+                self.assertLess(dots[8], reads[1])
+                # Each read frees its barrier itself (``FREE``), wherever it
+                # waits.
+                for i in reads:
+                    self.assertIn(", FREE=True)", lines[i])
+                self.assertNotIn(".acc_free(", body)
+                self.assertEqual(body.count("mma_barrier()"), 1)
+
+    @skipIfRefEager("generates code")
+    def test_rows_outside_a_warp_specialized_loop_stay_body_gathers(self) -> None:
+        """A row gather in a loop its config does not warp-specialize stays the
+        body's TMA gather (no producer issues for its root, as
+        ``ring_config_fields``' gathers ask); the queries' boxes still ride the
+        ring."""
+        args = (
+            torch.empty([4096, 192], dtype=torch.bfloat16),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 192], dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            code = self._ring_code(
+                gathered_attention, args, 3, "tensor_descriptor", specialize=None
+            )
+        self.assertNotIn("GATHER=True", "".join(code.values()))
+        self.assertEqual(code["body"].count("tl.gather_tensor_descriptor("), 2)
+        self.assertEqual(code["producer0"].count("ring_put("), 2)
+
     def test_copies_wait_before_their_first_read(self) -> None:
         """A TMA copy issues where it stands and waits before the first statement
         of its block reading it (another copy's wait reads none: both land
@@ -3977,7 +4132,8 @@ class TestMmaLoop(TestCase):
         acquire the MMA side keeps only for a slot it names (dead-assignment
         elimination drops the rest): a dot reading a slot by any other name
         would run ahead of its TMA.  Plain and packed slots (flash attention,
-        two page boxes a slot), a slot two dots read (F28), and the held and carried operands beside them."""
+        two page boxes a slot), a slot two dots read (F28), a row-gathered
+        slot (F34), and the held and carried operands beside them."""
 
         def waits(code: str) -> int:
             (mma,) = [
@@ -4040,6 +4196,15 @@ class TestMmaLoop(TestCase):
         bounds = torch.empty([2], dtype=torch.int32)
         keys = torch.empty([4, 6, 128, 64], dtype=torch.bfloat16)
         queries = torch.empty([4, 64, 64], dtype=torch.bfloat16)
+        cache = torch.empty([64 * 16, 128], dtype=torch.bfloat16)
+        table = torch.empty([40, 16], dtype=torch.int32)
+        heads = torch.empty([40, 16, 128], dtype=torch.bfloat16)
+        with gluon_cpu_codegen():
+            facts = paged_logits.bind((cache, table, heads)).config_spec
+        indexing = [
+            "pointer" if f.tensor_name == "pages" else "tensor_descriptor"
+            for f in facts.memory_op_facts
+        ]
         for kernel, args, config, needle in (
             (paired_attention, (q, pages, pages), {"block_sizes": []}, "hold_wait("),
             (
@@ -4056,6 +4221,16 @@ class TestMmaLoop(TestCase):
                 (keys, queries, queries),
                 {"block_sizes": []},
                 "KEEP=True",
+            ),
+            (
+                paged_logits,
+                (cache, table, heads),
+                {
+                    "block_sizes": [],
+                    "range_warp_specializes": [True],
+                    "indexing": indexing,
+                },
+                "GATHER=True",
             ),
         ):
             with self.subTest(kernel=kernel.name):

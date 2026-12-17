@@ -763,6 +763,66 @@ def gathered_attention(
     backend="gluon",
     ignore_warnings=[helion.exc.FastMathUnused],
 )
+def chunked_gathered_attention(
+    cache: torch.Tensor, rows: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """``gathered_attention`` of 512 latent columns in 128-column chunks (a
+    sparse MLA split's): from one index load (a dead pick, negative, reading
+    row 0), a gather of each chunk and one of the 64 rope columns, the scores
+    chained over all five, then each chunk's transpose times the
+    probabilities (``out[block, chunk]``), the four issued before any is
+    stored: each chunk read by two MMAs, the softmax between them."""
+    blocks = rows.size(0)
+    out = torch.empty([blocks, 4, 128, q.size(1)], dtype=torch.float32, device=q.device)
+    for tile_b in hl.tile(blocks, block_size=1):
+        block = tile_b.begin
+        picked = rows[block, :]
+        safe = torch.where(picked >= 0, picked, 0)
+        keys = [cache[safe, :128], cache[safe, 128:256]]
+        keys += [cache[safe, 256:384], cache[safe, 384:512]]
+        queries = [q[block, :, :128], q[block, :, 128:256]]
+        queries += [q[block, :, 256:384], q[block, :, 384:512]]
+        scores = hl.dot(keys[0], queries[0].T, out_dtype=torch.float32)
+        for c in hl.static_range(1, 4):
+            scores = hl.dot(keys[c], queries[c].T, acc=scores, out_dtype=torch.float32)
+        rope = cache[safe, 512:]
+        scores = hl.dot(rope, q[block, :, 512:].T, acc=scores, out_dtype=torch.float32)
+        prob = torch.exp2(scores - torch.amax(scores, dim=0)[None, :]).to(cache.dtype)
+        outs = [
+            hl.dot(keys[c].T, prob, out_dtype=torch.float32) for c in hl.static_range(4)
+        ]
+        for c in hl.static_range(4):
+            out[block, c, :, :] = outs[c]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def paged_logits(
+    cache: torch.Tensor, pages: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """Each request's key logits (a paged indexer's): 128 cache rows a step,
+    16 a page, ``cache[pages[request, row // 16] * 16 + row % 16]`` (rows
+    from a page table load through pure ops)."""
+    requests, count = pages.size()
+    out = torch.empty(
+        [requests, count * 16, q.size(1)], dtype=torch.float32, device=q.device
+    )
+    for tile_r in hl.tile(requests, block_size=1):
+        request = tile_r.begin
+        for tile_t in hl.tile(count * 16, block_size=128):
+            t = tile_t.index
+            keys = cache[pages[request, t // 16] * 16 + t % 16, :]
+            out[request, tile_t, :] = hl.dot(
+                keys, q[request, :, :].T, out_dtype=torch.float32
+            )
+    return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
 def row_keys_attention(cache: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     """Attention a query row a step over its own 128 key rows (``cache``:
     [rows * 128, d]), read by one MMA as they are and by another transposed
