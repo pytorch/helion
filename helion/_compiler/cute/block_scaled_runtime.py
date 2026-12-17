@@ -3130,12 +3130,19 @@ class Sm100BlockScaledGemm:
             defer_sync=True,
         )
         pipeline.pipeline_init_arrive(cluster_shape_mn=cluster, is_relaxed=True)
+        # Every warp but the producer (warp 5) meets on the allocation: the
+        # producer needs no tensor memory, and its first loads are the
+        # longest wait of a tile whose operands L2 does not hold.
         allocator = utils.TmemAllocator(
             barrier_for_retrieve=pipeline.NamedBarrier(
-                barrier_id=1, num_threads=self.threads
+                barrier_id=1, num_threads=self.threads - 32
             ),
             is_two_cta=self.cluster_m == 2,
         )
+        # The barriers are visible to the block (and to its pair) from here
+        # on, before tensor memory is asked for: the producer issues its
+        # first stages while the allocation is in flight.
+        pipeline.pipeline_init_wait(cluster_shape_mn=cluster)
         c_layout = mma.make_fragment_C(mma.partition_shape_C((self.bm, self.bn))).layout
         sa_layout = blockscaled_layout.make_tmem_layout_sfa(
             mma,
@@ -3160,8 +3167,15 @@ class Sm100BlockScaledGemm:
         columns = max(32, 1 << (c_columns + total_sf_columns - 1).bit_length())
         assert columns <= 512
         allocator.allocate(columns)
-        allocator.wait_for_alloc()
-        tmem = allocator.retrieve_ptr(cutlass.Float32)
+        # The producer neither waits for the allocation nor reads its slot:
+        # the tensors below are built from a null pointer there, and the
+        # producer's role touches none of them.
+        tmem = cute.make_ptr(
+            cutlass.Float32, 0, cute.AddressSpace.tmem, assumed_align=16
+        )
+        if warp != 5:
+            allocator.wait_for_alloc()
+            tmem = allocator.retrieve_ptr(cutlass.Float32)
         acc = cute.make_tensor(tmem, c_layout)
         tsa = cute.make_tensor(
             cute.recast_ptr(tmem + c_columns, dtype=self.scale_dtype), sa_layout
@@ -3187,7 +3201,6 @@ class Sm100BlockScaledGemm:
         assert tcgen05.find_tmem_tensor_col_offset(tsb) == sb_columns, (
             f"SFB columns {tcgen05.find_tmem_tensor_col_offset(tsb)} != {sb_columns}"
         )
-        pipeline.pipeline_init_wait(cluster_shape_mn=cluster)
         if cutlass.const_expr(self.pdl and self.in_place_operands):
             # Let the next grid in the stream launch now so its launch and
             # prologue overlap this kernel's mainloop and tail.  Measured
@@ -3203,13 +3216,15 @@ class Sm100BlockScaledGemm:
             # ``allocator.allocate`` / ``wait_for_alloc`` above: released
             # earlier, a grid N+2 CTA could take the TMEM columns a grid N+1
             # CTA on the same SM has not allocated yet while N+1 waits for
-            # N, and the chain would hang.  The two-kernel form keeps the
-            # implicit release at grid completion: its own chain gains
-            # nothing (the preparation kernel launches without the PDL
-            # attribute, so the stream serializes behind this grid either
-            # way) and a release ahead of foreign dependents is unmeasured
-            # there.
-            cute.arch.griddepcontrol_launch_dependents()
+            # N, and the chain would hang.  The producer warp does not wait
+            # for the allocation, so the release is the other warps'.  The
+            # two-kernel form keeps the implicit release at grid completion:
+            # its own chain gains nothing (the preparation kernel launches
+            # without the PDL attribute, so the stream serializes behind
+            # this grid either way) and a release ahead of foreign
+            # dependents is unmeasured there.
+            if warp != 5:
+                cute.arch.griddepcontrol_launch_dependents()
         if warp == 5:
             # One policy per producer, created outside both tile loops.
             rhs_cache_policy = None
