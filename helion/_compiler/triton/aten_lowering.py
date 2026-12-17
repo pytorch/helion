@@ -10,6 +10,7 @@ imports it at the bottom so registration keeps the same eager timing as before.
 from __future__ import annotations
 
 import ast
+from itertools import starmap
 from operator import getitem
 from typing import TYPE_CHECKING
 from typing import cast
@@ -25,6 +26,7 @@ from ..._compat import is_hip
 from ..._utils import next_power_of_2
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..aten_lowering import AtenLowering
 from ..aten_lowering import _env_arg
 from ..aten_lowering import _node_dtype_kwarg
 from ..aten_lowering import _triton_argreduce
@@ -50,6 +52,7 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_sympy_expr
 from ..device_function import find_block_size_symbols
 from ..matmul_utils import emit_tl_dot_with_padding
+from ..node_masking import cached_masked_value
 from .tracing_ops import _tile_mask_expr
 
 if TYPE_CHECKING:
@@ -121,6 +124,92 @@ def codegen_permute(ctx: LoweringContext, node: Node) -> object:
     return expr_from_string(
         f"tl.permute({{tensor}}, {dims!r})",
         tensor=tensor,
+    )
+
+
+def _cat_masked_value(node: Node) -> float | bool | None:
+    """A cat's masked value: its inputs' where they all have the same."""
+    values = {
+        cached_masked_value(source)
+        for source in node.all_input_nodes
+        if isinstance(source.meta["val"], torch.Tensor)
+    }
+    return values.pop() if len(values) == 1 else None
+
+
+# ``torch.cat`` (``TritonBackend.pre_inductor_lowering``): a dot reading a cat of
+# loaded boxes reads them from one ring slot (``gluon_ring``); elsewhere the cat
+# joins its inputs in registers.
+cat_lowering = AtenLowering(
+    target=torch.ops.aten.cat.default, masked_value_fn=_cat_masked_value
+)
+
+
+@cat_lowering.register_codegen("triton")
+def codegen_cat(ctx: LoweringContext, node: Node) -> object:
+    """A cat of 2^k tensors of one shape: their tl.join tree (input ``i``'s
+    bits on the joined axes, its lowest last), those axes moved ahead of the
+    cat's dim, highest first, and merged into it."""
+    tensors = node.args[0]
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+    assert isinstance(tensors, (list, tuple)) and isinstance(dim, int)
+    output_val = node.meta["val"]
+    assert isinstance(output_val, torch.Tensor)
+    dim %= output_val.ndim
+    sources = [cast("Node", t) for t in tensors]
+    env = CompileEnvironment.current()
+    first = [*sources[0].meta["val"].shape]
+    same = all(
+        len(shape := [*t.meta["val"].shape]) == len(first)
+        and all(starmap(env.known_equal, zip(shape, first, strict=True)))
+        for t in sources
+    )
+    if not same or len(sources).bit_count() != 1:
+        raise exc.BackendUnsupported(
+            "triton",
+            "torch.cat of tensors of different shapes, or of a number of them "
+            "that is not a power of two",
+        )
+    backend = env.backend
+    values = []
+    for source in sources:
+        value = cast("ast.AST", ctx.env[source])
+        if source.meta["val"].dtype != output_val.dtype:
+            value = backend.cast_ast(value, output_val.dtype)
+        values.append(value)
+    if len(values) == 1:
+        return values[0]
+    tile_strategy = ctx.cg.device_function.tile_strategy
+    input_dims = tile_strategy.physical_dims(sources[0].meta["val"].shape)
+    output_dims = tile_strategy.physical_dims(output_val.shape)
+    axis = next((i for i, dims in enumerate(output_dims) if dims == [dim]), None)
+    if axis is None or input_dims.index([dim]) != axis:
+        raise exc.InvalidConfig(
+            "torch.cat requires its dim to be one physical dimension. Disable "
+            "flatten_loops for the affected tile axes."
+        )
+    rank = len(output_dims)
+    levels = 0
+    while len(values) > 1:
+        joined = []
+        for low, high in zip(values[::2], values[1::2], strict=True):
+            var = ctx.cg.device_function.new_var("cat_join")
+            ctx.cg.add_statement(
+                statement_from_string(
+                    f"{var} = tl.join({{low}}, {{high}})", low=low, high=high
+                )
+            )
+            joined.append(expr_from_string(var))
+        values = joined
+        levels += 1
+    order = [
+        *range(axis),
+        *range(rank + levels - 1, rank - 1, -1),
+        *range(axis, rank),
+    ]
+    shape = tile_strategy.shape_str([*output_val.shape])
+    return expr_from_string(
+        f"tl.reshape(tl.permute({{x}}, {order}), {shape})", x=values[0]
     )
 
 

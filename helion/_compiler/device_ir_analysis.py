@@ -321,6 +321,24 @@ def trace_back_to_load(arg: object, load_op: object) -> torch.fx.Node | None:
     return None
 
 
+def operand_loads(arg: object, load_op: object) -> list[torch.fx.Node]:
+    """The loads a matmul operand reads (``trace_back_to_load``): one, or each
+    of a cat's along rows (the stacked boxes of one ring slot)."""
+    load = trace_back_to_load(arg, load_op)
+    if load is not None:
+        return [load]
+    if (
+        isinstance(arg, torch.fx.Node)
+        and arg.target is torch.ops.aten.cat.default
+        and isinstance(arg.args[0], (list, tuple))
+        and (arg.args[1] if len(arg.args) > 1 else 0) == 0
+    ):
+        loads = [trace_back_to_load(part, load_op) for part in arg.args[0]]
+        if all(load is not None for load in loads):
+            return cast("list[torch.fx.Node]", loads)
+    return []
+
+
 def _rank_reduction_scaled_baddbmm_batch_block_id(
     node: torch.fx.Node,
     env: CompileEnvironment,
@@ -1947,8 +1965,7 @@ class DeviceIRAnalysis:
                     (positions[1], "rhs"),
                 ):
                     if arg_index < len(node.args):
-                        load = trace_back_to_load(node.args[arg_index], load_op)
-                        if load is not None:
+                        for load in operand_loads(node.args[arg_index], load_op):
                             operands.setdefault(load, operand)
 
         for graph_id, node, memory_op_index in memory_op_slots(
