@@ -58,6 +58,7 @@ from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
 from .._argument_device import _follows_current_device
 from .._compat import shape_env_size_hint
+from .._compat import supports_torch_compile_fusion
 from .._compat import target_device_capability
 from .._compile_time import measure
 from .._compiler.ast_extension import unparse
@@ -233,6 +234,30 @@ _INT32_INDEX_LIMIT = torch.iinfo(torch.int32).max
 _CUSTOM_KEY_UNSET = object()
 _OPAQUE_BINDING_CACHE_SIZE = 16
 _FRESH_SELECTION_CACHE_SIZE = 16
+# The fast keys a Kernel keeps in its dispatch cache (``Kernel._dispatch_cache``),
+# and the fast-key prefixes whose schemas it memoizes
+# (``Kernel._fast_dispatch_schemas``); past it, one leaves for each one
+# stored (the dispatch cache's only where ``_dispatch_cache_is_bounded``).
+# A call of a shape that no kept key has binds again, and in eager mode
+# finds its binding in ``Kernel._bound_kernels``.
+_DISPATCH_CACHE_SIZE = 1024
+
+
+def _dispatch_cache_is_bounded(backend: str) -> bool:
+    """Whether a Kernel of ``backend`` drops keys from its dispatch cache
+    past ``_DISPATCH_CACHE_SIZE``.  Not where ``torch.compile`` traces its
+    calls inline, on a PyTorch build without Helion's fusion entrypoints
+    and a backend whose launch Dynamo traces (as
+    ``torch_compile_captures_kernel_hop`` decides): under that capture the
+    dispatch cache is a call's only warm path, and a miss takes an isolated
+    bind, which the trace cannot follow, so a shape warmed in eager mode
+    keeps its key there, as it did before the bound."""
+    return (
+        supports_torch_compile_fusion()
+        or not get_backend(backend).dynamo_captures_kernel_launch
+    )
+
+
 # The prepared calls a Kernel keeps (``Kernel._prepared_calls``), how many of
 # the most recently used of them it tries in turn (``Kernel._prepared_front``,
 # as it tried each one it kept when it kept eight), and how many of one size
@@ -2830,11 +2855,19 @@ class Kernel(Generic[_R]):
         # Fast dispatch cache: maps a cheap, fine-grained argument key (exact
         # dtype/shape/stride/device per tensor) directly to a BoundKernel,
         # skipping the full specialization-key machinery on repeat calls.
+        # Where ``_dispatch_cache_is_bounded``, the ``_DISPATCH_CACHE_SIZE``
+        # keys used last stay: a store, or a hit of ``__call__``'s dispatch
+        # path under ``_bind_lock``, moves its key to the end.  Nothing else
+        # moves one: not a call that a prepared call serves, the lock-free
+        # hit of a kernel with ``key=``, or a hit under ``torch.compile``
+        # capture.  Elsewhere every key stays and none moves.
         self._dispatch_cache: dict[Hashable, BoundKernel] = {}
         # Fast-key prefix -> the schema it resolves to (``_FastDispatchSchema``),
         # so repeat ``_fast_dispatch_key`` calls skip the base specialization
         # key and the extractors exact metadata implies.  Entries are valid for
         # one ``_specialization_generation``; every generation bump drops them.
+        # The ``_DISPATCH_CACHE_SIZE`` prefixes stored last stay (a hit moves
+        # none: the memo is read without a lock).
         self._fast_dispatch_schemas: dict[
             tuple[Hashable, ...], _FastDispatchSchema
         ] = {}
@@ -4766,7 +4799,26 @@ class Kernel(Generic[_R]):
         schema = _FastDispatchSchema(
             generation, base_key_settings, extra_fns, extras, per_call, prefix
         )
-        self._fast_dispatch_schemas[prefix] = schema
+        schemas = self._fast_dispatch_schemas
+        # A prefix stored again moves to the end.
+        schemas.pop(prefix, None)
+        schemas[prefix] = schema
+        while len(schemas) > _DISPATCH_CACHE_SIZE:
+            # The prefix stored longest ago leaves.  The memo is written
+            # without a lock: where another thread's store or drop comes
+            # between the two steps, the next store trims what is left.
+            # (A drop can be the in-place clear of
+            # ``_retain_opaque_binding``, which leaves no prefix to read.)
+            try:
+                del schemas[next(iter(schemas))]
+            except RecursionError:
+                # Hashing that prefix again does not end at this depth of
+                # the stack: the memo is emptied, which hashes nothing, so
+                # that it stays bounded (its prefixes resolve again).
+                schemas.clear()
+                break
+            except (KeyError, RuntimeError, StopIteration):
+                break
         if schema.full_key is not None:
             return schema.full_key
         return (*prefix, extras)
@@ -6004,8 +6056,18 @@ class Kernel(Generic[_R]):
                     # path state while the mapping is still current; the same
                     # lock protects specialization-driven invalidation.
                     with self._bind_lock:
+                        cache = self._dispatch_cache
                         try:
-                            current = self._dispatch_cache.get(fast_key) is bound
+                            current = cache.get(fast_key) is bound
+                            if current and _dispatch_cache_is_bounded(
+                                self.settings.backend
+                            ):
+                                # A hit moves its key to the end: the cache
+                                # drops the key used longest ago.  (Not
+                                # where it drops none: between the two steps
+                                # the key is missing for a lock-free reader,
+                                # such as a capture on another thread.)
+                                cache[fast_key] = cache.pop(fast_key)
                         except RecursionError as error:
                             raise self._endless_read(error) from error
                         if current and bound._run is run:
@@ -6075,14 +6137,31 @@ class Kernel(Generic[_R]):
                         fast_entry,
                     )
                     if entry is not None:
+                        cache = self._dispatch_cache
+                        bounded = _dispatch_cache_is_bounded(self.settings.backend)
                         try:
-                            self._dispatch_cache[fast_key] = bound
+                            if bounded:
+                                # A key stored again moves to the end (as
+                                # a hit's does, only where keys are dropped).
+                                cache.pop(fast_key, None)
+                            cache[fast_key] = bound
                         except RecursionError:
                             # The kernel has run, and publication is
                             # optional: a key whose store among the keys
                             # of earlier calls does not end is not
                             # published, and the next call binds.
                             return result
+                        if bounded and len(cache) > _DISPATCH_CACHE_SIZE:
+                            # The key used longest ago leaves.
+                            try:
+                                del cache[next(iter(cache))]
+                            except RecursionError:
+                                # Hashing that key again does not end at
+                                # this depth of the stack (the kernel has
+                                # run): the cache is emptied, which hashes
+                                # nothing, so that it stays bounded; its
+                                # keys' calls bind again.
+                                cache.clear()
                         if entry[0] is not None:
                             self._prepared_call = entry[0]
                         if entry[1]:
