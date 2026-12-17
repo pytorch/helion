@@ -102,9 +102,9 @@ def software_pipeline(
         name
         for s in body
         for st in ast.walk(s)
-        if isinstance(st, ast.Assign)
-        and _is_tl_call(st.value, DESCRIPTOR_LOADS)
-        and any(k.arg == "TRANSPOSED" for k in st.value.keywords)
+        if isinstance(st, ast.stmt)
+        and (read := gluon_ops.read_in_place(st)) is not None
+        and _is_tl_call(read, DESCRIPTOR_LOADS)
         for name in _stored_names([st])
     }
     _synchronous(body, copies)
@@ -518,14 +518,7 @@ def _pipelined(
     operand = {
         ring: ast.Constant(_plan(load)[0])  # pyrefly: ignore [unsupported-operation]
         for ring, (st, load, _) in zip(rings, pipes, strict=True)
-        if (_plan(load) or [None])[0] is not None
-        and (
-            st.value is load
-            or (
-                _is_tl_call(st.value, frozenset(["broadcast_to"]))
-                and st.value.args[0] is load  # pyrefly: ignore [missing-attribute]
-            )
-        )
+        if gluon_ops.read_in_place(st) is load
     }
     names = {
         cast("ast.Name", st.targets[0]).id: ring

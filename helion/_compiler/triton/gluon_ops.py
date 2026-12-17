@@ -1568,14 +1568,45 @@ def tmem_dot(
     own=None,
     TAIL=None,
     TAIL_INDEX=0,
+    KEEP: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    LAST=None,
 ):
     """``tm += a @ b`` (``=`` while ``fresh``), arriving on ``done[count % S]``
     and on ``own`` (its restages' barrier beside a ring channel's); with
     ``SYNC`` it waits for the MMA.  A tail step (``TAIL_INDEX`` >= 0) reads A
-    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  Its
-    operands, for the wait that frees them (``acc_get``)."""
+    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  A
+    packed group's MMA (``gluon_ring._pack_loops``) frees its slot only as the
+    group's last (``LAST`` at run time, else the one not ``KEEP``), whose
+    commit covers the group's earlier MMAs; those (``KEEP``) arrive on ``own``
+    alone.  Its operands, for the wait that frees them (``acc_get``)."""
     s = count % S
-    if TAIL is not None:
+    if LAST is not None:
+        gl.static_assert(TAIL is None and not SYNC)
+        if own is None:
+            tcgen05_mma(
+                a,
+                b,
+                tm,
+                use_acc=fresh == 0,
+                mbarriers=[done.index(s)],
+                mbarrier_preds=[LAST],
+            )
+        else:
+            tcgen05_mma(
+                a,
+                b,
+                tm,
+                use_acc=fresh == 0,
+                mbarriers=[done.index(s), own.index(0)],
+                mbarrier_preds=[LAST, True],
+            )
+    elif KEEP:
+        gl.static_assert(TAIL is None and not SYNC)
+        if own is None:
+            tcgen05_mma(a, b, tm, use_acc=fresh == 0)
+        else:
+            tcgen05_mma(a, b, tm, use_acc=fresh == 0, mbarriers=[own.index(0)])
+    elif TAIL is not None:
         # (A tail's dot issues from the MMA partition: no restage barrier.)
         gl.static_assert(own is None)
         if TAIL_INDEX >= 0:
@@ -2134,6 +2165,27 @@ def _transposed(lhs: bool, view: list[int]) -> bool:
     (``view[d]``: the source dim of dim ``d``): the source's contiguous dim is not K."""
     rank = len(view)
     return view.index(rank - 1) != (rank - 1 if lhs else rank - 2)
+
+
+def read_in_place(statement: ast.stmt) -> ast.Call | None:
+    """The load ``statement`` assigns that a tcgen05 MMA reads in place, else
+    None: a TMA copy for MMAs (``DESCRIPTOR_LOADS`` with ``TRANSPOSED``,
+    ``plan_load``), or a load ``dot_input`` gave ``stage``'s layout, plain or
+    broadcast, whose software-pipelined slot the MMA reads
+    (``gluon_pipeline._pipelined``).  Nothing else orders that memory's next
+    write after the MMA, which therefore completes synchronously
+    (``gluon_pipeline._synchronous``)."""
+    if not isinstance(statement, ast.Assign):
+        return None
+    value = statement.value
+    if _is_tl_call(value, DESCRIPTOR_LOADS):
+        return value if any(k.arg == "TRANSPOSED" for k in value.keywords) else None
+    if _is_tl_call(value, frozenset(["broadcast_to"])):
+        value = value.args[0]
+    plan = getattr(value, "_plan", None)
+    if _is_tl_call(value, frozenset(["load"])) and plan and plan[0] is not None:
+        return value
+    return None
 
 
 def plan_load(
