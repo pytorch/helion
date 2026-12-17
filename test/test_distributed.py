@@ -307,6 +307,100 @@ def chained_exchange_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def unchained_exchange_kernel(
+    symm: torch.Tensor,
+    moment: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    peers = _remote_views(symm, group_name)
+    moment_peers = _remote_views(moment, group_name)
+    total = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        symm[tile] = x[tile]
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + peer[tile]
+        total[tile] = acc
+    # The one-element exchange of chained_exchange_kernel, from x alone: no
+    # barrier orders it after the exchange before it.
+    for tile in hl.tile(moment.size(0)):
+        moment[tile] = hl.zeros([tile], dtype=x.dtype) + torch.sum(x[:]) / x.size(0)
+    for tile in hl.tile(x.size(0)):
+        acc = total[tile]
+        for moment_peer in moment_peers:
+            acc = acc + moment_peer[:].to(x.dtype)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def split_poll_exchange_kernel(
+    symm: torch.Tensor,
+    moment: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    world: hl.constexpr,
+) -> torch.Tensor:
+    peers = _remote_views(symm, group_name)
+    moment_peers = _remote_views(moment, group_name)
+    low = torch.empty_like(x)
+    high = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        symm[tile] = x[tile]
+    # Roots 1 and 2 poll the low and the high ranks: together every rank's
+    # buffer in full, neither every rank.
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for r in hl.static_range(0, world // 2):
+            acc = acc + peers[r][tile]
+        low[tile] = acc
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for r in hl.static_range(world // 2, world):
+            acc = acc + peers[r][tile]
+        high[tile] = acc
+    # Behind root 1's polls only.
+    for tile in hl.tile(moment.size(0)):
+        moment[tile] = hl.zeros([tile], dtype=x.dtype) + torch.sum(low[:]) / x.size(0)
+    for tile in hl.tile(x.size(0)):
+        acc = low[tile] + high[tile]
+        for moment_peer in moment_peers:
+            acc = acc + moment_peer[:].to(x.dtype)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def poll_and_push_kernel(
+    symm: torch.Tensor,
+    moment: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    peers = _remote_views(symm, group_name)
+    moment_peers = _remote_views(moment, group_name)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        symm[tile] = x[tile]
+    # Root 1 polls every rank's symm in full and pushes the moment itself.
+    for tile in hl.tile(moment.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + torch.sum(peer[:])
+        moment[tile] = acc.to(moment.dtype)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for moment_peer in moment_peers:
+            acc = acc + moment_peer[:].to(x.dtype)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def row_exchange_kernel(
     symm: torch.Tensor, x: torch.Tensor, group_name: hl.ProcessGroupName
 ) -> torch.Tensor:
@@ -2267,24 +2361,67 @@ class TestDistributedTileDependencies(TestCase):
         symm, x = torch.zeros(2, 4096, device=DEVICE)
         # R2 rejects the 8-byte moment, so it falls back to peer counters.
         moment = torch.zeros(1, device=DEVICE, dtype=torch.float64)
-        group = fake_world(world, chained_exchange_kernel)
-        bound = chained_exchange_kernel.bind((symm, moment, x, group))
+        group = fake_world(world, unchained_exchange_kernel)
+        bound = unchained_exchange_kernel.bind((symm, moment, x, group))
         config = bound.config_spec.default_config().config
         code = bound.to_triton_code({**config, "block_sizes": [1024, 1024, 1, 512]})
         # Only roots 2 and 3 publish to the done slot, and the last ticket waits
         # for their 1 + 4096 / 512 tasks, not also the in-band roots' 4 + 4.
+        # (Nothing orders root 2 after root 1's polls of every rank's words.)
         done = f"tile_dependency_peer_state + {2 * world * 4096 + 16}"
         self.assertEqual(code.count("st.relaxed.sys.global.v2.u64"), world)
         self.assertEqual(code.count("_add_on_every_rank"), 3)
         self.assertIn(f"{done}, tile_dependency_peer_epoch * {9 * world})", code)
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
-    @parametrize("world", (2, 4))
-    def test_done_barrier_static_counts_own_launches(self, world: int) -> None:
+    @parametrize("world", (2, 4, 8))
+    def test_done_barrier_skips_roots_behind_inband_polls(self, world: int) -> None:
         symm, x = torch.zeros(2, 4096, device=DEVICE)
         moment = torch.zeros(1, device=DEVICE, dtype=torch.float64)
         group = fake_world(world, chained_exchange_kernel)
         bound = chained_exchange_kernel.bind((symm, moment, x, group))
+        config = bound.config_spec.default_config().config
+        code = bound.to_triton_code({**config, "block_sizes": [1024, 1024, 1, 512]})
+        # Root 2 sums every tile of root 1, behind a root barrier, and root 1's
+        # tasks together poll every rank's in-band symm words of the launch:
+        # every rank's launch started, so ended the one before, before root 2
+        # stores the moment its root 3 read.  No root needs done: only root 2's
+        # peer edge adds on every rank, which root 3 waits for, and nobody waits
+        # on the done slot at exit.
+        state = "tile_dependency_peer_state"
+        edge = 2 * world * 4096
+        self.assertEqual(code.count("st.relaxed.sys.global.v2.u64"), world)
+        self.assertEqual(code.count("_add_on_every_rank"), 1)
+        self.assertIn(f"_add_on_every_rank({state}_ptrs, {edge}, ", code)
+        self.assertEqual(code.count("_wait_at_least"), 1)
+        self.assertIn(f"_wait_at_least({state} + {edge}, ", code)
+        self.assertNotIn(f"{state} + {edge + 16}", code)
+
+    @skipIfRefEager("tile dependencies are built only in compiled mode")
+    @parametrize("world", (2, 4, 8))
+    def test_done_barrier_needs_polls_of_every_rank(self, world: int) -> None:
+        symm, x = torch.zeros(2, 4096, device=DEVICE)
+        moment = torch.zeros(1, device=DEVICE, dtype=torch.float64)
+        group = fake_world(world, split_poll_exchange_kernel)
+        bound = split_poll_exchange_kernel.bind((symm, moment, x, group, world))
+        config = bound.config_spec.default_config().config
+        code = bound.to_triton_code(
+            {**config, "block_sizes": [1024, 1024, 1024, 1, 512]}
+        )
+        # Root 3 runs behind root 1, whose polls read the low ranks only: a high
+        # rank may still be in the launch before, its root 4 reading the moment.
+        # Roots 3 and 4 keep the done barrier.
+        self.assertEqual(code.count("st.relaxed.sys.global.v2.u64"), world)
+        self.assertEqual(code.count("_add_on_every_rank"), 3)
+        self.assertEqual(code.count("_wait_at_least"), 2)
+
+    @skipIfRefEager("tile dependencies are built only in compiled mode")
+    @parametrize("world", (2, 4))
+    def test_done_barrier_static_counts_own_launches(self, world: int) -> None:
+        symm, x = torch.zeros(2, 4096, device=DEVICE)
+        moment = torch.zeros(1, device=DEVICE, dtype=torch.float64)
+        group = fake_world(world, unchained_exchange_kernel)
+        bound = unchained_exchange_kernel.bind((symm, moment, x, group))
         config = bound.config_spec.default_config().config
         code = bound.to_triton_code(
             {
@@ -2296,12 +2433,49 @@ class TestDistributedTileDependencies(TestCase):
         # Worker 0 holds the grid open until every peer's done roots published,
         # but each worker counts its own launches in its own word (one reader,
         # one writer), as without a done barrier.
-        self.assertIn("_wait_at_least", code)
+        done = f"_wait_at_least(tile_dependency_peer_state + {2 * world * 4096 + 16}, "
+        self.assertIn(done, code)
         launch = "tile_dependency_peer_launch + tl.program_id(0)"
         self.assertIn(f"tile_dependency_peer_epoch = tl.load({launch}) + 1", code)
         self.assertIn(f"tl.store({launch}, tile_dependency_peer_epoch)", code)
         store = code.index(f"tl.store({launch}, tile_dependency_peer_epoch)")
-        self.assertLess(code.rindex("_wait_at_least", 0, store), store)
+        self.assertLess(code.rindex(done, 0, store), store)
+
+    @skipIfRefEager("tile dependencies are built only in compiled mode")
+    @parametrize("world", (2, 4, 8))
+    def test_done_barrier_skips_roots_behind_gated_roots(self, world: int) -> None:
+        # R2 rejects both 8-byte exchanges: root 1 waits for every key of root
+        # 0's counters, so runs after every rank's launch, and root 2 runs
+        # behind root 1's barrier: the moment needs no done barrier either.
+        symm, x = torch.zeros(2, 4096, device=DEVICE, dtype=torch.float64)
+        moment = torch.zeros(1, device=DEVICE, dtype=torch.float64)
+        group = fake_world(world, chained_exchange_kernel)
+        bound = chained_exchange_kernel.bind((symm, moment, x, group))
+        config = bound.config_spec.default_config().config
+        code = bound.to_triton_code({**config, "block_sizes": [1024, 1024, 1, 512]})
+        # Only root 2's peer edge adds on every rank (no done slot after it).
+        state = "tile_dependency_peer_state"
+        self.assertNotIn("st.relaxed.sys.global", code)
+        self.assertEqual(code.count(f"_add_on_every_rank({state}_ptrs, "), 1)
+        self.assertIn(f"_add_on_every_rank({state}_ptrs, 16, ", code)
+        self.assertEqual(code.count("_wait_at_least"), 1)
+
+    @skipIfRefEager("tile dependencies are built only in compiled mode")
+    @parametrize("world", (2, 4, 8))
+    def test_done_barrier_stays_on_a_polling_producer(self, world: int) -> None:
+        symm, x = torch.zeros(2, 4096, device=DEVICE)
+        moment = torch.zeros(1, device=DEVICE, dtype=torch.float64)
+        group = fake_world(world, poll_and_push_kernel)
+        bound = poll_and_push_kernel.bind((symm, moment, x, group))
+        config = bound.config_spec.default_config().config
+        code = bound.to_triton_code({**config, "block_sizes": [1, 1024, 512]})
+        # Root 1 polls every rank but pushes the moment in the same task: its
+        # stores may come before its polls, so roots 1 and 2 keep the done
+        # barrier.
+        done = f"tile_dependency_peer_state + {2 * world * 4096 + 16}"
+        self.assertIn("inband_push", code)
+        self.assertEqual(code.count("_add_on_every_rank"), 3)
+        self.assertIn(f"_wait_at_least({done}, ", code)
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     @parametrize("world", (2, 4, 8))

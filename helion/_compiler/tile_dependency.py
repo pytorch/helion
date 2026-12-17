@@ -5391,6 +5391,33 @@ class TileDependencyGraph:
             and access.root not in keyed
         )
 
+    @property
+    def inband_poll_roots(self) -> frozenset[int]:
+        """Roots whose own polls of an inband allocation read in full (at
+        root, unmasked, every launch: ``read_in_full_ids``) cover every rank
+        its polls do (every rank), in tasks that run (``_polled_ranks``): once
+        their tasks ended, every rank's launch pushed its words, so it started
+        (``cross_loop_scheduler._unordered_reuse_roots``)."""
+        full = self.read_in_full_ids & self.inband_allocation_ids
+        polls: dict[tuple[int, int], list[TileAccess]] = {}
+        for access in self.accesses:
+            if access.allocation_id in full and access.owner_rank is not None:
+                polls.setdefault((access.allocation_id, access.root), []).append(access)
+        ranks = {
+            key: _polled_ranks(
+                tuple(accesses), {key[0]}, self.task_families, self.runs_at_root
+            )
+            for key, accesses in polls.items()
+        }
+        every: dict[int, set[int]] = {}
+        for (allocation_id, _root), polled in ranks.items():
+            every.setdefault(allocation_id, set()).update(polled)
+        return frozenset(
+            root
+            for (allocation_id, root), polled in ranks.items()
+            if polled >= every[allocation_id]
+        )
+
     def transport_entries(self, mirrors: bool) -> tuple[TransportEntry, ...]:
         """The allocations whose transport a config chooses
         (``cross_loop_transport``), in allocation order: the inband ones and,

@@ -4291,7 +4291,12 @@ def emit_cross_loop_schedule(
             if edge.producer_root == producer
             or not dependency_graph.obligations(dependency) <= counter_ordered
         )
-        publication = root in root_barrier_indices
+        # (So does a ring body's wait that orders its root's peer stores after
+        # every rank's launch: a barrier-gated producer's.)
+        publication = root in root_barrier_indices or (
+            device_function.ring is not None
+            and root in static_pipeline_plan.barrier_gated_producers
+        )
         if (
             not covered
             or any(edge.allocation_id < 0 for edge in edges)
