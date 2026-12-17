@@ -529,6 +529,14 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
    List of PTXAS config file paths to search during autotuning. Empty list (default) disables the feature. An empty string entry represents not passing a config. Controlled by ``HELION_AUTOTUNE_SEARCH_ACF`` (comma-separated paths).
 
+.. autoattribute:: Settings.autotune_config_model
+
+   Experimental. Chooses the kernel's config with a config model (``ConfigModelSearch``) instead of the default search: ``"builtin"`` names the model Helion ships for the kernel's backend (``helion/autotuner/config_model/models/<backend>.json``; where it ships none the default search runs, with a warning), any other value the path of a model saved with ``helion.autotuner.config_model.model.ConfigModel.save`` (JSON: data, no code). The model scores configs from features of the kernel and the config, without running them. Empty (default) runs the default search; a search that ``HELION_AUTOTUNER`` names takes precedence. The autotune cache keys the result by the model's contents. Controlled by ``HELION_AUTOTUNE_CONFIG_MODEL``.
+
+.. autoattribute:: Settings.autotune_config_model_top_k
+
+   How many of the config model's best configs to time (``autotune_config_model``): ``K`` (default ``1``) times its best ``K`` (moving down its ranking past configs that fail to run or fail the accuracy check) and keeps the fastest; ``0`` takes its first choice that the config filters pass without compiling, running or checking it. Controlled by ``HELION_AUTOTUNE_CONFIG_MODEL_TOP_K``.
+
 .. autoattribute:: Settings.autotune_rebenchmark_threshold
 
    Controls how aggressively Helion re-runs promising configs to avoid outliers. Default is ``1.5`` (re-benchmark anything within 1.5x of the best).
@@ -681,7 +689,7 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
    Pass a replacement callable via ``@helion.kernel(..., autotune_benchmark_fn=...)`` at definition time.
 ```
 
-Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; on the CuTe backend at ``quick`` effort the default is ``"HeuristicSearch"`` with the budget of ``full`` effort, see {doc}`autotuner`), ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, ``"RandomSearch"``, and ``"ConfigModelSearch"`` (experimental: ranks configs with a trained config model, ``HELION_CONFIG_MODEL``, and times only the best of them).
+Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; on the CuTe backend at ``quick`` effort the default is ``"HeuristicSearch"`` with the budget of ``full`` effort, see {doc}`autotuner`), ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, ``"RandomSearch"``, and ``"ConfigModelSearch"`` (experimental: ranks configs with a trained config model, the one ``autotune_config_model`` names or else the one Helion ships for the backend, and times only the best ``autotune_config_model_top_k`` of them).
 
 ## Environment Variable Reference
 
@@ -720,6 +728,8 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; 
 | ``HELION_AUTOTUNE_BUDGET_SECONDS`` | ``autotune_budget_seconds`` | Wall-clock budget for an autotune run. |
 | ``HELION_AUTOTUNE_ACCURACY_CHECK`` | ``autotune_accuracy_check`` | Toggle baseline validation for candidate configs. |
 | ``HELION_AUTOTUNE_EFFORT`` | ``autotune_effort`` | Select autotuning preset (``"none"``, ``"quick"``, ``"full"``). On the CuTe backend ``"quick"`` runs ``HeuristicSearch`` with 100 timed configs where ``HELION_AUTOTUNER`` names no search (not for the kernel of a process group, nor for a kernel that another kernel of its sequence runs right behind or that its graph calls back to back: they keep ``LFBOTreeSearch``; see {doc}`autotuner`). |
+| ``HELION_AUTOTUNE_CONFIG_MODEL`` | ``autotune_config_model`` | Experimental: ``builtin`` or the path of a config model's JSON file, which chooses the kernel's config instead of the default search. |
+| ``HELION_AUTOTUNE_CONFIG_MODEL_TOP_K`` | ``autotune_config_model_top_k`` | How many of the config model's best configs to time (default ``1``); ``0`` takes its first choice unchecked. |
 | ``HELION_AUTOTUNE_SEARCH_ACF`` | ``autotune_search_acf`` | Comma-separated list of PTXAS config file paths to search during autotuning. |
 | ``HELION_AUTOTUNER_INITIAL_POPULATION`` | (effort profile) | Override the initial population strategy (``"from_random"``, ``"from_best_available"``). A kernel that sets it (or ``autotune_initial_population_strategy``) keeps ``LFBOTreeSearch`` as its default search on the CuTe backend at ``quick`` effort. |
 | ``HELION_BEST_AVAILABLE_MAX_CONFIGS`` | ``autotune_best_available_max_configs`` | Maximum cached configs to seed when using ``from_best_available`` strategy. |
@@ -749,7 +759,6 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; 
 | ``HELION_DEBUG_DTYPE_ASSERTS`` | ``debug_dtype_asserts`` | Inject dtype assertions after each lowering step. |
 | ``HELION_INTERPRET`` | ``ref_mode`` | Run kernels through the reference interpreter when set to ``1`` (maps to ``RefMode.EAGER``). |
 | ``HELION_AUTOTUNER`` | ``default_autotuner_fn`` | Select which autotuner implementation to instantiate. Default is ``"LFBOTreeSearch"``; on the CuTe backend at ``quick`` effort it is ``"HeuristicSearch"`` with the 100 timed configs of ``full`` effort (not for the kernel of a process group, nor for a kernel that another kernel of its sequence runs right behind or that its graph calls back to back: they keep ``"LFBOTreeSearch"``), and ``HELION_AUTOTUNER=LFBOTreeSearch`` selects the search that ran there before. A search named here is built from the effort profile: ``"HeuristicSearch"`` at ``quick`` effort times 10 configs. Other options: ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, ``"RandomSearch"``, ``"LLMGuidedSearch"``, ``"LLMSeededSearch"``, ``"LLMSeededLFBOTreeSearch"``, ``"ConfigModelSearch"``. See :doc:`autotuner` for LLM configuration. |
-| ``HELION_CONFIG_MODEL`` | (none) | Path of a saved config model (``helion.autotuner.config_model.model.ConfigModel.save``) for ``HELION_AUTOTUNER=ConfigModelSearch``, which needs one. Experimental. That search scores configs with the model, without running them, and times the best one, moving down its ranking past configs that fail to run or fail the accuracy check. The file is JSON (data, no code). |
 
 ## See Also
 

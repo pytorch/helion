@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -14,6 +17,8 @@ import torch
 import helion
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner import LFBOTreeSearch
+from helion.autotuner import cache_classes
+from helion.autotuner.config_model import shipped
 from helion.autotuner.config_model.dataset import KernelSamples
 from helion.autotuner.config_model.dataset import load_searches
 from helion.autotuner.config_model.features import FEATURES_VERSION
@@ -28,6 +33,9 @@ from helion.autotuner.local_cache import _search_policy_hash
 from helion.autotuner.logger import _AUTOTUNE_CSV_FIELDS
 from helion.autotuner.logger import _json_safe
 import helion.language as hl
+from helion.runtime import settings as settings_module
+from helion.runtime.settings import Settings
+from helion.runtime.settings import default_autotuner_fn
 
 pytestmark = pytest.mark.cpu_only
 
@@ -463,6 +471,112 @@ class TestModel(unittest.TestCase):
             model.check_compatible({**features, "backend": "triton"}, None)
         with self.assertRaisesRegex(ValueError, "features version"):
             model.check_compatible({**features, "version": 0}, None)
+
+
+@dataclasses.dataclass
+class _KeepsAutotuner:
+    """An autotune cache layer that only holds its search: binding on CPU
+    leaves the hardware the real layers key by unknown."""
+
+    autotuner: object
+    autotuner_factory: object
+
+
+class TestConfigModelSetting(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        features = _features()
+        surface = _bound().env.config_spec.search_surface
+        train = [
+            _kernel(f"k{i}", {b: 1024 / b for b in (8, 16, 32, 64, 128)}, features)
+            for i in range(3)
+        ]
+        self.model = ConfigModel.fit(train, kind="tree", surface=surface)
+        self.model.save(self.tmp / "cute.json")
+        for cached in (
+            shipped._read_model,
+            shipped.warn_unusable,
+            settings_module._warn_config_model_overridden,
+        ):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+
+    def _search(
+        self, search_args: dict[str, object] | None = None, **settings: object
+    ) -> object:
+        """The search default_autotuner_fn builds for the add kernel with
+        ``settings`` (and the caller's ``search_args``)."""
+        kernel = helion.kernel(
+            _add_transposed.fn, backend="cute", autotune_effort="quick", **settings
+        )
+        x = torch.randn(256, 512, dtype=torch.bfloat16)
+        y = torch.randn(512, 256, dtype=torch.bfloat16).t()
+        bound = cpu_bind(kernel, (x, y))
+        layers = {bound.settings.autotune_cache: _KeepsAutotuner}
+        with mock.patch.dict(cache_classes, layers):
+            return default_autotuner_fn(bound, (x, y), **(search_args or {})).autotuner
+
+    def test_a_model_file_chooses_the_config(self) -> None:
+        search = self._search(
+            autotune_config_model=str(self.tmp / "cute.json"),
+            autotune_config_model_top_k=3,
+        )
+        self.assertIsInstance(search, ConfigModelSearch)
+        self.assertEqual(search.top_k, 3)
+        self.assertEqual(search.model.to_json(), self.model.to_json())
+        # A model of another backend's kernels: the default search.
+        triton = dataclasses.replace(self.model, backend="triton")
+        triton.save(self.tmp / "triton.json")
+        with self.assertLogs(shipped.log, "WARNING"):
+            search = self._search(autotune_config_model=str(self.tmp / "triton.json"))
+        self.assertNotIsInstance(search, ConfigModelSearch)
+        # Likewise a file that is no model of this Helion's features.
+        old = {**json.loads(self.model.to_json()), "features_version": 1}
+        (self.tmp / "old.json").write_text(json.dumps(old))
+        with self.assertLogs(shipped.log, "WARNING") as logs:
+            search = self._search(autotune_config_model=str(self.tmp / "old.json"))
+        self.assertIn("features version", logs.output[0])
+        self.assertNotIsInstance(search, ConfigModelSearch)
+        # A caller's argument that only another search takes: that search.
+        with self.assertLogs(shipped.log, "WARNING") as logs:
+            search = self._search(
+                {"max_generations": 3},
+                autotune_config_model=str(self.tmp / "cute.json"),
+            )
+        self.assertIn("max_generations", logs.output[0])
+        self.assertNotIsInstance(search, ConfigModelSearch)
+        # A search HELION_AUTOTUNER names comes first, with a warning.
+        with (
+            mock.patch.dict(os.environ, {"HELION_AUTOTUNER": "RandomSearch"}),
+            self.assertLogs(settings_module.log, "WARNING"),
+        ):
+            search = self._search(autotune_config_model=str(self.tmp / "cute.json"))
+        self.assertNotIsInstance(search, ConfigModelSearch)
+
+    def test_a_search_without_a_model_says_why(self) -> None:
+        with (
+            mock.patch.object(shipped, "_MODELS_DIR", self.tmp / "none"),
+            self.assertRaisesRegex(ValueError, "Helion ships no model"),
+        ):
+            x = torch.randn(256, 512, dtype=torch.bfloat16)
+            ConfigModelSearch(_bound(), (x, x.t().contiguous().t()))
+
+    def test_builtin_names_the_model_helion_ships(self) -> None:
+        with mock.patch.object(shipped, "_MODELS_DIR", self.tmp):
+            search = self._search(autotune_config_model="builtin")
+        self.assertIsInstance(search, ConfigModelSearch)
+        self.assertEqual(search.top_k, 1)
+        # Where Helion ships no model for the backend: the default search.
+        with (
+            mock.patch.object(shipped, "_MODELS_DIR", self.tmp / "none"),
+            self.assertLogs(shipped.log, "WARNING"),
+        ):
+            search = self._search(autotune_config_model="builtin")
+        self.assertNotIsInstance(search, ConfigModelSearch)
+
+    def test_top_k_must_not_be_negative(self) -> None:
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            Settings(autotune_config_model_top_k=-1)
 
 
 class TestDataset(unittest.TestCase):
