@@ -32,6 +32,7 @@ from helion._compiler.cross_loop_scheduler import StaticPipelinePlan
 from helion._compiler.cross_loop_scheduler import _barrier_reasons
 from helion._compiler.cross_loop_scheduler import _segmented_nested_loop_counter
 from helion._compiler.cross_loop_scheduler import _select_root_barrier_edges
+from helion._compiler.cross_loop_scheduler import _unordered_reuse_roots
 from helion._compiler.cross_loop_scheduler import _WaitPlacement
 from helion._compiler.cross_loop_scheduler import build_static_pipeline_plan
 from helion._compiler.cross_loop_scheduler import choose_final_arrival_continuations
@@ -2916,6 +2917,44 @@ class TestCrossLoopScheduler(TestCase):
             charge=cross_loop_scheduler._new_relation_work_budget(),
         )
         self.assertEqual(counter.uniform_arrival_count(), 2)
+
+    def test_done_roots_drop_behind_polls_of_every_rank(self) -> None:
+        """A pair's producer behind root barriers from a root polling every
+        rank (transitively, or from a gated root) runs after every rank's
+        launch: the pair needs no done barrier, and the producer is barrier
+        gated.  The polling root itself, a root beside it and one with no
+        barrier from it keep theirs."""
+
+        def plan(pairs, polls, barriers, edges=frozenset()):
+            return _unordered_reuse_roots(
+                pairs,
+                frozenset(edges),
+                (),
+                frozenset(),
+                frozenset(polls),
+                frozenset(barriers),
+            )
+
+        # 1 polls; 1 -> 2 -> 3 and 2 -> 4.
+        barriers = {(1, 2), (2, 3), (2, 4)}
+        gated = (frozenset(), frozenset((3,)))
+        self.assertEqual(plan(((3, 5),), {1}, barriers), gated)
+        self.assertEqual(plan(((4, 5),), {1}, barriers), (frozenset(), frozenset((4,))))
+        self.assertEqual(
+            plan(((1, 5),), {1}, barriers), (frozenset((1, 5)), frozenset())
+        )
+        self.assertEqual(
+            plan(((3, 5),), set(), barriers), (frozenset((3, 5)), frozenset())
+        )
+        self.assertEqual(
+            plan(((6, 5),), {1}, barriers), (frozenset((6, 5)), frozenset())
+        )
+        # A whole-root peer edge's consumer is gated (by its own waits), and a
+        # root after it by the barrier.
+        self.assertEqual(
+            plan(((2, 5),), set(), barriers, {(0, 2)}), (frozenset(), frozenset())
+        )
+        self.assertEqual(plan(((3, 5),), set(), barriers, {(0, 2)}), gated)
 
     def test_root_barrier_selection_is_forward_and_transitively_minimal(self) -> None:
         obligations = (
