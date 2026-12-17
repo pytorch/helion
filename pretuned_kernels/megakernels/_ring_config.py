@@ -27,8 +27,9 @@ def ring_config_fields(
 
     ``indexing``: tensor descriptors for the loads of the tensors named in
     ``loads`` and the stores of those in ``stores`` (host argument names), and
-    for the loads of those in ``gathers`` (row gathers: TMA gathers, which make
-    no root a ring root), pointers for every other memory op
+    for the loads of those in ``gathers`` (row gathers: the body's TMA gathers,
+    which make no root a ring root; a row gather in ``loads`` rides the ring,
+    its producer loading the rows' index), pointers for every other memory op
     (``config_spec.memory_op_facts``).
 
     ``range_warp_specializes``, with ``warp_specialize``:
