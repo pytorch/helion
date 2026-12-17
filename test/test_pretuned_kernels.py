@@ -2443,6 +2443,45 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
     )
 
 
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hc_tp1",
+        "ple_tp1",
+        "ple_prep_tp1",
+        "ple_commit_tp1",
+        "embed_tp1",
+    ],
+)
+def test_qwen3_8_megakernels_check(name: str) -> None:
+    # Each check compares its kernels with a torch reference, or with SGLang's
+    # own ops (bitwise for the integer and state copies), on synthetic weights
+    # and state at the served windows.
+    ops = "sglang.kernels.ops."
+    needs = {
+        "ple_commit_tp1": [ops + "mamba.mamba_state_scatter_triton"],
+    }
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the Qwen3.8 megakernels need an SM100-family GPU")
+    for module in needs.get(name, ()):
+        try:
+            importlib.import_module(module)
+        except ImportError:
+            pytest.skip(f"the check imports {module}")
+    directory = PRETUNED_KERNELS_DIR / "megakernels" / "qwen3_8_tp1"
+    path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
+    subprocess.run(
+        [sys.executable, str(directory / f"{name}.py"), "--check"],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, path))},
+        check=True,
+    )
+
+
 def test_pre_captured_graph_sweep_passes_resets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
