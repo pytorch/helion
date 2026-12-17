@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import dataclasses
 import functools
 from itertools import starmap
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ import torch
 from torch.fx import Node
 from torch.fx import map_arg
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.utils._sympy.functions import FloorDiv
 
 from .fx_side_effects import is_impure_node
 from .tile_dependency import Unsupported
@@ -853,6 +855,7 @@ class _Proofs:
                 )
         self.graphs = graphs
         self._evaluator: _Evaluator | None = None
+        self._counted: CoordinateDomain | None = None
         self._dims: dict[Node, tuple[Range, ...] | None] = {}
         self._apart: dict[tuple[_Access, _Access], bool] = {}
 
@@ -871,12 +874,102 @@ class _Proofs:
     def evaluator(self) -> _Evaluator:
         """The kernel's index evaluator (``kernel_evaluator``), each
         loop's coordinate also copied for an earlier iteration (``_primed``)
-        and the distance to it (``_distance``)."""
+        and the distance to it (``_distance``), a 0-d integer value of no
+        other range an opaque symbol (``_Evaluator.opaque_symbol``)."""
         if self._evaluator is None:
             self._evaluator = kernel_evaluator(
-                self.graphs, lambda axis: (axis, _primed(axis), _distance(axis))
+                self.graphs,
+                lambda axis: (axis, _primed(axis), _distance(axis)),
+                opaque=True,
             )
         return self._evaluator
+
+    def counted(self) -> CoordinateDomain:
+        """The evaluator's domain, each device loop's count bounded by its
+        anchors (``_anchor_count``)."""
+        from .device_ir import ForLoopGraphInfo
+        from .tile_dependency import CoordinateDomain
+
+        if self._counted is None:
+            domain = self.evaluator().domain
+            # Per axis (a loop's coordinate and its copies), the bound.
+            bounds: dict[int, sympy.Expr] = {}
+            for info in self.graphs or self.evaluator().graphs:
+                if not isinstance(info, ForLoopGraphInfo) or len(info.block_ids) != 1:
+                    continue
+                (block_id,) = info.block_ids
+                for node in info.graph.nodes:
+                    if (bound := self._anchor_count(node, block_id)) is None:
+                        continue
+                    for axis in (block_id, _primed(block_id), _distance(block_id)):
+                        bounds[axis] = sympy.Min(bounds.get(axis, bound), bound)
+            self._counted = CoordinateDomain(
+                domain.axis_order,
+                tuple(
+                    (axis, _bounded_count(count, bounds.get(axis)))
+                    for axis, count in domain.axis_counts_items
+                ),
+                kind=domain.kind,
+            )
+        return self._counted
+
+    def _anchor_count(self, node: Node, block_id: int) -> sympy.Expr | None:
+        """A bound on the count of the device loop over ``block_id`` from an
+        access ``node`` its body issues in every iteration, unmasked, along
+        a dimension of ``size`` at a step ``s`` (a positive integer) past a
+        start no iteration moves: in bounds (the language's contract) its
+        device index stays in ``[0, size)``, and a step of at most
+        ``2**32 - size`` cannot skip the indices past the dimension modulo
+        2**32, so the loop runs at most ``(size - 1) // s + 1`` tiles (None:
+        no such dimension)."""
+        from ..language import memory_ops
+        from .compile_environment import _to_sympy
+
+        is_load = node.target is memory_ops.load
+        if not (is_load or node.target is memory_ops.store) or (
+            len(node.args) > (2 if is_load else 3)
+            and node.args[2 if is_load else 3] is not None
+        ):
+            return None
+        dims = self.dims(node)
+        evaluator = self.evaluator()
+        if dims is None or not all(
+            # (every dimension takes an index: the access touches an element)
+            # pyrefly: ignore [unsupported-operation]
+            item.kind == "exact" and _holds(item.end - item.lo - 1, evaluator.domain)
+            for item in dims
+        ):
+            return None
+        coordinate = coordinate_axis_symbol(block_id)
+        sizes = cast("Node", node.args[0]).meta["val"].size()
+        result: sympy.Expr | None = None
+        for item, size in zip(dims, sizes, strict=True):
+            size = _to_sympy(size).xreplace(evaluator.renames)
+            low = sympy.expand(item.lo)
+            step = low.coeff(coordinate)
+            start = sympy.expand(low - step * coordinate)
+            if not (
+                step.is_Integer
+                and step > 0
+                and coordinate not in start.free_symbols
+                and not _earlier(
+                    [dataclasses.replace(item, lo=start, hi=start + 1, cap=None)],
+                    self.varying((block_id,)),
+                    (),
+                    evaluator,
+                )
+                # pyrefly: ignore [unsupported-operation]
+                and evaluator.holds(2**32 - step - size)
+            ):
+                continue
+            # pyrefly: ignore [unsupported-operation]
+            bound = cast("sympy.Expr", FloorDiv(size - 1, step) + 1)
+            result = (
+                bound
+                if result is None
+                else cast("sympy.Expr", sympy.Min(result, bound))
+            )
+        return result
 
     def dims(self, node: Node) -> tuple[Range, ...] | None:
         """Per dimension of the tensor the memory op ``node`` indexes, the
@@ -894,6 +987,15 @@ class _Proofs:
             except Unsupported:
                 self._dims[node] = None
         return self._dims[node]
+
+
+def _bounded_count(count: sympy.Expr, bound: sympy.Expr | None) -> sympy.Expr:
+    """A loop's ``count`` (the domain's) under a ``bound`` on it (None: none):
+    the bound for a count no config fixes, the smaller of two numbers."""
+    count = sympy.sympify(count)
+    if bound is None or (count.is_Integer and not bound.is_Integer):
+        return count
+    return bound if not count.is_Integer else sympy.Min(count, bound)
 
 
 def _reaches(storage: int, storages: set[int]) -> bool:
@@ -1146,7 +1248,7 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
     evaluator = proofs.evaluator()
     domain = evaluator.domain
     held = _earlier(one, varying, (), evaluator) if earlier.stale else {}
-    if any(_disjoint(a.xreplace(held), b, domain) for a, b in pairs):
+    if any(_disjoint(a.xreplace(held), b, domain, proofs) for a, b in pairs):
         return True
     if earlier.finished or not earlier.loop:
         return False
@@ -1158,11 +1260,14 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
         # pyrefly: ignore [unsupported-operation]
         on = {coordinate: coordinate + 1 + coordinate_axis_symbol(_distance(block_id))}
         if not (
-            # pyrefly: ignore [bad-argument-type]
-            any(_disjoint(a.xreplace(held).xreplace(on), b, domain) for a, b in pairs)
+            any(
+                # pyrefly: ignore [bad-argument-type]
+                _disjoint(a.xreplace(held).xreplace(on), b, domain, proofs)
+                for a, b in pairs
+            )
             and any(
                 # pyrefly: ignore [bad-argument-type]
-                _disjoint(a.xreplace(held), b.xreplace(on), domain)
+                _disjoint(a.xreplace(held), b.xreplace(on), domain, proofs)
                 for a, b in pairs
             )
         ):
@@ -1197,16 +1302,19 @@ def _earlier(
     it was issued, for those that may hold other values here: the coordinate
     of a loop in ``varying`` (any loop, for None) but ``keep``, as its
     earlier copy (``_primed``), and any value but a host value, a block size
-    or a config value, as any value."""
+    or a config value, as any value; an opaque symbol whose op is outside
+    every loop of ``varying`` keeps its value."""
     from .compile_environment import CompileEnvironment
     from .host_function import HostFunction
     from .variable_origin import BlockSizeOrigin
 
+    env = CompileEnvironment.current()
     origins = HostFunction.current().expr_to_origin
     fixed = {
         *evaluator.blocks.values(),
-        *CompileEnvironment.current().config_value_expressions,
+        *env.config_value_expressions,
     }
+    opaque = evaluator.opaque or {}
     axes = {coordinate_axis_symbol(axis): axis for axis in evaluator.domain.axis_order}
     result: dict[sympy.Basic, sympy.Expr] = {}
     for item in dims:
@@ -1218,6 +1326,16 @@ def _earlier(
                 if axis is not None:
                     if axis not in keep and (varying is None or axis in varying):
                         result[symbol] = coordinate_axis_symbol(_primed(axis))
+                elif symbol in opaque:
+                    # One op's value: the same in every iteration of a loop
+                    # it is outside (``_Evaluator.opaque_loops``).
+                    loops = evaluator.opaque_loops(symbol)
+                    if (
+                        varying is None
+                        or loops is None
+                        or loops & {env.canonical_block_id(b) for b in varying}
+                    ):
+                        result[symbol] = sympy.Dummy(integer=True)
                 elif not (
                     symbol in fixed
                     or (origin is not None and origin.is_host())
@@ -1227,12 +1345,24 @@ def _earlier(
     return result
 
 
-def _disjoint(first: Range, second: Range, domain: CoordinateDomain) -> bool:
+def _disjoint(
+    first: Range, second: Range, domain: CoordinateDomain, proofs: _Proofs
+) -> bool:
     """Whether two footprint ranges never meet at any point of ``domain``:
-    one ends before the other begins."""
+    one ends before the other begins.  Where one ``wraps`` (an index of
+    opaque values), the device's indices are its values modulo 2**32 (the
+    device computes an index in two's complement integers of 32 bits or
+    more, a descriptor's coordinates in int32; a narrower dtype holds its
+    values), so it also ends less than 2**32 past the other's begin, with
+    each loop's count bounded by its anchors (``_Proofs.counted``): the
+    opaque values cancel within one iteration; across two, the distance is
+    the loop's steps."""
+    wraps = first.wraps is not None or second.wraps is not None
     return any(
         # pyrefly: ignore [unsupported-operation]
         _holds(high.lo - low.end, domain)
+        # pyrefly: ignore [unsupported-operation]
+        and (not wraps or _holds(2**32 - (high.end - low.lo), proofs.counted()))
         for low, high in ((first, second), (second, first))
     )
 

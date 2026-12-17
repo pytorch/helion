@@ -227,6 +227,63 @@ def reread_after_inner_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True)
+def pages_from_loaded_start(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # Each row's pages run from a loaded start: two stores an iteration, at
+    # positions apart by a constant whatever the start (an opaque value).
+    for t in hl.tile(starts.size(0), block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        for i in hl.tile(8, block_size=1):
+            for j in hl.static_range(2):
+                pos = (p0 + 2 * i.begin + j) * 64 + hl.arange(64)
+                hl.store(out, [t.begin, pos], pos.to(torch.float32))
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def pages_from_loaded_count(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # A loaded start and a loaded count: the unmasked stores bound the count
+    # (in bounds, 128 apart an iteration, within the row's 4096).
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            for j in hl.static_range(2):
+                pos = (p0 + 2 * i.begin + j) * 64 + hl.arange(64)
+                hl.store(out, [t.begin, pos], pos.to(torch.float32))
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_from_loaded_count(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # Masked stores bound no count: int32 positions 2**25 iterations apart
+    # meet modulo 2**32.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            for j in hl.static_range(2):
+                pos = (p0 + 2 * i.begin + j) * 64 + hl.arange(64)
+                hl.store(
+                    out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4000
+                )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def start_carried_by_loop(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # The start is loaded again each iteration: another value each time.
+    for t in hl.tile(starts.size(0) - 8, block_size=1):
+        p = hl.load(starts, [t.begin])
+        for i in hl.tile(8, block_size=1):
+            pos = p * 64 + hl.arange(64)
+            hl.store(out, [t.begin, pos], pos.to(torch.float32))
+            p = hl.load(starts, [t.begin + 1 + i.begin])
+    return out
+
+
 @helion.kernel(autotune_effort="none")
 def long_elif_chain(x: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -1713,6 +1770,35 @@ class TestLoops(RefEagerTestBase, TestCase):
         self.assertEqual(
             [item.pinned for item in spec.range_warp_specialize], [True, False]
         )
+
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan(
+        (10, 0), reason="range_warp_specialize is offered from Blackwell on"
+    )
+    @skipIfRefEager("not supported in ref eager mode")
+    def test_range_warp_specialize_with_loaded_starts(self):
+        # A loaded scalar index is one opaque value in every iteration of a
+        # loop it is outside: stores at constant offsets from it never meet
+        # (modulo 2**32), so their loops keep the knob; a value the loop
+        # carries, or a distance no count bounds, pins them where the walk
+        # carries hazards across iterations (the backend's
+        # intra_loop_barriers_carry_iterations; CuTe's own barrier pass
+        # orders consecutive iterations instead).
+        starts = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        out = torch.zeros([16, 4096], device=DEVICE)
+        for kernel, across_iterations in (
+            (pages_from_loaded_start, False),
+            (pages_from_loaded_count, False),
+            (masked_pages_from_loaded_count, True),
+            (start_carried_by_loop, True),
+        ):
+            with self.subTest(kernel=kernel.name):
+                bound = kernel.bind((starts, out))
+                carries = bound.env.backend.intra_loop_barriers_carry_iterations
+                self.assertEqual(
+                    [item.pinned for item in bound.config_spec.range_warp_specialize],
+                    [across_iterations and carries] * 2,
+                )
 
     @skipIfRefEager("not supported in ref eager mode")
     def test_range_num_stages_pinned_for_host_aliases(self):
