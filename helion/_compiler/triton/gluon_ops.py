@@ -2121,12 +2121,16 @@ def dot_input(
     reads it off the load's code): None if it feeds none (a load's index or a
     stored value is no feed); ``(TRANSPOSED,)`` if every use is an operand an MMA
     reads in place (``stage``'s orientation), directly or through one 2-D
-    transpose; else ``(None,)``."""
+    transpose; ``(False,)`` (the memory as is) if MMAs read it in place in both
+    orders, which tcgen05 reads but of a ``_k_major`` dtype; else ``(None,)``."""
     if not any(map(is_dot, reaches(node))):
         return None
     orientations = {
         _read_in_place(device_function, node, *use) for use in dot_operands(node) or ()
     }
+    if orientations == {False, True}:
+        value = cast("torch.Tensor", node.meta["val"])
+        return (None if _k_major(_tl_type(value, [1]).element_ty) else False,)
     return (orientations.pop(),) if len(orientations) == 1 else (None,)
 
 
@@ -2193,7 +2197,7 @@ def plan_load(
 ) -> None:
     """Put ``dot_input`` on the load calls of ``value`` (a load's code); a TMA copy
     MMAs read in place (``value`` itself: ``DESCRIPTOR_LOADS``) copies for them
-    (``_copied``), for MMAs reading it in either order too (``_read_both``)."""
+    (``_copied``)."""
     plan = dot_input(device_function, node)
     for call in ast.walk(value):
         if _is_load(call) and isinstance(call, ExtendedAST):
@@ -2215,24 +2219,8 @@ def plan_load(
                             f"{ALIAS}.load_branch({{value}})", value=branch
                         ),
                     )
-    if _is_tl_call(value, DESCRIPTOR_LOADS) and plan:
-        transposed = (
-            plan[0] if plan[0] is not None else _read_both(device_function, node)
-        )
-        if transposed is not None:
-            value.keywords.append(ast.keyword("TRANSPOSED", ast.Constant(transposed)))
-
-
-def _read_both(device_function: DeviceFunction, node: torch.fx.Node) -> bool | None:
-    """False (the copy as is) if MMAs read TMA copy ``node`` in place in both
-    orders, which tcgen05 reads but of a ``_k_major`` dtype; else None."""
-    value = cast("torch.Tensor", node.meta["val"])
-    uses = dot_operands(node)
-    if not uses or _k_major(_tl_type(value, [1]).element_ty):
-        return None
-    if any(_read_in_place(device_function, node, *use) is None for use in uses):
-        return None
-    return False
+    if _is_tl_call(value, DESCRIPTOR_LOADS) and plan and plan[0] is not None:
+        value.keywords.append(ast.keyword("TRANSPOSED", ast.Constant(plan[0])))
 
 
 def _tl_type(value: torch.Tensor, shape: list[int]) -> tl.block_type:
