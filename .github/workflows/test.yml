@@ -128,6 +128,8 @@ jobs:
           matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" --argjson skip_rocm "$SKIP_ROCM" '{include: [
               .include[]
               | select(($pr | not) or .pr != false)
+              # DO NOT MERGE: only the job that can run Gluon (Run Tests below).
+              | select(.runner == "linux.dgx.b200" and .backend == "triton")
               | select(($skip_b200 | not) or .runner != "linux.dgx.b200")
               | select(($pr and $skip_rocm and .backend == "triton" and (.["runtime-version"] | startswith("rocm"))) | not)
               | if .shards then . as $job | range(.shards) as $i
@@ -609,6 +611,21 @@ jobs:
             # timeout report can be lost with xdist's captured worker output.
             EXTRA_FLAGS="$EXTRA_FLAGS -o faulthandler_timeout=120 --durations=20"
           fi
+          # DO NOT MERGE: in place of the suite, which this job passed for the
+          # pull requests of the stack. The modules of the render workers and
+          # of the supervised workers, slow tier included, one line a test
+          # and every skip with its reason: a Gluon test that is not listed
+          # as skipped ran on this device. Then what the device says of the
+          # workers (benchmarks/gluon_render_workers.py), into the job's
+          # summary and an artifact.
+          DNM_STATUS=0
+          pytest -n4 -v -rs --timeout=300 --timeout-method=thread \
+            test/test_gluon_ring.py test/test_render_worker_sources.py \
+            test/test_autotuner_render_pool.py test/test_supervised_worker.py \
+            test/test_precompile_shim.py || DNM_STATUS=1
+          python benchmarks/gluon_render_workers.py \
+            --json gluon-render-workers.json || DNM_STATUS=1
+          exit $DNM_STATUS
           pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS $TEST_PATH | tee >(eval $SKIP_CHECK)
           # JAX and TorchTPU initialize the TPU runtime differently. Run the
           # physical remote-copy suites in fresh, sequential pytest processes.
@@ -622,9 +639,19 @@ jobs:
             pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | tee >(eval $SKIP_CHECK)
           fi
 
+      # DO NOT MERGE
+      - name: Upload the Gluon render worker report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gluon-render-workers
+          path: gluon-render-workers.json
+          if-no-files-found: warn
+
   test-notebooks:
     needs: load-matrix
-    if: needs.load-matrix.outputs.run-tests == 'true'
+    # DO NOT MERGE: not needed for the Gluon measurements.
+    if: false
     name: test-notebooks-cu130-py3.12-pytorch-2.13-a10g
 
     container:
