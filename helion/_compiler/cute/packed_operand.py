@@ -24,7 +24,7 @@ from .epilogue_fanout import _fresh_returned_tensors
 from .materialize_operand import _prove_recipe
 from .materialized_fission import _exact_tile
 from .materialized_fission import _Ineligible
-from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+from .memory_ops import _vec_alignment_key
 from .memory_ops import tensor_has_specialized_base_alignment
 from .promote_output_axis import _access_tensor
 from .promote_output_axis import _fresh_tensors
@@ -216,9 +216,7 @@ def _aligned(
         return tensor_has_specialized_base_alignment(env, tensor, width)
     value = env.runtime_arg_values_by_name.get(name)
     source = env.tensor_input_source(tensor)
-    specialization = env.runtime_input_specializations.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
+    specialization = env.runtime_input_specializations.get(_vec_alignment_key(env))
     return (
         isinstance(value, torch.Tensor)
         and value.data_ptr() % width == 0

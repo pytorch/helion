@@ -963,6 +963,86 @@ def mark_rolled_graph_nodes_pass(
         mark_narrowed_fp32_multiplies(graph_info.graph)
 
 
+def key_runtime_owner_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Decide, before the binding's key is read, whether the whole kernel is
+    an MMA dataflow program over a runtime extent that only its owner lowers
+    (``CuteEnvState.runtime_owner_only``), and key such a binding by what
+    that owner reads.
+
+    The bound kernel reads its runtime input specializations as soon as the
+    device IR is lowered, ahead of the heuristic that matches the program
+    (``CuteMmaDagHeuristic``), so this pass runs the same matcher on trial.
+    The trial installs no guard (they are the heuristic's match's to
+    install) and leaves the keyed strides and sizes as it found them; the
+    heuristic's match checks its answer.  A program the owner lowers no
+    config of (``mma_dag_lowers_some_config``: a folded tile it cannot
+    stage at the inputs' bound bases, a query or cache whose base is not
+    16-byte aligned, or a fixed tile axis no tile admits, a head group of
+    three queries per KV head) is no such program: the binding keeps the
+    ordinary keys and ``off``, as without the owner.  A runtime-owner
+    binding keys its inputs' base residues and not their size residues
+    (``memory_ops.key_vec_alignment_by_bases``) and no fact of the ordinary
+    lowering (``CuteEnvState.owner_replaces_fragments``), and its mode
+    domain has no ``off`` (``enable_cute_mma_dag_search``): one binding
+    serves every size of its bucket."""
+    env = CompileEnvironment.current()
+    state = cute_env_state(env)
+    state.runtime_owner_only = func is not None and _runtime_owner_program(
+        env, func, device_ir
+    )
+    if state.runtime_owner_only:
+        from .memory_ops import key_vec_alignment_by_bases
+
+        key_vec_alignment_by_bases(env)
+
+
+def _runtime_owner_program(
+    env: CompileEnvironment, func: HostFunction, device_ir: DeviceIR
+) -> bool:
+    """The trial match of ``key_runtime_owner_pass``: whether
+    ``match_mma_dag`` takes the whole kernel as a program with a row-mapped
+    access (``CuteMmaDagFacts.owner_only``) and a root axis of runtime
+    extent (``Axis.dynamic``) that the owner lowers some config of
+    (``mma_dag_lowers_some_config``, which the heuristic's cross-check asks
+    of its own facts: not where the binding keys an input base at a residue
+    that is no multiple of 16 bytes, or no tile passes the admission; the
+    binding then keeps the ordinary lowering's keys and ``off``)."""
+    from .cute_mma_dag import match_mma_dag
+    from .cute_mma_dag import mma_dag_facts
+    from .cute_mma_dag import mma_dag_lowers_some_config
+
+    if env.settings.static_shapes:
+        return False
+    shape_facts = env.codegen_facts()
+    residues = env.bound_runtime_input_specialization_results
+    try:
+        # (The matcher reads the host function's IR, which
+        # ``lower_to_device_ir`` has not returned yet.)
+        with func, func.lent_device_ir(device_ir), env.shape_env.suppress_guards():
+            program = match_mma_dag(device_ir.graphs)
+            if (
+                program is None
+                or not any(access.row_map is not None for access in program.accesses)
+                or not any(axis.dynamic for axis in program.axes)
+            ):
+                return False
+            # The bases are read from the residues the binding will key,
+            # which the runtime records after the lowering: evaluate the
+            # registered classifiers here, as the heuristic's facts do.
+            if env.runtime_arg_values_by_name:
+                env.snapshot_runtime_input_specialization_results(
+                    env.runtime_arg_values_by_name
+                )
+            return mma_dag_lowers_some_config(mma_dag_facts(program))
+    finally:
+        env.bound_runtime_input_specialization_results = residues
+        # A match keys the strides and sizes its program bakes in
+        # (``_Matcher.key_baked_metadata``): the heuristic's match does.
+        env.restore_codegen_facts(shape_facts)
+
+
 # One entry per stage, in pipeline order; a stage runs its passes in order.
 _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     DeviceIRStage.BEFORE_RANDOM_OPS: (
@@ -1005,6 +1085,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
         search_surface.register_matmul_alias_specializations,
     ),
     DeviceIRStage.AFTER_POINTWISE_FACTS: (
+        key_runtime_owner_pass,
         search_surface.restore_pointwise_flatten_choices,
         search_surface.record_staged_batched_store_sites,
         search_surface.floor_single_axis_pointwise_warp_search,

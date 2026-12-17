@@ -16,7 +16,7 @@ import torch
 
 from ...language import memory_ops
 from .analysis.match_common import node_tensor
-from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+from .memory_ops import _vec_alignment_key
 from .memory_ops import tensor_has_specialized_base_alignment
 from .row_resident import RowResidentPlan
 from .row_resident import RowStore
@@ -229,7 +229,7 @@ def prove_row_matrix_transport(
             actual = env.runtime_arg_values_by_name.get(name)
             source = env.tensor_input_source(tensor)
             specialization = env.runtime_input_specializations.get(
-                _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+                _vec_alignment_key(env)
             )
             if (
                 not isinstance(actual, torch.Tensor)

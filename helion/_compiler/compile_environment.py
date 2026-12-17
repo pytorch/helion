@@ -258,6 +258,14 @@ class RuntimeInputSpecialization:
     # Classifier results may retain explicit input owners. This cache-lifetime
     # requirement also applies to later traces inheriting the published guard.
     retains_input_identity: bool = dataclasses.field(default=False, compare=False)
+    # Whether a binding whose trace does not register this specialization can
+    # share a signature's schema that holds it
+    # (``Kernel._runtime_specialization_extensions``): its key then holds the
+    # published result, which its code does not read, and its snapshot of the
+    # reusable results leaves that out.  Otherwise every binding of a schema
+    # registers each of its specializations that has
+    # ``reusable_tensor_properties``; one without them is always optional.
+    optional_in_schema: bool = dataclasses.field(default=False, compare=False)
 
     # Properties a standalone dispatcher can recompute, independently of
     # whether eagerly compiled code can reuse a snapshot of the result.

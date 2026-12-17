@@ -61,12 +61,14 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import itertools
 import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
+from typing import NamedTuple
 from typing import cast
 
 import sympy
@@ -2784,6 +2786,11 @@ class CuteMmaDagFacts:
     # A register-converted byte tile whose source cannot be staged as whole
     # 16-byte packets (``async_tile_reason``): the warp mode declines it.
     unstaged_byte_tiles: bool = False
+    # The planner declines every config over a folded operand tile
+    # (``declined_folded_tile_reason``): one that cannot be staged by
+    # 16-byte packets or boxes, or whose pass addresses its source by other
+    # than two tile dims.
+    declined_folded_tiles: bool = False
     # Loop axes whose last trip may be partial (a block that does not divide
     # a static extent): ``ragged_loop_axes``.
     ragged_loop_axes: frozenset[int] = frozenset()
@@ -2941,6 +2948,13 @@ class CuteMmaDagFacts:
     @property
     def live_groups(self) -> tuple[tuple[int, ...], ...]:
         return self.live or (tuple(range(len(self.frags))),)
+
+    @functools.cached_property
+    def witness(self) -> MmaDagWitness | None:
+        """``mma_dag_witness`` of these facts, searched once: a binding
+        asks it in its cross-check, mode domain, normalization, reference,
+        seeds and promotion."""
+        return mma_dag_witness(self)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11713,6 +11727,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
             for dot in program.dots
             for operand in (dot.a, dot.b)
         ),
+        declined_folded_tiles=declined_folded_tile_reason(env, program) is not None,
         ragged_loop_axes=ragged_loop_axes(program),
         int8_dots=any(dot.a.dtype == torch.int8 for dot in program.dots),
         tcgen05=tcgen05_facts(program),
@@ -11980,6 +11995,36 @@ def staged_store_reason(env: CompileEnvironment, store: Store, bn: int) -> str |
     return None
 
 
+def declined_folded_tile_reason(
+    env: CompileEnvironment, program: MmaDagProgram
+) -> str | None:
+    """Why ``plan_mma_dag`` declines every config of ``program`` over one of
+    its folded operand tiles (one loaded through ``Access.row_map``; None:
+    it declines none so, as far as the bound inputs tell), in either mode.
+    The planner stages a folded tile by 16-byte packets or boxes or not at
+    all: the synchronous lane loads address a row by one stride, which such
+    a tile has not.  The reasons it cannot are the config-free half of
+    ``async_route_reason``: the dtypes, the contiguous columns, and the base
+    residues and strides the binding keys.  A pointwise or converting pass
+    over a staged folded tile addresses an element of its source by two
+    tile dims (``pass_source_dims``)."""
+    for dot in program.dots:
+        for operand in (dot.a, dot.b):
+            load = operand.load
+            if operand.kind == "frag" or load is None or load.row_map is None:
+                continue
+            reason = async_route_reason(env, operand)
+            if reason is not None:
+                return reason
+            if (
+                not operand.register_convert
+                and (load.dtype != operand.dtype or operand.pointwise)
+                and pass_source_dims(env, program, load.node) != 2
+            ):
+                return "a pass over a folded operand tile of other than two dims"
+    return None
+
+
 def tensor_memory_folded_pass_reason(program: MmaDagProgram) -> str | None:
     """Why the tensor-memory mode lowers no config of ``program`` (None: no
     such reason; ``tcgen05_facts`` admits no program with one): a folded
@@ -12025,6 +12070,67 @@ def pass_source_dims(
             continue
         dims += 1
     return dims
+
+
+class MmaDagWitness(NamedTuple):
+    """A config the owner lowers (``mma_dag_witness``): its mode, the
+    sizes of its blocks, its warps and its stages."""
+
+    mode: str
+    sizes: dict[int, int]
+    warps: int
+    stages: int
+
+
+def mma_dag_witness(facts: CuteMmaDagFacts) -> MmaDagWitness | None:
+    """The first config of the program that the owner lowers at the bound
+    inputs: one whose tiles, warps and stages ``mma_dag_config_reason``
+    admits in a mode of the program, where the planner declines no folded
+    operand tile at every config (``CuteMmaDagFacts.declined_folded_tiles``:
+    a tile it cannot stage, or one whose pass it cannot address).  None:
+    the owner lowers no config of it.
+
+    The witnesses are the configs the normalizer and the seeds reach: the
+    repair of a config that names no tile, warp count or stage depth
+    (``mma_dag_repair``) in the warp mode and, where the program has one,
+    the tensor-memory mode, then the first seed of either mode's ladder
+    (``mma_dag_seed_configs``, ``tcgen05_seed_configs``), from which the
+    seed planner ranks its seeds.  Without a witness neither the
+    normalizer nor the seeds find a config the owner lowers: a fixed tile
+    axis whose block size is no power of two (a head group of three
+    queries per KV head) fails at every tile of both modes.  The warp
+    repair comes first: where it succeeds, the answer costs a fraction of
+    a millisecond.  The repairs only shrink a tile, so a ladder can hold
+    alone: at head dim 512, 32 query heads over one KV head at one page a
+    loop (the repair's start) are a 32x16 fragment that eight warps cannot
+    tile and four hold in no fewer than 144 registers a thread, where the
+    warp ladder's two pages run at eight warps."""
+    from .cute_mma_dag_tcgen05 import tcgen05_seed_configs
+
+    if facts.declined_folded_tiles:
+        return None
+    tensor_memory = facts.tcgen05 is not None
+    repaired = mma_dag_repair(facts, {}, None, None)
+    if repaired is not None:
+        return MmaDagWitness(MMA_DAG_WARP, *repaired)
+    if tensor_memory:
+        repaired = mma_dag_repair(facts, {}, None, None, MMA_DAG_TCGEN05)
+        if repaired is not None:
+            return MmaDagWitness(MMA_DAG_TCGEN05, *repaired)
+    seeds = mma_dag_seed_configs(facts)
+    if seeds:
+        return MmaDagWitness(MMA_DAG_WARP, *seeds[0])
+    if tensor_memory:
+        seeds = tcgen05_seed_configs(facts)
+        if seeds:
+            return MmaDagWitness(MMA_DAG_TCGEN05, *seeds[0])
+    return None
+
+
+def mma_dag_lowers_some_config(facts: CuteMmaDagFacts) -> bool:
+    """Whether the owner lowers some config of the program at the bound
+    inputs: whether it has a witness (``CuteMmaDagFacts.witness``)."""
+    return facts.witness is not None
 
 
 def frag_register_route(

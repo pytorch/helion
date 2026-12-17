@@ -364,12 +364,42 @@ def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
 
 
 _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_matrix_v3"
+# The same inputs' base residues and stride facts without their size residues:
+# what a runtime-owner binding registers in place of the key above
+# (``key_vec_alignment_by_bases``).  One binding registers one of the two
+# (``_vec_alignment_key``).
+_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_bases_v1"
+
+
+def _vec_alignment_key(env: CompileEnvironment) -> str:
+    """The key of the vector-alignment specialization ``env`` registers:
+    the bases-only one of a runtime-owner binding, else the full one."""
+    if _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY in env.runtime_input_specializations:
+        return _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+    return _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
 
 
 def _persistent_vec_alignment_matrix_signature(
     values: Sequence[object],
 ) -> Hashable:
     return tuple(_persistent_vec_alignment_signature((value,)) for value in values)
+
+
+def _base_alignment_matrix_signature(values: Sequence[object]) -> Hashable:
+    """``_persistent_vec_alignment_matrix_signature`` without the size
+    residues: each input's base residue and stride facts, with ``None`` in
+    place of its sizes (the key of a runtime-owner binding,
+    ``key_vec_alignment_by_bases``)."""
+    return tuple(
+        None if signature is None else (signature[0], None, signature[2])
+        for signature in (
+            cast(
+                "tuple[int, object, object] | None",
+                _persistent_vec_alignment_signature((value,)),
+            )
+            for value in values
+        )
+    )
 
 
 def _persistent_vec_alignment_prepared_guard(
@@ -431,17 +461,61 @@ def register_persistent_vec_alignment_specializations(
         return
     env.register_runtime_input_specialization(
         _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
-        RuntimeInputSpecialization(
-            sources=sources,
-            classifier_identity=(
-                "byte_alignment_matrix_v3",
-                _CUTE_ALIGNMENT_MAX_BYTES,
-                tuple(map(repr, sources)),
-            ),
-            classifier=_persistent_vec_alignment_matrix_signature,
-            reusable_tensor_properties=frozenset(("data_ptr",)),
-            prepared_guard_factory=_persistent_vec_alignment_prepared_guard,
+        _vec_alignment_specialization(sources, size_residues=True),
+    )
+
+
+def key_vec_alignment_by_bases(env: CompileEnvironment) -> None:
+    """Key a binding whose every config an MMA dataflow owner lowers over a
+    runtime extent (``ir_passes.key_runtime_owner_pass``) by its inputs'
+    base residues and strides and not their size residues: only the
+    ordinary lowering's packets read those
+    (``tensor_has_specialized_dim_multiple``), and the binding then serves
+    every size of its bucket.  The bases-only key replaces the full one
+    under a key of its own (``_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY``), so
+    that bindings of one signature that decide either way share its schema
+    (``_vec_alignment_specialization``)."""
+    specialization = env.runtime_input_specializations.pop(
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY, None
+    )
+    if specialization is not None:
+        env.register_runtime_input_specialization(
+            _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY,
+            _vec_alignment_specialization(specialization.sources, size_residues=False),
+        )
+
+
+def _vec_alignment_specialization(
+    sources: tuple[Source, ...], *, size_residues: bool
+) -> RuntimeInputSpecialization:
+    """The vector-alignment key of ``sources``: each input's base residue,
+    sizes modulo its widest vector (unless not ``size_residues``) and stride
+    facts.
+
+    Bindings of one signature can register either form: a call whose layout
+    the MMA dataflow owner declines (a query that is a view of a fused qkv
+    tensor) and one it lowers can share a bucket.  Each form is optional in
+    the signature's schema (``RuntimeInputSpecialization
+    .optional_in_schema``): a binding is keyed by both once both are
+    published, and its code reads its own form's results only."""
+    if size_residues:
+        name, classifier = (
+            "byte_alignment_matrix_v3",
+            _persistent_vec_alignment_matrix_signature,
+        )
+    else:
+        name, classifier = "byte_alignment_bases_v1", _base_alignment_matrix_signature
+    return RuntimeInputSpecialization(
+        sources=sources,
+        classifier_identity=(
+            name,
+            _CUTE_ALIGNMENT_MAX_BYTES,
+            tuple(map(repr, sources)),
         ),
+        classifier=classifier,
+        reusable_tensor_properties=frozenset(("data_ptr",)),
+        prepared_guard_factory=_persistent_vec_alignment_prepared_guard,
+        optional_in_schema=True,
     )
 
 
@@ -511,8 +585,9 @@ def runtime_tensor_has_specialized_alignment(
 ) -> bool:
     """``tensor_has_specialized_base_alignment``, refusing a live example
     input whose own signature (base residue, size residues and strides)
-    differs from the bound one, and every input of a binding from an outer
-    trace's FakeTensors, alive or not.
+    differs from the bound one, every input of a binding from an outer
+    trace's FakeTensors, alive or not, and every input of a binding whose key
+    holds no size residues.
 
     The bound signature decides, so the proof does not depend on which of the
     bound kernel's weakly held example inputs a direct ``to_code`` still finds
@@ -528,15 +603,17 @@ def runtime_tensor_has_specialized_alignment(
         # An outer trace's inputs (Dynamo, make_fx): those callers would read
         # that trace's chosen sizes and strides as this tensor's.
         return False
-    specialization = env.runtime_input_specializations.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
+    specialization = env.runtime_input_specializations.get(_vec_alignment_key(env))
     assert specialization is not None  # the base alignment above read it
     for source in specialization.sources:
+        bound = _bound_vec_alignment_signature(env, source)
+        if bound is not None and bound[1] is None:
+            # A runtime-owner binding keys no size residues
+            # (``key_vec_alignment_by_bases``): it serves calls of other
+            # sizes than its example inputs', whose live sizes prove nothing.
+            return False
         live = env.live_example_input(source)
-        if live is not None and _persistent_vec_alignment_signature(
-            (live,)
-        ) != _bound_vec_alignment_signature(env, source):
+        if live is not None and _persistent_vec_alignment_signature((live,)) != bound:
             return False
     return True
 
@@ -575,20 +652,19 @@ def tensor_has_specialized_tma_alignment(
 
 def _bound_vec_alignment_signature(
     env: CompileEnvironment, source: Source | None
-) -> tuple[int, tuple[int, ...], tuple[tuple[bool, int], ...]] | None:
+) -> tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None:
     """The bound alignment signature of an input source, if it was specialized.
 
     ``_persistent_vec_alignment_signature`` records ``(data_ptr % 32,
     size % max_vector_elements per dim, (stride == 1, stride_bytes % 32) per
-    dim)``; the readers below each derive one cache-key-backed fact from it
-    without retaining the example inputs.
+    dim)``, with ``None`` for the size residues in a binding that does not
+    key them (``key_vec_alignment_by_bases``); the readers below each
+    derive one cache-key-backed fact from it without retaining the example
+    inputs.
     """
-    specialization = env.runtime_input_specializations.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
-    facts = env.bound_runtime_input_specialization_results.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
+    key = _vec_alignment_key(env)
+    specialization = env.runtime_input_specializations.get(key)
+    facts = env.bound_runtime_input_specialization_results.get(key)
     if (
         source is None
         or specialization is None
@@ -597,7 +673,7 @@ def _bound_vec_alignment_signature(
     ):
         return None
     signatures = cast(
-        "tuple[tuple[int, tuple[int, ...], tuple[tuple[bool, int], ...]] | None, ...]",
+        "tuple[tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None, ...]",
         facts,
     )
     return signatures[specialization.sources.index(source)]
@@ -673,7 +749,9 @@ def tensor_has_specialized_dim_multiple(
     never reuses this code.  That holds only while the binding's dispatch
     guards are enforced (``CompileEnvironment.dispatch_guards_enforced``):
     Inductor's render of a dynamic-shape graph took the residue from a
-    placeholder input and runs at every size the graph accepts.
+    placeholder input and runs at every size the graph accepts.  A
+    runtime-owner binding keys no size residues
+    (``key_vec_alignment_by_bases``) and proves none.
     """
     if (
         not env.dispatch_guards_enforced
@@ -688,6 +766,7 @@ def tensor_has_specialized_dim_multiple(
     signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
     return (
         signature is not None
+        and signature[1] is not None
         and dim < len(signature[1])
         and signature[1][dim] % multiple == 0
     )

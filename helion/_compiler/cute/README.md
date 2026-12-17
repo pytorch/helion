@@ -284,9 +284,14 @@ modes lower them.
   the rows of a tile (`q[tokens, heads, :].flatten(0, 1)`), a part may read
   its index through a table (`key_cache[page_ids, ...]`), and rows at or past
   a limit (`RowLimit`) load as zero and are not stored.  The ordinary
-  lowering refuses these programs, so the owner leads the mode domain
-  (`CuteMmaDagFacts.owner_only`) and a config that names tiles alone takes
-  the mode, warps and stages that run them.
+  lowering refuses these programs at their default tiles, so the owner
+  leads the mode domain (`CuteMmaDagFacts.owner_only`) and a config that
+  names tiles alone takes the mode, warps and stages that run them.  Over a
+  runtime extent the binding keys only what the owner reads, and `off` is
+  no value of its domain (`ir_passes.key_runtime_owner_pass`).  A binding
+  the owner lowers no config of (`mma_dag_surface.owner_lowers_nothing`)
+  leads with `off` instead, and its default is the ordinary lowering at
+  the smallest tiles.
 - The warp mode stages a folded tile with `cp.async` packets, each thread
   forming its row's address from the parts.  The tensor-memory mode (64 or
   128 fragment rows) fetches it with tensor-map boxes

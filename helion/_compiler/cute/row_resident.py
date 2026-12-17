@@ -27,7 +27,7 @@ from .cute_epilogue import Tcgen05UnaryEpilogueChain
 from .cute_epilogue import analyze_tcgen05_unary_epilogue_chain
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .epilogue_fanout import _fresh_returned_tensors
-from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+from .memory_ops import _vec_alignment_key
 from .memory_ops import tensor_has_specialized_tma_alignment
 from .promote_output_axis import _access_tensor
 from .state import cute_env_state
@@ -419,7 +419,7 @@ def prove_row_resident(
             value = env.runtime_arg_values_by_name.get(name)
             source = env.tensor_input_source(inputs[name])
             specialization = env.runtime_input_specializations.get(
-                _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+                _vec_alignment_key(env)
             )
             if (
                 not isinstance(value, torch.Tensor)

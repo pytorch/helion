@@ -1519,6 +1519,7 @@ def _apart_sources(
     from ..._compiler.cute.memory_ops import (
         _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
     )
+    from ..._compiler.cute.memory_ops import _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
     from ..._compiler.cute.selection.radix_selection import _PACKET_ALIGNMENT_KEY
     from ..._compiler.runtime_tensor_guards import (
         _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY,
@@ -1527,6 +1528,7 @@ def _apart_sources(
     specializations = bound.env.runtime_input_specializations
     supported = {
         _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
+        _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY,
         _PACKET_ALIGNMENT_KEY,
         _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY,
         PLACED_ROWS_ONE_DEVICE_KEY,

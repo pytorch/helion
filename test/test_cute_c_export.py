@@ -28,9 +28,15 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 import helion
 from helion import exc
+from helion._compiler.cute.memory_ops import _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
+from helion._testing import EXAMPLES_DIR
+from helion._testing import import_path
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.paged_attention_batch import kernel_arguments
+from helion._testing.paged_attention_batch import paged_batch
 from helion.experimental import cute_export
 from helion.experimental.cute_export import CuteCParameter
 from helion.experimental.cute_export import CuteCScalar
@@ -1082,3 +1088,67 @@ def test_a_runtime_layout_launch_takes_its_sizes_and_strides(tmp_path: Path) -> 
     out = torch.empty(128, 96, device=DEVICE, dtype=torch.bfloat16)
     export.launch(x, y, out)
     torch.testing.assert_close(out, (x.float() @ y.float()).to(torch.bfloat16))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_runtime_owner_binding_exports_its_base_residues(tmp_path: Path) -> None:
+    """The paged attention example over dynamic shapes binds as a
+    runtime-owner binding (``ir_passes.key_runtime_owner_pass``), whose key
+    holds its inputs' base residues and not their size residues
+    (``memory_ops.key_vec_alignment_by_bases``): the export preserves that
+    key as it does the full alignment key, and its launch runs the call."""
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    kernel = module.paged_attention_kernel
+    batch = paged_batch(
+        [1] * 4,
+        [40, 37, 20, 50],
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=64,
+        dtype=torch.float16,
+        device=DEVICE,
+    )
+    args = kernel_arguments(module, batch)
+    kernel.reset()
+    try:
+        bound = kernel.bind(args)
+        assert cute_env_state(bound.env).runtime_owner_only
+        assert (
+            _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+            in bound.env.runtime_input_specializations
+        )
+        export = cute_export.export_cute_kernel_to_c(
+            kernel,
+            args,
+            helion.Config(block_sizes=[1, 4, 4], cute_mma_dag="warp"),
+            tmp_path,
+            "paged",
+        )
+    finally:
+        kernel.reset()
+    # The call's tensors in the launch's order: tensors of one layout in the
+    # kernel's order, the output that the host code allocates last.
+    q = batch[0]
+    assert isinstance(q, torch.Tensor)
+    out = torch.empty_like(q)
+    pool = [arg for arg in args if isinstance(arg, torch.Tensor)] + [out]
+    call = []
+    for tensor in export.tensors:
+        match = next(
+            candidate
+            for candidate in pool
+            if candidate.dtype == tensor.dtype
+            and tuple(candidate.shape) == tensor.shape
+            and candidate.stride() == tensor.stride
+        )
+        pool = [candidate for candidate in pool if candidate is not match]
+        call.append(match)
+    assert not pool
+    export.launch(*call, *(scalar.value for scalar in export.scalars))
+    torch.testing.assert_close(
+        out.float(),
+        module.paged_attention_reference(*batch).float(),
+        atol=2e-2,
+        rtol=2e-2,
+    )
