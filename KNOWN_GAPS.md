@@ -4991,8 +4991,10 @@ these labelled lines.
 
 - Area: Triton backend, the true division of two float16 tensors
   (`GenerateASTFromInductor.truediv`,
-  `inductor_lowering._rounded_result_dtype`) and the arithmetic and the
-  compares that read the quotient in the same kernel. Measured on a B200
+  `inductor_lowering._rounded_result_dtype`) and the arithmetic, the
+  compares and the argreduces (`torch.argmax`, `torch.argmin`, the
+  indices of `torch.max` and `torch.min` over a dim) that read the
+  quotient in the same kernel. Measured on a B200
   (a quotient past float16's range) and in Triton's CPU interpreter (one
   inside it and one below it). CuTe renders the same statements for these
   kernels and was not run.
@@ -5071,6 +5073,15 @@ these labelled lines.
   fp32 and zero in float16: `(x / y) * z` stores 2**-14 for eager's 0.0.
   The same results at origin/main 1b187725a and at this entry's commit.
   These kernels were not run on a device, nor with bfloat16 tensors.
+
+  An argreduce compares the fp32 quotients too. `x` and `y` are float16
+  tensors of 16 rows of two columns, 65504 in `x` and 0.5 and 0.25 in
+  `y`: both quotients are infinities in float16, and eager's
+  `torch.argmax(x / y, -1)` is 0. The kernel's
+  `torch.argmax(x[tile, :] / y[tile, :], -1)` is 1 (in Triton's CPU
+  interpreter, on main at c6ac8d2f4 and c0e91ae08), and so is the index of
+  `torch.max(x[tile, :] / y[tile, :], -1)` at this entry's commit, whose
+  value is eager's infinity.
 - Since: on `main` when this entry was added.
   Three forms that do not compile on `main` (the first two fail in
   Triton's compiler, the third raises when it is bound) compile now and
@@ -5083,7 +5094,10 @@ these labelled lines.
   loaded differ in 0 and in 2 (that kernel multiplies by the number's
   reciprocal, as eager does on a CUDA device, and the reference is
   eager on the CPU). The power was not run: the interpreter has no
-  `pow`.
+  `pow`. `torch.max` and `torch.min` over a dim of more than one
+  element did not compile on main at c6ac8d2f4 nor c0e91ae08; traced as
+  an argreduce and a second reduction, they compile now and their
+  indices reach it.
 - Why deferred: a fix is one more case of `_rounded_result_dtype`, the
   quotient of two 16-bit tensors cast to its dtype where it is computed.
   That adds a cast to the generated code of every Triton kernel that
@@ -6167,6 +6181,76 @@ these labelled lines.
   -32768 for it, holds the three int16 cells above to eager's number or
   to this entry's.
 
+## pallas-tpu-argreduce-returns-the-last-of-equal-extrema
+
+- Area: `torch.argmax` and `torch.argmin` over a dim in Pallas kernels on
+  a TPU (not under `pallas-interpret`): their lowering,
+  `PallasBackend.argreduce_result_expr` in
+  `helion/_compiler/pallas/backend.py`, which emits `jnp.argmax` or
+  `jnp.argmin` of the block over the reduced axis (Mosaic's
+  `tpu.reduce_index`). `torch.max` and `torch.min` over a dim of more
+  than one element do not reach it: they would take their index from it,
+  and Pallas declines them (`Backend.argreduce_returns_first_extremum`,
+  `_note_extrema_with_index` in `helion/_compiler/device_ir.py`).
+  Measured for an argmax; an argmin was not run on a TPU.
+- What is wrong: CI's Pallas TPU job
+  (test-tpu-py3.12-pytorch-nightly-pallas-tpu, JAX 0.12.1, libtpu
+  0.0.53.2) measured it through `torch.max` over a dim, in an earlier
+  version of the change that added this entry, which compiled that form
+  on Pallas. With `x` the 16 float32 rows of 28 elements of
+  `extremum_rows()` (`helion/_testing/max_min_dim_kernels.py`), their
+  NaNs replaced by 7.0, and inside `for tile_n in hl.tile(n):`
+
+  ```python
+  value, index = torch.max(x[tile_n, :], dim=-1)
+  ```
+
+  at `block_size=8`, whose index was `jnp.argmax(load, axis=1)` of the
+  16 x 28 block and whose value the element at that index: rows 0 to 9,
+  which repeat a pattern of four seven times so that each row's maximum
+  recurs, gave the indices `[26, 27, 27, 24, 25, 25, 25, 25, 127, 25]`,
+  where eager returns `[0, 0, 1, 0, 0, 0, 1, 1, 0, 0]`, and rows 10 to
+  15, random rows without ties, eager's indices. Each index but row 8's
+  is the last position of the row's maximum, where eager returns the
+  first, and the value followed the index (in rows 4 and 5, whose
+  maximum is a zero of both signs, the other zero). Row 8, whose 28
+  elements are all -inf, got the index 127, outside the row. Under
+  `pallas-interpret` that kernel returned eager's values and indices.
+  Rows that hold a NaN were not run on a TPU. A plain argmax,
+
+  ```python
+  out[tile_n] = torch.argmax(x[tile_n, :], dim=-1).to(torch.int32)
+  ```
+
+  at `block_size=8`, renders the same `jnp.argmax(load, axis=1)` of the
+  same 16 x 28 block, in a module byte-identical at this entry's change
+  and at upstream main a6dff3db4, and under `pallas-interpret` it
+  returns eager's indices for these rows. Its first run on a TPU on
+  tied rows is the test below, in CI.
+- Since: on `main` when this entry was added, by its code: the argreduce
+  is the same `jnp.argmax`/`jnp.argmin` there. It was not run there on a
+  TPU (no TPU was at hand, and upstream's Pallas argreduce test,
+  `test_argmin_reduction`, takes random rows without ties); the entry
+  was recorded on the maintainer's decision without that run.
+- Why deferred: a fix is another form of the argreduce, the first index:
+  the block's maximum (minimum), a comparison of each element with it
+  and the minimum of the positions that hold it, with NaN (eager's first
+  NaN) handled and the lanes beyond the row left out. It changes the
+  generated code and the timing of every Pallas argreduce, of kernels
+  that compile and run today, in a subsystem that the change that added
+  this entry does not otherwise touch, and only a TPU can judge it:
+  `pallas-interpret` already returns eager's indices, so no CPU test
+  tells the fixed code from today's.
+- Pinned by: `test/test_pallas.py`,
+  `test_tpu_argmax_returns_the_last_of_equal_maxima`, on a TPU only:
+  the plain argmax above (`pallas_argmax_reduction`) on these rows, each
+  row that repeats its maximum held to the last position of the maximum
+  (127 for the row of -inf, the measured index) and each other row to
+  eager's index; its message gives the kernel's and eager's indices of
+  the rows that differ. Under `pallas-interpret`,
+  `test_argmax_reduction_returns_the_first_of_equal_maxima` holds the
+  same kernel on these rows to eager's indices.
+
 ## pallas-16-bit-power-computed-on-16-bit-lanes
 
 - Area: the Pallas backend on a real TPU: `torch.pow` and `**` of a
@@ -6443,6 +6527,91 @@ these labelled lines.
   every index dtype: a change of the code of every kernel with one.
 
 - Pinned by: `test/test_unsigned_index_operand.py::test_an_int_argument_is_computed_with_in_the_type_of_its_value`.
+
+## looped-reduction-over-a-symbolic-stop-near-int32-on-triton
+
+- Area: Triton, and Gluon and TileIR, which inherit its backend: a rolled
+  reduction (`reduction_loops`) over a symbolic extent (an int argument, a
+  size without static shapes, an expression of them) under a 32- or 64-bit
+  index dtype, the automatic one included
+  (`LoopedReductionStrategy.codegen_device_loop` in
+  `helion/_compiler/reduction_strategy.py`,
+  `TritonBackend.reduction_loop_bounds_from_host`). Under an 8- or 16-bit
+  index dtype the host computes the loop's bounds, and none of this occurs;
+  nor in a kernel that takes `torch.max` or `torch.min` over a dim of
+  more than one element, whose loops take the host's bounds under every
+  index dtype (no such kernel compiled before their decomposition; one
+  of a 0-dim operand or of a literal dim of extent 1 compiled, is
+  lowered as before and keeps the loops above).
+
+- What is wrong: the loop runs to the extent as device code names or
+  computes it, `for roffset_1 in tl.range(0, n, _REDUCTION_BLOCK_1)`, and
+  Triton types the extent by its value at the launch (int32 below 2**31,
+  int64 from there), and the loop's counter and offset with it:
+
+      x = a.expand(-1, n)                  # a [2, 1]; n an int argument
+      for tile_m in hl.tile(a.size(0)):    # reduction_loops=[256]
+          out[tile_m] = x[tile_m, :].sum(-1)   # or torch.argmax(..., dim=-1)
+
+  For n from 2**31 - 255 to 2**31 - 1 the int32 counter's last increment
+  wraps: compiled for sm_100 on the CPU for n = 2**31 - 1, the sum's PTX
+  adds 256 to an int32 counter (`add.s32`) and compares the sum with n
+  (`setp.lt.s32`), so after the last chunk the counter is -2**31 and the
+  loop does not end (measured under the automatic index dtype; the
+  counter takes the type of n under every index dtype). Without static
+  shapes, an extent that device code computes from size arguments is
+  computed in their launch type: the argmax of the rows of
+  `a.expand(-1, 1 << 33)[row, s : (2**27 + 1) * s]` with `s = x.size(1)`
+  of 32 computes `symnode_0 = 134217728 * s` in int32, which wraps to 0,
+  and in Triton's CPU interpreter returns 2147483647 for each row where
+  eager returns 0 (the automatic index dtype). Measured on CPU with
+  Triton 3.9.0 at 148b6d980 and with the change that added this entry,
+  whose loops these kernels share (it gives the positions of such a loop
+  and the first value of a looped argmin or argmax's index `+ 0 * n`, so
+  that the argmax from 2**31, which Triton refused under the automatic
+  index dtype, int32 and uint32, compiles, and Triton's CPU interpreter,
+  which refused the positions at the offset 2**31, runs past it).
+
+- Since: on `main` when the entry was added (reproduced at 148b6d980).
+
+- Why deferred: each fix changes the machine code of loops that work
+  today. The counter and the computed extent take the fix that an 8- or
+  16-bit index dtype takes: the host computes the extent
+  (`reduction_extent`) and the loop's stop, rounded up to a multiple of
+  the chunk (`reduction_stop = 256 * ((255 + n) // 256)`), each typed by
+  its value at the launch, and the positions add `+ 0 * reduction_stop`.
+  Under the other index dtypes it changes every looped reduction over a
+  symbolic extent, the pretuned kernels' among them, and it compiled to
+  slower machine code. Its Triton IR, LLVM IR and PTX differ only in the
+  added argument and the loop's bound, but with the loop's stop a value
+  other than the mask's extent ptxas (CUDA 13.4, sm_100 and sm_103)
+  schedules the loop otherwise: in the pretuned rms_norm's B200 config at
+  2048 x 16384 the four 16-byte loads of each thread go into one register
+  quad instead of four, one load in flight where there were four, and on
+  a GB300 it took 39.36 µs in each of two rounds where it took 29.12 and
+  28.74; layer_norm took 45.50 µs where it took 41.41 and 40.51 at
+  8192 x 5120, and read higher in both rounds at every shape from
+  4096 x 8704 to 4096 x 14336. A fix of the computed extent alone, the
+  host's extent read by both the range and the mask with a zero term of
+  the device's expression to keep its type, leaves the pretuned norms'
+  loops alone but gives every looped reduction over an extent that device
+  code computes other machine code, which nobody has timed: a norm over
+  `x[row, 1:]` without static shapes (extent `-1 + x_size_1`) at the
+  rms_norm config above, compiled on the CPU for sm_100 and sm_103 in
+  both forms, gets another PTX and SASS (115 registers for 116, the
+  loop's loads in another order and other registers), in part because
+  Triton specializes the new argument by its value (divisible by 16).
+  Both have to be timed on the hardware of the kernels whose code they
+  change.
+
+- Pinned by: `test/test_reduction_strategy.py::test_a_looped_argmax_over_an_int_argument_keeps_its_loop`
+  and
+  `test/test_reduction_strategy.py::test_a_looped_norm_over_a_dynamic_size_keeps_its_loops`
+  (the loop to the extent under the 32- and 64-bit index dtypes), and
+  `test/test_reduction_strategy.py::test_a_computed_symbolic_extent_comes_from_the_host`
+  (the extent that device code computes under the automatic index
+  dtype); `test/test_reduction_strategy.py::test_torch_max_over_a_symbolic_extent_takes_the_hosts_bounds`
+  holds the kernels with `torch.max` out of it.
 
 ## where-arms-of-two-dtypes-selected-in-the-device-languages-promotion
 
@@ -7605,14 +7774,28 @@ these labelled lines.
 ## triton-interpreter-bfloat16-custom-comparison-and-constant
 
 - Area: CPU `TRITON_INTERPRET=1` execution of user-defined scan combines
-  with bfloat16 comparisons or ordinary mixed scalar constants.
+  with bfloat16 comparisons or ordinary mixed scalar constants, and, in
+  the interpreters of Triton 3.8.0 and triton-xpu 3.7.2, of `torch.max`
+  and `torch.min` over a dim of a bfloat16 row, whose value names a
+  bfloat16 constant.
 - What is wrong: scan the bf16 row `[-1, -2, -3]` in reverse with
   `return torch.where(a > b, a, b)`. The interpreter compares the
   unsigned storage words and produces `[-3, -3, -3]` instead of
   `[-1, -2, -3]`. A different callback, `return a + b + 1.0`, on
   three zeros fails at the generated `tl.full([], 1.0, tl.bfloat16)`
-  because the Triton 3.8 interpreter builder has no `get_bf16`.
-- Since: both forms reproduce with PyTorch 2.14/Triton 3.8 on main
+  because the Triton 3.8 interpreter builder has no `get_bf16`. So does
+  `v, i = torch.max(x[rows, :], -1)` in `for rows in hl.tile(m):` of a
+  bfloat16 `x`, and the same of `torch.min`: the value is an `amax` (an
+  `amin`) of the row in which every element but the one at the index is
+  the reduction's identity, `tl.full([], float('-inf'), tl.bfloat16)`
+  (`float('inf')`), persistent and rolled, in CI's PyTorch 2.14 B200
+  job, with Triton 3.8.0, and its PyTorch 2.13 XPU job, with triton-xpu
+  3.7.2, whose builder has no `get_bf16` either. `torch.max` and
+  `torch.min` over a dim of more than one element did not compile on
+  main; Triton 3.9's
+  interpreter makes the constant, and gives eager's values and indices
+  for those rows.
+- Since: both scan forms reproduce with PyTorch 2.14/Triton 3.8 on main
   `cf3ff1757` and with the scalar and array word-arithmetic fixes.
 - Why deferred: fixing these throughout custom graphs requires interpreting
   bf16 comparisons with the backend's unordered NaN and signed-zero
@@ -7623,6 +7806,61 @@ these labelled lines.
   original comparison and constant handling.
 - Pinned by: none. The three-word results and builder exception were
   reproduced in the real CPU interpreter.
+  `test/test_max_min_dim.py::test_triton_values_and_indices_match_eager`
+  checks the code of its two bfloat16 cases and compiles it, and skips
+  their interpreter run where the builder has no `get_bf16`
+  (`skip_unless_interpreter_has_bfloat16_constants`).
+
+## triton-interpreter-widens-bfloat16-subnormals-wrongly
+
+- Area: CPU `TRITON_INTERPRET=1` execution of Triton kernels that widen a
+  bfloat16 value to fp32, which the generated code does for an explicit
+  `.to(torch.float32)`, for the reductions it computes in fp32 such as
+  `torch.amax`, and for the value of `torch.max` and `torch.min` over a
+  dim of a bfloat16 row.
+- What is wrong: the interpreter converts a bfloat16 subnormal to the
+  wrong fp32 value (`cast_impl` and `_convert_float` in
+  `triton/runtime/interpreter.py`), where eager keeps its value. One
+  whose significand is a power of two becomes a zero of its sign, and the
+  others become another subnormal: `out[tile] = x[tile].to(torch.float32)`
+  in `for tile in hl.tile(x.size(0)):` stores, for the bfloat16 words
+  0x0001, 0x0002, 0x0004, 0x0040 and 0x8001 (2**-133, 2**-132, 2**-131,
+  2**-127, -2**-133), the values 0.0, 0.0, 0.0, 0.0 and -0.0, and for
+  0x0003, 0x0041 and 0x007f (3, 65 and 127 times 2**-133) the values
+  2**-127, 2**-132 and 126 times 2**-133; the smallest normal, 0x0080,
+  and the other normals are right. A widened subnormal stays between the
+  negative and the positive normals, so the comparisons that go wrong are
+  those among subnormals and zeros, and so does a subnormal result:
+  `torch.amax(x[rows, :], -1)` in `for rows in hl.tile(m):` of rows
+  `[-1.0, 2**-133]` gives 0.0 for eager's 2**-133. Of
+  `torch.max(x[rows, :], -1)`, whose value is such an `amax` and is wrong
+  where a subnormal is the extremum, the rows of the words
+  `[0x0003, 0x0004]`, `[0x0000, 0x0001]` and `[0xbf80, 0x0001]` (the
+  last is `[-1.0, 2**-133]`) give the value 0.0 in each for eager's
+  2**-131, 2**-133 and 2**-133, and eager's indices, 1, 1 and 1: the
+  argreduce widens the storage words itself in the interpreter: it calls
+  Helion's argreduce helpers (`helion_triton_helpers.max_with_index` and
+  the others), or in a kernel where that name can be another binding
+  copies of them in the kernel's module. Measured in Triton 3.9's CPU
+  interpreter: the conversion and `torch.amax` on main at `c6ac8d2f4`
+  and `c0e91ae08` (for the words 0x0001, 0x8001 and 0x0003 and the row
+  `[-1.0, 2**-133]`) and at this entry's commit, `torch.max` at this
+  entry's commit, where `torch.max` and `torch.min` over a dim of more
+  than one element compile; they did not compile on main.
+  `test/test_triton_ldexp.py` leaves bfloat16 subnormals out of its
+  interpreter runs for this reason.
+- Since: on `main` when this entry was added.
+- Why deferred: the conversion is the interpreter's, and every widening
+  of a bfloat16 value in an interpreted kernel goes through it. A fix in
+  Helion replaces each conversion of a bfloat16 value to fp32 that the
+  Triton backend emits, its own and those of Inductor's lowerings (the
+  upcast of loads and of reduction operands), with a widening of the
+  storage word that runs only in the interpreter, as `maximum`,
+  `minimum` and the argreduce helpers do for their operands: that changes
+  the generated code of every Triton kernel that widens bfloat16 values,
+  kernels that are right on the GPU, in the lowerings of loads,
+  conversions and reductions. The fix belongs in Triton's interpreter.
+- Pinned by: none.
 
 ## triton-singleton-tail-value-is-not-broadcast-to-every-write
 
@@ -12832,7 +13070,25 @@ these labelled lines.
   `TORCHINDUCTOR_USE_FAST_MATH=1`, origin/main lowers the exp of a kernel
   without `fast_math` to `tl_math.exp`, which the kernel named `libdevice`
   runs, and that commit gives such a kernel the code of a default process,
-  `libdevice.exp`, which it fails (measured on MI350 on both).
+  `libdevice.exp`, which it fails (measured on MI350 on both). The
+  argreduces call Helion's wrappers of Inductor's argreduce helpers
+  (`helion_triton_helpers.max_with_index` and the others), and copies of
+  the wrappers in the kernel's module, under reserved names
+  (`_helion_argreduce_max_with_index` and the others), in a kernel where
+  `helion_triton_helpers` can be another binding, the kernel's own name
+  among them (`TritonBackend._argreduce_helper`): a kernel of one
+  statement, `out[rows] = torch.argmax(x[rows, :], -1)` in
+  `for rows in hl.tile(m):`, on an 8 x 16 float32 tensor at its default
+  config, runs in Triton's CPU interpreter and compiles for sm90 on the
+  CPU under the name `helion_triton_helpers` and under the name
+  `triton_helpers`. On origin/main c0e91ae08 the one named
+  `triton_helpers` raises the error above when it is compiled and, in the
+  interpreter, `InterpreterError` (`AttributeError: 'function' object has
+  no attribute 'max_with_index'`), and the other runs. A rolled argreduce
+  starts its index at `helion_triton_helpers.integer_full(...)`, as on
+  origin/main: under the name `helion_triton_helpers` the same argmax in
+  chunks of 8 raises `AttributeError: 'function' object has no attribute
+  'integer_full'` in the interpreter.
 - Since: on `main` when the entry was added.
 - Why deferred: the device code reads these modules in the text that the
   lowerings write, Inductor's `TritonOverrides` included (`tl_math.sin`,

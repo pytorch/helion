@@ -19,6 +19,7 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.triton_codegen import interpret_triton_selection
 from helion.autotuner.config_fragment import PowerOfTwoFragment
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -26,6 +27,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
+    from pathlib import Path
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -724,3 +726,34 @@ def test_rows_the_search_leaves_unsplit_take_an_explicit_split(
         code = bound.to_code(config)
     assert _lines(code, "pid_rsplit =") == ["pid_rsplit = tl.program_id(1)"]
     assert "_rsplit_workspace, -1" in code
+
+
+@helion.kernel(backend="triton", static_shapes=True, index_dtype=torch.int8)
+def _sum_of_an_allocated_table(x: torch.Tensor) -> torch.Tensor:
+    # The bind compares only the arguments' element counts with the index
+    # dtype, so a table that the kernel allocates can be wider than it.
+    table = torch.arange(4 * 512, dtype=torch.float32, device=x.device).reshape(4, 512)
+    out = torch.empty([4], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(table.size(0)):
+        out[tile_m] = table[tile_m, :].sum(-1)
+    return out
+
+
+def test_split_chunks_take_int32_positions_under_a_narrow_index_dtype(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two chunks of 256 elements under int8: their positions take int32, as
+    # under every 8- or 16-bit index dtype.  In int8, lanes 128 to 255 of
+    # each chunk read the 128 elements before it.
+    x = torch.zeros(1, 32, dtype=torch.int32)
+    with _rocm():
+        bound = _bind(_sum_of_an_allocated_table, x)
+        code = bound.to_code(
+            helion.Config(block_sizes=[4], reduction_loops=[None], reduction_splits=[2])
+        )
+    assert (
+        "indices_1 = rsplit_offset_1 + tl.arange(0, _RDIM_SIZE_1).to(tl.int32)" in code
+    )
+    out = interpret_triton_selection(code, (x,), tmp_path / "kernel.py", monkeypatch)
+    table = torch.arange(4 * 512, dtype=torch.float32).reshape(4, 512)
+    torch.testing.assert_close(out, table.sum(-1), rtol=0, atol=0)

@@ -27,11 +27,16 @@ from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.max_min_dim_kernels import mean_decomposed_through_max
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import compiles_for_nvidia
 from helion._testing.triton_codegen import interpret_triton_selection
+from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.exc import ReductionOnNonTile
 import helion.language as hl
+from helion.runtime.settings import _get_backend
 
 pytestmark = pytest.mark.cpu_only
 
@@ -47,6 +52,7 @@ _BIND_ONLY: dict[str, Any] = {
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from helion._compiler.backend import Backend
 
@@ -940,3 +946,945 @@ def test_a_refused_roll_offers_no_reduction_fusion() -> None:
     spec = bound.config_spec
     assert len(spec.reduction_loops) == 0
     assert not spec.reduction_fusion_available
+
+
+def _compiles_for_sm_100() -> bool:
+    """Whether a test compiles its Triton code for sm_100 on the CPU
+    (``compile_ttgir``): not on an XPU build of Triton, which has no NVIDIA
+    backend, nor one without the ptxas that it runs for sm_100, nor under
+    TileIR's Triton, which compiles otherwise."""
+    return _get_backend() != "tileir" and compiles_for_nvidia()
+
+
+def _row_arg_extrema(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    maxes = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    mins = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    for row in hl.tile(x.size(0)):
+        maxes[row] = torch.argmax(x[row, :], dim=-1)
+        mins[row] = torch.argmin(x[row, :], dim=-1)
+    return maxes, mins
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+@pytest.mark.parametrize(
+    "index_dtype", [torch.int8, torch.uint8, torch.int16, torch.uint16]
+)
+def test_a_looped_argmax_compiles_under_a_narrow_index_dtype(
+    index_dtype: torch.dtype, tmp_path: Path
+) -> None:
+    # The offset of a ``tl.range`` over 48 elements is int32, so the
+    # positions ``roffset + tl.arange(...)`` are int32, and Triton refused
+    # an int8 index accumulator that the loop reassigns them to.  [2, 48]
+    # fits each dtype (the bind compares the element count).
+    x = torch.randn(2, 48)
+    kernel = helion.kernel(_row_arg_extrema, index_dtype=index_dtype, **_BIND_ONLY)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x,))
+        code = bound.to_code(helion.Config(block_sizes=[2], reduction_loops=[16]))
+    assert code.count(", 2147483647, tl.int32)") == 2
+    if _compiles_for_sm_100():
+        compile_ttgir(code, (x,), tmp_path / "kernel.py")
+
+
+def _row_argmax_past_uint32(a: torch.Tensor) -> torch.Tensor:
+    x = a.expand(-1, 1 << 32)  # a row of 2**32 elements, which no argument holds
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+def _row_argmax_past_int32_within_uint32(a: torch.Tensor) -> torch.Tensor:
+    x = a.expand(-1, 3 << 30)  # past int32, within uint32
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+def _row_argmax_just_below_2_31(a: torch.Tensor) -> torch.Tensor:
+    x = a.expand(-1, (1 << 31) - 1)  # its last chunk of 256 ends at 2**31
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+def _row_argmax_of_a_tunable_width(a: torch.Tensor) -> torch.Tensor:
+    width = hl.register_tunable("width", IntegerFragment(1, 1 << 33, 64))
+    x = a.expand(-1, width)
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+def _row_sum_past_int32_within_uint32(a: torch.Tensor) -> torch.Tensor:
+    x = a.expand(-1, 3 << 30)
+    out = torch.empty([a.size(0)], dtype=torch.float32, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = x[tile_m, :].sum(-1)
+    return out
+
+
+def _loop_runs_to(ttgir: str, stop: int) -> bool:
+    """Whether the TTGIR keeps the loop from 0 to ``stop`` with int64 bounds,
+    whose ``scf.for`` compares them signed: with uint32 bounds from 2**31
+    the loop ran no iteration, and Triton removed it."""
+    return (
+        re.search(rf"scf\.for %\w+ = %c0_i64 to %c{stop}_i64 step ", ttgir) is not None
+    )
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+@pytest.mark.parametrize(
+    ("fn", "index_dtype", "tunables", "stop", "range_stop"),
+    [
+        (_row_argmax_past_uint32, None, {}, 1 << 32, "4294967296"),
+        (_row_argmax_past_uint32, torch.uint32, {}, 1 << 32, "4294967296"),
+        (
+            _row_argmax_past_int32_within_uint32,
+            None,
+            {},
+            3 << 30,
+            "tl.cast(3221225472, tl.int64)",
+        ),
+        (
+            _row_argmax_past_int32_within_uint32,
+            torch.int16,
+            {},
+            3 << 30,
+            "tl.cast(3221225472, tl.int64)",
+        ),
+        (
+            _row_argmax_past_int32_within_uint32,
+            torch.uint32,
+            {},
+            3 << 30,
+            "tl.cast(3221225472, tl.int64)",
+        ),
+        (
+            _row_argmax_just_below_2_31,
+            torch.int8,
+            {},
+            (1 << 31) - 1,
+            "tl.cast(2147483647, tl.int64)",
+        ),
+        (_row_argmax_of_a_tunable_width, None, {"width": 1 << 32}, 1 << 32, "width"),
+        (
+            _row_argmax_of_a_tunable_width,
+            torch.int8,
+            {"width": 3 << 30},
+            3 << 30,
+            "tl.cast(width, tl.int64)",
+        ),
+    ],
+)
+def test_a_looped_argmax_over_a_literal_stop_past_int32_takes_the_offsets_type(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    index_dtype: torch.dtype | None,
+    tunables: dict[str, int],
+    stop: int,
+    range_stop: str,
+    tmp_path: Path,
+) -> None:
+    # Triton types a literal or constexpr stop (a tunable here, whose
+    # default is 64) uint32 from 2**31 and int64 from 2**32, and the loop's
+    # offset and positions with it: an index accumulator of another type,
+    # which the loop reassigns them to, was refused.  A stop within uint32
+    # takes int64, since Triton's loop compares its bounds signed, and so
+    # does a stop below 2**31 whose last chunk ends past int32, which the
+    # counter's last increment reaches.  The positions take the offset's
+    # type in the code (Triton's CPU interpreter adds a Python int offset
+    # to them).  None is the automatic index dtype.
+    a = torch.empty(2, 1)
+    kernel = helion.kernel(fn, index_dtype=index_dtype, **_BIND_ONLY)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (a,))
+        code = bound.to_code(
+            helion.Config(block_sizes=[1], reduction_loops=[256], **tunables)
+        )
+    assert f"in tl.range(0, {range_stop}, _REDUCTION_BLOCK_1" in code
+    assert (
+        "rindex_1 = roffset_1 + tl.arange(0, _REDUCTION_BLOCK_1).to(tl.int64)" in code
+    )
+    assert code.count(f", {2**63 - 1}, tl.int64)") == 1
+    if _compiles_for_sm_100():
+        ttgir, _ = compile_ttgir(code, (a,), tmp_path / "kernel.py")
+        assert _loop_runs_to(ttgir, stop)
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+def test_a_looped_sum_over_a_stop_within_uint32_keeps_its_loop(
+    tmp_path: Path,
+) -> None:
+    # With the uint32 stop that Triton gives 3 << 30, the loop from 0 ran no
+    # iteration (its signed compare reads the stop as below zero), and the
+    # sum was 0.
+    a = torch.empty(2, 1)
+    kernel = helion.kernel(_row_sum_past_int32_within_uint32, **_BIND_ONLY)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (a,))
+        code = bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+    assert "in tl.range(0, tl.cast(3221225472, tl.int64), _REDUCTION_BLOCK_1" in code
+    if _compiles_for_sm_100():
+        ttgir, _ = compile_ttgir(code, (a,), tmp_path / "kernel.py")
+        assert _loop_runs_to(ttgir, 3 << 30)
+
+
+def _row_argmax_of_an_int_argument(a: torch.Tensor, n: int) -> torch.Tensor:
+    x = a.expand(-1, n)
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+def _row_argmax(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+def test_a_looped_argmax_over_an_int_argument_compiles_for_every_value(
+    tmp_path: Path,
+) -> None:
+    # Under an 8- or 16-bit index dtype: Triton types an int argument by its
+    # value at the launch, int64 from 2**31, and the loop's counter by its
+    # stop.  The loop stops at n rounded up to a multiple of the chunk, which
+    # the host computes, so that the counter's last increment fits it (with
+    # an int32 stop of 2**31 - 1 it wrapped below the stop, and the loop did
+    # not end).  ``+ 0 * reduction_stop`` gives the positions (also in
+    # Triton's CPU interpreter, whose offset is a Python int) and the
+    # accumulator's first value the counter's type: the code compiles for
+    # n = 1024 and for the n that were refused, with an int64 counter there.
+    # The four index dtypes render the same code (int32 positions), which is
+    # compiled once.
+    a = torch.empty(2, 1)
+    codes = []
+    with cpu_render_target():
+        for index_dtype in (torch.int8, torch.uint8, torch.int16, torch.uint16):
+            kernel = helion.kernel(
+                _row_argmax_of_an_int_argument, index_dtype=index_dtype, **_BIND_ONLY
+            )
+            bound = cpu_bind(kernel, (a, 1024))
+            codes.append(
+                bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+            )
+    code = codes[0]
+    assert codes == [code] * 4
+    assert "    reduction_stop = 256 * ((255 + n) // 256)\n" in code
+    assert "in tl.range(0, reduction_stop, _REDUCTION_BLOCK_1" in code
+    assert "mask_1 = rindex_1 < n" in code
+    assert (
+        "rindex_1 = roffset_1 + "
+        "(tl.arange(0, _REDUCTION_BLOCK_1).to(tl.int32) + 0 * reduction_stop)"
+    ) in code
+    assert f", {2**31 - 1}, tl.int32) + 0 * reduction_stop" in code
+    if _compiles_for_sm_100():
+        for n, counter in ((1024, "i32"), ((1 << 31) - 1, "i64"), (1 << 32, "i64")):
+            ttgir, _ = compile_ttgir(code, (a, n), tmp_path / f"kernel_{n}.py")
+            assert re.search(
+                rf"scf\.for %\w+ = %c0_{counter} to %\w+ step %c256_{counter} ", ttgir
+            )
+
+
+# A looped reduction over a symbolic extent ``{stop}``: the loop runs to the
+# extent, which the mask reads, as origin/main renders them (148b6d980), and
+# the positions, which origin/main writes
+# ``roffset_1 + tl.arange(0, _REDUCTION_BLOCK_1).to({dtype})``, gain
+# ``+ 0 * {stop}``.
+_LOOP_TO_THE_EXTENT = (
+    "    for roffset_1 in tl.range(0, {stop}, _REDUCTION_BLOCK_1):\n"
+    "        rindex_1 = roffset_1 + "
+    "(tl.arange(0, _REDUCTION_BLOCK_1).to({dtype}) + 0 * {stop})\n"
+    "        mask_1 = rindex_1 < {stop}\n"
+)
+
+
+def _without_the_positions_term(code: str, stop: str) -> str:
+    """``code`` with the positions of its looped reductions over ``stop`` as
+    origin/main writes them, without ``+ 0 * stop``."""
+    return re.sub(
+        rf"\((tl\.arange\(0, _REDUCTION_BLOCK_\d+\)\.to\(tl\.\w+\)) \+ 0 \* {stop}\)",
+        r"\1",
+        code,
+    )
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+@pytest.mark.parametrize(
+    ("index_dtype", "dtype", "largest"),
+    [
+        (None, "tl.int32", 2**31 - 1),
+        (torch.int32, "tl.int32", 2**31 - 1),
+        (torch.uint32, "tl.uint32", 2**32 - 1),
+        (torch.int64, "tl.int64", 2**63 - 1),
+        (torch.uint64, "tl.uint64", 2**64 - 1),
+    ],
+)
+def test_a_looped_argmax_over_an_int_argument_keeps_its_loop(
+    index_dtype: torch.dtype | None, dtype: str, largest: int, tmp_path: Path
+) -> None:
+    # Under a 32- or 64-bit index dtype the loop is the one that pretuned and
+    # searched configs were measured with: it runs to n, which the mask
+    # reads too, without a stop that the host computes.  A loop to a second
+    # stop compiled to slower machine code (ptxas no longer kept the loop's
+    # loads in flight together).  The positions and the index accumulator's
+    # first value gain ``+ 0 * n``, which promotes them with the type that
+    # Triton gives n at the launch, int64 from 2**31, as it gives the loop's
+    # offset: an accumulator in the index dtype was refused there
+    # ("Loop-carried variable") under the automatic index dtype, int32 and
+    # uint32, and Triton's CPU interpreter, whose offset is a Python int,
+    # refused positions in the index dtype
+    # (test_the_cpu_interpreter_runs_a_looped_reduction_past_int32).  The
+    # zero folds: the TTGIR at an int32 launch is that of the same code
+    # without both terms, whose loop lines are origin/main's, and at an
+    # int64 launch that without the positions' term.  None is the automatic
+    # index dtype.
+    a = torch.empty(2, 1)
+    kernel = helion.kernel(
+        _row_argmax_of_an_int_argument, index_dtype=index_dtype, **_BIND_ONLY
+    )
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (a, 1024))
+        code = bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+    assert "def _helion__row_argmax_of_an_int_argument(x, out, n, _REDUCTION" in code
+    assert _LOOP_TO_THE_EXTENT.format(stop="n", dtype=dtype) in code
+    accumulator = (
+        f"    argmax_acc_index = helion_triton_helpers.integer_full("
+        f"[_BLOCK_SIZE_0, _REDUCTION_BLOCK_1], {largest}, {dtype})"
+    )
+    assert f"{accumulator} + 0 * n\n" in code
+    assert code.count("+ 0 * ") == 2
+    assert "reduction_stop" not in code
+    if _compiles_for_sm_100():
+        positions_as_before = _without_the_positions_term(code, "n")
+        as_before = positions_as_before.replace(
+            f"{accumulator} + 0 * n\n", f"{accumulator}\n"
+        )
+        assert "+ 0 * " not in as_before
+        ttgir, _ = compile_ttgir(code, (a, 1024), tmp_path / "kernel.py")
+        assert re.search(r"scf\.for %\w+ = %c0_i32 to %\w+ step %c256_i32 ", ttgir)
+        without, _ = compile_ttgir(as_before, (a, 1024), tmp_path / "without.py")
+        assert _without_locations(ttgir) == _without_locations(without)
+        for n in (3 << 30, 1 << 32):
+            ttgir, _ = compile_ttgir(code, (a, n), tmp_path / f"kernel_{n}.py")
+            assert re.search(r"scf\.for %\w+ = %c0_i64 to %\w+ step %c256_i64 ", ttgir)
+        without, _ = compile_ttgir(
+            positions_as_before, (a, 1 << 32), tmp_path / "positions_as_before.py"
+        )
+        assert _without_locations(ttgir) == _without_locations(without)
+
+
+def _row_sum_and_argmax_of_an_int_argument(
+    a: torch.Tensor, n: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x = a.expand(-1, n)
+    sums = torch.empty([a.size(0)], dtype=torch.float32, device=a.device)
+    maxes = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        sums[tile_m] = x[tile_m, :].sum(-1)
+        maxes[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return sums, maxes
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets generated code")
+@pytest.mark.parametrize(
+    ("index_dtype", "offset"),
+    [(None, 1 << 31), (torch.int32, 1 << 31), (torch.uint32, 1 << 32)],
+)
+def test_the_cpu_interpreter_runs_a_looped_reduction_past_int32(
+    index_dtype: torch.dtype | None,
+    offset: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Triton's CPU interpreter runs the loop's offset as a Python int and
+    # adds it to the positions in their type.  Positions in the index dtype
+    # refused the first offset that it does not hold ("Scalar 2147483648 is
+    # out of range for type int32"; 2**32 under uint32), where compiled code
+    # adds them to an int64 offset.  ``+ 0 * n`` promotes their type with
+    # the one that the interpreter, like the compiled code, gives n by its
+    # value at the launch, int64 here.  The whole row would take over 2**23
+    # chunks in the interpreter (2**23 + 1, 2**24 + 1 under uint32), so each
+    # loop starts at that offset and runs the chunk there alone, over a row
+    # that the kernel expands without allocating.
+    a = torch.tensor([[1.0], [2.0]])
+    kernel = helion.kernel(
+        _row_sum_and_argmax_of_an_int_argument, index_dtype=index_dtype, **_BIND_ONLY
+    )
+    with cpu_render_target():
+        code = cpu_bind(kernel, (a, 1024)).to_code(
+            helion.Config(block_sizes=[1], reduction_loops=[256])
+        )
+    # A loop for each reduction, with the term on its positions.
+    loop = "in tl.range(0, n, _REDUCTION_BLOCK_1)"
+    assert code.count(loop) == 2
+    assert code.count(" + 0 * n)\n") == 2
+    last_chunk = code.replace(loop, f"in tl.range({offset}, n, _REDUCTION_BLOCK_1)")
+    sums, maxes = interpret_triton_selection(
+        last_chunk, (a, offset + 256), tmp_path / "kernel.py", monkeypatch
+    )
+    torch.testing.assert_close(sums, a[:, 0] * 256, rtol=0, atol=0)
+    assert maxes.tolist() == [offset, offset]
+
+
+def _without_locations(ir: str) -> str:
+    """``ir`` without its source locations, which name the file and column."""
+    return "\n".join(
+        re.sub(r" loc\(#loc\d*\)", "", line)
+        for line in ir.splitlines()
+        if not line.startswith("#loc")
+    )
+
+
+def _row_rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # The pretuned rms_norm's looped form: two loops over the row.
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        row = x[tile_m, :].to(torch.float32)
+        scale = torch.rsqrt((row * row).mean(-1) + 1e-5)
+        out[tile_m, :] = (row * scale[:, None] * weight[None, :]).to(x.dtype)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+@pytest.mark.parametrize("index_dtype", [None, torch.int64])
+def test_a_looped_norm_over_a_dynamic_size_keeps_its_loops(
+    index_dtype: torch.dtype | None, tmp_path: Path
+) -> None:
+    # Without static shapes, as the pretuned norms are bound, the two loops
+    # run to the size argument that the mask reads, as on origin/main: no
+    # ``reduction_stop`` argument.  Their positions gain ``+ 0 * x_size_1``
+    # (test_a_looped_argmax_over_an_int_argument_keeps_its_loop), which
+    # folds: the TTGIR is origin/main's, the one without it.
+    x = torch.randn(4, 1000, dtype=torch.bfloat16)
+    weight = torch.randn(1000, dtype=torch.bfloat16)
+    kernel = helion.kernel(
+        _row_rms_norm,
+        index_dtype=index_dtype,
+        **{**_BIND_ONLY, "static_shapes": False},
+    )
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, weight))
+        code = bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+    dtype = "tl.int64" if index_dtype == torch.int64 else "tl.int32"
+    assert code.count(_LOOP_TO_THE_EXTENT.format(stop="x_size_1", dtype=dtype)) == 2
+    assert code.count("+ 0 * ") == 2
+    assert "reduction_stop" not in code
+    assert "reduction_extent" not in code
+    if _compiles_for_sm_100():
+        as_before = _without_the_positions_term(code, "x_size_1")
+        assert "+ 0 * " not in as_before
+        ttgir, _ = compile_ttgir(code, (x, weight), tmp_path / "kernel.py")
+        without, _ = compile_ttgir(as_before, (x, weight), tmp_path / "without.py")
+        assert _without_locations(ttgir) == _without_locations(without)
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+def test_a_looped_argmax_over_a_dynamic_size_compiles_past_int32_under_uint32(
+    tmp_path: Path,
+) -> None:
+    # Under uint32 the bind admits a row of 2**31 elements, whose size
+    # argument Triton types int64.  The loop runs to it as on origin/main,
+    # and the positions take its int64 offset; the positions and the
+    # accumulator's first value take it through ``+ 0 * x_size_1`` as well
+    # (a uint32 accumulator was refused).
+    rows = torch.empty(1, 1)
+    kernel = helion.kernel(
+        _row_argmax, index_dtype=torch.uint32, **{**_BIND_ONLY, "static_shapes": False}
+    )
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (rows.expand(1, 1024),))
+        code = bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+    assert _LOOP_TO_THE_EXTENT.format(stop="x_size_1", dtype="tl.uint32") in code
+    assert ", 4294967295, tl.uint32) + 0 * x_size_1\n" in code
+    assert "reduction_stop" not in code
+    if _compiles_for_sm_100():
+        for n, counter in ((1024, "i32"), (1 << 31, "i64")):
+            ttgir, _ = compile_ttgir(
+                code, (rows.expand(1, n),), tmp_path / f"kernel_{n}.py"
+            )
+            assert re.search(
+                rf"scf\.for %\w+ = %c0_{counter} to %\w+ step %c256_{counter} ", ttgir
+            )
+
+
+def _row_argmax_of_an_extent_with_a_block_size(a: torch.Tensor, n: int) -> torch.Tensor:
+    width = hl.register_block_size(16, 64)
+    x = a.expand(-1, n + width)  # the host passes the size n + 64
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+def test_an_extent_with_a_block_size_takes_its_stop_from_the_host(
+    tmp_path: Path,
+) -> None:
+    # The extent n + width holds a block size, which the config fixes: the
+    # host computes it with the block size in it, and the loop's stop
+    # rounded up to the chunk, so that the counter is int64 where n + 64
+    # leaves its last increment past int32.
+    a = torch.empty(4, 1)
+    kernel = helion.kernel(
+        _row_argmax_of_an_extent_with_a_block_size,
+        index_dtype=torch.int8,
+        **_BIND_ONLY,
+    )
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (a, 1024))
+        code = bound.to_code(helion.Config(block_sizes=[64, 1], reduction_loops=[256]))
+    assert "    reduction_extent = 64 + n\n" in code
+    assert "    reduction_stop = 256 * ((319 + n) // 256)\n" in code
+    assert "in tl.range(0, reduction_stop, _REDUCTION_BLOCK_2" in code
+    assert "mask_2 = rindex_2 < reduction_extent" in code
+    if _compiles_for_sm_100():
+        for n, counter in ((1024, "i32"), ((1 << 31) - 65, "i64")):
+            ttgir, _ = compile_ttgir(code, (a, n), tmp_path / f"kernel_{n}.py")
+            assert re.search(
+                rf"scf\.for %\w+ = %c0_{counter} to %\w+ step %c256_{counter} ", ttgir
+            )
+
+
+def _row_argmax_of_an_extent_that_a_block_size_settles(
+    a: torch.Tensor, n: int
+) -> torch.Tensor:
+    width = hl.register_block_size(16, 64)
+    x = a.expand(-1, (1 << 31) - 1 + (width - 16) * n)  # 2**31 - 1 at a width of 16
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(x[tile_m, :], dim=-1)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+@pytest.mark.parametrize(
+    ("index_dtype", "stop"), [(None, "x_size_1"), (torch.int8, "2147483647")]
+)
+def test_an_extent_that_the_block_sizes_settle_takes_an_int64_counter(
+    index_dtype: torch.dtype | None, stop: str, tmp_path: Path
+) -> None:
+    # A width of 16 cancels n: the extent is the integer 2**31 - 1, whose
+    # last chunk of 256 ends at 2**31.  Its stop is cast to int64 as the
+    # literal 2**31 - 1 is, and the positions and the accumulator take
+    # int64 with it.  The argument x_size_1, typed int32 at the launch, gave
+    # the counter a last increment that wraps, and the loop did not end.
+    # Under an 8- or 16-bit index dtype, which takes a symbolic extent's
+    # bounds from the host, the integer is a literal (a literal stop 2**31,
+    # which Triton types uint32, would run no iteration); under the others
+    # the device code reads x_size_1 as on origin/main.
+    a = torch.empty(4, 1)
+    kernel = helion.kernel(
+        _row_argmax_of_an_extent_that_a_block_size_settles,
+        index_dtype=index_dtype,
+        **_BIND_ONLY,
+    )
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (a, 1024))
+        code = bound.to_code(helion.Config(block_sizes=[16, 1], reduction_loops=[256]))
+    assert f"in tl.range(0, tl.cast({stop}, tl.int64), _REDUCTION_BLOCK_2" in code
+    assert f"mask_2 = rindex_2 < {stop}\n" in code
+    assert (
+        "rindex_2 = roffset_2 + tl.arange(0, _REDUCTION_BLOCK_2).to(tl.int64)\n" in code
+    )
+    assert code.count(f", {2**63 - 1}, tl.int64)\n") == 1
+    assert "reduction_stop" not in code
+    if _compiles_for_sm_100():
+        ttgir, _ = compile_ttgir(code, (a, 1024), tmp_path / "kernel.py")
+        if stop == "x_size_1":
+            assert re.search(r"scf\.for %\w+ = %c0_i64 to %\w+ step %c256_i64 ", ttgir)
+        else:
+            assert _loop_runs_to(ttgir, (1 << 31) - 1)
+
+
+def _computed_extent_row_argmax(x: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+    s = x.size(1)
+    y = a.expand(-1, 1 << 33)
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.argmax(y[tile_m, s : (2**27 + 1) * s], dim=-1)
+    return out
+
+
+def _computed_extent_row_sum(x: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+    s = x.size(1)
+    y = a.expand(-1, 4 * s)
+    out = torch.empty([a.size(0)], dtype=torch.float32, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = y[tile_m, s : 3 * s].sum(-1)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles and interprets generated code")
+def test_a_computed_symbolic_extent_comes_from_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without static shapes, device code computed the extent 134217728 * s
+    # of the slice from the size argument s in int32, where it wraps to 0
+    # for s = 32, and the loop ran no iteration.  Under an 8- or 16-bit
+    # index dtype the host computes it, and the argument takes the type of
+    # its value at the launch (under the others device code computes it as
+    # on origin/main: KNOWN_GAPS.md,
+    # looped-reduction-over-a-symbolic-stop-near-int32-on-triton).
+    x = torch.zeros(1, 32, dtype=torch.int32)
+    a = torch.arange(2, dtype=torch.float32).reshape(2, 1)
+    settings = {**_BIND_ONLY, "static_shapes": False, "index_dtype": torch.int8}
+    with cpu_render_target():
+        kernel = helion.kernel(_computed_extent_row_argmax, **settings)
+        code = cpu_bind(kernel, (x, a)).to_code(
+            helion.Config(block_sizes=[1], reduction_loops=[256])
+        )
+        summed = cpu_bind(
+            helion.kernel(_computed_extent_row_sum, **settings), (x, a)
+        ).to_code(helion.Config(block_sizes=[1], reduction_loops=[16]))
+    assert "    reduction_extent = 134217728 * s\n" in code
+    assert "in tl.range(0, reduction_extent, _REDUCTION_BLOCK_1" in code
+    assert "symnode" not in code
+    if _compiles_for_sm_100():
+        compile_ttgir(code, (x, a), tmp_path / "kernel.py")
+    # Under the automatic index dtype device code computes the extent, and
+    # the loop runs to it (KNOWN_GAPS.md,
+    # looped-reduction-over-a-symbolic-stop-near-int32-on-triton).
+    with cpu_render_target():
+        automatic = cpu_bind(
+            helion.kernel(
+                _computed_extent_row_argmax, **{**settings, "index_dtype": None}
+            ),
+            (x, a),
+        ).to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+    assert "    symnode_0 = 134217728 * s\n" in automatic
+    assert "in tl.range(0, symnode_0, _REDUCTION_BLOCK_1" in automatic
+    assert "reduction_extent" not in automatic
+    # A small extent, 2 * s, runs in Triton's CPU interpreter; its loop stops
+    # at the extent rounded up to a multiple of the chunk.
+    assert "    reduction_extent = 2 * s\n" in summed
+    assert "    reduction_stop = 16 * ((15 + 2 * s) // 16)\n" in summed
+    assert "in tl.range(0, reduction_stop, _REDUCTION_BLOCK_1" in summed
+    assert "mask_1 = rindex_1 < reduction_extent" in summed
+    out = interpret_triton_selection(summed, (x, a), tmp_path / "sum.py", monkeypatch)
+    torch.testing.assert_close(out, a[:, 0] * 64, rtol=0, atol=0)
+
+
+def _row_max_of_an_int_argument(
+    a: torch.Tensor, n: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x = a.expand(-1, n)
+    values = torch.empty([a.size(0)], dtype=a.dtype, device=a.device)
+    indices = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        value, index = torch.max(x[tile_m, :], dim=-1)
+        values[tile_m] = value
+        indices[tile_m] = index
+    return values, indices
+
+
+def _row_sum_beside_a_discarded_max(a: torch.Tensor, n: int) -> torch.Tensor:
+    x = a.expand(-1, n)
+    out = torch.empty([a.size(0)], dtype=a.dtype, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        torch.max(x[tile_m, :], dim=-1)
+        out[tile_m] = x[tile_m, :].sum(-1)
+    return out
+
+
+def _row_mean_of_an_int_argument(a: torch.Tensor, n: int) -> torch.Tensor:
+    x = a.expand(-1, n)
+    out = torch.empty([a.size(0)], dtype=a.dtype, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = x[tile_m, :].mean(-1)
+    return out
+
+
+def _computed_extent_row_max(x: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+    s = x.size(1)
+    y = a.expand(-1, 1 << 33)
+    out = torch.empty([a.size(0)], dtype=torch.int64, device=a.device)
+    for tile_m in hl.tile(a.size(0)):
+        out[tile_m] = torch.max(y[tile_m, s : (2**27 + 1) * s], dim=-1).indices
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated code")
+def test_torch_max_over_a_symbolic_extent_takes_the_hosts_bounds(
+    tmp_path: Path,
+) -> None:
+    # ``torch.max`` and ``torch.min`` over a dim of more than one element
+    # compile since their decomposition (an argmax and an amax), and no
+    # kernel that takes them compiled before it: under every index dtype,
+    # the automatic one here, their loops take the bounds that the host
+    # computes, as every kernel's do under an 8- or 16-bit index dtype.
+    # The loop that ran to n, an int32 for n = 2**31 - 1, whose counter's
+    # last increment wrapped below it so that the loop did not end, runs to
+    # n rounded up to a multiple of the chunk, an int64 there, and so does
+    # its counter; and the extent 134217728 * s, which device code computed
+    # in int32, where it wraps to 0 for s = 32, is an argument that the host
+    # computes (KNOWN_GAPS.md,
+    # looped-reduction-over-a-symbolic-stop-near-int32-on-triton, which
+    # kernels without them keep).
+    a = torch.empty(2, 1)
+    x = torch.zeros(1, 32, dtype=torch.int32)
+    rows = torch.arange(2, dtype=torch.float32).reshape(2, 1)
+    with cpu_render_target():
+        code = cpu_bind(
+            helion.kernel(_row_max_of_an_int_argument, **_BIND_ONLY), (a, 1024)
+        ).to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+        computed = cpu_bind(
+            helion.kernel(
+                _computed_extent_row_max, **{**_BIND_ONLY, "static_shapes": False}
+            ),
+            (x, rows),
+        ).to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+        discarded = cpu_bind(
+            helion.kernel(_row_sum_beside_a_discarded_max, **_BIND_ONLY), (a, 1024)
+        ).to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+        with mean_decomposed_through_max():
+            nested = cpu_bind(
+                helion.kernel(_row_mean_of_an_int_argument, **_BIND_ONLY), (a, 1024)
+            ).to_code(helion.Config(block_sizes=[1], reduction_loops=[256]))
+    assert "    reduction_stop = 256 * ((255 + n) // 256)\n" in code
+    # The argmax's loop, then the amax's.
+    assert code.count("in tl.range(0, reduction_stop, _REDUCTION_BLOCK_1") == 2
+    assert code.count("mask_1 = rindex_1 < n\n") == 2
+    assert "    reduction_extent = 134217728 * s\n" in computed
+    assert "in tl.range(0, reduction_extent, _REDUCTION_BLOCK_1" in computed
+    assert "symnode" not in computed
+    # A call whose result is unused goes with the dead code, and the
+    # kernel's other loops keep the bounds they had without it.
+    assert "reduction_stop" not in discarded
+    assert _LOOP_TO_THE_EXTENT.format(stop="n", dtype="tl.int32") in discarded
+    # A pair that another operation's decomposition takes, whose nodes FX
+    # attributes to that operation, takes them too.
+    assert "    reduction_stop = 256 * ((255 + n) // 256)\n" in nested
+    assert nested.count("in tl.range(0, reduction_stop, _REDUCTION_BLOCK_1") == 2
+    if _compiles_for_sm_100():
+        for n, counter in ((1024, "i32"), ((1 << 31) - 1, "i64")):
+            ttgir, _ = compile_ttgir(code, (a, n), tmp_path / f"kernel_{n}.py")
+            loops = re.findall(
+                rf"scf\.for %\w+ = %c0_{counter} to %\w+ step %c256_{counter} ",
+                ttgir,
+            )
+            assert len(loops) == 2, ttgir
+        compile_ttgir(computed, (x, rows), tmp_path / "computed.py")
+
+
+def _table_row_argmax(x: torch.Tensor) -> torch.Tensor:
+    # A table that the kernel allocates: the bind compares only the
+    # arguments' element counts with the index dtype.
+    table = torch.arange(4 * 1024, dtype=torch.float32, device=x.device).reshape(
+        4, 1024
+    )
+    out = torch.empty([4], dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        out[row] = torch.argmax(table[row, :], dim=-1)
+    return out
+
+
+def _symbolic_table_row_argmax(x: torch.Tensor) -> torch.Tensor:
+    # Without static shapes the table's width is symbolic when the code is
+    # written: 8 * x.size(1) when it runs.
+    n = 8 * x.size(1)
+    table = torch.arange(4 * n, dtype=torch.float32, device=x.device).reshape(4, n)
+    out = torch.empty([4], dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        out[row] = torch.argmax(table[row, :], dim=-1)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles and interprets generated code")
+@pytest.mark.parametrize(
+    ("fn", "static_shapes", "index_dtype", "chunk", "width"),
+    [
+        (_table_row_argmax, True, torch.int8, 128, 1024),
+        (_table_row_argmax, True, torch.int8, 256, 1024),
+        (_table_row_argmax, True, torch.uint8, 512, 1024),
+        (_symbolic_table_row_argmax, False, torch.int8, 128, 256),
+    ],
+)
+def test_looped_positions_take_int32_under_a_narrow_index_dtype(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    static_shapes: bool,
+    index_dtype: torch.dtype,
+    chunk: int,
+    width: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A chunk's positions take int32 under an 8- or 16-bit index dtype, over
+    # a literal stop and a symbolic one.  In the dtype, lanes 128 to 255 of
+    # a chunk of 256 addressed the 128 elements before it under int8, and
+    # the TTGIR truncated them to i8; Triton's CPU interpreter, whose offset
+    # is a Python int, refused even a chunk of 128 at the offset 128
+    # ("Scalar 128 is out of range for type int8").
+    x = torch.zeros(1, 32, dtype=torch.int32)
+    settings = {**_BIND_ONLY, "static_shapes": static_shapes}
+    kernel = helion.kernel(fn, index_dtype=index_dtype, **settings)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x,))
+        code = bound.to_code(helion.Config(block_sizes=[], reduction_loops=[chunk]))
+    (positions,) = [line for line in code.splitlines() if "rindex_1 = " in line]
+    assert "tl.arange(0, _REDUCTION_BLOCK_1).to(tl.int32)" in positions
+    if _compiles_for_sm_100():
+        ttgir, _ = compile_ttgir(code, (x,), tmp_path / "kernel.py")
+        assert "arith.trunci" not in ttgir
+    out = interpret_triton_selection(code, (x,), tmp_path / "run.py", monkeypatch)
+    torch.testing.assert_close(out, torch.full([4], width - 1), rtol=0, atol=0)
+
+
+def _wide_table_rows(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    table = torch.arange(4 * 256, dtype=torch.int32, device=x.device).reshape(4, 256)
+    maxes = torch.empty([4], dtype=torch.int64, device=x.device)
+    sums = torch.empty([4], dtype=torch.int32, device=x.device)
+    order = torch.empty([4, 256], dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        values = table[row, :]
+        maxes[row] = torch.argmax(values, dim=-1)
+        sums[row] = values.sum(-1)
+        _, indices = torch.sort(values, dim=-1, descending=True)
+        order[row, :] = indices
+    return maxes, sums, order
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("runs generated code in Triton's interpreter")
+@pytest.mark.parametrize("index_dtype", [torch.int8, torch.uint8])
+def test_persistent_positions_take_int32_under_a_narrow_index_dtype(
+    index_dtype: torch.dtype, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A persistent reduction and a sort over a static dim of 256 elements:
+    # under int8 the positions in the dtype wrapped (the argmax returned -1
+    # and 127, and the sum and the sort read the wrapped columns).  Under
+    # uint8, which holds the 256 positions, they take int32 as well.
+    x = torch.zeros(1, 32, dtype=torch.int32)
+    kernel = helion.kernel(_wide_table_rows, index_dtype=index_dtype, **_BIND_ONLY)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x,))
+        code = bound.to_code(helion.Config(block_sizes=[]))
+    assert "indices_1 = tl.arange(0, _RDIM_SIZE_1).to(tl.int32)" in code
+    table = torch.arange(4 * 256, dtype=torch.int32).reshape(4, 256)
+    maxes, sums, order = interpret_triton_selection(
+        code, (x,), tmp_path / "kernel.py", monkeypatch
+    )
+    torch.testing.assert_close(maxes, table.argmax(-1), rtol=0, atol=0)
+    torch.testing.assert_close(sums, table.sum(-1).to(torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(
+        order, torch.sort(table, dim=-1, descending=True)[1], rtol=0, atol=0
+    )
+
+
+def _strided_table_row_argmax(x: torch.Tensor) -> torch.Tensor:
+    # 256 positions, which uint8 holds; twice the last is 510.
+    table = torch.arange(4 * 512, dtype=torch.float32, device=x.device).reshape(4, 512)
+    out = torch.empty([4], dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        out[row] = torch.argmax(table[row, ::2], dim=-1)
+    return out
+
+
+def _sliced_table_row_argmax(x: torch.Tensor) -> torch.Tensor:
+    # 128 positions from the column 128 on.
+    table = torch.arange(4 * 512, dtype=torch.float32, device=x.device).reshape(4, 512)
+    out = torch.empty([4], dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        out[row] = torch.argmax(table[row, 128:256], dim=-1)
+    return out
+
+
+def _tunable_table_row_sum(x: torch.Tensor) -> torch.Tensor:
+    # The width is fixed by the config but is not a block size.
+    width = hl.register_tunable("width", IntegerFragment(1, 128, 16))
+    table = torch.ones([4, width], dtype=torch.float32, device=x.device)
+    out = torch.empty([4], dtype=torch.float32, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        out[row] = table[row, :].sum(-1)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("runs generated code in Triton's interpreter")
+@pytest.mark.parametrize(
+    ("fn", "index_dtype", "static_shapes", "config", "expected"),
+    [
+        (_symbolic_table_row_argmax, torch.int8, False, {}, [255] * 4),
+        (_strided_table_row_argmax, torch.uint8, True, {}, [255] * 4),
+        (_sliced_table_row_argmax, torch.int8, True, {}, [127] * 4),
+        (_tunable_table_row_sum, torch.int8, True, {"width": 128}, [128.0] * 4),
+    ],
+    ids=["symbolic-width", "strided-slice", "slice-start", "tunable-width"],
+)
+def test_positions_that_the_index_dtype_cannot_hold_or_compute_with(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    index_dtype: torch.dtype,
+    static_shapes: bool,
+    config: dict[str, object],
+    expected: list[float],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Persistent forms whose positions in the index dtype were wrong: a
+    # width that is symbolic when the code is written (int8 positions
+    # returned 127 for 255), arithmetic on positions that fit (``2 *
+    # position`` in uint8 read the first half of the row twice; Triton
+    # refused ``128 + int8_positions``) and a width that a tunable fixes
+    # (Triton refused ``int8_positions < 128``).
+    x = torch.zeros(1, 32, dtype=torch.int32)
+    settings = {**_BIND_ONLY, "static_shapes": static_shapes}
+    kernel = helion.kernel(fn, index_dtype=index_dtype, **settings)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x,))
+        code = bound.to_code(helion.Config(block_sizes=[], **config))
+    assert "indices_1 = tl.arange(0, _RDIM_SIZE_1).to(tl.int32)" in code
+    out = interpret_triton_selection(code, (x,), tmp_path / "kernel.py", monkeypatch)
+    torch.testing.assert_close(
+        out, torch.tensor(expected, dtype=out.dtype), rtol=0, atol=0
+    )
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("runs generated code in Triton's interpreter")
+@pytest.mark.parametrize("reduction_loop", [None, 16])
+def test_strided_argument_positions_take_int32_under_int8(
+    reduction_loop: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 96 elements, which the bind accepts under int8, over a storage of 768:
+    # the address multiplies the 48 positions of a row, which int8 holds,
+    # by the static stride 4, which wrapped in int8 from position 32 on (the
+    # argmax and argmin returned 31 and 32 for 47 and 0).
+    x = torch.arange(768, dtype=torch.float32).reshape(2, 384)[:, 128:320:4]
+    kernel = helion.kernel(_row_arg_extrema, index_dtype=torch.int8, **_BIND_ONLY)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x,))
+        code = bound.to_code(
+            helion.Config(block_sizes=[2], reduction_loops=[reduction_loop])
+        )
+    if reduction_loop is None:
+        assert "indices_1 = tl.arange(0, _RDIM_SIZE_1).to(tl.int32)" in code
+    else:
+        assert (
+            "rindex_1 = roffset_1 + tl.arange(0, _REDUCTION_BLOCK_1).to(tl.int32)"
+            in code
+        )
+    maxes, mins = interpret_triton_selection(
+        code, (x,), tmp_path / "kernel.py", monkeypatch
+    )
+    torch.testing.assert_close(maxes, x.argmax(-1), rtol=0, atol=0)
+    torch.testing.assert_close(mins, x.argmin(-1), rtol=0, atol=0)

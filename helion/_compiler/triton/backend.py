@@ -1122,6 +1122,89 @@ class TritonBackend(Backend):
     ) -> str:
         return f"tl.arange(0, {block_size_var}).to({dtype})"
 
+    def reduction_loop_index_dtype(
+        self, index_dtype: torch.dtype, stop: int | None, step: int
+    ) -> torch.dtype:
+        # ``roffset + tl.arange(...).to(T)``: Triton types a ``tl.range``'s
+        # offset by promoting its start 0, its stop and its step, and
+        # promotes the offset with the positions of
+        # ``reduction_position_type``.  For a literal or constexpr stop T is
+        # that promotion, with the stop as ``reduction_loop_stop_expr``
+        # writes it (``_reduction_loop_counter_dtype``), so that Triton's CPU
+        # interpreter, whose offset is a Python int, computes the positions
+        # in it as the compiled code does.  A loop-carried accumulator keeps
+        # the type of its first value, and Triton refuses one that the loop
+        # reassigns another.  A symbolic stop is typed by its value at the
+        # launch (int64 from 2**31): T is the positions' dtype, and the
+        # positions and the accumulator's first value are promoted with the
+        # stop's type (``reduction_loop_symbolic_stop_expr``).
+        positions = _reduction_position_dtype(index_dtype)
+        if stop is None:
+            return positions
+        return _triton_integer_promotion(
+            _reduction_loop_counter_dtype(stop, step), positions
+        )
+
+    def reduction_loop_stop_expr(self, expr: str, stop: int | None, step: int) -> str:
+        # Triton types a literal or constexpr stop int32 below 2**31 and
+        # uint32 below 2**32 (``to_tensor_type``), and the loop's counter
+        # with it, and builds the loop as an ``scf.for`` without its
+        # signedness (``CodeGenerator.visit_For``), which compares the
+        # counter with the stop signed.  With a uint32 stop a loop from 0
+        # ran no iteration, and an int32 counter has to hold the value it
+        # takes after the last chunk, the stop rounded up to a multiple of
+        # the step.  Where it does not, the stop takes int64, and the
+        # counter with it.
+        if (
+            stop is not None
+            and stop < 2**32
+            and _reduction_loop_counter_dtype(stop, step) == torch.int64
+        ):
+            return self.cast_expr(expr, self.dtype_str(torch.int64))
+        return expr
+
+    def reduction_loop_symbolic_stop_expr(self, expr: str, stop: str) -> str:
+        # Triton types a number argument by its value at the launch, int64
+        # from 2**31, and the loop's offset with it.  ``0 * stop`` promotes
+        # ``expr`` alike, also in Triton's CPU interpreter, whose offset is
+        # a Python int and whose number argument is a tensor of that type; a
+        # launch whose stop is an int32 compiles to the code it had (the
+        # zero folds).
+        return f"({expr} + 0 * ({stop}))"
+
+    def reduction_loop_bounds_from_host(self, index_dtype: torch.dtype) -> bool:
+        # Device code computes an expression of size arguments in the type
+        # that Triton gives them by their values at the launch, int32 below
+        # 2**31, where it can wrap (``8 * x_size_1``; KNOWN_GAPS.md,
+        # int-argument-typed-by-its-value-on-triton).  And Triton types the
+        # loop's counter by its stop: an int32 stop past 2**31 minus the
+        # chunk gives a last increment that wraps below it (``scf.for``
+        # compares signed), and the loop does not end.  The host computes
+        # both as Python ints, the stop rounded up to a multiple of the
+        # chunk, and each argument takes the type of its value.
+        #
+        # Only under an 8- or 16-bit index dtype, whose positions this
+        # backend moves to int32 (``_reduction_position_dtype``) and whose
+        # code changes in any case, and in a kernel that takes
+        # ``torch.max`` or ``torch.min`` over a dim of more than one element,
+        # which did not compile before their decomposition
+        # (``has_extremum_with_index``).  Under a
+        # 32- or 64-bit one the loops of other kernels are those that
+        # pretuned and searched configs were measured with, and a loop that
+        # runs to a stop other than its mask's extent compiles to other
+        # machine code: ptxas no longer keeps the loop's loads in flight
+        # together (KNOWN_GAPS.md,
+        # looped-reduction-over-a-symbolic-stop-near-int32-on-triton).
+        from ..compile_environment import CompileEnvironment
+
+        return (
+            torch.iinfo(index_dtype).bits < 32
+            or CompileEnvironment.current().has_extremum_with_index
+        )
+
+    def reduction_position_type(self, index_dtype: torch.dtype) -> str:
+        return self.index_type_str(_reduction_position_dtype(index_dtype))
+
     def reduction_index_zero_expr(self, dtype: str) -> str:
         # Triton requires block shapes to be powers of 2. As of triton 3.8.0
         # (triton-lang/triton#10687, 2026-06), is_power_of_two(0) returns False,
@@ -1383,6 +1466,40 @@ class TritonBackend(Backend):
     def is_indexed_reduction(self, reduction_type: str) -> bool:
         return reduction_type in {"argmin", "argmax"}
 
+    def _argreduce_helper(self, helper: str) -> str:
+        """The function that the device code calls for Inductor's argreduce
+        helper ``helper`` (``max_with_index`` and the others).
+
+        Triton's CPU interpreter runs this backend's kernels: they call
+        Helion's wrappers of Inductor's helpers, which run as compiled
+        Triton does there and are Inductor's when compiled.  Gluon and
+        TileIR kernels, which it does not run, call Inductor's, as before
+        the wrappers.  A kernel in which ``helion_triton_helpers`` can be
+        another binding (KNOWN_GAPS.md,
+        kernel-named-like-a-triton-import-breaks-its-device-code) calls
+        copies of the wrappers in its own module
+        (``_copied_argreduce_helpers``): the kernel's host or device
+        function takes the name, its host code binds or reads it (a
+        parameter, a local, a global), an ``hl.triton_kernel`` source names
+        it, or an ``hl.inline_triton`` snippet can bind it
+        (``raw_inline_can_bind``).
+        """
+        from ..device_function import DeviceFunction
+        from .inline_triton_ops import inline_module_names
+        from .inline_triton_ops import raw_inline_can_bind
+
+        name = "helion_triton_helpers"
+        if self.name != "triton":
+            return f"triton_helpers.{helper}"
+        fn = DeviceFunction.current()
+        if (
+            name in inline_module_names(fn)
+            or raw_inline_can_bind(fn, name)
+            or fn.module_helper_name(name, f"_{name}") != name
+        ):
+            return _copied_argreduce_helpers(fn)[helper]
+        return f"{name}.{helper}"
+
     def argreduce_result_expr(
         self,
         input_name: str,
@@ -1398,7 +1515,7 @@ class TritonBackend(Backend):
     ) -> str:
         helper = "max" if reduction_type == "argmax" else "min"
         return (
-            f"triton_helpers.{helper}_with_index("
+            f"{self._argreduce_helper(f'{helper}_with_index')}("
             f"{input_name}, {index_value}, {dim})[1].to({self.dtype_str(output_dtype)})"
         )
 
@@ -1415,8 +1532,8 @@ class TritonBackend(Backend):
         helper = "maximum" if reduction_type == "argmax" else "minimum"
         return [
             (
-                f"{acc}, {acc_index} = "
-                f"triton_helpers.{helper}_with_index({acc}, {acc_index}, {value}, {index})"
+                f"{acc}, {acc_index} = {self._argreduce_helper(f'{helper}_with_index')}"
+                f"({acc}, {acc_index}, {value}, {index})"
             )
         ]
 
@@ -1942,6 +2059,129 @@ class GluonBackend(TritonBackend):
 
 
 _PACKED_FP4 = torch.float4_e2m1fn_x2
+#: Helion's wrappers of Inductor's argreduce helpers
+#: (``helion/runtime/triton/helpers.py``), and the functions of that module
+#: that they call.
+_ARGREDUCE_WRAPPERS = (
+    "max_with_index",
+    "min_with_index",
+    "maximum_with_index",
+    "minimum_with_index",
+)
+_ARGREDUCE_WRAPPER_CALLEES = ("_float32_of", "_keyed", "_interpreted_update")
+
+
+def _copied_argreduce_helpers(fn: DeviceFunction) -> dict[str, str]:
+    """The names of copies of Helion's argreduce wrappers in the kernel's
+    module, by the wrapper's name, for a kernel in which
+    ``helion_triton_helpers`` can be another binding
+    (``TritonBackend._argreduce_helper``).
+
+    They are module-level ``triton.jit`` functions under names that the
+    kernel's host and device functions and its inline Triton code cannot
+    take (``reserve_module_helper_name``: markers where the kernel has raw
+    ``hl.inline_triton`` code), as the fast_math exp's wrapper is
+    (``_fast_expf_function``): each wrapper's source, and of the functions
+    it calls, with those renamed to their copies, Inductor's helpers to
+    imports of them under reserved names, the test for a tensor of the
+    interpreter to the one that the exp's wrapper makes
+    (``interpreter_hasattr``), and without the annotations but
+    ``tl.constexpr``: they read no builtin that the kernel's host function
+    can replace in its module.  They import nothing from Helion, so a
+    Helion-free export keeps them as they are.  The cross-loop dry pass
+    classifies the persistent argreduce's copies as it classifies the
+    wrappers (``compiler_pure_helper``).
+    """
+    from .inline_triton_ops import inline_module_names
+    from .reduce_ops import interpreter_hasattr
+
+    names = inline_module_names(fn)
+
+    def reserve(name: str) -> str:
+        preferred = f"_helion_argreduce_{name.lstrip('_')}"
+        return fn.reserve_module_helper_name(
+            preferred,
+            f"{preferred}_",
+            _copied_argreduce_helpers,
+            source_names=names,
+            pure=name in ("max_with_index", "min_with_index"),
+        )
+
+    copies = {
+        name: reserve(name)
+        for name in (*_ARGREDUCE_WRAPPERS, *_ARGREDUCE_WRAPPER_CALLEES)
+    }
+    inductor = {name: reserve(f"inductor_{name}") for name in _ARGREDUCE_WRAPPERS}
+    check = interpreter_hasattr(fn)
+
+    class Copy(ast.NodeTransformer):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+            self.generic_visit(node)
+            node.name = copies[node.name]
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                node.body = node.body[1:]
+            # The annotations that Triton reads alone (``tl.constexpr``): the
+            # others name builtins (``tuple``) that a kernel can take.
+            node.returns = None
+            for arg in node.args.args:
+                if (
+                    arg.annotation is None
+                    or ast.unparse(arg.annotation) != "tl.constexpr"
+                ):
+                    arg.annotation = None
+            return node
+
+        def visit_Name(self, node: ast.Name) -> ast.Name:
+            if node.id in copies:
+                node.id = copies[node.id]
+            return node
+
+        def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+            self.generic_visit(node)
+            if isinstance(node.value, ast.Name) and node.value.id == "triton_helpers":
+                return ast.copy_location(
+                    ast.Name(inductor[node.attr], ast.Load()), node
+                )
+            return node
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Name) and node.func.id == "_interpreted":
+                (value,) = (ast.unparse(arg) for arg in node.args)
+                return ast.copy_location(
+                    expr_from_string(
+                        f"tl.constexpr({check}({value}, 'handle') "
+                        f"and {check}({value}.handle, 'data'))"
+                    ),
+                    node,
+                )
+            return node
+
+    # CPU code generation also works on builds without Triton installed.
+    path = Path(__file__).parents[2] / "runtime" / "triton" / "helpers.py"
+    functions = [
+        Copy().visit(node)
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name in copies
+    ]
+    assert len(functions) == len(copies), sorted(copies)
+    fn.codegen.ensure_module_statements(
+        "\n".join(
+            [
+                *(
+                    "from torch._inductor.runtime.triton_helpers import "
+                    f"{name} as {alias}"
+                    for name, alias in inductor.items()
+                ),
+                *map(ast.unparse, functions),
+            ]
+        ),
+        generated_helpers=True,
+    )
+    return copies
+
+
 _HALVES = frozenset({torch.float16, torch.bfloat16})
 # The fp8 dtypes that Triton holds as floats.
 _FP8 = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
@@ -1968,6 +2208,45 @@ _E5M2_INFINITY = 0x7C
 
 def _is_bool_or_integer(dtype: torch.dtype) -> bool:
     return not (dtype.is_floating_point or dtype.is_complex)
+
+
+def _reduction_position_dtype(index_dtype: torch.dtype) -> torch.dtype:
+    """The dtype of the positions along a reduced dim: int32 under an 8- or
+    16-bit index dtype, as a tile's coordinates are
+    (``TileStrategy._root_coordinate_dtype``).  In the index dtype a block's
+    lanes past its range wrap (lanes 128 to 255 of a block of 256 address the
+    128 elements before it under int8), and so does arithmetic on positions
+    that fit it (``2 * position`` of a strided slice)."""
+    if torch.iinfo(index_dtype).bits < 32:
+        return torch.int32
+    return index_dtype
+
+
+def _reduction_loop_counter_dtype(stop: int, step: int) -> torch.dtype:
+    """The dtype of the counter of a rolled reduction's loop from 0 to the
+    integer ``stop`` in steps of the int32 ``step``: int32 where it holds
+    the value that the counter takes after the last chunk, the stop rounded
+    up to a multiple of the step, int64 otherwise.  Triton types a literal
+    int64 from 2**32 and uint64 from 2**63 (``to_tensor_type``), and
+    ``TritonBackend.reduction_loop_stop_expr`` casts a smaller stop to
+    int64 where int32 does not hold that value."""
+    if stop >= 2**63:
+        return torch.uint64
+    if -(-stop // step) * step < 2**31:
+        return torch.int32
+    return torch.int64
+
+
+def _triton_integer_promotion(a: torch.dtype, b: torch.dtype) -> torch.dtype:
+    """Triton's promotion of two integer dtypes (``integer_promote_impl``):
+    the wider of one signedness, the unsigned one at a width at least the
+    signed one's."""
+    a_bits, b_bits = torch.iinfo(a).bits, torch.iinfo(b).bits
+    if a.is_signed == b.is_signed:
+        return a if a_bits > b_bits else b
+    if not a.is_signed:
+        return a if a_bits >= b_bits else b
+    return b if b_bits >= a_bits else a
 
 
 def _is_infinity_of(value: bool | float, dtype: torch.dtype) -> bool:

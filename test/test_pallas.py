@@ -29,6 +29,7 @@ from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasInterpret
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessPallas
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
@@ -57,6 +58,8 @@ from helion._testing.host_scalars import rounded_stored_and_inverted_in_python
 from helion._testing.host_scalars import rounded_to_a_decimal
 from helion._testing.host_scalars import rounded_to_the_nearest
 from helion._testing.host_scalars import rounding_arithmetic_into_integers
+from helion._testing.max_min_dim_kernels import extremum_rows
+from helion._testing.max_min_dim_kernels import mean_decomposed_through_max
 from helion.autotuner.accuracy import _chunked_assert_close
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
@@ -357,6 +360,47 @@ def pallas_argmin_reduction(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty([n], dtype=torch.int32, device=x.device)
     for tile_n in hl.tile(n):
         out[tile_n] = torch.argmin(x[tile_n, :], dim=-1).to(torch.int32)
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
+def pallas_argmax_reduction(x: torch.Tensor) -> torch.Tensor:
+    n, _m = x.size()
+    out = torch.empty([n], dtype=torch.int32, device=x.device)
+    for tile_n in hl.tile(n):
+        out[tile_n] = torch.argmax(x[tile_n, :], dim=-1).to(torch.int32)
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
+def pallas_max_dim(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    n, _m = x.size()
+    values = torch.empty([n], dtype=x.dtype, device=x.device)
+    indices = torch.empty([n], dtype=torch.int32, device=x.device)
+    for tile_n in hl.tile(n):
+        value, index = torch.max(x[tile_n, :], dim=-1)
+        values[tile_n] = value
+        indices[tile_n] = index.to(torch.int32)
+    return values, indices
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
+def pallas_row_mean(x: torch.Tensor) -> torch.Tensor:
+    n, _m = x.size()
+    out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(n):
+        out[tile_n] = x[tile_n, :].mean(-1)
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
+def pallas_discarded_max_dim(x: torch.Tensor) -> torch.Tensor:
+    n, _m = x.size()
+    out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(n):
+        torch.max(x[tile_n, :], dim=-1)
+        _value, _index = torch.min(x[tile_n, :], dim=-1)
+        out[tile_n] = torch.amax(x[tile_n, :], dim=-1)
     return out
 
 
@@ -5791,6 +5835,90 @@ class TestPallas(TestCase):
         code, result = code_and_output(pallas_argmin_reduction, (x,), block_size=16)
         self.assertIn("jnp.argmin", code)
         torch.testing.assert_close(result, torch.argmin(x, dim=-1).to(torch.int32))
+
+    @skipIfPallasTpu(
+        "a TPU returns the last of equal maxima: KNOWN_GAPS.md, "
+        "pallas-tpu-argreduce-returns-the-last-of-equal-extrema"
+    )
+    def test_argmax_reduction_returns_the_first_of_equal_maxima(self) -> None:
+        """Under pallas-interpret ``torch.argmax`` of rows that repeat their
+        maximum returns eager's index, the first of the equal maxima; on a
+        TPU see ``test_tpu_argmax_returns_the_last_of_equal_maxima``."""
+        x = extremum_rows()
+        x = torch.where(x.isnan(), 7.0, x)
+        code, result = code_and_output(
+            pallas_argmax_reduction, (x.to(DEVICE),), block_size=8
+        )
+        self.assertIn("jnp.argmax", code)
+        torch.testing.assert_close(result.cpu(), torch.argmax(x, -1).to(torch.int32))
+
+    @skipIfPallasInterpret(
+        "pins a TPU's argmax: KNOWN_GAPS.md, "
+        "pallas-tpu-argreduce-returns-the-last-of-equal-extrema"
+    )
+    def test_tpu_argmax_returns_the_last_of_equal_maxima(self) -> None:
+        """KNOWN_GAPS.md, pallas-tpu-argreduce-returns-the-last-of-equal-extrema:
+        on a TPU, ``torch.argmax`` of a row that repeats its maximum returned
+        the last position of the maximum, where eager returns the first, and
+        in a row of 28 -inf the index 127.  On the rows that CI's TPU job
+        measured, each row that repeats its maximum is held to that result
+        alone and each row whose maximum is unique to eager's index, so that
+        a pass confirms the entry.  A failure means that the entry is out of
+        date; its message gives the kernel's and eager's indices."""
+        x = extremum_rows()
+        # Rows that hold a NaN were not run on a TPU.
+        x = torch.where(x.isnan(), 7.0, x)
+        _, result = code_and_output(
+            pallas_argmax_reduction, (x.to(DEVICE),), block_size=8
+        )
+        result = result.cpu()
+        eager = torch.argmax(x, -1).to(torch.int32)
+        at_maximum = x == x.amax(-1, keepdim=True)
+        positions = torch.arange(x.size(1), dtype=torch.int32)
+        last = torch.where(at_maximum, positions, -1).amax(-1)
+        # The row of 28 -inf: 127, outside the row, is the index that CI's
+        # TPU job measured, not derived; the kernel's 16 x 28 block does not
+        # give it.
+        last[(x == -math.inf).all(-1)] = 127
+        expected = torch.where(at_maximum.sum(-1) > 1, last, eager)
+        rows = (result != expected).nonzero().flatten().tolist()
+        self.assertEqual(
+            rows,
+            [],
+            f"rows {rows}: the kernel's indices {result[rows].tolist()}, "
+            f"eager's {eager[rows].tolist()}, the entry's "
+            f"{expected[rows].tolist()}",
+        )
+
+    def test_max_dim_reduction(self) -> None:
+        """``torch.max`` over a dim of more than one element is refused, on a
+        TPU as under pallas-interpret: its index would be ``jnp.argmax``,
+        which on a TPU returned the last of equal maxima
+        (``PallasBackend.argreduce_returns_first_extremum``).  So is one that
+        another operation's decomposition takes."""
+        refusal = re.escape(
+            "Backend 'pallas' does not support: torch.max/torch.min over a "
+            "dim of more than one element, since its argmax/argmin can "
+            "return the last of equal extrema where eager returns the first"
+        )
+        x = extremum_rows().to(DEVICE)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal):
+            code_and_output(pallas_max_dim, (x,), block_size=8)
+        with (
+            mean_decomposed_through_max(),
+            self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal),
+        ):
+            code_and_output(pallas_row_mean, (x,), block_size=8)
+
+    def test_discarded_max_dim_compiles(self) -> None:
+        """``torch.max`` and ``torch.min`` over a dim whose results are unused
+        go with the dead code: the refusal is for those that device code
+        keeps, and the kernel compiles, as it did before the pair was
+        decomposed."""
+        x = torch.randn(32, 64, device=DEVICE, dtype=torch.float32)
+        code, result = code_and_output(pallas_discarded_max_dim, (x,), block_size=16)
+        self.assertNotIn("jnp.argm", code)
+        torch.testing.assert_close(result, torch.amax(x, dim=-1))
 
     def test_tile_begin_end(self) -> None:
         x = torch.randn(1024, device=DEVICE, dtype=torch.float32)

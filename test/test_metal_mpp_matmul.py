@@ -2708,16 +2708,17 @@ def while_pre_cvt(
 
 
 @helion.kernel(**S)
-def maxdim_pre(x: torch.Tensor, y: torch.Tensor, d2: torch.Tensor) -> torch.Tensor:
-    """A row maximum by ``torch.max`` over a dim, a node with two outputs."""
+def topk_pre(x: torch.Tensor, y: torch.Tensor, d2: torch.Tensor) -> torch.Tensor:
+    """A row maximum by ``torch.topk``, a node with two outputs (``torch.max``
+    over a dim is traced as two nodes, ``argmax`` and ``amax``)."""
     m, k = x.shape
     _, n = y.shape
     out = torch.empty([m, n], dtype=torch.float32, device=x.device)
     for tm, tn in hl.tile([m, n]):
-        mx, _idx = torch.max(d2[tm, :], -1)
+        mx, _idx = torch.topk(d2[tm, :], 1, dim=-1)
         acc = hl.zeros([tm, tn], dtype=torch.float32)
         for tk in hl.tile(k):
-            a = (mx[:, None] + hl.zeros([tm, tk], dtype=torch.float32)).to(x.dtype)
+            a = (mx + hl.zeros([tm, tk], dtype=torch.float32)).to(x.dtype)
             acc = torch.addmm(acc, a, y[tk, tn])
         out[tm, tn] = acc
     return out
@@ -5858,7 +5859,7 @@ class TestMppFloatStagingRejects(_FloatStagingCase):
         ):
             self._rejects_at(kernel, args, (None,), f"from {source}, {_NOT_FOLLOWED}")
         self._rejects_at(
-            maxdim_pre,
+            topk_pre,
             (x, y, torch.randn(48, 16, device=DEVICE)),
             (None,),
             _NOT_FOLLOWED,

@@ -728,6 +728,15 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def argreduce_returns_first_extremum(self) -> bool:
+        """Whether an ``argmax`` or ``argmin`` over a dim returns the index of
+        the first of equal extrema, as eager does, on every device the
+        backend targets.  ``torch.max`` and ``torch.min`` over a dim of more
+        than one element take their index from it (``_extremum_with_index``),
+        and a backend without it refuses them (``BackendUnsupported``)."""
+        return True
+
+    @property
     def warns_fast_math_unused(self) -> bool:
         """Whether a kernel with fast-math-sensitive operations warns when the
         ``fast_math`` setting is off (``exc.FastMathUnused``)."""
@@ -2415,6 +2424,52 @@ class Backend(abc.ABC):
     def reduction_index_zero_expr(self, dtype: str) -> str:
         """Generate the zero-length index expression for an empty reduction."""
         raise exc.BackendUnsupported(self.name, "reduction index zero")
+
+    def reduction_loop_index_dtype(
+        self, index_dtype: torch.dtype, stop: int | None, step: int
+    ) -> torch.dtype:
+        """The dtype of the :meth:`reduction_index_expr` that a rolled
+        reduction adds to the offset of its loop from 0 in steps of
+        ``step`` under the setting ``index_dtype``, in which a rolled argmin
+        or argmax also starts its index, since every iteration assigns it
+        the positions: where ``stop``, the stop of the loop's range, is an
+        integer, the dtype that the compiled code gives the offset plus that
+        expression.  ``stop`` is ``None`` where it is symbolic.  By default
+        the index dtype."""
+        return index_dtype
+
+    def reduction_loop_stop_expr(self, expr: str, stop: int | None, step: int) -> str:
+        """The stop of a rolled reduction's loop range from 0 in steps of
+        ``step`` as the device code writes it: ``expr``, whose value is
+        ``stop`` where the config makes it an integer (``None`` where it is
+        symbolic).  By default ``expr``."""
+        return expr
+
+    def reduction_loop_symbolic_stop_expr(self, expr: str, stop: str) -> str:
+        """``expr``, the :meth:`reduction_index_expr` of a rolled reduction
+        whose loop stops at the symbolic ``stop``, or the first value of the
+        index of such a rolled argmin or argmax, in its type promoted with
+        the type that the stop takes at the launch, as the loop's offset
+        plus the positions are.  By default ``expr``."""
+        return expr
+
+    def reduction_loop_bounds_from_host(self, index_dtype: torch.dtype) -> bool:
+        """Whether, under the setting ``index_dtype``, a rolled reduction over
+        a symbolic extent of the host's scalars takes as arguments that the
+        host computes (``DeviceFunction.root_grid_operand``) the extent,
+        where it is an expression of them (``8 * x.size(1)``) rather than
+        one of them, and the stop of its loop, the extent rounded up to a
+        multiple of the chunk where a mask covers a partial chunk, instead
+        of computing them in device code.  False by default."""
+        return False
+
+    def reduction_position_type(self, index_dtype: torch.dtype) -> str:
+        """The type in which a reduction strategy holds the positions of a
+        block along the reduced dim under the setting ``index_dtype``: the
+        whole dim of a persistent reduction or the chunk of a split one (a
+        rolled reduction's take :meth:`reduction_loop_index_dtype`).  By
+        default the index type."""
+        return self.index_type_str(index_dtype)
 
     def next_power_of_2_host_expr(self, expr: str) -> str:
         """Generate a host-side next-power-of-2 expression."""

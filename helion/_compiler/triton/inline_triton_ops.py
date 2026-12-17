@@ -12,9 +12,12 @@ import ast
 from collections.abc import Mapping
 from collections.abc import Sequence
 import inspect
+import re
+import string
 import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
+import unicodedata
 
 import torch
 from torch._inductor.codegen.wrapper import (
@@ -333,6 +336,62 @@ def inline_module_names(function: DeviceFunction) -> frozenset[str]:
     result = frozenset(names)
     owner._inline_module_names = result
     return result
+
+
+def raw_inline_can_bind(function: DeviceFunction, name: str) -> bool:
+    """Whether one of the kernel's ``hl.inline_triton`` snippets can bind
+    ``name``, read from its template before the fields are formatted, so
+    that a snippet that code generation formats later counts as well.  The
+    fields become device names and constants, so a snippet can bind
+    ``name`` where its template, whose identifiers Python reads in NFKC
+    form, holds it as a word, or where a field can build part of a name:
+    one with a format spec, a conversion, an index or an attribute, or one
+    beside an identifier character or another field.  A source that is not
+    a string, or a template that ``str.format`` cannot parse (whose
+    formatting reports the error), counts as able to."""
+    pattern = re.compile(rf"\b{re.escape(name)}\b")
+    for info in function.codegen.device_function.codegen.codegen_graphs:
+        for node in info.graph.find_nodes(op="call_function", target=inline_triton):
+            source = node.args[0] if node.args else node.kwargs.get("triton_source")
+            if (
+                not isinstance(source, str)
+                or pattern.search(unicodedata.normalize("NFKC", source))
+                or _a_field_can_build_a_name(source)
+            ):
+                return True
+    return False
+
+
+def _a_field_can_build_a_name(template: str) -> bool:
+    """Whether a replacement field of ``template``, parsed as ``str.format``
+    parses it, can build part of a name (``raw_inline_can_bind``)."""
+
+    def joins(char: str) -> bool:
+        return bool(char) and any(
+            f"a{form}".isidentifier()
+            for form in (char, unicodedata.normalize("NFKC", char))
+        )
+
+    try:
+        pieces = list(string.Formatter().parse(template))
+    except ValueError:
+        return True
+    for index, (literal, field, spec, conversion) in enumerate(pieces):
+        if field is None:
+            continue
+        after = pieces[index + 1] if index + 1 < len(pieces) else ("", None, "", None)
+        if (
+            spec
+            or conversion is not None
+            or "." in field
+            or "[" in field
+            or joins(literal[-1:])
+            or (not literal and index > 0)
+            or joins(after[0][:1])
+            or (not after[0] and after[1] is not None)
+        ):
+            return True
+    return False
 
 
 def _get_or_add_triton_function_preamble(

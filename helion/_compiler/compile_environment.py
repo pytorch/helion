@@ -1550,6 +1550,13 @@ class CompileEnvironment:
 
         # TODO(hinriksnaer): tracing flag, not env config. move to CompilerState?
         self.has_barrier: bool = False
+        # Device code keeps ``torch.max`` or ``torch.min`` over a dim of more
+        # than one element once its dead code is removed
+        # (``_note_extrema_with_index`` in ``device_ir.py``), which no backend
+        # compiled before their decomposition: the Triton backend gives such
+        # a kernel's rolled reductions the host's bounds under every index
+        # dtype (``reduction_loop_bounds_from_host``).
+        self.has_extremum_with_index: bool = False
         # hl.pdl_* ops in source order, run at kernel entry or exit.
         self.pdl_entry: list[str] = []
         self.pdl_exit: list[str] = []

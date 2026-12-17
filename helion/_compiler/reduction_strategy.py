@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import Generic
 from typing import TypeVar
+from typing import cast
 
 import sympy
 import torch
@@ -15,6 +16,7 @@ from torch._inductor import ir
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._prims_common import get_computation_dtype
+from torch.utils._sympy.functions import CeilDiv
 
 from .. import exc
 from .._compat import shape_env_size_hint
@@ -714,6 +716,12 @@ class ReductionStrategy(TileStrategy):
             block_size_var, dtype, block_idx, axis=self._get_thread_axis()
         )
 
+    def _position_type(self) -> str:
+        """The type of the positions of a block along the reduced dim
+        (``Backend.reduction_position_type``)."""
+        env = CompileEnvironment.current()
+        return env.backend.reduction_position_type(env.index_dtype)
+
     def argreduce_position_var(self) -> str:
         """Positions along the reduced dim, as argmin/argmax return them.
 
@@ -721,6 +729,19 @@ class ReductionStrategy(TileStrategy):
         position.
         """
         return self.index_var(self.block_index)
+
+    def _marked(self, node: ast.AST) -> ast.AST:
+        """``node``, a statement or an expression of a reduction that the
+        backend wrote as a string, with its calls of the module helpers that
+        the backend reserves by name (the copies of Helion's argreduce
+        wrappers, ``TritonBackend._argreduce_helper``) marked, so that a raw
+        inline snippet's name renames them with the helpers
+        (``mark_generated_module_statement``)."""
+        statement = (
+            node if isinstance(node, ast.stmt) else ast.Expr(cast("ast.expr", node))
+        )
+        self.fn.mark_generated_module_statement(statement)
+        return node
 
     def call_indexed_reduction(
         self,
@@ -1044,10 +1065,9 @@ class PersistentReductionStrategy(ReductionStrategy):
         Backends whose strategy walks the dimension in a lane loop override
         this to emit them per lane.
         """
-        env = CompileEnvironment.current()
         index_var = self.index_var(self.block_index)
         state.add_statement(
-            f"{index_var} = {self._index_init_expr(block_size_var, env.index_type(), self.block_index)}"
+            f"{index_var} = {self._index_init_expr(block_size_var, self._position_type(), self.block_index)}"
         )
         if self._mask_var is not None:
             state.add_statement(
@@ -1155,7 +1175,9 @@ class PersistentReductionStrategy(ReductionStrategy):
             fake_input,
             fake_output,
         )
-        return expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
+        return self._marked(
+            expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
+        )
 
 
 class LoopedReductionStrategy(ReductionStrategy):
@@ -1259,6 +1281,101 @@ class LoopedReductionStrategy(ReductionStrategy):
     def _reduction_thread_count(self) -> int:
         return self._thread_count
 
+    def _device_config_values(self, extent: sympy.Expr) -> sympy.Expr:
+        """``extent`` with each symbol that has no host origin and that the
+        config gives an integer (``CompileEnvironment.config_value``: a block
+        size, also one that another block size sets) replaced by that
+        integer.  The host's scalars, tunables declared there among them,
+        stay: the host computes an expression of them at the launch."""
+        env = CompileEnvironment.current()
+        host = HostFunction.current()
+        values: dict[sympy.Basic, sympy.Integer] = {}
+        for symbol in extent.free_symbols:
+            if host.is_host_scalar_expr(symbol):
+                continue
+            value = env.config_value(symbol, self.fn.config)
+            if value is not None:
+                values[symbol] = sympy.Integer(value)
+        return cast("sympy.Expr", extent.xreplace(values))
+
+    def _static_stop(self, stop: sympy.Expr) -> int | None:
+        """The stop of the loop's range where the config makes it an integer
+        (``CompileEnvironment.config_value``: a literal, a tunable, a block
+        size), which the device code writes as a literal or a constexpr,
+        also where the config's block sizes cancel its other symbols
+        (``_device_config_values``); None where it is symbolic."""
+        value = CompileEnvironment.current().config_value(stop, self.fn.config)
+        if value is not None:
+            return value
+        resolved = self._device_config_values(stop)
+        return int(resolved) if isinstance(resolved, sympy.Integer) else None
+
+    def _bounds_from_host(self) -> bool:
+        """Whether the backend takes a symbolic extent's bounds from the host
+        under the index dtype (``Backend.reduction_loop_bounds_from_host``)."""
+        env = CompileEnvironment.current()
+        return env.backend.reduction_loop_bounds_from_host(env.index_dtype)
+
+    def _loop_typed_expr(
+        self, state: CodegenState, expr: str, extent: sympy.Expr
+    ) -> str:
+        """``expr``, the positions of the loop over ``extent`` or the first
+        value of its argmin or argmax's index, promoted with the type that
+        the loop's stop (``_loop_bounds``) takes at the launch where it is
+        symbolic (``Backend.reduction_loop_symbolic_stop_expr``), as the
+        offset plus the positions are, under every index dtype: every
+        iteration assigns the index the positions, and Triton's CPU
+        interpreter, whose offset is a Python int, computes the offset plus
+        the positions in the positions' type.  Compiled, the positions take
+        that type through their sum with the offset in any case."""
+        if self._static_stop(extent) is not None:
+            return expr
+        backend = CompileEnvironment.current().backend
+        stop = state.sympy_expr(self._loop_bounds(extent)[1])
+        return backend.reduction_loop_symbolic_stop_expr(expr, stop)
+
+    def _loop_bounds(self, numel: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
+        """The extent and the stop of the loop over the extent ``numel``,
+        for the mask and the range: ``numel`` for both, or where the backend
+        takes a symbolic extent's bounds from the host
+        (``Backend.reduction_loop_bounds_from_host``), ``numel`` with the
+        values that the config gives its symbols of no host origin
+        (``_device_config_values``): the integer where they make it one,
+        else, where the rest are the host's scalars, that expression, and
+        for the stop, where a mask covers a partial chunk, that expression
+        rounded up to a multiple of the chunk, the value that the loop's
+        counter takes after its last chunk.  Such an extent, where it is not
+        one of the host's scalars, and such a stop are arguments that the
+        host computes (``DeviceFunction.root_grid_operand``, which keeps one
+        argument per expression)."""
+        env = CompileEnvironment.current()
+        if (
+            not self._bounds_from_host()
+            or env.config_value(numel, self.fn.config) is not None
+        ):
+            return numel, numel
+        extent = self._device_config_values(numel)
+        if isinstance(extent, sympy.Integer):
+            return extent, extent
+        if not HostFunction.current().is_host_scalar_expr(extent):
+            return numel, numel
+        if not isinstance(extent, sympy.Symbol):
+            self.fn.root_grid_operand(extent, "reduction_extent")
+        if self._mask_var is None:
+            return extent, extent
+        step = self._loop_block_size
+        stop = cast("sympy.Expr", sympy.Mul(CeilDiv(extent, sympy.Integer(step)), step))
+        self.fn.root_grid_operand(stop, "reduction_stop")
+        return extent, stop
+
+    def _loop_index_dtype(self, stop: sympy.Expr) -> torch.dtype:
+        """The dtype of the positions of the loop whose range stops at
+        ``stop`` (``Backend.reduction_loop_index_dtype``)."""
+        env = CompileEnvironment.current()
+        return env.backend.reduction_loop_index_dtype(
+            env.index_dtype, self._static_stop(stop), self._loop_block_size
+        )
+
     def _register_block_size_constexpr(
         self, state: CodegenState, block_size_var: str
     ) -> None:
@@ -1308,10 +1425,22 @@ class LoopedReductionStrategy(ReductionStrategy):
             emitter.register_dynamic_trip_count(
                 state, numel, offset_var, block_size_var
             )
-        inner_body: list[ast.AST] = [
-            statement_from_string(
-                f"{index_var} = {offset_var} + {self._index_init_expr(f'({block_size_var})', env.index_type(), block_index)}"
+        extent, loop_stop = self._loop_bounds(numel)
+        stop_expr = state.sympy_expr(extent)
+        loop_stop_expr = state.sympy_expr(loop_stop)
+        # The positions take the type that the compiled code gives their sum
+        # with the loop's offset, which a symbolic stop gives at the launch.
+        positions = self._loop_typed_expr(
+            state,
+            self._index_init_expr(
+                f"({block_size_var})",
+                env.backend.index_type_str(self._loop_index_dtype(numel)),
+                block_index,
             ),
+            numel,
+        )
+        inner_body: list[ast.AST] = [
+            statement_from_string(f"{index_var} = {offset_var} + {positions}"),
         ]
         body: list[ast.AST] = inner_body
         if emitter is not None:
@@ -1320,13 +1449,13 @@ class LoopedReductionStrategy(ReductionStrategy):
             )
         elif (mask_var := self._mask_var) is not None:
             inner_body.append(
-                statement_from_string(
-                    f"{mask_var} = {index_var} < {state.sympy_expr(numel)}"
-                )
+                statement_from_string(f"{mask_var} = {index_var} < {stop_expr}")
             )
 
         range_begin = "0"
-        range_end = state.sympy_expr(numel)
+        range_end = env.backend.reduction_loop_stop_expr(
+            loop_stop_expr, self._static_stop(numel), self._loop_block_size
+        )
         if emitter is not None:
             range_begin, range_end = emitter.rolled_range(
                 state, offset_var, block_size_var, range_begin, range_end
@@ -1348,9 +1477,8 @@ class LoopedReductionStrategy(ReductionStrategy):
             type_comment=None,
         )
         # Extract end_var_name from the actual numel expression used in the range()
-        end_var_name = state.sympy_expr(numel)
         block_id_to_info = {
-            block_index: LoopDimInfo(end_var_name=end_var_name, end_expr=numel)
+            block_index: LoopDimInfo(end_var_name=stop_expr, end_expr=numel)
         }
         tracker = ThreadAxisTracker()
         if self._claims_thread_axis():
@@ -1447,11 +1575,20 @@ class LoopedReductionStrategy(ReductionStrategy):
                         state, device_loop, reduction_type
                     )
                 acc_index = self.fn.new_var(f"{state.fx_node.name}_acc_index", dce=True)
-                index_dtype = env.index_dtype
+                # In the type of the positions that each iteration assigns,
+                # which follows the stop of the loop's range.
+                loop_extent = device_loop.block_id_to_info[self.block_index].end_expr
+                assert loop_extent is not None
+                index_dtype = self._loop_index_dtype(loop_extent)
+                acc_index_init = self._loop_typed_expr(
+                    state,
+                    backend.full_expr(
+                        shape_dims, repr(torch.iinfo(index_dtype).max), index_dtype
+                    ),
+                    loop_extent,
+                )
                 device_loop.outer_prefix.append(
-                    statement_from_string(
-                        f"{acc_index} = {backend.full_expr(shape_dims, repr(torch.iinfo(index_dtype).max), index_dtype)}"
-                    )
+                    statement_from_string(f"{acc_index} = {acc_index_init}")
                 )
                 index = self.broadcast_str(
                     self.index_var(self.block_index), fake_input, dim
@@ -1464,7 +1601,7 @@ class LoopedReductionStrategy(ReductionStrategy):
                     index=index,
                     dtype=acc_dtype,
                 ):
-                    state.add_statement(stmt)
+                    state.add_statement(self._marked(statement_from_string(stmt)))
                 expr = self.call_indexed_reduction(
                     acc,
                     acc_index,
@@ -1476,7 +1613,9 @@ class LoopedReductionStrategy(ReductionStrategy):
             # Ensure the final reduction result matches torch.* dtype semantics
             expr = self.maybe_reshape(expr, dim, fake_input, fake_output)
             expr = backend.cast_expr(expr, _dtype_str(fake_output.dtype))
-            device_loop.outer_suffix.append(statement_from_string(f"{result} = {expr}"))
+            device_loop.outer_suffix.append(
+                self._marked(statement_from_string(f"{result} = {expr}"))
+            )
 
             # Optional: emit a dtype static assert right after the assignment when enabled
             if env.settings.debug_dtype_asserts:
@@ -1683,4 +1822,6 @@ class BlockReductionStrategy(ReductionStrategy):
             # it is a fold site too.
             if emitter is not None:
                 emitter.record_lane_fold_site(expr)
-        return expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
+        return self._marked(
+            expr_from_string(self.maybe_reshape(expr, dim, fake_input, fake_output))
+        )
