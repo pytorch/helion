@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import itertools
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -34,6 +35,8 @@ pytestmark = pytest.mark.cpu_only
 jagged_dense_bmm = import_example("jagged_dense_bmm").jagged_dense_bmm
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from helion._compiler.inductor_lowering import CodegenState
 
 
@@ -86,6 +89,7 @@ def _predicate(
         ],
         is_jagged_tile=lambda bid: jagged and bid == 0,
         index_dtype=torch.int32,
+        index_type=lambda: "cutlass.Int32",
         backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Int32"),
     )
     device_state = CuteDeviceFunctionState()
@@ -424,3 +428,349 @@ def test_repeated_rank_two_index_has_one_pair_of_output_coordinates() -> None:
             split_diagonal,
             (x, torch.zeros(8, 16, dtype=torch.int64), torch.empty(8, 8)),
         ).to_code(helion.Config(block_sizes=[8]))
+
+
+# Kernels that address a tensor they allocate, larger than an 8-bit index
+# type covers, at coordinates of 128 and more: by an index tensor's elements
+# (a load and a store), by a scalar, by a slice with traced bounds (alone
+# and as the rows of a stack, whose columns are a tile's), by a strided
+# slice, and by the positions of a sort and of an argmax.  Their argument
+# has few enough elements for every index type.
+def _load_at_a_computed_column(x: torch.Tensor) -> torch.Tensor:
+    table = torch.arange(4 * 512, dtype=torch.int32, device=x.device).reshape(4, 512)
+    out = torch.empty((4, 32), dtype=x.dtype, device=x.device)
+    for lane, row in hl.tile([32, 4], block_size=[32, 4]):
+        out[row, lane] = table[row, lane.index * 16] + 1
+    return out
+
+
+def _store_at_a_computed_column(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros((4, 512), dtype=x.dtype, device=x.device)
+    for lane, row in hl.tile([32, 4], block_size=[32, 4]):
+        out[row, lane.index * 16] = x[0, lane] + row.index[:, None]
+    return out
+
+
+def _load_at_a_scalar_column(x: torch.Tensor, n: int) -> torch.Tensor:
+    table = torch.arange(4 * 512, dtype=torch.int32, device=x.device).reshape(4, 512)
+    out = torch.empty((4, 32), dtype=x.dtype, device=x.device)
+    for lane, row in hl.tile([32, 4], block_size=[32, 4]):
+        column = table[row, n]
+        out[row, lane] = column[:, None] + x[0, lane][None, :]
+    return out
+
+
+def _store_at_a_traced_slice(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros(1024, dtype=x.dtype, device=x.device)
+    for tile in hl.tile(64, block_size=1):
+        out[tile.begin * 16 : tile.begin * 16 + 16] = 7
+    return out
+
+
+def _store_stacked_rows(x: torch.Tensor) -> torch.Tensor:
+    a = torch.ones((8, 256), dtype=torch.int32, device=x.device)
+    out = torch.zeros((16, 256), dtype=torch.int32, device=x.device)
+    for tile_m, tile_n in hl.tile([8, 256], block_size=[8, 32]):
+        v = a[tile_m, tile_n]
+        out[tile_m.begin * 2 : tile_m.begin * 2 + tile_m.block_size * 2, tile_n] = (
+            torch.stack([v, v + 1], dim=1).reshape(
+                tile_m.block_size * 2, tile_n.block_size
+            )
+        )
+    return out
+
+
+def _store_a_strided_slice(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros(1024, dtype=x.dtype, device=x.device)
+    for _ in hl.grid(1):
+        out[0:1024:2] = 7
+    return out
+
+
+def _sort_positions(x: torch.Tensor) -> torch.Tensor:
+    table = torch.arange(4 * 256, dtype=torch.int32, device=x.device).reshape(4, 256)
+    out = torch.empty((4, 256), dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        _, order = torch.sort(table[row, :], dim=-1, descending=True)
+        out[row, :] = order
+    return out
+
+
+def _argmax_positions(x: torch.Tensor) -> torch.Tensor:
+    table = torch.arange(4 * 256, dtype=torch.float32, device=x.device).reshape(4, 256)
+    out = torch.empty(4, dtype=torch.int64, device=x.device)
+    for row in hl.tile(4, block_size=4):
+        out[row] = torch.argmax(table[row, :], dim=-1)
+    return out
+
+
+_NARROW_CAST = re.compile(r"cutlass\.(Int8|Uint8|Int16|Uint16)\(")
+_TABLE = torch.arange(4 * 512, dtype=torch.int32).reshape(4, 512)
+_STORED = torch.zeros(4, 512, dtype=torch.int32)
+_STORED[:, ::16] = torch.arange(4, dtype=torch.int32)[:, None]
+# Rows 2i and 2i + 1 of ``_store_stacked_rows``: ``v`` and ``v + 1``.
+_STACKED = torch.tensor([1, 2], dtype=torch.int32).repeat(8)[:, None].expand(16, 256)
+
+
+@skipIfRefEager("checks generated CuTe")
+@pytest.mark.parametrize(
+    ("fn", "scalars", "runs"),
+    [
+        (_load_at_a_computed_column, (), [((), _TABLE[:, ::16] + 1, None)]),
+        (_store_at_a_computed_column, (), [((), _STORED, 128)]),
+        (
+            _load_at_a_scalar_column,
+            (300,),
+            [
+                ((300,), _TABLE[:, 300:301].expand(4, 32), None),
+                ((-1,), _TABLE[:, 511:512].expand(4, 32), None),
+            ],
+        ),
+        (
+            _store_at_a_traced_slice,
+            (),
+            [((), torch.full((1024,), 7, dtype=torch.int32), None)],
+        ),
+        (_store_stacked_rows, (), [((), _STACKED, None)]),
+        (_store_a_strided_slice, (), []),
+        (_sort_positions, (), []),
+        (_argmax_positions, (), []),
+    ],
+    ids=[
+        "index_load",
+        "index_store",
+        "scalar",
+        "slice",
+        "stacked_rows",
+        "strided_slice",
+        "sort",
+        "argmax",
+    ],
+)
+def test_narrow_index_type_keeps_32_bit_coordinates(
+    fn: Callable[..., torch.Tensor],
+    scalars: tuple[int, ...],
+    runs: list[tuple[tuple[int, ...], torch.Tensor, int | None]],
+) -> None:
+    """Under an 8- or 16-bit index type a coordinate is as wide as a tile's
+    index (``Backend.tile_index_dtype``, ``Int32`` on CuTe): the code is the
+    code under ``torch.int32``, text for text.  Converted to the index type, a
+    coordinate of 128 or more wrapped under int8 (256 under uint8) and its
+    bound check passed it; a sort's positions and indices wrapped the same
+    way, and an argmax over 256 columns took the index type's largest value,
+    127 under int8, for "no position".  The int8 programs that the thread
+    model runs read and write the right elements."""
+    x = torch.zeros(1, 32, dtype=torch.int32)
+
+    def render(dtype: torch.dtype) -> str:
+        kernel = helion.kernel(
+            fn, backend="cute", static_shapes=True, index_dtype=dtype
+        )
+        with cpu_render_target():
+            return cpu_bind(kernel, (x, *scalars)).to_code(
+                helion.Config(block_sizes=[])
+            )
+
+    reference = render(torch.int32)
+    for dtype in (torch.int8, torch.uint8, torch.int16, torch.uint16):
+        code = render(dtype)
+        assert not _NARROW_CAST.search(code), dtype
+        assert code == reference, dtype
+        if dtype is torch.int8:
+            for values, expected, writes in runs:
+                result, _ = execute_pointwise_thread_program(
+                    code, (x, *values), expected_writes=writes
+                )
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+# Positions and bounds that a reduction, a scan and a copy held in the index
+# type, which the kernels above do not reach: the serial scan of a cumsum
+# over blocks of 256, an argmax over an hl.arange of 200 columns on 256 lanes
+# (the bound of the padded range, the select past it and the lane loop's "no
+# position"), an argmin over column tiles of 128 (its candidates' "no
+# position") and the rows of one element that loaded indices name in a table
+# of 300, copied element by element (the slice loop).
+def _cumsum_in_blocks(x: torch.Tensor) -> torch.Tensor:
+    src = torch.ones(1024, dtype=torch.float32, device=x.device)
+    out = torch.empty(1024, dtype=torch.float32, device=x.device)
+    for tile in hl.tile(1024):
+        out[tile] = hl.cumsum(src[tile], dim=0)
+    return out
+
+
+def _argmax_over_a_padded_range(x: torch.Tensor) -> torch.Tensor:
+    table = torch.ones((4, 200), dtype=torch.float32, device=x.device)
+    out = torch.empty(4, dtype=torch.int64, device=x.device)
+    for i in hl.grid(4):
+        row = hl.load(table, [i, hl.arange(200, dtype=torch.int32)])
+        out[i] = torch.argmax(row, dim=-1)
+    return out
+
+
+def _argmin_over_column_tiles(x: torch.Tensor) -> torch.Tensor:
+    table = torch.arange(8 * 256, dtype=torch.float32, device=x.device).reshape(8, 256)
+    out = torch.empty(8, dtype=torch.int64, device=x.device)
+    for tile_m in hl.tile(8):
+        best = hl.full([tile_m], float("inf"), dtype=torch.float32)
+        where = hl.zeros([tile_m], dtype=torch.int64)
+        for tile_n in hl.tile(256):
+            values = table[tile_m, tile_n]
+            low = values.amin(-1)
+            where = torch.where(low < best, values.argmin(-1) + tile_n.begin, where)
+            best = torch.minimum(best, low)
+        out[tile_m] = where
+    return out
+
+
+def _rows_named_by_an_index(index: torch.Tensor) -> torch.Tensor:
+    table = torch.arange(300, dtype=torch.int32, device=index.device).reshape(300, 1)
+    out = torch.empty([index.size(0), 1], dtype=table.dtype, device=index.device)
+    for tile in hl.tile(index.size(0)):
+        out[tile, :] = table[index[tile], :]
+    return out
+
+
+@skipIfRefEager("checks generated CuTe")
+@pytest.mark.parametrize(
+    ("fn", "arg", "config", "expected"),
+    [
+        (
+            _cumsum_in_blocks,
+            torch.zeros(1, 32, dtype=torch.int32),
+            {"block_sizes": [256], "num_threads": [2]},
+            (torch.arange(1024) % 256 + 1).to(torch.float32),
+        ),
+        (
+            _argmax_over_a_padded_range,
+            torch.zeros(1, 32, dtype=torch.int32),
+            {"block_sizes": []},
+            None,
+        ),
+        (
+            _argmin_over_column_tiles,
+            torch.zeros(1, 32, dtype=torch.int32),
+            {"block_sizes": [1, 128], "num_threads": [1, 32]},
+            None,
+        ),
+        (
+            _rows_named_by_an_index,
+            torch.zeros(8, dtype=torch.int64),
+            {"block_sizes": [8]},
+            None,
+        ),
+    ],
+    ids=["cumsum", "padded_range_argmax", "column_tile_argmin", "row_copy"],
+)
+def test_narrow_index_type_keeps_32_bit_positions(
+    fn: Callable[..., torch.Tensor],
+    arg: torch.Tensor,
+    config: dict[str, list[int]],
+    expected: torch.Tensor | None,
+) -> None:
+    """The positions of a scan, the bounds of a padded range and the "no
+    position" values of argmin and argmax are as wide as a tile's index under
+    an 8- or 16-bit index type, as the coordinates of the test above are: the
+    code is the code under ``torch.int32``, text for text.  Run by the thread
+    model, the int8 cumsum gives each position of its blocks of 256 its
+    prefix sum; int8 positions from 128 on wrapped below zero and summed no
+    element."""
+
+    def render(dtype: torch.dtype) -> str:
+        kernel = helion.kernel(
+            fn, backend="cute", static_shapes=True, index_dtype=dtype
+        )
+        with cpu_render_target():
+            return cpu_bind(kernel, (arg,)).to_code(helion.Config(**config))
+
+    reference = render(torch.int32)
+    for dtype in (torch.int8, torch.uint8, torch.int16, torch.uint16):
+        code = render(dtype)
+        assert not _NARROW_CAST.search(code), dtype
+        assert code == reference, dtype
+        if dtype is torch.int8 and expected is not None:
+            result, _ = execute_pointwise_thread_program(code, (arg,))
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+# Affine stores whose range has another dtype than the index type: a
+# torch.arange (int64) range, an int16 hl.arange copied from one tensor to
+# another (the store's and the load's positions), and the int64 rows of a
+# stack reshaped into them.
+def _store_an_int64_range(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        out[
+            torch.arange(
+                tile.begin * 2, tile.begin * 2 + tile.block_size * 2, device=x.device
+            )
+        ] = 7
+    return out
+
+
+def _copy_an_int16_range(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(x.size(0) // 2):
+        positions = hl.arange(
+            tile.begin * 2, tile.begin * 2 + tile.block_size * 2, dtype=torch.int16
+        )
+        out[positions] = x[positions]
+    return out
+
+
+def _store_int64_rows_of_a_stack(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    m, n = a.shape
+    for tile_m, tile_n in hl.tile([m, n]):
+        rows = hl.arange(
+            tile_m.begin * 2,
+            tile_m.begin * 2 + tile_m.block_size * 2,
+            dtype=torch.int64,
+        )
+        pair = torch.stack([a[tile_m, tile_n.begin], b[tile_m, tile_n.begin]], dim=1)
+        out[rows, tile_n.begin] = pair.reshape(1, tile_m.block_size * 2)
+    return out
+
+
+_AFFINE_COORDINATE = re.compile(
+    r"cutlass\.(\w+)\((?:cutlass\.Int32\(2\)|2) \* indices_0 "
+    r"\+ cutlass\.Int32\(affine_lane\)\)"
+)
+
+
+@skipIfRefEager("checks generated CuTe")
+@pytest.mark.parametrize(
+    ("fn", "args", "block_sizes", "count"),
+    [
+        (_store_an_int64_range, (torch.zeros(32), torch.zeros(64)), [8], 1),
+        (_copy_an_int16_range, (torch.zeros(64), torch.zeros(64)), [8], 2),
+        (
+            _store_int64_rows_of_a_stack,
+            (torch.randn(4, 4), torch.randn(4, 4), torch.zeros(8, 4)),
+            [1, 1],
+            1,
+        ),
+    ],
+    ids=["int64_range", "int16_copy", "int64_stack_rows"],
+)
+def test_affine_store_positions_take_the_coordinate_type(
+    fn: Callable[..., torch.Tensor],
+    args: tuple[torch.Tensor, ...],
+    block_sizes: list[int],
+    count: int,
+) -> None:
+    """The positions of an affine store, and of the load it copies, are
+    coordinates of the coordinate type whatever the dtype of their range:
+    the index type, or ``Int32`` under an 8- or 16-bit one."""
+    for index_dtype, expected in (
+        (None, "Int32"),
+        (torch.int64, "Int64"),
+        (torch.uint32, "Uint32"),
+        (torch.int8, "Int32"),
+    ):
+        settings = {} if index_dtype is None else {"index_dtype": index_dtype}
+        kernel = helion.kernel(fn, backend="cute", static_shapes=True, **settings)
+        with cpu_render_target():
+            code = cpu_bind(kernel, args).to_code(
+                helion.Config(block_sizes=block_sizes)
+            )
+        assert _AFFINE_COORDINATE.findall(code) == [expected] * count, index_dtype

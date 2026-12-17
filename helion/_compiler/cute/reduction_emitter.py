@@ -1128,7 +1128,7 @@ def select_past_padded_ranges(
         if acc_dtype.itemsize == 1 and acc_dtype.is_floating_point
         else acc_dtype
     )
-    index_dtype = backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     in_range = " and ".join(
         f"{index_dtype}({index}) < {length}" for index, length in ranges
     )
@@ -2354,9 +2354,9 @@ class CutePersistentReductionEmitter(
                 identity_expr,
             )
         )
-        index_dtype_str = backend.index_type_str(env.index_dtype)
+        index_dtype = backend.tile_index_dtype(env.index_dtype)
         max_index = backend.cast_expr(
-            repr(torch.iinfo(env.index_dtype).max), index_dtype_str
+            repr(torch.iinfo(index_dtype).max), backend.index_type_str(index_dtype)
         )
         index = strategy.broadcast_str(
             strategy.argreduce_position_var(), fake_input, dim
@@ -2543,9 +2543,10 @@ class CutePersistentReductionEmitter(
                         identity_expr,
                     )
                 )
+                index_dtype = backend.tile_index_dtype(env.index_dtype)
                 max_index = backend.cast_expr(
-                    repr(torch.iinfo(env.index_dtype).max),
-                    backend.index_type_str(env.index_dtype),
+                    repr(torch.iinfo(index_dtype).max),
+                    backend.index_type_str(index_dtype),
                 )
                 index = strategy.broadcast_str(
                     strategy.index_var(strategy.block_index), fake_input, dim
@@ -4419,7 +4420,7 @@ class CuteBlockReductionEmitter(
                 acc_dtype,
             )
         )
-        index_dtype = env.index_dtype
+        index_dtype = backend.tile_index_dtype(env.index_dtype)
         index_dtype_str = backend.index_type_str(index_dtype)
         max_index = backend.cast_expr(
             repr(torch.iinfo(index_dtype).max), index_dtype_str
@@ -4601,7 +4602,8 @@ class CuteBlockReductionEmitter(
                 threads,
                 strided_restore=strided_restore,
             )
-        index_dtype = CompileEnvironment.current().index_dtype
+        env = CompileEnvironment.current()
+        index_dtype = env.backend.tile_index_dtype(env.index_dtype)
         value_var = strategy.fn.new_var("lane_reduce_value", dce=True)
         state.add_statement(
             f"{value_var} = "

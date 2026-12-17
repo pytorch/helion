@@ -1667,7 +1667,7 @@ def _emit_cute_rank_sort(
     # topk the output column it writes (``cute_topk_lane_expr``).
     node.meta["cute_sort_axis"] = axis
     out_pos = ctx.cg.device_function.new_var("sort_out_pos")
-    index_dtype = env.backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     ctx.cg.add_statement(
         statement_from_string(f"{out_pos} = {index_dtype}({axis.position})")
     )
