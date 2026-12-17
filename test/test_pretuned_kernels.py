@@ -2294,9 +2294,9 @@ def test_qwen3_8_megakernels_check(name: str) -> None:
 @skipUnlessGluon()
 @pytest.mark.timeout(900)
 def test_megakernels_topk_check() -> None:
-    # _topk's exact top-k of a row (one register pass, and chunked rows through
-    # their candidates) against a sort-based reference on random, tied and
-    # mostly-zero scores.
+    # _topk's exact top-k (register rows, candidate lists of shuffled blocks,
+    # streamed rows) against a sort-based reference on random, tied, mostly-zero
+    # and signed scores.
     if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("the megakernel helpers are checked on an SM100-family GPU")
     path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
