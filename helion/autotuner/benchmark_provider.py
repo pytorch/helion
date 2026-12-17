@@ -125,6 +125,7 @@ from .logger import log_generated_triton_code_debug
 from .logger import match_device_out_of_memory
 from .logger import match_unrecoverable_runtime_error
 from .logger import maybe_dump_triton_failure
+from .logger import restored_from_worker
 from .logger import runtime_error_message
 from .precompile_future import PrecompileContext
 from .precompile_future import PrecompileFuture
@@ -5285,8 +5286,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 accuracy_result = self._run_subprocess_accuracy_check_job(
                     fn, config=config
                 )
-            except (BenchmarkWorkerUnkillable, exc.TritonUnrecoverableRuntimeError):
+            except BenchmarkWorkerUnkillable:
                 raise
+            except exc.TritonUnrecoverableRuntimeError as e:
+                # Raised in this process, it poisoned this CUDA context. A
+                # worker job's poisoned the worker's, and the worker was
+                # retired: only the candidate is lost, as for the worker's
+                # other sticky errors.
+                if not restored_from_worker(e):
+                    raise
+                return self._skip_subprocess_candidate(config, e, "accuracy check")
             except BenchmarkSubprocessError as e:
                 self.log.warning(
                     f"Accuracy check subprocess failed for {config!r}: {runtime_error_message(e)}"

@@ -341,10 +341,10 @@ class _Failed:
         if not isinstance(error, Exception):
             error = RuntimeError(f"{self.type_name}: {self.message}")
         elif str(error) != self.message:
-            # Helion's exceptions format their message from their arguments,
-            # which unpickling hands them formatted already: a PreludeRefused
-            # would read "Invalid usage of Helion API: Invalid usage of Helion
-            # API: ..." here.
+            # An exception that formats its message from its constructor's
+            # arguments formats it again when unpickling hands it the text:
+            # it would read "bad config: bad config: ..." here. (Helion's
+            # own keep their text: ``exc._FixedMessage.__reduce__``.)
             error.args = (self.message,)
         error.__cause__ = _TunerTraceback(self.traceback)
         return error

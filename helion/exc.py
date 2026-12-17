@@ -25,6 +25,27 @@ class _FixedMessage(Base):
             msg += self.location_suffix.format(location=self.location.format())
         super().__init__(msg)
 
+    def __reduce__(self) -> tuple[object, ...]:
+        # ``Exception`` pickles as ``type(self)(*self.args)``, which hands the
+        # formatted message to an ``__init__`` that takes the fields of
+        # ``message``: unpickling fails or formats the text again, and an
+        # error raised in another process (the autotuner's benchmark worker)
+        # loses its type. Rebuild it from its text and attributes instead:
+        # ``location``, ``base_msg_len`` and what was noted on it, such as
+        # the benchmark worker's job phase. As for any exception, its
+        # ``__cause__``, ``__context__`` and traceback are not pickled.
+        return _restore_fixed_message, (type(self), self.args), self.__dict__
+
+
+def _restore_fixed_message(
+    error_type: type[_FixedMessage], args: tuple[object, ...]
+) -> _FixedMessage:
+    """``error_type`` with ``args`` as its formatted text, without running
+    its ``__init__`` (the unpickling of ``_FixedMessage.__reduce__``)."""
+    error = RuntimeError.__new__(error_type)
+    RuntimeError.__init__(error, *args)
+    return error
+
 
 class BaseError(_FixedMessage):
     message = "An error occurred."
