@@ -1210,6 +1210,61 @@ def step_scaled_mm(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def lane_scaled_mm(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """Each N step's ``x @ w`` tile (K one step) times its columns' scales,
+    read ahead of the dot: its row of ``scales`` ([n // 128, 128]), a
+    register read riding the dot's step (a lane)."""
+    m, _ = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n, block_size=128):
+            s = scales[tile_n.begin // 128, :]
+            acc = hl.dot(x[tile_m, :], w[:, tile_n], out_dtype=torch.float32)
+            out[tile_m, tile_n] = (acc * s[None, :]).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def lane_paired_scales_mm(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """``lane_scaled_mm`` with an N step's scales two consecutive rows of
+    ``scales`` ([n // 64, 64]) concatenated: two lane boxes, read as one."""
+    m, _ = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n, block_size=128):
+            s = torch.cat(
+                [scales[tile_n.begin // 64 + k, :] for k in hl.static_range(2)], dim=0
+            )
+            acc = hl.dot(x[tile_m, :], w[:, tile_n], out_dtype=torch.float32)
+            out[tile_m, tile_n] = (acc * s[None, :]).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def lane_scale_bias_mm(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """``lane_scaled_mm`` plus a bias row of another tensor read ahead of the
+    dot too: register reads of two descriptors riding one step."""
+    m, _ = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n, block_size=128):
+            s = scales[tile_n.begin // 128, :]
+            b = bias[tile_n.begin // 128, :]
+            acc = hl.dot(x[tile_m, :], w[:, tile_n], out_dtype=torch.float32)
+            out[tile_m, tile_n] = (acc * s[None, :] + b[None, :]).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def step_pair_mm(
     x: torch.Tensor, w: torch.Tensor, v: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:

@@ -17,6 +17,7 @@ import itertools
 import logging
 import math
 import operator
+import types
 from typing import TYPE_CHECKING
 from typing import TypeGuard
 from typing import cast
@@ -41,7 +42,11 @@ from ...autotuner.config_spec import MAX_REGISTERS
 from ...autotuner.config_spec import MIN_REGISTERS
 from ...autotuner.config_spec import ring_depth
 from ...language import memory_ops
+from ...language import view_ops
 from ...language._tracing_ops import _for_loop
+from ...language._tracing_ops import _if
+from ...language._tracing_ops import _while_loop
+from ...language._tracing_ops import is_for_loop_target
 from ...language.matmul_ops import dot_scaled
 from ...runtime.triton import dist_utils
 from ..ast_extension import clone_ast
@@ -80,6 +85,7 @@ from ..device_function import DeviceFunction
 from ..device_function import ReleasesInline
 from ..device_function import RingFallback
 from ..device_function import RingFillFallback
+from ..device_function import RingLaneFallback
 from ..device_function import RingShareFallback
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
@@ -251,13 +257,24 @@ def ring_acquire(
     PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
     STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
     GATHER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    LANE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    lane_empty=None,
+    lane_step=0,
+    LANE_FIRST: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
 ):
     """Consumer side of a ring load (the producer's ``ring_put`` arguments): the
-    step's filled slot; only a partition's first acquire of a step waits."""
-    s = step % S
-    if WAIT:
-        mbarrier.wait(full.index(s), (step // S) & 1, pred=J == 0)
-    return ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
+    step's filled slot; only a partition's first acquire of a step waits.  A
+    lane box (``LANE`` deep, ``RingLowering._lane_read``): its slot in the
+    lane's entry ``lane_step``, waiting for nothing (the body reads the entry
+    once the step's accumulator is ready, ``ring_lane_read``)."""
+    if LANE > 0:
+        slot = ring.index((lane_step % LANE) * (ring.shape[0] // LANE) + BOX)  # pyrefly: ignore [unsupported-operation]
+    else:
+        s = step % S
+        if WAIT:
+            mbarrier.wait(full.index(s), (step // S) & 1, pred=J == 0)
+        slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
+    return slot
 
 
 @gluon.jit
@@ -278,11 +295,17 @@ def ring_put(
     PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
     STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
     GATHER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    LANE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    lane_empty=None,
+    lane_step=0,
+    LANE_FIRST: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
 ):
     """Producer side: ``FIRST`` (the group's first operand of the step) waits for
     the slot and arrives on the full barrier expecting the group's ``NBYTES``.
     Past ``HEAD`` (a tail step, its tile in tensor memory) it loads nothing and
-    only arrives.  ``GATHER``: a row gather (``_ring_copy``)."""
+    only arrives.  ``GATHER``: a row gather (``_ring_copy``).  A lane box
+    (``LANE``, ``_lane_slot``) lands in its lane's entry, on the step's full
+    barrier."""
     s = step % S
     if FIRST:
         mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1, pred=J == 0)
@@ -291,8 +314,36 @@ def ring_put(
         else:
             mbarrier.arrive(full.index(s))
     if HEAD:
-        slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
+        slot = _lane_slot(
+            ring, s, S, BOX, J, STRIDE, LANE, lane_empty, lane_step, LANE_FIRST
+        )  # pyrefly: ignore [bad-argument-count]
         _ring_copy(desc, coords, full.index(s), slot, GATHER)  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
+def _lane_slot(
+    ring,
+    s,
+    S: gl.constexpr,
+    BOX: gl.constexpr,
+    J,
+    STRIDE: gl.constexpr,
+    LANE: gl.constexpr,
+    lane_empty,
+    lane_step,
+    LANE_FIRST: gl.constexpr,
+):
+    """A put's slot: the step's (slot ``s``), or a lane box's entry
+    ``lane_step`` (a lane ``LANE`` deep, ``RingLowering._lane_read``), which
+    the step's first box of the lane waits for (the body freed it)."""
+    if LANE > 0:
+        lane = lane_step % LANE
+        if LANE_FIRST:
+            mbarrier.wait(lane_empty.index(lane), ((lane_step // LANE) & 1) ^ 1)
+        slot = ring.index(lane * (ring.shape[0] // LANE) + BOX)
+    else:
+        slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
+    return slot
 
 
 @gluon.jit
@@ -531,6 +582,10 @@ def ring_put_paced(
     PACK: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
     STRIDE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
     GATHER: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    LANE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    lane_empty=None,
+    lane_step=0,
+    LANE_FIRST: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
 ):
     """``ring_put`` of the weight producer's paced first fill beside gated producers
     (``fill``): a step of the run lands on a pace barrier and issues once the step K
@@ -549,7 +604,9 @@ def ring_put_paced(
                 _pace_forward(full, pace, step, S, paced, run, K, True)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
             mbarrier.wait(empty.index(s), ((step // S) & 1) ^ 1)
             n = paced
-    slot = ring.index(s * (ring.shape[0] // S) + BOX + J * STRIDE)
+    slot = _lane_slot(
+        ring, s, S, BOX, J, STRIDE, LANE, lane_empty, lane_step, LANE_FIRST
+    )  # pyrefly: ignore [bad-argument-count]
     if lead:
         if FIRST:
             _expect(pace.index(n % K), NBYTES, PACK, J, N)  # pyrefly: ignore [bad-argument-count]
@@ -765,6 +822,34 @@ def ring_read(slot, empty, step, S: gl.constexpr, FREE: gl.constexpr = True):  #
     else:
         fence_async_shared()  # the read ahead of the producer's next TMA write
     return value
+
+
+@gluon.jit
+def ring_lane_read(
+    lane,
+    desc,
+    ready,
+    lane_step,
+    LANE: gl.constexpr,
+    BOX: gl.constexpr,
+    N: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
+):
+    """The body's read of box ``BOX`` of a lane's entry ``lane_step``
+    (``RingLowering._lane_read``), or of ``N`` consecutive boxes from it
+    stacked along their first dimension (``_lane_stacks``: a layout they
+    stack in), once its step's accumulator is ``ready``
+    (``gluon_ops.acc_wait``): the MMA side waited for the step's full barrier,
+    which the boxes landed on, before the MMA it committed.  (The take of the
+    step's dot frees the entry, ``gluon_ops.acc_load``.)"""
+    PER: gl.constexpr = lane.shape[0] // LANE
+    if N == 1:
+        boxes = lane.index((lane_step % LANE) * PER + BOX)
+    else:
+        SHAPE: gl.constexpr = desc.block_type.shape
+        VIEW: gl.constexpr = [LANE, PER * SHAPE[0]] + SHAPE[1:]  # noqa: RUF005
+        entry = reinterpret(lane, desc.dtype, VIEW, desc.layout).index(lane_step % LANE)  # pyrefly: ignore [bad-argument-count]
+        boxes = entry.slice(BOX * SHAPE[0], N * SHAPE[0])
+    return boxes.load(gluon_ops.vector_layout(boxes.shape, boxes.dtype, gl.num_warps()))
 
 
 # The task channel: one partition claims the tickets, the others take each.
@@ -1200,6 +1285,26 @@ def _operand(index: int) -> str:
     return f"_helion_carry_operand{index}"
 
 
+@dataclasses.dataclass(frozen=True)
+class _LaneRead:
+    """The body's read of a lane box (``ExtendedAST._plan``,
+    ``RingLowering._lane_read``): the dot whose step it rides, the step's
+    index and the box's group."""
+
+    dot: torch.fx.Node
+    step: int
+    group: int
+
+
+def _computes(node: torch.fx.Node) -> bool:
+    """Whether an FX node only computes a value (an ATen op writing nothing, an
+    item of a tuple, a subscript): ``_place_lane_reads`` may move it."""
+    target = node.target
+    if target in (operator.getitem, view_ops.subscript):
+        return True
+    return isinstance(target, torch._ops.OpOverload) and not target._schema.is_mutable
+
+
 @dataclasses.dataclass
 class _Site:
     dot: int
@@ -1219,6 +1324,9 @@ class _Site:
     # box's index there and the count (``_lanes`` keeps them consecutive), else
     # None.
     stack: tuple[str, int, int] | None = None
+    # A register read riding its MMA step (``RingLowering._lane_read``): its box
+    # lands in its channel's lane, not the step's slot.
+    lane: bool = False
 
     @property
     def tile(self) -> tuple[object, ...]:
@@ -1515,6 +1623,10 @@ class RingLowering:
         self.stacked: dict[tuple[torch.fx.Node, int], str] = {}
         self.stack_parts: dict[str, tuple[torch.fx.Node, int, int]] = {}
         self.stack_values: dict[str, torch.fx.Node] = {}
+        # Cats of lane reads read as one (``_lane_stack``): their boxes' sites,
+        # which ``_lane_buffers`` numbers consecutively.
+        self.lane_stacks: list[list[str]] = []
+        self.lane_parts: set[torch.fx.Node] = set()
 
     # -- the body: ring sites and their consumers
 
@@ -1598,6 +1710,11 @@ class RingLowering:
             # (the dot frees it); another load stays plain.
             reached = gluon_ops.reaches(node)
             joined = next((d for d in self.open if d in reached), None)
+            if joined is None and (partner := self._lane_partner(state, node)):
+                # (A register read in the step of a dot the MMA side issues at
+                # each step rides that step.)
+                self.eviction[node] = eviction_policy
+                return self._lane_read(state, node, tensor, indexing, group, partner)
             if self.open and joined is None:
                 log.info("the ring: %s is read inside an open step", node.name)
                 return None
@@ -1733,6 +1850,150 @@ class RingLowering:
             )
         return SharedValue(expr_from_string(slot))
 
+    def _lane_partner(
+        self, state: CodegenState, node: torch.fx.Node
+    ) -> torch.fx.Node | None:
+        """The dot whose step a register read ``node`` rides (``_lane_read``):
+        the next dot of its graph, if the MMA partition issues it at each step
+        (``_PER_STEP``: the body takes its accumulator each step) and no nested
+        loop or branch comes between; else None.  The read must not feed the
+        dot, and what computes on it ahead of the dot only computes (no memory
+        access, branch or dot): ``_place_lane_reads`` moves that after the
+        step's wait for its accumulator.  None in a loop issuing a carried dot
+        too, whose fresh dots the MMA side issues a step ahead (C5,
+        ``_rotate_loop``): their reads keep steps of their own."""
+        if CompileEnvironment.current().ring_lanes_disabled or tagged_access(state):
+            return None
+        nodes = list(node.graph.nodes)
+        after = nodes[nodes.index(node) + 1 :]
+        seen, todo = {node}, [node]
+        while todo:
+            for user in todo.pop().users:
+                if user not in seen:
+                    seen.add(user)
+                    todo.append(user)
+        cg = types.SimpleNamespace(cg=state.codegen)
+        if any(
+            gluon_ops.is_dot(other)
+            and self._issue_class(cast("GraphInterpreter", cg), other) == _CARRIED
+            for other in nodes
+        ):
+            return None
+        for other in after:
+            if gluon_ops.is_dot(other):
+                if (
+                    other in seen
+                    or self._issue_class(cast("GraphInterpreter", cg), other)
+                    != _PER_STEP
+                ):
+                    return None
+                return other
+            if other.op == "call_function" and (
+                other.target in (_if, _while_loop) or is_for_loop_target(other.target)
+            ):
+                return None
+            if other in seen and (
+                other.op != "call_function"
+                or other.target in (memory_ops.load, memory_ops.store)
+                or not _computes(other)
+            ):
+                return None
+        return None
+
+    def _lane_read(
+        self,
+        state: CodegenState,
+        node: torch.fx.Node,
+        tensor: torch.Tensor,
+        indexing: BlockedSubscriptIndexing,
+        group: int,
+        dot: torch.fx.Node,
+    ) -> ast.AST | SharedValue:
+        """A register read riding the step of ``dot`` (``_lane_partner``), the
+        MMA partition's at each step: its box lands on the step's full barrier
+        (its bytes in the step's expect), in an entry of the channel's lane, a
+        ring of its own (``_lanes``' lane: as deep as the producer runs ahead
+        of the body's reads, its own free barriers), not the step's slot.  The
+        body reads it once the step's accumulator is ready, waiting for
+        nothing else: the MMA side waited for the step before the MMA it
+        committed (``_place_lane_reads``); the dot's take frees the entry with
+        a plain arrive.  A box of a cat of such reads (``gluon_ops.cat_part``)
+        whose boxes stack (``_lane_stacks``) is the cat's: one read of the
+        boxes (``_lane_stack``)."""
+        step = self.dots.setdefault(dot, len(self.dots))
+        stacked = self._lane_stacks(state, node, tensor, indexing, dot)
+        slot, descriptor = self._acquire(
+            state, node, tensor, indexing, step, group, True, lane=True
+        )
+        site = self.sites[node]
+        if stacked:
+            self.lane_parts.add(node)
+            return SharedValue(expr_from_string(slot))
+        value = self.device_function.new_var("ring_value")
+        read = statement_from_string(
+            f"{value} = {ALIAS}.ring_lane_read({site.name}, {descriptor.name}, "
+            f"{_LANE_READY}, {_links(step, group, 'lstep', 'L')}, {site.name}_box)"
+        )
+        read._plan = _LaneRead(dot, step, group)  # pyrefly: ignore [missing-attribute]
+        state.add_statement(read)
+        result = value
+        if descriptor.permutation is not None:
+            result = f"tl.permute({result}, {list(descriptor.inverse_permutation)})"
+        if indexing.need_reshape(expr_from_string(result)):
+            dims = state.tile_strategy.shape_dims(indexing.reshaped_size)
+            result = f"tl.reshape({result}, [{', '.join(dims)}])"
+        return expr_from_string(result)
+
+    def _lane_stacks(
+        self,
+        state: CodegenState,
+        node: torch.fx.Node,
+        tensor: torch.Tensor,
+        indexing: BlockedSubscriptIndexing,
+        dot: torch.fx.Node,
+    ) -> bool:
+        """Whether lane read ``node`` is a box of a cat of lane reads
+        (``gluon_ops.cat_part``) of one step, whose boxes stack in the lane's
+        entry: a TMA copy in the descriptor's order, its boxes in an
+        unswizzled layout or stacking as a stacked operand's (``_stackable``).
+        Then the cat's boxes are consecutive in the entry, the cat's value
+        their memory in order."""
+        part = gluon_ops.cat_part(node)
+        if part is None or tagged_access(state) is not None:
+            return False
+        block = concrete_extents(indexing.block_shape)
+        if self._descriptor(tensor, indexing, True).permutation is not None:
+            return False
+        unswizzled = (
+            _ring_layout(tuple(block), tensor.dtype, True).swizzle_byte_width == 0
+        )
+        if not (unswizzled or self._stackable(state, tensor, indexing)):
+            return False
+        parts = cast("list[torch.fx.Node]", part[0].args[0])
+        return all(self._lane_partner(state, p) is dot for p in parts)
+
+    def _lane_stack(self, interp: GraphInterpreter, cat: torch.fx.Node) -> ast.AST:
+        """A cat of lane reads whose boxes stack (``_lane_stacks``): one read
+        of its consecutive boxes in the step's lane entry, as the cat's value
+        (``_place_lane_reads`` places it with the step's other reads)."""
+        parts = list(cast("list[torch.fx.Node]", cat.args[0]))
+        sites = [self.sites[p] for p in parts]
+        first = sites[0]
+        steps = {index: node for node, index in self.dots.items()}
+        df = self.device_function
+        self.lane_stacks.append([site.name for site in sites])
+        dims = df.tile_strategy.shape_dims(cat.meta["val"].shape)
+        value = df.new_var("ring_value")
+        read = statement_from_string(
+            f"{value} = tl.reshape({ALIAS}.ring_lane_read({first.name}, "
+            f"{cast('TensorDescriptorArg', first.descriptor).name}, {_LANE_READY}, "
+            f"{_links(first.dot, first.group, 'lstep', 'L')}, "
+            f"{first.name}_box, {len(sites)}), [{', '.join(dims)}])"
+        )
+        read._plan = _LaneRead(steps[first.dot], first.dot, first.group)  # pyrefly: ignore [missing-attribute]
+        cast("GenerateAST", interp.cg).add_statement(read)
+        return expr_from_string(value)
+
     def _register_read(
         self,
         state: CodegenState,
@@ -1843,6 +2104,10 @@ class RingLowering:
         """Whether the MMA partition issues each step (by dot index), and each
         issuer's channel, numbered as the sites first name them: the steps one
         partition issues count on its channel's one counter."""
+        if any(node not in self.mma for node in self.dots):
+            # (Only a lane's step names a dot ahead of its codegen, which then
+            # issued from no ring.)
+            raise RingLaneFallback("the ring: a lane's dot is no ring dot")
         issuer = {index: self.mma[node] for node, index in self.dots.items()}
         channels: dict[bool, int] = {}
         for site in self.sites.values():
@@ -1962,6 +2227,7 @@ class RingLowering:
         swizzle: bool,
         tagged: tuple[str, tuple[int, ...]] | None = None,
         stack: tuple[torch.fx.Node, int, int] | None = None,
+        lane: bool = False,
     ) -> tuple[str, TensorDescriptorArg]:
         """Emit ring site ``node``'s acquire; returns the slot and the descriptor.
         A row gather's slot holds its rows of the one-row box (``GATHER``: its
@@ -2009,10 +2275,23 @@ class RingLowering:
                     stack[1],
                     stack[2],
                 ),
+                lane,
             )
         first = next(
             s for s in self.sites.values() if (s.dot, s.group) == (step, group)
         )
+        lanes = ""
+        if lane:
+            lead = next(
+                s
+                for s in self.sites.values()
+                if (s.dot, s.group) == (step, group) and s.lane
+            )
+            lanes = (
+                f", LANE={_link(step, group, 'L')}, "
+                f"lane_empty={_link(step, group, 'lempty')}, "
+                f"lane_step={_link(step, group, 'lstep')}, LANE_FIRST={site is lead}"
+            )
         if gather is not None:
             coords = f"{{rows}}, tl.cast({box.offsets[1]}, tl.int32)"
         else:
@@ -2028,7 +2307,7 @@ class RingLowering:
                 f"{descriptor.name}, ({coords}), {site is first}, "
                 f"{_link(step, group, 'bytes')}, {site.name}_box"
                 f"{'' if tagged is None else f', {tagged[0]}'}"
-                f"{'' if gather is None else ', GATHER=True'})",
+                f"{'' if gather is None else ', GATHER=True'}{lanes})",
                 **({} if gather is None else {"rows": gather.rows}),
             )
         )
@@ -2043,6 +2322,14 @@ class RingLowering:
         ):
             return NotImplemented
         if node.target is torch.ops.aten.cat.default:
+            parts = cast("list[torch.fx.Node]", node.args[0])
+            lanes = [p in self.lane_parts for p in parts]
+            if any(lanes):
+                if not all(lanes):
+                    raise RingLaneFallback(
+                        "the ring: a cat of lane reads reads boxes of other steps"
+                    )
+                return self._lane_stack(interp, node)
             return self._stack(interp, node)
         if gluon_ops.is_dot(node):
             taken = self._take_deferred(interp, node)
@@ -2837,6 +3124,148 @@ class RingLowering:
                     else:
                         block.remove(roles[role])
 
+    def _place_lane_reads(self, body: ast.FunctionDef) -> None:
+        """Each step's lane reads (``_lane_read``) right after the wait for its
+        accumulator (``gluon_ops.acc_wait``: a step group's, else the dot's
+        take split into the wait and its load), in order, with what computes
+        on them ahead of the wait (pure statements): the reads overlap the
+        accumulator's load.  The dot's take frees the lane's entry
+        (``gluon_ops.acc_load``), then the lane's counter steps.  Regenerates
+        without lanes (``RingLaneFallback``) where a lane's dot did not issue
+        from the MMA partition at each step, its step holds no slot of its
+        own, or its take is not in the reads' block, after them."""
+        lanes = [site for site in self.sites.values() if site.lane]
+        if not lanes:
+            return
+        steps = {index: node for node, index in self.dots.items()}
+        for site in lanes:
+            dot = steps[site.dot]
+            if not (
+                isinstance(dot, torch.fx.Node)
+                and self.mma.get(dot)
+                and dot in self.per_step
+                and any(s.dot == site.dot and not s.lane for s in self.sites.values())
+            ):
+                raise RingLaneFallback(
+                    f"the ring: a lane's step ({site.name}) is no MMA step of a "
+                    "dot the body takes at each step"
+                )
+        seen: set[int] = set()
+        for block in _blocks(body):
+            if id(block) in seen:
+                continue
+            seen.add(id(block))
+            reads: dict[int, list[ast.stmt]] = {}
+            for statement in block:
+                mark = getattr(statement, "_plan", None)
+                if isinstance(mark, _LaneRead):
+                    reads.setdefault(mark.step, []).append(statement)
+            for mine in reads.values():
+                mark = cast("_LaneRead", mine[0]._plan)  # pyrefly: ignore [missing-attribute]
+                take = next(
+                    (
+                        st
+                        for st in block
+                        if isinstance(
+                            m := getattr(st, "_plan", None), gluon_ops.StepAccess
+                        )
+                        and m.dot is mark.dot
+                        and m.role == "take"
+                    ),
+                    None,
+                )
+                if take is None or block.index(mine[-1]) > block.index(take):
+                    raise RingLaneFallback(
+                        "the ring: a lane read is not ahead of its dot's take in "
+                        "one block"
+                    )
+                ready, wait = self._lane_wait(block, take, mark)
+                place = {id(st): i for i, st in enumerate(block)}
+                at = place[id(wait)]
+                moved = {id(r) for r in mine if place[id(r)] < at}
+                defined = {n for r in mine for n in _stored_names([r])}
+                for statement in block[place[id(mine[0])] : at]:
+                    if id(statement) in moved or not _read_names(statement) & defined:
+                        continue
+                    if not (
+                        isinstance(statement, ast.Assign)
+                        and all(
+                            _effect_kind(c) == "pure" and not _is_load(c)
+                            for c in ast.walk(statement.value)
+                            if isinstance(c, ast.Call)
+                        )
+                    ):
+                        raise RingLaneFallback(
+                            "the ring: a lane read feeds "
+                            f"{ast.unparse(statement)} ahead of its step's wait"
+                        )
+                    moved.add(id(statement))
+                    defined |= _stored_names([statement])
+                for read in mine:
+                    ast_rename(read, {_LANE_READY: ready})
+                ordered = [st for st in block if id(st) in moved]
+                kept = [st for st in block if id(st) not in moved]
+                at = next(i for i, st in enumerate(kept) if st is wait)
+                block[:] = [*kept[: at + 1], *ordered, *kept[at + 1 :]]
+                # The counter steps after the take's (which moves with it,
+                # ``gluon_pipeline.sink_waits``): the take reads it.
+                counter = _link(mark.step, mark.group, "lstep")
+                at = block.index(take) + 1
+                tile = cast("ast.Call", _ring_call(take, "acc_load")).args[2]
+                if at < len(block) and _stored_names([block[at]]) == _names(tile):
+                    at += 1
+                block.insert(at, statement_from_string(f"{counter} = {counter} + 1"))
+
+    def _lane_wait(
+        self, block: list[ast.stmt], take: ast.stmt, mark: _LaneRead
+    ) -> tuple[str, ast.stmt]:
+        """The wait for lane step ``mark``'s accumulator in ``block``: (its
+        result's name, its statement).  A step group's (``_step_groups``), or
+        the dot's take split into the wait and its load (``acc_take`` into
+        ``acc_wait`` and ``acc_load``).  The take frees the step's lane entry:
+        its arguments positional (``sink_waits`` stops it at the counter's
+        step, which reads one)."""
+        call = _ring_call(take, "acc_load")
+        if call is None:
+            call = _ring_call(take, "acc_take")
+            assert call is not None
+            buffers, full, empty, tile, *rest = call.args
+            ready = self.device_function.new_var("acc_ready")
+            keywords = {k.arg: k.value for k in call.keywords}
+            tiles = rest[1] if len(rest) > 1 else keywords.get("TILES", ast.Constant(1))
+            wait = statement_from_string(
+                f"{ready} = {{call}}",
+                call=gluon_ops.waiting(
+                    f"{gluon_ops.ALIAS}.acc_wait({ast.unparse(full)}, "
+                    f"{ast.unparse(tile)}, {ast.unparse(tiles)})",
+                    gluon_ops.WaitRecord(),
+                ),
+            )
+            block.insert(block.index(take), wait)
+            cast("ast.Attribute", call.func).attr = "acc_load"
+            call.args = [buffers, empty, tile, ast.Name(ready, ast.Load()), *rest]
+            call._plan = gluon_ops.WaitRecord(blocking=True, counter=2)  # pyrefly: ignore [missing-attribute]
+        else:
+            ready = ast.unparse(call.args[3])
+            wait = next(
+                st
+                for st in block
+                if isinstance(st, ast.Assign) and _stored_names([st]) == {ready}
+            )
+        keywords = {k.arg: k.value for k in call.keywords}
+        args = call.args
+        call.args = [
+            *args[:4],
+            args[4] if len(args) > 4 else keywords.get("N", ast.Constant(0)),
+            args[5] if len(args) > 5 else keywords.get("TILES", ast.Constant(1)),
+            *(
+                cast("ast.expr", expr_from_string(_link(mark.step, mark.group, link)))
+                for link in ("lempty", "lstep", "L")
+            ),
+        ]
+        call.keywords = []
+        return ready, wait
+
     def _live(self, a: torch.fx.Node, b: torch.fx.Node) -> bool:
         """Whether dots ``a`` and ``b``'s accumulators are live together: one
         dot's loop (a ring dot's own graph, ``gluon_ops.resident``) is, or
@@ -3600,6 +4029,7 @@ class RingLowering:
         df = self.device_function
         self.acc_keyed = True
         self._step_groups(body)
+        self._place_lane_reads(body)
         if self._tmem_left() < 0:
             # The one check whether the rings fit: each at its depth, beside the
             # rest of the CTA's tensor memory.  Short, they merge per row class;
@@ -3631,6 +4061,9 @@ class RingLowering:
                 rename[_link(site.dot, site.group, link)] = _channel(
                     _DEPTH_NAME if link == "depth" else link, channel
                 )
+            if site.lane:
+                for link in ("lempty", "lstep", "L"):
+                    rename[_link(site.dot, site.group, link)] = _channel(link, channel)
             if site.descriptor is not None:
                 # (A filled operand's group arrives from the body.)
                 group_puts.setdefault(site.group, set()).add(
@@ -3638,7 +4071,8 @@ class RingLowering:
                 )
             if issuer[site.dot]:
                 mma |= {_channel("full", channel), _channel("empty", channel)}
-            steps.setdefault((channel, site.dot), []).append(site)
+            if not site.lane:  # (a lane box takes no slot bytes)
+                steps.setdefault((channel, site.dot), []).append(site)
             # A tagged or filled operand's bytes are stores, which its last put
             # (its fill) arrives for.
             key = (site.dot, site.group)
@@ -3655,6 +4089,10 @@ class RingLowering:
             if not any(s.tagged for s in mine):
                 continue
             if not all(s.tagged for s in mine):
+                if any(s.lane for s in mine):
+                    raise RingLaneFallback(
+                        "the ring: a lane box beside its step's tagged operands"
+                    )
                 raise TaggedRefusal(
                     "T6: a ring step's operands of one group mix tagged and TMA ones"
                 )
@@ -3752,6 +4190,7 @@ class RingLowering:
         buffers, views, box = self._lanes(
             channels.values(), steps, rename, self.tailed_sites, packed
         )
+        lane_rings = self._lane_buffers(channels, issuer, rename, box)
         ast_rename(body, rename)
         # The completing put reads each tagged operand's slot (after renames).
         for boxes in group_boxes.values():
@@ -3771,6 +4210,7 @@ class RingLowering:
             statement_from_string(f"{counter} = tl.full([], 0, tl.int32)")
             for counter in [
                 *(_channel("step", c) for c in ids),
+                *(_channel("lstep", c) for c, *_ in lane_rings),
                 *(acc[3] for acc in accs if len(acc) > 1),
                 *(names[3] for _, names in holds),
                 *(names[3] for _, names in carries),
@@ -4008,6 +4448,11 @@ class RingLowering:
             *paces,
             *(buffer for buffer, *_ in buffers),
             *(view for view, *_ in views),
+            *(
+                n
+                for c, *_ in lane_rings
+                for n in (_channel("lbuf", c), _channel("lempty", c))
+            ),
             *(n for acc in accs for n in acc[:3]),
             *(n for _, names in holds for n in names[:3]),
             *(n for _, names in carries for n in names[:3]),
@@ -4047,6 +4492,12 @@ class RingLowering:
             f"{_channel(_DEPTH_NAME, c)} * {boxes})"
             for view, b, (kind, d), boxes, c in views
         ]
+        for c, (kind, d), boxes in lane_rings:
+            depth = _channel("L", c)
+            setup += [
+                f"{_channel('lbuf', c)} = {ALIAS}.{kind}_buffer({d}, {depth} * {boxes})",
+                f"{_channel('lempty', c)} = {ALIAS}.ring_barriers({depth})",
+            ]
         if claims:
             setup += [
                 f"{_TASKS} = {ALIAS}.task_buffer({_TASK_DEPTH})",
@@ -4104,6 +4555,9 @@ class RingLowering:
         ]
         constants: list[tuple[str, object]] = [
             *((_channel(_DEPTH_NAME, c), self.depth) for c in ids),
+            # A lane as deep as its producer runs ahead of the body's reads: a
+            # ring's depth and the body's accumulator depth behind the MMA.
+            *((_channel("L", c), self.depth + _ACC_DEPTH + 1) for c, *_ in lane_rings),
             *([(_TASK_DEPTH, task_depth)] if claims else []),
             *([(_RELEASE_S, _RELEASE_DEPTH)] if publisher is not None else []),
             *((_link(*step, "bytes"), n) for step, n in expects.items()),
@@ -4485,6 +4939,42 @@ class RingLowering:
                 len(steps),
                 footprint // len(steps),
             )
+
+    def _lane_buffers(
+        self,
+        channels: dict[bool, int],
+        issuer: dict[int, bool],
+        rename: dict[str, str],
+        box: dict[str, int],
+    ) -> list[tuple[int, tuple[str, str], int]]:
+        """Each channel's lane (``_lane_read``): one buffer of its boxes, an
+        entry a step with the most boxes, each step's boxes in their order;
+        renames the lane sites to it.  A channel's lane boxes are of one
+        descriptor and box (else ``RingLaneFallback``).  Returns (channel, lane
+        helpers, boxes an entry) a lane."""
+        lanes: dict[int, list[_Site]] = {}
+        for site in self.sites.values():
+            if site.lane:
+                lanes.setdefault(channels[issuer[site.dot]], []).append(site)
+        out: list[tuple[int, tuple[str, str], int]] = []
+        for channel, sites in sorted(lanes.items()):
+            if len({(s.lane_type, s.slot_type) for s in sites}) > 1:
+                raise RingLaneFallback(
+                    "the ring: a channel's lane boxes are of several descriptors"
+                )
+            index: collections.Counter[int] = collections.Counter()
+            for site in sites:
+                box[f"{site.name}_box"] = index[site.dot]
+                index[site.dot] += 1
+                rename[site.name] = _channel("lbuf", channel)
+            out.append((channel, sites[0].lane_type, max(index.values())))
+        for names in self.lane_stacks:
+            boxes = [box[f"{name}_box"] for name in names]
+            if boxes != list(range(boxes[0], boxes[0] + len(boxes))):
+                raise RingLaneFallback(
+                    "the ring: a cat's lane boxes are not consecutive in their entry"
+                )
+        return out
 
     @staticmethod
     def _lanes(
@@ -5284,10 +5774,15 @@ def _skip(acquire: ast.Call) -> ast.Call:
     return skip
 
 
+# A lane box's acquire keywords (``RingLowering._lane_read``), its put's too.
+_LANE_KEYWORDS = ("LANE", "lane_empty", "lane_step", "LANE_FIRST")
+# A lane read's accumulator-ready argument until ``_place_lane_reads`` names
+# its step's wait.
+_LANE_READY = "_helion_lane_ready"
 # A packed acquire's keywords its producer's put takes (``_pack_loops``).
 _PACKED = ("J", "N", "PACK", "STRIDE")
 # A put's keywords beside its group's packing: a tail step's, a row gather's.
-_PUT_KEYWORDS = ("HEAD", "GATHER", *_PACKED)
+_PUT_KEYWORDS = ("HEAD", "GATHER", *_PACKED, *_LANE_KEYWORDS)
 
 
 def _grouped_steps(
@@ -6379,10 +6874,12 @@ def _arg_name(call: ast.Call, name: str) -> str:
 
 
 def _mma_side(statement: ast.stmt, mma: set[str]) -> bool:
-    """Whether ``statement`` is the MMA side of a dot the MMA partition issues."""
+    """Whether ``statement`` is the MMA side of a dot the MMA partition issues
+    (a lane box's acquire is the body's: its reader's)."""
     return any(
         _is_tl_call(call, _MMA_CALLS, _MODULES)
         and (cast("ast.Attribute", call.func).attr in _ACC_CALLS or _names(call) & mma)
+        and _given(call, "LANE") is None
         for call in ast.walk(statement)
     )
 
@@ -7015,6 +7512,8 @@ class GluonRegeneration(RetryPolicy):
       issue those dots from the body (``env.ring_fills_disabled``).
     - Shared slots the ring rejects (``RingShareFallback``) give each reader of
       an operand several dots read a slot of its own (``env.ring_shares_disabled``).
+    - Lanes the ring rejects (``RingLaneFallback``) give each register read
+      that rode its MMA step a step of its own (``env.ring_lanes_disabled``).
     - Mirrors' tagged words a rule only codegen checks refuses
       (``TaggedRefusal``), where the compiler picked them (no
       ``cross_loop_transport``), become keyed peer counters
@@ -7041,6 +7540,7 @@ class GluonRegeneration(RetryPolicy):
         RingFallback,
         RingFillFallback,
         RingShareFallback,
+        RingLaneFallback,
         TaggedRefusal,
     )
 
@@ -7051,6 +7551,7 @@ class GluonRegeneration(RetryPolicy):
             env.ring_disabled,
             env.ring_fills_disabled,
             env.ring_shares_disabled,
+            env.ring_lanes_disabled,
             env.tagged_mirrors_refused,
             env.acc_groups_disabled,
             env.acc_merged,
@@ -7064,6 +7565,7 @@ class GluonRegeneration(RetryPolicy):
                 env.ring_disabled,
                 env.ring_fills_disabled,
                 env.ring_shares_disabled,
+                env.ring_lanes_disabled,
                 env.tagged_mirrors_refused,
                 env.acc_groups_disabled,
                 env.acc_merged,
@@ -7106,6 +7608,12 @@ class GluonRegeneration(RetryPolicy):
                 return None
             log.info("gluon ring releases inline: %s", signal)
             env.releases_inline = str(signal) or "no free warp"
+            return config
+        if isinstance(signal, RingLaneFallback):
+            if env.ring_lanes_disabled:
+                return None
+            log.info("gluon ring lanes disabled: %s", signal)
+            env.ring_lanes_disabled = str(signal) or "rejected"
             return config
         if isinstance(signal, RingFillFallback):
             if env.ring_fills_disabled:

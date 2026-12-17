@@ -1246,6 +1246,10 @@ class CompileEnvironment:
         # (an operand several dots read, ``RingShareFallback``) the lowering
         # rejected: the reason; each reader then takes a slot of its own.
         self.ring_shares_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel whose register reads
+        # riding their MMA steps' lanes (``RingLaneFallback``) the lowering
+        # rejected: the reason; each such read then takes a step of its own.
+        self.ring_lanes_disabled: str | None = None
         # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
         # overfilled tensor memory (``AccRingsShort``): whether the dots a step
         # issues keep a ring each (no step groups), each ring's merged ring, and
