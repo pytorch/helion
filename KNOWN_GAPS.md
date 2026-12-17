@@ -17667,3 +17667,89 @@ these labelled lines.
   `float8_e5m2` fill to be 1.25 and
   `test_a_rounding_that_fills_an_fp8_tile_equals_eager` expects -20 for its
   tie (-18). No test pins the first.
+
+## interrupt-inside-process-start-leaves-the-child-untracked
+
+- Area: every `multiprocessing.Process.start` with the fork start method
+  that the autotuner makes from the main thread
+  (`process_utils.start_without_collection`): of a worker that a pool
+  forks itself, as the render pool and the precompile queue do on
+  `main`, and of the supervisor of a `process_utils.SupervisedWorker`.
+  Every backend.
+- What is wrong: an interrupt (Ctrl-C, or any signal whose Python handler
+  raises) that arrives during the fork is raised in the parent as
+  `os.fork` returns, inside CPython's
+  `multiprocessing.popen_fork.Popen._launch` (`self.pid = os.fork()`),
+  before the pid is stored and before `Process.start` stores the `Popen`
+  object. The child runs, and the process object has no pid: the
+  cleanup of the pool that started it has nothing to signal, to wait for
+  or to reap, and the four pipe descriptors that `_launch` opened stay
+  open in the parent. With `os.fork` replaced by one that raises
+  `KeyboardInterrupt` in the parent once it has forked, and a render
+  whose code generation sleeps, `RenderAhead.take` raises, and after
+  `RenderAhead.close` the render worker still runs 12 s later (it would
+  run to the end of its render, and a hung one runs on after the
+  searching process exits: it leads a session of its own and has no
+  parent-death signal), on `main` at "[autotuner] Time short
+  multi-input kernels and their reference on one clock (#5496)". A
+  `SupervisedWorker`'s
+  supervisor that is forked in that window ends by itself, with its
+  worker, when the start closes this process's end of its connection;
+  it is not reaped, and stays a zombie of the searching process until
+  that exits.
+- Since: on `main` when the entry was added.
+- Why deferred: no code after the fork can close the window, since the
+  exception is raised before the first statement that could note the
+  pid, and the descriptors are locals of CPython's function. Python
+  raises a handler's exception only in the main thread, so the fix is to
+  make every such fork from another thread, which the starting thread
+  waits for without being interrupted out of the wait. That changes how
+  every worker of the autotuner is forked, from a process with CUDA
+  initialized: the fork hooks and `start_without_collection` go by the
+  forking thread, the worker takes its signal mask from that thread, and
+  the child's only thread is no longer a copy of the searching thread.
+  It is a redesign of the launch, to be judged with searches on every
+  backend, not a local correction. A narrower change may exist and is
+  untried: in the main thread, replace every Python-level signal
+  handler around the start by one that only notes the signal, restore
+  the handlers in the parent and in the child, and call the noted ones
+  once the pid is stored. It would have to hold for handlers that were
+  not installed from Python, and for the child, which is forked with
+  the stand-ins and reads its inherited dispositions.
+- Pinned by: none.
+
+## benchmark-worker-signals-a-reaped-group
+
+- Area: the benchmark worker (`helion/autotuner/benchmark_worker.py`), a
+  spawned `multiprocessing` child of the searching process that leads a
+  process group; every search that benchmarks in a worker process.
+- What is wrong: `BenchmarkWorker._kill` sends SIGKILL to the worker's
+  process group by the worker's pid (`process_utils.signal_process_tree`,
+  `os.killpg`), for what the worker started and left in its group, and
+  it does so after the worker may have been reaped. `shutdown` first
+  asks the worker to exit and waits for it with `_wait_for_exit`, which
+  reaps it through `process.is_alive()`; `alive` and the other bounded
+  waits reap the same way. When nothing is left in the group, the reap
+  has freed the group's id before that SIGKILL, and the system may have
+  given the number to a new process group, which `os.killpg` then
+  signals. Measured on `main` at "[cutedsl] Expect no unjoined branch
+  outputs in conditional attention (#5513)": with `os.killpg` replaced
+  by one that reports its target, `BenchmarkWorker(0)._start()` and then
+  `shutdown()` call `os.killpg(pid, SIGKILL)` for a pid that is no child
+  of the process any more and has no entry in `/proc`. Reaching another
+  group takes the process ids to wrap around to the worker's between
+  the reap and the signal, which was not reproduced.
+- Since: on `main` when the entry was added.
+- Why deferred: the wait has to see that the worker exited without
+  reaping it, so that the worker's pid holds the group's id until the
+  last signal is sent, which is what `process_utils.SupervisedWorker`
+  is for. Putting the benchmark worker under a supervisor changes how
+  the worker of every search is started and ended: its connection has
+  to reach a worker that the supervisor starts, and its start timeout,
+  its refusal to start beside a worker it could not kill and its list
+  of workers that are still exiting are built on the process object.
+  The time a search spends starting and ending workers has to be
+  measured on a device with it. It is a project of its own. Leaving
+  out the signal for a worker that was reaped would leave alive what
+  the worker started.
+- Pinned by: none.
