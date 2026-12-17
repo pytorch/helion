@@ -3454,6 +3454,68 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                         allow_torch_compile_fusion=allow_torch_compile_fusion,
                     )
 
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_specialize(self):
+        """hl.specialize on dynamic dims installs Dynamo guards and matches lowering."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_add_d(x: torch.Tensor) -> torch.Tensor:
+            m, d = x.shape
+            d = hl.specialize(d)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = x[tile_m, :] + d
+            return out
+
+        compile_dynamic = functools.partial(
+            torch.compile, fullgraph=True, backend="inductor", dynamic=True
+        )
+        torch._dynamo.reset()
+        with fresh_cache():
+            # Start at d=64 (Inductor's placeholder default), then d=32 to catch
+            # both missing Dynamo guards (stale 64) and capture/lowering mismatch.
+            compiled = compile_dynamic(k_add_d)
+            for m, d in ((4, 64), (7, 32)):
+                x = torch.randn(m, d, device=DEVICE)
+                torch.testing.assert_close(compiled(x), x + d)
+
+            compiled_sliced = compile_dynamic(lambda x: k_add_d(x[:, 1:].contiguous()))
+            for m, d in ((4, 17), (6, 33)):
+                x = torch.randn(m, d, device=DEVICE)
+                torch.testing.assert_close(compiled_sliced(x), x[:, 1:] + (d - 1))
+
+            @helion.kernel(autotune_effort="none", static_shapes=False)
+            def k_add_stride(x: torch.Tensor) -> torch.Tensor:
+                m, n = x.shape
+                s0 = hl.specialize(x.stride(0))
+                out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+                for tile_m, tile_n in hl.tile([m, n]):
+                    out[tile_m, tile_n] = x[tile_m, tile_n] + s0
+                return out
+
+            compiled_stride = compile_dynamic(
+                lambda backing: k_add_stride(backing[:, :16])
+            )
+            for m, cols in ((8, 32), (10, 48)):
+                backing = torch.randn(m, cols, device=DEVICE)
+                torch.testing.assert_close(
+                    compiled_stride(backing), backing[:, :16] + cols
+                )
+
+            @helion.kernel(autotune_effort="none", static_shapes=False)
+            def k_add_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+                total = hl.specialize(a.size(0) + b.size(0))
+                out = torch.empty_like(a)
+                for tile_n in hl.tile(a.size(0)):
+                    out[tile_n] = a[tile_n] + total
+                return out
+
+            compiled_sum = compile_dynamic(k_add_sum)
+            for na, nb in ((10, 20), (12, 25)):
+                a = torch.randn(na, device=DEVICE)
+                b = torch.randn(nb, device=DEVICE)
+                torch.testing.assert_close(compiled_sum(a, b), a + (na + nb))
+
     @parametrize("allow_torch_compile_fusion", (True, False))
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_size_one_input(self, allow_torch_compile_fusion):
