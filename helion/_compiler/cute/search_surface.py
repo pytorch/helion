@@ -35,21 +35,27 @@ from ...autotuner.config_spec import NumThreadsSpec
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..fx_side_effects import is_impure_node
+from ..inductor_lowering import ReductionLowering
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
+from .cute_simt_gemv import simt_gemv_prologue_b_cast_facts
+from .reduction_lanes import WARP_THREADS
 from .state import CuteSearchFacts
 from .state import cute_env_state
 from .tcgen05.row_reduction import sink_uses_col_exchange
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05.search_plan import _tensor_tma_aligned
 from .tcgen05.tile_factor import analyze_tcgen05_tile_factor
 from .tcgen05.tile_factor import bind_tile_factor_to_block_source
+from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
 from .tcgen05_config import facts
 
 if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Sequence
 
+    from ...autotuner.config_spec import BlockSizeSpec
     from ...autotuner.config_spec import ConfigSpec
     from ..device_ir import DeviceIR
     from ..device_ir_analysis import DeviceIRAnalysis
@@ -75,8 +81,24 @@ def _cute_tcgen05_operands_tma_aligned(
     if not stores:
         return False
     operands = candidate.operands
+    prologue = operands.prologue
+    a_no_tma = (
+        prologue is not None
+        and prologue.side == "A"
+        and prologue.skips_standard_tma_proof
+    )
+    b_no_tma = (
+        prologue is not None
+        and prologue.side == "B"
+        and prologue.skips_standard_tma_proof
+    )
     tensors: list[torch.Tensor] = []
-    for source_fake in (operands.lhs.source_fake, operands.rhs.source_fake):
+    for skip, source_fake in (
+        (a_no_tma, operands.lhs.source_fake),
+        (b_no_tma, operands.rhs.source_fake),
+    ):
+        if skip:
+            continue
         if not isinstance(source_fake, torch.Tensor):
             return False
         tensors.append(source_fake)
@@ -110,7 +132,12 @@ def _cute_tcgen05_output_store_facts(
     return max(widths), len(stores)
 
 
-def _side_effect_reads_a_tile(device_ir: DeviceIR, matmul: torch.fx.Node) -> bool:
+def _side_effect_reads_a_tile(
+    device_ir: DeviceIR,
+    matmul: torch.fx.Node,
+    *,
+    ignored_if_nodes: frozenset[torch.fx.Node] = frozenset(),
+) -> bool:
     """Whether a retained effect needs tile coordinates across branch choices.
 
     A runtime branch can take either arm. For a configured branch, all its
@@ -187,6 +214,8 @@ def _side_effect_reads_a_tile(device_ir: DeviceIR, matmul: torch.fx.Node) -> boo
         for info in region:
             actions: set[object] = set()
             for node in info.graph.nodes:
+                if node in ignored_if_nodes:
+                    continue
                 if children := control_flow_child_graph_ids(node):
                     selectable = (
                         node.target is _tracing_ops._if and _config_picks_the_side(node)
@@ -451,6 +480,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
+    from .materialized_fission_codegen import is_single_consumer_row_stats_fission
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_exps_or_divisions
     from .pipeline_inner_loads import has_row_packet_pairs
@@ -460,6 +490,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
 
+    config_spec.tcgen05.multi_root_kernel = len(
+        device_ir.root_ids
+    ) > 1 and not is_single_consumer_row_stats_fission(
+        device_ir, cute_env_state(env).fission_plan
+    )
     register_row_schema(env, device_ir)
     indexed_sites = indexed_row_phases(env, device_ir)
     # Dependency phases are installed after static IR registration. Their real
@@ -766,9 +801,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import dual_b_base_aligned_provable
+        from .cute_mma import hier_k_max_bk
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
+        from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
         from .cute_mma import tcgen05_swap_ab_preferred
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
@@ -792,11 +829,34 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 candidate = analyze_cute_mma_node(
                     node, device_ir=device_ir, allow_integer_casts=True
                 )
-                if candidate is None or candidate.requires_accumulator_seed:
+                if candidate is None:
+                    continue
+                is_k_parts_anchor = (
+                    candidate.k_parts is not None
+                    and node is candidate.k_parts.anchor_dot
+                )
+                if candidate.requires_accumulator_seed and not is_k_parts_anchor:
+                    continue
+                if candidate.has_later_seeded_mma_loop:
                     continue
                 if (
+                    candidate.k_parts is not None
+                    and node in candidate.k_parts.absorbed_dots
+                ):
+                    continue
+                side_store_ignored_ifs = (
+                    frozenset({candidate.operands.prologue.side_store.if_node})
+                    if (
+                        candidate.operands.prologue is not None
+                        and candidate.operands.prologue.side_store is not None
+                    )
+                    else frozenset()
+                )
+                if (
                     not candidate.operands.rhs.rhs_is_grouped
-                    and _side_effect_reads_a_tile(device_ir, node)
+                    and _side_effect_reads_a_tile(
+                        device_ir, node, ignored_if_nodes=side_store_ignored_ifs
+                    )
                     # A fragment program outside the ordinary store chains
                     # has its own ownership checks and diagnostics.
                     and analyze_tcgen05_matmul_store_chains(
@@ -848,8 +908,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         != env.canonical_block_id(leading_block_id)
                     ):
                         continue
-                lhs = candidate.lhs.meta.get("val")
-                rhs = candidate.rhs.meta.get("val")
+                if candidate.k_parts is not None:
+                    primary_part = candidate.k_parts.parts[
+                        candidate.k_parts.primary_k_index
+                    ]
+                    lhs = primary_part.operands.lhs.terminal.meta.get("val")
+                    rhs = primary_part.operands.rhs.terminal.meta.get("val")
+                    if not candidate.operands.swapped:
+                        candidate = dataclasses.replace(
+                            candidate,
+                            operands=candidate.k_parts.primary_operands_view(
+                                candidate.operands
+                            ),
+                        )
+                else:
+                    lhs = candidate.lhs.meta.get("val")
+                    rhs = candidate.rhs.meta.get("val")
                 if not (
                     isinstance(lhs, torch.Tensor) and isinstance(rhs, torch.Tensor)
                 ):
@@ -861,7 +935,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # multiplies, which is what the program casts to.)
                 lhs = lhs.to(dtype=candidate.operands.lhs.mma_dtype)
                 rhs = rhs.to(dtype=candidate.operands.rhs.mma_dtype)
-                if (
+                if candidate.operands.prologue is None and (
                     candidate.operands.lhs.cast_dtype is not None
                     or candidate.operands.rhs.cast_dtype is not None
                 ):
@@ -917,7 +991,20 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         # newer persistent-only admissions skip it.
         from ..device_ir import IfGraphInfo
 
-        device_if = any(isinstance(graph, IfGraphInfo) for graph in device_ir.graphs)
+        side_store_if_gids = {
+            gid
+            for candidate, _lhs, _rhs, _node in mma_candidates
+            if candidate.operands.prologue is not None
+            and candidate.operands.prologue.side_store is not None
+            for gid in (
+                candidate.operands.prologue.side_store.if_graph_id,
+                candidate.operands.prologue.side_store.else_graph_id,
+            )
+        }
+        device_if = any(
+            isinstance(graph, IfGraphInfo) and graph.graph_id not in side_store_if_gids
+            for graph in device_ir.graphs
+        )
 
         def small_n_flags(
             candidates: list[tuple[_CuteMmaNode, torch.Tensor, torch.Tensor, object]],
@@ -945,6 +1032,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 lhs,
                 rhs,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
+                leading_passthrough_block_ids=(
+                    candidate.operands.leading_passthrough_block_ids
+                ),
                 contraction_under_device_if=device_if,
                 supports_small_n_role_local_tma=flags[0],
                 supports_small_n_scalar_fallback=flags[1],
@@ -952,10 +1042,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     candidate.operands.rhs.rhs_segment_group is not None
                     or candidate.operands.rhs.rhs_packed_group is not None
                 ),
-                lhs_source=candidate.operands.lhs.source_fake,
+                lhs_source=(
+                    candidate.operands.lhs.logical_fake
+                    if candidate.operands.lhs.hier_k is not None
+                    or candidate.operands.lhs.singleton_zero_view is not None
+                    else candidate.operands.lhs.source_fake
+                ),
                 rhs_source=(
                     candidate.operands.rhs.logical_fake
                     if candidate.operands.rhs.rhs_fixed_n is not None
+                    or candidate.operands.rhs.hier_k is not None
+                    or candidate.operands.rhs.singleton_zero_view is not None
                     else candidate.operands.rhs.source_fake
                 ),
                 rhs_is_grouped=(
@@ -983,8 +1080,23 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     if candidate.operands.rhs.rhs_fixed_n is not None
                     else None
                 ),
+                allow_small_m_sibling=multi_phase_swapped,
+                override_static_k=candidate.operands.hier_k_total,
+                prologue_static_k=(
+                    candidate.operands.prologue.k_size
+                    if candidate.operands.prologue is not None
+                    and candidate.operands.prologue.k_stride_factor > 1
+                    else None
+                ),
+                swapped_prologue=(
+                    candidate.operands.swapped
+                    and candidate.operands.prologue is not None
+                ),
+                has_prologue=candidate.operands.prologue is not None,
+                simt_gemv_b_cast=simt_gemv_prologue_b_cast_facts(candidate.operands),
             )
 
+        multi_phase_swapped = False
         one_swap_group = (
             bool(mma_candidates)
             and not cast_candidates
@@ -994,6 +1106,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 for item in mma_candidates
             )
         )
+        should_swap = False
         if one_swap_group and tcgen05_swap_ab_preferred(
             mma_candidates[0][0], mma_candidates[0][3], device_ir.graphs
         ):
@@ -1008,22 +1121,47 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # (whose detector takes the program's operands unpermuted, in
             # the root's (M, N) order; ``enable_cute_tcgen05_search`` offers
             # it for an admitted plan of one GEMM body): it stays plain.
-            if plain_plan is None or not (plain_plan.warp_mma_admitted and gemm_body):
-                # The kernel's one plain GEMM or members loop over few rows
-                # runs swapped (``CuteTcgen05Config.swap_ab_nodes``): from
-                # here on the analysis hands every caller its swapped view,
-                # whose operands are the program's B and A transposed.
-                config_spec.tcgen05.swap_ab_nodes = frozenset(
-                    swap_node.name for _plain, _lhs, _rhs, swap_node in mma_candidates
+            should_swap = plain_plan is None or not (
+                plain_plan.warp_mma_admitted
+                and gemm_body
+                and mma_candidates[0][0].operands.prologue is None
+            )
+        elif (
+            not one_swap_group
+            and len(device_ir.root_ids) >= 2
+            and len(mma_candidates) == len(device_ir.root_ids)
+            and not cast_candidates
+            and all(
+                tcgen05_swap_ab_multi_phase_admissible(cand, node, device_ir.graphs)
+                for cand, _lhs, _rhs, node in mma_candidates
+            )
+            and any(
+                tcgen05_swap_ab_preferred(cand, node, device_ir.graphs)
+                for cand, _lhs, _rhs, node in mma_candidates
+            )
+        ):
+            # Multi-phase skinny-M GEMM kernel (e.g. decode LoRA one-launch):
+            # swap every phase into the same transposed orientation so a narrow
+            # sibling (r=16) shares the one-CTA tile (bm'=64/128, bn'=M) with
+            # its wide partner (N=4096).
+            multi_phase_swapped = True
+            should_swap = True
+        if should_swap:
+            # The kernel's admitted GEMM(s) over few rows run swapped
+            # (``CuteTcgen05Config.swap_ab_nodes``): from here on the analysis
+            # hands every caller its swapped view, whose operands are the
+            # program's B and A transposed.
+            config_spec.tcgen05.swap_ab_nodes = frozenset(
+                swap_node.name for _plain, _lhs, _rhs, swap_node in mma_candidates
+            )
+            swapped_candidates = []
+            for _plain, lhs, rhs, swap_node in mma_candidates:
+                swapped = analyze_cute_mma_node(
+                    swap_node, device_ir=device_ir, allow_integer_casts=True
                 )
-                swapped_candidates = []
-                for _plain, lhs, rhs, swap_node in mma_candidates:
-                    swapped = analyze_cute_mma_node(
-                        swap_node, device_ir=device_ir, allow_integer_casts=True
-                    )
-                    assert swapped is not None and swapped.operands.swapped
-                    swapped_candidates.append((swapped, rhs.mT, lhs.mT, swap_node))
-                mma_candidates = swapped_candidates
+                assert swapped is not None and swapped.operands.swapped
+                swapped_candidates.append((swapped, rhs.mT, lhs.mT, swap_node))
+            mma_candidates = swapped_candidates
         flags = small_n_flags(mma_candidates)
         search_candidates = []
         planning_results = []
@@ -1055,6 +1193,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     max_search_n=fn.width,
                     max_search_m=max(search_plan.max_search_m, max_m),
                 )
+            if candidate.operands.has_hier_k and search_plan is not None:
+                k_in = candidate.operands.hier_k_inner_size
+                assert k_in is not None
+                max_hier_bk = hier_k_max_bk(
+                    k_in,
+                    candidate.operands.lhs.mma_dtype,
+                    mma_k=search_plan.mma_k,
+                    max_search_k=search_plan.max_search_k,
+                )
+                if max_hier_bk < search_plan.mma_k:
+                    search_plan = None
+                else:
+                    search_plan = dataclasses.replace(
+                        search_plan,
+                        max_search_k=min(search_plan.max_search_k, max_hier_bk),
+                    )
             if search_plan is None or not candidate.supports_tcgen05_search_plan(
                 search_plan
             ):
@@ -1144,18 +1298,203 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 if dual_b is not None
                 else _cute_tcgen05_output_store_facts(device_ir, mma_node)
             )
+            is_k_parts = candidate.k_parts is not None
+            # Epilogue 2-D auxiliary row reductions (e.g. ``sum(part[tm, :],
+            # dim=-1)``) lower as an in-register per-row loop inside the
+            # tcgen05 epilogue (``_AuxiliaryTensorLoadExpr.colvec_row_reduce``),
+            # so mark their exclusively-owned reduction block_ids inactive
+            # before ``normalize_reduction_threads``.
+            epilogue_rr_nodes = (
+                {
+                    leaf.colvec_row_reduce_node
+                    for _store_node, chain in (
+                        analyze_tcgen05_matmul_store_chains(device_ir.graphs, mma_node)
+                        or ()
+                    )
+                    for leaf in chain.auxiliary_tensor_loads
+                    if leaf.colvec_row_reduce_node is not None
+                }
+                if not candidate.operands.rhs.rhs_is_grouped
+                and candidate.operands.rhs.rhs_segment_group is None
+                and candidate.operands.rhs.rhs_packed_group is None
+                else set()
+            )
+            if epilogue_rr_nodes:
+                from ..device_ir import ReductionLoopGraphInfo
+
+                owned_rr_bids = {
+                    lw.block_index
+                    for n in epilogue_rr_nodes
+                    if isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+                    and lw.block_index is not None
+                }
+                external_rr_bids = {
+                    lw.block_index
+                    for gi in device_ir.graphs
+                    if not isinstance(gi, ReductionLoopGraphInfo)
+                    for n in gi.graph.nodes
+                    if n not in epilogue_rr_nodes
+                    and isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+                    and lw.block_index is not None
+                }
+                rr_inactive = owned_rr_bids - external_rr_bids
+                config_spec.reduction_block_ids.difference_update(rr_inactive)
+                config_spec.cute_inactive_tile_block_ids.update(rr_inactive)
+                for red_spec in config_spec.reduction_loops:
+                    if red_spec.block_id in rr_inactive:
+                        red_spec.persistent_reason = "tcgen05 epilogue row reduction"
             config_spec._cute_tcgen05_config.fission_bundle = (
                 env_state.fission_plan is not None
             )
+            stage1_info = None
+            if (
+                env_state.fission_plan is not None
+                and env_state.fission_plan.row_stats_region_indices
+            ):
+                from .materialized_fission_codegen import (
+                    stage1_graphs_and_reduction_block_ids,
+                )
+
+                stage1_info = stage1_graphs_and_reduction_block_ids(
+                    device_ir, env_state.fission_plan
+                )
+            if (
+                env_state.fission_plan is not None
+                and env_state.fission_plan.row_stats_region_indices
+            ):
+                gemm_bids = {
+                    candidate.operands.m_block_id,
+                    candidate.operands.n_block_id,
+                    candidate.operands.k_block_id,
+                }
+                stage1_red_bids = stage1_info[1] if stage1_info is not None else set()
+                stats_specs = [
+                    (idx, sp)
+                    for idx, sp in enumerate(config_spec.block_sizes)
+                    if sp.block_id not in gemm_bids
+                ]
+                if len(stats_specs) == 2:
+                    (sm_i, _sm_sp), (sk_i, sk_sp) = stats_specs
+                    sk_hint = (
+                        sk_sp.size_hint if isinstance(sk_sp.size_hint, int) else 512
+                    )
+                    sk_pow2 = 1 << (max(32, sk_hint).bit_length() - 1)
+                    config_spec._cute_tcgen05_config.row_stats_stage_block_sizes = (
+                        (sm_i, 1),
+                        (sk_i, min(512, sk_pow2)),
+                    )
+                elif len(stats_specs) == 1 and config_spec.reduction_loops:
+                    sm_i, _sm_sp = stats_specs[0]
+                    config_spec._cute_tcgen05_config.row_stats_stage_block_sizes = (
+                        (sm_i, 1),
+                    )
+                    # Identify Stage 0's own reduction loop slot (excluding any
+                    # reduction block owned by Stage 1, e.g. epilogue row reduce).
+                    rl_specs = config_spec.reduction_loops
+                    rl_match = next(
+                        (
+                            (idx, sp)
+                            for idx, sp in enumerate(rl_specs)
+                            if sp.block_id not in stage1_red_bids
+                            and sp.block_id
+                            not in config_spec.cute_inactive_tile_block_ids
+                        ),
+                        None,
+                    )
+                    if rl_match is not None:
+                        rl_idx, red_spec = rl_match
+                        red_bid = red_spec.block_id
+                        k_hint = (
+                            red_spec.size_hint
+                            if isinstance(red_spec.size_hint, int)
+                            else 1024
+                        )
+                        vec = 8 if k_hint % 8 == 0 else (4 if k_hint % 4 == 0 else 1)
+                        # Keep exact divisibility by ``threads * vec`` on wide
+                        # non-pow2 widths (e.g. K=3072 -> 128*8=1024) so Stage 0
+                        # keeps 128-bit vectorized loads without tail masks. For
+                        # short non-pow2 widths <= 2048 (e.g. K=768, 1536) where
+                        # the low-bit divisor leaves too few threads (32 or 64)
+                        # in a rolled loop, prefer a single unrolled pass across
+                        # next_pow2 threads (128 for K=768, 256 for K=1536).
+                        unroll_short_non_pow2 = False
+                        if k_hint % (32 * vec) == 0:
+                            k_vecs = k_hint // vec
+                            pow2_div = min(256, k_vecs & -k_vecs)
+                            next_pow2 = min(
+                                256, max(32, 1 << (k_vecs - 1).bit_length())
+                            )
+                            if k_hint <= 2048 and pow2_div < next_pow2:
+                                threads = next_pow2
+                                unroll_short_non_pow2 = True
+                            else:
+                                threads = pow2_div
+                        else:
+                            threads_target = max(32, k_hint // vec)
+                            threads_pow2 = 1 << (threads_target.bit_length() - 1)
+                            threads = min(256, max(32, threads_pow2))
+                        nt_specs = config_spec.num_threads
+                        nt_idx = next(
+                            (
+                                idx
+                                for idx, sp in enumerate(nt_specs)
+                                if sp.block_id == red_bid
+                            ),
+                            -1,
+                        )
+                        vw_specs = config_spec.cute_vector_widths
+                        vw_idx = next(
+                            (
+                                idx
+                                for idx, sp in enumerate(vw_specs)
+                                if sp.block_id == red_bid
+                            ),
+                            -1,
+                        )
+                        chunk = threads * vec
+                        red_loop: int | None = (
+                            None
+                            if unroll_short_non_pow2
+                            else (
+                                chunk
+                                if (k_hint >= chunk and k_hint % chunk == 0)
+                                else (None if k_hint <= 4096 else 1024)
+                            )
+                        )
+                        if red_loop is not None and red_loop < threads * vec:
+                            threads = max(32, red_loop // vec)
+                        config_spec._cute_tcgen05_config.row_stats_reduction_seed = (
+                            len(rl_specs),
+                            rl_idx,
+                            len(nt_specs),
+                            nt_idx,
+                            threads,
+                            len(vw_specs),
+                            vw_idx,
+                            vec,
+                            red_loop,
+                        )
+            if (
+                env_state.fission_plan is not None
+                and env_state.fission_plan.row_stats_region_indices
+            ):
+                has_extra_reduction = stage1_info is None or bool(
+                    stage1_info[1] - {candidate.operands.k_block_id}
+                )
+            else:
+                has_extra_reduction = bool(
+                    config_spec.reduction_block_ids - {candidate.operands.k_block_id}
+                )
             dense_swap_ab_plain_kernel = (
                 len(mma_candidates) == 1
                 and not cast_candidates
                 and not config_spec.tcgen05.swap_ab_nodes
-                and env_state.fission_plan is None
-                and not device_ir.has_atomic_ops()
-                and not (
-                    config_spec.reduction_block_ids - {candidate.operands.k_block_id}
+                and (
+                    env_state.fission_plan is None
+                    or bool(env_state.fission_plan.row_stats_region_indices)
                 )
+                and not device_ir.has_atomic_ops()
+                and not has_extra_reduction
                 and _tcgen05_swap_ab_skinny_admissible(
                     candidate, mma_node, device_ir.graphs
                 )
@@ -1165,6 +1504,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             )
             config_spec._cute_tcgen05_config.staged_epilogue = (
                 candidate.staged_epilogue is not None
+            )
+            config_spec._cute_tcgen05_config.k_parts_count = (
+                len(candidate.k_parts.parts) if candidate.k_parts is not None else 1
             )
             pending_tile_factor = None
             if config_spec.tcgen05.tile_factor is None:
@@ -1199,12 +1541,44 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                             search_plan,
                             max_search_n=max(search_plan.max_search_n, max_widened),
                         )
+            prologue = candidate.operands.prologue
+            side_k = candidate.side_k_reduction
+            is_prologue = prologue is not None or side_k is not None
+            prologue_tma_store_available = True
+            if is_prologue:
+                from .cute_mma import tcgen05_sinks_only
+
+                prologue_tma_store_available = not tcgen05_sinks_only(
+                    device_ir.graphs, mma_node
+                )
+            if side_k is not None:
+                from ..device_ir import ReductionLoopGraphInfo
+
+                owned_sk_bids = set(side_k.reduce_loop_graph.block_ids)
+                external_sk_bids = {
+                    lw.block_index
+                    for gi in device_ir.graphs
+                    if not isinstance(gi, ReductionLoopGraphInfo)
+                    and gi is not side_k.reduce_loop_graph
+                    for n in gi.graph.nodes
+                    if isinstance((lw := n.meta.get("lowering")), ReductionLowering)
+                    and lw.block_index is not None
+                }
+                sk_inactive = (
+                    owned_sk_bids - external_sk_bids - {candidate.operands.k_block_id}
+                )
+                config_spec.reduction_block_ids.difference_update(sk_inactive)
+                config_spec.cute_inactive_tile_block_ids.update(sk_inactive)
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
                 m_block_id=candidate.operands.m_block_id,
                 n_block_id=candidate.operands.n_block_id,
-                k_block_id=candidate.operands.k_block_id,
+                k_block_id=(
+                    candidate.k_parts.primary_k_block_id
+                    if candidate.k_parts is not None
+                    else candidate.operands.k_block_id
+                ),
                 input_dtype=candidate.operands.lhs.mma_dtype,
                 has_leading_passthrough=(candidate.operands.has_leading_passthrough),
                 explicit_epi_tile_compatible=all(
@@ -1215,8 +1589,44 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # The register-MMA family replaces the whole device
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
-                warp_mma_plain_kernel=gemm_body and not is_dual_b,
-                dense_swap_ab_plain_kernel=dense_swap_ab_plain_kernel and not is_dual_b,
+                warp_mma_plain_kernel=(
+                    gemm_body
+                    and not is_dual_b
+                    and not is_k_parts
+                    and (
+                        not is_prologue
+                        or (
+                            candidate.operands.prologue is not None
+                            and candidate.operands.prologue.raw_mode == "tma_shifted"
+                        )
+                    )
+                ),
+                dense_swap_ab_plain_kernel=(
+                    dense_swap_ab_plain_kernel
+                    and not is_dual_b
+                    and not is_k_parts
+                    and not is_prologue
+                ),
+                simt_gemv_plain_kernel=(
+                    not is_dual_b
+                    and not is_k_parts
+                    and (
+                        (dense_swap_ab_plain_kernel and not is_prologue)
+                        or (
+                            is_prologue
+                            and len(mma_candidates) == 1
+                            and not cast_candidates
+                            and not (
+                                config_spec.reduction_block_ids
+                                - {candidate.operands.k_block_id}
+                            )
+                            and not device_ir.has_atomic_ops()
+                            and env_state.fission_plan is None
+                            and simt_gemv_prologue_b_cast_facts(candidate.operands)
+                            is not None
+                        )
+                    )
+                ),
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=(
@@ -1249,6 +1659,114 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     if candidate.operands.rhs.rhs_fixed_n is not None
                     else None
                 ),
+                prologue_side=(
+                    "AB"
+                    if candidate.operands.secondary_prologue is not None
+                    else (
+                        prologue.side
+                        if prologue is not None
+                        else ("A" if side_k is not None else None)
+                    )
+                ),
+                prologue_fixed_k=(
+                    prologue.fixed_k_block_size is not None
+                    if prologue is not None
+                    else False
+                ),
+                prologue_fixed_bk=(
+                    prologue.effective_fixed_bk if prologue is not None else 64
+                ),
+                prologue_paired_k=(
+                    prologue.paired_k is not None if prologue is not None else False
+                ),
+                prologue_paired_half_k=(
+                    prologue.paired_k.half_k
+                    if prologue is not None and prologue.paired_k is not None
+                    else 0
+                ),
+                prologue_raw_mode=(
+                    prologue.raw_mode if prologue is not None else "inplace"
+                ),
+                prologue_raw_itemsize=(
+                    prologue.raw_dtype.itemsize if prologue is not None else 2
+                ),
+                prologue_is_packed_int4=(
+                    prologue.is_packed_int4 if prologue is not None else False
+                ),
+                prologue_is_mn_major=(
+                    prologue.is_mn_major if prologue is not None else False
+                ),
+                prologue_is_batched=(
+                    prologue.is_batched if prologue is not None else False
+                ),
+                prologue_can_coop_n2=(
+                    prologue.can_coop_n2()
+                    if (
+                        prologue is not None
+                        and candidate.operands.secondary_prologue is None
+                        and side_k is None
+                    )
+                    else False
+                ),
+                prologue_min_bn=(
+                    16
+                    if (
+                        prologue is not None
+                        and prologue.side == "B"
+                        and prologue.raw_mode == "compact_tma"
+                        and prologue.is_mn_major
+                        and prologue.raw_dtype.itemsize == 1
+                    )
+                    else 8
+                ),
+                prologue_side_2d_modes=tuple(
+                    s.mode for p in candidate.operands.all_prologues for s in p.side_2d
+                ),
+                prologue_side_2d_itemsizes=tuple(
+                    s.raw_dtype.itemsize
+                    for p in candidate.operands.all_prologues
+                    for s in p.side_2d
+                ),
+                prologue_side_2d_sides=tuple(
+                    p.side for p in candidate.operands.all_prologues for _s in p.side_2d
+                ),
+                prologue_has_k_vecs=(
+                    bool(prologue.k_vecs) if prologue is not None else False
+                ),
+                a_prologue_k_vec_count=(
+                    tmem_a_kvec_tma_eligible_count(
+                        env,
+                        prologue,
+                        input_dtype=candidate.operands.lhs.mma_dtype,
+                        k_total_size=(
+                            candidate.operands.rhs.matrix_rows
+                            if isinstance(candidate.operands.rhs.matrix_rows, int)
+                            else None
+                        ),
+                    )
+                    if prologue is not None
+                    else 0
+                ),
+                prologue_has_group_vecs=(
+                    bool(prologue.group_vecs) if prologue is not None else False
+                ),
+                prologue_has_side_store=(
+                    prologue.side_store is not None if prologue is not None else False
+                ),
+                prologue_primary_tma_aligned=(
+                    prologue.primary_tma_aligned if prologue is not None else True
+                ),
+                prologue_tma_store_available=prologue_tma_store_available,
+                a_side_k_reduction=side_k is not None,
+                a_side_k_reduction_with_prologue=(
+                    side_k is not None and prologue is not None
+                ),
+                a_side_k_reduction_term_count=(
+                    len(side_k.terms) if side_k is not None else 0
+                ),
+                a_side_k_reduction_post_count=(
+                    len(side_k.post_terminals) if side_k is not None else 0
+                ),
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
@@ -1263,12 +1781,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     n_f = tf.logical_size
                 config_spec.tcgen05.matmul_fixed_block_sizes = (m_f, n_f, k_f)
             col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+            config_spec.tcgen05.matmul_rhs_k_major_tma_b = (
+                candidate.operands.rhs.matrix_major == "col"
+                and _tensor_tma_aligned(candidate.operands.rhs.source_fake)
+                and (
+                    _tensor_tma_aligned(candidate.operands.lhs.source_fake)
+                    or candidate.operands.lhs.matrix_major == "col"
+                )
+            )
+            config_spec.tcgen05.row_reduction_aux_rides_required = any(
+                bool(sink.chain.auxiliary_tensor_loads) for sink in col_sinks_for_mma
+            )
             per_cta_col_red_block_ids: set[int] = set()
             if candidate.staged_epilogue is not None or any(
                 sink.per_cta_128 or sink.per_strip_128 for sink in col_sinks_for_mma
             ):
                 from ..device_ir import ReductionLoopGraphInfo
-                from ..inductor_lowering import ReductionLowering
 
                 per_cta_owned: set[torch.fx.Node] = set()
                 if candidate.staged_epilogue is not None:
@@ -1317,9 +1845,21 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 len(mma_candidates) == max(1, len(candidate.member_chains))
                 and not cast_candidates
                 and not (
-                    config_spec.reduction_block_ids
-                    - {candidate.operands.k_block_id}
-                    - per_cta_col_red_block_ids
+                    stage1_info is None
+                    or bool(
+                        stage1_info[1]
+                        - {candidate.operands.k_block_id}
+                        - per_cta_col_red_block_ids
+                    )
+                    if (
+                        env_state.fission_plan is not None
+                        and env_state.fission_plan.row_stats_region_indices
+                    )
+                    else bool(
+                        config_spec.reduction_block_ids
+                        - {candidate.operands.k_block_id}
+                        - per_cta_col_red_block_ids
+                    )
                 )
             ):
                 from .pipeline_smem import analyze_pipeline_smem_facts
@@ -1330,6 +1870,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     device_ir,
                     mma_candidates[0][3],
                     separately_launched=env_state.fission_plan is not None,
+                )
+                is_row_stats_fission = env_state.fission_plan is not None and bool(
+                    env_state.fission_plan.row_stats_region_indices
                 )
                 smem_facts = (
                     analyze_pipeline_smem_facts(
@@ -1345,8 +1888,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                             candidate.operands.has_leading_passthrough
                         ),
                         allow_broadcasts=(
-                            len(device_ir.root_ids) == 1
-                            and env_state.fission_plan is None
+                            (
+                                len(device_ir.root_ids) == 1
+                                and env_state.fission_plan is None
+                            )
+                            or is_row_stats_fission
                         ),
                         capacity_bytes=(
                             target_facts.per_cta_smem_capacity_bytes(lhs.device)
@@ -2004,3 +2550,69 @@ def restore_pointwise_flatten_choices(
                     for block_id in fspec.block_ids
                 ):
                     spec.flatten_loops.append(fspec)
+
+
+def single_axis_pure_pointwise_warp_block(
+    config_spec: ConfigSpec,
+) -> BlockSizeSpec | None:
+    """Return the lone grid tile block of a pure 1-D pointwise kernel whose
+    extent exceeds one 32-thread warp (so a whole-warp floor still leaves
+    multi-CTA schedules instead of collapsing ``N == 32`` to a single CTA), or
+    ``None`` otherwise."""
+    if (
+        not config_spec.pointwise_facts
+        or len(config_spec.block_sizes) != 1
+        or config_spec.cute_tile_fixed_block_sizes
+        or config_spec.cute_tile_symbolic_fixed_blocks
+        or config_spec.reduction_block_ids
+        or config_spec.reduction_loops
+        or config_spec.cute_pointwise_region_grid_groups
+        or config_spec.cute_topk_search_enabled
+    ):
+        return None
+    block = config_spec.block_sizes[0]
+    if (
+        block.block_id not in config_spec.grid_block_ids
+        or block.block_id in config_spec.cute_inactive_tile_block_ids
+        or block.structural_pin is not None
+        or block.size_hint <= WARP_THREADS
+        or block.max_size < WARP_THREADS
+    ):
+        return None
+    if block.declared_max_size is not None and block.declared_max_size < WARP_THREADS:
+        return None
+    if block.default_size is not None and block.default_size < WARP_THREADS:
+        return None
+    return block
+
+
+def floor_single_axis_pointwise_warp_search(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Keep 1-D pure pointwise CuTe searches at whole-warp CTAs.
+
+    Hardware schedules threads in 32-thread warps.  Without this floor (and the
+    matching ``CuteSearchSurface.min_search_threads`` floor), a small 1-D pure
+    pointwise kernel such as ``N=216`` ``fp32 -> bf16`` cast explores sub-warp
+    tiles and emits launches like::
+
+        _launcher(_helion_kernel, (54,), in0, out0, block=(4, 1, 1))
+
+    which leave 28/32 warp lanes inactive, inflate CTA count, and run slower
+    under CUDA graph replay than full-warp launches such as::
+
+        _launcher(_helion_kernel, (1,), in0, out0, block=(64, 1, 1))
+
+    Extents at or under one warp (``N <= 32``) stay untouched: flooring
+    ``N == 32`` to ``block_size >= 32`` collapses the search to a single CTA::
+
+        _launcher(_helion_kernel, (1,), in0, out0, block=(32, 1, 1))
+
+    which regresses latency compared to multi-CTA sub-warp launches such as
+    ``block=(8, 1, 1)`` / ``grid=(4,)``.  Explicit user configs remain valid
+    because ``min_size`` is untouched.
+    """
+    env = CompileEnvironment.current()
+    block = single_axis_pure_pointwise_warp_block(env.config_spec)
+    if block is not None and block.autotuner_min < WARP_THREADS:
+        block.autotuner_min = WARP_THREADS

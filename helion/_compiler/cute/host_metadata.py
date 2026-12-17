@@ -89,11 +89,13 @@ _BAKING_PLAN_KINDS = frozenset(
         "block_scaled_warp_mma_sm120",
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
+        "helion_tcgen05_side_k_stats",
         # a whole-root plan whose wrapper passes addresses to a standalone launch compiled for the exact input
         # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
         # which takes the query's length and the query's and output's strides as arguments, never bakes:
         # ``can_bake_tensor_shapes``)
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
+        "ragged_k_sm100",
     }
 )
 
@@ -114,21 +116,29 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_mx_scales_name",
     "attn_k_name",
     "attn_v_name",
-    # with attn_ks / attn_vs: the scales and offsets views of q4_gs32_zpf16 KV storage
-    "attn_ko_name",
-    "attn_vo_name",
     "attn_info_name",
+    # the BF16-KV attention plan's varlen spelling: its position vectors and row stride
+    "attn_q_start_name",
+    "attn_q_len_name",
+    "attn_kv_len_name",
+    "attn_kv_base_name",
+    "attn_kv_stride_name",
     "attn_scale_name",
     "lhs_name",
     "rhs_name",
     "rhs2_name",
+    "rhs1_name",
+    "prologue_raw_arg_name",
+    "prologue_b_raw_arg_name",
     "lhs_scale_name",
+    "rhs1_scale_name",
     "row_prefix_name",
     "k_prefix_name",
     "row_base_name",
     "route_index_name",
     "inverse_owner_name",
     "other_out_name",
+    "gate_table_name",
     "window_codes_name",
     "rhs_scale_name",
     "row_scale_name",
@@ -197,7 +207,7 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
     lowered collective register chain, or complete static collectives."""
     state = cute_codegen_state(cg)
     if any(
-        plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("lq") is None
+        plan.get("kind") == "bf16_kv_attention" and plan.get("lq") is None
         for plan in state.wrapper_plans
     ):
         # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
@@ -443,5 +453,37 @@ def _resolve_plan_arg_positions(
             resolved["program_tensor_idx"] = [
                 launcher_arg_positions[str(name)] for name in program_names
             ]
+        table_names = resolved.pop("window_table_names", None)
+        if isinstance(table_names, list):
+            resolved["window_table_idxs"] = tuple(
+                launcher_arg_positions[name] for name in table_names
+            )
+        a_prologue_aux_names = resolved.pop("a_prologue_aux_names", None)
+        if isinstance(a_prologue_aux_names, list):
+            resolved["a_prologue_aux_idxs"] = [
+                launcher_arg_positions[str(name)] for name in a_prologue_aux_names
+            ]
+        side_2d_entries = resolved.get("prologue_side_2d")
+        if isinstance(side_2d_entries, list):
+            resolved_sides: list[dict[str, object]] = []
+            for entry in side_2d_entries:
+                if isinstance(entry, dict):
+                    s_copy = dict(entry)
+                    arg_name = s_copy.pop("arg_name", None)
+                    if arg_name is not None:
+                        s_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
+                    resolved_sides.append(s_copy)
+            resolved["prologue_side_2d"] = resolved_sides
+        a_kvec_entries = resolved.get("prologue_a_kvecs")
+        if isinstance(a_kvec_entries, list):
+            resolved_kvecs: list[dict[str, object]] = []
+            for entry in a_kvec_entries:
+                if isinstance(entry, dict):
+                    k_copy = dict(entry)
+                    arg_name = k_copy.pop("arg_name", None)
+                    if arg_name is not None:
+                        k_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
+                    resolved_kvecs.append(k_copy)
+            resolved["prologue_a_kvecs"] = resolved_kvecs
         resolved_plans.append(resolved)
     return resolved_plans

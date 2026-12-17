@@ -45,14 +45,17 @@ from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import is_cuda
+from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfCute
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessGluon
 from helion._testing import slowIfBackends
+from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -590,6 +593,57 @@ def test_gather_gemv_cute_triton_configs_follow_the_gpu() -> None:
         assert module._triton_configs() is module._TRITON_CONFIGS_GB300
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
         assert module._triton_configs() is module._TRITON_CONFIGS
+
+
+def _nvfp4_gemv_cute_cpu_arguments(variant: str, n: int, k: int) -> tuple[object, ...]:
+    """CPU tensors of a W4A4 (``fp4in``) or W4A16 (``bf16in``) call of the
+    pretuned kernels for an ``(N, K)`` projection: binding reads only their
+    shapes, strides and dtypes.  The scales are flat in the swizzled layout
+    (rows to 128, groups to 4)."""
+    k_bytes = k // 2
+    groups = k_bytes // 8
+    padded_groups = -(-groups // 4) * 4
+    weight = torch.empty(n, k_bytes, dtype=torch.uint8)
+    weight_scale = torch.empty(
+        -(-n // 128) * 128 * padded_groups, dtype=torch.float8_e4m3fn
+    )
+    out = torch.empty(n, dtype=torch.bfloat16)
+    if variant == "fp4in":
+        x = torch.empty(k_bytes, dtype=torch.uint8)
+        x_scale = torch.empty(128 * padded_groups, dtype=torch.float8_e4m3fn)
+        return (weight, x, weight_scale, x_scale, out, 1.0)
+    return (
+        weight,
+        torch.empty(groups, 16, dtype=torch.bfloat16),
+        weight_scale,
+        out,
+        1.0,
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("variant", ["fp4in", "bf16in"])
+@pytest.mark.parametrize(("rows", "shape"), [(2, (4096, 14336)), (4, (28672, 4096))])
+def test_nvfp4_gemv_cute_kernels_render_their_pretuned_configs(
+    variant: str, rows: int, shape: tuple[int, int]
+) -> None:
+    """Each pretuned W4A4 and W4A16 kernel (two and four rows a program) binds
+    for a B200 and renders its CuTe source under the checked-in config of a
+    benchmark shape: a compiler change that refuses one of them fails here,
+    on a pull request, rather than in the pretuned nightly."""
+    name = "nvfp4_gemv_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name)
+    assert shape in module.SHAPES
+    kernel_name = f"nvfp4_gemv_{variant}_rows{rows}_kernel"
+    args = _nvfp4_gemv_cute_cpu_arguments(variant, *shape)
+    config = helion.Config(**getattr(heuristic, f"autotune_{kernel_name}")(*args))
+    # A B200 warp-specializes, which the configs' ``range_warp_specializes``
+    # entries take for granted; a CPU device does not.
+    with patch("helion.language.loops._supports_warp_specialize", return_value=True):
+        bound = cpu_bind(getattr(module, kernel_name), args)
+        assert "@cute.kernel" in bound.to_code(config)
 
 
 _INT4_INT8_ENTRIES = {"int4_int8_gemm_cute": False, "int4_int8_gate_up_cute": True}
@@ -2728,8 +2782,11 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.timeout(600)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_qwen3_30b_a3b_moe(self):
-        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("qwen3_30b_a3b_moe is pretuned for NVIDIA SM100.")
+        cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+        if not ((is_cuda() and cap == (10, 0)) or (is_rocm() and cap == (9, 5))):
+            self.skipTest(
+                "qwen3_30b_a3b_moe is pretuned for NVIDIA SM100 and AMD gfx950."
+            )
         # The FP32 reference needs no vLLM; only main()'s baseline does.
         _import_pretuned_kernel_module("qwen3_30b_a3b_moe").correctness_check()
 
@@ -2905,6 +2962,14 @@ class TestPretunedKernelsCorrectness(TestCase):
         module = _import_pretuned_kernel_module("mxfp8_gemm")
         module.correctness_check()
 
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute("mxfp4_gemm is pinned to backend='triton'")
+    def test_mxfp4_gemm(self):
+        if not is_rocm() or torch.cuda.get_device_capability() != (9, 5):
+            self.skipTest("mxfp4_gemm is pretuned for AMD gfx950.")
+        _import_pretuned_kernel_module("mxfp4_gemm").correctness_check()
+
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_deepseek_v3_moe_nvfp4(self):
@@ -2918,6 +2983,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_llama32_1b_verify_layer_bf16(self):
         # The FP32 PyTorch reference needs no vLLM.
@@ -2928,6 +2994,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_qwen3_verify_layer_bf16(self):
         module = _import_pretuned_kernel_module("qwen3_verify_layer_bf16")
@@ -2937,6 +3004,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_deepseek_v3_moe_nvfp4_verify(self):
         module = _import_pretuned_kernel_module("deepseek_v3_moe_nvfp4_verify")
@@ -2969,6 +3037,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_decode_layer(self):
         self._run_gpt_oss_check("gpt_oss_decode_layer")
@@ -2976,6 +3045,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_verify_layer(self):
         self._run_gpt_oss_check("gpt_oss_verify_layer")
@@ -2983,6 +3053,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_kda_mtp_verify(self):
         # T=8 only; the FP32 PyTorch reference needs no SGLang.

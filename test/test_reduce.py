@@ -21,7 +21,6 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 import helion.language as hl
 from helion.language._tracing_ops import _mask_to
 from helion.language.reduce_ops import _reduce
@@ -359,7 +358,6 @@ class TestReduce(RefEagerTestBase, TestCase):
             self.assertIn("add_combine_fn_", code)
 
     @skipIfCute("CuTe supports only builtin hl.reduce combine functions")
-    @skipIfTileIR("TileIR does not compile a custom-combine tl.reduce over bf16")
     def test_reduce_helpers_keep_their_dtypes(self):
         """One combine function over a bf16 and an fp32 row: each keeps its own
         helper (a shared one would cast the fp32 partial sums to bf16)."""

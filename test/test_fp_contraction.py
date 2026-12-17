@@ -424,8 +424,10 @@ def test_triton_products_round_on_their_own_on_every_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # fp_contraction=True names no option, so Triton's default decides: on in
-    # Triton 3.9, off from 3.10 or under TRITON_DEFAULT_FP_FUSION=0.
+    # Triton 3.9, off from 3.10 or under TRITON_DEFAULT_FP_FUSION=0. Builds
+    # with TRITON_ALLOW_FP_FUSION (fbtriton's) contract nothing without it.
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
+    monkeypatch.setenv("TRITON_ALLOW_FP_FUSION", "1")
     _check_products_round_on_their_own("triton")
     assert "fma.rn.f32" not in _triton_ptx(
         _kernel(_mul_add, "triton", False), _rounding_case()

@@ -3,7 +3,8 @@
 Address analysis happens after scalar code generation, where indirect index
 arithmetic and its definitions are visible together. A complete-fragment
 guard selects the vector path; partial tails retain the original scalar loop.
-Unknown effects, aliased stores, and non-unit lane mappings are left intact.
+Unknown effects, aliased stores, and non-unit lane mappings other than exact
+interleaved stride-2 load pairs are left intact.
 
 Store tiers (``cute_store_packet_tiers``).  A store whose packet alignment
 is not proven is guarded at run time, and a fragment that fails the guard
@@ -1209,6 +1210,14 @@ def _i32_offset(node: ast.expr, names: frozenset[str] = frozenset()) -> bool:
         node.op, (ast.Add, ast.Sub, ast.Mult)
     ):
         return _i32_offset(node.left, names) and _i32_offset(node.right, names)
+    if (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.FloorDiv)
+        and isinstance(node.right, ast.Constant)
+        and type(node.right.value) is int
+        and 0 < node.right.value < (1 << 31)
+    ):
+        return _i32_offset(node.left, names)
     return False
 
 
@@ -1802,7 +1811,17 @@ class _Vectorizer:
             if isinstance(node.op, (ast.Add, ast.Sub)):
                 return left and right
             if isinstance(node.op, ast.Mult):
-                return left or right
+                if left or right:
+                    return True
+                for factor, other in ((node.left, node.right), (node.right, node.left)):
+                    exact_factor = _lane_scale_value(factor, self.strides)
+                    if exact_factor is not None and exact_factor != 0:
+                        g = math.gcd(width, abs(exact_factor))
+                        if g > 1 and self.divisible(
+                            other, width // g, definitions, multiples, active
+                        ):
+                            return True
+                return False
             if isinstance(node.op, ast.Mod):
                 # a % d = a - d * q for an integer q (truncating or floor
                 # division alike): a multiple of width when a and d are.
@@ -1860,15 +1879,19 @@ class _Vectorizer:
                 node.args[0], width, definitions, int32_names, active
             )
         if isinstance(node, ast.BinOp):
-            left = self.prefix_divisible(
-                node.left, width, definitions, int32_names, active
-            )
-            right = self.prefix_divisible(
-                node.right, width, definitions, int32_names, active
-            )
             if isinstance(node.op, ast.Mult):
-                return left or right
-            return left and right
+                return self.prefix_divisible(
+                    node.left, width, definitions, int32_names, active
+                ) or self.prefix_divisible(
+                    node.right, width, definitions, int32_names, active
+                )
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                return self.prefix_divisible(
+                    node.left, width, definitions, int32_names, active
+                ) and self.prefix_divisible(
+                    node.right, width, definitions, int32_names, active
+                )
+            return False
         return False
 
     def pointer_prefix_guards(
@@ -1969,7 +1992,15 @@ class _Vectorizer:
                 )
                 is not None
                 and form[0] == 1
-                and _i32_offset(_expand(term.left, outer, lane), int32_names)
+                and _i32_offset(
+                    _expand(term.left, outer, lane),
+                    int32_names
+                    | frozenset(
+                        k
+                        for k, v in self.constexpr.items()
+                        if -(1 << 31) <= v < (1 << 31)
+                    ),
+                )
                 and all(
                     _integer_expression(
                         _expand(value, outer, lane),
@@ -2292,6 +2323,83 @@ class _Vectorizer:
                 for stmt in loop.body
                 for n in ast.walk(stmt)
             )
+            # Match exact interleaved stride-2 load pairs from the same tensor,
+            # base pointer, mask, and cache policy so they share one 2*width
+            # packet load and select lanes 2*lane and 2*lane + 1.
+            stride2_pairs: dict[int, tuple[ast.BinOp, int]] = {}
+            if not devices:
+                s2_candidates: dict[
+                    tuple[str, str, str, tuple[str, ...], str],
+                    dict[int, list[tuple[int, ast.BinOp]]],
+                ] = {}
+                for pos_i, (site_i, root_i) in enumerate(
+                    zip(sites, roots, strict=True)
+                ):
+                    if (
+                        site_i.store
+                        or root_i is None
+                        or id(site_i.call) in scalar_loads
+                    ):
+                        continue
+                    loc_i = snapshots[site_i.statement]
+                    ptr_i = _expand(site_i.pointer, loc_i, lane)
+                    if not (
+                        isinstance(ptr_i, ast.BinOp)
+                        and isinstance(ptr_i.op, ast.Add)
+                        and isinstance(ptr_i.left, ast.BinOp)
+                        and isinstance(ptr_i.left.op, ast.Add)
+                        and lane not in ReadWrites.from_ast(ptr_i.right).reads
+                    ):
+                        continue
+                    phase_i = _lane_scale_value(ptr_i.right, self.strides)
+                    if phase_i not in (0, 1):
+                        continue
+                    form_i = _pointer_integer_affine_form(
+                        ptr_i.left.right, lane, self.strides, set(), "pointer"
+                    )
+                    if form_i is None or form_i[0] != 2:
+                        continue
+                    mask_dump_i = (
+                        ast.dump(
+                            _expand(site_i.mask, loc_i, lane),
+                            include_attributes=False,
+                        )
+                        if site_i.mask is not None
+                        else ""
+                    )
+                    inner_masks_dump_i = tuple(
+                        ast.dump(
+                            _expand(m, loc_i, lane),
+                            include_attributes=False,
+                        )
+                        for m in site_i.inner_masks
+                    )
+                    pol_key_i = (
+                        ast.dump(
+                            ast.Tuple(
+                                elts=[kw.value for kw in site_i.call.keywords],
+                                ctx=ast.Load(),
+                            ),
+                            include_attributes=False,
+                        )
+                        if _policy_scalar_load_pointer(site_i.call) is not None
+                        else ""
+                    )
+                    grp_key = (
+                        root_i,
+                        ast.dump(ptr_i.left, include_attributes=False),
+                        mask_dump_i,
+                        inner_masks_dump_i,
+                        pol_key_i,
+                    )
+                    s2_candidates.setdefault(grp_key, {}).setdefault(
+                        phase_i, []
+                    ).append((pos_i, ptr_i.left))
+                for phases in s2_candidates.values():
+                    if 0 in phases and 1 in phases:
+                        for phase_val, entries in phases.items():
+                            for pos_i, inner_ptr in entries:
+                                stride2_pairs[pos_i] = (inner_ptr, phase_val)
             for position, (site, root) in enumerate(zip(sites, roots, strict=True)):
                 assert root is not None
                 if id(site.call) in scalar_loads:
@@ -2339,10 +2447,12 @@ class _Vectorizer:
                         # the scalar loop.  The load stays scalar.
                         raise _Decline
                     carrier, itemsize, helper = info
-                    memory_width = self.memory_width(width, itemsize)
+                    s2_info = stride2_pairs.get(position)
+                    site_width = 2 * width if s2_info is not None else width
+                    memory_width = self.memory_width(site_width, itemsize)
                     if (
                         memory_width * itemsize > 16
-                        or width % memory_width
+                        or site_width % memory_width
                         or device is None
                         and self.alignments.get(root, 1) % (memory_width * itemsize)
                     ):
@@ -2505,23 +2615,30 @@ class _Vectorizer:
                                 comparators=[ast.Constant(value=0)],
                             )
                         )
+                    eff_pointer = s2_info[0] if s2_info is not None else pointer
+                    expected_stride = 2 if s2_info is not None else 1
                     site_prefix_guards = self.pointer_prefix_guards(
-                        pointer.left, aligned_width, lane, writes, outer, int32_names
+                        eff_pointer.left,
+                        site_width if not site.store else aligned_width,
+                        lane,
+                        writes,
+                        outer,
+                        int32_names,
                     )
                     site_narrower_tier |= splittable and bool(site_prefix_guards)
                     site_prefix.extend(site_prefix_guards)
                     form = _pointer_integer_affine_form(
-                        pointer.right, lane, self.strides, set(), "pointer"
+                        eff_pointer.right, lane, self.strides, set(), "pointer"
                     )
                     # A final integer conversion does not make floating lane
                     # arithmetic affine: truncation or rounding can merge lanes.
                     # Require the arithmetic before each varying cast to be integral.
                     if (
                         form is None
-                        or form[0] != 1
-                        or not _i32_offset(pointer.right)
+                        or form[0] != expected_stride
+                        or not _i32_offset(eff_pointer.right)
                         or not _integer_expression(
-                            _expand(pointer.right, outer, lane),
+                            _expand(eff_pointer.right, outer, lane),
                             lane,
                             int32_names
                             | self.constexpr.keys()
@@ -2530,10 +2647,15 @@ class _Vectorizer:
                         )
                     ):
                         raise _Decline
-                    offset = _expand(pointer.right, {}, lane, ast.Constant(value=0))
+                    offset = _expand(eff_pointer.right, {}, lane, ast.Constant(value=0))
                     if set(ReadWrites.from_ast(offset).reads) & writes:
                         raise _Decline
-                    aligned = self.divisible(offset, aligned_width, outer, multiples)
+                    aligned = self.divisible(
+                        offset,
+                        site_width if not site.store else aligned_width,
+                        outer,
+                        multiples,
+                    )
                     if not aligned:
                         site_inactive_proven = False
                         site_narrower_tier |= splittable
@@ -2542,7 +2664,13 @@ class _Vectorizer:
                                 left=ast.BinOp(
                                     left=_clone_expr(offset),
                                     op=ast.Mod(),
-                                    right=ast.Constant(value=aligned_width),
+                                    right=ast.Constant(
+                                        value=(
+                                            site_width
+                                            if not site.store
+                                            else aligned_width
+                                        )
+                                    ),
                                 ),
                                 ops=[ast.Eq()],
                                 comparators=[ast.Constant(value=0)],
@@ -2606,11 +2734,11 @@ class _Vectorizer:
                             for requirement in (*site_alignment, *site_prefix)
                         )
                 base = ast.BinOp(
-                    left=_clone_expr(pointer.left), op=ast.Add(), right=offset
+                    left=_clone_expr(eff_pointer.left), op=ast.Add(), right=offset
                 )
-                fragments[position] = [(ast.unparse(base), width * itemsize)]
-                if memory_width == width:
-                    whole[position] = width * itemsize
+                fragments[position] = [(ast.unparse(base), site_width * itemsize)]
+                if memory_width == site_width:
+                    whole[position] = site_width * itemsize
                 if site.store:
                     values = self.fresh("_helion_affine_store")
                     # Parsed, so that it has a location: ``ast.unparse`` reads
@@ -2692,6 +2820,8 @@ class _Vectorizer:
                     else:
                         policy = element_packet_policy(self.packet_policies, root)
                     key = ast.dump(base, include_attributes=False) + dtype
+                    if s2_info is not None:
+                        key += f":s2:{site_width}"
                     key += policy.suffix
                     # What the packet loads under, zeros where it is false: the
                     # site's own condition, or the one predicate of loads whose
@@ -2706,7 +2836,7 @@ class _Vectorizer:
                     if loaded is None:
                         loaded = []
                         vectors[key] = loaded
-                        for start in range(0, width, memory_width):
+                        for start in range(0, site_width, memory_width):
                             vector = self.fresh(AFFINE_PACKET_NAME)
                             loaded.append(vector)
                             pointer = ast.unparse(base)
@@ -2739,10 +2869,18 @@ class _Vectorizer:
                                 assign = packet[0]
                                 assert isinstance(assign, ast.Assign)
                                 predicated.append((position, assign, plain))
+                    if s2_info is not None:
+                        lane_index = (
+                            f"2 * {lane} + {s2_info[1]}"
+                            if s2_info[1]
+                            else f"2 * {lane}"
+                        )
+                    else:
+                        lane_index = lane
                     selected = (
-                        f"{loaded[0]}[{lane}]"
+                        f"{loaded[0]}[{lane_index}]"
                         if len(loaded) == 1
-                        else f"({', '.join(loaded)})[{lane} // {memory_width}][{lane} % {memory_width}]"
+                        else f"({', '.join(loaded)})[({lane_index}) // {memory_width}][({lane_index}) % {memory_width}]"
                     )
                     replacements[id(site.call)] = ast.parse(
                         f"{carrier}({selected}).bitcast({dtype})", mode="eval"

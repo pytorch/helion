@@ -71,6 +71,40 @@ def test_three_group_ring_splits_match_torch(
     torch.testing.assert_close(out, expected, atol=0.25, rtol=1.6e-2)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gelu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``gelu(acc)``: a transcendental chain without an auxiliary operand."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.nn.functional.gelu(acc)
+
+
+def test_two_group_default_without_an_auxiliary_operand_matches_torch() -> None:
+    """A transcendental chain that reads no auxiliary operand runs its
+    default tile on two epilogue warp groups without the register ring: the
+    256x128 pair's four subtiles per CTA, two a group. The accumulator is
+    about N(0, 1), where the GELU bends."""
+    m, n, k = 12800, 384, 192
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+    a = torch.randn((m, k), generator=generator, device=DEVICE).to(torch.bfloat16)
+    b = torch.randn((k, n), generator=generator, device=DEVICE) / k**0.5
+    b = b.to(torch.bfloat16)
+    out = torch.empty((m, n), device=DEVICE, dtype=torch.bfloat16)
+    bound = _gelu_mm.bind((a, b, out))
+    config = bound.config_spec.default_config()
+    assert config.block_sizes[:2] == [256, 128]
+    assert config.config["tcgen05_epi_warp_groups"] == 2
+    assert "tcgen05_aux_prefetch_subtiles" not in config.config
+    bound.set_config(config)
+    bound(a, b, out)
+    expected = torch.nn.functional.gelu(a.float() @ b.float()).to(out.dtype)
+    torch.testing.assert_close(out, expected, atol=2e-3, rtol=1.6e-2)
+
+
 _MASK_EPILOGUES = [e for e in INDUCTOR_EPILOGUES if "mask" in e.aux]
 
 

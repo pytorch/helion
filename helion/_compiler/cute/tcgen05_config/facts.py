@@ -64,6 +64,7 @@ from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
+from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
@@ -83,11 +84,15 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_K_PARTS_FIXED_COORDS
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
@@ -615,6 +620,25 @@ def materialized_operand_pdl_supported(
     # the plain one-CTA family) emit a TMA-role dependency wait before all
     # initial/refill operand reads. Alternative/fused schedules do not
     # inherit this proof or the separate producer launch.
+    #
+    # Three requests that the emitter refuses on those schedules are refused
+    # here as well:
+    # - the paired family's 2x2 cluster (``tcgen05_cluster_n`` 2). Its
+    #   consumer keeps the separate launch and the role's wait, but
+    #   ``materialized_fission_codegen`` accepts the dependent launch at
+    #   ``cluster_n`` 1 only, which the one-CTA family's parameters require
+    #   already;
+    # - the paired family's 4x1 cluster (``tcgen05_cluster_m`` 4): that
+    #   emitter accepts the pair's dependent launch at ``cluster_m`` 2 only
+    #   (and the one-CTA family's at 1, which its parameters require);
+    # - two A/B-load warps: ``cute_mma`` admits their shared-ring producer
+    #   without ``tcgen05_materialized_pdl`` only.
+    if (
+        config.get("tcgen05_cluster_n", 1) != 1
+        or config.get("tcgen05_cluster_m", 1) not in (1, 2)
+        or config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
+    ):
+        return False
     parameters = seeds._paired_pipeline_parameters(state, config)
     tiles = (
         parameters[:3]
@@ -862,8 +886,10 @@ def region_launch_config(
     (``TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION``; its CTA group and
     cluster stay the config's, two-CTA or one-CTA), a ``persistent_clc``
     launch the CLC pipeline's over them
-    (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), while an ``inherit``
-    launch sheds the cluster; a non-zero ``tcgen05_region_ab_stages`` /
+    (``TCGEN05_REGION_CLC_LAUNCH_PROJECTION``), a sequential K-parts launch
+    additionally pins ``TCGEN05_K_PARTS_FIXED_COORDS`` (no split-K, no
+    cp.async A, single A/B-load warp), while an
+    ``inherit`` launch sheds the cluster and any fallback cluster; a non-zero ``tcgen05_region_ab_stages`` /
     ``tcgen05_region_c_stages`` entry replaces the shared ring depth; a
     ``tcgen05_region_split_k`` entry above 1 becomes the launch's
     ``tcgen05_split_k`` (its persistent split units); a
@@ -884,10 +910,14 @@ def region_launch_config(
             launch.update(TCGEN05_REGION_PERSISTENT_LAUNCH_PROJECTION)
             if pid_type == TCGEN05_REGION_PID_TYPE_CLC:
                 launch.update(TCGEN05_REGION_CLC_LAUNCH_PROJECTION)
+            if state.region_is_k_parts(region):
+                launch.update(TCGEN05_K_PARTS_FIXED_COORDS)
         else:
             launch["tcgen05_cluster_m"] = 1
             launch["tcgen05_cluster_n"] = 1
             launch[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+            if TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY in launch:
+                launch[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = False
     for kind in ("ab", "c"):
         stages = launch.pop(f"tcgen05_region_{kind}_stages", None)
         if isinstance(stages, list) and region < len(stages):
@@ -1809,6 +1839,7 @@ def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
         dense is None
         or bounds is None
         or not state.search_enabled
+        or state.prologue_active
         or not dense_aligned_n_sixteen_bit(dense.input_dtype)
         or dense.output_dtype not in (torch.float16, torch.bfloat16)
         or dense.has_2d_aux
@@ -2836,11 +2867,74 @@ def _config_is_two_cta_mma(
         return True
     if bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M):
         return True
+    if (
+        cluster_m == 2
+        and bm in (32, 64, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+    ):
+        return True
     return (
         cluster_m == 2
         and bm == TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
         and state.matmul_input_dtype == torch.float8_e4m3fn
     )
+
+
+PROLOGUE_PERSISTENT_PID_REASON = "operand prologues lower on persistent schedules"
+
+
+def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
+    """Whether static extents and per-axis block bounds admit at least one
+    persistent operand-prologue tile supported by
+    ``_tcgen05_operand_prologue_planned``."""
+    specs = _matmul_axis_specs(state)
+    ext = state.matmul_compile_time_static_extents
+    mb = state.matmul_block_ids
+    if (
+        specs is None
+        or mb is None
+        or ext is None
+        or not all(isinstance(v, int) and v > 0 for v in ext)
+    ):
+        return False
+    _m_dim, _n_dim, k_dim = cast("tuple[int, int, int]", ext)
+
+    def _axis_admits(axis: int, candidates: tuple[int, ...]) -> list[int]:
+        raw_idx, fixed = specs[axis]
+        if raw_idx is None:
+            return [fixed] if fixed in candidates else []
+        try:
+            blk_spec = state.config_spec.block_sizes.block_id_lookup(mb[axis])
+        except KeyError:
+            return []
+        return [v for v in candidates if blk_spec.min_size <= v <= blk_spec.max_size]
+
+    valid_ms = _axis_admits(0, (64, 128, 256))
+    if not valid_ms:
+        return False
+    n_candidates = (64, 128, 256) if valid_ms == [256] else (8, 16, 32, 64, 128, 256)
+    if not _axis_admits(1, n_candidates):
+        return False
+    if state.prologue_fixed_k:
+        fixed_bk = specs[2][1]
+        return fixed_bk in (64, 128) and (
+            state.prologue_raw_mode == "tma_shifted"
+            or (isinstance(fixed_bk, int) and k_dim % fixed_bk == 0)
+        )
+    if state.prologue_paired_k:
+        hk = state.prologue_paired_half_k
+        return (
+            hk in (32, 64)
+            and bool(_axis_admits(2, (hk,)))
+            and (state.prologue_raw_mode == "tma_shifted" or k_dim % (2 * hk) == 0)
+        )
+    valid_ks = [
+        bk
+        for bk in _axis_admits(2, (64, 128))
+        if state.prologue_raw_mode == "tma_shifted" or k_dim % bk == 0
+    ]
+    return bool(valid_ks)
 
 
 def _tcgen05_min_block_n(state: CuteTcgen05Config) -> int:

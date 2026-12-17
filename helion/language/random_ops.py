@@ -22,6 +22,7 @@ from .._compiler.rng_utils import codegen_rng_seed_expr
 from .._compiler.rng_utils import philox_rand4x_ref
 from .._compiler.rng_utils import philox_rand_ref
 from .._compiler.rng_utils import philox_randint_ref
+from .._compiler.rng_utils import philox_uint32_4_ref
 from ..exc import NotInsideKernel
 from . import _decorators
 from .ref_tile import RefTile
@@ -215,6 +216,25 @@ def _mulhi_lo_u32(
     return hi, lo
 
 
+@_decorators.api()
+def _philox_word(seed: torch.Tensor, offset: torch.Tensor, word: int) -> torch.Tensor:
+    """Output word ``word`` (0 to 3) of ``_philox_uint32x4`` for an int64
+    ``seed`` scalar and int64 ``offset``, as int64 in ``[0, 2**32)``, on a
+    backend that generates Philox natively (``Backend.lowers_philox_words``)."""
+    raise AssertionError("this should never be called directly")
+
+
+@_decorators.register_fake(_philox_word)
+def _(seed: torch.Tensor, offset: torch.Tensor, word: int) -> torch.Tensor:
+    assert 0 <= word < 4
+    return torch.empty([*offset.shape], dtype=torch.int64, device=offset.device)
+
+
+@_decorators.ref(_philox_word)
+def _(seed: torch.Tensor, offset: torch.Tensor, word: int) -> torch.Tensor:
+    return philox_uint32_4_ref(seed, offset)[word]
+
+
 def _philox_uint32x4(
     seed: int | torch.SymInt | torch.Tensor,
     offset: torch.Tensor,
@@ -243,11 +263,28 @@ def _philox_uint32x4(
     return c0, c1, c2, c3
 
 
+def _philox_words(
+    seed: int | torch.SymInt | torch.Tensor,
+    offset: torch.Tensor,
+    count: int,
+) -> tuple[torch.Tensor, ...]:
+    """The first ``count`` words of ``_philox_uint32x4``. A backend that
+    generates Philox natively (``Backend.lowers_philox_words``) draws them with
+    ``_philox_word`` (in a combine function, ``rewrite_implicit_random_ops``
+    replaces those by the portable words); the others get the portable int64
+    arithmetic."""
+    if not CompileEnvironment.current().backend.lowers_philox_words:
+        return _philox_uint32x4(seed, offset)[:count]
+    offset64 = _convert_element_type(offset, torch.int64)
+    seed64 = _as_int64_scalar(seed, device=offset.device)
+    return tuple(_philox_word(seed64, offset64, word) for word in range(count))
+
+
 def _philox_rand_from_seed_and_offset(
     seed: int | torch.SymInt | torch.Tensor,
     offset: torch.Tensor,
 ) -> torch.Tensor:
-    c0, _, _, _ = _philox_uint32x4(seed, offset)
+    (c0,) = _philox_words(seed, offset, 1)
     return _uint32_to_uniform_float(c0)
 
 
@@ -255,7 +292,7 @@ def _philox_randn_from_seed_and_offset(
     seed: int | torch.SymInt | torch.Tensor,
     offset: torch.Tensor,
 ) -> torch.Tensor:
-    c0, c1, _, _ = _philox_uint32x4(seed, offset)
+    c0, c1 = _philox_words(seed, offset, 2)
     u1 = torch.clamp_min(_uint32_to_uniform_float(c0), BOX_MULLER_MIN)
     u2 = _uint32_to_uniform_float(c1)
     minus_two = torch.full([], -2.0, dtype=torch.float32, device=u1.device)
@@ -273,7 +310,7 @@ def _philox_randint_from_seed_and_offset(
 ) -> torch.Tensor:
     if low >= high:
         raise ValueError(f"low ({low}) must be less than high ({high})")
-    c0, _, _, _ = _philox_uint32x4(seed, offset)
+    (c0,) = _philox_words(seed, offset, 1)
     signed = _uint32_to_signed_int64(c0)
     magnitude = torch.where(signed < 0, -signed, signed)
     return _convert_element_type(low + (magnitude % (high - low)), torch.int32)
@@ -352,7 +389,7 @@ def decompose_rand4x(
     seed: int | torch.SymInt | torch.Tensor,
     offsets: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    c0, c1, c2, c3 = _philox_uint32x4(seed, offsets)
+    c0, c1, c2, c3 = _philox_words(seed, offsets, 4)
     return (
         _uint32_to_uniform_float(c0),
         _uint32_to_uniform_float(c1),
@@ -657,7 +694,56 @@ def _trace_explicit_rand(
     return replacement
 
 
-def rewrite_implicit_random_ops(graph: torch.fx.Graph) -> None:
+def rewrite_implicit_random_ops(
+    graph: torch.fx.Graph, *, native_words: bool = True
+) -> None:
+    """Replace the RNG ops of ``graph`` by their Philox decomposition.
+
+    ``native_words=False`` is for a combine function's graph (``hl.reduce``,
+    ``hl.associative_scan``), which is generated as a helper function, where
+    API functions have no codegen (``APIFuncLowering``): its ``_philox_word``
+    nodes, from the decomposition or from a direct ``_philox_words`` caller
+    such as the Inductor ``randint64`` helper, become the portable words.
+    """
+    _rewrite_random_ops(graph)
+    if not native_words:
+        _rewrite_philox_words_portably(graph)
+
+
+def _rewrite_philox_words_portably(graph: torch.fx.Graph) -> None:
+    """Replace each ``_philox_word`` of ``graph`` by ``_philox_uint32x4``'s
+    word, one trace for the words drawn at the same seed and offset."""
+    draws: dict[tuple[object, object], list[Node]] = {}
+    for node in graph.find_nodes(op="call_function", target=_philox_word):
+        seed, offset, _ = node.args
+        draws.setdefault((seed, offset), []).append(node)
+    for (seed, offset), nodes in draws.items():
+        words = sorted({cast("int", node.args[2]) for node in nodes})
+        descriptors: list[_ArgDesc] = []
+        seed_desc = _add_rewrite_desc(descriptors, seed)
+        offset_desc = _add_rewrite_desc(descriptors, offset)
+
+        def helper(
+            *flat_args: object,
+            seed_desc: _ArgDesc = seed_desc,
+            offset_desc: _ArgDesc = offset_desc,
+            words: list[int] = words,
+        ) -> tuple[torch.Tensor, ...]:
+            offsets = _resolve_offsets_desc(flat_args, offset_desc)
+            assert offsets is not None
+            drawn = _philox_uint32x4(_resolve_seed_desc(flat_args, seed_desc), offsets)
+            return tuple(drawn[word] for word in words)
+
+        replacement = _trace_rewrite_subgraph(graph, nodes[0], helper, descriptors)
+        if isinstance(replacement, Node):
+            replacement = (replacement,)
+        by_word = dict(zip(words, replacement, strict=True))
+        for node in nodes:
+            node.replace_all_uses_with(by_word[cast("int", node.args[2])])
+            graph.erase_node(node)
+
+
+def _rewrite_random_ops(graph: torch.fx.Graph) -> None:
     for node in _random_rewrite_nodes(graph):
         if node.target is rand:
             replacement = _trace_explicit_rand(graph, node)

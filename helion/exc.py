@@ -270,7 +270,7 @@ class StackTensorDevPtrOnHost(BaseError):
 
 class StackTensorDevPtrDtype(BaseError):
     message = (
-        "StackTensor must be created from a dev_ptr tensor of dtype int64. Got: {0!s}"
+        "StackTensor must be created from a dev_ptr tensor of dtype uint64. Got: {0!s}"
     )
 
 
@@ -591,14 +591,34 @@ class BlockSizeIgnoredInInterpretMode(BaseWarning):
 class FastMathUnused(BaseWarning):
     message = (
         "This kernel computes {0}, which the fast_math setting lowers to faster "
-        "approximate forms (div.approx fp32 division and reciprocal, ex2.approx "
-        "exponentials, approximate erf/rsqrt, on CuTe also approximate sqrt, log, "
-        "log2, sin, cos and tanh, and on Triton approximate sigmoid and max/min "
-        "without NaN propagation) that typically change results by a few ulp, flush "
-        "denormals or drop NaNs; without it the more accurate forms are used "
-        "(fp32 division is then within 2 ulp). If the kernel's consumers "
+        "approximate forms (div.approx fp32 division, ex2.approx exponentials, on "
+        "CuTe also div.approx reciprocal and approximate erf, rsqrt, sqrt, log, "
+        "log2, sin, cos and tanh, and on Triton approximate sigmoid, max/min "
+        "without NaN propagation and, under reduction_fusion, a looped max and its "
+        "exp-sum in one online-softmax loop) that typically change results by a few "
+        "ulp, flush denormals or drop NaNs; without it the more accurate forms are "
+        "used (fp32 division is then within 2 ulp). If the kernel's consumers "
         "tolerate that, set @helion.kernel(fast_math=True) or HELION_FAST_MATH=1. "
         "Silence with ignore_warnings=[helion.exc.FastMathUnused]."
+    )
+
+
+class NestedTileUnderGridCollapse(BaseWarning):
+    message = (
+        "An `hl.tile` loop nested under a root `hl.grid` loop collapses to a "
+        "sequential in-kernel loop: the launch grid does not cover all "
+        "`hl.tile` iterations, and the tile iterations it misses run serially "
+        "inside each program. This forfeits parallelism when the grid "
+        "launches few programs that each run many tile iterations. If the "
+        "tile iterations are independent, flattening the iteration space "
+        "into one top-level `hl.tile` carrying the group axis as a size-one "
+        "dimension recovers it — at the cost of a mask on partially-filled "
+        "groups and a retune of the merged dimensions: `hl.tile([num_groups, "
+        "capacity, N], block_size=[1, None, None])` with the group index "
+        "from `tile_g.begin` (see examples/flex_attention.py, "
+        "examples/paged_attention.py, and examples/grouped_gemm_capacity.py "
+        "with its guide in docs/grouped_gemm_capacity.md). Silence with "
+        "ignore_warnings=[helion.exc.NestedTileUnderGridCollapse]."
     )
 
 

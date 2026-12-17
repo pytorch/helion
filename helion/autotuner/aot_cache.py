@@ -26,7 +26,6 @@ import importlib
 import inspect
 import json
 import logging
-import marshal
 import operator
 import os
 from pathlib import Path
@@ -74,6 +73,7 @@ from .base_cache import AutotuneCacheBase
 from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
+from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
 from .benchmarking import l2_flush_sweep
@@ -1027,7 +1027,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
         """
         # (with the search's L2 flush sweep, ``autotune_l2_flush_sweep``)
         with l2_flush_sweep(self.autotuner.settings.autotune_l2_flush_sweep):
-            return self._measure_all_configs()
+            try:
+                return self._measure_all_configs()
+            finally:
+                # (``_prepare`` seeded the global RNG: the caller's stream
+                # goes on as after a search)
+                self.autotuner._restore_caller_random_state()
 
     def _measure_all_configs(self) -> list[tuple[Config, float]]:
         self.autotuner._prepare()
@@ -1440,11 +1445,11 @@ class AOTAutotuneCache(AutotuneCacheBase):
             from .aot_structural_export import _export_call_key
             from .aot_structural_export import export_runtime_guards
 
-            source_digest = hashlib.sha256(
-                source.read_bytes()
+            source_digest = (
+                hashlib.sha256(source.read_bytes()).hexdigest()
                 if source.is_file()
-                else marshal.dumps(self.kernel.kernel.__code__)
-            ).hexdigest()
+                else _code_digest(self.kernel.kernel.__code__)
+            )
             guards, guard_key = export_runtime_guards(self.kernel, args)
             observed_widths: list[int] = []
             call_keys = (
@@ -1772,11 +1777,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
         code_object = self.kernel.kernel.__code__
         source_path = Path(code_object.co_filename).resolve()
         source_file = str(source_path) if source_path.is_file() else None
-        if (
-            source_digest
-            != hashlib.sha256(
-                source_path.read_bytes() if source_file else marshal.dumps(code_object)
-            ).hexdigest()
+        if source_digest != (
+            hashlib.sha256(source_path.read_bytes()).hexdigest()
+            if source_file
+            else _code_digest(code_object)
         ):
             raise StructuralPolicyError(
                 "Kernel source changed during standalone compilation"
@@ -1920,7 +1924,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 )
             )
         else:
-            source_digest = hashlib.sha256(marshal.dumps(code_object)).hexdigest()
+            source_digest = _code_digest(code_object)
             kernel_source_file = None
             output_identity = str(
                 policy_path(
@@ -2124,6 +2128,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self.kernel,
             tuple(self.args),
             self.kernel.kernel._base_specialization_key(self.args),
+            persistent=True,
         )
 
     def _list_cache_entries(self) -> Sequence[tuple[str, LooseAutotuneCacheKey]]:

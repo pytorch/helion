@@ -220,7 +220,13 @@ class _Runner:
         # (made before the KV cache exists: applies() checks its block size)
         live_pages = -(-(config.sliding_window_size - 1) // PAGE_SIZE) + 1
         pages = 1 << (live_pages - 1).bit_length()
-        self.x = zeros(MMA_ROWS, hidden, dtype=torch.bfloat16)
+        # A local layer's attention input, by layer parity: layer lid reads x_in[lid % 2], which the kernel before
+        # it wrote (forward() for layer 0). A one-launch layer kernel then reads its input (a_x) and writes the next
+        # layer's (x_next) in two buffers: in one, its last root would wait for every root that reads a_x.
+        self.x_in = (
+            zeros(MMA_ROWS, hidden, dtype=torch.bfloat16),
+            zeros(MMA_ROWS, hidden, dtype=torch.bfloat16),
+        )
         self.xs = zeros(3, MMA_ROWS, hidden, dtype=torch.bfloat16)
         self.part = zeros(K_SPLITS, MMA_ROWS, n)
         # The local layer kernels' qkvr partials: q | r by eighth of K, sinks | k | v and the gate rows by sixth.
@@ -391,7 +397,7 @@ class _Runner:
         attn_md = get_forward_context().attn_metadata
         partial = inputs_embeds
         layer0 = model.layers[0]
-        self.x[:VERIFY_ROWS].copy_(layer0.attn_norm(partial, 0))
+        self.x_in[0][:VERIFY_ROWS].copy_(layer0.attn_norm(partial, 0))
         aux = []
         out = None
         for lid, layer in enumerate(model.layers):
@@ -437,10 +443,10 @@ class _Runner:
         (k_off, k_w), (v_off, v_w), (a_off, a_w), _ = cs.stream_ranges
         moe_x = self.moe_ws[layer.mlp.experts.nvfp4]["x"]
         out = torch.empty(
-            VERIFY_ROWS, hidden, dtype=torch.bfloat16, device=self.x.device
+            VERIFY_ROWS, hidden, dtype=torch.bfloat16, device=self.xs.device
         )
         named = {
-            "x": self.x,
+            "x": self.x_in[lid % 2],
             "xs": self.xs,
             "src_tab": self.g_src_tab,
             "w_qkvr": la["wq3"],
@@ -539,7 +545,7 @@ class _Runner:
             )
             x_next = final
         elif self.model.layers[lid + 1].is_local:
-            x_next = self.x[None]
+            x_next = self.x_in[(lid + 1) % 2][None]
         else:
             x_next = self.xs
         acc_out, stat_out = fold.acc_in(lid + 1)

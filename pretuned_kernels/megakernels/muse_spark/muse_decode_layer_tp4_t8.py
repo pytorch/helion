@@ -157,6 +157,7 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
     num_experts = wr_hi.size(1)
     topk = packed.size(1)
     p_rows = wp.size(2)
+    wp_halves = wp.view(wp.size(0), wp.size(1), p_rows, 2, wp.size(3) // 2)  # a P1 tile's K halves, as TMA boxes
     n_local = wp.size(0) * p_rows
     quant_lanes = q_pre_w.size(0) // 16
     q_local = n_local // 16
@@ -351,6 +352,13 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
         if not entry:
             mg = m_g.begin
             mt = m_t.begin
+            # The MERGE tasks map one to one onto the O tiles (each its own worker's next task). Before its wait, each
+            # sends its O tile's weight K steps past the ring to L2: the ring (the configs' num_stages, 4) holds the
+            # first 4 of the 8 (16 q heads x 128 / 256), streamed from launch entry; the O tile then reads the other 4
+            # from L2 instead of HBM after the merge. (Literal bounds: hl.static_range needs constants.)
+            o_tile = mg + num_kv_heads * (mt + tokens * (m_h.begin // 2))
+            for o_step in hl.static_range(4, 8):
+                hl.prefetch(wo, [o_tile, o_step, slice(None), slice(None)])
             m_cols = hl.arange(head_dim)
             heads = mg * heads_per_kv + m_h.index
             head_idx = (heads * head_dim)[:, None] + m_cols[None, :]
@@ -420,6 +428,9 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
             part_r[r1_a.begin, :, r1_e] = (acc_hi + acc_lo).permute(1, 0)
     for p1_b, p1_s in hl.tile([wp.size(0), s_p], block_size=[1, 1]):
         if not entry:
+            # The ring (4 stages) holds the first half of the tile's 8 K steps; its second half goes to L2 before the
+            # task's wait (the tile streams those steps from L2 after the AR instead of from HBM).
+            hl.prefetch(wp_halves, [p1_b.begin, p1_s.begin, slice(None), 1, slice(None)])
             acc = hl.zeros([p_rows, 2 * tokens], dtype=torch.float32)
             for p1_k in hl.tile(k_p, block_size=kp_blk):
                 acc = hl.dot(wp[p1_b.begin, p1_s.begin, :, p1_k], x[:, p1_s.begin, p1_k].permute(1, 0), acc=acc)

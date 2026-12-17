@@ -99,6 +99,9 @@ def _bind(
         static_shapes=False,
         autotune_effort="none",
         cute_segmented_matmul_tiling=enabled,
+        # Fixtures like ``_offset_mm`` nest a tile under ``hl.grid`` on
+        # purpose; the collapse warning would print on every bind.
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
     with _target():
         return kernel._bind_isolated(args)
@@ -124,6 +127,7 @@ def _bind_int32(
         autotune_effort="none",
         cute_segmented_matmul_tiling=True,
         index_dtype=torch.int32,
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
     with _target():
         return kernel._bind_isolated(args)
@@ -172,7 +176,20 @@ def test_original_example_emits_shared_rank2_worklist(
             seed.config.get("tcgen05_grouped_mode") == "worklist_nm"
             for seed in bound.config_spec.compiler_seed_configs
         )
-        source = bound.to_code(_selected_config(64))
+        config = _selected_config(64)
+        config.config["load_eviction_policies"] = "l2_last"
+        source = bound.to_code(config)
+        assert {
+            ast.unparse(call.args[0])
+            for call in ast.walk(ast.parse(source))
+            if isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "cute.copy"
+            and any(
+                kw.arg == "cache_policy"
+                and ast.unparse(kw.value) == "_cute_tma_l2_evict_last()"
+                for kw in call.keywords
+            )
+        } == {"tma_atom_a", "tma_atom_b"}
     plans = _plans(source)
     grouped = next(
         plan for plan in plans if plan["kind"] == "tcgen05_grouped_static_persistent"
@@ -420,6 +437,7 @@ def test_rewrite_clamps_a_wide_start_that_the_source_narrows() -> None:
         autotune_effort="none",
         cute_segmented_matmul_tiling=True,
         index_dtype=torch.int32,
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
     with _target():
         bound = kernel._bind_isolated(args)
@@ -1303,7 +1321,10 @@ def test_the_worklists_b_is_held_to_the_axis_its_bind_stages(
             if along in planned:
                 sources[along] = bound[along].to_code(make_config())
             else:
-                with pytest.raises(BackendUnsupported, match="K-major grouped weights"):
+                with pytest.raises(
+                    BackendUnsupported,
+                    match="full-allocation physical A requires contiguous grouped weights",
+                ):
                     bound[along].to_code(make_config())
     mock_cute_launcher_runtime(
         monkeypatch, lambda dtype, address, space, *, assumed_align: address

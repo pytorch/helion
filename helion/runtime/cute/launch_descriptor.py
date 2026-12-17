@@ -33,6 +33,7 @@ from ... import exc
 from .plan_facts import tcgen05_has_worklist_tensormaps
 from .plan_facts import tcgen05_plan_orientation
 from .plan_facts import tcgen05_static_tensor_maps
+from .plan_facts import uses_dedicated_mxfp8_consumer
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -151,7 +152,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
     their allowlists are not interchangeable (for example, partial TMA tiles).
     """
     kind = str(plan.get("kind", ""))
-    if kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+    if kind == "bf16_kv_attention" and plan.get("lq") is None:
         # A runtime-length launch takes the query's length and the query's and
         # output's strides from the runtime layout parameters.
         return False
@@ -162,6 +163,9 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         # A grouped worklist carries the same guard under its own family.
         "helion_paged_attention",
         "helion_mma_dag_alias",
+        # Scalar Int64 workspace pointer sized from compile-time constants;
+        # imposes no runtime-layout requirement on the GEMM operands.
+        "helion_tcgen05_side_k_stats",
         "helion_small_biased_attention",
         "helion_flash_row_mma",
         "helion_warp_mma_gemm",
@@ -175,7 +179,8 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         "block_scaled_warp_mma_sm120",
         # whole-root plan over exact input metadata (a static-length one, above); its standalone launch reads no
         # device-kernel layout
-        "bf16_kv_attention_sm120",
+        "bf16_kv_attention",
+        "ragged_k_sm100",
     }:
         return True
     if not kind.startswith("tcgen05"):
@@ -264,9 +269,14 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("attn_out_idx", "attn_mx_codes_idx"),
     ),
     # 16-byte q / K / V loads and output stores (the int32 segment table is element-aligned)
-    "bf16_kv_attention_sm120": (
+    "bf16_kv_attention": (
         ("attn_q_idx", "attn_k_idx", "attn_v_idx"),
         ("attn_out_idx",),
+    ),
+    # 16-byte A / B operand loads and output stores (offsets and optional gather idx are element-aligned)
+    "ragged_k_sm100": (
+        ("rk_a_idx", "rk_b_idx"),
+        ("rk_out_idx",),
     ),
 }
 STAGED_OPERAND_ALIGNMENT = 16
@@ -290,24 +300,22 @@ FASTPATH_EXCLUDED_KINDS = frozenset(
 )
 
 
-def _single_mxfp8(plan: Mapping[str, object]) -> bool:
-    """The single-matrix MXFP8 consumer. A batched MXFP8 plan is the direct
-    consumer the NVFP4 batch uses: it TMAs both payloads and both scales, and
-    its launch checks the caller's output against every read."""
-    return plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan
-
-
 def block_scaled_aligned_inputs(plan: Mapping[str, object]) -> tuple[str, ...]:
     """Index keys of a block-scaled plan's inputs read with an alignment
-    assumption: MXFP8 TMA reads the original FP8 allocations; the fused NVFP4
-    consumer TMAs the packed sources and their scales; the linear preparation
-    reads a side with a proved qword recipe as 8-byte words."""
-    if _single_mxfp8(plan):
+    assumption. The fused consumer TMAs each packed operand and its scales,
+    including dual-B's second weights. Linear preparation reads sides with
+    a proved qword recipe as 8-byte words."""
+    if uses_dedicated_mxfp8_consumer(plan):
         if plan.get("sf_tma") is True:
             return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
         return ("lhs_idx", "rhs_idx")
     if plan.get("prepare") == "fused":
-        return ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
+        inputs = ("lhs_idx", "rhs_idx", "lhs_scale_idx", "rhs_scale_idx")
+        return (
+            (*inputs, "rhs1_idx", "rhs1_scale_idx")
+            if plan.get("dual_b") is True
+            else inputs
+        )
     return tuple(
         f"{side}_idx"
         for side in ("lhs", "rhs")
@@ -327,17 +335,17 @@ def _staged_operands(
             roles = (block_scaled_aligned_inputs(plan), ())
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
-        elif kind == "bf16_kv_attention_sm120" and plan.get("q4"):
-            # q4_gs32_zpf16 K and V are the codes views of the packed storage, whose staged copies would not keep the
-            # pairs the launch reads past each row's codes (the launch checks the codes views' alignment and their
-            # scales and offsets views); a runtime-length launch reads the query and writes the output in 16-bit
-            # units
+        elif kind == "bf16_kv_attention" and plan.get("kv_format"):
+            # a packed storage's (q4_gs32_zpf16, NVFP4) K and V are the codes views of the storage, whose staged copies
+            # would not keep the pairs or scales the launch reads past each row's codes (the host code stages an
+            # under-aligned storage whole: ``q4_kv_views.checked_q4_kv_views``, ``checked_nvfp4_kv_views``); a
+            # runtime-length launch reads the query and writes the output in 16-bit units
             roles = (
                 ((), ())
                 if plan.get("lq") is None
                 else (("attn_q_idx",), ("attn_out_idx",))
             )
-        elif kind == "bf16_kv_attention_sm120" and plan.get("lq") is None:
+        elif kind == "bf16_kv_attention" and plan.get("lq") is None:
             # a runtime-length launch reads the query and writes the output in 16-bit units
             roles = (("attn_k_idx", "attn_v_idx"), ())
         elif kind == "block_scaled_warp_mma_sm120":
@@ -428,7 +436,30 @@ def _compiled_dtypes(
             operands = plan.get("input_dtype")
             if operands == "cutlass.TFloat32":
                 operands = "cutlass.Float32"
-            named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
+            lhs_dtype = plan.get("a_source_dtype") or operands
+            rhs_dtype = plan.get("b_source_dtype") or operands
+            named = []
+            prologue_side = plan.get("prologue_side")
+            if prologue_side not in ("A", "AB"):
+                named.append((plan.get("lhs_idx"), lhs_dtype))
+            if prologue_side not in ("B", "AB"):
+                named.append((plan.get("rhs_idx"), rhs_dtype))
+            if prologue_side in ("A", "B", "AB"):
+                raw_dt = plan.get("prologue_raw_dtype") or operands
+                named.append((plan.get("prologue_raw_arg_idx"), raw_dt))
+                if prologue_side == "AB":
+                    b_raw_dt = plan.get("prologue_b_raw_dtype") or operands
+                    named.append((plan.get("prologue_b_raw_arg_idx"), b_raw_dt))
+                for s_entry in cast(
+                    "Sequence[dict[str, object]]", plan.get("prologue_side_2d") or ()
+                ):
+                    named.append(
+                        (s_entry.get("arg_idx"), s_entry.get("raw_dtype") or operands)
+                    )
+                for kv_entry in cast(
+                    "Sequence[dict[str, object]]", plan.get("prologue_a_kvecs") or ()
+                ):
+                    named.append((kv_entry.get("arg_idx"), operands))
             # a members loop's own operands: its B tensors
             # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
             # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).
@@ -493,12 +524,13 @@ def _compiled_dtypes(
 
 
 def _staged_strided_reads(plans: Sequence[dict[str, object]]) -> frozenset[int]:
-    """Staged inputs copied element by element through their own strides: the
-    physically indexed NVFP4 reads, whose view may leave gaps between rows or
-    read one byte through several overlapping windows."""
+    """Staged, physically indexed inputs must preserve their original strides,
+    including gaps between rows and reads through overlapping windows."""
     indices: set[int] = set()
     for plan in plans:
-        if plan.get("kind") != "block_scaled_mma" or _single_mxfp8(plan):
+        if plan.get("kind") != "block_scaled_mma" or uses_dedicated_mxfp8_consumer(
+            plan
+        ):
             continue
         for key in block_scaled_aligned_inputs(plan):
             index = plan.get(key)
@@ -518,23 +550,27 @@ def _singleton(
 
 def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
     for plan in plans:
-        if (
-            plan.get("kind") == "block_scaled_mma"
-            and not _single_mxfp8(plan)
-            and all(
-                key in plan
-                for key in (
-                    "lhs_idx",
-                    "rhs_idx",
-                    "lhs_scale_idx",
-                    "rhs_scale_idx",
-                    "out_idx",
-                )
+        if plan.get("kind") == "block_scaled_mma" and all(
+            key in plan
+            for key in (
+                "lhs_idx",
+                "rhs_idx",
+                "lhs_scale_idx",
+                "rhs_scale_idx",
+                "out_idx",
             )
         ):
             # Source-specialized single-root plans still need to check the
             # caller's writable byte interval against every actual read.
             roles = ["lhs", "rhs", "lhs_scale", "rhs_scale"]
+            if plan.get("dual_b") is True:
+                if not all(
+                    type(plan.get(k)) is int for k in ("rhs1_idx", "rhs1_scale_idx")
+                ):
+                    raise exc.BackendUnsupported(
+                        "cute", "invalid dual-B block-scaled plan"
+                    )
+                roles.extend(("rhs1", "rhs1_scale"))
             if "row_prefix_idx" in plan:
                 roles.append("row_prefix")
             if "k_prefix_idx" in plan:
@@ -545,6 +581,8 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 roles.extend(("row_multiplier", "post_multiplier"))
             if "row_placement_slots" in plan:
                 roles.extend(("route_index", "inverse_owner", "other_out"))
+            if "gate_table_idx" in plan:
+                roles.append("gate_table")
             if "window_codes_idx" in plan:
                 # The plane a window program stores its codes in: every CTA
                 # writes it while the others still read the operands.
@@ -555,11 +593,24 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 # The producers of a joined launch write the row operand
                 # while the tiles read the other tensors.
                 stored += ("lhs",)
+            tables = plan.get("window_table_idxs", ())
+            if not isinstance(tables, tuple) or not all(
+                type(i) is int and i >= 0 for i in tables
+            ):
+                raise exc.BackendUnsupported(
+                    "cute", "invalid gate window table operands"
+                )
             return {
                 "family": "block-scaled contraction",
-                "tensor_idx": [plan[name + "_idx"] for name in roles],
-                "tensor_names": roles,
-                "stored": [name in stored for name in roles],
+                "tensor_idx": [*(plan[name + "_idx"] for name in roles), *tables],
+                "tensor_names": [
+                    *roles,
+                    *(f"window_table_{i}" for i in range(len(tables))),
+                ],
+                "stored": [
+                    *(name in stored for name in roles),
+                    *([False] * len(tables)),
+                ],
             }
     return _singleton(plans, "helion_mma_dag_alias", "multiple mma_dag alias plans")
 
@@ -573,11 +624,13 @@ class CuteLaunchDescriptor:
     grouped_static_plans: tuple[dict[str, object], ...]
     split_k_plan: dict[str, object] | None
     merged_sync_plan: dict[str, object] | None
+    side_k_stats_plan: dict[str, object] | None
     fixup_plan: dict[str, object] | None
     chunk_prepare_plan: dict[str, object] | None
     chunk_recurrence_plan: dict[str, object] | None
     sm100_recurrence_plan: dict[str, object] | None
     gdn_recurrence_plan: dict[str, object] | None
+    ragged_k_sm100_plan: dict[str, object] | None
     alias_plan: dict[str, object] | None
     # The layouts of integers that a launch is held to the element type of:
     # the position of each and the type that the kernel was compiled for
@@ -612,10 +665,6 @@ class CuteLaunchDescriptor:
     staged_input_alignment: int
     fastpath_excluded: bool
     static_tensor_maps: tuple[Tcgen05StaticTensorMap, ...]
-    # The positions of the codes, scales and offsets views of each q4_gs32_zpf16 KV storage a BF16-KV attention plan
-    # reads (``q4``), with the rows (``lk * columns``) and kv heads its launch was compiled for: the launcher checks the
-    # views against them and one another, and stages an under-aligned storage, on every call.
-    q4_kv_views: tuple[tuple[int, int, int, int, int], ...] = ()
 
     @staticmethod
     def of(
@@ -647,6 +696,11 @@ class CuteLaunchDescriptor:
                 "helion_tcgen05_merged_sync",
                 "multiple tcgen05 merged-sync wrapper plans",
             ),
+            side_k_stats_plan=_singleton(
+                plans,
+                "helion_tcgen05_side_k_stats",
+                "multiple tcgen05 side-K stats wrapper plans",
+            ),
             fixup_plan=_singleton(
                 plans, "helion_mma_dag_fixup", "multiple mma_dag fixup wrapper plans"
             ),
@@ -663,6 +717,9 @@ class CuteLaunchDescriptor:
             ),
             gdn_recurrence_plan=_singleton(
                 plans, "gdn_recurrence_sm100", "multiple gdn recurrence plans"
+            ),
+            ragged_k_sm100_plan=_singleton(
+                plans, "ragged_k_sm100", "multiple ragged_k_sm100 plans"
             ),
             alias_plan=_alias_plan(plans),
             held_layouts=tuple(
@@ -719,22 +776,7 @@ class CuteLaunchDescriptor:
                 else STAGED_OPERAND_ALIGNMENT
             ),
             fastpath_excluded=any(
-                plan.get("kind") in FASTPATH_EXCLUDED_KINDS
-                # the q4 views' checks run on every call (``q4_kv_views``)
-                or (plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("q4"))
-                for plan in plans
-            ),
-            q4_kv_views=tuple(
-                (
-                    cast("int", plan[f"attn_{codes}_idx"]),
-                    cast("int", plan[f"attn_{scales}_idx"]),
-                    cast("int", plan[f"attn_{offsets}_idx"]),
-                    cast("int", plan["lk"]) * cast("int", plan["columns"]),
-                    cast("int", plan["hkv"]),
-                )
-                for plan in plans
-                if plan.get("kind") == "bf16_kv_attention_sm120" and plan.get("q4")
-                for codes, scales, offsets in (("k", "ks", "ko"), ("v", "vs", "vo"))
+                plan.get("kind") in FASTPATH_EXCLUDED_KINDS for plan in plans
             ),
             static_tensor_maps=(
                 ()

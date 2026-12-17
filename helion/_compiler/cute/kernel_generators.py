@@ -232,7 +232,11 @@ def _generate_ordered_phases(
     ) is True and _mergeable_gemm_roots(func)
     phase_deps = state.region_phase_deps if merging else ()
     sync_plans = (
-        build_stage_sync_plans(len(func.device_ir.root_ids), phase_deps)
+        build_stage_sync_plans(
+            len(func.device_ir.root_ids),
+            phase_deps,
+            part_counts=state.materialized_matmul_k_parts or None,
+        )
         if phase_deps
         else None
     )
@@ -355,6 +359,16 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
         transform_policy=_unsupported_transforms(
             _ALL_BUT_BOUNDED_CACHE,
             "cluster split-K excludes external lowering transforms",
+        ),
+    ),
+    KernelGenerator(
+        "ragged_k_sm100",
+        applies=lambda func, config, transforms: (
+            config.get("cute_ragged_k_sm100_mode", "off") != "off"
+        ),
+        generate=_plain_generator("ragged_k_sm100_codegen", "generate_ragged_k_sm100"),
+        transform_policy=_complete_kernel_only(
+            "SM100 ragged-K grouped GEMM requires complete ordinary codegen"
         ),
     ),
     KernelGenerator(

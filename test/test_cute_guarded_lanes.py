@@ -810,6 +810,37 @@ def test_fp16_packets_keep_the_anchored_form() -> None:
     assert " else " not in body
 
 
+def test_the_lanes_stay_unpaired_under_the_guard() -> None:
+    """``cute_pair_lane_math`` is on where a kernel offers it, but does not
+    run under the guard, whose pass leaves a packed pair's statement where
+    it is: the loads move under the stores' guard whatever the config says
+    of the pairing, also as a search transfers the config."""
+    with mock_cuda_unavailable():
+        bound = cpu_bind(padded_sum, (torch.zeros([9, 7, 32], dtype=torch.float16),))
+        spec = bound.config_spec
+        key = "cute_pair_lane_math"
+        assert key in {name for name, _, _ in spec.flat_key_layout()}
+        guarded = {**_PARTIAL_LANE_TILE, "cute_guarded_lanes": True}
+        transferred = spec.create_config_generation().transfer_seed(
+            helion.Config.from_dict(guarded)
+        )
+        assert transferred is not None
+        assert transferred[1].config[key] is True
+        codes = [
+            bound.to_code(config)
+            for config in (
+                helion.Config.from_dict(guarded),
+                helion.Config.from_dict({**guarded, key: True}),
+                transferred[1],
+            )
+        ]
+        for code in codes:
+            (guard,) = _guards_with_loads(code)
+            assert "_f32x2" not in code
+        # without the guard, the same tile pairs its lanes
+        assert "_f32x2" in bound.to_code(helion.Config.from_dict(_PARTIAL_LANE_TILE))
+
+
 def test_sorted_packets_keep_the_anchored_form() -> None:
     """A sort (or a top-k) lowers the masked value its load records for it,
     which a predicated packet would replace: the load keeps the anchored
@@ -2239,3 +2270,46 @@ def test_generated_configs_keep_an_order_the_move_could_not_launch() -> None:
         assert "block=(2, 128, 4)" in code
         # W, H, C: C first leaves W on thread y, so the packet block moves.
         assert normalized([1, 0, 2])["loop_orders"] == [[2, 1, 0]]
+
+
+def test_guarded_lanes_witnesses_pair_uniform_lane_compares_on_vector_partial_tiles() -> (
+    None
+):
+    """On a vectorized partial tile whose extent is a multiple of the vector
+    width (e.g. 768 cols tiled by 1024 at vw=8), ``cute_guarded_lanes`` can
+    only guard the lane body once ``cute_uniform_lane_compares`` folds the
+    vector mask to one scalar boolean; register its coverage witnesses with
+    ``cute_uniform_lane_compares=True`` as a declared dependency."""
+
+    @helion.kernel(backend="cute", static_shapes=True, fast_math=True)
+    def _row_pointwise_768(
+        x: torch.Tensor, b: torch.Tensor, idx: torch.Tensor
+    ) -> torch.Tensor:
+        rows, cols = x.shape
+        out = torch.empty([rows, cols], dtype=x.dtype, device=x.device)
+        for r, c in hl.tile([rows, cols]):
+            v = x[r, c].to(torch.float32) + b[idx[r], c].to(torch.float32)
+            out[r, c] = (v * torch.sigmoid(v)).to(out.dtype)
+        return out
+
+    with mock_cuda_unavailable():
+        spec = cpu_bind(
+            _row_pointwise_768,
+            (
+                torch.zeros([1024, 768], dtype=torch.bfloat16),
+                torch.zeros([16, 768], dtype=torch.bfloat16),
+                torch.zeros([1024], dtype=torch.int32),
+            ),
+        ).config_spec
+        (group,) = (
+            g for g in spec.compiler_coverage_groups if g.key == "cute_guarded_lanes"
+        )
+        assert group.witnesses
+        assert any(
+            dep.key == "cute_uniform_lane_compares" and dep.value is True
+            for dep in group.dependencies
+        )
+        assert all(
+            w.carrier.config.get("cute_uniform_lane_compares") is True
+            for w in group.witnesses
+        )

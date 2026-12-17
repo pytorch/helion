@@ -1155,9 +1155,10 @@ def test_sixteen_bit_pair_n_tails_and_fp32_outputs():
     # subtile at the stored width (six AB stages): the output is fp32, or
     # (bf16) its 24 tiles fill less than one wave, so no epilogue hides behind
     # a next tile (``tcgen05_plain_narrow_subtile_covers_n``; 8192 rows take
-    # the plain (128, 32) ring and seven, below). N tiles pair only when
-    # whole. Here no clipped width is seeded or searched: one wave of 256x64
-    # pairs beats them.
+    # the plain (128, 32) ring and seven, below). Even N-tile counts pair on
+    # the 256-row tile over whole M and K (while odd N-tile counts are
+    # refused). Here no clipped width is seeded or searched: one wave of
+    # 256x64 pairs beats them.
     x, y, out = bf16_mm_args(1024, 1024, 512)
     for dtype in (torch.float32, torch.bfloat16):
         bound = plain_mm_into._bind_isolated((x, y, out.to(dtype)))
@@ -1170,7 +1171,19 @@ def test_sixteen_bit_pair_n_tails_and_fp32_outputs():
                 state, aligned_n_bf16_config(tcgen05_cluster_n=2).config
             )
         assert plan is not None and plan.max_ab_stages == 6
-        assert paired is None
+        # N=1024 at width 192 has 6 (even) N tiles over whole M and K: 2x2 is
+        # admitted, while an odd N-tile count (N=900 -> 5 tiles) is refused.
+        assert paired is not None and paired.max_ab_stages == 6
+        x_odd, y_odd, out_odd = bf16_mm_args(1024, 900, 512)
+        b_odd = plain_mm_into._bind_isolated((x_odd, y_odd, out_odd.to(dtype)))
+        with b_odd.env:
+            assert (
+                facts._dense_aligned_n_plan(
+                    b_odd.config_spec._cute_tcgen05_config,
+                    aligned_n_bf16_config(tcgen05_cluster_n=2).config,
+                )
+                is None
+            )
         # both outputs render at the priced depth, through CuTe's tile: the
         # FP32 one is the C4_15 weight gradient's
         source = bound.to_code(aligned_n_bf16_config(tcgen05_ab_stages=6))
@@ -3146,21 +3159,34 @@ def test_operands_off_tma_alignment_keep_the_pair_clauses_as_written() -> None:
     for b_row, expected in ((3072, True), (3080, True), (3076, False), (3073, False)):
         assert skinny(128, 3072, 768, b_row) is expected
 
-    # No clause transposes over an operand whose base is off the alignment,
-    # which neither TMA nor cp.async loads either way round: bf16
+    # No clause transposes over an unstaged operand whose base is off the
+    # alignment, which neither TMA nor cp.async loads either way round: bf16
     # 128x768x1000 (the slab clause's) over a b 8 bytes into its storage
-    # runs the scalar producers as written and transposed; 16 bytes in, TMA
-    # loads both operands.
+    # runs the scalar producers as written and transposed when host staging
+    # is disabled; 16 bytes in, TMA loads both operands.
+    unstaged_plain = helion.kernel(
+        plain_mm_into.fn,
+        backend="cute",
+        static_shapes=True,
+        cute_stage_unaligned_operands=False,
+    )
+
+    def unstaged_code(
+        args: tuple[torch.Tensor, ...], block_sizes: list[int], **config: object
+    ) -> str:
+        bound = unstaged_plain._bind_isolated(args)
+        return bound.to_code(helion.Config(block_sizes=block_sizes, **config))
+
     a = torch.randn((128, 1000), dtype=torch.bfloat16)
     storage = torch.randn(1000 * 768 + 8, dtype=torch.bfloat16)
     out = torch.empty((128, 768), dtype=torch.bfloat16)
     for offset in (4, 8):
         b = storage[offset:][: 1000 * 768].view(1000, 768)
-        transposed = code((b.T, a.T, out.T), [64, 16, 128], pid_type="flat")
+        transposed = unstaged_code((b.T, a.T, out.T), [64, 16, 128], pid_type="flat")
         if offset == 8:
             assert "tma_atom_a" in transposed and "tma_atom_b" in transposed
             continue
-        as_written = code((a, b, out), [64, 32, 128], pid_type="flat")
+        as_written = unstaged_code((a, b, out), [64, 32, 128], pid_type="flat")
         for rendered in (transposed, as_written):
             assert "tma_atom_a" not in rendered and "sA_mma[" in rendered
     for a_offset, b_offset, expected in (

@@ -95,6 +95,7 @@ from .operand_elements import SIMDGROUP
 from .operand_elements import split_range
 from .search_surface import STEP_HALF
 from .search_surface import STEP_K
+from .tile_stash import UNROLL
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -242,6 +243,13 @@ class EmitState:
     #: code windows (``mpp_registers``), and fragment runs' tile copies
     #: (``fragment_mma._TileCopy``).
     device_views: set[str] = dataclasses.field(default_factory=set)
+    #: Whether a fragment run reads a masked view's elements four at a time
+    #: (``fragment_mma.PACKED_READ``), whose helper the kernel then declares.
+    packed_reads: bool = False
+    #: The buffers that ``hl.barrier()`` phases hand on, which the body reads
+    #: through their ``coherent(device)`` aliases
+    #: (``msl_phases.coherent_param_prologue``).
+    coherent: frozenset[str] = frozenset()
     lane_facts: dict[str, Fact] = dataclasses.field(default_factory=dict)
     lanes: dict[tuple[Atom, str, bool], CoopLanes] = dataclasses.field(
         default_factory=dict
@@ -322,6 +330,10 @@ class EmitState:
     #: alignment (:func:`_emit_for`): the stepped form's gather and prefetch
     #: then write both versions of their reads (:data:`_PLAIN`).
     versioning: bool = False
+    #: Whether the loop being emitted sits in one the walker unrolls whole
+    #: (``tile_stash.UNROLL``): every lane loop inside it is unrolled whole
+    #: too, so the indices it computes from their targets are constants.
+    unroll_whole: bool = False
     #: The kernel's identifiers, its parameters' and its body's
     #: (:meth:`fresh`).
     taken: frozenset[str] = frozenset()
@@ -381,6 +393,67 @@ class EmitState:
 # ---------------------------------------------------------------------------
 # Statement emitter (handles Assign, Expr, If, For, and tl.store calls)
 # ---------------------------------------------------------------------------
+
+
+#: The rounds of ``_combined_atomic_add``: a SIMD group whose lanes add to
+#: as many addresses takes one atomic per address.
+_COMBINE_ROUNDS = 2
+
+
+def _combined_atomic_add(
+    pad: str, base: str, offset: str, value: str, pred: str | None, root: str
+) -> list[str]:
+    """An ``hl.atomic_add`` that each SIMD group combines
+    (``metal_atomic_combine``).  In each of :data:`_COMBINE_ROUNDS` rounds the
+    lanes still to combine take the first one's offset, and those that share
+    it sum their values (``-0.0`` adds nothing, a negative zero included);
+    then one atomic adds each round's sum at its first lane, and each other
+    lane's own value at its own offset.  So a SIMD group's first
+    :data:`_COMBINE_ROUNDS` addresses take one add each and every other lane
+    adds its own value: a group never adds more often than without the key,
+    after the rounds' broadcasts and sums.  A lane the mask turns off
+    evaluates neither its offset nor its value.  The block's names start with ``root``, which none of the
+    kernel's do (``EmitState.fresh``)."""
+    on, at, add, left, issue, amount, mine, total = (
+        f"{root}_{name}"
+        for name in ("on", "at", "add", "left", "issue", "amount", "mine", "sum")
+    )
+    inner = pad + "    "
+    body = pad + "        "
+    lines = [
+        f"{pad}{{",
+        f"{inner}bool {on} = {pred or 'true'};",
+        f"{inner}if ({on}) {{",
+        f"{body}int {at} = static_cast<int>({offset});",
+        f"{body}float {add} = static_cast<float>({value});",
+        f"{body}bool {left} = true;",
+        f"{body}bool {issue} = true;",
+        f"{body}float {amount} = {add};",
+    ]
+    for _ in range(_COMBINE_ROUNDS):
+        lines += [
+            f"{body}if ({left}) {{",
+            f"{body}    bool {mine} = {at} == ::metal::simd_broadcast_first({at});",
+            f"{body}    float {total} = ::metal::simd_sum({mine} ? {add} : -0.0f);",
+            f"{body}    if ({mine}) {{",
+            f"{body}        {issue} = ::metal::simd_is_first();",
+            f"{body}        {amount} = {total};",
+            f"{body}        {left} = false;",
+            f"{body}    }}",
+            f"{body}}}",
+        ]
+    return [
+        *lines,
+        f"{body}if ({issue}) {{",
+        (
+            f"{body}    ::metal::atomic_fetch_add_explicit("
+            f"(device ::metal::atomic<float>*)&{base}[{at}], {amount}, "
+            "::metal::memory_order_relaxed);"
+        ),
+        f"{body}}}",
+        f"{inner}}}",
+        f"{pad}}}",
+    ]
 
 
 def _emit_tl_store(
@@ -719,18 +792,41 @@ def _emit_stmts(
                 _emit_tl_store(call, parts, indent, subs, state.split)
             elif is_atomic_add(call):
                 ptr, value, mask, _axes, _lanes = call.args
-                access = _ptr_access_expr(ptr, subs=subs)
                 val = _ast_expr_to_msl(value, subs=subs)
-                add = (
-                    "::metal::atomic_fetch_add_explicit("
-                    f"(device ::metal::atomic<float>*)&{access}, "
-                    f"static_cast<float>({val}), ::metal::memory_order_relaxed);"
+                pred = (
+                    None
+                    if isinstance(mask, ast.Constant) and mask.value is None
+                    else _ast_expr_to_msl(mask, subs=subs)
                 )
-                if isinstance(mask, ast.Constant) and mask.value is None:
-                    parts.append(f"{pad}{add}")
+                combine = any(
+                    k.arg == "combine"
+                    and isinstance(k.value, ast.Constant)
+                    and k.value.value
+                    for k in call.keywords
+                )
+                if (
+                    combine
+                    and isinstance(ptr, ast.BinOp)
+                    and isinstance(ptr.op, ast.Add)
+                    and isinstance(ptr.left, ast.Name)
+                ):
+                    offset = _ast_expr_to_msl(ptr.right, subs=subs)
+                    parts.extend(
+                        _combined_atomic_add(
+                            pad, ptr.left.id, offset, val, pred, state.fresh("_cmb")
+                        )
+                    )
                 else:
-                    pred = _ast_expr_to_msl(mask, subs=subs)
-                    parts.append(f"{pad}if ({pred}) {{ {add} }}")
+                    access = _ptr_access_expr(ptr, subs=subs)
+                    add = (
+                        "::metal::atomic_fetch_add_explicit("
+                        f"(device ::metal::atomic<float>*)&{access}, "
+                        f"static_cast<float>({val}), ::metal::memory_order_relaxed);"
+                    )
+                    if pred is None:
+                        parts.append(f"{pad}{add}")
+                    else:
+                        parts.append(f"{pad}if ({pred}) {{ {add} }}")
             elif _is_call_to(call, LANE_PUT):
                 assert isinstance(call, ast.Call)
                 array, lane, value = (_ast_expr_to_msl(a, subs=subs) for a in call.args)
@@ -2944,6 +3040,15 @@ def _emit_for(
         state.barrier(parts, pad)
     cond = _range_condition(loop_var, end, args[2] if len(args) >= 3 else None)
     header = f"for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
+    # A loop the tile stash reads its array across (``tile_stash``), and every
+    # lane loop inside one (``range``; a device loop's ``tl.range`` keeps its
+    # trips): unrolled whole, the array's indices are constants and it stays
+    # in registers (a plain ``#pragma unroll`` leaves it in memory).
+    whole = any(k.arg == UNROLL for k in it.keywords) or (
+        state.unroll_whole and isinstance(it.func, ast.Name) and it.func.id == "range"
+    )
+    if whole:
+        header = f"#pragma clang loop unroll(full)\n{pad}{header}"
     # The stepped form's reads whose alignment at the first K tile holds at
     # every one (NibblePipe.aligned) version the loop: one uniform test
     # before it picks a copy whose reads take no per-tile test or fallback,
@@ -2960,10 +3065,12 @@ def _emit_for(
     # The writes of the body's last iteration reach its start.
     state.tg_written = None
     saved_versioning, state.versioning = state.versioning, bool(tests)
+    saved_whole, state.unroll_whole = state.unroll_whole, whole
     with state.block_scope():
         state.declare(loop_var)
         _emit_stmts(stmt.body, lines, indent=indent + 4, state=state, subs=subs)
     state.versioning = saved_versioning
+    state.unroll_whole = saved_whole
     if tests and any(line.strip() == _PLAIN for line in lines):
         parts.append(f"{pad}if ({' && '.join(tests)}) {{")
         for aligned in (True, False):
@@ -3631,6 +3738,24 @@ MASKED_LOAD_PREAMBLE = f"""template <typename T, typename O>
 inline auto {MASKED_LOAD}(T v, bool m, O other) {{
     return m ? v : other;
 }}"""
+
+#: Beside :data:`MASKED_LOAD_PREAMBLE` in a kernel with bfloat tensors: a
+#: bfloat element with an integer or bfloat ``other`` (a bfloat result)
+#: selects its bits, read from the buffer, still unconditionally.  The
+#: template's select of a bfloat value passed to it goes through float,
+#: where Metal flushes bfloat subnormals: a bfloat row a kernel copies in
+#: lane copies beside a reduction stored 0 for each of its subnormal
+#: elements.  (A load that stays under its condition, ``mask ? x[i] : 0``,
+#: keeps them.)
+BF16_MASKED_LOAD_PREAMBLE = "\n".join(
+    f"""template <typename O, typename = metal::enable_if_t<
+    metal::is_integral_v<O> || metal::is_same_v<O, bfloat>>>
+inline bfloat {MASKED_LOAD}(const {space} bfloat& v, bool m, O other) {{
+    ushort bits = as_type<ushort>(v);
+    return as_type<bfloat>(m ? bits : as_type<ushort>(static_cast<bfloat>(other)));
+}}"""
+    for space in ("device", "constant")
+)
 
 
 def read_only_buffers(

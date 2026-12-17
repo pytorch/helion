@@ -63,10 +63,9 @@ from ..cross_loop_codegen import _argument_allocations
 from ..cross_loop_codegen import _effect_kind
 from ..cross_loop_codegen import _is_load
 from ..cross_loop_codegen import _is_tl_call
+from ..cross_loop_codegen import _launch_writes
 from ..cross_loop_codegen import _may_write
-from ..cross_loop_codegen import _named_allocations
 from ..cross_loop_codegen import _stored_names
-from ..cross_loop_codegen import _written_allocations
 from ..cross_loop_codegen import peer_state
 from ..cross_loop_dsmem import CLUSTER_FLAG
 from ..cross_loop_dsmem import cluster_entry
@@ -909,13 +908,6 @@ def _channel(name: str, channel: int) -> str:
     return f"_helion_ring_{name}{channel}"
 
 
-def _beside(full: ast.expr, name: str) -> ast.Name:
-    """The ``_channel`` ``name`` (``pace``, ``paced``, ``run``, ``S``) beside
-    ``full``."""
-    assert isinstance(full, ast.Name) and full.id.startswith(_channel("full", 0)[:-1])
-    return create(ast.Name, id=full.id.replace("_full", f"_{name}"), ctx=ast.Load())
-
-
 def _link(dot: int, group: int, name: str) -> str:
     """The body's name for a link of ``dot``'s ``group`` operands (resolved by ``emit``)."""
     return f"_helion_ring_{name}_{dot}_{group}"
@@ -1240,14 +1232,14 @@ class RingLowering:
         assert peer is not None
         mirror = peer.mirrors[access.allocation_id]
         lanes = mirror.lanes
-        strides = tagged_tile(state, tensor, access, lanes)
+        box = concrete_extents(indexing.block_shape)
+        strides = tagged_tile(state, tensor, access, lanes, box)
         descriptor = self._descriptor(tensor, indexing, swizzle)
         if descriptor.permutation is not None or not swizzle:
             raise TaggedPeerFallback(
                 f"T6: {access.tensor_name}: a ring operand not in an unpermuted, "
                 "swizzled slot"
             )
-        box = concrete_extents(indexing.block_shape)
         last = tensor.ndim - 1
         rows = [dim for dim in range(last) if box[dim] != 1]
         presence, chunk, chunks = -1, 1, 1
@@ -1458,7 +1450,7 @@ class RingLowering:
             statement_from_string(
                 f"{ALIAS}.ring_fill({name}, {links}, {{value}}, {name}_box, "
                 f"{name}_arrivals)",
-                value=cast("ast.AST", env[source]),
+                value=gluon_ops.computed_operand(source, cast("ast.AST", env[source])),
             )
         )
         # The MMA side's acquire (no producer puts it: no bytes link).
@@ -1965,18 +1957,18 @@ class RingLowering:
         return replaced
 
     def _group(self, node: torch.fx.Node, tensor: torch.Tensor) -> int | None:
-        """Ungated if nothing writes the load's allocation, gated if only other
-        roots do and waits a producer can keep order the roots
-        (``_waits_order_roots``), else None (a plain load)."""
+        """Ungated if nothing writes the load's allocation (``_launch_writes``),
+        gated if only other roots do and waits a producer can keep order the
+        roots (``_waits_order_roots``), else None (a plain load)."""
         allocation = _allocation(tensor)
-        if (roots := _roots()) is None:
-            return None if allocation in _written_allocations() else _UNGATED
+        if (written := _launch_writes()) is not None and allocation not in written:
+            return _UNGATED
+        if written is None or (roots := _roots()) is None:
+            return None
         writers = roots.get(allocation, (set(), set()))[0]
         graph = HostFunction.current().device_ir.tile_dependency_graph
         own = {graph.accesses[i].root for i in node.meta[TILE_ACCESS_META]}  # pyrefly: ignore [missing-attribute]
-        if not writers:
-            return _UNGATED
-        if writers & own or not _waits_order_roots(self.device_function):
+        if not writers or writers & own or not _waits_order_roots(self.device_function):
             return None
         return _GATED
 
@@ -2656,9 +2648,20 @@ class RingLowering:
                 f"a thread beside workers of {regs}"
             )
         roles = [role for role, _ in slices]
-        _move_prefetch_code(
+        if _move_prefetch_code(
             body, partitions, workers, roles.index("mma") if "mma" in roles else None
-        )
+        ):
+            # The moved call is inline assembly, which names no module, and
+            # calls a function that only the compiler hook defines: the
+            # source imports the module that installs the hook, for every
+            # process that loads it without rendering it (a benchmark
+            # worker, a saved source run on its own).
+            # (the line a source gets that reads the module's name)
+            df.codegen.ensure_module_statements(
+                CompileEnvironment.current().backend.library_imports[
+                    "helion_prefetch_code"
+                ]
+            )
         # The pre-wait loops first: their prefetches go out earliest.
         setup = [] if pre_wait is None else [f"{pre_wait.name}({', '.join(arguments)})"]
         for c, groups in ((channels[i], g) for i, g in channel_groups.items()):
@@ -4050,16 +4053,29 @@ def _paced_fill(
     if isinstance(busy, ast.Constant) and not busy.value:
         return body  # no first fill to pace
 
-    def flush(full: ast.expr) -> ast.stmt:
-        run, paced_ = _beside(full, "run").id, _beside(full, "paced").id
+    # The channel of each full barrier a step names.
+    channel_of = {_channel("full", c): c for c in channels}
+
+    def channel(call: ast.Call) -> int:
+        return channel_of[cast("ast.Name", _arg(call, "full")).id]
+
+    def flush(c: int) -> ast.stmt:
+        names = [_channel(n, c) for n in ("full", "pace", "step", _DEPTH_NAME)]
+        run = _channel("run", c)
         return statement_from_string(
-            f"{run} = {ALIAS}.ring_pace_flush({ast.unparse(full)}, "
-            f"{_beside(full, 'pace').id}, {_beside(full, 'step').id}, "
-            f"{_beside(full, _DEPTH_NAME).id}, "
-            f"{paced_}, {run}, {K})"
+            f"{run} = {ALIAS}.ring_pace_flush({', '.join(names)}, "
+            f"{_channel('paced', c)}, {run}, {K})"
         )
 
-    flushes = [flush(_name(_channel("full", c))) for c in channels]
+    def flushed(st: ast.stmt) -> int | None:
+        """The channel a flush statement flushes (else None)."""
+        if isinstance(st, ast.Assign) and _is_tl_call(
+            st.value, frozenset(["ring_pace_flush"]), _MODULES
+        ):
+            return channel(st.value)
+        return None
+
+    flushes = [flush(c) for c in channels]
 
     def paced(block: list[ast.stmt]) -> list[ast.stmt]:
         out: list[ast.stmt] = []
@@ -4067,14 +4083,14 @@ def _paced_fill(
             if (nested := _rebuilt(st, paced)) is not None:
                 st = nested
             elif put := _ring_call(st, "ring_put"):
-                full = _arg(put, "full")
-                state = [_beside(full, "paced"), _beside(full, "run")]
+                c = channel(put)
+                state = [_name(_channel(n, c)) for n in ("paced", "run")]
                 st = statement_from_string(f"{state[0].id}, {state[1].id} = 0")
                 paced_put = _call(
                     "ring_put_paced",
                     [  # pyrefly: ignore [bad-argument-type]
                         *put.args[:2],
-                        _beside(full, "pace"),
+                        _name(_channel("pace", c)),
                         *put.args[2:],
                         *state,
                         clone_ast(busy),
@@ -4084,7 +4100,7 @@ def _paced_fill(
                 paced_put.keywords = _keywords(put, "HEAD")
                 cast("ast.Assign", st).value = paced_put
             elif skip := _ring_call(st, "ring_skip"):
-                out.append(flush(_arg(skip, "full")))
+                out.append(flush(channel(skip)))
             out.append(st)
         return out
 
@@ -4100,17 +4116,37 @@ def _paced_fill(
         if _ring_calls(st, "ring_put"):
             kept += [cast("ast.stmt", clone_ast(f)) for f in flushes]
         issued |= steps
-    if not any(_ring_calls(st, "ring_put_paced") for st in kept):
+    paced_channels = {
+        channel(put) for st in kept for put in _ring_calls(st, "ring_put_paced")
+    }
+    if not paced_channels:
         return body
+    # A channel none of whose puts is paced owes no arrivals: its flushes would
+    # forward nothing, and Triton, folding them, would find its pace barrier dead
+    # after its init and give those bytes, an mbarrier still, to a ring buffer.
+    channels = [c for c in channels if c in paced_channels]
+
+    def unowed(st: ast.stmt) -> bool:
+        return any(
+            channel(f) not in paced_channels for f in _ring_calls(st, "ring_pace_flush")
+        )
+
+    def owed(block: list[ast.stmt]) -> list[ast.stmt]:
+        """``block`` without those flushes (a statement holding none unchanged)."""
+        out: list[ast.stmt] = []
+        for st in block:
+            if not unowed(st):
+                out.append(st)
+            elif (nested := _rebuilt(st, owed)) is not None:
+                out.append(nested)
+        return out
+
+    kept = owed(kept)
     # A flush right after the same flush has nothing left to forward.
     kept = [
         st
         for i, st in enumerate(kept)
-        if not (
-            i
-            and _ring_call(st, "ring_pace_flush")
-            and ast.unparse(st) == ast.unparse(kept[i - 1])
-        )
+        if not (i and (c := flushed(st)) is not None and c == flushed(kept[i - 1]))
     ]
     counters = [_channel(n, c) for c in channels for n in ("paced", "run")]
     inits = [statement_from_string(f"{c} = tl.full([], 0, tl.int32)") for c in counters]
@@ -4189,19 +4225,13 @@ def _with_skips(
     return kept
 
 
-def _written_tensors(body: list[ast.stmt], device_function: DeviceFunction) -> set[str]:
-    """Tensor arguments the kernel writes (device IR) or hands to impure asm."""
+def _written_tensors(device_function: DeviceFunction) -> set[str]:
+    """Tensor arguments the kernel writes (``_launch_writes``: all of them for a
+    write that may reach any), whose reads a partition may race with.  (The
+    compiler's own sync state, a grid barrier's semaphore, carries no data.)"""
     storage = _argument_allocations(device_function)
-    written = _written_allocations()
-    for call in (n for s in body for n in ast.walk(s) if isinstance(n, ast.Call)):
-        # Outlined helpers' stores are in the device IR.
-        if not isinstance(call.func, ast.Attribute):
-            continue
-        if call.func.attr.startswith("gdc_") or _is_tl_call(call, None, _MODULES):
-            continue
-        if _may_write(call):
-            written |= _named_allocations(call, storage)
-    return {name for name, key in storage.items() if key in written}
+    written = _launch_writes()
+    return {name for name, key in storage.items() if written is None or key in written}
 
 
 def _scalar_form(statement: ast.stmt, roles: dict[str, SyncRole]) -> ast.stmt:
@@ -4242,7 +4272,7 @@ def _partition(
             ast.Load(),
         )
     )
-    written = _written_tensors(body, body_slice.device_function)
+    written = _written_tensors(body_slice.device_function)
     if body_slice.gated:
         written -= _ordered_tensors(body_slice.device_function)
     return partition, (_names(module) - sources) & written
@@ -4280,23 +4310,27 @@ def _move_prefetch_code(
     partitions: list[ast.FunctionDef],
     workers: list[tuple[int, bool]],
     mma: int | None,
-) -> None:
+) -> bool:
     """Move the code prefetches into the MMA partition (``mma``), idle until
     operands land: each where its slice kept it (the entry one at its start, one
     between roots at its spot), by the partition's warps, on the CTAs the call
-    counts (``DeviceFunction.prefetch_code_statement``)."""
+    counts (``DeviceFunction.prefetch_code_statement``). Whether the partition
+    calls a prefetch now."""
     if mma is None:
-        return
+        return False
+    moved = []
 
     def here(call: ast.Call) -> ast.stmt:
         # Imported here: importing prefetch_code installs its compiler hook.
         from ...runtime.triton.prefetch_code import prefetch_code_here
 
         rank = ast.unparse(call.args[0])
+        moved.append(call)
         return statement_from_string(prefetch_code_here(workers[mma][0], rank))
 
     body.body = _rewrite_prefetch_code(body.body, lambda call: None)
     partitions[mma].body = _rewrite_prefetch_code(partitions[mma].body, here)
+    return bool(moved)
 
 
 def _rewrite_prefetch_code(

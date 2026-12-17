@@ -126,3 +126,25 @@ def test_vector_width_on_a_jagged_feature_axis_stays_scalar(
         )
     assert "for vec_lane_1 in cutlass.range_constexpr(4):" in code
     assert "cute.arch.load(" not in code
+
+
+def test_jagged_mean_asserts_floating_point_values_before_its_launch() -> None:
+    # The kernel takes floating-point values only, as torch.mean does. int64
+    # values bind (int32 and int8 ones stop at the accumulator's dtype), and
+    # the host code checks the dtype ahead of the launch instead of storing
+    # truncated means.
+    with mock_cuda_unavailable():
+        args = (
+            torch.empty((731, 8), dtype=torch.int64, device=CPU_DEVICE),
+            torch.empty(18, dtype=torch.int64, device=CPU_DEVICE),
+            torch.empty(17, dtype=torch.int32, device=CPU_DEVICE),
+            8,
+        )
+        bound = cpu_bind(jagged_mean_kernel, args)
+        code = bound.to_code(helion.Config(block_sizes=[16, 8, 16]))
+    host = code[code.index("\ndef jagged_mean_kernel(") :]
+    check = (
+        "assert x_data.dtype in (torch.float16, torch.bfloat16, torch.float32,"
+        " torch.float64), 'jagged_mean_kernel needs floating-point values'"
+    )
+    assert host.index(check) < host.index("_launcher(_helion_jagged_mean_kernel")

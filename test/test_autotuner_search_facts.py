@@ -421,21 +421,28 @@ def test_triton_backends_probe_long_kernels_before_timing() -> None:
 
 
 @pytest.mark.cpu_only
-def test_only_the_cute_backend_resolves_short_kernels() -> None:
-    """Only the CuTe backend names a short-kernel bound: a search of it
-    whose initial population's best config reads under 64 us times every
-    later candidate from the trace and counts steps within those readings'
-    repeatability as ties; every other backend keeps the event timer and
-    the fixed step rule.  So does the CuTe flash search, whose terminal
-    refinement re-times members with wall-clock sweeps in the autotuning
-    process: the backend names no bound for it."""
+def test_the_cute_backend_and_rocm_triton_resolve_short_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CuTe backend names a short-kernel bound: a search of it whose
+    initial population's best config reads under 64 us times every later
+    candidate from the trace and counts steps within those readings'
+    repeatability as ties. So does the Triton backend on ROCm, whose search
+    reads batched graph replays in the benchmark worker instead (its CUDA
+    events read a floor of about 6.5 us); on an NVIDIA build it keeps the
+    event timer and the fixed step rule, as every other backend does. So
+    does the CuTe flash search, whose terminal refinement re-times members
+    with wall-clock sweeps in the autotuning process: the backend names no
+    bound for it."""
     plain = SimpleNamespace(cute_flash_search_enabled=False)
     flash = SimpleNamespace(cute_flash_search_enabled=True)
     assert Backend.autotune_short_kernel_below_us(SimpleNamespace(), plain) is None  # pyrefly: ignore[bad-argument-type]
-    assert (
-        TritonBackend.autotune_short_kernel_below_us
-        is Backend.autotune_short_kernel_below_us
-    )
+    triton_backend = TritonBackend.__new__(TritonBackend)
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert triton_backend.autotune_short_kernel_below_us(plain) is None  # pyrefly: ignore[bad-argument-type]
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    assert triton_backend.autotune_short_kernel_below_us(plain) == 64.0  # pyrefly: ignore[bad-argument-type]
+    monkeypatch.undo()
     pytest.importorskip("cutlass")
     from helion._compiler.cute.backend import CuteBackend
 

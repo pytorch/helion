@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import functools
 from functools import partial
+import itertools
 import math
 import operator
 import os
@@ -2652,11 +2653,14 @@ class TestMisc(RefEagerTestBase, TestCase):
             "fast_math": "use_fast_math",
         }
 
+        # The kernel's setting, whatever the process set for Inductor
+        # (TORCHINDUCTOR_USE_FAST_MATH).
         for settings_attr, inductor_attr in settings_to_inductor.items():
-            for enabled in (True, False):
+            for enabled, process_value in itertools.product((True, False), repeat=2):
                 mock_env = MagicMock()
                 setattr(mock_env.settings, settings_attr, enabled)
                 with (
+                    inductor_config.patch({inductor_attr: process_value}),
                     patch(
                         "helion._compiler.inductor_lowering.CompileEnvironment.current",
                         return_value=mock_env,
@@ -2665,7 +2669,8 @@ class TestMisc(RefEagerTestBase, TestCase):
                 ):
                     assert getattr(inductor_config, inductor_attr) == enabled, (
                         f"expected inductor {inductor_attr}={enabled} "
-                        f"when settings.{settings_attr}={enabled}"
+                        f"when settings.{settings_attr}={enabled} "
+                        f"and the process's is {process_value}"
                     )
 
     def test_inputs(self):
@@ -2910,7 +2915,6 @@ class TestMisc(RefEagerTestBase, TestCase):
         torch.testing.assert_close(kernel_returns_scalars(x, 10, 20), (20, 60))
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_tuple_literal_subscript(self):
         @helion.kernel
         def tuple_literal_index_kernel(inp_tuple) -> torch.Tensor:

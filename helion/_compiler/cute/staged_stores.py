@@ -24,9 +24,11 @@ when it proves, for the generated body:
 * Effects.  Every write of the kernel is a scalar ``(T.iterator +
   ...).store(value)`` statement into the one tensor argument ``T``, bare or
   alone under an ``if``, and every other call is one the relocation proofs
-  call pure or a load (``_is_proven_relocatable_call``), appends to a
-  trace-time list or is a dependent-launch marker: no atomic, barrier,
-  shared memory, packet store or early ``return``.  ``T`` is named nowhere
+  call pure or a load (``_is_proven_relocatable_call``), a packed call of
+  paired lanes where its name is the generated module's and it reads no
+  memory (``effect_free_call``), appends to a trace-time list or is a
+  dependent-launch marker: no atomic, barrier, shared memory, packet store
+  or early ``return``.  ``T`` is named nowhere
   but in those store addresses, and every other tensor argument the body
   names is proven not to overlap ``T``'s storage: no load can observe that
   the stores now land at the end of the CTA.
@@ -116,10 +118,14 @@ from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import statement_lists
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
+from .half_extremum_folds import HELPER as HALF_FOLD_HELPER
+from .half_extremum_folds import loaded_packets
 from .literal_offset_loads import _stride_reference
 from .packet_access import is_store_call
 from .packet_access import match_packet_access
 from .packet_access import vector_type_source
+from .pair_lane_math import PACKED_LANE_CALLS
+from .pair_lane_math import _kernel_forms
 from .scalar_integer import _INTEGER_CASTS
 
 if TYPE_CHECKING:
@@ -545,6 +551,13 @@ class _Interpreter:
         converted = _cast_argument(node)
         if converted is not None:
             return self.uniform(converted)
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            return self.uniform(node.args[0]) and self.uniform(node.args[1])
         return _index_axis(node, "cute.arch.block_idx") is not None
 
     # ------------------------------------------------------------ statements
@@ -776,6 +789,17 @@ class _Grid:
         converted = _cast_argument(node)
         if converted is not None:
             return self.eval(converted, symbol)
+        if (
+            isinstance(node, ast.Call)
+            and call_path_str(node.func) == "_cute_python_mod"
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            left = self.eval(node.args[0], symbol)
+            right = self.eval(node.args[1], symbol)
+            if left is None or right is None:
+                return None
+            return _floor_divide(left, right, ast.Mod())
         assert isinstance(node, ast.BinOp)
         left = self.eval(node.left, symbol)
         right = self.eval(node.right, symbol)
@@ -821,8 +845,78 @@ class _Plan:
     spread: _Spread | None
 
 
+def lane_pair_packets(
+    body: Sequence[ast.stmt], parameters: Collection[str]
+) -> frozenset[str] | None:
+    """What ``effect_free_call`` needs of the kernel ``body`` before it takes
+    a packed call of paired lanes, which it knows by name alone: None where
+    such a name need not be the generated module's, otherwise the names of
+    the body's loaded packets.
+
+    The names are the module's in a body the pairing takes
+    (``pair_lane_math._kernel_forms``): one that binds names by plain
+    assignments, loops and lambdas only, and in which neither a statement
+    nor one of the kernel's ``parameters`` binds a name that pass reads or
+    writes as the module's (``binds_module_name``: ``cute``, the pairs'
+    helpers, the packet loads).  The pairing makes that check ahead of its
+    own rewrite.  The two staging passes run apart from it, on the body the
+    passes between left, and the half fold makes no such check, so they
+    make it themselves: where ``_cute_exp_f32x2_parts`` is a local name for
+    ``cute.arch.lane_idx``, a call of it is no register arithmetic.  (The
+    pipeline's other condition on the pairing, a host function that has no
+    such name, needs no check here: for a kernel that fails it the pipeline
+    runs neither of the two passes, so no body holds a call of their
+    helpers.)  The packets are those of
+    ``half_extremum_folds.loaded_packets``, and none where one of them is a
+    parameter: a parameter holds the caller's value until the body binds
+    it, and so does every name bound from it meanwhile.  A lambda's
+    parameter is no packet either: it is whatever the lambda is called
+    with."""
+    statements = list(body)
+    known = frozenset(parameters)
+    if not _kernel_forms(statements, known):
+        return None
+    loaded = loaded_packets(statements)
+    if loaded & known:
+        return frozenset()
+    return loaded - {
+        node.arg
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.arg)
+    }
+
+
+def effect_free_call(call: ast.Call, packets: frozenset[str] | None) -> bool:
+    """Whether the effects proofs of this pass and of ``stage_cta_loads``
+    take ``call`` for a load or a value of its operands: a call the
+    relocation proofs call pure or a load, or a packed call that the lane
+    pairs of ``cute_pair_lane_math`` put in place of such code
+    (``pair_lane_math.PACKED_LANE_CALLS``).  The pairs run ahead of the two
+    passes and are on unless a config says otherwise, so a kernel whose
+    scalar lanes stage has to stage with paired ones.
+
+    ``packets`` is ``lane_pair_packets`` of the body that holds ``call``,
+    and no packed call is taken where it is None.  The half fold's helper is
+    taken only for a first argument among ``packets``, which is what the
+    fold gives it: the helper reads that argument lane by lane, and for a
+    tensor that is a load the proofs do not count among the kernel's reads
+    (they count the load that binds a packet)."""
+    name = call_path_str(call.func)
+    if packets is not None and name in PACKED_LANE_CALLS:
+        if name != HALF_FOLD_HELPER:
+            return True
+        if (
+            call.args
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id in packets
+        ):
+            return True
+    return _is_proven_relocatable_call(call, allow_load=True)
+
+
 def _store_sites(
-    body: Sequence[ast.stmt], tensors: Collection[str]
+    body: Sequence[ast.stmt], tensors: Collection[str], parameters: Collection[str]
 ) -> tuple[str, list[ast.Expr]]:
     """The tensor the kernel writes and its store statements (the effects
     proof of the module docstring), else ``_Decline``."""
@@ -872,6 +966,7 @@ def _store_sites(
         and not node.value.elts
     } - set(tensors)
     exempt = stores | loop_calls
+    packets = lane_pair_packets(body, parameters)
     for statement in body:
         for node in ast.walk(statement):
             if isinstance(node, ast.Call) and id(node) not in exempt:
@@ -886,9 +981,7 @@ def _store_sites(
                     continue
                 if call_path_str(node.func) in _PDL_CALLS:
                     continue
-                if is_store_call(node) or not _is_proven_relocatable_call(
-                    node, allow_load=True
-                ):
+                if is_store_call(node) or not effect_free_call(node, packets):
                     raise _Decline
             elif isinstance(node, ast.Name) and node.id == target:
                 if id(node) not in pointers:
@@ -1295,6 +1388,7 @@ def stage_cta_stores(
     body: list[ast.stmt],
     *,
     tensors: Mapping[str, torch.Tensor],
+    parameters: Collection[str],
     base_aligned: Callable[[torch.Tensor], bool],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
@@ -1310,7 +1404,8 @@ def stage_cta_stores(
     the module docstring hold; False, with ``body`` as it was, when one does
     not.
 
-    ``tensors`` are the kernel's tensor arguments by name, ``base_aligned``
+    ``tensors`` are the kernel's tensor arguments by name, ``parameters``
+    the names of all its parameters (``lane_pair_packets``), ``base_aligned``
     whether one's base pointer is proven a multiple of ``PACKET_BYTES``,
     ``thread_block_dims`` the proven launch shape and ``block_grid_dims`` the
     proven static block grid (each None when unproven), ``index_type`` and
@@ -1324,7 +1419,7 @@ def stage_cta_stores(
     if not grid_admitted(int(np.prod(block_grid_dims))):
         return False
     try:
-        tensor, sites = _store_sites(body, tensors)
+        tensor, sites = _store_sites(body, tensors, parameters)
         dtype = tensors[tensor].dtype
         if dtype not in _CUTE_VECTOR_UNROLL_CARRIER or not base_aligned(
             tensors[tensor]

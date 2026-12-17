@@ -249,6 +249,8 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         ``mma_dag_config_reason``: an int8 program whose seeds the mode cannot
         run (a partial K trip no operand pass masks) keeps the generic
         lowering as its default."""
+        from ...cute_mma_dag import MMA_DAG_EPILOGUE_ROW
+        from ...cute_mma_dag import MMA_DAG_LOOKAHEAD_OFF
         from ...cute_mma_dag import mma_dag_config_reason
 
         planner = MmaDagSeedPlanner(
@@ -258,11 +260,6 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         if not ranked:
             return False
         seed = ranked[0]
-        knobs: dict[str, str] = {}
-        if seed.epilogue is not None:
-            knobs["epilogue"] = seed.epilogue
-        if seed.lookahead is not None:
-            knobs["lookahead"] = seed.lookahead
         return (
             mma_dag_config_reason(
                 facts,
@@ -271,10 +268,17 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
                 seed.stages,
                 seed.mode,
                 derived=seed.derived,
+                epilogue=(
+                    seed.epilogue if seed.epilogue is not None else MMA_DAG_EPILOGUE_ROW
+                ),
+                lookahead=(
+                    seed.lookahead
+                    if seed.lookahead is not None
+                    else MMA_DAG_LOOKAHEAD_OFF
+                ),
                 aux=seed.aux,
                 persistent=bool(seed.persistent),
                 pass_warps=seed.pass_warps,
-                **knobs,
             )
             is None
         )

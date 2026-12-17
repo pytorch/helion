@@ -123,8 +123,10 @@ def _scale_view_supported(
         and tensor.shape[1] == n
         and (tensor.shape[0] == 1 or (tensor.shape[0] == m and tensor.stride(0) == 0))
         or broadcast_axis == 2
-        and tensor.shape == (m, n)
-        and tensor.stride(1) == 0
+        and (
+            (tensor.shape == (m, n) and tensor.stride(1) == 0)
+            or (tensor.shape == (m, 1) and tensor.stride(0) == 1)
+        )
     )
 
 
@@ -273,6 +275,13 @@ def _general_aux_leaf_supported(
             )
         )
     if axis == 2:
+        if leaf.colvec_row_reduce is not None:
+            return (
+                tensor.ndim == 2
+                and tensor.shape == (m, leaf.colvec_row_reduce[1])
+                and tensor.dtype == torch.float32
+                and tensor.stride(1) == 1
+            )
         return tensor.shape == (m,) or (
             tensor.ndim == 2
             and tensor.shape[0] == m

@@ -43,6 +43,8 @@ from .cute_mma_dag import Axis
 from .cute_mma_dag import Loop
 from .cute_mma_dag import MmaDagPlan
 from .cute_mma_dag import Operand
+from .cute_mma_dag import RowPart
+from .cute_mma_dag import RowTable
 from .cute_mma_dag import Subscript
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_pointwise
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
     from .cute_mma_dag import MmaDagProgram
+    from .cute_mma_dag import Step
 
 _RUNTIME = "_helion_mma_dag"
 # The tcgen05 runtime (mbarriers, bulk tensor copies) the warp mode's TMA
@@ -81,6 +84,18 @@ _IDENTIFIER = r"(?<![\w.])[A-Za-z_]\w*"
 # (``prefetch_level``): a pass over a tile with a decay per element has one
 # site per packet element, far more than the serial chain's few scalars.
 MMA_DAG_MAX_PREFETCH = 16
+# Elements of a scalar reduction one thread walks alone
+# (``define_scalar_reductions``): past them a warp's lanes share the sum.
+SCALAR_REDUCTION_WALK = 2
+# Bits of one term of such a sum, by the recipe's dtype (the sign included);
+# a recipe of another dtype keeps the walk.
+_SCALAR_TERM_BITS = {
+    torch.bool: 1,
+    torch.int8: 8,
+    torch.uint8: 9,
+    torch.int16: 16,
+    torch.int32: 32,
+}
 # Module roots an address expression may name (``cutlass.Int64(...)``).
 _MODULES = frozenset({"cutlass", "cute"})
 # Side-load dtypes loaded widened to fp32 (``ldg_*_as_f32``): the raw fp32
@@ -133,6 +148,67 @@ class _Layout:
             for an in range(self.atoms_n)
             for j in range(4)
         ]
+
+
+def lower_fx_scalar_node(
+    cg: GenerateAST,
+    node: Node,
+    input_env: dict[Node, object],
+    bind_tmp: Callable[[str], str],
+) -> tuple[ast.AST, list[ast.AST]]:
+    """Lower one FX pointwise/aten node (including fused GELU) to a scalar CuTe
+    AST expression plus any setup statements via Helion's standard
+    ``PointwiseLowering`` / ``AtenLowering`` (respecting ``fast_math`` and exact
+    division/rounding)."""
+    from torch._inductor.virtualized import V
+
+    from ...language._gelu_tanh_approx import _gelu_erf
+    from ...language._gelu_tanh_approx import _gelu_tanh_approx
+    from ..ast_extension import expr_from_string
+    from ..aten_lowering import AtenLowering
+    from ..inductor_lowering import PointwiseLowering
+    from .gelu_tanh_approx import gelu_erf_cute_template
+    from .gelu_tanh_approx import gelu_tanh_cute_template
+    from .scalar_lowering import scalar_lowering_context
+
+    if node.target in (_gelu_tanh_approx, _gelu_erf):
+        arg0 = cast("Node", node.args[0])
+        arg_expr = ast.unparse(cast("ast.AST", input_env[arg0]))
+        arg_val = arg0.meta.get("val")
+        half_dtype = (
+            arg_val.dtype
+            if isinstance(arg_val, torch.Tensor)
+            and arg_val.dtype in (torch.float16, torch.bfloat16)
+            else None
+        )
+        inner_name = bind_tmp(f"cutlass.Float32({arg_expr})")
+        template = (
+            gelu_tanh_cute_template()
+            if node.target is _gelu_tanh_approx
+            else gelu_erf_cute_template()
+        )
+        out_expr = f"cutlass.Float32({template.format(inner=inner_name)})"
+        if half_dtype is torch.bfloat16:
+            out_expr = f"cutlass.BFloat16({out_expr})"
+        elif half_dtype is torch.float16:
+            out_expr = f"cutlass.Float16({out_expr})"
+        return expr_from_string(out_expr), []
+
+    lowering = node.meta.get("lowering")
+    ctx = scalar_lowering_context(cg, input_env)
+    statements: list[ast.AST] = []
+    with cg.set_statements(statements), V.set_current_node(node):
+        if isinstance(lowering, PointwiseLowering):
+            result = lowering.codegen_from_input_asts(
+                ctx, node, lowering.input_asts(ctx, node)
+            )
+        elif isinstance(lowering, AtenLowering):
+            result = lowering.codegen(ctx, node)
+        else:
+            raise _decline(f"{node.name} is not a pointwise value")
+    if not isinstance(result, ast.AST):
+        raise _decline(f"invalid pointwise result for {node.name}")
+    return result, statements
 
 
 class _Evaluator:
@@ -221,6 +297,15 @@ class _Evaluator:
             return self.evaluate(cast("Node", node.args[0]), coords)
         if node in self.program.aliases:
             return self.evaluate(self.program.aliases[node], coords)
+        if node in self.program.scalar_reductions:
+            # (Summed once at CTA entry, ``define_scalar_reductions``.)
+            return em.scalar_vars[node]
+        if node in self.program.repeats:
+            # ``x.repeat_interleave(G)``: element ``r`` is ``x[r // G]``.
+            source, repeat = self.program.repeats[node]
+            return self.evaluate(source, (f"(({coords[0]}) // {repeat})",))
+        if node in self.program.reduction_loads:
+            return em.reduction_load(node, coords)
         if self.skip_round is not None and node is self.skip_round:
             # The rounding of this convert belongs to the consumer's pack:
             # its input's fp32 value, memoized under the ordinary keys.
@@ -848,15 +933,10 @@ class _Evaluator:
     ) -> tuple[ast.AST, list[ast.AST]]:
         """Inductor's lowering of *node* at *coords*: the result expression and
         the statements it needs, not yet emitted."""
-        from torch._inductor.virtualized import V
         from torch.fx.node import map_arg
 
         from ..ast_extension import expr_from_string
-        from ..aten_lowering import AtenLowering
-        from ..inductor_lowering import PointwiseLowering
-        from .scalar_lowering import scalar_lowering_context
 
-        lowering = node.meta.get("lowering")
         em = self.emitter
         shape = _shape(node)
         env: dict[Node, object] = {}
@@ -869,20 +949,9 @@ class _Evaluator:
             return value
 
         map_arg((node.args, {**node.kwargs, "_extra_deps": None}), visit)
-        ctx = scalar_lowering_context(em.cg, env)
-        statements: list[ast.AST] = []
-        with em.cg.set_statements(statements), V.set_current_node(node):
-            if isinstance(lowering, PointwiseLowering):
-                result = lowering.codegen_from_input_asts(
-                    ctx, node, lowering.input_asts(ctx, node)
-                )
-            elif isinstance(lowering, AtenLowering):
-                result = lowering.codegen(ctx, node)
-            else:
-                raise _decline(f"{node.name} is not a pointwise value")
-        if not isinstance(result, ast.AST):
-            raise _decline(f"invalid pointwise result for {node.name}")
-        return result, statements
+        return lower_fx_scalar_node(
+            em.cg, node, env, bind_tmp=lambda expr: em.bind("md_gelu", expr)
+        )
 
     def _emit_lowered(self, result: ast.AST, statements: list[ast.AST]) -> str:
         em = self.emitter
@@ -1771,12 +1840,26 @@ class MmaDagEmitterBase:
         for symbol in expr.free_symbols:
             symbol = cast("sympy.Symbol", symbol)
             if symbol in self.program.index_values:
-                value = _IndexEvaluator(self, values).expression(
-                    self.program.index_values[symbol]
-                )
+                node = self.program.index_values[symbol]
+                # (A scalar reduction, or an invariant recipe bound with the
+                # bases: its register.)
+                value = self.scalar_vars.get(node) or _IndexEvaluator(
+                    self, values
+                ).expression(node)
                 replacements[symbol] = sympy.Symbol(f"({value})", integer=True)
             elif symbol in self.program.index_loads:
                 access = self.program.index_loads[symbol]
+                register = self.scalar_vars.get(access.node)
+                if (
+                    register is not None
+                    and access.dtype == torch.int32
+                    and not access.loops
+                ):
+                    # The CTA read this lookup with its scalars: its
+                    # register (a predicate that loads its limit again
+                    # holds the page-id read behind it for a second load).
+                    replacements[symbol] = sympy.Symbol(register, integer=True)
+                    continue
                 address = self.iteration_base_expr(access, values)
                 suffix = "s32" if access.dtype == torch.int32 else "s64"
                 replacements[symbol] = sympy.Symbol(
@@ -1846,6 +1929,233 @@ class MmaDagEmitterBase:
             # Out-of-range window values beyond Int32 are not guarded here.
             load = f"cutlass.Int32({_RUNTIME}.ldg_s64({base}))"
         self.scalar_vars[access.node] = self.bind("md_scalar", load)
+
+    def reduction_load(self, node: Node, coords: Coords) -> str:
+        """Element ``coords[0]`` of a one-dim load a scalar reduction's
+        recipe reads (``MmaDagProgram.reduction_loads``): zero where the
+        load's mask is false."""
+        from .fx_matcher import _host_tensor_ref
+
+        ref = _host_tensor_ref(node.args[0])
+        assert ref is not None
+        name = self.df.tensor_arg(ref.fake, prefer_name=ref.name).name
+        self.df.placeholder_args.add(name)
+        dtype = ref.fake.dtype
+        address = (
+            f"{name}.iterator.toint() + cutlass.Int64({coords[0]}) * {dtype.itemsize}"
+        )
+        mask = self.program.reduction_loads[node]
+        if mask is None:
+            suffix = "s32" if dtype == torch.int32 else "s64"
+            return self.bind("md_v", f"{_RUNTIME}.ldg_{suffix}({address})")
+        if dtype != torch.int32:
+            raise _decline("a masked recipe load reads int32 elements")
+        pred = self.bind("md_ok", self.pred_int(self.evaluator.evaluate(mask, coords)))
+        return self.bind("md_v", self.scalar_load(address, dtype, pred))
+
+    def define_scalar_reductions(self) -> None:
+        """The uniform scalars that sum a one-dim recipe
+        (``MmaDagProgram.scalar_reductions``), ahead of the bases that index
+        with the sum.
+
+        A warp shares the elements: lane ``l`` adds up the elements ``32 *
+        round + l`` of ``ceil(extent / 32)`` rounds, and butterfly shuffles
+        add the lanes' partial sums once, 16 bits at a time (32 such limbs
+        cannot overflow a register, and the top one carries the sign), so
+        every thread holds the exact total.  A thread walking the elements
+        alone waits out one global load an element -- the rank of a query
+        block among the per-sequence block starts of a paged-attention
+        batch, per CTA: at 1024 one-tile sequences 3.09 ms a launch against
+        0.37 for Triton's vector sum (B200).  The limbs' sums are marked
+        warp-uniform: the compiler cannot see through the shuffles that the
+        loop bounds and predicates computed from the total are the same in
+        every lane, and would render every branch on them divergent."""
+        for node, extent in self.program.scalar_reductions.items():
+            if node in self.scalar_vars:
+                continue
+            dtype = self.env.backend.dtype_str(node.meta["val"].dtype)
+            index = self.df.new_var("md_e")
+            recipe = cast("Node", node.args[0])
+            bits = _SCALAR_TERM_BITS.get(recipe.meta["val"].dtype)
+            if extent <= SCALAR_REDUCTION_WALK or bits is None:
+                total = self.df.new_var("md_sum")
+                self.emit(f"{total} = {dtype}(0)")
+                with self.nest(f"for {index} in cutlass.range({extent}):"):
+                    self.evaluator.push()
+                    term = self.evaluator.evaluate(recipe, (index,))
+                    self.evaluator.pop()
+                    self.emit(f"{total} = {total} + {dtype}({term})")
+                self.scalar_vars[node] = total
+                continue
+            rounds = -(-extent // 32)
+            partial = self.bind("md_ep", "cutlass.Int64(0)")
+            turn = self.df.new_var("md_er")
+            with self.nest(f"for {turn} in cutlass.range({rounds}):"):
+                self.emit(f"{index} = {turn} * 32 + md_lane")
+                inside = None
+                if extent % 32:
+                    # The lanes past the last element evaluate it again (its
+                    # loads stay inside the recipe's tensors) and add zero.
+                    inside = self.bind("md_ein", f"{index} < {extent}")
+                    self.emit(
+                        f"{index} = {index} if {inside} else cutlass.Int32({extent - 1})"
+                    )
+                self.evaluator.push()
+                term = self.evaluator.evaluate(recipe, (index,))
+                self.evaluator.pop()
+                value = f"cutlass.Int64({term})"
+                if inside is not None:
+                    value = f"({value} if {inside} else cutlass.Int64(0))"
+                self.emit(f"{partial} = {partial} + {value}")
+            # A lane's partial sum has ``bits`` bits for a term and those
+            # of the round count; the last limb is the signed rest.
+            limbs = -(-(bits + rounds.bit_length()) // 16)
+            terms = []
+            for limb in range(limbs):
+                shifted = f"({partial} >> cutlass.Int64({16 * limb}))"
+                if limb < limbs - 1:
+                    shifted = f"({shifted} & cutlass.Int64(65535))"
+                part = self.bind("md_el", f"cutlass.Int32({shifted})")
+                for offset in (16, 8, 4, 2, 1):
+                    self.emit(
+                        f"{part} = {part} + cutlass.Int32("
+                        f"cute.arch.shuffle_sync_bfly({part}, offset={offset}))"
+                    )
+                self.emit(f"{part} = cute.arch.make_warp_uniform({part})")
+                terms.append(
+                    f"cutlass.Int64({part}) * cutlass.Int64({1 << (16 * limb)})"
+                    if limb
+                    else f"cutlass.Int64({part})"
+                )
+            self.scalar_vars[node] = self.bind(
+                "md_sum", f"{dtype}({' + '.join(terms)})"
+            )
+
+    def row_index(self, part: RowPart, row: str, values: dict[int, str]) -> str:
+        """The index tile row ``row`` reads along folded dim ``part``, or
+        for a table part the table slot holding it."""
+        index = f"({row})" if part.divisor == 1 else f"(({row}) // {part.divisor})"
+        if part.wraps:
+            index = f"({index} % {part.extent})"
+        terms = [index]
+        if part.base != 0:
+            terms.insert(0, self.uniform(part.base, values))
+        if part.lead is not None:
+            terms.insert(0, self.axis_base(part.lead))
+        return " + ".join(terms)
+
+    def table_slot(self, table: RowTable, index: str) -> str:
+        """The address of the slot of ``table`` that folded rows read at
+        ``index``.  A table of one element is read at that element whatever
+        the index: an unmasked index tensor into a dim of one element reads
+        the dim's only element in reference mode and in the other lowerings
+        (Triton's offset has no term for such a dim; the fragments'
+        ``_unmasked_singleton_vector``), and a slot past it would lie
+        outside the table."""
+        name = self.df.tensor_arg(table.fake, prefer_name=table.name).name
+        self.df.placeholder_args.add(name)
+        if self.env.known_equal(table.fake.size(0), 1):
+            return f"{name}.iterator.toint()"
+        return (
+            f"{name}.iterator.toint() + cutlass.Int64({index}) * {table.dtype.itemsize}"
+        )
+
+    def row_part_index(
+        self,
+        part: RowPart,
+        digit: int,
+        values: dict[int, str],
+        pred: str | None = None,
+    ) -> str:
+        """The tensor index of folded dim ``part`` at its tile-local index
+        ``digit`` (``row_index`` of a row with that digit): for a table
+        part, the index its table holds there (a page id) -- read only
+        where the Int32 predicate ``pred`` (some row with that digit lies
+        below the access's limits) is nonzero, zero otherwise, so no slot
+        past the table's is read for rows nothing keeps."""
+        terms = [str(digit)] if digit else []
+        if part.base != 0:
+            terms.insert(0, self.uniform(part.base, values))
+        if part.lead is not None:
+            terms.insert(0, self.axis_base(part.lead))
+        index = " + ".join(terms) or "0"
+        if part.table is None:
+            return index
+        table = part.table
+        slot = self.table_slot(table, index)
+        if pred is not None:
+            # (The matcher keeps a table read under a row limit to int32.)
+            assert table.dtype == torch.int32
+            return f"{_RUNTIME}.ldg_s32_pred({slot}, {pred})"
+        suffix = "s32" if table.dtype == torch.int32 else "s64"
+        return f"{_RUNTIME}.ldg_{suffix}({slot})"
+
+    def row_offset(
+        self,
+        access: Access,
+        row: str,
+        values: dict[int, str] | None = None,
+        pred: str | None = None,
+    ) -> str:
+        """Byte offset of tile row ``row`` of a row-mapped access past its
+        base at the loop values ``values`` (the current ones when omitted):
+        each folded dim's index times its stride, a table part's index read
+        from its table (under ``pred`` where the row may not exist, so no
+        slot past the source's is read).  A dim of one element takes no
+        index."""
+        row_map = access.row_map
+        assert row_map is not None
+        if values is None:
+            values = self.values
+        es = access.dtype.itemsize
+        terms = []
+        for part in row_map.parts:
+            if self.env.known_equal(access.fake.size(part.position), 1):
+                # A dim of one element is read at that element whatever the
+                # index, as a table of one element is (``table_slot``): the
+                # part adds nothing to the address, and no slot of its
+                # table is read.  (The table stays an argument, which the
+                # launch's alias guard names.)
+                if part.table is not None:
+                    table = part.table
+                    name = self.df.tensor_arg(table.fake, prefer_name=table.name).name
+                    self.df.placeholder_args.add(name)
+                continue
+            index = self.row_index(part, row, values)
+            if part.table is not None:
+                table = part.table
+                slot = self.table_slot(table, index)
+                if table.dtype == torch.int32:
+                    index = self.scalar_load(slot, table.dtype, pred, readonly=True)
+                elif pred is None:
+                    index = f"{_RUNTIME}.ldg_s64({slot})"
+                else:
+                    # (Not a row limit: the matcher keeps a table read
+                    # under one to int32.  A row the fragment pads.)
+                    raise _decline(
+                        "a table slot read under a row predicate holds int32 indices"
+                    )
+            terms.append(f"cutlass.Int64({index}) * {part.stride * es}")
+        return " + ".join(terms) or "0"
+
+    def row_limits_guard(
+        self, access: Access, row: str, values: dict[int, str] | None = None
+    ) -> str | None:
+        """The DSL Boolean saying tile row ``row`` of a row-mapped access
+        lies below its limits (None: it has none)."""
+        row_map = access.row_map
+        assert row_map is not None
+        if values is None:
+            values = self.values
+        terms = []
+        for limit in row_map.limits:
+            index = (
+                f"({row})" if limit.divisor == 1 else f"(({row}) // {limit.divisor})"
+            )
+            if limit.base != 0:
+                index = f"{self.uniform(limit.base, values)} + {index}"
+            terms.append(f"({index} < {self.uniform(limit.limit, values)})")
+        return " and ".join(terms) if terms else None
 
     def window_guard(self, access: Access, position: int, coord: str) -> str | None:
         """The DSL Boolean saying tile-local ``coord`` of value dim
@@ -1958,6 +2268,10 @@ class MmaDagEmitterBase:
             terms.append(
                 cast("str", self.window_guard(access, position, coords[position]))
             )
+        if access.row_map is not None:
+            guard = self.row_limits_guard(access, coords[access.tile_positions[0]])
+            if guard is not None:
+                terms.append(guard)
         return " and ".join(terms) if terms else None
 
     def axis_of_dim(self, node: Node, position: int) -> Axis | None:
@@ -1966,7 +2280,22 @@ class MmaDagEmitterBase:
         size = _shape(node)[position]
         block_id = self.env.resolve_block_id(size)
         if block_id is None:
-            return None
+            # A multiple of a block size the config sets
+            # (``Axis.configured``), or a size the kernel specialized.
+            extent = self.plan.static_extent(size)
+            return next(
+                (
+                    axis
+                    for axis in self.program.axes
+                    if axis.kind == AXIS_RDIM
+                    and axis.extent == extent
+                    and (
+                        axis.configured is not None
+                        or not isinstance(size, torch.SymInt)
+                    )
+                ),
+                None,
+            )
         block_id = self.env.canonical_block_id(block_id)
         return next(
             (axis for axis in self.program.axes if axis.block_id == block_id), None
@@ -2023,13 +2352,34 @@ class MmaDagEmitterBase:
             if dependency is not None:
                 visit(dependency)
             value = self.program.index_values.get(symbol)
-            if value is not None:
+            if value is not None and value not in self.program.scalar_reductions:
                 for node in _node_inputs(value):
                     node = self.program.resolve(node)
                     for child in self.program.index_exprs[node].free_symbols:
                         assert isinstance(child, sympy.Symbol)
                         visit_index(child)
 
+        # The block sizes the program reads by name (a stepped loop's step,
+        # the multiples the configured rdims are sized by): their constants.
+        named: list[int] = []
+        for loop in self.program.loops:
+            if loop.step is not None:
+                for symbol in loop.step.free_symbols:
+                    block_id = self.env.get_block_id(symbol)
+                    if block_id is not None:
+                        named.append(block_id)
+        for axis in self.program.axes:
+            if axis.configured is not None:
+                named.append(axis.configured[0])
+        for block_id in dict.fromkeys(named):
+            # (The loop that would define it is the owner's: no tile
+            # strategy renders its constant.)
+            name = self.df.block_size_var(block_id)
+            if name is not None:
+                self.df.constexpr_arg_with_host_def(
+                    name, self.env.block_sizes[block_id].from_config(self.df.config)
+                )
+        self.define_scalar_reductions()
         for access in sorted(
             self.program.accesses, key=lambda access: access.node not in scalar_nodes
         ):
@@ -2093,6 +2443,87 @@ class MmaDagEmitterBase:
                     self.scalar_vars[value] = self.bind(
                         "md_bound", f"{dtype}({result})"
                     )
+        for node in self.program.index_values.values():
+            # The invariant index recipes the row maps and bases read: one
+            # register each instead of the recipe inlined at every use.
+            if node in self.scalar_vars or self.program.index_value_loops.get(node):
+                # (A value reading a lookup declared in a loop is rendered
+                # per use, inside that loop.)
+                continue
+            try:
+                recipe = _IndexEvaluator(self, {}).expression(node)
+            except KeyError:
+                # (A recipe reading a loop index is rendered per use.)
+                continue
+            self.scalar_vars[node] = self.bind("md_iv", recipe)
+        for loop in self.program.loops:
+            if loop.step is None:
+                continue
+            # A tile loop over a runtime range: its trips from zero (one
+            # count for the CTA, which the compiler cannot tell from the
+            # loads behind the bounds: marked, so that the loop and the
+            # tests against the count stay uniform branches).
+            # An empty range is no trip however far its end lies below its
+            # begin, and the count is narrowed only where it fits: the
+            # loop's index and the coordinates behind it are Int32, so a
+            # range of 2**31 tiles or more has no count (-1), and the
+            # kernel stops where the loop is to run (``emit_trip_guards``).
+            # The count is the quotient plus one for a remainder: no sum
+            # that could pass Int64.
+            begin, end = self.bound(loop.begin), self.bound(loop.end)
+            step = self.df.sympy_expr(loop.step)
+            span = self.bind("md_tc", f"cutlass.Int64({end}) - cutlass.Int64({begin})")
+            # (A difference that wrapped -- a range past 2**63 -- is not
+            # positive behind a begin below its end: no count either.)
+            whole = f"{span} % {step} == cutlass.Int64(0)"
+            if loop.whole_trips:
+                # The matcher proved the range whole and left the loop's
+                # tiles without a tile mask (``Loop.whole_trips``): a range
+                # that is not has no count.
+                rounded = f"{span} // {step} if {whole} else cutlass.Int64(-1)"
+            else:
+                rounded = (
+                    f"{span} // {step} + (cutlass.Int64(0) if {whole} "
+                    "else cutlass.Int64(1))"
+                )
+            count = self.bind(
+                "md_tc",
+                f"(({rounded}) if {span} > cutlass.Int64(0) else cutlass.Int64(-1)) "
+                f"if cutlass.Int64({end}) > cutlass.Int64({begin}) "
+                "else cutlass.Int64(0)",
+            )
+            trips = self.trip_var(loop)
+            self.emit(
+                f"{trips} = cute.arch.make_warp_uniform(cutlass.Int32("
+                f"{count} if {count} <= cutlass.Int64({2**31 - 1}) "
+                "else cutlass.Int64(-1)))"
+            )
+
+    def emit_trip_guards(self, steps: Sequence[Step]) -> None:
+        """Stop the kernel where a tile loop over a runtime range among
+        ``steps`` -- the steps of a region that is about to run -- has no
+        trip count: its range holds more tiles than its Int32 index counts,
+        like a nested range of the ordinary lowering whose bounds do not
+        fit (``int32_range_guard``), or it is not the whole number of tiles
+        the matcher proved it to be (``Loop.whole_trips``: the proof takes
+        the kernel's integers exactly, and an input whose arithmetic
+        overflows can break it).
+
+        The counts are computed with the CTA's scalars, ahead of the root
+        guard; the stop comes with the region, behind the guard and inside
+        the enclosing loops.  A CTA that does not reach a loop computed its
+        bounds from values the kernel does not use there (a padding query
+        block of ``examples/paged_attention.py``)."""
+        for step in steps:
+            if not isinstance(step, Loop) or step.step is None:
+                continue
+            with self.nest(f"if {self.trip_var(step)} < 0:"):
+                self.emit(
+                    self.env.backend.device_error_stmt(
+                        "a tile loop over a runtime range has at most 2**31 - 1 "
+                        "trips, whole ones where its range was proved whole"
+                    )
+                )
 
     def iteration_base(self, access: Access, values: dict[int, str] | str) -> str:
         """The access base for the iterations whose loop indices are
@@ -2133,6 +2564,13 @@ class MmaDagEmitterBase:
         term spelled out (no lane base bound)."""
         terms = [base]
         es = access.dtype.itemsize
+        if access.row_map is not None:
+            # The folded rows, then the contiguous columns.
+            rows, cols = access.tile_positions
+            terms.append(self.row_offset(access, coords[rows]))
+            if coords[cols] != "0":
+                terms.append(f"cutlass.Int64({coords[cols]}) * {es}")
+            return " + ".join(terms)
         for position, axis in enumerate(access.dims):
             if axis.kind == AXIS_LEAD:
                 continue
@@ -2444,7 +2882,7 @@ class MmaDagEmitterBase:
         that does not fold addresses spells every term out.)"""
         base = self.iter_vars[access.node]
         es = access.dtype.itemsize
-        if access.grouped:
+        if access.grouped or access.row_map is not None:
             return self.plain_address(access, base, coords)
         if not self.fold_addresses:
             terms = [base]
@@ -2603,11 +3041,25 @@ class MmaDagEmitterBase:
         am, an, j = evaluator.reg
         # Warp grids are interned per fragment shape (``self.layouts``), so
         # identity here is shape equality: every fragment of the vector's
-        # family shape shares the one ``_Layout`` object.
-        if (
-            self.vec_layouts[vslot] is self.slot_layouts[frag_slot]
-            and (vec.orient == "rows") == along_rows
-        ):
+        # family shape shares the one ``_Layout`` object.  A fragment of
+        # another shape whose warp grid gives every lane the same rows (a
+        # row vector) or columns (a column vector) holds its elements where
+        # the vector's registers are as well: the softmax row scale of an
+        # ``[M, N]`` score fragment read beside the ``[M, D]`` accumulator,
+        # both split over the warps along ``M`` alone, needs no relayout
+        # (two CTA barriers an iteration).
+        vec_layout = self.vec_layouts[vslot]
+        frag_layout = self.slot_layouts[frag_slot]
+        same_lanes = vec_layout is frag_layout or (
+            vec_layout is not None
+            and (vec_layout.wm, vec_layout.wn) == (frag_layout.wm, frag_layout.wn)
+            and (
+                vec_layout.wtm == frag_layout.wtm
+                if along_rows
+                else vec_layout.wtn == frag_layout.wtn
+            )
+        )
+        if same_lanes and (vec.orient == "rows") == along_rows:
             if along_rows:
                 return self.vreg(vslot, am, j // 2)
             return self.vreg(vslot, an, j & 1)
@@ -2657,7 +3109,8 @@ class MmaDagEmitterBase:
         """Whether a grid loop retains an Int64 tensor endpoint."""
         if loop is None:
             loop = self.program.loops[0]
-        if loop.axes:
+        if loop.axes or loop.step is not None:
+            # (A stepped loop counts its trips from zero in Int32.)
             return False
         for value in (loop.begin, loop.end):
             if isinstance(value, torch.fx.Node):
@@ -2682,6 +3135,8 @@ class MmaDagEmitterBase:
         loop when omitted)."""
         if loop is None:
             loop = self.program.loops[0]
+        if loop.step is not None:
+            return "0", self.trip_var(loop), None
         if not loop.axes:
             return self.bound(loop.begin), self.bound(loop.end), loop.static_trip
         if loop.tile_end is not None:
@@ -2922,9 +3377,22 @@ def _scalar_nodes(
         seen.add(node)
         if node.target is _tracing_ops._get_symnode:
             return
+        if isinstance(node.meta.get("val"), torch.SymInt) and node not in cast(
+            "dict[Node, None]",
+            program.uniform_values,  # pyrefly: ignore[missing-attribute]
+        ):
+            # A size computed from block sizes (``pages * page_size``, the
+            # extent of an ``hl.arange`` or a view): a shape, not a value.
+            return
+        if node in cast("dict[Node, object]", program.repeats):  # pyrefly: ignore[missing-attribute]
+            # (``x.repeat_interleave(G)`` reads ``x``; its views' shapes are
+            # no values.)
+            visit(cast("tuple[Node, int]", program.repeats[node])[0])  # pyrefly: ignore[missing-attribute]
+            return
         if (
             node.target is not memory_ops.load
             and node.target is not torch.ops.aten.full.default
+            and node.target is not torch.ops.prims.iota.default
             and _tile_index_position(node) is None
         ):
             # A ``tile.index`` value and a constant fill are leaves (their

@@ -261,15 +261,13 @@ def signed_byte_site(state: CodegenState) -> SignedByteSite:
     )
 
 
-def _lane_context(
-    context: LaneLoopContext, index_exprs: list[str]
-) -> tuple[list[ast.AST], ast.For, int]:
-    """The lane body, V-loop and lane-axis position of an admitted packet."""
+def _lane_context(context: LaneLoopContext) -> tuple[list[ast.AST], ast.For]:
+    """The lane body and V-loop of an admitted packet."""
     lane_body = context.lane_body
     vloop = context.vloop
     assert lane_body is not None
     assert vloop is not None
-    return lane_body, vloop, context.lane_axis(index_exprs)
+    return lane_body, vloop
 
 
 def record_signed_byte_packet(
@@ -282,8 +280,16 @@ def record_signed_byte_packet(
     definition: ast.stmt | None,
     mask: str | None,
     site: SignedByteSite | None = None,
+    *,
+    lane_pos: int,
 ) -> None:
-    """Retain only the already admitted load, in this codegen invocation."""
+    """Retain only the already admitted load, in this codegen invocation.
+
+    ``lane_pos`` is the ``index_exprs`` position of the load's own lane
+    coordinate, as its admission found it.  A grid emits the hoist once its
+    root body is wrapped, when ``LaneLoopContext.lane_axis_pos`` holds the
+    position of whichever access was admitted last.
+    """
     node = state.fx_node
     if site is None:
         site = signed_byte_site(state)
@@ -296,7 +302,7 @@ def record_signed_byte_packet(
         or not site.grid_only
     ):
         return
-    lane_body, vloop, lane_pos = _lane_context(context, index_exprs)
+    lane_body, vloop = _lane_context(context)
     records = state.device_function.cute_state.signed_byte_packets
     if definition is None:
         # Cache reuse retains the original definition object; never recognize
@@ -395,8 +401,14 @@ def packed_store_value(
     index_exprs: list[str],
     mask: str | None,
     site: SignedByteSite | None = None,
+    *,
+    lane_pos: int,
 ) -> PackedStoreValue | None:
-    """Use the packet only at the original vector flush, with identical lanes."""
+    """Use the packet only at the original vector flush, with identical lanes.
+
+    ``lane_pos`` is the ``index_exprs`` position of the store's own lane
+    coordinate (``record_signed_byte_packet``).
+    """
     node = state.fx_node
     if site is None:
         site = signed_byte_site(state)
@@ -414,7 +426,7 @@ def packed_store_value(
         is None
     ):
         return None
-    lane_body, vloop, lane_pos = _lane_context(context, index_exprs)
+    lane_body, vloop = _lane_context(context)
     if (
         packet.env is not state.env
         or packet.context is not context

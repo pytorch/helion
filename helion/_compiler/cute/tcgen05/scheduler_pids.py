@@ -75,6 +75,7 @@ from .knobs import CLUSTER_N_KEY
 from .knobs import clamp_cluster_extent
 from .knobs import clamp_cluster_m_extent
 from .knobs import parsed_int_knob
+from .operand_prologue import prologue_register_budget
 from .scheduler_family import SchedulerFamily
 from .scheduler_family import select_scheduler_family
 
@@ -325,9 +326,10 @@ def _build_sched_pipeline_consumer_wait_block(
     valid_slot_index: int = _TCGEN05_WORK_TILE_MAILBOX_VALID,
     work_tile_stage_index: str | None = None,
     snapshot: _SchedMailboxSnapshot | None = None,
+    fence_async_shared: bool = True,
 ) -> list[ast.stmt]:
     """Emit the consumer-side wait block for the ``ROLE_LOCAL_WITH_SCHEDULER``
-    sched_pipeline: ``consumer_wait`` → ``fence_view_async_shared``
+    sched_pipeline: ``consumer_wait`` → optional ``fence_view_async_shared``
     → ``sync_warp`` → read the work-tile valid flag.
 
     Shared between ``_build_role_local_while_with_scheduler`` (the
@@ -340,10 +342,14 @@ def _build_sched_pipeline_consumer_wait_block(
 
     ``mbarrier.wait`` PTX stalls the issuing thread until the phase
     flips, so all 32 threads in the warp can call ``consumer_wait``
-    safely (no lane-0 gate needed). The async-shared fence
-    serializes the scheduler-warp's SMEM writes against the
-    consumer's proxy view of SMEM, and ``sync_warp`` keeps the warp
-    lanes consistent before they read the valid flag from SMEM.
+    safely (no lane-0 gate needed). When ``fence_async_shared=True`` (the
+    default for non-mailbox CLC families), the async-shared fence serializes
+    async-proxy writes against the consumer's generic view of SMEM; when
+    ``fence_async_shared=False`` (``GROUPED_MAILBOX`` CLC, whose scheduler
+    warp decodes ``clc_response`` behind its own async-shared fence and
+    publishes ``work_tile_smem`` via generic stores), consumers rely on the
+    pipeline's mbarrier handoff alone. ``sync_warp`` keeps the warp lanes
+    consistent before they read the valid flag from SMEM.
 
     Each call returns *fresh* AST nodes — caller-supplied factory
     pattern (insertion-point-specific copies of the same shape)
@@ -372,6 +378,11 @@ def _build_sched_pipeline_consumer_wait_block(
             f"{work_tile_stage_index}]"
         )
     )
+    async_fence = (
+        [statement_from_string("cute.arch.fence_view_async_shared()")]
+        if fence_async_shared
+        else []
+    )
     if wait_mode == TCGEN05_SCHED_CONSUMER_WAIT_MODE_WARP_LEADER:
         assert snapshot is not None
         return [
@@ -386,8 +397,12 @@ def _build_sched_pipeline_consumer_wait_block(
                 orelse=[],
             ),
             statement_from_string("cute.arch.sync_warp()"),
-            statement_from_string("cute.arch.fence_view_async_shared()"),
-            statement_from_string("cute.arch.sync_warp()"),
+            *async_fence,
+            *(
+                [statement_from_string("cute.arch.sync_warp()")]
+                if fence_async_shared
+                else []
+            ),
             *snapshot.read_block(
                 work_tile_smem, valid_var, valid_slot_index, work_tile_stage_index
             ),
@@ -397,7 +412,7 @@ def _build_sched_pipeline_consumer_wait_block(
             statement_from_string(
                 f"{sched_pipeline}.consumer_wait({sched_consumer_state})"
             ),
-            statement_from_string("cute.arch.fence_view_async_shared()"),
+            *async_fence,
             statement_from_string("cute.arch.sync_warp()"),
             *snapshot.read_block(
                 work_tile_smem, valid_var, valid_slot_index, work_tile_stage_index
@@ -407,7 +422,7 @@ def _build_sched_pipeline_consumer_wait_block(
         statement_from_string(
             f"{sched_pipeline}.consumer_wait({sched_consumer_state})"
         ),
-        statement_from_string("cute.arch.fence_view_async_shared()"),
+        *async_fence,
         statement_from_string("cute.arch.sync_warp()"),
         statement_from_string(f"{valid_var} = {valid_slot} != cutlass.Int32(0)"),
     ]
@@ -459,8 +474,20 @@ class SchedConsumerHandshake:
     valid_slot_index: int = _TCGEN05_WORK_TILE_MAILBOX_VALID
     work_tile_stage_index: str | None = None
     snapshot: _SchedMailboxSnapshot | None = None
+    fence_async_shared: bool = True
 
     def wait(self) -> list[ast.stmt]:
+        if not self.fence_async_shared:
+            return _build_sched_pipeline_consumer_wait_block(
+                sched_pipeline=self.sched_pipeline,
+                sched_consumer_state=self.sched_consumer_state,
+                work_tile_smem=self.work_tile_smem,
+                valid_var=self.valid_var,
+                valid_slot_index=self.valid_slot_index,
+                work_tile_stage_index=self.work_tile_stage_index,
+                snapshot=self.snapshot,
+                fence_async_shared=False,
+            )
         return _build_sched_pipeline_consumer_wait_block(
             sched_pipeline=self.sched_pipeline,
             sched_consumer_state=self.sched_consumer_state,
@@ -620,6 +647,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         return (
             plan is not None
             and plan.is_clc_persistent
+            and not (plan.grouped is not None and plan.grouped.mailbox_clc)
             and self._tcgen05_cluster_m() * self._tcgen05_cluster_n() > 1
         )
 
@@ -883,17 +911,19 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 )
                 return [str(union.n // plan.bm), str(rows), "1"]
             return [str(union.m // plan.bm), str(union.n // plan.bn), "1"]
-        assert len(self.pid_info) <= 3, (
-            "tcgen05 persistent scheduler supports at most 3 PID dimensions"
+        assert len(self.pid_info) <= 4, (
+            "tcgen05 persistent scheduler supports at most 4 PID dimensions"
         )
         dims = [pid.num_pids_expr(is_device=is_device) for pid in self.pid_info]
+        if len(dims) == 4:
+            dims = [f"({dims[0]}) * ({dims[1]})", dims[2], dims[3]]
         while len(dims) < 3:
             dims.append("1")
         return dims
 
     def _tcgen05_batched_grid(self) -> bool:
-        """Batched (leading passthrough) tcgen05 grid: PID axes (batch, m, n)."""
-        if len(self.pid_info) != 3:
+        """Batched (leading passthrough) tcgen05 grid: PID axes (batch..., m, n)."""
+        if len(self.pid_info) not in (3, 4):
             return False
         plan = self._tcgen05_plan()
         return plan is None or plan.row_union is None
@@ -940,7 +970,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         PID order.  ``cluster_n`` may be passed by builders that run without
         an active device function (the persistent-loop unit tests).
         """
-        identity = tuple(range(len(self.pid_info)))
+        n_sched = 3 if self._tcgen05_batched_grid() else len(self.pid_info)
+        identity = tuple(range(n_sched))
         if not self._tcgen05_batched_grid():
             plan = self._tcgen05_plan()
             if (
@@ -985,7 +1016,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
     ) -> list[str]:
         dims = self._tcgen05_output_tile_dims_expr(is_device=is_device)
         axes = self._tcgen05_scheduler_axes(cluster_n=cluster_n)
-        if axes != tuple(range(len(self.pid_info))):
+        if axes != tuple(range(len(axes))):
             dims[: len(axes)] = [dims[axis] for axis in axes]
         if self._tcgen05_is_two_cta():
             # CtaGroup.TWO uses two CTAs (V=2) to produce one logical tile along
@@ -1123,7 +1154,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         if len(self.pid_info) < 2:
             static_tiles: int | None = 1
         else:
-            pid = self.pid_info[self._tcgen05_scheduler_axes(cluster_n=cluster_n)[1]]
+            sched_idx = self._tcgen05_scheduler_axes(cluster_n=cluster_n)[1]
+            # For 4-PID batched grids, scheduler axis 1 is always M or N
+            # (never the collapsed batch axis 0), so its PID sits at sched_idx + 1.
+            pid_idx = sched_idx + 1 if len(self.pid_info) == 4 else sched_idx
+            pid = self.pid_info[pid_idx]
             static_tiles = None
             if isinstance(pid.numel, (int, sympy.Integer)):
                 block_size = (
@@ -1269,6 +1304,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 and plan.row_union.resident_ctas != 1
             ):
                 return f"({self.grid_size_expr}) * {plan.row_union.resident_ctas}"
+            if plan is not None and plan.tmem_a_two_cta_per_sm:
+                return f"({self.grid_size_expr}) * 2"
             return self.grid_size_expr
         plan = self._tcgen05_plan()
         if (
@@ -1391,7 +1428,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         ``_tcgen05_linear_virtual_pid_from_coords_expr``.
         """
         axes = self._tcgen05_scheduler_axes()
-        return [slots[axes.index(i)] for i in range(len(self.pid_info))], axes[0]
+        return [slots[axes.index(i)] for i in range(len(axes))], axes[0]
 
     def _tcgen05_linear_virtual_pid_from_coords_expr(
         self, coords: list[str], *, count_dtype: str | None, pair_axis: int = 0
@@ -1447,7 +1484,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             if split > 1 and len(self.pid_info) > 1
             else None
         )
-        for i, coord in enumerate(coords[: len(self.pid_info)]):
+        collapsed_4d = (
+            len(self.pid_info) == 4
+            and self._tcgen05_batched_grid()
+            and len(coords) == 3
+        )
+        coord_count = 3 if collapsed_4d else len(self.pid_info)
+        for i, coord in enumerate(coords[:coord_count]):
             if i == pair_axis and not (plan is not None and plan.row_union is not None):
                 coord = self._tcgen05_logical_m_coord_expr(coord)
             elif i == split_axis:
@@ -1457,9 +1500,10 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             if i == 0:
                 terms.append(coord)
                 continue
+            prefix_end = i + 1 if collapsed_4d else i
             stride = " * ".join(
                 f"({pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
-                for pid in self.pid_info[:i]
+                for pid in self.pid_info[:prefix_end]
             )
             terms.append(f"({coord}) * ({stride})")
         return " + ".join(terms) if terms else "cutlass.Int32(0)"
@@ -1568,15 +1612,28 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         n_pid = self.pid_info[-1]
         virtual_pid = self._tcgen05_linear_virtual_pid_expr(work_tile_var, count_dtype)
         if self._tcgen05_batched_grid():
-            batch_pid = self.pid_info[0]
-            batch_m_tiles = (
-                f"({batch_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
-                f" * ({m_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
-            )
-            _, m_coord = grouped_pair_coords(
-                f"({virtual_pid}) % ({batch_m_tiles})", batch_pid, m_pid
-            )
-            n_coord = f"({virtual_pid}) // ({batch_m_tiles})"
+            if len(self.pid_info) == 4:
+                b0_pid, b1_pid = self.pid_info[0], self.pid_info[1]
+                batch_tiles = (
+                    f"({b0_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                    f" * ({b1_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                )
+                batch_m_tiles = (
+                    f"({batch_tiles})"
+                    f" * ({m_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                )
+                m_coord = f"(({virtual_pid}) % ({batch_m_tiles})) // ({batch_tiles})"
+                n_coord = f"({virtual_pid}) // ({batch_m_tiles})"
+            else:
+                batch_pid = self.pid_info[0]
+                batch_m_tiles = (
+                    f"({batch_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                    f" * ({m_pid.num_pids_expr(is_device=True, count_dtype=count_dtype)})"
+                )
+                _, m_coord = grouped_pair_coords(
+                    f"({virtual_pid}) % ({batch_m_tiles})", batch_pid, m_pid
+                )
+                n_coord = f"({virtual_pid}) // ({batch_m_tiles})"
         else:
             m_coord, n_coord = grouped_pair_coords(virtual_pid, m_pid, n_pid)
 
@@ -1706,6 +1763,23 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
         return f"{warp} == cutlass.Int32({plan.tma_warp_id})"
 
+    def _tcgen05_grouped_a_coop_fwd_role_predicate(self) -> str:
+        """Boolean expression that gates the cooperative N-cluster forwarder warp."""
+        plan = self._tcgen05_plan()
+        assert plan is not None
+        warp = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+        return f"{warp} == cutlass.Int32({plan.grouped_a_coop_fwd_warp_id})"
+
+    def _tcgen05_grouped_a_producer_role_predicate(self) -> str:
+        """Boolean expression that gates grouped operand-A producer warps."""
+        plan = self._tcgen05_plan()
+        assert plan is not None
+        warp = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+        return (
+            f"{warp} >= cutlass.Int32({plan.grouped_a_producer_warp_begin}) "
+            f"and {warp} < cutlass.Int32({plan.grouped_a_producer_warp_end})"
+        )
+
     def _tcgen05_mma_exec_role_predicate(self) -> str:
         """Boolean expression that gates the MMA-exec warp's role block."""
         plan = self._tcgen05_plan()
@@ -1716,6 +1790,28 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             "cute.arch.make_warp_uniform(cute.arch.warp_idx()) "
             f"== cutlass.Int32({plan.exec_warp_id})"
         )
+
+    def _tcgen05_prologue_xform_role_predicate(self) -> str:
+        """Boolean expression that gates the unified operand-prologue transform
+        warps (warps ``[begin, end)``)."""
+        plan = self._tcgen05_plan()
+        assert plan is not None and plan.has_prologue_xform_warps, (
+            "tcgen05 prologue-xform predicate requires prologue_xform_warp_count > 0"
+        )
+        warp = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+        return (
+            f"{warp} >= cutlass.Int32({plan.prologue_xform_warp_begin}) "
+            f"and {warp} < cutlass.Int32({plan.prologue_xform_warp_end})"
+        )
+
+    def _tcgen05_prologue_coop_fwd_role_predicate(self) -> str:
+        """Boolean expression that gates the cooperative N-cluster forwarder warp."""
+        plan = self._tcgen05_plan()
+        assert plan is not None and plan.has_prologue_coop_fwd_warp, (
+            "tcgen05 prologue-coop-fwd predicate requires prologue_coop_n > 1"
+        )
+        warp = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+        return f"{warp} == cutlass.Int32({plan.prologue_coop_fwd_warp_id})"
 
     def _tcgen05_epi_role_predicate(self) -> str:
         """Boolean expression that gates the epilogue warps' role block.
@@ -1943,6 +2039,34 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 "tcgen05 role statement registered for multiple warp roles"
             )
             role_predicates_by_id[stmt_id] = epi_predicate
+        if cute_state.tcgen05_grouped_a_producer_role_stmt_ids:
+            gprod_predicate = self._tcgen05_grouped_a_producer_role_predicate()
+            for stmt_id in cute_state.tcgen05_grouped_a_producer_role_stmt_ids:
+                assert stmt_id not in role_predicates_by_id, (
+                    "tcgen05 role statement registered for multiple warp roles"
+                )
+                role_predicates_by_id[stmt_id] = gprod_predicate
+        if cute_state.tcgen05_grouped_a_coop_fwd_role_stmt_ids:
+            gfwd_predicate = self._tcgen05_grouped_a_coop_fwd_role_predicate()
+            for stmt_id in cute_state.tcgen05_grouped_a_coop_fwd_role_stmt_ids:
+                assert stmt_id not in role_predicates_by_id, (
+                    "tcgen05 role statement registered for multiple warp roles"
+                )
+                role_predicates_by_id[stmt_id] = gfwd_predicate
+        if cute_state.tcgen05_prologue_xform_role_stmt_ids:
+            xform_predicate = self._tcgen05_prologue_xform_role_predicate()
+            for stmt_id in cute_state.tcgen05_prologue_xform_role_stmt_ids:
+                assert stmt_id not in role_predicates_by_id, (
+                    "tcgen05 role statement registered for multiple warp roles"
+                )
+                role_predicates_by_id[stmt_id] = xform_predicate
+        if cute_state.tcgen05_prologue_coop_fwd_role_stmt_ids:
+            coop_predicate = self._tcgen05_prologue_coop_fwd_role_predicate()
+            for stmt_id in cute_state.tcgen05_prologue_coop_fwd_role_stmt_ids:
+                assert stmt_id not in role_predicates_by_id, (
+                    "tcgen05 role statement registered for multiple warp roles"
+                )
+                role_predicates_by_id[stmt_id] = coop_predicate
 
         if not role_predicates_by_id:
             single = self._PersistentRoleBlock(role_predicate=None, stmts=list(body))
@@ -2772,7 +2896,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         else:
             alloc_extent = str(field_count)
             layout_expr = f"cute.make_layout(({field_count},), stride=(1,))"
-        return [
+        alloc_stmts = [
             statement_from_string(
                 f"{layout.work_tile_smem_ptr} = cute.arch.alloc_smem("
                 f"cutlass.Int32, {alloc_extent}, alignment=16)"
@@ -2785,6 +2909,21 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 f"{layout.work_tile_smem} = {layout.work_tile_smem_tensor}"
             ),
         ]
+        if staged_ok:
+            try:
+                pre_rows = DeviceFunction.current().cute_state.tcgen05.grouped_pre_rows
+            except NoCurrentFunction:
+                pre_rows = None
+            if pre_rows is not None:
+                alloc_stmts.append(
+                    statement_from_string(
+                        f"{pre_rows.rows_ptr} = cute.arch.alloc_smem("
+                        f"cutlass.Int32, "
+                        f"cutlass.Int32({pre_rows.cta_rows * pre_rows.sched_stage_count}), "
+                        "alignment=16)"
+                    )
+                )
+        return alloc_stmts
 
     def _build_tcgen05_persistent_prelude(
         self, layout: _Tcgen05PersistentLayout
@@ -3275,10 +3414,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
         def linear_pid_expr_for(work: str) -> str:
             return self._tcgen05_linear_virtual_pid_from_coords_expr(
-                [
-                    f"{work}.tile_idx[{axes.index(i)}]"
-                    for i in range(len(self.pid_info))
-                ],
+                [f"{work}.tile_idx[{axes.index(i)}]" for i in range(len(axes))],
                 pair_axis=axes[0],
                 count_dtype=self.grouped_count_dtype(self.l2_group_size),
             )
@@ -3380,7 +3516,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             valid_var = device_function.new_var(f"{scheduler_var_prefix}_clc_valid")
             tile_coord_vars = [
                 device_function.new_var(f"{scheduler_var_prefix}_tile_{axis_idx}")
-                for axis_idx in range(len(self.pid_info))
+                for axis_idx in range(len(axes))
             ]
             uses_tile_coords = any(
                 self.virtual_pid_var in _stmt_name_uses(stmt)[0]
@@ -4063,6 +4199,25 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             orelse=[generic],
         )
 
+    def _consume_grouped_a_producer_tail_stmts(
+        self,
+        device_function: DeviceFunction,
+        plan: CuteTcgen05MatmulPlan,
+        role_predicate: str,
+    ) -> list[ast.stmt]:
+        """Consume once-after-loop tail statements for the grouped A-producer role."""
+        if not device_function.cute_state.tcgen05.grouped_a_producer_role_tail_stmts:
+            return []
+        if (
+            plan.has_grouped_a_producer_warps
+            and role_predicate == self._tcgen05_grouped_a_producer_role_predicate()
+        ):
+            return [
+                _clone_stmt(stmt)
+                for stmt in device_function.cute_state.consume_tcgen05_grouped_a_producer_role_tail_stmts()
+            ]
+        return []
+
     def _build_grouped_worklist_nm_role_local_while(
         self,
         device_function: DeviceFunction,
@@ -4351,6 +4506,28 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     )
                 )
             metadata_stmts.extend(derived_metadata_stmts)
+            pre_rows = device_function.cute_state.tcgen05.grouped_pre_rows
+            if (
+                pre_rows is not None
+                and local_full is None
+                and plan.has_grouped_a_producer_warps
+                and role_block.role_predicate
+                == self._tcgen05_grouped_a_producer_role_predicate()
+            ):
+                from .grouped_a_producer import GROUPED_A_PRODUCER_RUNTIME
+
+                metadata_stmts.append(
+                    statement_from_string(
+                        f"{pre_rows.raddr_var}, {pre_rows.nbytes_var} = "
+                        f"{GROUPED_A_PRODUCER_RUNTIME}.cpasync_load_prestaged_rows("
+                        f"{pre_rows.source_name}, "
+                        f"{pre_rows.rows_ptr} + {handshake.sched_consumer_state}.index * "
+                        f"cutlass.Int32({pre_rows.cta_rows}), "
+                        f"{pre_rows.warp_idx_var}, {pre_rows.lane_idx_var}, "
+                        f"{pre_rows.cta_rows}, {pre_rows.num_a_warps}, "
+                        f"{pre_rows.warp_begin})"
+                    )
+                )
             if local_full is None:
                 metadata_stmts.extend(handshake.release())
             else:
@@ -4432,6 +4609,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 statement_from_string(f"{linear_idx} = {linear_idx} + {grid_stride}")
             ]
             loop_test = f"{linear_idx} < {total_clusters}"
+        tail = [
+            *tail,
+            *self._consume_grouped_a_producer_tail_stmts(
+                device_function, plan, role_block.role_predicate
+            ),
+        ]
         return RoleItemLoop(
             role_block.role_predicate,
             prelude,
@@ -4547,6 +4730,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 *tile_counter.increment_stmts(),
             ],
             item_tail=sched.advance_stmts(),
+            tail=self._consume_grouped_a_producer_tail_stmts(
+                device_function, plan, role_block.role_predicate
+            ),
         ).build()
 
     def _build_role_local_while_with_scheduler(
@@ -4629,11 +4815,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # work_tile object.
         # A persistent split also reads the unit's split, the work tile's
         # dim 2, which the scheduler warp publishes in mailbox slot 2.
+        sched_axis_count = len(self._tcgen05_scheduler_axes())
         split = self._tcgen05_persistent_split_k() > 1
         snapshot = _SchedMailboxSnapshot.create(
             device_function,
             scheduler_var_prefix,
-            tuple(range(max(len(self.pid_info), 3 if split else 0))),
+            tuple(range(max(sched_axis_count, 3 if split else 0))),
             remote_release=self._tcgen05_sched_releases_to_leader(),
         )
         handshake = self._sched_consumer_handshake(layout, valid_var, snapshot)
@@ -4641,7 +4828,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             snapshot.fields[i]
             if snapshot is not None
             else self._tcgen05_work_tile_slot(layout, i)
-            for i in range(len(self.pid_info))
+            for i in range(sched_axis_count)
         ]
         split_stmts = (
             self._tcgen05_persistent_split_k_stmts(
@@ -4768,6 +4955,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             "sched_pipeline plan; was cute_state.register_tcgen05_sched_pipeline_plan "
             "called by _codegen_cute_mma?"
         )
+        grouped = plan.grouped if (plan := self._tcgen05_plan()) is not None else None
         return SchedConsumerHandshake(
             sched_pipeline=sched_pipeline_plan.pipeline,
             sched_consumer_state=sched_pipeline_plan.consumer_state,
@@ -4780,6 +4968,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 else None
             ),
             snapshot=snapshot,
+            # ``GROUPED_MAILBOX`` CLC writes ``work_tile_smem`` via generic SMEM
+            # stores from the scheduler warp (never through the async proxy;
+            # CLC responses are fenced inside the scheduler warp before being
+            # decoded), so consumer warps need no ``fence_view_async_shared``.
+            fence_async_shared=not (
+                self._scheduler_family() is SchedulerFamily.GROUPED_MAILBOX
+                and grouped is not None
+                and grouped.mailbox_clc
+            ),
         )
 
     def _build_grouped_worklist_nm_scheduler_warp_role_local_while(
@@ -5128,85 +5325,318 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 ),
             ]
 
-        def publish_current_tile_leader_stmts() -> list[ast.stmt]:
-            return publish.leader_stmts(
-                [
-                    statement_from_string(
-                        f"{group_info_var} = {sched.work_tile_var}.group_search_result"
-                    ),
-                    statement_from_string(
-                        f"{metadata_idx_var} = {group_info_var}.group_idx"
-                    ),
-                    *(
-                        [
-                            statement_from_string(
-                                f"{group_idx_var} = "
-                                f"({grouped_real_groups}.iterator + "
-                                f"{metadata_idx_var} * cutlass.Int32("
-                                f"{grouped_real_groups}.layout.stride[0])).load()"
-                            )
-                        ]
-                        if grouped_real_groups
-                        else [
-                            statement_from_string(
-                                f"{group_idx_var} = {metadata_idx_var}"
-                            )
-                        ]
-                    ),
-                    statement_from_string(
-                        f"{cta_tile_idx_m_var} = "
-                        + (
-                            f"{group_info_var}.cta_tile_idx_n"
-                            if plan.accumulator_view == "nm"
-                            else self._tcgen05_logical_m_coord_expr(
-                                f"{group_info_var}.cta_tile_idx_m"
-                            )
-                        )
-                    ),
-                    statement_from_string(
-                        f"{cta_tile_idx_n_var} = "
-                        + (
-                            self._tcgen05_logical_m_coord_expr(
-                                f"{group_info_var}.cta_tile_idx_m"
-                            )
-                            if plan.accumulator_view == "nm"
-                            else f"{group_info_var}.cta_tile_idx_n"
-                        )
-                    ),
-                    *(
-                        source_m_fast_raster_stmts()
-                        if plan.accumulator_view == "nm"
-                        else []
-                    ),
-                    *(
-                        [*mn_panel_choice_stmts(), *mn_mixed_rows_stmts()]
-                        if plan.accumulator_view == "mn"
-                        and (
-                            self._tcgen05_l2_swizzle_size() > 1
-                            or device_function.config.get(GROUPED_PANEL_ALTERNATE_KEY)
-                            is not None
-                        )
-                        else []
-                    ),
-                    *[
-                        statement_from_string(f"{slot(field)} = {value}")
-                        for field, value in mailbox_values
-                    ],
-                ]
-            )
+        pre_rows = device_function.cute_state.tcgen05.grouped_pre_rows
 
-        prelude: list[ast.stmt] = [
-            *sched.create_stmts(self._tcgen05_group_search_scheduler_create_expr(plan)),
-            create(
-                ast.While,
-                test=expr_from_string(sched.loop_test),
-                body=[
-                    *publish.publish(publish_current_tile_leader_stmts()),
-                    *sched.advance_stmts(),
+        def publish_current_tile_body_stmts() -> list[ast.stmt]:
+            return [
+                statement_from_string(
+                    f"{group_info_var} = {sched.work_tile_var}.group_search_result"
+                ),
+                statement_from_string(
+                    f"{metadata_idx_var} = {group_info_var}.group_idx"
+                ),
+                *(
+                    [
+                        statement_from_string(
+                            f"{group_idx_var} = "
+                            f"({grouped_real_groups}.iterator + "
+                            f"{metadata_idx_var} * cutlass.Int32("
+                            f"{grouped_real_groups}.layout.stride[0])).load()"
+                        )
+                    ]
+                    if grouped_real_groups
+                    else [
+                        statement_from_string(f"{group_idx_var} = {metadata_idx_var}")
+                    ]
+                ),
+                statement_from_string(
+                    f"{cta_tile_idx_m_var} = "
+                    + (
+                        f"{group_info_var}.cta_tile_idx_n"
+                        if plan.accumulator_view == "nm"
+                        else self._tcgen05_logical_m_coord_expr(
+                            f"{group_info_var}.cta_tile_idx_m"
+                        )
+                    )
+                ),
+                statement_from_string(
+                    f"{cta_tile_idx_n_var} = "
+                    + (
+                        self._tcgen05_logical_m_coord_expr(
+                            f"{group_info_var}.cta_tile_idx_m"
+                        )
+                        if plan.accumulator_view == "nm"
+                        else f"{group_info_var}.cta_tile_idx_n"
+                    )
+                ),
+                *(
+                    source_m_fast_raster_stmts()
+                    if plan.accumulator_view == "nm"
+                    else []
+                ),
+                *(
+                    [*mn_panel_choice_stmts(), *mn_mixed_rows_stmts()]
+                    if plan.accumulator_view == "mn"
+                    and (
+                        self._tcgen05_l2_swizzle_size() > 1
+                        or device_function.config.get(GROUPED_PANEL_ALTERNATE_KEY)
+                        is not None
+                    )
+                    else []
+                ),
+                *[
+                    statement_from_string(f"{slot(field)} = {value}")
+                    for field, value in mailbox_values
                 ],
-                orelse=[],
-            ),
-        ]
+            ]
+
+        def publish_current_tile_stmts() -> list[ast.stmt]:
+            body_stmts = publish_current_tile_body_stmts()
+            if pre_rows is None:
+                return publish.publish(publish.leader_stmts(body_stmts))
+            from .grouped_a_producer import GROUPED_A_PRODUCER_RUNTIME
+
+            return [
+                create(
+                    ast.If,
+                    test=expr_from_string(_LEADER_PREDICATE),
+                    body=[
+                        statement_from_string(
+                            f"{publish.sched_pipeline}.producer_acquire("
+                            f"{publish.sched_producer_state})"
+                        ),
+                        *body_stmts,
+                    ],
+                    orelse=[],
+                ),
+                statement_from_string("cute.arch.sync_warp()"),
+                statement_from_string(
+                    f"{GROUPED_A_PRODUCER_RUNTIME}.sched_preload_gathered_rows("
+                    f"{pre_rows.index_name}, {pre_rows.keep_name}, "
+                    f"{pre_rows.rows_ptr} + {publish.sched_producer_state}.index * "
+                    f"cutlass.Int32({pre_rows.cta_rows}), "
+                    f"{slot(_TCGEN05_GROUPED_SELECTED_MAILBOX_CTA_M)}, "
+                    f"{slot(_TCGEN05_GROUPED_SELECTED_MAILBOX_PROBLEM_M)}, "
+                    f"{slot(_TCGEN05_GROUPED_SELECTED_MAILBOX_GLOBAL_M_START)}, "
+                    f"cutlass.Int32({pre_rows.x_rows}), "
+                    f"{pre_rows.cta_rows}, {pre_rows.source_m_tile}, "
+                    f"{pre_rows.cluster_m}, {pre_rows.index_div}, "
+                    f"{pre_rows.has_keep!s}, {pre_rows.keep_bound})"
+                ),
+                statement_from_string("cute.arch.sync_warp()"),
+                create(
+                    ast.If,
+                    test=expr_from_string(_LEADER_PREDICATE),
+                    body=[
+                        statement_from_string(
+                            f"{publish.sched_pipeline}.producer_commit("
+                            f"{publish.sched_producer_state})"
+                        )
+                    ],
+                    orelse=[],
+                ),
+                statement_from_string(
+                    emit_pipeline_advance(publish.sched_producer_state)
+                ),
+                statement_from_string("cute.arch.sync_warp()"),
+            ]
+
+        if grouped.mailbox_clc:
+            bidx_var = device_function.new_var("tcgen05_grouped_clc_bidx")
+            bidy_var = device_function.new_var("tcgen05_grouped_clc_bidy")
+            bidz_var = device_function.new_var("tcgen05_grouped_clc_bidz")
+            clc_valid_var = device_function.new_var("tcgen05_grouped_clc_valid")
+            clc_init_stmts: list[ast.stmt] = [
+                statement_from_string("cute.arch.griddepcontrol_wait()")
+            ]
+            clc_tail_stmts: list[ast.stmt] = []
+            if layout.cluster_m > 1:
+                assert sched_plan.clc_fetch_pipeline
+                clc_pipe = sched_plan.clc_fetch_pipeline
+                clc_p = sched_plan.clc_fetch_producer_state
+                clc_c = sched_plan.clc_fetch_consumer_state
+                clc_resp = sched_plan.clc_fetch_response_smem_ptr
+                leader_cta_test = (
+                    "cute.arch.make_warp_uniform("
+                    "cute.arch.block_idx_in_cluster()) == cutlass.Int32(0)"
+                )
+                clc_query_stmts: list[ast.stmt] = [
+                    create(
+                        ast.If,
+                        test=expr_from_string(leader_cta_test),
+                        body=[
+                            statement_from_string(
+                                f"{clc_pipe}.producer_acquire({clc_p})"
+                            ),
+                            statement_from_string("cute.arch.sync_warp()"),
+                            statement_from_string(
+                                "with cute.arch.elect_one():\n"
+                                f"    cute.arch.issue_clc_query("
+                                f"{clc_pipe}.producer_get_barrier({clc_p}), "
+                                f"{clc_resp} + {clc_p}.index, "
+                                "multicast=True)"
+                            ),
+                        ],
+                        orelse=[],
+                    ),
+                    # Advance the register-only producer cursor outside the
+                    # leader-CTA branch so its SSA state dominates the loop
+                    # yield and post-loop producer_tail on both peers.
+                    statement_from_string(emit_pipeline_advance(clc_p)),
+                    statement_from_string(f"{clc_pipe}.consumer_wait({clc_c})"),
+                    statement_from_string(
+                        f"({bidx_var}, {bidy_var}, {bidz_var}, {clc_valid_var}) = "
+                        f"cute.arch.clc_response({clc_resp} + {clc_c}.index)"
+                    ),
+                    statement_from_string("cute.arch.fence_view_async_shared()"),
+                    statement_from_string(
+                        f"with cute.arch.elect_one():\n"
+                        f"    {clc_pipe}.consumer_release({clc_c})"
+                    ),
+                    statement_from_string(emit_pipeline_advance(clc_c)),
+                ]
+                clc_tail_stmts = [
+                    create(
+                        ast.If,
+                        test=expr_from_string(leader_cta_test),
+                        body=[
+                            statement_from_string(
+                                f"{clc_pipe}.producer_tail({clc_p}.clone())"
+                            ),
+                        ],
+                        orelse=[],
+                    ),
+                ]
+            else:
+                assert (
+                    sched_plan.clc_mbar_smem_ptr
+                    and sched_plan.clc_response_smem_ptr
+                    and sched_plan.clc_mbar_phase
+                )
+                clc_mbar = sched_plan.clc_mbar_smem_ptr
+                clc_resp = sched_plan.clc_response_smem_ptr
+                clc_phase = sched_plan.clc_mbar_phase
+                clc_init_stmts.extend(
+                    [
+                        create(
+                            ast.If,
+                            test=expr_from_string(_LEADER_PREDICATE),
+                            body=[
+                                statement_from_string(
+                                    f"cute.arch.mbarrier_init({clc_mbar}, 1)"
+                                ),
+                            ],
+                            orelse=[],
+                        ),
+                        statement_from_string("cute.arch.mbarrier_init_fence()"),
+                        statement_from_string("cute.arch.sync_warp()"),
+                    ]
+                )
+                clc_query_stmts = [
+                    statement_from_string("cute.arch.sync_warp()"),
+                    create(
+                        ast.If,
+                        test=expr_from_string(_LEADER_PREDICATE),
+                        body=[
+                            statement_from_string(
+                                f"cute.arch.mbarrier_arrive_and_expect_tx("
+                                f"{clc_mbar}, 16)"
+                            ),
+                            statement_from_string(
+                                f"_cute_issue_clc_query_nomulticast("
+                                f"{clc_mbar}, {clc_resp})"
+                            ),
+                        ],
+                        orelse=[],
+                    ),
+                    statement_from_string("cute.arch.sync_warp()"),
+                    statement_from_string(
+                        f"cute.arch.mbarrier_wait({clc_mbar}, {clc_phase})"
+                    ),
+                    statement_from_string(
+                        f"{clc_phase} = {clc_phase} ^ cutlass.Int32(1)"
+                    ),
+                    statement_from_string(
+                        f"({bidx_var}, {bidy_var}, {bidz_var}, {clc_valid_var}) = "
+                        f"cute.arch.clc_response({clc_resp})"
+                    ),
+                    statement_from_string("cute.arch.fence_view_async_shared()"),
+                ]
+            prelude: list[ast.stmt] = [
+                *clc_init_stmts,
+                *sched.create_stmts(
+                    self._tcgen05_group_search_scheduler_create_expr(plan)
+                ),
+                statement_from_string(f"{clc_valid_var} = cutlass.Int32(1)"),
+                create(
+                    ast.While,
+                    test=expr_from_string(f"{clc_valid_var} != cutlass.Int32(0)"),
+                    body=[
+                        create(
+                            ast.While,
+                            test=expr_from_string(sched.loop_test),
+                            body=[
+                                *publish_current_tile_stmts(),
+                                statement_from_string(
+                                    f"{sched_var}._current_work_linear_idx = "
+                                    f"{sched_var}._current_work_linear_idx + "
+                                    "cutlass.Int32(cute.arch.grid_dim()[2])"
+                                ),
+                                statement_from_string(
+                                    f"{sched.work_tile_var} = {sched_var}.get_current_work()"
+                                ),
+                            ],
+                            orelse=[],
+                        ),
+                        *clc_query_stmts,
+                        create(
+                            ast.If,
+                            test=expr_from_string(
+                                f"{clc_valid_var} != cutlass.Int32(0)"
+                            ),
+                            body=[
+                                create(
+                                    ast.If,
+                                    test=expr_from_string(
+                                        f"{bidz_var} < {sched_var}.search_state.tile_count_prev_group"
+                                    ),
+                                    body=[
+                                        statement_from_string(
+                                            f"{sched_var}.search_state = "
+                                            "cutlass.utils.create_initial_search_state()"
+                                        )
+                                    ],
+                                    orelse=[],
+                                ),
+                                statement_from_string(
+                                    f"{sched_var}._current_work_linear_idx = {bidz_var}"
+                                ),
+                                statement_from_string(
+                                    f"{sched.work_tile_var} = {sched_var}.get_current_work()"
+                                ),
+                            ],
+                            orelse=[],
+                        ),
+                    ],
+                    orelse=[],
+                ),
+                *clc_tail_stmts,
+            ]
+        else:
+            prelude = [
+                *sched.create_stmts(
+                    self._tcgen05_group_search_scheduler_create_expr(plan)
+                ),
+                create(
+                    ast.While,
+                    test=expr_from_string(sched.loop_test),
+                    body=[
+                        *publish_current_tile_stmts(),
+                        *sched.advance_stmts(),
+                    ],
+                    orelse=[],
+                ),
+            ]
 
         if (
             grouped.full_coverage is not None
@@ -6227,6 +6657,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         aux_requires_full_tile = plan.tma_store_full_tiles_only
 
         valid_var = device_function.new_var("tcgen05_c_input_warp_valid")
+        c_input_axis_count = len(self._tcgen05_scheduler_axes())
         snapshot = (
             None
             if inline_aux_only
@@ -6235,7 +6666,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 "tcgen05_c_input_warp",
                 ()
                 if aux_requires_full_tile and tile_phase == "edge"
-                else tuple(range(len(self.pid_info))),
+                else tuple(range(c_input_axis_count)),
                 remote_release=self._tcgen05_sched_releases_to_leader(),
             )
         )
@@ -6260,7 +6691,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             snapshot.fields[i]
             if snapshot is not None
             else self._tcgen05_work_tile_slot(layout, i)
-            for i in range(len(self.pid_info))
+            for i in range(c_input_axis_count)
         ]
         coord_terms, pair_axis = self._tcgen05_mailbox_coord_terms(mailbox_slots)
         linear_pid_expr = self._tcgen05_linear_virtual_pid_from_coords_expr(
@@ -6931,6 +7362,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             self._tcgen05_mma_exec_role_predicate(): 1,
             self._tcgen05_epi_role_predicate(): 2,
         }
+        if (plan_for_order := self._tcgen05_plan()) is not None:
+            if plan_for_order.has_grouped_a_producer_warps:
+                role_order[self._tcgen05_grouped_a_producer_role_predicate()] = 5
+            if plan_for_order.has_grouped_a_coop_fwd_warp:
+                role_order[self._tcgen05_grouped_a_coop_fwd_role_predicate()] = 6
+            if plan_for_order.has_prologue_xform_warps:
+                role_order[self._tcgen05_prologue_xform_role_predicate()] = 3
+            if plan_for_order.has_prologue_coop_fwd_warp:
+                role_order[self._tcgen05_prologue_coop_fwd_role_predicate()] = 4
         unknown_predicates = set(merged) - set(role_order)
         assert not unknown_predicates, (
             "tcgen05 role-local order missing predicate(s): "
@@ -6978,6 +7418,17 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             and aux_plan_for_merge is not None
             and aux_plan_for_merge.use_tma_load
         )
+        xform_reg_budget: tuple[int, int, int] | None = None
+        if (
+            plan_for_order is not None
+            and plan_for_order.has_prologue_xform_warps
+            and plan_for_order.epi_warp_count == 4
+            and not plan_for_order.tmem_a_two_cta_per_sm
+        ):
+            xform_reg_budget = prologue_register_budget(
+                plan_for_order.prologue_xform_warp_count,
+                is_side_k=plan_for_order.has_side_k_reduction,
+            )
         for i, predicate in enumerate(ordered_predicates):
             stmts = merged[predicate]
             split_epi_role = (
@@ -7047,6 +7498,41 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     role_prelude_stmts = ast.parse(
                         cute_state.tcgen05.ab_startup_prefill.role_prelude()
                     ).body
+                if xform_reg_budget is not None and phase != "edge":
+                    epi_regs, ctrl_regs, xform_regs = xform_reg_budget
+                    if predicate == self._tcgen05_epi_role_predicate():
+                        reg_stmt = statement_from_string(
+                            f"cute.arch.setmaxregister_increase({epi_regs})"
+                        )
+                    elif (
+                        plan_for_order is not None
+                        and plan_for_order.has_prologue_xform_warps
+                        and predicate == self._tcgen05_prologue_xform_role_predicate()
+                    ):
+                        reg_stmt = statement_from_string(
+                            f"cute.arch.setmaxregister_increase({xform_regs})"
+                        )
+                    else:
+                        reg_stmt = statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({ctrl_regs})"
+                        )
+                    role_prelude_stmts = [reg_stmt, *(role_prelude_stmts or ())]
+                if (
+                    plan_for_order is not None
+                    and plan_for_order.has_prologue_xform_warps
+                    and predicate == self._tcgen05_prologue_xform_role_predicate()
+                    and cute_state.tcgen05.prologue_xform_role_pdl_wait
+                    and phase != "edge"
+                ):
+                    # Wait once at xform role entry before the persistent loop
+                    # so stats-cache workspace probes never race a preceding
+                    # launch's reset (CLC launches set use_pdl=True and 2-CTA
+                    # kernels release dependents after their last MMA even when
+                    # cute_pdl=False).
+                    role_prelude_stmts = [
+                        *(role_prelude_stmts or []),
+                        statement_from_string("cute.arch.griddepcontrol_wait()"),
+                    ]
                 tma_role_prelude_stmts = self._tcgen05_tma_role_prelude_stmts
                 if (
                     predicate == self._tcgen05_tma_load_role_predicate()
@@ -7114,13 +7600,39 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         assert not cute_state.tcgen05.epi_last_tile_next_work, (
             "the last-tile staging's lookahead was not rendered by the epilogue role loop"
         )
+        assert not cute_state.tcgen05.grouped_a_producer_role_tail_stmts, (
+            "grouped A-producer tail drain was not rendered by the producer role loop"
+        )
         # Analyze after building every consumer, then restore the producer's
         # original position before any optional C-input role.
         scheduler_insert_index = len(role_local_whiles)
+        scheduler_role_emitted = False
         if self._tcgen05_has_scheduler_warp() and not uses_grouped_scheduler_mailbox:
-            role_local_whiles.append(
-                self._build_scheduler_warp_role_local_while(device_function, layout)
+            sched_while = self._build_scheduler_warp_role_local_while(
+                device_function, layout
             )
+            if xform_reg_budget is not None and plan_for_order is not None:
+                # Emit ``setmaxregister_decrease`` on the scheduler warp on ALL
+                # CTAs of a cluster, not only CTA 0 (``sched_while`` is gated by
+                # ``block_idx_in_cluster() == 0`` on 2-CTA clusters, and
+                # Blackwell requires every warp in warpgroup 1 to execute
+                # ``setmaxnreg.dec`` on every CTA).
+                w_expr = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+                sched_while = create(
+                    ast.If,
+                    test=expr_from_string(
+                        f"{w_expr} == cutlass.Int32({plan_for_order.scheduler_warp_id})"
+                    ),
+                    body=[
+                        statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                        ),
+                        sched_while,
+                    ],
+                    orelse=[],
+                )
+            role_local_whiles.append(sched_while)
+            scheduler_role_emitted = True
         # ``c_input_warp_count > 0`` AND a non-empty
         # ``aux_tensor_descriptors`` adds a fifth role-local while for
         # the C-input warp (``cute_plan.md`` §7.5.3.2 producer-body
@@ -7179,6 +7691,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 # ``inline_aux_only`` is False here, so the builder returns the
                 # full role-local while statement (not the merge tuple).
                 assert isinstance(c_input_while, ast.stmt)
+                if xform_reg_budget is not None and isinstance(c_input_while, ast.If):
+                    c_input_while.body.insert(
+                        0,
+                        statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                        ),
+                    )
                 role_local_whiles.append(c_input_while)
         if uses_grouped_scheduler_mailbox:
             required_mailbox_fields, mailbox_writes = _literal_mailbox_access_fields(
@@ -7186,14 +7705,67 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 layout.work_tile_smem,
             )
             assert not mailbox_writes
-            role_local_whiles.insert(
-                scheduler_insert_index,
-                self._build_scheduler_warp_role_local_while(
-                    device_function,
-                    layout,
-                    required_mailbox_fields=frozenset(required_mailbox_fields),
-                ),
+            if cute_state.tcgen05.grouped_pre_rows is not None:
+                required_mailbox_fields = required_mailbox_fields | {
+                    _TCGEN05_GROUPED_SELECTED_MAILBOX_CTA_M,
+                    _TCGEN05_GROUPED_SELECTED_MAILBOX_PROBLEM_M,
+                    _TCGEN05_GROUPED_SELECTED_MAILBOX_GLOBAL_M_START,
+                }
+            sched_grp_while = self._build_scheduler_warp_role_local_while(
+                device_function,
+                layout,
+                required_mailbox_fields=frozenset(required_mailbox_fields),
             )
+            if xform_reg_budget is not None and plan_for_order is not None:
+                w_expr = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+                sched_grp_while = create(
+                    ast.If,
+                    test=expr_from_string(
+                        f"{w_expr} == cutlass.Int32({plan_for_order.scheduler_warp_id})"
+                    ),
+                    body=[
+                        statement_from_string(
+                            f"cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                        ),
+                        sched_grp_while,
+                    ],
+                    orelse=[],
+                )
+            role_local_whiles.insert(scheduler_insert_index, sched_grp_while)
+            scheduler_role_emitted = True
+        if xform_reg_budget is not None and plan_for_order is not None:
+            # Every idle warp in the control warpgroup (4..7) must also execute
+            # ``setmaxregister_decrease`` so the warpgroup meets Blackwell's
+            # uniform register-budget contract.
+            active_ctrl = {plan_for_order.exec_warp_id, plan_for_order.tma_warp_id}
+            if scheduler_role_emitted:
+                active_ctrl.add(plan_for_order.scheduler_warp_id)
+            if (
+                plan_for_order.has_c_input_warp
+                and plan_for_order.c_input_aux_tensor_descriptors
+            ):
+                active_ctrl.add(plan_for_order.c_input_warp_id)
+            if plan_for_order.has_prologue_coop_fwd_warp:
+                active_ctrl.add(plan_for_order.prologue_coop_fwd_warp_id)
+            idle_ctrl = sorted(
+                set(
+                    range(
+                        plan_for_order.epi_warp_count,
+                        plan_for_order.epi_warp_count + 4,
+                    )
+                )
+                - active_ctrl
+            )
+            if idle_ctrl:
+                w_expr = "cute.arch.make_warp_uniform(cute.arch.warp_idx())"
+                cond = " or ".join(
+                    f"{w_expr} == cutlass.Int32({wid})" for wid in idle_ctrl
+                )
+                role_local_whiles.append(
+                    statement_from_string(
+                        f"if {cond}:\n    cute.arch.setmaxregister_decrease({xform_reg_budget[1]})"
+                    )
+                )
         return role_local_whiles, shared_tile_body
 
     def setup_persistent_kernel(

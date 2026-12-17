@@ -76,8 +76,8 @@ The following knobs are either currently unsupported by the TileIR backend or ar
 
 | Knob | Modification | Rationale |
 |------|--------------|-----------|
-| `num_warps` | Constrained to `4` | Acts as a placeholder. The TileIR backend is expected to introduce broader support for other values in the future. |
-| `num_stages` | Changed from `IntegerFragment` to `EnumFragment` (range: 1-10) | Analogous to [`latency`](https://docs.nvidia.com/cuda/cutile-python/performance.html#load-store-performance-hints) in cuTile. Switching to EnumFragment allows for more discrete search directions, enhancing overall search effectiveness. |
+| `num_warps` | Powers of two from `1` to `32` (default `4`) | The number of worker warps per CTA (`num_worker_warps_per_cta` in CUDA Tile). |
+| `num_stages` | Changed from `IntegerFragment` to `EnumFragment` (range: 0-10, default `1`) | Analogous to [`latency`](https://docs.nvidia.com/cuda/cutile-python/performance.html#load-store-performance-hints) in cuTile. Switching to EnumFragment allows for more discrete search directions, enhancing overall search effectiveness. `0` emits no latency hint. |
 | `indexing` | Removed `block_ptr` type | The `block_ptr` indexing type is currently unsupported by the TileIR backend. `pointer` and `tensor_descriptor` indexing are available. |
 
 ## Usage Examples
@@ -159,6 +159,9 @@ the reached lanes within signed 64-bit range. Reading `tile.end` can
 still require the unsigned exclusive edge, which TileIR rejects if the
 compiler cannot prove it fits the signed type.
 
+A store through one tensor argument or host view and a load through another
+that aliases it are not ordered on TileIR.
+
 ### Unsupported Triton Operations
 
 There are some operations currently unsupported by the TileIR backend. Please refer to the [Triton-to-tile-IR README](https://github.com/triton-lang/Triton-to-tile-IR) for the latest list of unsupported operations.
@@ -179,8 +182,7 @@ Kernels using these operations should not be compiled with the TileIR backend.
 | **Eviction policies** | ❌ Not available | ✅ Supported |
 | **Warp specialization** | ❌ Not available | ✅ Supported |
 | **Range config options** | ❌ Not available | ✅ Supported |
-| **num_warps** | Fixed at 4 | Tunable |
-| **num_stages** | EnumFragment (1-10) | IntegerFragment |
+| **num_stages** | EnumFragment (0-10) | IntegerFragment |
 
 ## Checking CUDA Tile IR Backend Support
 

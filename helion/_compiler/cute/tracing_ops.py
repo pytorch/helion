@@ -16,18 +16,28 @@ import torch
 from torch._inductor.codegen.simd import constant_repr
 
 from ...language import _decorators
+from ...language import loops
+from ...language._tracing_ops import _for_loop
+from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import _if
 from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
 from ...language._tracing_ops import _new_var
+from ..ast_extension import ExtendedAST
+from ..ast_extension import LoopType
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from ..compile_environment import CompileEnvironment
 from ..dtype_utils import cast_ast
+from ..type_info import GridIndexType
+from ..type_info import IterType
+from ..type_info import SequenceType
+from ..type_info import TileIndexType
 from .block_uniform import block_uniform
 from .dtypes import masked_select_dtype
 from .handler_ops import extremum_result_kind
+from .state import cute_env_state
 from .synthetic_axes import branch_scope
 
 if TYPE_CHECKING:
@@ -35,6 +45,63 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
     from ..inductor_lowering import CodegenState
+
+
+@_decorators.codegen(_get_symnode, "cute")
+def _(state: CodegenState) -> ast.AST:
+    bypassed = state.device_function.cute_state.tcgen05.hier_k_bypassed_block_ids
+    if bypassed and state.fx_node is not None:
+        env = CompileEnvironment.current()
+        bid = env.resolve_block_id(state.fx_node.meta.get("val"))
+        if bid is not None and env.canonical_block_id(bid) in bypassed:
+            return expr_from_string("cutlass.Int32(0)")
+    return _get_symnode._codegen["common"](state)  # pyrefly: ignore[missing-attribute]
+
+
+@_decorators.codegen(_for_loop, "cute")
+def _cute_for_loop_codegen(state: CodegenState) -> list[object]:
+    if (
+        state.fx_node is not None
+        and state.fx_node
+        in state.device_function.cute_state.tcgen05.k_parts_absorbed_loops
+    ):
+        # Earlier K-part loop absorbed into the chain's final K-part tcgen05
+        # pipeline: emit no loop and forward the carried accumulator unchanged.
+        args = state.ast_args[3]
+        assert isinstance(args, list)
+        return list(args)
+    if (
+        state.fx_node is not None
+        and state.fx_node
+        in state.device_function.cute_state.tcgen05.side_k_reduction_absorbed_loops
+    ):
+        # Preceding side K-reduction loop absorbed into the tcgen05 pipeline:
+        # emit no loop and forward carried values unchanged.
+        args = state.ast_args[3]
+        assert isinstance(args, list)
+        return list(args)
+    if (
+        state.fx_node is not None
+        and (
+            bypass
+            := state.device_function.cute_state.tcgen05.hier_k_bypassed_outer_loops.get(
+                state.fx_node
+            )
+        )
+        is not None
+    ):
+        inner_graph_id, k_total = bypass
+        inner_state = state._replace(
+            proxy_args=[inner_graph_id, [0], [k_total], state.proxy_args[3]],
+            ast_args=[
+                state.ast_args[0],
+                [ast.Constant(0)],
+                [ast.Constant(k_total)],
+                state.ast_args[3],
+            ],
+        )
+        return state.get_graph(inner_graph_id).codegen(inner_state)
+    return state.get_graph(state.proxy_arg(0)).codegen(state)
 
 
 @_decorators.codegen(_if, "cute")
@@ -331,3 +398,74 @@ def _(state: CodegenState) -> ast.AST:
     return _masked_select(
         state, tensor, lambda dtype: cast_ast(state.ast_arg(1), dtype), block_ids
     )
+
+
+@_decorators.codegen(loops.tile, "cute")
+def _cute_tile_codegen(state: CodegenState) -> ast.AST:
+    """Drop the collapsed unit-grid batch axis and substitute its extent into
+    the unit-M axis when ``collapse_unit_m_shared_weight_batch_pass`` turned
+    ``hl.tile([B, 1, N], block_size=[1, None, None])`` into a 2-D ``[B, N]``
+    root grid."""
+    env = CompileEnvironment.current()
+    collapses = cute_env_state(env).unit_m_batch_collapse
+    if not collapses:
+        return loops._codegen_loop_helper(state)
+
+    for_loop = ExtendedAST.current()[-2]
+    type_info = ExtendedAST.current()[-1]._type_info
+    if (
+        not isinstance(for_loop, ast.For)
+        or for_loop._loop_type != LoopType.GRID
+        or not isinstance(type_info, IterType)
+    ):
+        return loops._codegen_loop_helper(state)
+    indices_raw = (
+        type_info.inner.unpack()
+        if isinstance(type_info.inner, SequenceType)
+        else [type_info.inner]
+    )
+    if not all(isinstance(t, (TileIndexType, GridIndexType)) for t in indices_raw):
+        return loops._codegen_loop_helper(state)
+    block_ids = [cast("TileIndexType | GridIndexType", t).block_id for t in indices_raw]
+    collapse = collapses.get(tuple(block_ids))
+    if collapse is None:
+        return loops._codegen_loop_helper(state)
+    b_pos, m_pos = collapse
+    begin_or_end, end_arg = state.proxy_args[:2]
+    if end_arg is None:
+        ends = (
+            list(begin_or_end)
+            if isinstance(begin_or_end, (list, tuple))
+            else [begin_or_end]
+        )
+        begins: list[object] = [0] * len(ends)
+    else:
+        begins = (
+            list(begin_or_end)
+            if isinstance(begin_or_end, (list, tuple))
+            else [begin_or_end]
+        )
+        ends = list(end_arg) if isinstance(end_arg, (list, tuple)) else [end_arg]
+    ends[m_pos] = ends[b_pos]
+    begins[m_pos] = begins[b_pos]
+    new_block_ids = [bid for idx, bid in enumerate(block_ids) if idx != b_pos]
+    new_begins = [v for idx, v in enumerate(begins) if idx != b_pos]
+    new_ends = [v for idx, v in enumerate(ends) if idx != b_pos]
+    new_proxy_args = list(state.proxy_args)
+    if end_arg is None:
+        new_proxy_args[0] = new_ends
+    else:
+        new_proxy_args[0] = new_begins
+        new_proxy_args[1] = new_ends
+    if (
+        len(new_proxy_args) > 2
+        and isinstance(new_proxy_args[2], (list, tuple))
+        and len(new_proxy_args[2]) == len(block_ids)
+    ):
+        new_proxy_args[2] = [
+            v for idx, v in enumerate(new_proxy_args[2]) if idx != b_pos
+        ]
+    state.tile_strategy.codegen_grid(
+        state._replace(proxy_args=new_proxy_args), new_block_ids, None
+    )
+    return expr_from_string("None")

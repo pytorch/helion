@@ -43,12 +43,14 @@ from .scalar_recipe import build_recipe
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     import torch
 
     from ..inductor_lowering import CodegenState
     from .packet_access import PacketAccess
     from .reduction_emitter import CuteBlockReductionEmitter
+    from .resident_sequence_cache import ConsumerLoopKeys
     from .resident_sequence_cache import SequenceCache
 
 
@@ -197,7 +199,7 @@ def sequence_reduction_expr(
         or total > 1024
         or total % threads
         or not linear
-        or emitter._lane_reduce_cluster_n() != 1
+        or emitter._lane_reduce_cluster_n(state) != 1
         or any(size != sizes.get(dimension, 1) for dimension, size in enumerate(launch))
     ):
         raise exc.BackendUnsupported(
@@ -699,6 +701,312 @@ class _LoweredSequence:
     uniform_carries: frozenset[str]
 
 
+_EXPENSIVE_MATH_OPS = frozenset(
+    {
+        "cute.math.erf",
+        "cute.math.exp",
+        "cute.math.exp2",
+        "cute.math.log",
+        "cute.math.log2",
+        "cute.math.log10",
+        "cute.math.rsqrt",
+        "cute.math.sqrt",
+        "cute.math.sin",
+        "cute.math.cos",
+        "cute.math.tanh",
+    }
+)
+_PRESERVED_FLOAT_MATH_OPS = frozenset(
+    {
+        *_EXPENSIVE_MATH_OPS,
+        "cute.math.abs",
+        "cute.math.fma",
+    }
+)
+
+
+_PY_SCALAR_DTYPE = "_py_scalar"
+
+
+def _inferred_expr_dtype(
+    expression: ast.expr,
+    step_dtypes: Mapping[str, str],
+    tensor_dtypes: Mapping[str, str],
+) -> str | None:
+    """Exact emitted CuTe dtype of a pure inner expression, never guessing."""
+    direct = _dtype(expression, tensor_dtypes)
+    if direct is not None:
+        return direct
+    if (
+        isinstance(expression, ast.Constant)
+        and isinstance(expression.value, (int, float))
+        and not isinstance(expression.value, bool)
+    ):
+        return _PY_SCALAR_DTYPE
+    if isinstance(expression, ast.Name):
+        return step_dtypes.get(expression.id)
+    if isinstance(expression, ast.UnaryOp) and isinstance(
+        expression.op, (ast.UAdd, ast.USub)
+    ):
+        return _inferred_expr_dtype(expression.operand, step_dtypes, tensor_dtypes)
+    if isinstance(expression, ast.BinOp) and isinstance(
+        expression.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+    ):
+        ld = _inferred_expr_dtype(expression.left, step_dtypes, tensor_dtypes)
+        rd = _inferred_expr_dtype(expression.right, step_dtypes, tensor_dtypes)
+        if isinstance(expression.op, ast.Div):
+            # In CuTe DSL ``Int32 / Int32`` promotes to Float32, so only preserve
+            # floating-point dtypes for true division.
+            if ld in {"cutlass.Float32", "cutlass.Float64"} and rd in {
+                ld,
+                _PY_SCALAR_DTYPE,
+            }:
+                return ld
+            if rd in {"cutlass.Float32", "cutlass.Float64"} and ld == _PY_SCALAR_DTYPE:
+                return rd
+            return None
+        if ld is not None and ld == rd:
+            return ld
+        if ld in {"cutlass.Float32", "cutlass.Float64"} and rd == _PY_SCALAR_DTYPE:
+            return ld
+        if rd in {"cutlass.Float32", "cutlass.Float64"} and ld == _PY_SCALAR_DTYPE:
+            return rd
+        return None
+    if isinstance(expression, ast.Call):
+        path = _qualified(expression.func)
+        if path in _PRESERVED_FLOAT_MATH_OPS and expression.args:
+            arg_dt = _inferred_expr_dtype(
+                expression.args[0], step_dtypes, tensor_dtypes
+            )
+            if arg_dt in {"cutlass.Float32", "cutlass.Float64"}:
+                return arg_dt
+    return None
+
+
+def _identity_matches(expr: ast.expr, identity_expr: str) -> bool:
+    """True when ``expr`` is the exact same numeric identity constant as ``identity_expr``."""
+    raw = ast.unparse(expr).strip()
+    target = identity_expr.strip()
+    if raw == target:
+        return True
+    # Normalize float literal forms like ``cutlass.Float32(0)`` vs ``cutlass.Float32(0.0)``.
+    for norm in (
+        ("cutlass.Float32(0)", "cutlass.Float32(0.0)"),
+        ("cutlass.Float32(1)", "cutlass.Float32(1.0)"),
+        ("cutlass.Float64(0)", "cutlass.Float64(0.0)"),
+        ("cutlass.Float64(1)", "cutlass.Float64(1.0)"),
+    ):
+        if raw in norm and target in norm:
+            return True
+    return False
+
+
+def _oob_zero_value(
+    expr: ast.expr,
+    *,
+    bound_names: set[str],
+    extent: int,
+    defs: Mapping[str, ast.expr],
+    depth: int = 0,
+) -> bool:
+    """True when ``expr`` provably evaluates to 0 whenever ``bound_names >= extent``."""
+    if depth > 12:
+        return False
+    from .resident_sequence_cache import _cond_enforces_lt
+
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (int, float)):
+        return not isinstance(expr.value, bool) and expr.value == 0
+    if isinstance(expr, ast.Name):
+        sub = defs.get(expr.id)
+        return (
+            _oob_zero_value(
+                sub,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+            if sub is not None
+            else False
+        )
+    if isinstance(expr, ast.IfExp):
+        if _cond_enforces_lt(
+            expr.test, bound_names=bound_names, extent=extent, defs=defs
+        ):
+            return _oob_zero_value(
+                expr.orelse,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+        return False
+    if isinstance(expr, ast.Call):
+        path = _qualified(expr.func)
+        if (
+            path is not None
+            and path.startswith("cutlass.")
+            and path[8:] in _NUMERIC_TYPES
+            and len(expr.args) == 1
+            and not expr.keywords
+        ):
+            return _oob_zero_value(
+                expr.args[0],
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+        return False
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        return _oob_zero_value(
+            expr.operand,
+            bound_names=bound_names,
+            extent=extent,
+            defs=defs,
+            depth=depth + 1,
+        )
+    if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, (ast.Add, ast.Sub)):
+            return _oob_zero_value(
+                expr.left,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            ) and _oob_zero_value(
+                expr.right,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+        if isinstance(expr.op, ast.Mult):
+            # Both operands are pure finite lane values (e.g. ``v_2 * v_2``);
+            # require both zero so ``0 * inf`` cannot produce NaN.
+            return _oob_zero_value(
+                expr.left,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            ) and _oob_zero_value(
+                expr.right,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+    return False
+
+
+def _strided_region_live_lanes(
+    region: SequenceRegion,
+    lane_loop: ast.For,
+    steps: list[_Step],
+    one_trip_bound: int | None,
+) -> int:
+    """Return ``ceil(E / (T * V))`` when trailing lanes of a one-trip strided
+    region are provably out of bounds and every reduction folds its identity."""
+    if one_trip_bound is None or not lane_loop.body:
+        return region.lane_extent
+    from .resident_sequence_cache import _cond_enforces_lt
+    from .resident_sequence_cache import collect_strided_bounds_and_defs
+    from .resident_sequence_cache import match_strided_lane_base
+
+    assert isinstance(region.loop.target, ast.Name)
+    matched = match_strided_lane_base(
+        lane_loop.body[0],
+        origin_var=region.loop.target.id,
+        lane_var=region.lane_var,
+    )
+    if matched is None:
+        return region.lane_extent
+    base_name, threads, stride_v = matched
+    live = (one_trip_bound + threads * stride_v - 1) // (threads * stride_v)
+    if not (1 <= live < region.lane_extent):
+        return region.lane_extent
+    bound_names, defs = collect_strided_bounds_and_defs(
+        lane_loop, base_name=base_name, vector_var=region.vector_var
+    )
+    for step in steps:
+        if step.marker is None:
+            continue
+        inp = defs.get(step.marker.input_name)
+        explicit_identity = (
+            isinstance(inp, ast.IfExp)
+            and _cond_enforces_lt(
+                inp.test, bound_names=bound_names, extent=one_trip_bound, defs=defs
+            )
+            and _identity_matches(inp.orelse, step.marker.identity_expr)
+        )
+        zero_sum_identity = (
+            step.marker.reduction_type == "sum"
+            and inp is not None
+            and _identity_matches(
+                cast("ast.expr", expr_from_string("cutlass.Float32(0.0)")),
+                step.marker.identity_expr,
+            )
+            and _oob_zero_value(
+                inp, bound_names=bound_names, extent=one_trip_bound, defs=defs
+            )
+        )
+        if not (explicit_identity or zero_sum_identity):
+            return region.lane_extent
+    return live
+
+
+def _step_has_expensive_or_multi_load(
+    step_name: str,
+    steps: list[_Step],
+    by_name: Mapping[str, int],
+    vectors: set[str],
+) -> bool:
+    """True when ``step_name``'s producer DAG either evaluates a transcendental/
+    division op (e.g. ``erf`` in GELU) or combines >= 2 distinct memory leaves
+    (e.g. ``r + y`` in residual LayerNorm)."""
+    visited: set[int] = set()
+    pending = [step_name]
+    mem_leaves = 0
+    has_expensive = False
+    while pending:
+        name = pending.pop()
+        idx = by_name.get(name)
+        if idx is None or idx in visited:
+            continue
+        visited.add(idx)
+        step = steps[idx]
+        if not isinstance(step.statement, ast.Assign):
+            continue
+        val = step.statement.value
+        if _is_memory_leaf(val, vectors):
+            if not step.outer:
+                mem_leaves += 1
+            continue
+        for node in ast.walk(val):
+            if (
+                (
+                    isinstance(node, ast.Call)
+                    and _qualified(node.func) in _EXPENSIVE_MATH_OPS
+                )
+                or isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Div)
+            ):
+                has_expensive = True
+        pending.extend(step.reads)
+    return has_expensive or mem_leaves >= 2
+
+
+def _dtype_bits(dtype: str) -> int:
+    if dtype.endswith(("64",)):
+        return 64
+    if dtype.endswith(("16",)):
+        return 16
+    if dtype.endswith(("8",)):
+        return 8
+    return 32
+
+
 def _lower_region(
     region: SequenceRegion,
     *,
@@ -710,8 +1018,12 @@ def _lower_region(
     new_var: Callable[..., str],
     live_out: set[str],
     known_carries: Mapping[int, tuple[SequenceRegion, frozenset[str]]],
+    constexpr_values: Mapping[str, int],
+    consumer_loops: Sequence[ConsumerLoopKeys] = (),
 ) -> _LoweredSequence:
     from .resident_sequence_cache import cache_for_value
+    from .resident_sequence_cache import memory_key
+    from .resident_sequence_cache import one_trip_extent
 
     body = region.loop.body
     if len(body) != 1 or not isinstance(body[0], ast.For):
@@ -853,18 +1165,82 @@ def _lower_region(
             if canonical in varying:
                 raise _Decline
 
+    one_trip_bound = one_trip_extent(region.loop, constexpr_values)
+    effective_lane_extent = _strided_region_live_lanes(
+        region, lane_loop, steps, one_trip_bound
+    )
+    effective_elements = effective_lane_extent * region.vector_width
+
     candidates: dict[str, str] = {}
+    cross_loop_candidates: dict[str, str] = {}
     if resident:
-        for step in steps:
-            if (
-                step.varying
-                and not step.outer
-                and isinstance(step.statement, ast.Assign)
-                and _is_memory_leaf(step.statement.value, vectors)
-            ):
+        step_dtypes: dict[str, str] = {}
+        derived_with_key: dict[str, tuple[str, str]] = {}
+        matching_consumers = [
+            cl
+            for cl in consumer_loops
+            if (cl.lane_extent, cl.vector_width)
+            == (region.lane_extent, region.vector_width)
+        ]
+        for idx_s, step in enumerate(steps):
+            if not isinstance(step.statement, ast.Assign):
+                continue
+            inferred_dt = _inferred_expr_dtype(
+                step.statement.value, step_dtypes, tensor_dtypes
+            )
+            if inferred_dt is not None:
+                step_dtypes[step.name] = inferred_dt
+            if not step.varying or step.outer:
+                continue
+            if _is_memory_leaf(step.statement.value, vectors):
                 dtype = _dtype(step.statement.value, tensor_dtypes)
                 if dtype is not None:
                     candidates[step.name] = dtype
+            if (
+                matching_consumers
+                and inferred_dt is not None
+                and inferred_dt != _PY_SCALAR_DTYPE
+            ):
+                assert isinstance(region.loop.target, ast.Name)
+                key = memory_key(
+                    step.statement.value,
+                    [*prefix, *statements[:idx_s]],
+                    origin=region.loop.target.id,
+                    lane=region.lane_var,
+                    vector=region.vector_var,
+                    rename_groups=rename_groups,
+                    tensor_dtypes=tensor_dtypes,
+                )
+                if key is not None:
+                    derived_with_key[step.name] = (key, inferred_dt)
+        if derived_with_key and matching_consumers:
+            key_to_step: dict[str, tuple[str, str]] = {}
+            for sname, (skey, sdt) in derived_with_key.items():
+                key_to_step.setdefault(skey, (sname, sdt))
+            maximal_keys: set[str] = set()
+            for cl in matching_consumers:
+                matched_lhs: dict[str, str] = {
+                    lhs: key
+                    for lhs, key, _ in cl.entries
+                    if key is not None and key in key_to_step
+                }
+                if not matched_lhs:
+                    continue
+                unmatched_reads: set[str] = set(cl.external_reads)
+                for lhs, _, entry_reads in cl.entries:
+                    if lhs not in matched_lhs:
+                        unmatched_reads.update(entry_reads)
+                for lhs, key in matched_lhs.items():
+                    if lhs in unmatched_reads:
+                        maximal_keys.add(key)
+            for mkey in key_to_step:
+                if mkey not in maximal_keys:
+                    continue
+                sname, sdt = key_to_step[mkey]
+                if sname not in candidates and _step_has_expensive_or_multi_load(
+                    sname, steps, by_name, vectors
+                ):
+                    cross_loop_candidates[sname] = sdt
     caches: dict[str, str] = {}
     cached: set[str] = set()
     result: list[ast.stmt] = []
@@ -911,11 +1287,9 @@ def _lower_region(
                 pending.extend(step.reads)
         return selected
 
-    needed_later: dict[str, bool] = {}
-    for name in candidates:
-        visits = 0
-        for level in range(stages):
-            roots = set().union(
+    level_closures = [
+        closure(
+            set().union(
                 *(
                     _reads(
                         expr_from_string(
@@ -925,29 +1299,39 @@ def _lower_region(
                     for step in steps
                     if step.marker is not None and step.level == level
                 )
-            )
-            visits += int(by_name[name] in closure(roots, level))
-        needed_later[name] = visits > 1
-    for name, dtype in candidates.items():
-        if not needed_later[name]:
-            continue
-        bits = (
-            64
-            if dtype.endswith(("64",))
-            else 16
-            if dtype.endswith(("16",))
-            else 8
-            if dtype.endswith(("8",))
-            else 32
+            ),
+            level,
         )
-        fragment_bytes += region.elements_per_thread * bits // 8
+        for level in range(stages)
+    ]
+    for name, dtype in candidates.items():
+        visits = sum(int(by_name[name] in selected) for selected in level_closures)
+        if visits <= 1:
+            continue
+        fragment_bytes += effective_elements * _dtype_bits(dtype) // 8
         if fragment_bytes > _MAX_FRAGMENT_BYTES:
             raise _Decline
         buffer = new_var("sequence_values")
         caches[name] = buffer
         setup.append(
             statement_from_string(
-                f"{buffer} = cute.make_rmem_tensor(({region.elements_per_thread},), {dtype})"
+                f"{buffer} = cute.make_rmem_tensor(({effective_elements},), {dtype})"
+            )
+        )
+    for name, dtype in cross_loop_candidates.items():
+        # Only export a cross-loop cache for a step actually emitted by at
+        # least one producer marker level (otherwise its buffer is never written).
+        if not any(by_name[name] in selected for selected in level_closures):
+            continue
+        add_bytes = effective_elements * _dtype_bits(dtype) // 8
+        if fragment_bytes + add_bytes > _MAX_FRAGMENT_BYTES:
+            continue
+        fragment_bytes += add_bytes
+        buffer = new_var("sequence_values")
+        caches[name] = buffer
+        setup.append(
+            statement_from_string(
+                f"{buffer} = cute.make_rmem_tensor(({effective_elements},), {dtype})"
             )
         )
     if caches:
@@ -974,6 +1358,8 @@ def _lower_region(
                 origin,
                 rename_groups,
                 tensor_dtypes=tensor_dtypes,
+                effective_lane_extent=effective_lane_extent,
+                one_trip_bound=one_trip_bound,
             )
             if cache is not None:
                 exports.append(cache)
@@ -989,7 +1375,7 @@ def _lower_region(
         else:
             contents = inner_body
         loop = statement_from_string(
-            f"for {region.lane_var} in cutlass.range_constexpr({region.lane_extent}):\n    pass"
+            f"for {region.lane_var} in cutlass.range_constexpr({effective_lane_extent}):\n    pass"
         )
         assert isinstance(loop, ast.For)
         loop.body = contents
@@ -1091,9 +1477,13 @@ def materialize_resident_sequences(
     resident: bool,
 ) -> list[ast.AST]:
     """Apply all admitted regions transactionally, or decline this config."""
+    from .resident_sequence_cache import collect_consumer_loops
+    from .resident_sequence_cache import one_trip_extent
     from .resident_sequence_cache import reuse_sequence_cache
+    from .resident_sequence_cache import strided_live_lanes_for_consumer
 
     rename_groups = context.rename_groups
+    region_ids = set(regions)
     try:
         if not regions:
             raise _Decline
@@ -1121,7 +1511,7 @@ def materialize_resident_sequences(
             for statement in reversed(statements):
                 live_after[id(statement)] = set(live)
                 live = live_in([_canonical(statement, rename_groups)], live)
-            for statement in statements:
+            for stmt_idx, statement in enumerate(statements):
                 region = regions.get(id(statement))
                 if region is not None:
                     iterator = region.loop.iter
@@ -1152,6 +1542,17 @@ def materialize_resident_sequences(
                         )
                         | live_after[id(statement)]
                     )
+                    consumer_loops = (
+                        collect_consumer_loops(
+                            statements[stmt_idx + 1 :],
+                            prefix=[*dominating, cast("ast.stmt", statement)],
+                            region_ids=region_ids,
+                            rename_groups=rename_groups,
+                            tensor_dtypes=context.tensor_dtypes,
+                        )
+                        if resident
+                        else []
+                    )
                     lowered = _lower_region(
                         region,
                         prefix=dominating,
@@ -1162,6 +1563,8 @@ def materialize_resident_sequences(
                         new_var=context.new_var,
                         live_out=body_live,
                         known_carries=known_carries,
+                        constexpr_values=context.constexpr_values,
+                        consumer_loops=consumer_loops,
                     )
                     replacement = _clone(statement)
                     assert isinstance(replacement, ast.For)
@@ -1188,6 +1591,8 @@ def materialize_resident_sequences(
                             dominating,
                             rename_groups,
                             tensor_dtypes=context.tensor_dtypes,
+                            constexpr_values=context.constexpr_values,
+                            live_out=live_after[id(statement)],
                         )
                         if not nested_regions and caches
                         else None
@@ -1230,6 +1635,45 @@ def materialize_resident_sequences(
                             body_live,
                         ),
                     )
+                    if (
+                        not nested_regions
+                        and len(replacement.body) == 1
+                        and isinstance(replacement.body[0], ast.For)
+                        and isinstance(replacement.target, ast.Name)
+                        and (
+                            ot_e := one_trip_extent(
+                                replacement, context.constexpr_values
+                            )
+                        )
+                        is not None
+                    ):
+                        inner_lane = replacement.body[0]
+                        if (
+                            isinstance(inner_lane.target, ast.Name)
+                            and getattr(inner_lane, HELION_LANE_LOOP_VAR_ATTR, None)
+                            == inner_lane.target.id
+                            and (inner_ext := _literal_loop_extent(inner_lane))
+                            is not None
+                            and (
+                                trimmed := strided_live_lanes_for_consumer(
+                                    inner_lane,
+                                    origin_var=replacement.target.id,
+                                    extent=ot_e,
+                                    lane_extent=inner_ext,
+                                    live_out=live_after[id(statement)],
+                                    rename_groups=rename_groups,
+                                )
+                            )
+                            is not None
+                        ):
+                            # Keep ``range(trimmed)`` here so one_trip_packets
+                            # unrolls to ``cutlass.range_constexpr`` only when
+                            # joining shared packets (avoiding forced unrolling
+                            # of standalone loops).
+                            inner_lane.iter = cast(
+                                "ast.expr",
+                                expr_from_string(f"range({trimmed})"),
+                            )
                     result.append(replacement)
                 elif isinstance(statement, ast.If):
                     proof_prefix = [

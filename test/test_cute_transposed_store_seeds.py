@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -13,6 +14,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
+from helion._compiler.cute import staged_loads
 from helion._compiler.cute import staged_stores
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
@@ -4517,6 +4519,568 @@ def test_permuted_inner_seeds_cover_4d_head_permute_copies() -> None:
         )
 
 
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _rank2_pad_transpose(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    m, n = out0.shape
+    src_n = in0.size(1)
+    for tile_y, tile_x in hl.tile([m, n]):
+        mask = tile_x.index < src_n
+        val = hl.load(in0, [tile_y, tile_x], extra_mask=mask.reshape([1, tile_x]))
+        out0[tile_y, tile_x] = torch.where(mask.reshape([1, tile_x]), val, 0.0).to(
+            torch.bfloat16
+        )
+
+
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _narrow_sliding_unfold(
+    in0: torch.Tensor, out0: torch.Tensor, seq_len: hl.constexpr, pad: hl.constexpr
+) -> None:
+    total, chan, win = out0.shape
+    for tile_z, tile_y, tile_x in hl.tile([total, chan, win]):
+        pos = (-pad) + tile_x.index + (tile_z.index.reshape([tile_z, 1]) % seq_len)
+        mask = (pos >= 0) & (pos < seq_len)
+        idx = (-pad) + tile_x.index + tile_z.index.reshape([tile_z, 1])
+        val = hl.load(
+            in0,
+            [idx, tile_y],
+            extra_mask=mask.reshape([tile_z, tile_x, 1]),
+        ).permute(0, 2, 1)
+        out0[tile_z, tile_y, tile_x] = torch.where(
+            mask.reshape([tile_z, 1, tile_x]), val, 0.0
+        ).to(torch.bfloat16)
+
+
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _strided_narrow_unfold(
+    in0: torch.Tensor, out0: torch.Tensor, seq_len: hl.constexpr, pad: hl.constexpr
+) -> None:
+    total, chan, win = out0.shape
+    for tile_z, tile_y, tile_x in hl.tile([total, chan, win]):
+        pos = (-pad) + tile_x.index + 2 * (tile_z.index.reshape([tile_z, 1]) % seq_len)
+        mask = (pos >= 0) & (pos < seq_len)
+        idx = (-pad) + tile_x.index + 2 * tile_z.index.reshape([tile_z, 1])
+        val = hl.load(
+            in0,
+            [idx, tile_y],
+            extra_mask=mask.reshape([tile_z, tile_x, 1]),
+        ).permute(0, 2, 1)
+        out0[tile_z, tile_y, tile_x] = torch.where(
+            mask.reshape([tile_z, 1, tile_x]), val, 0.0
+        ).to(torch.bfloat16)
+
+
+def test_rank2_staged_load_seed_emitted_and_renders_smem() -> None:
+    """Rank-2 pure-tile transposes emit ``cute_staged_load=True`` SMEM seeds
+    (``rank2_staged_load_stores`` -> ``_rank2_staged_load_seeds``), while
+    kernels with a competing rank-2 store in the opposite orientation or grids
+    below ``RANK2_STAGED_MIN_CTAS`` decline."""
+    with cpu_render_target():
+        in0 = torch.empty_strided((1024, 50265), (1, 1024), dtype=torch.bfloat16)
+        out0 = torch.empty_strided((1024, 50272), (50272, 1), dtype=torch.bfloat16)
+        bound = cpu_bind(_rank2_pad_transpose, (in0, out0), capability=(10, 3))
+        staged_seeds = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+        ]
+        assert len(staged_seeds) == 2
+        assert staged_seeds[0].config["block_sizes"] == [256, 64]
+        assert staged_seeds[0].config["num_threads"] == [64, 4]
+        assert staged_seeds[0].config["cute_lane_layouts"] == ["strided", "strided"]
+        assert staged_seeds[1].config["block_sizes"] == [128, 64]
+        assert staged_seeds[1].config["num_threads"] == [32, 8]
+        code = bound.to_code(bound.config_spec.normalized_config(staged_seeds[0]))
+        assert "_cta_image" in code
+        assert "_cute_store_u16_vec(" in code
+
+        # Competing rank-2 store in the opposite orientation (`_cast_both_ways`)
+        # with packet-aligned 16384-element rows (512x16384 -> >=128 CTAs):
+        # `_rank2_staged_load_seeds` would accept it on its own, so
+        # `rank2_staged_load_stores`'s opposite-store check decides the refusal.
+        x = torch.empty((16384, 512), dtype=torch.float32)
+        out_t = torch.empty((512, 16384), dtype=torch.bfloat16)
+        bound_both = cpu_bind(_cast_both_ways, (x, out_t), capability=(10, 3))
+        assert not any(
+            s.config.get("cute_staged_load") is True
+            for s in bound_both.config_spec.compiler_seed_configs
+        )
+
+        # Small rank-2 transpose whose 256x64 and 128x64 grids fall below
+        # `RANK2_STAGED_MIN_CTAS` (1500x384 -> 36 and 72 CTAs) declines so large
+        # 256-thread SMEM tiles do not underutilize the GPU.
+        in_small_r2 = torch.empty_strided((1500, 384), (1, 1500), dtype=torch.bfloat16)
+        out_small_r2 = torch.empty_strided((1500, 384), (384, 1), dtype=torch.bfloat16)
+        bound_small_r2 = cpu_bind(
+            _rank2_pad_transpose, (in_small_r2, out_small_r2), capability=(10, 3)
+        )
+        assert not any(
+            s.config.get("cute_staged_load") is True
+            for s in bound_small_r2.config_spec.compiler_seed_configs
+        )
+
+        # Sub-range tile loop (`hl.tile([128, 128])`) over a large (4096, 4096)
+        # tensor: the 128-CTA cutoff counts the tiled loop range (2 CTAs), not
+        # the full tensor dimensions (2048 CTAs), so it declines cleanly.
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def _subrange_transpose(src: torch.Tensor, dst: torch.Tensor) -> None:
+            for tile_y, tile_x in hl.tile([128, 128]):
+                dst[tile_y, tile_x] = src[tile_y, tile_x]
+
+        in_big = torch.empty_strided((4096, 4096), (1, 4096), dtype=torch.bfloat16)
+        out_big = torch.empty_strided((4096, 4096), (4096, 1), dtype=torch.bfloat16)
+        bound_sub = cpu_bind(_subrange_transpose, (in_big, out_big), capability=(10, 3))
+        assert not any(
+            s.config.get("cute_staged_load") is True
+            for s in bound_sub.config_spec.compiler_seed_configs
+        )
+
+
+def test_gathered_linear_staged_store_seeds_narrow_inner_dim() -> None:
+    """Gathered-load transposed stores with narrow/odd inner store dims
+    (``2 <= store_extent < 16``) emit 1D linear ``cute_staged_store=True``
+    seeds whose load blocks divide the channel dim cleanly, survive flat
+    search-space transfer, and render both vectorized gathered loads and
+    128-bit coalesced staged store flushes."""
+    with cpu_render_target():
+        for total, chan, win, seq_len in (
+            (4096, 192, 7, 256),
+            (4096, 256, 9, 256),
+            (4096, 384, 9, 256),
+        ):
+            pad = (win - 1) // 2
+            in0 = torch.empty((total, chan), dtype=torch.bfloat16)
+            out0 = torch.empty((total, chan, win), dtype=torch.bfloat16)
+            bound = cpu_bind(
+                _narrow_sliding_unfold,
+                (in0, out0, seq_len, pad),
+                capability=(10, 3),
+            )
+            assert bound.config_spec.cute_lane_gather_store_sites is True
+            staged_seeds = [
+                s
+                for s in bound.config_spec.compiler_seed_configs
+                if s.config.get("cute_staged_store") is True
+            ]
+            assert 1 <= len(staged_seeds) <= 5
+            for seed in staged_seeds:
+                assert chan % seed.config["block_sizes"][1] == 0
+                assert seed.config["loop_orders"] == [[0, 2, 1]]
+            # Verify `cute_staged_store=True` survives flat-spec transfer into
+            # the autotuner's initial population.
+            cg = bound.config_spec.create_config_generation()
+            flat_staged = [
+                cfg
+                for _, cfg in cg.seed_flat_config_pairs()
+                if cfg.get("cute_staged_store") is True
+            ]
+            assert len(flat_staged) == len(staged_seeds)
+            code = bound.to_code(bound.config_spec.normalized_config(staged_seeds[0]))
+            assert "alloc_smem" in code
+            assert "_cta_stage_packet" in code
+            assert "ir.VectorType.get(" in code.split("sync_threads")[0]
+
+        # Non-packet-aligned channel dim (chan=12 bf16 takes no 16B/32B load
+        # packet) declines cleanly.
+        in_small = torch.empty((64, 12), dtype=torch.bfloat16)
+        out_small = torch.empty((64, 12, 7), dtype=torch.bfloat16)
+        bound_small = cpu_bind(
+            _narrow_sliding_unfold, (in_small, out_small, 16, 3), capability=(10, 3)
+        )
+        assert not any(
+            s.config.get("cute_staged_store") is True
+            for s in bound_small.config_spec.compiler_seed_configs
+        )
+
+        # Scaled/strided gather where `cute_lane_gather_store_sites` is False
+        # must not emit `cute_staged_store=True` seeds (which would fail
+        # normalization or lose the knob during flat-spec transfer).
+        in_strided = torch.empty((512, 256), dtype=torch.bfloat16)
+        out_strided = torch.empty((256, 256, 7), dtype=torch.bfloat16)
+        bound_strided = cpu_bind(
+            _strided_narrow_unfold,
+            (in_strided, out_strided, 128, 3),
+            capability=(10, 3),
+        )
+        assert bound_strided.config_spec.cute_lane_gather_store_sites is False
+        assert not any(
+            s.config.get("cute_staged_store") is True
+            for s in bound_strided.config_spec.compiler_seed_configs
+        )
+
+        # Padded output window (stride 8 on dim 1 for extent 7) leaves holes in
+        # the CTA span, so `span_layout` declines and no staged seed is planted.
+        in_pad = torch.empty((4096, 192), dtype=torch.bfloat16)
+        out_pad = torch.empty((4096, 192, 8), dtype=torch.bfloat16)[..., :7]
+        bound_pad = cpu_bind(
+            _narrow_sliding_unfold, (in_pad, out_pad, 256, 3), capability=(10, 3)
+        )
+        assert not any(
+            s.config.get("cute_staged_store") is True
+            for s in bound_pad.config_spec.compiler_seed_configs
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gathered_mod_transpose(in0: torch.Tensor, out0: torch.Tensor) -> None:
+    z, y, x = out0.size()
+    for tile_z, tile_y, tile_x in hl.tile([z, y, x]):
+        row = (
+            512 * tile_x.index
+            + 8192 * (tile_z.index.reshape([tile_z, 1]) % 16)
+            + (tile_z.index.reshape([tile_z, 1]) // 16)
+        )
+        out0[tile_z, tile_y, tile_x] = in0[row, tile_y].permute(0, 2, 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _dual_output_masked_batched_transpose(
+    in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor
+) -> None:
+    s, h, d = in0.size()
+    for tile_z, tile_y, tile_x in hl.tile([s, h, d]):
+        mask = tile_x.index < 64
+        v0 = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=mask).to(torch.float32)
+        v1 = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=~mask).to(torch.float32)
+        val = torch.where(mask, v0 * 2.0, v1).to(torch.bfloat16)
+        out0[tile_z, tile_y, tile_x] = val
+        out1[tile_z, tile_y, tile_x] = val
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _masked_only_batched_transpose(in0: torch.Tensor, out1: torch.Tensor) -> None:
+    s, h, d = in0.size()
+    for tile_z, tile_y, tile_x in hl.tile([s, h, d]):
+        mask = tile_x.index < 64
+        v0 = hl.load(in0, [tile_z, tile_y, tile_x], extra_mask=mask).to(torch.float32)
+        out1[tile_z, tile_y, tile_x] = (v0 * 2.0).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _unmasked_dual_output_batched_transpose(
+    in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor
+) -> None:
+    s, h, d = in0.size()
+    for tile_z, tile_y, tile_x in hl.tile([s, h, d]):
+        val = (in0[tile_z, tile_y, tile_x].to(torch.float32) * 2.0).to(torch.bfloat16)
+        out0[tile_z, tile_y, tile_x] = val
+        out1[tile_z, tile_y, tile_x] = val
+
+
+def test_gathered_mod_transpose_relabels_and_seeds_multi_batch() -> None:
+    """CTA-uniform ``_cute_python_mod`` (both at top level and inside counted
+    batch loops) is recognized by ``staged_stores``/``staged_loads``, so
+    ``stage_cta_loads`` observes the gathered load, relabels threads for
+    coalesced loads, swizzles ``_cta_store``, and ``_gathered_staged_store_seeds``
+    plants multi-batch CTAs (4 and 8) alongside batch-1 when the 2D box is
+    <= 4 KiB."""
+    in0 = torch.empty((131072, 64), dtype=torch.bfloat16)
+    out0 = torch.empty((8192, 64, 16), dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _gathered_mod_transpose, (in0, out0), capability=(10, 3), num_sm=160
+        )
+        staged = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+        ]
+        batch_sizes = {s.config["block_sizes"][0] for s in staged}
+        assert {1, 4, 8} <= batch_sizes
+        for cfg in staged:
+            code = bound.to_code(cfg)
+            assert "_cta_store = cute.arch.alloc_smem(" in code
+            assert "_cta_thread_" in code
+            assert "_cta_store_swizzle" in code
+        gen = bound.config_spec.create_config_generation()
+        gen_batches = {
+            cfg.config["block_sizes"][0]
+            for _, cfg in gen.seed_flat_config_pairs()
+            if cfg.config.get("cute_staged_load") is True
+        }
+        assert {1, 4, 8} <= gen_batches
+
+
+def test_load_interpreter_warp_offset_guards_mult_and_cta_symbols() -> None:
+    """``_LoadInterpreter._eval_warp_offset`` must not zero a thread-varying
+    product when the other factor is an unknown CTA-uniform expression, and
+    ``record_pointer_access`` must strip all CTA symbols whenever any term uses
+    the warp-only fallback (including symbols from exact terms after it)."""
+    interp = staged_loads._LoadInterpreter(
+        tensor="out0",
+        sites=(),
+        terms={},
+        site_tests={},
+        stores={},
+        load_calls={},
+        strides={("in0", 0): 64, ("in0", 1): 1},
+        constexpr_values={},
+        thread_block_dims=(8, 16, 1),
+    )
+    interp.execute(ast.parse("offset_0 = cute.arch.block_idx()[0]").body[0])
+    interp.execute(ast.parse("offset_1 = cute.arch.block_idx()[1]").body[0])
+    interp.depth = 1
+    tid = interp.eval(ast.parse("cute.arch.thread_idx()[0]", mode="eval").body)
+    assert isinstance(tid, staged_stores._Affine)
+    interp.bind("indices_1", tid)
+    # Inside a counted loop (depth > 0), _cute_python_mod(offset_0, 16) is
+    # CTA-uniform but not promoted to a top-level _Symbol.
+    interp.execute(ast.parse("u = _cute_python_mod(offset_0, 16)").body[0])
+    assert "u" in interp.uniform_names
+    # Multiplying thread-varying indices_1 by unknown uniform `u` must decline
+    # instead of returning _Affine(0).
+    prod = ast.parse("indices_1 * u", mode="eval").body
+    assert interp._eval_warp_offset(prod) is None
+    # Recording `in0.iterator + u * 64 + (offset_1 + indices_1)` must strip
+    # `offset_1`'s CTA symbol even though it appears AFTER the fallback term `u`.
+    ptr = ast.parse("in0.iterator + u * 64 + (offset_1 + indices_1)", mode="eval").body
+    interp.record_pointer_access(ptr, "in0", 2, 8, interp.observed_loads)
+    assert len(interp.observed_loads) == 1
+    assert not interp.observed_loads[0].offset.symbols
+
+
+def test_dual_output_masked_batched_transpose_seeds_staged_store() -> None:
+    """A rank-3+ batched layout store whose load is masked or shares the kernel
+    with a store contiguous on ``store.other`` gets ``_batched_staged_store_seeds``
+    vectorizing along ``store.other`` while staging the transposed output."""
+    in0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out1 = torch.empty_strided((128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16)
+    with cpu_render_target():
+        # Both masked load and competing store on store.other.
+        bound = cpu_bind(
+            _dual_output_masked_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        other_vec_staged = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert other_vec_staged
+        for cfg in other_vec_staged:
+            code = bound.to_code(cfg)
+            assert "_cta_store = cute.arch.alloc_smem(" in code
+            assert "_cute_store_u16_vec(" in code
+            assert "cute.arch.load(in0.iterator + " in code
+            assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code
+        gen = bound.config_spec.create_config_generation()
+        assert any(
+            cfg.config.get("cute_staged_load") is True
+            and cfg.config["cute_vector_widths"][2] == 8
+            for _, cfg in gen.seed_flat_config_pairs()
+        )
+        # Masked-only single-output batched layout store.
+        bound_masked = cpu_bind(
+            _masked_only_batched_transpose,
+            (in0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        masked_staged = [
+            s
+            for s in bound_masked.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert masked_staged
+        code_masked = bound_masked.to_code(masked_staged[0])
+        assert "cute.arch.load(in0.iterator + " in code_masked
+        assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code_masked
+        # Unmasked dual-output batched layout store.
+        bound_dual = cpu_bind(
+            _unmasked_dual_output_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        dual_staged = [
+            s
+            for s in bound_dual.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert dual_staged
+        code_dual = bound_dual.to_code(dual_staged[0])
+        assert "_cta_store = cute.arch.alloc_smem(" in code_dual
+        assert "_cute_store_u16_vec(" in code_dual
+
+
+def test_batched_staged_store_seed_pairs_its_lanes_into_the_image() -> None:
+    """The seeds of ``_batched_staged_store_seeds`` leave ``cute_pair_lane_math``
+    out, so they render with it on: the masked half's product is one packed
+    multiply per two lanes, and ``stage_cta_loads``, which runs after the
+    pairs, still stages the transposed output, both lanes of a pair storing
+    into the image.  With the knob off the lanes are scalar and the staging
+    is the same."""
+    in0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out0 = torch.empty((128, 16, 256), dtype=torch.bfloat16)
+    out1 = torch.empty_strided((128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _dual_output_masked_batched_transpose,
+            (in0, out0, out1),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        )
+        assert "cute_pair_lane_math" not in seed.config
+        paired = bound.to_code(seed)
+        scalar = bound.to_code(
+            helion.Config(**{**seed.config, "cute_pair_lane_math": False})
+        )
+    assert paired.count("cute.arch.mul_packed_f32x2(") == 1
+    assert "_packed_f32x2(" not in scalar
+    staging = [
+        line
+        for line in scalar.splitlines()
+        if "_cta_" in line and "indices_2" not in line
+    ]
+    assert any("_cta_store = cute.arch.alloc_smem(" in line for line in staging)
+    for code, stores in ((paired, 2), (scalar, 1)):
+        # The image, the barrier and the flush are the same; each lane's
+        # store goes to the image and none to ``out1`` itself.
+        assert [
+            line
+            for line in code.splitlines()
+            if "_cta_" in line and "indices_2" not in line
+        ] == staging
+        assert code.count(")).store(cutlass.BFloat16(") == stores
+        assert code.count("(_cta_store + (") == stores + 1
+        assert code.count("out1.iterator") == 1
+        assert code.count("cute.arch.store(out1.iterator + ") == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gathered_odd_store_cat(
+    in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor
+) -> None:
+    b, g, c, s = out0.size()
+    for tile_b, tile_g, tile_c, tile_s in hl.tile([b, g, c, s]):
+        use0 = (tile_b.index < b // 2).reshape([tile_b, 1, 1, 1])
+        idx0 = (
+            tile_s.index
+            + s * tile_g.index.reshape([tile_g, 1])
+            + (s * g) * tile_b.index.reshape([tile_b, 1, 1])
+        )
+        v0 = (
+            hl.load(in0, [idx0, tile_c], extra_mask=use0)
+            .permute(0, 1, 3, 2)
+            .to(torch.float32)
+        )
+        idx1 = (
+            tile_s.index
+            + s * tile_c.index.reshape([tile_c, 1])
+            + (s * c) * tile_g.index.reshape([tile_g, 1, 1])
+            + (s * c * g) * (tile_b.index - b // 2).reshape([tile_b, 1, 1, 1])
+        )
+        v1 = hl.load(in1, [idx1], extra_mask=~use0).to(torch.float32)
+        out0[tile_b, tile_g, tile_c, tile_s] = torch.where(use0, v0, v1).to(
+            torch.bfloat16
+        )
+
+
+def test_gathered_wide_store_load_packet_seeds_odd_store() -> None:
+    """A gathered transposed store with odd inner store dim > 32 (e.g. 49) has
+    no >=8B store packet (``flush_width is None``) so ``_gathered_staged_store_seeds``
+    falls back to unstaged wide-store (64 store threads) 16B/32B load-packet
+    seeds with unit batch blocks and predicated/guarded lanes."""
+    bf16 = torch.bfloat16
+    b, g, c, s = 8, 6, 128, 49
+    in0 = torch.empty_strided(((b // 2) * g * s, c), (c, 1), dtype=bf16)
+    in1 = torch.empty((b // 2) * g * c * s, dtype=bf16)
+    out0 = torch.empty((b, g, c, s), dtype=bf16)
+    with cpu_render_target():
+        bound = cpu_bind(
+            _gathered_odd_store_cat, (in0, in1, out0), capability=(10, 3), num_sm=160
+        )
+        wide_seeds = [
+            s_cfg
+            for s_cfg in bound.config_spec.compiler_seed_configs
+            if not s_cfg.config.get("cute_staged_load")
+            and s_cfg.config.get("cute_vector_widths", [1, 1, 1, 1])[2] in (8, 16)
+            and s_cfg.config.get("block_sizes", [0, 0, 0, 0])[3] == 64
+        ]
+        assert len(wide_seeds) == 2
+        for cfg in wide_seeds:
+            assert cfg.config["block_sizes"][:2] == [1, 1]
+            assert cfg.config["num_threads"][3] == 64
+            assert cfg.config.get("cute_guarded_lanes") is True
+            assert cfg.config.get("cute_predicated_element_loads") is True
+            assert cfg.config["loop_orders"] == [[3, 2, 0, 1]]
+        code = bound.to_code(wide_seeds[0])
+        assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code
+        assert "alloc_smem(" not in code
+        gen = bound.config_spec.create_config_generation()
+        assert any(
+            cfg.config["block_sizes"] == [1, 1, 16, 64]
+            and cfg.config["cute_vector_widths"] == [1, 1, 8, 1]
+            for _, cfg in gen.seed_flat_config_pairs()
+        )
+        # Narrow odd store dim <= 32 (e.g. 25) gets no 64-thread wide-store seed.
+        s_small = 25
+        bound_small = cpu_bind(
+            _gathered_odd_store_cat,
+            (
+                torch.empty_strided(((b // 2) * g * s_small, c), (c, 1), dtype=bf16),
+                torch.empty((b // 2) * g * c * s_small, dtype=bf16),
+                torch.empty((b, g, c, s_small), dtype=bf16),
+            ),
+            capability=(10, 3),
+            num_sm=160,
+        )
+        assert not any(
+            not s_cfg.config.get("cute_staged_load")
+            and s_cfg.config.get("block_sizes", [0, 0, 0, 0])[3] == 64
+            and s_cfg.config.get("cute_vector_widths", [1, 1, 1, 1])[2] >= 8
+            for s_cfg in bound_small.config_spec.compiler_seed_configs
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_transpose_scale(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile(x.shape):
+        out[tile_n, tile_c, tile_s] = x[tile_n, tile_c, tile_s] * 2
+    return out
+
+
+def test_register_transpose_seeds_include_128b_line_and_half_reg_shapes() -> None:
+    """On SM100+, ``_register_transpose_seeds`` supplements the 64B-load
+    ``[1, 32, 128]`` seeds with a 128B-load-line ``[1, 64, 64]`` 1-warp seed
+    (``vec=[1, 16, 8]``) and a half-register 16B-load ``[1, 32, 64]`` 1-warp
+    seed (``vec=[1, 8, 8]``), both rendering zero-SMEM 2D register transposes."""
+    bf16 = torch.bfloat16
+    x = torch.empty_strided((16, 256, 128), (32768, 1, 256), dtype=bf16)
+    with cpu_render_target():
+        bound = cpu_bind(_batched_transpose_scale, (x,), capability=(10, 3), num_sm=160)
+        reg = _register_transpose_seeds(bound)
+        shapes = [
+            (s["block_sizes"], s["num_threads"], s["cute_vector_widths"]) for s in reg
+        ]
+        assert ([1, 64, 64], [1, 4, 8], [1, 16, 8]) in shapes
+        assert ([1, 32, 64], [1, 4, 8], [1, 8, 8]) in shapes
+        for target_vw in ([1, 16, 8], [1, 8, 8]):
+            seed = next(
+                s
+                for s in reg
+                if s["cute_vector_widths"] == target_vw and s["block_sizes"][2] == 64
+            )
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seed))
+            )
+            assert "_reg2d_vec" in code
+            assert "_cute_store_u16_vec(" in code
+            assert "alloc_smem(" not in code
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -4918,3 +5482,147 @@ class TestCuteTransposedStoreSeeds(TestCase):
         code, out = code_and_output(_nchw_to_nhwc, (x,), **seed)
         assert "cute.arch.sync_threads()" in code
         torch.testing.assert_close(out, x.permute(0, 2, 3, 1), rtol=0, atol=0)
+
+    def test_gathered_linear_staged_store_seed_is_bitwise_torch(self) -> None:
+        b, seq_len, chan, win = 4, 32, 192, 7
+        pad = (win - 1) // 2
+        in0 = torch.randn(b * seq_len, chan, dtype=torch.bfloat16, device=DEVICE)
+        out0 = torch.empty(b * seq_len, chan, win, dtype=torch.bfloat16, device=DEVICE)
+        args = (in0, out0, seq_len, pad)
+        bound = _narrow_sliding_unfold.bind(args)
+        staged = [
+            dict(s.config)
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_store") is True
+        ]
+        assert staged
+        code, _ = code_and_output(_narrow_sliding_unfold, args, **staged[0])
+        assert "_cta_stage_packet" in code
+        ref = torch.zeros(b, seq_len, chan, win, dtype=torch.bfloat16, device=DEVICE)
+        x3 = in0.view(b, seq_len, chan)
+        for k in range(win):
+            shift = k - pad
+            src_lo = max(0, shift)
+            src_hi = min(seq_len, seq_len + shift)
+            dst_lo = max(0, -shift)
+            dst_hi = dst_lo + (src_hi - src_lo)
+            ref[:, dst_lo:dst_hi, :, k] = x3[:, src_lo:src_hi, :]
+        torch.testing.assert_close(
+            out0.view(b, seq_len, chan, win), ref, rtol=0, atol=0
+        )
+
+    def test_rank2_staged_load_seed_is_bitwise_torch(self) -> None:
+        raw = torch.randn(8184, 512, dtype=torch.bfloat16, device=DEVICE)
+        in0 = raw.transpose(0, 1)  # shape (512, 8184), stride (1, 512)
+        out0 = torch.empty(512, 8192, dtype=torch.bfloat16, device=DEVICE)
+        args = (in0, out0)
+        bound = _rank2_pad_transpose.bind(args)
+        staged = [
+            dict(s.config)
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+        ]
+        assert staged
+        code, _ = code_and_output(_rank2_pad_transpose, args, **staged[0])
+        assert "_cta_image" in code
+        assert "_cute_store_u16_vec(" in code
+        expected = torch.nn.functional.pad(in0, (0, 8))
+        torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+
+    def test_gathered_mod_transpose_multi_batch_is_bitwise_torch(self) -> None:
+        raw = torch.randn(256, 512, 64, dtype=torch.bfloat16, device=DEVICE)
+        in0 = raw.view(131072, 64)
+        out0 = torch.empty(8192, 64, 16, dtype=torch.bfloat16, device=DEVICE)
+        bound = _gathered_mod_transpose.bind((in0, out0))
+        mb = [
+            dict(s.config)
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["block_sizes"][0] == 4
+        ]
+        assert mb
+        code, _ = code_and_output(_gathered_mod_transpose, (in0, out0), **mb[0])
+        assert "_cta_store = cute.arch.alloc_smem(" in code
+        assert "_cta_thread_" in code
+        ref = raw.view(16, 16, 512, 64).permute(2, 0, 3, 1).contiguous().view_as(out0)
+        torch.testing.assert_close(out0, ref, rtol=0, atol=0)
+
+    def test_dual_output_masked_batched_transpose_is_bitwise_torch(self) -> None:
+        in0 = torch.randn(128, 16, 256, dtype=torch.bfloat16, device=DEVICE)
+        out0 = torch.empty_like(in0)
+        out1 = torch.empty_strided(
+            (128, 16, 256), (1, 32768, 128), dtype=torch.bfloat16, device=DEVICE
+        )
+        bound = _dual_output_masked_batched_transpose.bind((in0, out0, out1))
+        staged = [
+            dict(s.config)
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load") is True
+            and s.config["cute_vector_widths"][2] == 8
+        ]
+        assert staged
+        code, _ = code_and_output(
+            _dual_output_masked_batched_transpose, (in0, out0, out1), **staged[0]
+        )
+        assert "_cta_store = cute.arch.alloc_smem(" in code
+        expected = torch.cat(
+            [(in0[:, :, :64].float() * 2.0).to(torch.bfloat16), in0[:, :, 64:]], dim=-1
+        )
+        torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out1, expected, rtol=0, atol=0)
+
+    def test_gathered_wide_store_load_packet_seed_is_bitwise_torch(self) -> None:
+        b, g, c, s = 8, 6, 128, 49
+        raw0 = torch.randn(b // 2, g, s, c, dtype=torch.bfloat16, device=DEVICE)
+        raw1 = torch.randn(b // 2, g, c, s, dtype=torch.bfloat16, device=DEVICE)
+        in0 = raw0.reshape((b // 2) * g * s, c)
+        in1 = raw1.reshape(-1)
+        out0 = torch.empty(b, g, c, s, dtype=torch.bfloat16, device=DEVICE)
+        bound = _gathered_odd_store_cat.bind((in0, in1, out0))
+        wide_seed = next(
+            dict(s_cfg.config)
+            for s_cfg in bound.config_spec.compiler_seed_configs
+            if not s_cfg.config.get("cute_staged_load")
+            and s_cfg.config.get("block_sizes") == [1, 1, 16, 64]
+            and s_cfg.config.get("cute_vector_widths") == [1, 1, 8, 1]
+        )
+        code, _ = code_and_output(
+            _gathered_odd_store_cat, (in0, in1, out0), **wide_seed
+        )
+        assert "ir.VectorType.get([8], cutlass.Uint16.mlir_type)" in code
+        assert "alloc_smem(" not in code
+        expected = torch.cat([raw0.permute(0, 1, 3, 2), raw1], dim=0)
+        torch.testing.assert_close(out0, expected, rtol=0, atol=0)
+
+    def test_register_transpose_half_reg_seed_is_bitwise_torch(self) -> None:
+        raw = torch.randn(16, 128, 256, dtype=torch.bfloat16, device=DEVICE)
+        x = raw.transpose(1, 2)
+        bound = _batched_transpose_scale.bind((x,))
+        reg = _register_transpose_seeds(bound)
+        half_seed = next(
+            s
+            for s in reg
+            if s["block_sizes"] == [1, 32, 64] and s["cute_vector_widths"] == [1, 8, 8]
+        )
+        code, out = code_and_output(_batched_transpose_scale, (x,), **half_seed)
+        assert "_reg2d_vec" in code
+        assert "alloc_smem(" not in code
+        torch.testing.assert_close(out, x * 2, rtol=0, atol=0)
+
+    @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
+    def test_register_transpose_128b_line_seed_is_bitwise_torch(self) -> None:
+        raw = torch.randn(16, 128, 256, dtype=torch.bfloat16, device=DEVICE)
+        x = raw.transpose(1, 2)
+        bound = _batched_transpose_scale.bind((x,))
+        reg = _register_transpose_seeds(bound)
+        line128_seed = next(
+            s
+            for s in reg
+            if s["block_sizes"] == [1, 64, 64]
+            and s["num_threads"] == [1, 4, 8]
+            and s["cute_vector_widths"] == [1, 16, 8]
+        )
+        code, out = code_and_output(_batched_transpose_scale, (x,), **line128_seed)
+        assert "_reg2d_vec" in code
+        assert "alloc_smem(" not in code
+        torch.testing.assert_close(out, x * 2, rtol=0, atol=0)

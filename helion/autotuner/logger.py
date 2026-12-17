@@ -922,6 +922,13 @@ def format_triton_compile_failure(
     )
 
 
+# What the host code of a config raises when the call's arguments are in a
+# larger power-of-2 bucket than the hints that the config's layout was sized
+# from (``emit_hint_bucket_guard``): a failure of the config, which the
+# arguments' own binding does not have, not the kernel's own refusal of its
+# arguments (``benchmark_provider._raised_by_host_code``).
+HINT_BUCKET_REFUSAL = "a config compiled at one size cannot run a larger bucket"
+
 # Common logic to decide how to surface Triton errors
 _EXPECTED_TRITON_ERRORS_RE: re.Pattern[str] = re.compile(
     "|".join(
@@ -945,6 +952,7 @@ _EXPECTED_TRITON_ERRORS_RE: re.Pattern[str] = re.compile(
                 "CUDA out of memory",  # PyTorch torch.cuda.OutOfMemoryError
                 "[CUDA]: out of memory",  # Triton CUDA OOM
                 "Ran out of memory in memory space vmem",  # TPU VMEM OOM (caught by Helion or XLA)
+                HINT_BUCKET_REFUSAL,  # needs the arguments' own binding
             ],
         )
     )

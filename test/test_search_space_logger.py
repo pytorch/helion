@@ -207,6 +207,33 @@ class TestSearchSpaceTracker(unittest.TestCase):
         self.assertEqual(report.avg_feature_coverage, 100.0)
         self.assertEqual(report.min_feature_coverage, 100.0)
 
+    def test_keys_without_a_config_attribute_are_observed(self) -> None:
+        """A backend's own keys live only in the config's dict."""
+        dims = [_dim("backend_knob", 4, [1, 2, 4, 8]), _dim("backend_sizes", 3)]
+        tracker = SearchSpaceTracker(_report(dimensions=dims))
+        for knob, sizes in ((1, [16]), (2, [16]), (4, [32])):
+            config = Config(block_sizes=[32], backend_knob=knob, backend_sizes=sizes)
+            self.assertFalse(hasattr(config, "backend_knob"))
+            tracker.record_config(config)
+        report = tracker.finish("LFBOTreeSearch", 1.0)
+        by_name = {d.name: d for d in report.dimensions}
+        self.assertEqual(by_name["backend_knob"].observed_count, 3)
+        self.assertEqual(by_name["backend_sizes"].observed_count, 2)
+
+    def test_none_counts_where_it_is_a_choice(self) -> None:
+        """maxnreg's default, no limit, is one of its five choices."""
+        choices = [None, 32, 64, 128, 256]
+        dims = [_dim("maxnreg", 5, choices), _dim("backend_knob", 4, [1, 2, 4, 8])]
+        tracker = SearchSpaceTracker(_report(dimensions=dims))
+        for maxnreg in choices:
+            tracker.record_config(Config(block_sizes=[32], maxnreg=maxnreg))
+        report = tracker.finish("LFBOTreeSearch", 1.0)
+        by_name = {d.name: d for d in report.dimensions}
+        self.assertEqual(by_name["maxnreg"].observed_count, 5)
+        # A key the configs do not have, without None among its choices:
+        # not applicable.
+        self.assertEqual(by_name["backend_knob"].observed_count, 0)
+
     def test_distinct_configs_counted_by_canonical_id(self) -> None:
         """Re-attempting an identical config counts once (canonical id set)."""
         tracker = SearchSpaceTracker(_report(dimensions=[_dim("num_warps", 6)]))

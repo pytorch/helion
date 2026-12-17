@@ -1168,14 +1168,21 @@ TCGEN05_REGION_PID_TYPE_CHOICES: tuple[str, ...] = (
 # depths and pid type (``repair._normalize_region_merge``).
 TCGEN05_MERGE_ROOTS_CONFIG_KEY = "tcgen05_merge_roots"
 # The merged seed's CLC twin (``persistent_clc``) is seeded where the
-# tile-cost model (``seeds._merged_dealing_gain``) finishes the greedy
+# tile-cost model (``seeds._merged_dealing_stats``) finishes the greedy
 # dealing this much sooner than the static round-robin sweep; a tile costs
 # its K blocks plus ``TCGEN05_MERGED_TILE_FIXED_BLOCKS``.  The model
 # overstates the gain: on GB300 a modelled 1.39-1.44 measured 1.05-1.07
 # (on imbalanced multi-root GEMMs) and a modelled 1.0 lost 5-10% to
 # the CLC queries and the one-cluster-per-tile launch (on balanced roots),
-# so the twin pays from about 1.25.
+# so on short launches the twin pays from about 1.25.
 TCGEN05_MERGED_CLC_MIN_GAIN = 1.3
+# On long multi-wave merged independent-root launches, CLC's fixed launch and
+# query overhead is negligible compared to the K-elements saved per CTA pair,
+# so a ~5% makespan reduction pays off once greedy dealing saves at least
+# ``TCGEN05_MERGED_CLC_LONG_MIN_SAVED_K`` K-elements per pair (e.g.
+# dual_glu_bwd 8192x2048x8192: 710 -> 685 us; 4096x4096x14336: 1234 -> 1183 us).
+TCGEN05_MERGED_CLC_LONG_MIN_GAIN = 1.05
+TCGEN05_MERGED_CLC_LONG_MIN_SAVED_K = 4096
 TCGEN05_MERGED_TILE_FIXED_BLOCKS = 3
 # The tile-cost model's price of a split unit's partial exchange
 # (``seeds._merged_makespans``), in K blocks of a 128x256x64 pair (~0.15 us
@@ -1386,6 +1393,29 @@ TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
 # cluster is gang-scheduled, so a CTA that waits for its peers' partials
 # never waits on a CTA that has not started.
 TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+# Dedicated transform-warp count (4 or 8) for unified operand-A / operand-B
+# pointwise and weight-dequant prologues.
+TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"
+TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES: tuple[int, ...] = (4, 8)
+# Row-stats cache for read-only SMEM side K-reductions (publish row stats
+# once on tile N=0 and reuse across N>0 tiles of the same M block).
+TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY = "tcgen05_a_side_k_stats_cache"
+# Operand-A staging source for Blackwell (sm_100a) A-prologues & side-K:
+# ``"smem"`` (in-place SS MMA rewrite) or ``"tmem"`` (4-stage TS MMA ring).
+TCGEN05_A_SOURCE_CONFIG_KEY = "tcgen05_a_source"
+TCGEN05_A_SOURCE_SMEM = "smem"
+TCGEN05_A_SOURCE_TMEM = "tmem"
+TCGEN05_A_SOURCE_CHOICES: tuple[str, ...] = (
+    TCGEN05_A_SOURCE_SMEM,
+    TCGEN05_A_SOURCE_TMEM,
+)
+TCGEN05_TMEM_A_STAGES = 4
+TCGEN05_MAX_TMEM_COLS = 512
+# TMEM columns reserved for accumulators when 2 CTAs/SM share Blackwell's 512
+# TMEM columns (256 cols/CTA: 64 acc + 192 TMEM-A ring).
+TCGEN05_TMEM_A_TWO_CTA_ACC_COLS = 64
+# Upper M bound for bind-time swap-AB on decode operand prologues (1 <= M <= 32).
+TCGEN05_PROLOGUE_SWAP_AB_MAX_M = 32
 # The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to
 # SM100's 16-CTA cluster (non-portable above 8, enabled by the CuTe launcher).
 TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES: tuple[int, ...] = (2, 4, 8, 16)
@@ -1612,6 +1642,11 @@ TCGEN05_SWAP_AB_BLOCK_MS: tuple[int, ...] = (8, 16, 32, 64)
 TCGEN05_SWAP_AB_FP8_BLOCK_MS: tuple[int, ...] = (16, 32, 64)
 TCGEN05_SWAP_AB_BLOCK_NKS: tuple[int, ...] = (64, 128)
 TCGEN05_SWAP_AB_FP8_BLOCK_KS: tuple[int, ...] = (128,)
+# Minimum logical N for M=64 16-bit 2-CTA swapped ``128x64x{128,64}`` search
+# admission (``dense_swap_ab_eligible``): 8192 gives >= 64 CTA pairs (>= 128
+# SMs, ~1 full wave on Blackwell) where 2-CTA ab=8 beats plain 1-CTA ab=3;
+# narrower M=64 shapes stay plain with zero search overhead.
+TCGEN05_SWAP_AB_M64_MIN_N = 8192
 
 
 def tcgen05_swap_ab_block_ms(is_fp8: bool) -> tuple[int, ...]:
@@ -1624,6 +1659,14 @@ def tcgen05_swap_ab_block_ks(is_fp8: bool) -> tuple[int, ...]:
     return TCGEN05_SWAP_AB_FP8_BLOCK_KS if is_fp8 else TCGEN05_SWAP_AB_BLOCK_NKS
 
 
+# Pipeline coordinates required by the sequential K-parts TMA producer
+# (``tcgen05/k_parts.py``): single A/B-load warp, no split-K, no cp.async A.
+# Shared by single-root repair and per-region launch projection.
+TCGEN05_K_PARTS_FIXED_COORDS: tuple[tuple[str, object], ...] = (
+    (TCGEN05_SPLIT_K_CONFIG_KEY, 1),
+    ("tcgen05_cp_async_a", False),
+    ("tcgen05_warp_spec_ab_load_warps", 1),
+)
 # Upper wave bound (in 2x2 cluster slots) where static_persistent twins of 2x2
 # seeds are also emitted under ``tcgen05_fallback_cluster``: on moderate grids
 # (1..8 waves of 2x2 slots, e.g. bf16 1000x28672x4096: 224 slots = 5.89 waves
@@ -2144,6 +2187,23 @@ TCGEN05_REGION_C_STAGES_CONFIG_KEY = "tcgen05_region_c_stages"
 # units of that launch, alone or in the merged launch of independent roots.
 TCGEN05_REGION_SPLIT_K_CONFIG_KEY = "tcgen05_region_split_k"
 TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES = (None, 64, 128, 256)
+TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY = "tcgen05_grouped_a_producer"
+TCGEN05_GROUPED_A_PRODUCER_CPASYNC = "cpasync"
+TCGEN05_GROUPED_A_PRODUCER_GATHER4 = "gather4"
+TCGEN05_GROUPED_A_PRODUCER_LDST = "ldst"
+TCGEN05_GROUPED_A_PRODUCER_MODES: tuple[str | None, ...] = (
+    None,
+    TCGEN05_GROUPED_A_PRODUCER_CPASYNC,
+    TCGEN05_GROUPED_A_PRODUCER_GATHER4,
+    TCGEN05_GROUPED_A_PRODUCER_LDST,
+)
+TCGEN05_GROUPED_A_WARPS_CONFIG_KEY = "tcgen05_grouped_a_warps"
+TCGEN05_GROUPED_A_WARP_CHOICES: tuple[int, ...] = (0, 4, 8, 16)
+# Named barrier ID synchronizing the grouped A-producer warpgroup before
+# cooperative N-cluster SMEM->DSMEM bulk copy. Mutually exclusive with the
+# CLC query throttle barrier (ID 5 in cute_mma.py): cooperative LDST
+# prologues use the static persistent scheduler, never CLC pacing.
+TCGEN05_GROUPED_COOP_BARRIER_ID = 5
 # Independent AB staging may combine two pure logical K64 iterations. The
 # registered logical block and its caller-declared search ceiling stay intact.
 TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY = "tcgen05_grouped_ab_tile_k"
@@ -2164,17 +2224,21 @@ TCGEN05_GROUPED_RUNTIME_DIRECT_CLC_MAX_CLUSTERS = (1 << 16) - 1
 # Compact source rows avoid padding small-M experts to the historical 224-row
 # default while retaining the 32-row granularity of the validated store wave.
 TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE = 32
+# 64-row tile: used by 1-CTA M,N decode worklists (mma_m=64, mma_n in (128, 256))
+# and, in N,M orientation, by the proved dense-local source64 profile.
+TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE = 64
 TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE = 128
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT = 224
 TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE = 256
 TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES = (64, 128)
 # An M,N worklist issues the packed rows as the physical MMA M tile and its
-# own N width; the N,M tiles above (32, 224) are not M,N row tiles.
+# own N width; the N,M tiles (32, 224) are not M,N row tiles.
 TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
+    TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
-TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256)
+TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256, 512)
 
 
 # The schema bound of a worklist's AB ring in either orientation. The ring a
@@ -2193,13 +2257,6 @@ TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
-# N,M orientation maps the packed source-M tile onto the physical MMA-N mode.
-# Keep the role-specific alias so descriptor assertions do not appear to be
-# validating an MMA dimension against an unrelated packing knob.
-# External worklists retain their established packing domain. Device layouts
-# additionally admit source128 on ONE and TWO; source64 remains admitted only
-# by the dense-local proof.
-TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE = 64
 # The compute capabilities that the grouped worklist heuristic seeds
 # (``CuteTcgen05GroupedWorklistHeuristic``): both Blackwell datacenter ones.
 TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = frozenset({"sm100", "sm103"})
@@ -2285,14 +2342,19 @@ TCGEN05_ONE_CTA_MIN_BLOCK_M = 64
 TCGEN05_ONE_CTA_MAX_BLOCK_M = 128
 
 
-def tcgen05_grouped_worklist_block_sizes(block_k: int) -> list[int]:
-    """The block sizes of a grouped N,M worklist config: the DSL tile of 256
-    by 128 that every such config keeps
+def tcgen05_grouped_worklist_block_sizes(
+    block_k: int,
+    *,
+    block_m: int = TCGEN05_TWO_CTA_BLOCK_M,
+    block_n: int = 128,
+) -> list[int]:
+    """The block sizes of a grouped N,M worklist config: the DSL carrier tile
+    that every such config keeps
     (:func:`resolve_tcgen05_grouped_worklist_mma_shape`), and its K block.
 
     The seed heuristics build each worklist config from it, and the grouped
     worklist's plan reads a branch that block sizes decide under it."""
-    return [256, 128, block_k]
+    return [block_m, block_n, block_k]
 
 
 def resolve_tcgen05_grouped_worklist_mma_shape(
@@ -2363,18 +2425,49 @@ def resolve_tcgen05_grouped_worklist_mma_profile(
     if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn":
         source_m = config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, 128)
         mma_n = config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY, 256)
+        cluster_m = config.get("tcgen05_cluster_m", 1)
+        cluster_n = config.get("tcgen05_cluster_n", 1)
         if (
             type(source_m) is int
             and source_m in TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES
             and type(mma_n) is int
             and mma_n in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
-            and config.get("tcgen05_cluster_m", 1) == 2
-            and config.get("tcgen05_cluster_n", 1) in (1, 2)
+            and (
+                (
+                    cluster_m == 2
+                    and cluster_n in (1, 2)
+                    and source_m
+                    in (
+                        TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+                        TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+                    )
+                    and (
+                        mma_n != 512
+                        or (
+                            source_m == TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
+                            and block_k == 64
+                        )
+                    )
+                )
+                or (
+                    cluster_m == 1
+                    and cluster_n == 1
+                    and source_m
+                    in (
+                        TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
+                        TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+                    )
+                    and mma_n in (128, 256)
+                )
+            )
             and block_k in (64, 128)
             and config.get(TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY)
             in (None, source_m)
         ):
-            return Tcgen05GroupedWorklistMmaProfile(2, source_m, source_m, mma_n)
+            assert type(cluster_m) is int
+            return Tcgen05GroupedWorklistMmaProfile(
+                cluster_m, source_m, source_m, mma_n
+            )
         return None
     cluster_m = config.get("tcgen05_cluster_m", 1)
     source_m_tile = config.get(
@@ -2422,10 +2515,13 @@ def tcgen05_grouped_worklist_epilogue_shape(
     if orientation == "nm":
         return tcgen05_grouped_worklist_store_shape(bm, bn)[:2]
     assert orientation == "mn" and cluster_m in (1, 2)
+    # Wide-N (bn=512) pairs two 256-col UMMA subtiles, each drained through a
+    # 256-col epilogue tile.
+    eff_bn = 256 if bn == 512 else bn
     if not (cluster_m == 2 and bm == 128):
         return tcgen05_default_epilogue_tile_size(
             bm,
-            bn,
+            eff_bn,
             elem_width_d=output_dtype_bytes * 8,
             elem_width_c=output_dtype_bytes * 8,
         )
@@ -2881,6 +2977,14 @@ def tcgen05_grouped_worklist_smem_bytes(
     immutable_ab_tensormaps: bool = False,
     immutable_d_tensormap: bool = False,
     output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+    mailbox_clc: bool = False,
+    grouped_dual_b: bool = False,
+    n_subtile_count: int = 1,
+    grouped_a_coop: bool = False,
+    a_alignment: int = 128,
+    b_alignment: int = 128,
+    decoupled_a_pipeline: bool = False,
+    pre_rows_cta_rows: int = 0,
 ) -> int:
     """Return the worklist allocation bound for the resolved physical modes.
 
@@ -2907,7 +3011,7 @@ def tcgen05_grouped_worklist_smem_bytes(
         output_dtype_bytes = dtype_bytes
     assert output_dtype_bytes > 0
     a_stage_bytes = bm * bk * dtype_bytes
-    b_stage_bytes = bn * bk * dtype_bytes
+    b_stage_bytes = bn * n_subtile_count * bk * dtype_bytes
     assert a_stage_bytes % cluster_m == 0
     assert b_stage_bytes % cluster_m == 0
 
@@ -2920,6 +3024,10 @@ def tcgen05_grouped_worklist_smem_bytes(
         TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT * sched_stage_count * 4,
         16,
     )
+    if pre_rows_cta_rows > 0:
+        offset = _append_aligned_tcgen05_smem(
+            offset, pre_rows_cta_rows * sched_stage_count * 4, 16
+        )
     if device_split_sizes:
         offset = _append_aligned_tcgen05_smem(offset, group_count * 4 * 4, 16)
         offset = _append_aligned_tcgen05_smem(offset, group_count * 4, 16)
@@ -2930,15 +3038,34 @@ def tcgen05_grouped_worklist_smem_bytes(
     offset = _append_aligned_tcgen05_smem(offset, 8, 8)
     offset = _append_aligned_tcgen05_smem(offset, acc_stages * 2 * 8, 8)
     offset = _append_aligned_tcgen05_smem(offset, sched_stage_count * 2 * 8, 8)
+    # GROUPED_MAILBOX CLC allocates its fetch/response state beside the
+    # scheduler pipeline right before the A/B staging rings: 2-CTA allocates
+    # 2-stage fetch barriers (4 x Int64) and 16-byte-aligned response slots
+    # (2 x Uint128); 1-CTA allocates 1 response (4 x Int32, 16-byte aligned)
+    # and 1 mbarrier (Int64) via ``_emit_clc_smem_setup``.
+    if mailbox_clc:
+        if cluster_m > 1:
+            offset = _append_aligned_tcgen05_smem(offset, 4 * 8, 8)
+            offset = _append_aligned_tcgen05_smem(offset, 2 * 16, 16)
+        else:
+            offset = _append_aligned_tcgen05_smem(offset, 4 * 4, 16)
+            offset = _append_aligned_tcgen05_smem(offset, 8, 8)
     # A/B stages, mutable input TensorMaps, and AB barriers.
     offset = _append_aligned_tcgen05_smem(
-        offset, ab_stages * a_stage_bytes // cluster_m, 128
+        offset, ab_stages * a_stage_bytes // cluster_m, a_alignment
     )
     offset = _append_aligned_tcgen05_smem(
-        offset, ab_stages * b_stage_bytes // cluster_m, 128
+        offset, ab_stages * b_stage_bytes // cluster_m, b_alignment
     )
     if not immutable_ab_tensormaps:
-        offset = _append_aligned_tcgen05_smem(offset, 2 * 128, 128)
+        ab_tmap_count = 3 if grouped_dual_b and cluster_m == 1 else 2
+        offset = _append_aligned_tcgen05_smem(offset, ab_tmap_count * 128, 128)
+    # Cooperative N-cluster A-share owns a_full, a_empty, and a_rx mbarriers.
+    if grouped_a_coop:
+        offset = _append_aligned_tcgen05_smem(offset, ab_stages * 3 * 8, 8)
+    # Decoupled PipelineAsyncUmma for cp.async A owns full/empty mbarriers.
+    if decoupled_a_pipeline:
+        offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
     # PipelineTmaUmma owns a full and an empty barrier for every AB stage.
     offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
     if output_staging in (
@@ -2997,3 +3124,34 @@ def tcgen05_col_reduction_exchange_bytes(bn: int, col_sink_count: int) -> int:
     1024-byte base buffer.
     """
     return max(TCGEN05_COL_REDUCTION_EXCHANGE_BYTES, 4 * bn * 4 * col_sink_count)
+
+
+# Named barrier ids 8 and 9 sync the 1 or 2 transform warpgroups in coop_n=2
+# (disjoint from TMEM=1, epi=2, pipe_init=3, row_union=4, clc=5, split_k=7, and
+# multi-group epi barriers 6..9 since coop_n=2 requires epi_warp_groups=1 and
+# split_k=1).
+TCGEN05_PROLOGUE_XFORM_BARRIER_ID = 8
+
+
+def tcgen05_swapped_prologue_padded_n(
+    *,
+    is_swapped_prologue: bool,
+    is_two_cta: bool,
+    m: int,
+    n: int,
+    k: int,
+    bm: int,
+    bn: int,
+    bk: int,
+) -> bool:
+    """Whether a 1-CTA swapped decode prologue tile covers a narrow N extent
+    (``0 < n < bn`` with ``bn in (8, 16, 32)``) via zero-filled TMA loads and
+    hardware-clipped TMA D stores over whole M and K tiles."""
+    return (
+        is_swapped_prologue
+        and not is_two_cta
+        and bn in (8, 16, 32)
+        and m % bm == 0
+        and 0 < n < bn
+        and k % bk == 0
+    )

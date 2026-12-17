@@ -82,6 +82,19 @@ def integer_address_parameter_kinds(
     return renamed(integers), renamed(nonboolean)
 
 
+def _pointer_root_name(pointer: ast.expr) -> str | None:
+    """Return the root tensor name of a ``<tensor>.iterator + ...`` pointer."""
+    while isinstance(pointer, ast.BinOp) and isinstance(pointer.op, ast.Add):
+        pointer = pointer.left
+    if (
+        isinstance(pointer, ast.Attribute)
+        and pointer.attr == "iterator"
+        and isinstance(pointer.value, ast.Name)
+    ):
+        return pointer.value.id
+    return None
+
+
 def _integer_expression(
     node: ast.expr,
     lane: str,
@@ -106,15 +119,15 @@ def _integer_expression(
         and not node.args
         and not node.keywords
     ):
-        pointer = node.func.value
-        while isinstance(pointer, ast.BinOp) and isinstance(pointer.op, ast.Add):
-            pointer = pointer.left
-        return (
-            isinstance(pointer, ast.Attribute)
-            and pointer.attr == "iterator"
-            and isinstance(pointer.value, ast.Name)
-            and pointer.value.id in integer_tensors
-        )
+        return _pointer_root_name(node.func.value) in integer_tensors
+    if (
+        integer_tensors
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_cute_element_policy_load"
+        and len(node.args) >= 1
+    ):
+        return _pointer_root_name(node.args[0]) in integer_tensors
     if isinstance(node, ast.Constant):
         return type(node.value) is int
     if isinstance(node, ast.Name):
@@ -161,6 +174,16 @@ def _integer_expression(
     ):
         # The printer's integer remainder (``i % d`` of an index), integral
         # like the ``%`` operator below.
+        return all(
+            _integer_expression(arg, lane, known, integer_tensors=integer_tensors)
+            for arg in node.args
+        )
+    if (
+        integer_tensors
+        and isinstance(node, ast.Call)
+        and ast.unparse(node.func) in {"cute.math.min", "cute.math.max"}
+        and len(node.args) == 2
+    ):
         return all(
             _integer_expression(arg, lane, known, integer_tensors=integer_tensors)
             for arg in node.args

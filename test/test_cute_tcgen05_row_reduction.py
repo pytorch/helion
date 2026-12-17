@@ -904,8 +904,8 @@ def test_colvec_relu_materializes_tensor_ssa_and_unsqueeze_dces() -> None:
     """Non-scalar-safe colvec unary ops (``relu``, both under and above the
     broadcast) materialize their colvec leaf to TensorSSA on single-row
     fragments (and stay accepted on bm=64 too) instead of binding scalars into
-    cute.where; rank-0 scalar ``relu(scale[()])`` is declined; pre-K-loop
-    ``r.unsqueeze(-1)`` DCEs its prologue rsqrt."""
+    cute.where; rank-0 scalar ``relu(scale[()])`` lowers via ``cute.arch.fmax``;
+    pre-K-loop ``r.unsqueeze(-1)`` DCEs its prologue rsqrt."""
     m, k, n = 1024, 512, 1024
     h = torch.empty((m, k), dtype=torch.bfloat16)
     ss = torch.empty((m,), dtype=torch.float32)
@@ -914,16 +914,16 @@ def test_colvec_relu_materializes_tensor_ssa_and_unsqueeze_dces() -> None:
     wf_t = torch.empty((k, n), dtype=torch.bfloat16)
 
     bound_r0 = _rank0_scalar_relu_epilogue._bind_isolated((h, scale, wf_t))
-    with pytest.raises(exc.BackendUnsupported):
-        _code(
-            bound_r0,
-            block_sizes=[256, 256, 128],
-            pid_type="persistent_interleaved",
-            tcgen05_persistence_model="static_persistent",
-            tcgen05_cluster_m=2,
-            tcgen05_cluster_n=1,
-            tcgen05_ab_stages=3,
-        )
+    code_r0 = _code(
+        bound_r0,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    assert "cute.arch.fmax(" in code_r0, code_r0
 
     for bound_relu in (
         _colvec_relu_epilogue._bind_isolated((h, ss, wf_t)),
@@ -1211,3 +1211,50 @@ def test_per_strip_128_stg_v2_f32_codegen() -> None:
         tcgen05_ab_stages=2,
     )
     assert "_cute_stg_v2_f32" in code
+
+
+@helion.kernel(static_shapes=True, backend="cute")
+def _gemm_res_rms_partial_aux_rider(
+    attn: torch.Tensor, wo_t: torch.Tensor, res: torch.Tensor, g: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, kk = attn.size()
+    _, hd = wo_t.size()
+    block_n = hl.register_block_size(hd)
+    h = torch.empty([m, hd], dtype=attn.dtype, device=attn.device)
+    d = torch.empty([m, hd], dtype=attn.dtype, device=attn.device)
+    part = torch.empty(
+        [m, helion.cdiv(hd, block_n)], dtype=torch.float32, device=attn.device
+    )
+    for tile_m, tile_n in hl.tile([m, hd], block_size=[None, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(kk):
+            acc = torch.addmm(acc, attn[tile_m, tile_k], wo_t[tile_k, tile_n])
+        y = acc + res[tile_m, tile_n].to(torch.float32)
+        h[tile_m, tile_n] = y.to(attn.dtype)
+        d[tile_m, tile_n] = (y * g[tile_n].to(torch.float32)[None, :]).to(attn.dtype)
+        part[tile_m, tile_n.id] = torch.sum(y * y, dim=-1)
+    return h, d, part
+
+
+def test_row_reduction_aux_rider_repairs_direct_store_mode() -> None:
+    """Row-reduction sinks with auxiliary loads require TMA-store riding, so
+    ``tcgen05_c_store_mode='direct'`` is repaired to ``'normal'`` and refused
+    when explicit."""
+    bf = torch.bfloat16
+    bound = _gemm_res_rms_partial_aux_rider._bind_isolated(
+        (
+            torch.empty((512, 512), dtype=bf),
+            torch.empty((512, 512), dtype=bf).T,
+            torch.empty((512, 512), dtype=bf),
+            torch.empty((512,), dtype=bf),
+        )
+    )
+    assert bound.config_spec.tcgen05.row_reduction_aux_rides_required
+    s0 = dict(bound.config_spec.compiler_seed_configs[0].config)
+    s0["tcgen05_c_store_mode"] = "direct"
+    with pytest.raises(helion.exc.InvalidConfig):
+        bound.config_spec.normalize(dict(s0), _fix_invalid=False)
+    bound.config_spec.normalize(s0, _fix_invalid=True)
+    assert s0["tcgen05_c_store_mode"] == "normal"
+    code = bound.to_code(helion.Config(**s0))
+    assert "tcgen05_red_" in code

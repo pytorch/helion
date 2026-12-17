@@ -60,6 +60,7 @@ def _code(block: int, threads: int) -> str:
                     num_threads=[1, threads],
                     cute_vector_widths=[1, 8],
                     cute_lane_layouts=["blocked", "strided"],
+                    cute_pair_lane_math=False,
                 )
             )
         )

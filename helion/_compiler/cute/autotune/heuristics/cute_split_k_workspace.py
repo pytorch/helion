@@ -57,7 +57,10 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         from ...split_k_workspace import analyze_split_k_workspace
 
-        if device_ir.host_function is None:
+        if (
+            device_ir.host_function is None
+            or env.config_spec.tcgen05.prologue_raw_mode == "tma_shifted"
+        ):
             return frozenset()
         from ...split_k_workspace import WorkspaceGeometry
         from ...split_k_workspace import atomic_epilogue_admissible

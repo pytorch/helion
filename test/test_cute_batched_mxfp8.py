@@ -69,6 +69,7 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import whole_refusal
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion.language import memory_ops
 from helion.runtime.cute.host_wrappers.block_scaled import emit_block_scaled
 from helion.runtime.cute.host_wrappers.context import HostWrapperContext
 from helion.runtime.cute.host_wrappers.mma_dag import MmaDagAliasGuard
@@ -98,6 +99,7 @@ def test_capability_marker_keeps_its_module_name_and_value() -> None:
     assert vars(block_scaled_row_base)["BLOCK_SCALED_ROW_BASE_ABI"] == 1
     assert vars(block_scaled_window_program)["BLOCK_SCALED_WINDOW_PROGRAM_ABI"] == 1
     assert vars(block_scaled_window_program)["BLOCK_SCALED_WINDOW_GATE_ABI"] == 1
+    assert vars(block_scaled_window_program)["BLOCK_SCALED_WINDOW_BF16_LOOKUP_ABI"] == 1
     assert vars(block_scaled_config)["BLOCK_SCALED_MXFP8_PAIRED_PLACEMENT_ABI"] == 1
     assert vars(block_scaled_config)["BLOCK_SCALED_ROWS_FIRST_ABI"] == 1
     assert vars(block_scaled_config)["BLOCK_SCALED_POOLED_LEADING_RHS_ABI"] == 1
@@ -174,10 +176,13 @@ def _roles(plan: dict[str, object], args: tuple) -> dict[str, torch.Tensor]:
     return roles
 
 
-def _schema(plan: dict[str, object], roles: dict[str, torch.Tensor]) -> list:
-    schema: list = [()] * (len(roles) + 1)
-    for role, tensor in roles.items():
-        index = plan[role + "_idx"]
+def _schema(
+    plan: dict[str, object], roles: dict[str, torch.Tensor], tables: tuple = ()
+) -> list:
+    positions = [(plan[role + "_idx"], tensor) for role, tensor in roles.items()]
+    positions.extend(zip(plan.get("window_table_idxs", ()), tables, strict=True))
+    schema: list = [()] * (len(positions) + 1)
+    for index, tensor in positions:
         assert isinstance(index, int)
         schema[index] = (
             "tensor",
@@ -192,6 +197,19 @@ def _schema(plan: dict[str, object], roles: dict[str, torch.Tensor]) -> list:
 
 def _emit(plan: dict[str, object], schema: list) -> None:
     emit_block_scaled(HostWrapperContext([], [], plan, None, schema, None, None), plan)
+
+
+def test_dense_table_gate_keeps_the_mxfp8_fp32_store() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8", e=3, m=19, k=128, columns=128)
+    table = torch.empty(65536)
+    kernel = with_index_type(batched_mxfp8)
+    values = kernel.normalize_args(*args, gate_table=table)
+    with cpu_target():
+        bound = cpu_bind(kernel, values)
+        (plan,) = wrapper_plans(bound.to_code(batched_mxfp8_config()))
+    assert plan["gated_columns"] == 8 and "gate_table_idx" in plan
+    assert plan["batch_operand_layouts"]["out"][0] == "torch.float32"
+    assert not bound.config_spec.tcgen05.gated_lane_pairs_available
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -1336,10 +1354,9 @@ _LAYOUT = whole_refusal(
     "(batches, M) row multiplier and a (batches,) batch multiplier"
 )
 _GATE_ARITHMETIC = whole_refusal(
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and, where the gate itself is "
-    "stored, into an output of its type: BF16 for the rounded gate, FP32 for "
-    "its product"
+    "a gated epilogue requires fast_math=False. Computed sigmoid gates and "
+    "window programs also require cute_exact_division=True. A dense gate "
+    "store requires BF16 for a rounded gate or FP32 for its unrounded product"
 )
 _ROW_BASE = whole_refusal(
     "the one index of a flat destination is not rows behind a device offset "
@@ -1810,6 +1827,110 @@ def test_a_launch_refuses_window_codes_that_overlap_an_operand() -> None:
             launch(**{role: shared})
 
 
+@pytest.mark.parametrize("both", [False, True])
+def test_window_lookup_reads_rounded_panel_bits(both: bool) -> None:
+    # Different formal views with overlapping read-only storage and nonzero starts.
+    storage = torch.empty(65538)
+    first, second = storage[1:65537], storage[2:]
+    args = batched_mxfp8_operands("cpu", "glu8_mx")
+    with cpu_target():
+        bound = cpu_bind(
+            _NARROW_INDICES, (*args, None, None, None, first if both else None, second)
+        )
+        (plan,) = wrapper_plans(
+            bound.to_code(batched_mxfp8_config(**dict(_WHOLE_WINDOWS)))
+        )
+    program = plan["window_program"]
+    loads = [op for op in program[1] if op[0] == "lookup_bf16"]
+    assert loads == (
+        [("lookup_bf16", "float32", 0, 0), ("lookup_bf16", "float32", 1, 1)]
+        if both
+        else [("lookup_bf16", "float32", 1, 0)]
+    )
+    indices = plan["window_table_idxs"]
+    tables = (first, second) if both else (second,)
+    roles = _roles(plan, args)
+    schema = _schema(plan, roles, tables)
+    _emit(plan, schema)
+    for invalid in ((), (-1,), (len(schema),), (plan["out_idx"],)):
+        with pytest.raises(exc.BackendUnsupported):
+            _emit(plan | {"window_table_idxs": invalid}, schema)
+    width, ops, payload, code = program
+    slot = ops.index(loads[0])
+    for entry in (
+        ("lookup_bf16", "float32", 2, 0),
+        ("lookup_bf16", "float32", 0, False),
+    ):
+        changed_ops = (*ops[:slot], entry, *ops[slot + 1 :])
+        assert not valid_window_program(
+            (width, changed_ops, payload, code), len(tables)
+        )
+    for layout in (
+        ("torch.bfloat16", 1, (65536,), (1,)),
+        ("torch.float32", 1, (65535,), (1,)),
+        ("torch.float32", 1, (65536,), (2,)),
+    ):
+        changed = schema.copy()
+        changed[indices[-1]] = ("tensor", *layout)
+        with pytest.raises(exc.BackendUnsupported, match="window table layout"):
+            _emit(plan, changed)
+    alias = _alias_plan([plan])
+    assert alias is not None
+    physical = [None] * len(schema)
+    for role, tensor in roles.items():
+        physical[plan[role + "_idx"]] = tensor
+    for index, tensor in zip(indices, tables, strict=True):
+        physical[index] = tensor
+    guard = MmaDagAliasGuard(alias, tuple(physical))
+    guard.check(tuple(physical))
+    for output in (roles["out"], roles["window_codes"]):
+        physical[indices[-1]] = output
+        with pytest.raises(exc.BackendUnsupported, match="window_table"):
+            guard.check(tuple(physical))
+
+
+def test_short_or_strided_window_table_is_not_offered() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8_mx")
+    for table in (torch.empty(65535), torch.empty(131072)[::2]):
+        with cpu_target():
+            bound = cpu_bind(_NARROW_INDICES, (*args, None, None, None, table, None))
+            assert bound.config_spec.tcgen05.gate_window == 0
+            with pytest.raises(exc.InvalidConfig, match=_NOT_OFFERED):
+                bound.to_code(batched_mxfp8_config(**dict(_WHOLE_WINDOWS)))
+
+
+def test_window_lookup_proves_the_load_and_unsigned_index() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8_mx")
+    with cpu_target():
+        bound = cpu_bind(
+            _NARROW_INDICES, (*args, None, None, None, torch.empty(65536), None)
+        )
+    ir = bound.host_function.device_ir
+    graph = ir.graphs[ir.root_ids[0]].graph
+    stores = list(graph.find_nodes(op="call_function", target=memory_ops.store))
+    (bits,) = graph.find_nodes(
+        op="call_function", target=torch.ops.aten.bitwise_and.Scalar
+    )
+    (load,) = (n for n in bits.users if n.target is memory_ops.load)
+    source, subscript, _, _ = load.args
+    with bound.env, bound.host_function:
+        assert block_scaled_window_program.match_window_program(stores, bound.env)
+        # An explicit mask or caching request and a sign-extended or truncated index
+        # have different semantics from a read at the complete BF16 bit pattern.
+        for node, replacement in (
+            (load, (source, subscript, stores[0].args[3], None)),
+            (load, (source, subscript, None, "first")),
+            (load, (source, [bits.args[0]], None, None)),
+            (bits, (bits.args[0], 32767)),
+        ):
+            with pytest.MonkeyPatch.context() as change:
+                change.setattr(node, "args", replacement)
+                assert (
+                    block_scaled_window_program.match_window_program(stores, bound.env)
+                    is None
+                )
+
+
 def test_a_window_program_is_not_a_rolled_reduction() -> None:
     """Beside a long K the window's maximum is a reduction the generic
     lowering would loop over in chunks. The native contraction replays it on
@@ -1957,6 +2078,22 @@ def test_the_saturating_conversion_stands_for_clamps_at_its_range() -> None:
     assert converted_entry(bounded(20, 447.0), _MX_PAYLOAD) == _G + 21
     assert converted_entry(bounded(18, -447.0), _MX_PAYLOAD) == _G + 19
     assert converted_entry(bounded(18, 448.0), _MX_PAYLOAD) == _G + 19
+
+
+def test_overflowing_window_constant_declines_a_saved_plan() -> None:
+    plan = _plan("glu8_mx", _WHOLE_WINDOWS)
+    width, ops, payload, code = plan["window_program"]
+    position = next(i for i, op in enumerate(ops) if op[:2] == ("const", "float32"))
+    malformed = (
+        *ops[:position],
+        ("const", "float32", "0x1p1024"),
+        *ops[position + 1 :],
+    )
+    program = (width, malformed, payload, code)
+    assert not valid_window_program(program)
+    _, args = _bound("glu8_mx")
+    with pytest.raises(exc.BackendUnsupported, match="invalid gate window program"):
+        _emit(plan | {"window_program": program}, _schema(plan, _roles(plan, args)))
 
 
 def test_window_program_entries_are_typed_and_straight_line() -> None:
@@ -2898,6 +3035,49 @@ def _entry_ir(
             make_block_scaled_entry(plan), *operands, no_jit_engine=True, no_cache=True
         )
     return str(compiled.ir_module)
+
+
+def test_initial_operand_probes_require_a_nonempty_k_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace both first-stage probes and compare their guard to the actual K loop bound."""
+    pipeline = pytest.importorskip("cutlass.pipeline")
+    ir = pytest.importorskip("cutlass._mlir.ir")
+    arith = pytest.importorskip("cutlass._mlir.dialects.arith")
+    scf = pytest.importorskip("cutlass._mlir.dialects.scf")
+    probes = ("producer_try_acquire", "consumer_try_wait")
+    verified = set()
+
+    def check(probe: Callable[..., object]) -> Callable[..., object]:
+        k_count = None
+
+        def traced(*args: object, **kwargs: object) -> object:
+            nonlocal k_count
+            block = ir.InsertionPoint.current.block
+            guard = block.owner.opview
+            assert isinstance(guard, scf.IfOp) and block == guard.then_block
+            condition = guard.condition.owner.opview
+            assert isinstance(condition, arith.CmpIOp)
+            if condition.predicate.value == int(arith.CmpIPredicate.sgt):
+                zero = condition.rhs.owner.opview
+                assert isinstance(zero, arith.ConstantOp) and zero.value.value == 0
+                k_count = ir.Value(condition.lhs)
+            else:
+                # The lookahead probe is inside the loop that uses these stages.
+                assert condition.predicate.value == int(arith.CmpIPredicate.slt)
+                loop = guard.parent.opview
+                assert isinstance(loop, scf.ForOp)
+                assert ir.Value(loop.upperBound) == k_count == ir.Value(condition.rhs)
+                verified.add(probe.__name__)
+            return probe(*args, **kwargs)
+
+        return traced
+
+    cls = pipeline.PipelineTmaUmma
+    for name in probes:
+        monkeypatch.setattr(cls, name, check(getattr(cls, name)))
+    _entry_ir(_plan("k_prefix", (), K_SHAPE), "k_prefix", K_SHAPE)
+    assert verified == set(probes)
 
 
 @pytest.mark.slow

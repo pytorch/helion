@@ -152,7 +152,7 @@ jobs:
         # call precompiled operators and do not use the Python DSL at runtime.
         # Reinstall Helion's tested pin so its CuTe kernels compile against the
         # expected API.
-        if: inputs.alias == 'b200'
+        if: inputs.alias == 'b200' || inputs.alias == 'gb300'
         run: |
           source .venv/bin/activate
           ./scripts/install_cute.sh cu13

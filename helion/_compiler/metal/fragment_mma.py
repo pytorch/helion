@@ -96,6 +96,8 @@ from .bit_windows import code_windows
 from .bit_windows import find_codes
 from .bit_windows import plan_windows
 from .coop_layout import fast_half_inputs
+from .element_offsets import split_element_offsets
+from .factored_dims import FactoredValue
 from .free_arange import live_graphs
 from .lane_fold import INSIDE_LOAD
 from .lane_fold import load_mask_other
@@ -159,6 +161,7 @@ if TYPE_CHECKING:
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
+    from .mpp_matmul import _Operand
     from .msl_ast_walker import EmitState
     from .msl_ast_walker import _RunStore as RunStore
 
@@ -171,6 +174,20 @@ LANE_PREAMBLE = (
     f"const short _fm = (({LANE} / 4) & 4) + (({LANE} / 2) % 4);",
     f"const short _fn = (({LANE} / 4) & 2) * 2 + ({LANE} % 2) * 2;",
 )
+#: A guarded vector read of a fragment run's view (:func:`_vector_reads`):
+#: four 16-bit elements at the 2-byte alignment any such view has, read in
+#: the pointer's own address space (:data:`PACKED_READ_PREAMBLE`).
+PACKED_READ = "_helion_packed4"
+PACKED_READ_PREAMBLE = f"""// Read a packed vector in the pointer's own address space: MLX binds a short
+// input in constant memory.
+template <typename V, typename E>
+inline V {PACKED_READ}(device const E* p) {{
+    return *(device const V*)p;
+}}
+template <typename V, typename E>
+inline V {PACKED_READ}(constant E* p) {{
+    return *(constant V*)p;
+}}"""
 #: A node :func:`_substituted` copies.
 _Node = TypeVar("_Node", bound=ast.AST)
 
@@ -339,6 +356,7 @@ class FragmentAtom:
         n_steps: int,
         b_trans: bool = False,
         lanes: bool = False,
+        kperm: int = 1,
     ) -> tuple[str, str]:
         """The declarations of an operand element ``_fi`` at step ``_fs``:
         its A fragment's (``role`` 0) row in ``position`` (past
@@ -355,7 +373,20 @@ class FragmentAtom:
         ``8 n_steps g + 8 s + 7``, the element's ``4 ((_fi >> 3) & 1) +
         (_fi & 3)``: a lane's elements of a row over the steps are its run
         of ``8 n_steps`` adjacent K positions, as MLX's ``affine_qmv_nax``
-        gives a thread 32 of a weight row."""
+        gives a thread 32 of a weight row.
+
+        A 16x16 atom's run over a K held as two parts (``kperm`` 2: two
+        4-bit codes to a byte, ``mpp_matmul.MppGroup.k_factor``) takes,
+        within each 16-deep half of a step, the K positions in the order
+        ``pi(c) = 2 (c % 8) + c / 8`` of its natural ones ``c``: a lane's B
+        fragment rows ``fm`` and ``fm + 8`` are then K positions ``2 fm`` and
+        ``2 fm + 1``, the two parts of one index of the K block (one byte
+        per column), and an A fragment's four adjacent columns of a lane run
+        two positions apart.  Both sides take the order, so the products
+        are the same.  A shared B side (``MppGroup.share``) keeps natural
+        order: its threads build the tile in runs of adjacent K positions
+        (:func:`_share_row_writes`), each byte's two codes in turn, and its
+        lanes read B from the tile, four adjacent K positions at a time."""
         if lanes:
             assert self.nax and (role == 0 or b_trans), (role, b_trans)
             k_decl = (
@@ -367,10 +398,24 @@ class FragmentAtom:
             return (pos_decl, k_decl) if role == 0 else (k_decl, pos_decl)
         if self.nax:
             if role == 0 or b_trans:
-                k = "16 * ((_fi >> 3) & 1) + 2 * _fn + (_fi & 3)"
+                # Columns ``c = 2 fn + (_fi & 3)`` of a 16-deep half; under
+                # ``kperm`` 2, ``pi(c)``.
+                within = (
+                    "4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)"
+                    if kperm == 2
+                    else "2 * _fn + (_fi & 3)"
+                )
+                k = f"16 * ((_fi >> 3) & 1) + {within}"
                 pos = f"16 * (_fi >> 4) + 8 * ((_fi >> 2) & 1) + _fm{row_base}"
             else:
-                k = "16 * ((_fi >> 3) & 1) + 8 * ((_fi >> 2) & 1) + _fm"
+                # Rows ``c = 8 ((_fi >> 2) & 1) + fm`` of a 16-deep half;
+                # under ``kperm`` 2, ``pi(c)``.
+                within = (
+                    "2 * _fm + ((_fi >> 2) & 1)"
+                    if kperm == 2
+                    else "8 * ((_fi >> 2) & 1) + _fm"
+                )
+                k = f"16 * ((_fi >> 3) & 1) + {within}"
                 pos = "16 * (_fi >> 4) + 2 * _fn + (_fi & 3)"
         elif role == 0:
             k, pos = "_fn + (_fi & 1)", f"8 * (_fi >> 1) + _fm{row_base}"
@@ -437,6 +482,8 @@ def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
         block_m, block_n, k = static_tile(
             cg, (group.m_block, group.n_block, group.k_block)
         )
+        # The op's K: a K held as parts is ``k_factor`` positions per index.
+        k *= group.k_factor
         m, n = op_dims(group, block_m, block_n, edge=16)
         rows = n if transposed(group) else m
         if m % 16 or n % 16 or (rows // plan.row_split) % 16:
@@ -531,8 +578,16 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
     if not group.lhs.dtype.is_floating_point:
         # MSL's is_simdgroup_matrix_element: half, bfloat and float only.
         refuse(f"{group.lhs.dtype} operands, which simdgroup_matrix can't hold")
-    if group.k_factor != 1:
-        refuse("a matmul over a K held as per-thread parts")
+    if group.k_factor != 1 and whole_k(group):
+        # A ':' K held as parts is a merged stack over a persistent dim,
+        # whose parts the elements would read by a slice's lanes.
+        refuse("a matmul over a ':' K held as per-thread parts")
+    if group.k_factor != 1 and any(
+        o.elements is not None for o in (group.lhs, group.rhs)
+    ):
+        # A chained side reads its source's fragments in natural K order,
+        # which a K held as parts permutes (``FragmentAtom.side_decls``).
+        refuse("a chained operand over a K held as per-thread parts")
     if whole_k(group):
         k = _whole_k_tile(group.k_block)
         if k is not None and (why := k_tile_refusal(k)) is not None:
@@ -725,12 +780,17 @@ def transposed(group: MppGroup) -> bool:
     elements lie in one row.  A rhs built from another group's fragments
     (a chain, :func:`_chain_refusal`) keeps the orientation, as does a rhs
     the SIMD groups share through a threadgroup tile (``MppGroup.share``),
-    whose lanes build each element once for all of them."""
+    whose lanes build each element once for all of them, and a rhs over a K
+    held as per-thread parts (``k_factor``, int4_gemm's two codes to a
+    byte), whose lanes then hold its B fragments' rows in pairs of parts of
+    one index (:attr:`FragmentAtom.side_decls`' ``kperm``) and their four
+    adjacent elements along N: the bytes' unit-stride dim."""
     return (
         group.rhs.staged
         and group.rhs.elements is None
         and not group.lhs.staged
         and not group.share
+        and group.k_factor == 1
     )
 
 
@@ -823,14 +883,21 @@ def _dim_mode(
         return _MASKED if size is None or op > size else _UNMASKED
     if dim.base is not None and not (isinstance(dim.base, int) and dim.base >= 0):
         return _SIGNED
+    k_end = None
+    if dim.block_id == k_block:
+        # The view's K extent is the loop's end (view_args), ``c`` times it
+        # for a widened hl.arange over K, which covers [c * begin, c * end).
+        states = cg.active_device_loops[k_block]
+        k_end = static_int(states[-1].block_id_to_info[k_block].end_expr)
+    if dim.factor != 1 and dim.base is None and k_end is not None:
+        # Every position lies inside where every tile of the loop does.
+        return _UNMASKED if tiles_in_range(cg, k_block, op, k_end) else _MASKED
     if dim.iota is not None or dim.base is not None or dim.factor != 1:
         return _MASKED
     if size == 1:
         return _BROADCAST
-    if dim.block_id == k_block:
-        # The view's K extent is the loop's end (view_args).
-        states = cg.active_device_loops[k_block]
-        size = static_int(states[-1].block_id_to_info[k_block].end_expr)
+    if k_end is not None:
+        size = k_end
     if tiles_in_range(cg, dim.block_id, op, size):
         return _UNMASKED
     if dim.block_id != k_block:
@@ -839,10 +906,18 @@ def _dim_mode(
         )
         end = None if info is None else info.end_expr
         extent = _to_sympy(view.tensor.size(view.positions[d]))
+        # The tile's origin, which a position past the extent reads, lies
+        # inside the dim only where the loop begins at 0 or past it.
+        begin = None if info is None else static_int(info.begin_expr)
         # The same size, not two sizes equal at these inputs only: keying the
         # bound kernel on their equality (is_end_matching_keyed) would rebind
         # it for inputs where they differ, to save a select.
-        if end is not None and _specialized(end) == _specialized(extent):
+        if (
+            end is not None
+            and begin is not None
+            and begin >= 0
+            and _specialized(end) == _specialized(extent)
+        ):
             return _CLAMPED
     return _MASKED
 
@@ -929,10 +1004,11 @@ def codegen_fragment_run(
 ) -> ast.AST:
     """``_helion_mpp_run(acc, gid, lhs..., rhs..., ..., fragment=[lhs, rhs])``
     of a fragment group: each operand as a view's nine run arguments
-    (``view_args``) or the name of its value cast to the operand's dtype,
-    and per operand ``(computed, view dims masked, bindings, wide, past,
-    chain, hoisted, tile, share, whole)``, where the bindings make a lane act
-    as the
+    (``view_args``) or the names of its value cast to the operand's dtype,
+    one per part over a K held as parts (:func:`_computed_parts`), and per
+    operand ``(computed, view dims masked, bindings, wide, past, chain,
+    hoisted, tile, share, whole, parts)``, where the bindings make a lane
+    act as the
     thread holding the element at
     ``(_e_m or _e_n, _e_k)`` of a computed operand, ``wide`` marks a view
     whose indices may pass 2**31 and ``past`` names a computed operand's M
@@ -952,8 +1028,10 @@ def codegen_fragment_run(
     config's
     ``metal_tabulate_max_entries``, ``k_step`` the K loop's offset and
     step when it loads its operands a tile ahead (``range_num_stages=2``),
-    else None, and ``split`` the K loop's offset and the SIMD groups that
-    split it (:func:`_split`), None for one."""
+    else None, ``split`` the K loop's offset and the SIMD groups that
+    split it (:func:`_split`), None for one, and ``kperm`` 2 where a 16x16
+    atom's run over a K held as two parts takes K in permuted order
+    (:meth:`FragmentAtom.side_decls`), else 1."""
     backend = CompileEnvironment.current().backend
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     op = dict(
@@ -979,14 +1057,21 @@ def codegen_fragment_run(
         hoisted = None if operand.hoist is None else hoist_name(group, side)
         tile = None
         whole: list[str] = []
+        factor = 1
         if view is None:
-            assert isinstance(value, ast.AST)
-            name = cg.lift(backend.cast_ast(value, operand.dtype), prefix="_mpp_fv")
-            op_parts = [name.id]
+            values_of = _computed_parts(group, operand, side, k_pos, value)
+            op_parts = [
+                cg.lift(backend.cast_ast(v, operand.dtype), prefix="_mpp_fv").id
+                for v in values_of
+            ]
+            factor = len(op_parts)
             masks: list[int] = []
             wide = 0
+            # Element ``_e_k`` of a K held as ``factor`` parts is part
+            # ``_e_k % factor`` at index ``_e_k / factor`` of the K block.
+            k_index = "_e_k" if factor == 1 else f"_e_k / {factor}"
             binds = virtual_thread(
-                cg, ((blocks[1 - k_pos], e), (group.k_block, "_e_k"))
+                cg, ((blocks[1 - k_pos], e), (group.k_block, k_index))
             )
             outer = ""
             whole = whole_masks(
@@ -1037,14 +1122,22 @@ def codegen_fragment_run(
                 tile = (buf, shape, tile_outer, pitch, vector, size, widen)
         share = None
         if side == 1 and group.share:
-            share = _share_tile(cg, operand.dtype, op[group.n_block], k)
+            # The tile's rows hold the op's K positions: ``k_factor`` per
+            # index of a K block held as parts.
+            share = _share_tile(
+                cg, operand.dtype, op[group.n_block], k * group.k_factor
+            )
         parts += op_parts
         outers.append(f"[{outer}]")
         sides.append(
             f"({int(operand.staged)}, {masks}, [{', '.join(binds)}], {wide}, "
-            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r}, {whole!r})"
+            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r}, {whole!r}, "
+            f"{factor})"
         )
     k_live = _k_live(cg, group, k) if group.lhs.staged or group.rhs.staged else "None"
+    if group.k_factor != 1 and k_live != "None":
+        # In the op's K positions, ``k_factor`` per index of the K block.
+        k_live = f"{group.k_factor} * ({k_live})"
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
     facts = [
         fact
@@ -1087,14 +1180,63 @@ def codegen_fragment_run(
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts)}, "
         f"anchors=[{anchor_list}], outer=[{', '.join(outers)}], "
-        f"steps={k // atom.depth}, "
+        f"steps={k * group.k_factor // atom.depth}, "
         f"k_live={k_live}, facts={facts!r}, "
         f"tables={metal_tabulate_max_entries(cg.device_function.config)}, "
         f"k_step={k_step!r}, split={_split(cg, group, k_tiles)!r}, "
         f"natural={int(natural)}, element={element!r}, pipe={int(pipe)}, "
         f"b_trans={int(b_transposed(group, atom))}, "
+        f"kperm={_kperm(group, atom)}, "
         f"fragment=[{', '.join(sides)}])"
     )
+
+
+def _kperm(group: MppGroup, atom: FragmentAtom) -> int:
+    """The K order of the group's run (:meth:`FragmentAtom.side_decls`'
+    ``kperm``): 2, a byte's two codes to a lane's B rows ``fm`` and ``fm +
+    8``, for a 16x16 atom's run over a K held as two parts whose lanes build
+    their own B elements; 1, natural order, otherwise, a shared B side's
+    included (:func:`can_share`)."""
+    return 2 if atom.nax and group.k_factor == 2 and not group.share else 1
+
+
+def _computed_parts(
+    group: MppGroup, operand: _Operand, side: int, k_pos: int, value: object
+) -> list[ast.AST]:
+    """A computed operand's value as the expressions a lane's elements read:
+    the value itself, or, over a K held as ``k_factor`` per-thread parts
+    (``factored_dims``: a ``torch.stack`` merged into K, the computed form
+    ``operand_elements.OperandRecomputable`` admits), its parts, part ``r``
+    the elements at the op's K positions ``k_factor * k + r``
+    (:func:`fragment_run`).  Refuses (``BackendUnsupported``) parts over
+    another dim, which an element computed at its own K position would read
+    in only one of each ``factor`` rows, and a value of a K that long held
+    as no parts, which has no thread layout."""
+    if isinstance(value, FactoredValue):
+        # The op's dims are the value's last two, after a batched op's batch.
+        dim = value.dim - (value.part_fake.ndim - 2)
+        if (value.block_id, value.factor, dim) != (
+            group.k_block,
+            group.k_factor,
+            k_pos,
+        ):
+            raise metal_unsupported(
+                f"a fragment operand held as {value.factor} parts over a dim "
+                "other than its K (only a torch.stack merged into K is held as "
+                "parts over K)"
+            )
+        # An operand over its K loop's block is never hoisted
+        # (``mpp_matmul._hoist_invariant``).  A shared rhs's threads build
+        # its tile from the parts as each lane would (``_share_row_writes``).
+        assert operand.hoist is None
+        return list(value.parts)
+    if group.k_factor != 1:
+        raise metal_unsupported(
+            f"a fragment operand over a K of {group.k_factor} * a block that is "
+            "not held as per-thread parts (only a merged torch.stack is)"
+        )
+    assert isinstance(value, ast.AST)
+    return [value]
 
 
 def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
@@ -1108,9 +1250,11 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
     take float fragments, which hold either operand's values exactly, so
     each product and the float accumulation are those of a mixed MMA.  A
     16x16 atom's run takes K in order, so a lane's four adjacent elements
-    of a fragment that run along K are adjacent K positions, and holds the
-    operands' type (:func:`nax_refusal`), the cooperative tensors' input
-    type, which their values take exactly."""
+    of a fragment that run along K are adjacent K positions (two apart over
+    a K held as two parts whose lanes build their own B elements, whose
+    order ``FragmentAtom.side_decls``' ``kperm`` permutes, :func:`_kperm`),
+    and holds the operands' type (:func:`nax_refusal`),
+    the cooperative tensors' input type, which their values take exactly."""
     natural = (
         atom.nax
         or any(o.elements is not None for o in (group.lhs, group.rhs))
@@ -1196,7 +1340,14 @@ def can_stage(group: MppGroup, side: int) -> bool:
     the GPU."""
     operand = (group.lhs, group.rhs)[side]
     view = tile_view(group, side)
-    if view is None or operand.hoist is not None or operand.few_rows:
+    if (
+        view is None
+        or operand.hoist is not None
+        or operand.few_rows
+        or group.k_factor != 1
+    ):
+        # A tile side's loads take K in natural order, which a K held as
+        # parts permutes (``FragmentAtom.side_decls``).
         return False
     dtype = operand.dtype
     if dtype not in _TILE_TYPES or {group.lhs.dtype, group.rhs.dtype} != {dtype}:
@@ -1214,23 +1365,26 @@ def tile_side(group: MppGroup, side: int) -> bool:
 
 
 def can_share(group: MppGroup) -> bool:
-    """Whether the SIMD groups splitting the group's rows can share its rhs
-    through one threadgroup tile (``metal_fragment_share``): a rhs each lane
+    """Whether the SIMD groups splitting the group's rows can share its rhs through
+    one threadgroup tile (``metal_fragment_share``): a rhs each lane
     computes at its elements (a dequantized weight; a few-row activation is
     a view), not chained, beside an lhs device view, both half or bfloat
     (the 16x16 atom's operands, :func:`nax_operands`), over a K held as one
-    block.  A shared rhs is built at each run, never hoisted
-    (``mpp_matmul._hoist_invariant``).  Its group then keeps the lhs as the
-    MMA's A, its rows (M) split over the SIMD groups, where a transposed
-    group (:func:`transposed`) splits the rhs's rows and has each SIMD group
-    reload the lhs."""
+    block or as per-thread parts (two 4-bit codes to a byte,
+    ``MppGroup.k_factor``), whose element at the op's K position ``k`` is
+    part ``k % factor`` of the block's index ``k / factor``
+    (:func:`_computed_parts`): a shared tile holds the op's K positions, in
+    natural order (:func:`_kperm`).  A shared rhs is built at each run,
+    never hoisted (``mpp_matmul._hoist_invariant``).  Its group then keeps
+    the lhs as the MMA's A, its rows (M) split over the SIMD groups, where a
+    transposed group (:func:`transposed`) splits the rhs's rows and has each
+    SIMD group reload the lhs."""
     rhs, lhs = group.rhs, group.lhs
     return (
         rhs.staged
         and rhs.elements is None
         and not lhs.staged
         and lhs.view is not None
-        and group.k_factor == 1
         and {lhs.dtype, rhs.dtype} in ({torch.float16}, {torch.bfloat16})
     )
 
@@ -1309,6 +1463,9 @@ def codegen_fragment_hoist(state: CodegenState, group: MppGroup, side: int) -> a
     holding an element.  Its run reads them (:func:`emit_fragment_run`)."""
     cg = state.codegen
     backend = CompileEnvironment.current().backend
+    # An operand over its K loop's block is never hoisted
+    # (``mpp_matmul._hoist_invariant``), and one over a K held as parts is.
+    assert group.k_factor == 1
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     atom = plan_atom(cg)
     rows, cols, flipped = fragment_grid(group, *op_dims(group, m, n, cg), k, atom)
@@ -1507,7 +1664,8 @@ def _view_terms(
         if masks[d] == _CLAMPED:
             # A row or column past the extent, the tile's loop end, is never
             # stored, so its value is free: it reads the tile's first, which
-            # lies inside the extent at every tile the loop runs.
+            # lies inside the extent at every tile the loop runs (or 0, where
+            # every lane's lies past a constant extent: element_offsets).
             at = f"({at} if {at} < {src(e)} else {src(o)})"
         offset.append(term(at, stride))
         if masks[d] in (_MASKED, _SIGNED):
@@ -1587,6 +1745,7 @@ def fragment_run(
         element_arg,
         pipe,
         b_trans,
+        kperm,
         sides,
     ) = (
         keyword(call, name)
@@ -1601,13 +1760,14 @@ def fragment_run(
             "element",
             "pipe",
             "b_trans",
+            "kperm",
             "fragment",
         )
     )
     assert grid is not None and steps is not None and facts is not None
     assert tables is not None and k_step is not None and split is not None
     assert natural is not None and element_arg is not None and pipe is not None
-    assert b_trans is not None and isinstance(sides, ast.List)
+    assert b_trans is not None and kperm is not None and isinstance(sides, ast.List)
     element = ast.literal_eval(element_arg)
     flipped = ast.literal_eval(grid)[2]
     outer = run_outer(call)
@@ -1625,8 +1785,8 @@ def fragment_run(
         zip(sides.elts, fragment_run_binds(call), strict=True)
     ):
         assert isinstance(side, ast.Tuple)
-        staged, masks, wide, past, chain, hoisted, share, whole = (
-            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9)
+        staged, masks, wide, past, chain, hoisted, share, whole, factor = (
+            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9, 10)
         )
         chains.append(chain)
         hoists.append(hoisted)
@@ -1666,8 +1826,16 @@ def fragment_run(
         index = ("_e_m", "_e_k") if i == 0 else ("_e_k", "_e_n")
         views.append(ast.Constant(None))
         if staged:
-            value = parse_expr(f"static_cast({element}, {src(call.args[pos])})")
-            pos += 1
+            # Over a K held as ``factor`` parts (:func:`_computed_parts`), the
+            # element at K position ``_e_k`` is part ``_e_k % factor``, which
+            # the fold resolves where a lane's K positions have known
+            # residues.
+            names = call.args[pos : pos + factor]
+            pos += factor
+            picked = src(names[-1])
+            for r in range(factor - 2, -1, -1):
+                picked = f"({src(names[r])} if _e_k % {factor} == {r} else {picked})"
+            value = parse_expr(f"static_cast({element}, {picked})")
             if not (isinstance(k_live, ast.Constant) and k_live.value is None):
                 assert k_live is not None
                 # 0 of the fragments' type: a half or bfloat select of a
@@ -1739,6 +1907,7 @@ def fragment_run(
                 # Whether it works around Metal's compiler (``_Run.guarded``):
                 # bfloat fragments over a computed operand.
                 ast.Constant(computed and element == "bfloat"),
+                kperm,
             ],
             [],
         ),
@@ -1936,7 +2105,9 @@ def _run_setup(
     lane's run of K positions over the steps; any other the order
     :func:`emit_fragment_run` describes."""
     assert isinstance(stmt.iter, ast.Call)
-    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans, _ = stmt.iter.args
+    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans, _, kperm_arg = (
+        stmt.iter.args
+    )
     rows, cols, flipped = _grid(state, root)
     row, col = _element_names(flipped)
     a_loop, b_loop = stmt.body
@@ -1949,6 +2120,7 @@ def _run_setup(
     atom = state_atom(state)
     transposed = bool(ast.literal_eval(b_trans))
     table_cap = ast.literal_eval(tables)
+    kperm = ast.literal_eval(kperm_arg)
 
     def make(lanes: bool) -> list[tuple[ast.For, str, int, tuple[str, str]]]:
         return [
@@ -1956,13 +2128,17 @@ def _run_setup(
                 a_loop,
                 "_frag_a",
                 rows,
-                atom.side_decls(0, row, state.row_base, in_order, n_steps, lanes=lanes),
+                atom.side_decls(
+                    0, row, state.row_base, in_order, n_steps, lanes=lanes, kperm=kperm
+                ),
             ),
             (
                 b_loop,
                 "_frag_b",
                 cols,
-                atom.side_decls(1, col, "", in_order, n_steps, transposed, lanes),
+                atom.side_decls(
+                    1, col, "", in_order, n_steps, transposed, lanes, kperm=kperm
+                ),
             ),
         ]
 
@@ -1974,6 +2150,7 @@ def _run_setup(
         atom.nax
         and in_order
         and transposed
+        and kperm == 1
         and ast.literal_eval(stmt.iter.args[4]) is None
         and _side_share(b_loop) is None
         and _lane_order(sides, lambda: make(True), n_steps, facts, table_cap, state)
@@ -2210,8 +2387,22 @@ def emit_fragment_run(
         registers loaded the iteration before."""
         decls = sides[side][3]
         body, env, element_facts = elements[side, step, i]
+        view = _side_view(sides[side][0])
         if early:
             body = _read_early(body, env, element_facts, k, early)
+        elif view is not None:
+            # A view's loads at a lane base plus the element's constant,
+            # over its dims other than one adding a base from data; 0 past a
+            # clamped dim's constant extent.
+            _, masks, _, index, _ = view
+            body = split_element_offsets(
+                body,
+                decls,
+                step,
+                i,
+                {n for n, mode in zip(index, masks, strict=True) if mode != _SIGNED},
+                {n for n, mode in zip(index, masks, strict=True) if mode == _CLAMPED},
+            )
         lines = [
             f"{at}{{",
             f"{at}    constexpr short _fi = {i};",
@@ -2543,23 +2734,32 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
                 ]
             if not loop.body:
                 return []
+
+            def element(i: int, at: str) -> list[str]:
+                """Element ``i`` loaded on its own, at indent ``at``."""
+                state.put = atom.element(array)
+                if run.frag_type == "bfloat":
+                    state.put_type = BF16_BITS
+                return run.element_lines(side, step, i, at)
+
             vector = run.vectors[side] if run.vectors else None
             if vector is not None:
                 reads = _vector_reads(
-                    vector, array, decls, step, first, end, inner, run.facts, atom
+                    vector,
+                    array,
+                    decls,
+                    step,
+                    first,
+                    end,
+                    inner,
+                    run.facts,
+                    atom,
+                    state,
+                    element,
                 )
                 if reads is not None:
-                    # Read through a device pointer (``MSLKernel.device_views``).
-                    state.device_views.add(vector.tensor)
                     return reads
-            state.put = atom.element(array)
-            if run.frag_type == "bfloat":
-                state.put_type = BF16_BITS
-            return [
-                line
-                for i in range(first, end)
-                for line in run.element_lines(side, step, i, inner)
-            ]
+            return [line for i in range(first, end) for line in element(i, inner)]
 
         parts += build(0, 0, atom.side_elements(run.sides[0][2]))
         if run.share is not None and step == 0 and run.pipe is None:
@@ -2944,21 +3144,34 @@ VECTOR = 4
 
 
 @dataclasses.dataclass
-class _VectorView:
-    """A view side whose lane elements a run reads four at a time
-    (:func:`vector_view`): the tensor, its element offset over the
-    elements' positions (``_e_m``, ``_e_n``, ``_e_k``) as MSL, and the
-    position each element's vector dim takes, which the reads check."""
+class _VectorDim:
+    """A unit-stride dim of a :class:`_VectorView` that a lane's four
+    adjacent elements may run along (:func:`_runs_along`): the position
+    names of it and of the other dim, the elements' offset over the
+    positions (``_e_m``, ``_e_n``, ``_e_k``) as MSL with this dim's
+    position unclamped, and, for a view whose loads are masked, the MSL test
+    that the four are all live, under which they load as one vector (None:
+    every four that run along it do)."""
 
-    tensor: str
-    offset: str
-    #: The view's dim that a lane's four adjacent elements run along, as
-    #: its position's name.
     along: str
     across: str
+    offset: str
     #: The offset as an expression, which a load a tile ahead reads at
     #: another K offset (:func:`prefetch_loads`).
     offset_ast: ast.expr
+    guard: str | None = None
+
+
+@dataclasses.dataclass
+class _VectorView:
+    """A view side whose lane elements a run reads four at a time
+    (:func:`vector_view`): the tensor, the type a lane keeps the elements in
+    (:func:`nax_storage`: ``half``, or a bfloat's bits as ``ushort``), and
+    the dims they may run along."""
+
+    tensor: str
+    storage: str
+    dims: tuple[_VectorDim, ...]
 
 
 def vector_view(
@@ -2966,43 +3179,69 @@ def vector_view(
 ) -> _VectorView | None:
     """A view side whose elements the run reads with one vector load per
     four (:func:`_vector_reads`): a 16-bit view of the fragments' type (no
-    conversion), each element a plain load, whose loads need no mask: the
-    dim a lane's four adjacent elements run along is unmasked and unit
-    stride, the other is unmasked or clamped (:func:`_dim_mode`), and every
-    outer index lies inside its dim.  The four then sit at consecutive
-    offsets, which a ``packed_half4`` (two-byte aligned) load reads."""
+    conversion; a bfloat as its bits, :func:`nax_storage`), each element a
+    plain load, along a unit-stride dim that a lane's four adjacent
+    elements run along.  The four then sit at consecutive offsets, which a
+    ``packed`` (two-byte aligned) four-element load reads.
+
+    A view whose loads need no mask (the dim the four run along unmasked,
+    the other unmasked or clamped, :func:`_dim_mode`, and every outer index
+    inside its dim) reads every run so.  A masked one (a dim the four run
+    along that its extent masks or clamps, the other or an outer index
+    masked: a jagged GEMM's rows bounded by their group's end) reads a run
+    as one vector where its four elements are all live (``guard``), the
+    four positions taken unclamped, and each element on its own, masked as
+    before, elsewhere (at a dim's last tile, a group's last rows)."""
     view = _side_view(loop)
-    if view is None or element != "half" or len(loop.body) != 1:
+    if view is None or element not in ("half", "bfloat") or len(loop.body) != 1:
         return None
     args, masks, outer, index, wide = view
     tensor = args[0]
     assert isinstance(tensor, ast.Constant) and isinstance(tensor.value, str)
-    if state.tensor_types.get(tensor.value) != "half":
+    if state.tensor_types.get(tensor.value) != element:
+        return None
+    if tensor.value in state.coherent:
+        # The body reads a buffer that phases hand on through its coherent
+        # alias, which the view's name (a string, ``_literal_view``) doesn't
+        # follow: its elements load one at a time, through the alias.
         return None
     args = [ast.Name(tensor.value, ast.Load()), *args[1:]]
-    if any(not inside_dim(size) for _, size, _ in outer):
-        return None
-    offset, _, terms = _view_terms(args, masks, outer, index, wide)
-    if terms:
-        return None
     dims = args[1:]
-    along = [
-        d
-        for d in range(2)
-        if masks[d] == _UNMASKED
-        and isinstance(stride := dims[4 * d + 3], ast.Constant)
-        and stride.value == 1
-    ]
-    if not along:
+    found: list[_VectorDim] = []
+    for d in range(2):
+        o, e, size, stride = dims[4 * d : 4 * d + 4]
+        if masks[d] == _BROADCAST or not (
+            isinstance(stride, ast.Constant) and stride.value == 1
+        ):
+            continue
+        # The four run along d: its positions unclamped, as a guarded run
+        # loads only where all four lie inside it; the other dim's and the
+        # outer indices' as each element's load takes them, with their tests.
+        rest = [_UNMASKED if i == d else m for i, m in enumerate(masks)]
+        offset, _, tests = _view_terms(args, rest, outer, index, wide)
+        # d's own bounds, as ``_view_terms`` tests each element: the four
+        # positions are consecutive, so its lower bound holds for all four
+        # where it holds at the first, and its upper bounds where they hold
+        # at the last (the position plus 3).
+        pos = index[d]
+        at_first = f"({src(o)} + {pos})"
+        at_last = f"({src(o)} + ({pos} + {VECTOR - 1}))"
+        if masks[d] == _SIGNED:
+            tests.append(f"0 <= {at_first}")
+        if masks[d] != _UNMASKED:
+            tests.append(f"{at_last} < {src(e)}")
+        if masks[d] in (_MASKED, _SIGNED) and ast.dump(e) != ast.dump(size):
+            tests.append(f"{at_last} < {src(size)}")
+        guard = None
+        if tests:
+            guard = expr(parse_expr(" and ".join(dict.fromkeys(tests))))
+        offset_ast = parse_expr(" + ".join(offset) or "0")
+        found.append(_VectorDim(pos, index[1 - d], expr(offset_ast), offset_ast, guard))
+    if not found:
         return None
-    # Both dims may qualify; the positions (:func:`_vector_reads`) pick the
-    # one a lane's runs lie along.
-    names = [index[d] for d in along]
-    other = [index[1 - d] for d in along]
-    offset_ast = parse_expr(" + ".join(offset) or "0")
-    return _VectorView(
-        tensor.value, expr(offset_ast), "|".join(names), "|".join(other), offset_ast
-    )
+    # Both dims may qualify; the positions (:func:`_runs_along`) pick the one
+    # a lane's runs lie along.
+    return _VectorView(tensor.value, nax_storage(element), tuple(found))
 
 
 def _positions(
@@ -3027,25 +3266,23 @@ def _runs_along(
     step: int,
     first: int,
     facts: dict[str, Fact],
-) -> bool:
-    """Whether a lane's elements ``first`` to ``first + 3`` at ``step`` lie
-    at consecutive positions along one dim of the view (the other fixed),
-    so at consecutive offsets."""
+) -> _VectorDim | None:
+    """The dim of the view along which a lane's elements ``first`` to
+    ``first + 3`` at ``step`` lie at consecutive positions (the other dim's
+    fixed), so at consecutive offsets; None where they lie along none."""
     at = [_positions(decls, step, first + c, facts) for c in range(VECTOR)]
-    for name, other in zip(
-        vector.along.split("|"), vector.across.split("|"), strict=True
-    ):
-        first_at, first_other = at[0].get(name), at[0].get(other)
+    for dim in vector.dims:
+        first_at, first_other = at[0].get(dim.along), at[0].get(dim.across)
         if first_at is None or first_other is None:
             continue
         if all(
-            (p := at[c].get(name)) is not None
+            (p := at[c].get(dim.along)) is not None
             and p + first_at.scale(Fraction(-1)) == Affine.of(c)
-            and at[c].get(other) == first_other
+            and at[c].get(dim.across) == first_other
             for c in range(1, VECTOR)
         ):
-            return True
-    return False
+            return dim
+    return None
 
 
 def _vector_load(
@@ -3058,15 +3295,17 @@ def _vector_load(
     pad: str,
 ) -> list[str]:
     """The block that loads a lane's four elements from ``first`` at
-    ``step`` into ``target``, a ``half4``, at ``offset``."""
+    ``step`` into ``target``, a four-element vector of the view's storage
+    type, at ``offset``, through a device pointer."""
+    vec = f"{vector.storage}4"
     return [
         f"{pad}{{",
         f"{pad}    constexpr short _fs = {step};",
         f"{pad}    constexpr short _fi = {first};",
         *(f"{pad}    int {decl};" for decl in decls),
         (
-            f"{pad}    {target} = half4(*reinterpret_cast<device const "
-            f"packed_half4*>({vector.tensor} + ({offset})));"
+            f"{pad}    {target} = {vec}(*reinterpret_cast<device const "
+            f"packed_{vec}*>({vector.tensor} + ({offset})));"
         ),
         f"{pad}}}",
     ]
@@ -3082,31 +3321,67 @@ def _vector_reads(
     pad: str,
     facts: dict[str, Fact],
     atom: FragmentAtom,
+    state: EmitState,
+    fallback: Callable[[int, str], list[str]],
 ) -> list[str] | None:
     """A view side's lane elements ``first`` to ``end - 1`` at ``step``,
-    four at a time: each four, whose positions run along one dim of the
-    view (:func:`vector_view`), one ``packed_half4`` load at the first's
-    offset; None where the elements' positions don't run so."""
+    four at a time: each four, whose positions run along a dim of the view
+    (:func:`_runs_along`), one ``packed`` four-element load at the first's
+    offset; None where the elements' positions don't run so.
+
+    Where the view's loads are masked (the dim's ``guard``), the four load
+    so under the guard, in the pointer's own address space (MLX binds a
+    short input in ``constant`` memory: :data:`PACKED_READ`), and else each
+    element as ``fallback(i, indent)`` writes it.  An unguarded load reads
+    through a device pointer (``MSLKernel.device_views``)."""
     if (end - first) % VECTOR or first % VECTOR:
         return None
+    vec = f"{vector.storage}4"
     lines: list[str] = []
+    device = guarded = False
     for g in range(first, end, VECTOR):
-        if not _runs_along(vector, decls, step, g, facts):
+        dim = _runs_along(vector, decls, step, g, facts)
+        if dim is None:
             return None
-        lines += [
+        head = [
             f"{pad}{{",
             f"{pad}    constexpr short _fi = {g};",
             *(f"{pad}    int {decl};" for decl in decls),
-            (
-                f"{pad}    const half4 _fv = half4(*reinterpret_cast<device const "
-                f"packed_half4*>({vector.tensor} + ({vector.offset})));"
-            ),
+        ]
+        puts = [f"{atom.element(array, str(g + c))} = _fv[{c}];" for c in range(VECTOR)]
+        if dim.guard is None:
+            device = True
+            read = (
+                f"{vec}(*reinterpret_cast<device const packed_{vec}*>"
+                f"({vector.tensor} + ({dim.offset})))"
+            )
+            lines += [
+                *head,
+                f"{pad}    const {vec} _fv = {read};",
+                *(f"{pad}    {put}" for put in puts),
+                f"{pad}}}",
+            ]
+            continue
+        guarded = True
+        read = f"{vec}({PACKED_READ}<packed_{vec}>({vector.tensor} + ({dim.offset})))"
+        lines += [
+            *head,
+            f"{pad}    if ({dim.guard}) {{",
+            f"{pad}        const {vec} _fv = {read};",
+            *(f"{pad}        {put}" for put in puts),
+            f"{pad}    }} else {{",
             *(
-                f"{pad}    {atom.element(array, str(g + c))} = _fv[{c}];"
+                line
                 for c in range(VECTOR)
+                for line in fallback(g + c, pad + "        ")
             ),
+            f"{pad}    }}",
             f"{pad}}}",
         ]
+    if device:
+        state.device_views.add(vector.tensor)
+    if guarded:
+        state.packed_reads = True
     return lines
 
 
@@ -4071,12 +4346,13 @@ def prefetch_loads(
                     )
         early_sides: set[int] = set()
         # A view side read four elements at a time loads them a tile early
-        # as vectors (below), and a shared side built in row runs builds
-        # the next tile during this tile's MMAs (:class:`SharePipe`).  A run
-        # whose shared tile is built before its MMAs, where half4 registers
-        # held across the build spill, keeps its views' loads as before:
-        # scalar early loads over whole M tiles, else four at a time at the
-        # steps (:func:`_vector_reads`).
+        # as vectors (below; a masked view's guarded reads stay at the
+        # steps), and a shared side built in row runs builds the next tile
+        # during this tile's MMAs (:class:`SharePipe`).  A run whose shared
+        # tile is built before its MMAs, where vector registers held across
+        # the build spill, keeps its views' loads as before: scalar early
+        # loads over whole M tiles, else four at a time at the steps
+        # (:func:`_vector_reads`).
         piped = atom.nax and simdgroups == 1
         elem_type = ast.literal_eval(stmt.iter.args[7])
         share = _side_share(sides[1][0]) if piped and shared_runs == 1 else None
@@ -4085,15 +4361,32 @@ def prefetch_loads(
         if live_rows is None:
             rows = None
         vectored = piped and (_side_share(sides[1][0]) is None or rows is not None)
-        vector_sides: dict[int, _VectorView] = {}
+        # A side's vector view, and the dim each four of its lane elements
+        # run along at each step: loaded early only for a half view where no
+        # four needs a guard (a masked view's load at its step tests its
+        # elements).  A bfloat view keeps its element loads early where they
+        # can go, else reads vectors at its steps: flash_attention's bfloat v
+        # as vectors a tile ahead held 64 a lane and ran 5x slower (M5 Max).
+        vector_sides: dict[int, tuple[_VectorView, dict[tuple[int, int], _VectorDim]]]
+        vector_sides = {}
         for side, (loop, _, count, decls) in enumerate(sides):
-            vector = vector_view(loop, elem_type, state, expr) if vectored else None
-            if vector is not None and all(
-                _runs_along(vector, decls, s, g, facts)
+            vector = (
+                vector_view(loop, elem_type, state, expr)
+                if vectored and elem_type == "half"
+                else None
+            )
+            if vector is None:
+                continue
+            runs = {
+                (s, g): _runs_along(vector, decls, s, g, facts)
                 for s in range(n_steps)
                 for g in range(0, per_unit * count, VECTOR)
-            ):
-                vector_sides[side] = vector
+            }
+            if all(dim is not None and dim.guard is None for dim in runs.values()):
+                vector_sides[side] = (
+                    vector,
+                    cast("dict[tuple[int, int], _VectorDim]", runs),
+                )
                 # Read through a device pointer (``MSLKernel.device_views``).
                 state.device_views.add(vector.tensor)
         for side, (loop, _, count, _) in enumerate(sides):
@@ -4143,26 +4436,24 @@ def prefetch_loads(
             steps_ahead: list[str] = []
             at = steps_ahead if rows is not None else top
             body_pad = "" if rows is not None else pad + "    "
-            for side, vector in vector_sides.items():
+            for side, (vector, runs) in vector_sides.items():
                 _, _, count, decls = sides[side]
                 for s in range(n_steps):
                     for g in range(0, per_unit * count, VECTOR):
                         name = f"_early_v{state.early_count}"
                         state.early_count += 1
                         registers[side, s, g] = name
-                        first = expr(
-                            _substituted(vector.offset_ast, {k: ast.Constant(begin)})
-                        )
+                        offset = runs[s, g].offset_ast
+                        first = expr(_substituted(offset, {k: ast.Constant(begin)}))
                         nxt = expr(
-                            _substituted(
-                                vector.offset_ast, {k: ast.Name(NEXT_K, ast.Load())}
-                            )
+                            _substituted(offset, {k: ast.Name(NEXT_K, ast.Load())})
                         )
-                        before.append(f"{pad}half4 {name}_next;")
+                        vec = f"{vector.storage}4"
+                        before.append(f"{pad}{vec} {name}_next;")
                         before += _vector_load(
                             vector, decls, s, g, f"{name}_next", first, pad
                         )
-                        at.append(f"{body_pad}const half4 {name} = {name}_next;")
+                        at.append(f"{body_pad}const {vec} {name} = {name}_next;")
                         at += _vector_load(
                             vector, decls, s, g, f"{name}_next", nxt, body_pad
                         )

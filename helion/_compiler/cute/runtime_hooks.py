@@ -62,6 +62,7 @@ from .block_scaled_dot import batched_dot_shape
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
 from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
+from .tcgen05_config import facts as tcgen05_facts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -85,6 +86,7 @@ def plan_bound_kernel(
     ):
         from .materialize_operand import plan_operand_materialization
         from .materialized_fission import plan_materialized_fission
+        from .row_stats_fission import plan_row_stats_fission
 
         env = bound.env
         env_state = cute_env_state(env)
@@ -100,6 +102,8 @@ def plan_bound_kernel(
                 env_state.fission_plan = plan_materialized_fission(
                     bound.kernel, args, env
                 )
+            if env_state.fission_plan is None:
+                env_state.fission_plan = plan_row_stats_fission(bound.kernel, args, env)
 
 
 def record_host_structural_facts(
@@ -237,6 +241,90 @@ def record_host_structural_facts(
     config_spec.tcgen05.col_reduction_sink_count = (
         host_function_tcgen05_col_reduction_sink_count(host_function)
     )
+    tc_pro = config_spec.tcgen05
+    if tc_pro.simt_gemv_admitted:
+        from .cute_simt_gemv import SIMT_GEMV_MIN_BM
+        from .cute_simt_gemv import SIMT_GEMV_MIN_BN
+        from .cute_simt_gemv import host_function_has_plain_simt_gemv_epilogue
+
+        env_cur = CompileEnvironment.current()
+        grid_bids = host_function.device_ir.grid_block_ids
+        root_mn_ok = False
+        if (
+            len(host_function.device_ir.root_ids) == 1
+            and len(grid_bids) == 1
+            and len(grid_bids[0]) == 2
+            and tc_pro.matmul_block_ids is not None
+        ):
+            b0, b1, _k_bid = tc_pro.matmul_block_ids
+            m_bid_chk, n_bid_chk = (b1, b0) if tc_pro.swap_ab else (b0, b1)
+            root_mn_ok = (
+                env_cur.canonical_block_id(grid_bids[0][0]),
+                env_cur.canonical_block_id(grid_bids[0][1]),
+            ) == (
+                env_cur.canonical_block_id(m_bid_chk),
+                env_cur.canonical_block_id(n_bid_chk),
+            )
+        if (
+            not root_mn_ok
+            or tc_pro.aux_kernel_detected
+            or not tc_pro.split_k_plain_body
+            or tc_pro.has_col_reduction_sink
+            or tc_pro.kernel_has_atomics
+            or not host_function_has_plain_simt_gemv_epilogue(host_function)
+        ):
+            tc_pro.simt_gemv_admitted = False
+        elif tc_pro.matmul_block_ids is not None:
+            # Widen M/N floors only after final admission so declined kernels
+            # (e.g. bias/activation epilogues) never have tcgen05 floors lowered.
+            # Swapped prologues record matmul_block_ids as (n_bid, m_bid, k_bid).
+            b0, b1, _k_bid = tc_pro.matmul_block_ids
+            m_bid, n_bid = (b1, b0) if tc_pro.swap_ab else (b0, b1)
+            for bid, min_sz in (
+                (m_bid, SIMT_GEMV_MIN_BM),
+                (n_bid, SIMT_GEMV_MIN_BN),
+            ):
+                try:
+                    block_spec = config_spec.block_sizes.block_id_lookup(bid)
+                except KeyError:
+                    continue
+                if min_sz >= block_spec.min_size:
+                    continue
+                if block_spec.default_size is None:
+                    block_spec.default_size = block_spec._fragment(
+                        config_spec
+                    ).default()
+                block_spec.min_size = min_sz
+                block_spec.autotuner_min = min(block_spec.autotuner_min, min_sz)
+    if (
+        tc_pro.prologue_active
+        and not (tc_pro.prologue_raw_mode == "tma_shifted" and tc_pro.warp_mma_admitted)
+        and len(host_function.device_ir.root_ids) == 1
+        and not tc_pro.kernel_has_atomics
+        and not tc_pro.has_col_reduction_sink
+        and not tc_pro.contraction_under_device_if
+        and any(
+            pid_type.startswith("persistent")
+            for pid_type in config_spec.allowed_pid_types
+        )
+        and tcgen05_facts.prologue_tile_bounds_admit_persistent(tc_pro)
+    ):
+        # Unified operand prologues and side K-reductions lower through
+        # tcgen05 only on persistent schedules; disallowing flat (after
+        # multi-root, atomic, and block-bound checks) keeps the autotuner's
+        # fragment default and random samples off slow scalar SIMT fallbacks.
+        # When simt_gemv is also admitted (pure B-side fp32->fp16/bf16 cast
+        # GEMV), keep flat allowed for simt_gemv while repair keeps tcgen05
+        # prologue configs persistent.
+        if not tc_pro.simt_gemv_admitted:
+            config_spec.disallow_pid_type(
+                "flat",
+                reason=tcgen05_facts.PROLOGUE_PERSISTENT_PID_REASON,
+            )
+        config_spec.disallow_pid_type(
+            "xyz",
+            reason=tcgen05_facts.PROLOGUE_PERSISTENT_PID_REASON,
+        )
     if (
         config_spec.tcgen05.has_col_reduction_sink
         and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +49,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import restored_triton_libdevice
+from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
@@ -108,8 +110,29 @@ import helion.language as hl
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 SOURCE_RE = re.compile(r'helion_\w+_source = """\\\n(.*?)"""', re.DOTALL)
 DOT_RE = re.compile(r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+
+@pytest.fixture(autouse=True)
+def _stock_inductor_fusion() -> Iterator[None]:
+    # The tests expect Inductor's fusion at its open-source defaults, which
+    # fbcode's builds of PyTorch change (stock_inductor_fusion()).
+    with stock_inductor_fusion():
+        yield
+
+
+# Inductor's split of a reduction scales with the GPU's SMs. Tests whose
+# expected kernels were measured on a GB300, an H100 and an A10G (80 SMs and
+# up) take other splits on smaller GPUs and partitions, such as the 16 SMs of
+# an H100's MIG slice.
+needs_80_sms = skipIfFn(
+    lambda: torch.cuda.get_device_properties(DEVICE).multi_processor_count < 80,
+    "the expected splits are those of a GPU of 80 SMs or more",
+)
 
 
 # Inductor lowers matmuls natively for a backend through
@@ -1835,6 +1858,56 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
                 copy,
             )
         test.assertNotIn("//", copy)
+
+
+def check_sliding_window_unfold(test: InductorBackendTestCase, backend: str) -> None:
+    """A 1D sliding-window unfold over [4096, 192, 7] tiles where tile_y has
+    unit stride and tile_z + tile_x selects the span: span_subscript() emits a
+    2D view [span, tile_y] with extra_mask aligned to [tile_z, tile_x, 1] and
+    load() permutes back to [tile_z, tile_y, tile_x], matching eager on both
+    Triton and CuTe."""
+    b, seq, chan, win = 16, 256, 192, 7
+    pad = (win - 1) // 2
+    x = torch.randn(b * seq, chan, device=DEVICE, dtype=torch.bfloat16)
+
+    def unfold(x):
+        unsq = x.view(b, seq, chan).permute(0, 2, 1).contiguous().unsqueeze(-1)
+        padded = torch.ops.aten.constant_pad_nd.default(unsq, [0, 0, pad, pad], 0.0)
+        i_l = torch.ops.prims.iota.default(
+            seq,
+            start=0,
+            step=1,
+            dtype=torch.int64,
+            device=x.device,
+            requires_grad=False,
+        ).unsqueeze(0)
+        i_k = torch.ops.prims.iota.default(
+            win,
+            start=0,
+            step=1,
+            dtype=torch.int64,
+            device=x.device,
+            requires_grad=False,
+        ).unsqueeze(-1)
+        idx = (i_l + i_k).unsqueeze(-1).unsqueeze(-1)
+        zero = torch.ops.aten.full.default(
+            [1, 1], 0, dtype=torch.int64, layout=torch.strided, device=x.device
+        )
+        gathered = torch.ops.aten.index.Tensor(padded, [None, None, idx, zero])
+        return (
+            gathered.permute(0, 1, 2, 4, 3, 5)
+            .view(b, chan * win, seq)
+            .permute(0, 2, 1)
+            .view(b, seq, chan, win)
+            .contiguous()
+        )
+
+    (source,) = test.compile(unfold, x, tol=0, backend=backend)
+    test.assertIn(
+        "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y]",
+        source,
+    )
+    test.assertIn(".permute(0, 2, 1)", source)
 
 
 def check_split_axes(test: InductorBackendTestCase, backend: str) -> None:
@@ -3801,6 +3874,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_split_axes(self):
         check_split_axes(self, "cute")
 
+    def test_sliding_window_unfold(self):
+        check_sliding_window_unfold(self, "cute")
+
     @looped
     def test_welford(self):
         # welford()'s combine emits eq, where and truediv, and the block's weight
@@ -3853,6 +3929,18 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
                 lambda x, i: x.gather(1, i) * 2, x, i, backend="cute"
             )
         self.assertIn("in1[tmp1 + ", source)
+
+    def test_gather_atomic_add(self):
+        def scatter(idx, grad):
+            out = torch.zeros(32, grad.size(1), device=DEVICE, dtype=torch.float32)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        for n, width in ((128, 64), (129, 65)):
+            idx = torch.randint(0, 32, (n,), device=DEVICE, dtype=torch.int64)
+            grad = torch.randn(n, width, device=DEVICE, dtype=torch.float32)
+            with config.patch(assert_indirect_indexing=False):
+                self.compile(scatter, idx, grad, backend="cute", tol=1e-4)
+            self.assertRegex(self.code, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
 
 
 def repeat_kv_case():
@@ -4824,6 +4912,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
         self.assertEqual(len(self.compile(cat_var_mean, x, tol=1e-3)), 1)
 
+    @needs_80_sms
     def test_layout_split_pieces(self):
         # A run whose divisors skip the window around Inductor's split
         # (HelionChoices.split_runs()): the sum over N and W of a bf16
@@ -4840,6 +4929,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("for tile_z, tile_y, tile_x in hl.tile([8, 4, 151]):", first)
         self.assertNotIn("//", first)
 
+    @needs_80_sms
     def test_layout_split_in_a_subgraph_scales_its_mean(self):
         # The first kernel of a layout split in a cond's branch takes the
         # scaled mean where a run's sum overflows, as the enclosing graph's
@@ -4976,6 +5066,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             1,
         )
 
+    @needs_80_sms
     def test_masked_producer_veto_keeps_stock_fusion(self):
         # HelionChoices handles every compile once helion.inductor is
         # imported: with cuda_backend "triton", the cat of two [16, 65536]
@@ -5686,6 +5777,37 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             self.compile(lambda x: x.sum(0), x, tol=1e-3)
         self.assertNotIn("helion_in_sequence", self.code)
 
+    def test_consecutive_same_kernel_marked_followed(self):
+        # Back-to-back calls of the same kernel (e.g. unbind + pad over 3
+        # slices) mark the kernel definition ``followed=True`` so its autotune
+        # search considers releasing dependents for the next launch.
+        def unbind_pad(x):
+            a, b, c = x.unbind(1)
+            return (
+                torch.nn.functional.pad(a, (0, 4)),
+                torch.nn.functional.pad(b, (0, 4)),
+                torch.nn.functional.pad(c, (0, 4)),
+            )
+
+        x = torch.randn(8, 3, 16, 12, device=DEVICE, dtype=torch.bfloat16)
+        self.compile(unbind_pad, x)
+        self.assertIn("followed=True)", self.code)
+
+    def test_gather_atomic_add(self):
+        # Indirect atomic_add into a 2-D buffer uses gather_subscript() to
+        # keep the trailing tile axis structured for vectorization (covering
+        # both aligned and partial tile extents).
+        def scatter(idx, grad):
+            out = torch.zeros(32, grad.size(1), device=DEVICE, dtype=torch.float32)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        for n, width in ((128, 64), (129, 65)):
+            idx = torch.randint(0, 32, (n,), device=DEVICE, dtype=torch.int64)
+            grad = torch.randn(n, width, device=DEVICE, dtype=torch.float32)
+            with config.patch(assert_indirect_indexing=False):
+                self.compile(scatter, idx, grad, tol=1e-4)
+            self.assertRegex(self.code, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
+
     @skipIfRefEager("reference mode searches no config")
     def test_tuner_process(self):
         # A kernel that searches names the tuner process's autotuner_fn
@@ -5794,8 +5916,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIsNone(alone)
         self.assertEqual(seeds, [12345] * 3)
         # The first kernel's search knows that the second runs right behind
-        # it (followed_in_sequence, which its final selection reads); the
-        # second's two do not.
+        # it (followed_in_sequence, which the final verification of
+        # LFBOTreeSearch reads: on CuTe such a kernel keeps that search at
+        # this effort, where the default is HeuristicSearch otherwise, in
+        # this process and in the tuner process alike); the second's two do
+        # not.
         self.assertEqual(followed, [True, False, False])
         # The tuner side's kernels hold their own settings again, and no
         # binding of a search's.
@@ -6500,6 +6625,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     def test_split_axes(self):
         check_split_axes(self, "triton")
 
+    def test_sliding_window_unfold(self):
+        check_sliding_window_unfold(self, "triton")
+
     def test_long_rdims_join_dims_split_by_r_invariant_reads(self):
         # An rdim of 2048 over (y, x) = [4, 16], with an r-invariant value of
         # a [4, 17] tensor sliced [:, 1:], whose dims do not join: y and x are
@@ -6772,7 +6900,10 @@ torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
 
 
 @pytest.mark.slow
-# (two runs of a script that searches two CuTe kernels: about 160 s alone)
+# (two runs of a script that searches two CuTe kernels, each by its default
+# search at this effort: two to three minutes alone. On CuTe that is
+# LFBOTreeSearch for the first kernel, which the second runs right behind,
+# and HeuristicSearch for the second.)
 @pytest.mark.timeout(900)
 @skipIfRefEager("reference mode searches no config")
 # The script compiles for Triton or CuTe and puts its input on a CUDA device,
@@ -6801,7 +6932,8 @@ class TestTunerProcessScript(TestCase):
                 **os.environ,
                 "TORCHINDUCTOR_CACHE_DIR": str(pathlib.Path(directory) / "cache"),
                 "HELION_AUTOTUNE_EFFORT": "quick",
-                # (a short search: the test is of where it runs)
+                # (a short search, one generation of each kernel's default
+                # search at this effort: the test is of where it runs)
                 "HELION_AUTOTUNE_MAX_GENERATIONS": "1",
                 "HELION_LOGS": "+helion.inductor.tuner",
             }

@@ -272,7 +272,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, reference(*args))
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_swizzle_gather(self):
         # Allowlist: swizzled 1-D gathers with four-element contiguous runs.
@@ -307,7 +306,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_ignores_outer_axis_modulus(self):
         # Allowlist: outer-axis modulo is constant along the inner run axis.
@@ -336,7 +334,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, scale[(c // 4) * 512 + (r % 8) * 16 + c % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_allows_scalar_outer_terms(self):
         # Allowlist: scalar row swizzle terms are uniform across the inner run.
@@ -374,7 +371,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_outside_swizzle(self):
         # Blocklist: plain loads, data gathers, permutations, and non-vectorizable widths.
@@ -464,7 +460,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         self.assertNotIn("tl.max_contiguous", code)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_on_shifted_tile(self):
         # Blocklist: begin=1 breaks the four-element swizzle run.
@@ -487,7 +482,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result[1:], scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_aligned_begin(self):
         # Allowlist: begin=4 keeps the four-element swizzle run aligned.
@@ -817,7 +811,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             result, torch.where(torch.arange(200, device=DEVICE) % 2 == 0, x, 0)
         )
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_extra_mask_load(self):
         """Verify extra_mask loads produce correct results with block_ptr
         and tensor_descriptor backends.
@@ -905,7 +898,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected[0, 0] = x[0, 0]
         torch.testing.assert_close(out, expected)
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfRefEager("test checks generated Triton code")
     def test_mask_store_falls_back_to_pointer(self):
         @helion.kernel
@@ -1968,7 +1960,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_broadcasting_block_ptr_indexing(self):
         x = torch.randn([16, 24, 32], device=DEVICE)
         bias1 = torch.randn([1, 24, 32], device=DEVICE)
@@ -2110,7 +2101,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton"])
     @skipUnlessTensorDescriptor("TensorDescriptor not supported")
-    @skipIfTileIR("block-size overshoot is gated to the triton backend")
     def test_tensor_descriptor_rejects_overshoot_dynamic_dim(self):
         # Matmul block-size overshoot lets the autotuner pick an M/N block
         # larger than a small dimension. When that dimension is dynamic (here M
@@ -3086,6 +3076,97 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(out, result.to(torch.int32), msg=fn.__name__)
 
     @onlyBackends(["triton"])
+    def test_atomic_cas_over_a_dim_of_one_element(self):
+        """A subscript over a dim of one element (``out[row, :]`` on an
+        ``[N, 1]`` tensor) leaves the pointer of ``hl.atomic_cas`` a scalar
+        beside operands that are broadcast to the region's dims, which
+        failed in Triton's MLIR parser ("error encountered during
+        parsing"): the pointer takes the region's dims, and the swap's
+        result has them."""
+
+        @helion.kernel(static_shapes=True)
+        def swap_rows(
+            out: torch.Tensor, table: torch.Tensor, seen: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_cas(out, [row, slice(None)], table[row, :], 7)
+                seen[row, :] = old + 1
+            return out, seen
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        # Every second row holds the value its swap expects.
+        start = torch.where(table % 2 == 0, table, -3)
+        zeros = torch.zeros_like(table)
+        _, (result, seen) = code_and_output(swap_rows, (start.clone(), table, zeros))
+        swapped = torch.where(table % 2 == 0, 7, -3).to(torch.int32)
+        torch.testing.assert_close(result, swapped)
+        torch.testing.assert_close(seen, start + 1)
+
+    @onlyBackends(["triton"])
+    def test_subscript_of_a_value_of_one_element(self):
+        """A value that is typed with one element is a scalar or a block in
+        Triton's code: a load and an atomic through scalars and slices of
+        one element are scalars, of which Triton takes no subscript by the
+        typed dims ("too many indices for tensor of rank 0"), and
+        ``hl.full`` builds a block.  A subscript and an ``unsqueeze`` that
+        the kernel writes give a block of the result's dims from either."""
+
+        @helion.kernel(static_shapes=True)
+        def seen_rows(
+            out: torch.Tensor,
+            x: torch.Tensor,
+            seen: torch.Tensor,
+            loaded: torch.Tensor,
+            unsqueezed: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_add(out, [row, slice(None)], 1)
+                seen[row, :, :] = old[None, :]
+                loaded[row, :, :] = x[row, None][:, None]
+                unsqueezed[row, :, :] = x[row, None].unsqueeze(0)
+            return out, seen, loaded, unsqueezed
+
+        @helion.kernel(static_shapes=True)
+        def beside_tiles(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                scalar = x[3, None]
+                block = hl.full([1], 2.0, dtype=torch.float32)
+                out[tile_m, tile_n] = (
+                    w[tile_m, tile_n]
+                    + scalar[None, :]
+                    + scalar.unsqueeze(1)
+                    + block[:, None]
+                )
+            return out
+
+        rows = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        x = torch.arange(10, 18, device=DEVICE, dtype=torch.int32)
+        zeros = torch.zeros(8, 1, 1, device=DEVICE, dtype=torch.int32)
+        _, (result, seen, loaded, unsqueezed) = code_and_output(
+            seen_rows, (rows.clone(), x, zeros, zeros.clone(), zeros.clone())
+        )
+        torch.testing.assert_close(result, rows + 1)
+        torch.testing.assert_close(seen, rows[:, :, None])
+        torch.testing.assert_close(loaded, x[:, None, None])
+        torch.testing.assert_close(unsqueezed, x[:, None, None])
+        values = torch.arange(1, 9, device=DEVICE, dtype=torch.float32)
+        w = torch.randn(16, 16, device=DEVICE)
+        # The tiles keep a dim each: a block of two dims beside tiles that
+        # ``flatten_loops`` made one dim is one dim too many (KNOWN_GAPS.md,
+        # load-through-scalars-is-rank-0).
+        _, result = code_and_output(
+            beside_tiles,
+            (values, w, torch.zeros_like(w)),
+            block_sizes=[4, 4],
+            flatten_loops=[False],
+        )
+        torch.testing.assert_close(result, w + 2 * values[3] + 2)
+
+    @onlyBackends(["triton"])
     def test_operand_that_broadcasts_over_flattened_tiles(self):
         """Where ``flatten_loops`` makes two tiles one dim of the pointer, an
         operand with one element along each of them holds a dim of one
@@ -4000,7 +4081,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x[10:])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_tile_with_offset_block_ptr(self):
         """Test Tile+offset with block_ptr indexing"""
 

@@ -181,6 +181,29 @@ class TestRunUnderMLX(unittest.TestCase):
         ref = torch.relu(x @ y + bias)
         torch.testing.assert_close(got.double(), ref, atol=1e-2, rtol=1e-2)
 
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and torch.backends.mps.is_available()
+        and fast_half_inputs(),
+        "requires an M5's neural accelerators",
+    )
+    def test_fragment_vector_reads_of_a_constant_input(self) -> None:
+        """A fragment run on the 16x16 atom reads a masked view four
+        elements at a time where all four are live, in the pointer's own
+        address space: MLX binds the six-element x in constant memory.  Its
+        K (3) is masked along a lane's run of four, so each four loads on
+        its own."""
+        args = (
+            torch.randn(2, 3, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(3, 16, device=DEVICE, dtype=torch.bfloat16),
+        )
+        config = fragment_config([16, 16, 32])
+        (launch,) = capture_metal_launches(addmm_k_loop, args, config)
+        self.assertIn("_helion_packed4<packed_ushort4>(x + ", launch.source)
+        got = self._check(addmm_k_loop, args, config)
+        x, y = (a.cpu().double() for a in args)
+        torch.testing.assert_close(got.double(), x @ y, atol=1e-2, rtol=1e-2)
+
 
 @_requires_mps_and_mlx
 class TestRuntimeSizesUnderMLX(unittest.TestCase):

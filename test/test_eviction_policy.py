@@ -79,7 +79,6 @@ class TestEvictionPolicy(RefEagerTestBase, TestCase):
         yield
 
     @parametrize("indexing", ("pointer", "block_ptr", "tensor_descriptor"))
-    @skipIfTileIR("tileir backend will ignore `eviction_policy` hint")
     def test_hl_load_eviction_policy_emitted(self, indexing: str):
         with self._indexing_context(indexing):
 
@@ -129,7 +128,6 @@ class TestEvictionPolicy(RefEagerTestBase, TestCase):
         self.assertIn("last", fragment.inner.choices)
 
     @parametrize("indexing", ("pointer", "block_ptr", "tensor_descriptor"))
-    @skipIfTileIR("tileir backend will ignore `eviction_policy` hint")
     def test_eviction_policy_in_generated_code(self, indexing: str):
         """Test that eviction policies appear in generated code when configured."""
 
@@ -160,7 +158,6 @@ class TestEvictionPolicy(RefEagerTestBase, TestCase):
             self.assertTrueIfInNormalMode(bool(_hinted_loads(code, "evict_last")))
 
     @skipIfRefEager("Generated code inspection not applicable in ref eager mode")
-    @skipIfTileIR("tileir backend will ignore `eviction_policy` hint")
     @skipIfRocm("ROCm does not support eviction policy")
     def test_scalar_eviction_policy_applies_to_every_load(self) -> None:
         @helion.kernel(
@@ -185,7 +182,6 @@ class TestEvictionPolicy(RefEagerTestBase, TestCase):
         self.assertEqual(len(_hinted_loads(code, "evict_last")), 2)
 
     @parametrize("indexing", ("pointer", "block_ptr", "tensor_descriptor"))
-    @skipIfTileIR("tileir backend will ignore `eviction_policy` hint")
     def test_explicit_eviction_policy_overrides_tunable(self, indexing: str):
         with self._indexing_context(indexing):
 
@@ -216,7 +212,6 @@ class TestEvictionPolicy(RefEagerTestBase, TestCase):
             self.assertTrueIfInNormalMode(bool(_hinted_loads(code, "evict_first")))
 
     @skipIfRefEager("Generated code inspection not applicable in ref eager mode")
-    @skipIfTileIR("tileir backend will ignore `eviction_policy` hint")
     @skipIfRocm("ROCm does not support eviction policy")
     def test_tile_index_load_keeps_later_eviction_slots(self) -> None:
         """A tile-index read owns the first slot; the loads after it keep theirs."""
@@ -252,7 +247,6 @@ class TestEvictionPolicy(RefEagerTestBase, TestCase):
         self.assertRegex(hinted["evict_last"][0], r"\by\b")
 
     @parametrize("indexing", ("pointer", "block_ptr", "tensor_descriptor"))
-    @skipIfTileIR("tileir backend will ignore `eviction_policy` hint")
     def test_multiple_loads_different_policies(self, indexing: str):
         with self._indexing_context(indexing):
 

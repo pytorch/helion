@@ -972,7 +972,6 @@ def test_region_pid_types_fail_closed() -> None:
     for overrides, one_cta in (
         ({"tcgen05_cta_group": "auto"}, False),
         ({"tcgen05_cluster_m": 1}, True),
-        ({"tcgen05_cluster_n": 2}, False),
     ):
         config = _two_cta_chain_config(bound, ["persistent_blocked"] * 2, **overrides)
         with pytest.raises(helion.exc.InvalidConfig):
@@ -982,6 +981,19 @@ def test_region_pid_types_fail_closed() -> None:
         assert repaired.config["tcgen05_cluster_m"] == 1
         assert repaired.config["tcgen05_cluster_n"] == 1
         assert repaired.config["tcgen05_cta_group"] == "auto"
+    # An ineligible 2x2 multicast cluster (N=128 is not a multiple of 2*128) is
+    # refused strictly and repaired back to cluster_n=1 while keeping the valid
+    # two-CTA persistent schedule.
+    bad_cn2 = _two_cta_chain_config(
+        bound, ["persistent_blocked"] * 2, tcgen05_cluster_n=2
+    )
+    with pytest.raises(helion.exc.InvalidConfig):
+        _strict(bound, bad_cn2)
+    repaired_cn2 = _repaired(bound, bad_cn2)
+    assert repaired_cn2.config["tcgen05_region_pid_types"] == ["persistent_blocked"] * 2
+    assert repaired_cn2.config["tcgen05_cluster_m"] == 2
+    assert repaired_cn2.config["tcgen05_cluster_n"] == 1
+    assert repaired_cn2.config["tcgen05_cta_group"] == "two"
     # A cluster without the knob: the chain's flat launches refuse clusters.
     clustered = dict(spec.default_config().config)
     clustered.update(tcgen05_cluster_m=2)

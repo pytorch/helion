@@ -59,6 +59,7 @@ config that selects the mode on an admitted kernel but cannot run it raises
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import math
@@ -73,10 +74,12 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from ... import exc
+from ...language._gelu_tanh_approx import _gelu_erf
+from ...language._gelu_tanh_approx import _gelu_tanh_approx
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from . import target_facts
-from .cache_hint_forms import L2_POLICY_FORMS
+from .cache_hint_forms import STAGED_LOAD_L2_HINTS as MMA_DAG_L2_HINTS
 from .cute_warp_mma_gemm import warp_mma_warp_layout
 from .fx_matcher import _is_call
 from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_CHOICES
@@ -123,6 +126,7 @@ if TYPE_CHECKING:
     from .cute_mma_dag_tcgen05 import StreamedLoopFacts
     from .cute_mma_dag_tcgen05 import Tcgen05Facts
     from .cute_mma_dag_tcgen05 import Tcgen05Plan
+    from .cute_mma_dag_tcgen05_vertical import Tcgen05VerticalChainPlan
     from .paged_attention_transport import PagedAttentionSchedule
     from .paged_attention_transport import PagedAttentionScheduleFacts
 
@@ -1103,6 +1107,9 @@ MMA_DAG_EPILOGUE_KEY = "cute_mma_dag_epilogue"
 MMA_DAG_EPILOGUE_ROW = "row"
 MMA_DAG_EPILOGUE_SPLIT = "split"
 MMA_DAG_EPILOGUE_STREAMED = "streamed"
+MMA_DAG_EPILOGUE_CHAIN = "chain"
+MMA_DAG_CHAIN_GROUPS_KEY = "cute_mma_dag_chain_groups"
+MMA_DAG_CHAIN_GROUPS_CHOICES: tuple[int, ...] = (1, 2, 4, 8)
 # How the tensor-memory region programs' epilogue threads hold a fragment:
 # ``row`` keeps one row per thread on four epilogue warps (half a row at the
 # 64-row tiles, whose 16x32bx2 loads split the row over the lane halves);
@@ -1125,6 +1132,7 @@ MMA_DAG_EPILOGUE_CHOICES: tuple[str, ...] = (
     MMA_DAG_EPILOGUE_ROW,
     MMA_DAG_EPILOGUE_SPLIT,
     MMA_DAG_EPILOGUE_STREAMED,
+    MMA_DAG_EPILOGUE_CHAIN,
 )
 # Local fp32 columns per thread above which the seeds stream the epilogue
 # (two 64-column chunks fit the registers; four spill).
@@ -1212,19 +1220,9 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_SPLIT_KEY,
     MMA_DAG_DERIVED_KEY,
     MMA_DAG_EPILOGUE_KEY,
+    MMA_DAG_CHAIN_GROUPS_KEY,
     MMA_DAG_LOOKAHEAD_KEY,
 )
-# ``load_eviction_policies`` value of a staged operand tile -> the L2 cache
-# policy its cp.async packets carry (``cp.async.cg.shared.global.L2::cache_
-# hint`` with a ``createpolicy.fractional.L2::evict_*`` word).  cp.async.cg
-# bypasses L1, so the L1-only priorities ("first" / "last") leave the packet
-# plain; an L2 cache-policy family hints its descriptor's policy
-# (``L2_POLICY_FORMS``), and "streaming" (the ``ld.global.cs`` operator:
-# evict-first at both levels) hints evict_first.
-MMA_DAG_L2_HINTS: dict[str, str] = {
-    **{family: policy for family, (_, policy) in L2_POLICY_FORMS.items()},
-    "streaming": "evict_first",
-}
 # The one policy value per rendered packet form (the normalizer's canonical
 # value of a staged slot: equal kernels share one autotune identity).
 MMA_DAG_L2_CANONICAL: dict[str, str] = {
@@ -1530,6 +1528,14 @@ class Axis:
     # path predicates the axis against the runtime extent
     # (``MmaDagEmitter.axis_extent``) and no block divides it.
     dynamic: bool = False
+    # An ``rdim`` whose extent the config sets, a positive multiple of one
+    # block size: ``(block id, multiplier)`` of ``hl.arange(q_block)``,
+    # ``num_queries_per_kv * q_block``, ``pages * page_size``.  ``extent``
+    # is its value under the sizes the matcher resolved (the config's when
+    # planning, each block's smallest when matching without one: the facts
+    # then size the axis per config, ``CuteMmaDagFacts.block_size``); a
+    # multiple no block names has a negative ``block_id`` of its own.
+    configured: tuple[int, int] | None = None
 
     def divides(self, block: int) -> bool:
         """Whether ``block`` divides the extent in every call (never for a
@@ -1557,6 +1563,77 @@ class Window:
     offset: Access
     limit: Access
     extent: int
+
+
+@dataclasses.dataclass(frozen=True)
+class RowTable:
+    """A one-dim integer table a row part reads its index through (the page
+    ids of a block table)."""
+
+    fake: torch.Tensor = dataclasses.field(compare=False)
+    name: str
+    dtype: torch.dtype
+
+
+@dataclasses.dataclass(frozen=True)
+class RowPart:
+    """One tensor dim behind a mapped row axis (``RowMap``): tile row ``r``
+    reads the dim at ``base + (r // divisor) % extent`` -- with ``table``,
+    at the index the table holds there (``key_cache[page_ids, ...]``, the
+    page ids loaded from ``block_table[base + hl.arange(extent)]``).
+    ``base`` is a uniform index expression; a part indexed by a leading
+    group tile (``lead``) starts at the CTA's coordinate along it."""
+
+    position: int
+    stride: int
+    divisor: int
+    extent: int
+    base: sympy.Expr
+    table: RowTable | None = None
+    lead: Axis | None = None
+    # Whether the part's index wraps within the tile (every part but the
+    # first, whose ``row // divisor`` stays below its extent).
+    wraps: bool = False
+    # Whether the extent is a block size multiple: one value under each
+    # config (``hl.arange(pages)``), where a slice's or a tile's is the
+    # tensor's.
+    flex: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class RowLimit:
+    """Rows whose ``base + r // divisor`` is at or past ``limit`` do not
+    exist: a load reads them as zero, a store drops them.  A limit comes
+    from the kernel's own mask or zero fill, or from the tile mask of a
+    loop over a runtime range (``_Matcher.arange_tile_loop``): ``part`` is
+    then the row part whose index is the loop's tile (-1 otherwise), and
+    the limit keeps or drops each element of that part whole.  ``loops``
+    are the device loops the base and the bound vary in, the declaring
+    loops of the lookups they read included."""
+
+    divisor: int
+    base: sympy.Expr
+    limit: sympy.Expr
+    loops: tuple[int, ...] = ()
+    part: int = -1
+
+
+@dataclasses.dataclass(frozen=True)
+class RowMap:
+    """How the rows of a 2-D tile reach a tensor that a view folds into
+    them: ``qt = hl.load(q, [tokens, heads, hl.arange(D)], extra_mask=...)
+    .flatten(0, 1)`` has ``len(tokens) * len(heads)`` rows, row ``r`` at
+    token ``r // len(heads)`` and head ``r % len(heads)``.  The parts list
+    the folded tensor dims in the view's order (the last varies fastest);
+    the tile's columns are the tensor's contiguous dim as in any 2-D access.
+    ``loops`` are the device loops a base, limit or table index varies
+    with, and the loop that declares the access or its table read.  Only
+    the consumers that implement the map lower such an access
+    (the cp.async staging of an operand tile and the per-lane stores)."""
+
+    parts: tuple[RowPart, ...]
+    limits: tuple[RowLimit, ...]
+    loops: tuple[int, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1629,6 +1706,11 @@ class Access:
     # This is not an affine tensor layout: dim_strides/subscripts are empty,
     # and only a consumer implementing the map may lower the access.
     index_map: SeparableIndexMap | None = None
+    # The rows of a 2-D tile folded over several tensor dims (``RowMap``):
+    # ``dims`` are the row axis and the contiguous column axis, the folded
+    # dims' subscripts are scalar zeros (their indices are the map's) and
+    # the row's entry of ``dim_strides`` is 0, which no consumer may use.
+    row_map: RowMap | None = None
 
     @property
     def dtype(self) -> torch.dtype:
@@ -1724,6 +1806,8 @@ class Access:
         result: frozenset[int] = frozenset()
         for subscript in self.subscripts:
             result |= subscript.loop_set
+        if self.row_map is not None:
+            result |= frozenset(self.row_map.loops)
         return result
 
 
@@ -2010,6 +2094,19 @@ class Loop:
     # value; the loop's trip count is the bound in block steps, per CTA
     # (``loop_bound_range``).
     tile_end: sympy.Expr | None = None
+    # A tile loop over a uniform runtime range whose tile no access indexes
+    # (``for tile_p in hl.tile(first, last, block_size=pages)`` reading
+    # ``tile_p.begin`` alone): it walks ``begin`` to ``end`` in steps of
+    # ``step`` (a block size expression), ``symbol`` is the trip's ordinal
+    # and the emitted loop counts ``ceil((end - begin) / step)`` trips from
+    # zero.  None: a grid loop of step one or a tile loop over its axes.
+    step: sympy.Expr | None = None
+    # Such a loop whose range the matcher proved to be a whole number of
+    # steps (``analysis.whole_range``), so that its folded tiles take no
+    # tile mask.  The proof takes the kernel's integer arithmetic exactly;
+    # the emitter asserts the property where the loop runs, and a range
+    # that breaks it stops the kernel instead of staging a tile past it.
+    whole_trips: bool = False
 
     @property
     def carry_placeholders(self) -> frozenset[Node]:
@@ -2107,10 +2204,52 @@ class MmaDagProgram:
     config_fragments: dict[str, ConfigSpecFragment] = dataclasses.field(
         default_factory=dict
     )
+    # Uniform scalars that are the sum of a one-dim integer recipe over
+    # ``hl.arange(E)`` (the rank of a block among per-sequence starts: node
+    # -> ``E``), and the masked or whole one-dim loads those recipes read
+    # (load -> its mask, or None): every thread of the CTA runs the ``E``
+    # elements once, ahead of the access bases that index with the sum.
+    scalar_reductions: dict[Node, int] = dataclasses.field(default_factory=dict)
+    reduction_loads: dict[Node, Node | None] = dataclasses.field(default_factory=dict)
+    # ``x.repeat_interleave(G)`` values the pointwise recipes read
+    # (``_Matcher.repeat_source``): node -> ``(x, G)``; element ``r`` is
+    # ``x[r // G]``.
+    repeats: dict[Node, tuple[Node, int]] = dataclasses.field(default_factory=dict)
+    # The predicate of a root ``if`` that holds every step of the program
+    # (``if q_block_offset < query_len:`` around the whole body): a uniform
+    # Boolean the CTA evaluates once, after its uniform scalars; a CTA whose
+    # predicate is false runs nothing.  None: the body is unconditional.
+    guard: Node | None = None
 
     @property
     def dtype(self) -> torch.dtype:
         return self.dots[0].a.dtype
+
+    @property
+    def region_forms(self) -> bool:
+        """Whether the program has a form the warp emitter and the
+        tensor-memory region renderer lower, and the single-loop
+        tensor-memory emitter does not: a root guard, a scalar reduction, a
+        tile loop over a runtime range, a row-mapped access or a row axis
+        the config sizes."""
+        return bool(
+            self.guard is not None
+            or self.scalar_reductions
+            or any(loop.step is not None for loop in self.loops)
+            or any(access.row_map is not None for access in self.accesses)
+            or any(axis.configured is not None for axis in self.axes)
+        )
+
+    def tiled_axes(self) -> frozenset[int]:
+        """The axes (by index) some tile runs along: the dims of the
+        accesses, the fragment slots and the dots' K extents.  An rdim that
+        only a row map folds into a tile's rows (the head group of
+        ``q[tokens, heads, :].flatten(0, 1)``) is not one."""
+        return frozenset(
+            {axis.index for access in self.accesses for axis in access.dims}
+            | {axis.index for slot in self.slots for axis in slot}
+            | {dot.k.index for dot in self.dots}
+        )
 
     @property
     def windowed(self) -> bool:
@@ -2366,6 +2505,27 @@ class MmaDagProgram:
             seen.setdefault(access.node, access)
         return tuple(seen.values())
 
+    @property
+    def side_tensors(self) -> tuple[tuple[torch.Tensor, str], ...]:
+        """The tensors the program reads outside its accesses: the tables
+        the row maps read their indices through and the one-dim loads of
+        the scalar reductions' recipes (fake tensor, argument name).  Read
+        ahead of the stores like every load."""
+        from .fx_matcher import _host_tensor_ref
+
+        result: dict[str, torch.Tensor] = {}
+        for access in self.accesses:
+            if access.row_map is None:
+                continue
+            for part in access.row_map.parts:
+                if part.table is not None:
+                    result.setdefault(part.table.name, part.table.fake)
+        for node in self.reduction_loads:
+            ref = _host_tensor_ref(node.args[0])
+            assert ref is not None
+            result.setdefault(ref.name, ref.fake)
+        return tuple((fake, name) for name, fake in result.items())
+
     # Vector / scalar loads of the accumulator rescales and the store values
     # are attached after construction (they need the whole program).
     acc_loads: dict[Node, tuple[Access, ...]] = dataclasses.field(default_factory=dict)
@@ -2387,6 +2547,12 @@ class MmaDagProgram:
     # Typed scalar index expressions are separate from invariant bounds: their
     # tensor nodes retain INT32/INT64 wrapping and may read a future iteration.
     index_values: dict[sympy.Symbol, Node] = dataclasses.field(default_factory=dict)
+    # The device loops an index value depends on, the declaring loops of the
+    # lookups it reads included (``_Matcher.index_load_loops``): a value
+    # with one is not evaluated ahead of that loop.
+    index_value_loops: dict[Node, tuple[int, ...]] = dataclasses.field(
+        default_factory=dict
+    )
     index_exprs: dict[Node, sympy.Expr] = dataclasses.field(default_factory=dict)
     # Vector leaf -> the 2-D dim it is read along (``v[:, None]``: 0), where
     # the dim is positional (a slot over one axis, ``rows is cols``).
@@ -2424,6 +2590,10 @@ class AxisFacts:
     tail: int = 0
     # A runtime extent (``Axis.dynamic``): ``extent`` is a size hint.
     dynamic: bool = False
+    # An rdim the config sizes (``Axis.configured``): the block whose size
+    # it is a multiple of, and the multiplier.  ``extent`` and ``fixed``
+    # are then its values at that block's smallest size.
+    configured: tuple[int, int] | None = None
 
     def divides(self, block: int) -> bool:
         """Whether ``block`` divides the extent in every call (never for a
@@ -2675,12 +2845,38 @@ class CuteMmaDagFacts:
     mapped_io: bool = False
     # Native bit decoders currently have only the dedicated attention emitter.
     native_s2f6_operands: bool = False
+    # The blocks the configured rdims are multiples of
+    # (``AxisFacts.configured``) with the sizes a config may give them:
+    # ``(block id, smallest, largest)``.
+    configured_ranges: tuple[tuple[int, int, int], ...] = ()
+    # The program has a row-mapped access (``RowMap``): a view folds tile
+    # dims into its rows, which the ordinary lowering refuses (it would
+    # move elements between threads), so this owner alone runs the kernel.
+    # The mode then leads its domain and a config that leaves the warps or
+    # the stages out takes ones that run its tiles (``mma_dag_owner_knobs``).
+    owner_only: bool = False
+    # Some store is row-mapped.  On tensor memory it goes out through its
+    # staging tile alone (the direct store addresses a row by one stride):
+    # ``cute_mma_dag_store`` has no ``direct`` in that mode.
+    folded_stores: bool = False
 
     def block_size(self, axis: int, sizes: Mapping[int, object]) -> int | None:
         facts = self.axes[axis]
         if facts.kind == AXIS_LEAD:
-            return 1
+            return facts.fixed or 1
         if facts.kind == AXIS_RDIM:
+            if facts.configured is not None:
+                # A multiple of a block size the config sets, computed over
+                # its padded row where it is no row the owner takes.
+                source, multiplier = facts.configured
+                value = sizes.get(source)
+                if type(value) is int:
+                    extent = value * multiplier
+                    return (
+                        extent
+                        if mma_dag_takes_row(extent)
+                        else mma_dag_padded_row(extent)
+                    )
             value = sizes.get(facts.block_id)
             if type(value) is int:
                 return value
@@ -2690,6 +2886,23 @@ class CuteMmaDagFacts:
             return facts.fixed
         value = sizes.get(facts.block_id)
         return value if type(value) is int else None
+
+    @property
+    def configured_blocks(self) -> frozenset[int]:
+        """The blocks whose config sizes the configured rdims read
+        (``AxisFacts.configured``): ``block_size`` needs them in its
+        ``sizes`` beside the tile axes' own."""
+        return frozenset(
+            axis.configured[0] for axis in self.axes if axis.configured is not None
+        )
+
+    def root_grid_blocks(self) -> set[int]:
+        """The blocks of the root grid's dims: the tiles and the leading
+        coordinates a flat program id decodes (``loop_orders`` orders
+        them)."""
+        return {
+            axis.block_id for axis in self.axes if axis.kind in (AXIS_ROOT, AXIS_LEAD)
+        }
 
     def cluster_of(self, sizes: Mapping[int, object]) -> int:
         """The cluster size ``sizes`` encodes: the split axis's extent over
@@ -2819,8 +3032,11 @@ class MmaDagPlan:
     split_axis: int = -1
     split_mode: str = MMA_DAG_SPLIT_CLUSTER
     # ``MMA_DAG_EPILOGUE_KEY``: the region renderer's root epilogue reads
-    # its fragment rows whole (``row`` / ``split``) or streamed chunk by chunk.
+    # its fragment rows whole (``row`` / ``split``) or streamed chunk by chunk,
+    # or runs the 6-warp persistent vertical-chain schedule (``chain``).
     epilogue: str = MMA_DAG_EPILOGUE_ROW
+    vertical_chain: Tcgen05VerticalChainPlan | None = None
+    chain_groups: int = 1
     # Dots contracting over a varying-bound loop axis whose bound leaves
     # some CTA a partial last trip: dot node -> the role of the load operand
     # whose pass zeroes the elements past the bound (``mma_dag_bound_masks``).
@@ -2941,6 +3157,23 @@ class MmaDagPlan:
 
     def size(self, axis: Axis) -> int:
         return self.sizes[axis.index]
+
+    def static_extent(self, size: object) -> int | None:
+        """A value dim's extent under the plan's config (None: no static
+        one): a literal, a size the kernel specialized, or a multiple of a
+        block size the config sets."""
+        if isinstance(size, torch.SymInt):
+            env = CompileEnvironment.current()
+            expr = env.specialize_expr(env.shape_env.replace(size._sympy_()))
+            for axis in self.program.axes:
+                if axis.configured is None:
+                    continue
+                source, multiplier = axis.configured
+                if expr == sympy.Mul(
+                    sympy.Integer(multiplier), env.block_sizes[source].symbol()
+                ):
+                    return axis.extent
+        return _static_int(size)
 
     def ragged(self, axis: Axis) -> bool:
         """Whether the fragment rows of ``axis`` overshoot the rows the CTA
@@ -4121,6 +4354,7 @@ def mma_dag_config_reason(
     aux: str = MMA_DAG_AUX_REGISTER,
     persistent: bool = False,
     pass_warps: str = MMA_DAG_PASS_WARPS_OFF,
+    chain_groups: int = 1,
 ) -> Reason | None:
     """Why the block sizes / warps / stages cannot run the program in
     ``mode`` (None: they can).
@@ -4139,10 +4373,17 @@ def mma_dag_config_reason(
     ``ready`` barriers and needs their accumulators in tensor memory).
     """
     if any(axis.dynamic for axis in facts.axes) and (
-        mode != MMA_DAG_WARP or persistent or pass_warps in MMA_DAG_ATTENTION_PASS_WARPS
+        persistent
+        or pass_warps in MMA_DAG_ATTENTION_PASS_WARPS
+        or (
+            mode != MMA_DAG_WARP
+            and any(axis.dynamic and axis.kind != AXIS_LEAD for axis in facts.axes)
+        )
     ):
-        # The persistent and tensor-memory schedules count their work items
-        # from the extents; a runtime extent is predicated per CTA tile.
+        # The persistent schedules count their work items from the extents,
+        # and the tensor-memory renderers keep whole root tiles (a runtime
+        # extent is predicated per CTA tile); a runtime count of leading
+        # coordinates only sizes the flat grid, in either mode.
         return Reason("a runtime extent runs only on the warp path's flat grid")
     if facts.native_s2f6_operands and pass_warps not in MMA_DAG_ATTENTION_PASS_WARPS:
         return Reason(
@@ -4250,8 +4491,16 @@ def mma_dag_config_reason(
                     for record in facts.aux_loads
                 )
             )
+            chain_tma_tail = (
+                mode == MMA_DAG_TCGEN05
+                and epilogue == MMA_DAG_EPILOGUE_CHAIN
+                and facts.tcgen05 is not None
+                and facts.tcgen05.vertical_chain is not None
+                and not axis.dynamic
+            )
             if (
                 not attention_padding
+                and not chain_tma_tail
                 and not ((axis.ragged or tail) and mode == MMA_DAG_WARP)
                 and not (bounded and mode == MMA_DAG_WARP)
             ):
@@ -4333,6 +4582,7 @@ def mma_dag_config_reason(
             lookahead=lookahead,
             persistent=persistent,
             pass_warps=pass_warps,
+            chain_groups=chain_groups,
         )
     if epilogue != MMA_DAG_EPILOGUE_ROW:
         return Reason(
@@ -4449,7 +4699,8 @@ def _fixed_sizes(facts: CuteMmaDagFacts) -> dict[int, int]:
     for a fixed-size tile loop."""
     sizes: dict[int, int] = {}
     for axis in facts.axes:
-        if axis.tunable:
+        if axis.tunable or axis.configured is not None:
+            # (A configured rdim is sized by its block's entry.)
             continue
         if axis.fixed is not None:
             sizes[axis.block_id] = axis.fixed
@@ -4640,13 +4891,15 @@ def mma_dag_lookahead_reason(
 ) -> str | None:
     """Why ``cute_mma_dag_lookahead='on'`` has no subject for this config
     (None: it has): a tensor-memory region program whose one ring loop is
-    a fresh dot and the derived values over it (``region_lookahead``), with
+    a fresh dot and the derived values over it (``region_lookahead``), or
+    one with a ring loop whose leading fresh dot only its own iteration's
+    first block reads (``region_ahead_loops``: an online-softmax loop), with
     a ring of two slots at least (the next tile lands under the epilogue)."""
     if mode != MMA_DAG_TCGEN05:
         return "the warp mode issues its dots in program order"
     tc = facts.tcgen05
-    if tc is None or not tc.regions or tc.lookahead_loop < 0:
-        return "the loop is not one fresh dot and the derived values over it"
+    if tc is None or not tc.regions or (tc.lookahead_loop < 0 and not tc.ahead_loops):
+        return "no ring loop starts with a fresh dot its own iteration reads"
     if type(stages) is not int or stages < 2:
         return "the next tile needs its own ring slot (stages >= 2)"
     return None
@@ -4731,12 +4984,18 @@ def mma_dag_seed_configs(
     tunable = [axis for axis in facts.axes if axis.tunable]
     fixed = _fixed_sizes(facts)
     ladders = [mma_dag_seed_ladder(axis) for axis in tunable]
+    # The blocks the configured rdims are multiples of walk the sizes that
+    # put those rdims on the tile ladder.
+    configured = [block_id for block_id, _low, _high in facts.configured_ranges]
+    ladders += [mma_dag_configured_ladder(facts, block_id) for block_id in configured]
     cta_rich = _cta_rich(facts)
     ranked: list[tuple[tuple[int, ...], tuple[dict[int, int], int, int]]] = []
-    for choice in itertools.product(*ladders):
+    for full_choice in itertools.product(*ladders):
+        choice = full_choice[: len(tunable)]
         sizes: dict[int, int] = dict(fixed)
         for axis, tile in zip(tunable, choice, strict=True):
             sizes[axis.block_id] = tile
+        sizes.update(zip(configured, full_choice[len(tunable) :], strict=True))
         resolved = [facts.block_size(i, sizes) for i in range(len(facts.axes))]
         if any(size is None for size in resolved):
             continue
@@ -4796,6 +5055,16 @@ def mma_dag_seed_configs(
                 loop_area *= tile
                 if cta_rich and axis.extent // tile < 2:
                     pipelined = 0
+        for index, axis in enumerate(facts.axes):
+            # A configured rdim ranks as the tile it is: the rows of the
+            # fragments like a root tile, any other like a loop tile.
+            if axis.configured is None:
+                continue
+            if any(rows == index for rows, _cols in facts.frags):
+                root_area *= resolved_sizes[index]
+                root_perimeter += resolved_sizes[index]
+            elif any(cols == index for _rows, cols in facts.frags):
+                loop_area *= resolved_sizes[index]
         # Without a device loop nothing rides a cp.async ring: the stage
         # depth is inert (the normalizer pins it), one seed per tile.
         stage_choices = (
@@ -4867,14 +5136,66 @@ def mma_dag_seed_configs(
     return [seed for _rank, seed in ranked]
 
 
+def mma_dag_owner_knobs(
+    facts: CuteMmaDagFacts,
+    sizes: Mapping[int, object],
+    warps: int | None,
+    stages: int | None,
+) -> tuple[int, int] | None:
+    """The warps and stages a config of an owner-only program
+    (``CuteMmaDagFacts.owner_only``) runs its tiles at where it names none
+    (``None``): the most warps that tile the fragments within the register
+    budget and the deepest ring that fits, as the seeds choose them; a
+    named one is kept.  None when no choice runs the tiles."""
+    for w in sorted(MMA_DAG_WARP_CHOICES, reverse=True) if warps is None else (warps,):
+        for s in (
+            sorted(MMA_DAG_STAGE_CHOICES, reverse=True) if stages is None else (stages,)
+        ):
+            if mma_dag_config_reason(facts, sizes, w, s) is None:
+                return w, s
+    return None
+
+
+def mma_dag_configured_ladder(facts: CuteMmaDagFacts, block_id: int) -> list[int]:
+    """The seed sizes of a block the configured rdims are multiples of
+    (``AxisFacts.configured``): the sizes the config may give it that put
+    every such rdim of a fragment on the tile ladder (a ``q_block`` of 4 to
+    32 for rows of ``4 * q_block``), or the largest size it may take where
+    none does (a decode bucket's ``q_block`` of one: four rows of a padded
+    sixteen-row fragment)."""
+    low, high = next(
+        (low, high) for block, low, high in facts.configured_ranges if block == block_id
+    )
+    multipliers = [
+        axis.configured[1]
+        for index, axis in enumerate(facts.axes)
+        if axis.configured is not None
+        and axis.configured[0] == block_id
+        and any(index in frag for frag in facts.frags)
+    ]
+    sizes = [
+        size
+        for size in (1 << shift for shift in range(12))
+        if low <= size <= high
+        and all(size * multiplier in MMA_DAG_TILE_LADDER for multiplier in multipliers)
+    ]
+    if not sizes:
+        sizes = [
+            max(size for size in (1 << shift for shift in range(12)) if size <= high)
+        ]
+    return sizes
+
+
 def mma_dag_seed_ladder(axis: AxisFacts) -> list[int]:
     """The seed tiles of a tunable axis: the ladder's divisors of the
-    extent and, for an axis that may run ragged, the smallest ladder tile
-    covering the extent (a 16-row atom over M = 8, 32 over 24: the padded
-    rows cost MMA work the tensor core does not notice at these sizes).  A
-    runtime extent (``AxisFacts.dynamic``) takes the ladder's tiles up to the
-    one covering its size hint: every tile is predicated there, and no
-    divisor of the hint holds for the other sizes."""
+    extent and, for an axis that may run ragged, either the smallest ladder
+    tile covering the extent (a 16-row atom over M = 8, 32 over 24: the padded
+    rows cost MMA work the tensor core does not notice at these sizes) or,
+    when an extent exceeds the ladder with no ladder divisor (e.g. M = 1000),
+    the full ladder so predicated warp seeds are still produced.  A runtime
+    extent (``AxisFacts.dynamic``) takes the ladder's tiles up to the one
+    covering its size hint: every tile is predicated there, and no divisor of
+    the hint holds for the other sizes."""
     if axis.dynamic:
         return [
             tile
@@ -4888,6 +5209,10 @@ def mma_dag_seed_ladder(axis: AxisFacts) -> list[int]:
         )
         if padded is not None and padded not in ladder:
             ladder.append(padded)
+        elif not ladder:
+            # ``padded is None`` implies ``axis.extent > MMA_DAG_TILE_LADDER[-1]``
+            # with no divisor in the ladder; seed the full predicated ladder.
+            ladder = list(MMA_DAG_TILE_LADDER)
     return ladder
 
 
@@ -5318,6 +5643,18 @@ def _is_zero_full(node: Node) -> bool:
     return node.args[2] in (torch.float32, torch.int32)
 
 
+def _is_zero_fill(node: Node) -> bool:
+    """``hl.zeros`` of any dtype: a ``full`` whose fill is a literal zero."""
+    from ...language import creation_ops
+
+    if not _is_call(node, creation_ops.full) and not _is_call(
+        node, torch.ops.aten.full.default
+    ):
+        return False
+    fill = node.args[1]
+    return isinstance(fill, (int, float)) and not isinstance(fill, bool) and fill == 0
+
+
 def _tile_index_position(node: Node) -> int | None:
     """``tile.index`` (the 1-D ``tile_index`` value itself, position 0) or
     broadcast by ``None`` subscripts (``tile.index[None, :]`` is a ``load`` of
@@ -5350,6 +5687,7 @@ def _tile_signature(access: Access) -> tuple[object, ...] | None:
     with scalar subscripts are not deduplicated)."""
     if (
         access.index_map is not None
+        or access.row_map is not None
         or access.grouped
         or any(subscript.kind != "axis" for subscript in access.subscripts)
     ):
@@ -5419,6 +5757,8 @@ def _is_pointwise(node: Node) -> bool:
     return node.op == "call_function" and node.target in (
         torch.ops.aten.where.self,
         torch.ops.aten.scalar_tensor.default,
+        _gelu_tanh_approx,
+        _gelu_erf,
     )
 
 
@@ -5463,6 +5803,20 @@ _SCALAR_INDEX_OPS = _SCALAR_INDEX_PREDICATES | frozenset(
         torch.ops.prims.convert_element_type.default,
     )
 )
+
+
+# Boolean combinations a one-dim recipe (``_Matcher.uniform_vector``) may
+# hold beside the scalar index operations.
+_VECTOR_RECIPE_OPS = frozenset(
+    (
+        torch.ops.aten.bitwise_and.Tensor,
+        torch.ops.aten.bitwise_or.Tensor,
+        torch.ops.aten.logical_and.default,
+        torch.ops.aten.logical_or.default,
+    )
+)
+# The longest one-dim recipe a CTA sums at entry (every thread walks it).
+_SCALAR_REDUCTION_MAX = 4096
 
 
 def _is_scalar_index_pointwise(node: Node) -> bool:
@@ -5768,9 +6122,17 @@ class _Matcher:
     ) -> None:
         self.resolve_block_size = resolve_block_size
         self.graphs = graphs
-        # Some access stride is a trace literal no binding fact keys without
-        # exact input metadata (``_ordinary_access``).
-        self.unkeyed_strides = False
+        # The access strides that are trace literals no binding fact keys
+        # without exact input metadata (``baked_stride``): tensor and dim,
+        # by the tensor's identity (a tensor ``==`` is elementwise).
+        self.unkeyed_strides: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
+        # The runtime input sizes the program bakes in at this binding's
+        # values (``baked_size``): their symbols.
+        self.unkeyed_sizes: set[sympy.Symbol] = set()
+        # Whether some access is row-mapped (``_row_mapped_access``), and
+        # whether a baked stride is a runtime value (``baked_stride``).
+        self.mapped_rows = False
+        self.hinted_metadata = False
         self.axes: dict[int, Axis] = {}
         self.axis_list: list[Axis] = []
         self.mapped_accesses: dict[Node, Access] = {}
@@ -5841,6 +6203,39 @@ class _Matcher:
         self.aux_positions: dict[Node, set[int]] = {}
         # Tile loops over a fixed block size: canonical block id -> size.
         self.fixed_sizes: dict[int, int] = {}
+        # The root ``if`` holding the whole body (``_guard``): its graphs by
+        # id, its call, its predicate and the nodes it guards.
+        # The rdims of block size multiples no block names
+        # (``configured_axis``), by ``(block id, multiplier)``, and whether
+        # the match met such a size it could not resolve (``match_mma_dag``
+        # then matches at each block's smallest size).
+        self.configured: dict[tuple[int, int], Axis] = {}
+        self.unresolved_sizes = False
+        # Tile loops over a uniform runtime range (``Loop.step``): canonical
+        # block id -> the step, and loop index -> the range's begin.
+        self.step_blocks: dict[int, sympy.Expr] = {}
+        self.step_begins: dict[int, tuple[sympy.Expr, tuple[int, ...]]] = {}
+        self.step_ends: dict[int, tuple[sympy.Expr, tuple[int, ...]]] = {}
+        self.step_end_nodes: dict[int, object] = {}
+        # Loop -> whether its range is proved whole (``whole_range``).
+        self.whole_ranges: dict[int, bool] = {}
+        self.scalar_reductions: dict[Node, int] = {}
+        self.reduction_loads: dict[Node, Node | None] = {}
+        # The one-dim table loads the row maps read indices through
+        # (``row_part_index``): no access of their own.
+        self.table_loads: set[Node] = set()
+        # ``x.repeat_interleave(G)`` values read beside fragments
+        # (``repeat_source``): node -> ``(x, G)``.
+        self.repeats: dict[Node, tuple[Node, int]] = {}
+        # The values between a fragment and its row-mapped store (the view
+        # that splits the rows, the rounding): the store evaluates the
+        # fragment's value itself (``split_view_source``).
+        self.split_values: set[Node] = set()
+        self.guard_graphs: dict[int, GraphInfo] = {}
+        self.else_graphs: dict[int, GraphInfo] = {}
+        self.guard_call: Node | None = None
+        self.guard: Node | None = None
+        self.guarded: set[Node] = set()
 
     # -- axes ------------------------------------------------------------------
 
@@ -5854,6 +6249,7 @@ class _Matcher:
         axis = self.axes.get(block_id)
         if axis is None:
             info = self.env.block_sizes[block_id]
+            configured: tuple[int, int] | None = None
             if kind is None:
                 if block_id in self.root_block_ids:
                     kind = AXIS_ROOT
@@ -5862,21 +6258,52 @@ class _Matcher:
                 elif block_id in self.loop_blocks:
                     kind = AXIS_LOOP
                     loop = self.loop_blocks[block_id]
+                elif (
+                    info.is_tile
+                    and block_id not in self.grid_blocks
+                    and not isinstance(info.block_size_source, FixedBlockSizeSource)
+                ):
+                    # A registered block size no loop tiles
+                    # (``hl.arange(q_block)``): an rdim the config sizes.
+                    kind = AXIS_RDIM
+                    configured = (block_id, 1)
                 else:
                     raise _NotMine
             dynamic = False
             if kind == AXIS_LOOP:
                 extent = self.loop_axis_extent(block_id, info.size)
+            elif configured is not None:
+                extent = self.static_int(info.var)
+                self.unresolved_sizes |= extent is None
             else:
                 extent = self.static_int(info.size)
-                if extent is None and kind == AXIS_ROOT:
-                    extent = self.dynamic_root_extent(block_id, info.size)
+                if extent is None and kind == AXIS_RDIM:
+                    # A size the kernel specialized under dynamic shapes
+                    # (``static_rdim_block``): the block's own variable.
+                    extent = _static_int(info.var)
+                if extent is None and kind in (AXIS_ROOT, AXIS_LEAD):
+                    extent = self.dynamic_root_extent(
+                        block_id, info.size, lead=kind == AXIS_LEAD
+                    )
                     dynamic = extent is not None
+                elif (
+                    kind == AXIS_RDIM
+                    and extent is not None
+                    and _static_int(info.size) is None
+                ):
+                    # A reduction dim over a block size multiple
+                    # (``pages * page_size``); None: an input size the
+                    # kernel specialized.
+                    configured = self.block_size_multiple(info.size)
+                elif kind == AXIS_RDIM and extent is None:
+                    self.unresolved_sizes |= (
+                        self.block_size_multiple(info.size) is not None
+                    )
             if extent is None or extent <= 0:
                 raise _NotMine
             size = (
                 self.fixed_sizes.get(block_id)
-                if kind in (AXIS_ROOT, AXIS_LOOP)
+                if kind in (AXIS_ROOT, AXIS_LOOP, AXIS_LEAD)
                 else None
             )
             if kind == AXIS_RDIM and not mma_dag_takes_row(extent):
@@ -5887,22 +6314,98 @@ class _Matcher:
             # a partial last trip under a constant bound (``_loop``); a dot
             # over it masks the positions past the extent.
             axis = Axis(
-                len(self.axis_list), block_id, kind, extent, loop, size, dynamic
+                len(self.axis_list),
+                block_id,
+                kind,
+                extent,
+                loop,
+                size,
+                dynamic,
+                configured,
             )
             self.axes[block_id] = axis
             self.axis_list.append(axis)
         return axis
 
-    def dynamic_root_extent(self, block_id: int, size: object) -> int | None:
+    def block_size_multiple(self, size: object) -> tuple[int, int] | None:
+        """``(block id, multiplier)`` of a size that is a positive multiple
+        of one tile's block size (None for any other size): one value under
+        each config."""
+        from ..host_function import HostFunction
+        from ..variable_origin import BlockSizeOrigin
+
+        if not isinstance(size, torch.SymInt):
+            return None
+        expr = self.env.specialize_expr(self.env.shape_env.replace(size._sympy_()))
+        if not isinstance(expr, sympy.Expr) or len(expr.free_symbols) != 1:
+            return None
+        (symbol,) = expr.free_symbols
+        info = HostFunction.current().expr_to_origin.get(cast("sympy.Symbol", symbol))
+        if info is None or not isinstance(info.origin, BlockSizeOrigin):
+            return None
+        block_id = self.canonical(info.origin.block_id)
+        if not self.env.block_sizes[block_id].is_tile:
+            return None
+        multiplier = sympy.simplify(sympy.Mul(expr, sympy.Pow(symbol, -1)))
+        if not multiplier.is_Integer or multiplier <= 0:
+            return None
+        return block_id, int(multiplier)
+
+    def configured_axis(self, size: object) -> Axis | None:
+        """The rdim of a value dim whose size is a block size multiple no
+        block names (``num_queries_per_kv * q_block``); None for any other
+        size, or while the sizes are not resolved."""
+        configured = self.block_size_multiple(size)
+        if configured is None:
+            return None
+        axis = self.configured.get(configured)
+        if axis is None:
+            extent = self.static_int(size)
+            if extent is None or extent <= 0:
+                self.unresolved_sizes = True
+                return None
+            axis = Axis(
+                len(self.axis_list),
+                -1 - len(self.configured),
+                AXIS_RDIM,
+                extent,
+                size=None if mma_dag_takes_row(extent) else mma_dag_padded_row(extent),
+                configured=configured,
+            )
+            self.configured[configured] = axis
+            self.axis_list.append(axis)
+        return axis
+
+    def static_rdim_block(self, extent: int) -> int | None:
+        """The reduction block of a static extent whose own size is a symbol
+        the kernel specialized (``hl.specialize(q.size(2))`` under dynamic
+        shapes: the dims read 128, the block still names the size)."""
+        for info in reversed(self.env.block_sizes):
+            if (
+                info.reduction
+                and isinstance(info.size, torch.SymInt)
+                and extent in (_static_int(info.size), _static_int(info.var))
+            ):
+                return info.block_id
+        return None
+
+    def dynamic_root_extent(
+        self, block_id: int, size: object, lead: bool = False
+    ) -> int | None:
         """The size hint of a root axis whose extent is a runtime size: a
         dynamic-shape kernel's tensor dim (``codes.size(0)`` under
         ``static_shapes=False``), an expression in input sizes alone.  The
         axis is then ``Axis.dynamic``.  None for anything else (a fixed root
-        tile, an extent reading a block size or a tile coordinate)."""
+        tile, an extent reading a block size or a tile coordinate).  A
+        ``lead`` axis tiles no fragment: its count of CTAs may also read
+        block sizes (``q.size(0) // q_block + num_seqs`` blocks of queries)."""
         from ..host_function import HostFunction
+        from ..variable_origin import BlockSizeOrigin
 
-        if not isinstance(size, torch.SymInt) or isinstance(
-            self.env.block_sizes[block_id].block_size_source, FixedBlockSizeSource
+        source = self.env.block_sizes[block_id].block_size_source
+        if not isinstance(size, torch.SymInt) or (
+            isinstance(source, FixedBlockSizeSource)
+            and not (lead and source.value == 1)
         ):
             return None
         expr = self.env.specialize_expr(self.env.shape_env.replace(size._sympy_()))
@@ -5913,7 +6416,10 @@ class _Matcher:
             info = expr_to_origin.get(cast("sympy.Symbol", symbol))
             # Host values only (input sizes, scalar arguments): never a block
             # size, a tile coordinate or a device value.
-            if info is None or not info.origin.is_host():
+            if info is None or not (
+                info.origin.is_host()
+                or (lead and isinstance(info.origin, BlockSizeOrigin))
+            ):
                 return None
         hint = self.env.size_hint(size)
         return hint if hint > 0 else None
@@ -5976,6 +6482,10 @@ class _Matcher:
                 raise _NotMine
             axis = self.bound_coordinate_axis(origin.block_id)
             if axis.kind == AXIS_LEAD:
+                if axis.dynamic or axis.size not in (None, 1):
+                    # (No static largest coordinate; a group's id is not
+                    # its begin.)
+                    raise _NotMine
                 largest[symbol] = sympy.Integer(axis.extent - 1)
                 placeholders[symbol] = bound_symbol(BOUND_ID, axis.index)
             elif axis.kind == AXIS_ROOT and not axis.dynamic:
@@ -6032,8 +6542,13 @@ class _Matcher:
         if static == 1:
             return None
         block_id = self.env.resolve_block_id(size)
+        if block_id is None and static is not None:
+            block_id = self.static_rdim_block(static)
         if block_id is None:
-            raise _NotMine
+            axis = self.configured_axis(size)
+            if axis is None:
+                raise _NotMine
+            return axis
         return self.axis_of_block(block_id)
 
     def shape_axes(self, node: Node) -> tuple[Axis | None, ...]:
@@ -6051,6 +6566,55 @@ class _Matcher:
         )
 
     # -- helpers ------------------------------------------------------------------
+
+    def tile_rank(self, node: Node) -> int | None:
+        """``len(tile_dims(node))``; None for a value with a dim no axis
+        tiles (the index vector of a leading group, a row index before a
+        view folds it)."""
+        try:
+            return len(self.tile_dims(node))
+        except _NotMine:
+            return None
+
+    def repeat_source(self, node: Node) -> tuple[Node, int] | None:
+        """``x.repeat_interleave(G, dim=0)`` of a one-dim ``x`` as traced:
+        ``view(clone(expand(unsqueeze(x, 1), [E, G])), [E * G])``; returns
+        ``(x, G)``, or None for any other value."""
+        if not _is_call(node, torch.ops.aten.view.default):
+            return None
+        val = node.meta.get("val")
+        source = node.args[0]
+        if not isinstance(val, torch.Tensor) or val.ndim != 1:
+            return None
+        if _is_call(source, torch.ops.aten.clone.default):
+            source = cast("Node", source).args[0]
+        if not _is_call(source, torch.ops.aten.expand.default):
+            return None
+        expanded = cast("Node", source)
+        inner = expanded.args[0]
+        if (
+            not _is_call(inner, torch.ops.aten.unsqueeze.default)
+            or cast("Node", inner).args[1] != 1
+        ):
+            return None
+        origin = cast("Node", inner).args[0]
+        shape = cast("torch.Tensor", expanded.meta["val"]).shape
+        if not isinstance(origin, torch.fx.Node) or len(shape) != 2:
+            return None
+        extent = self.static_int(shape[0])
+        repeat = self.static_int(shape[1])
+        origin_val = origin.meta.get("val")
+        if (
+            extent is None
+            or repeat is None
+            or repeat < 1
+            or not isinstance(origin_val, torch.Tensor)
+            or origin_val.ndim != 1
+            or self.static_int(origin_val.shape[0]) != extent
+            or self.static_int(val.shape[0]) != extent * repeat
+        ):
+            return None
+        return origin, repeat
 
     def is_frag_leaf(self, node: object) -> bool:
         return isinstance(node, torch.fx.Node) and self.resolve(node) in self.frag_slots
@@ -6146,13 +6710,15 @@ class _Matcher:
                 not isinstance(val, torch.Tensor)
                 or val.ndim != 0
                 or val.dtype not in (torch.int32, torch.int64, torch.bool)
-                or not _is_scalar_index_pointwise(node)
             ):
                 raise _NotMine
             dependencies: set[int] = set()
-            for value in _node_inputs(node):
-                _expr, value_loops = self.index_value(value)
-                dependencies.update(value_loops)
+            if not self.scalar_reduction(node):
+                if not self.scalar_index_pointwise(node):
+                    raise _NotMine
+                for value in _node_inputs(node):
+                    _expr, value_loops = self.index_value(value)
+                    dependencies.update(value_loops)
             expr = sympy.Symbol(
                 f"_mma_dag_index_value_{len(self.index_values)}", integer=True
             )
@@ -6160,6 +6726,172 @@ class _Matcher:
             self.index_values[node] = expr, loops
         self.index_exprs[node] = expr
         return expr, loops
+
+    def positive_block_expr(self, node: object) -> bool:
+        """Whether a symnode is positive under every config: an expression
+        in block sizes alone (each at least one) that sympy proves positive
+        (``16 * num_pages_at_once``)."""
+        from ..host_function import HostFunction
+        from ..variable_origin import BlockSizeOrigin
+
+        if not isinstance(node, torch.fx.Node):
+            return False
+        val = node.meta.get("val")
+        if not isinstance(val, torch.SymInt):
+            return False
+        expr = val._sympy_()
+        origins = HostFunction.current().expr_to_origin
+        symbols = sorted(expr.free_symbols, key=str)
+        for symbol in symbols:
+            info = origins.get(cast("sympy.Symbol", symbol))
+            if info is None or not isinstance(info.origin, BlockSizeOrigin):
+                return False
+        if not symbols:
+            return False
+        # A polynomial in block sizes (each at least one) with nonnegative
+        # integer coefficients, not all zero.
+        try:
+            coefficients = sympy.Poly(expr, *symbols).coeffs()
+        except sympy.PolynomialError:
+            return False
+        return all(
+            coefficient.is_Integer and int(coefficient) >= 0
+            for coefficient in coefficients
+        ) and any(int(coefficient) > 0 for coefficient in coefficients)
+
+    def scalar_index_pointwise(self, node: Node) -> bool:
+        """``_is_scalar_index_pointwise``, or a floor division by a block
+        size expression (``diag_start // (pages * page_size)``): positive
+        like the literal divisors, and one value for the whole launch."""
+        if _is_scalar_index_pointwise(node):
+            return True
+        return bool(
+            _is_pointwise(node)
+            and node.target is torch.ops.aten.div.Tensor_mode
+            and node.meta["val"].dtype != torch.bool
+            and len(node.args) == 2
+            and node.kwargs.get("rounding_mode") == "floor"
+            and self.positive_block_expr(node.args[1])
+        )
+
+    def scalar_reduction(self, node: Node) -> bool:
+        """Whether ``node`` is ``torch.sum`` of a one-dim integer recipe over
+        ``hl.arange(E)`` (``uniform_vector``) computed in the root ahead of
+        every step: the rank reduction ``torch.sum(((starts <= gid) &
+        valid).to(torch.int32))``.  ``_NotMine`` for such a sum the CTA
+        could not run at entry."""
+        if node in self.scalar_reductions:
+            return True
+        if (
+            not _is_call(node, torch.ops.aten.sum.default)
+            or len(node.args) != 1
+            or node.kwargs
+            or not isinstance(node.args[0], torch.fx.Node)
+        ):
+            return False
+        if self.node_regions.get(node, -1) >= 0 or node in self.guarded:
+            # (Run at CTA entry: a sum inside a loop or behind the guard
+            # would need its own program point.)
+            raise _NotMine
+        extent = self.uniform_vector(node.args[0])
+        if extent is None:
+            raise _NotMine
+        self.scalar_reductions[node] = extent
+        return True
+
+    def uniform_vector(self, node: Node) -> int | None:
+        """The extent of a one-dim integer or Boolean recipe every thread
+        can evaluate element by element (None: a uniform scalar, admitted by
+        ``uniform_value``): ``hl.arange(E)``, a one-dim load indexed by it
+        (whole, or under a mask that is such a recipe), and the integer
+        index arithmetic, comparisons and Boolean combinations of those with
+        uniform scalars."""
+        from ...language import memory_ops
+        from .fx_matcher import _host_tensor_ref
+
+        node = self.resolve(node)
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor) and val.ndim == 0:
+            # (A scalar read from a tensor is defined with the bases, behind
+            # the sums that index them: the recipe's scalars are the
+            # kernel's integers and the CTA's coordinates.)
+            raise _NotMine
+        if not isinstance(val, torch.Tensor):
+            self.uniform_value(node)
+            return None
+        if val.ndim != 1 or val.dtype not in (torch.int32, torch.int64, torch.bool):
+            raise _NotMine
+        extent = self.static_int(val.shape[0])
+        if extent is None or not 0 < extent <= _SCALAR_REDUCTION_MAX:
+            raise _NotMine
+        if self.node_regions.get(node, -1) >= 0 or node in self.guarded:
+            raise _NotMine
+        if self.arange_extent(node) == extent:
+            return extent
+        if _is_call(node, memory_ops.load):
+            ref = _host_tensor_ref(node.args[0])
+            indices = node.args[1]
+            if (
+                len(node.args) < 4
+                or node.args[3] is not None
+                or ref is None
+                or ref.fake.ndim != 1
+                or self.baked_stride(ref.fake, 0) != 1
+                or val.dtype == torch.bool
+                or not isinstance(indices, (list, tuple))
+                or len(indices) != 1
+                or not isinstance(indices[0], torch.fx.Node)
+                or self.arange_extent(self.resolve(indices[0])) != extent
+            ):
+                raise _NotMine
+            mask = node.args[2]
+            if mask is None:
+                size = self.static_int(ref.fake.shape[0])
+                if size is None or size < extent:
+                    # An unmasked read needs every element inside the tensor.
+                    raise _NotMine
+            elif (
+                not isinstance(mask, torch.fx.Node)
+                or mask.meta["val"].dtype != torch.bool
+                # (The predicated load the emitters have reads int32.)
+                or ref.fake.dtype != torch.int32
+                or self.uniform_vector(mask) != extent
+            ):
+                raise _NotMine
+            self.reduction_loads[node] = (
+                self.resolve(mask) if isinstance(mask, torch.fx.Node) else None
+            )
+            return extent
+        if node.target not in _VECTOR_RECIPE_OPS and not self.scalar_index_pointwise(
+            node
+        ):
+            raise _NotMine
+        if not _is_pointwise(node):
+            raise _NotMine
+        extents = {self.uniform_vector(value) for value in _node_inputs(node)}
+        if extents - {None} != {extent}:
+            raise _NotMine
+        return extent
+
+    def arange_extent(self, node: object) -> int | None:
+        """``iota_extent`` with a configured extent resolved
+        (``hl.arange(q_block_size)``)."""
+        if not isinstance(node, torch.fx.Node):
+            return None
+        node = self.resolve(node)
+        if (
+            not _is_call(node, torch.ops.prims.iota.default)
+            or len(node.args) != 1
+            or node.kwargs.get("start", 0) != 0
+            or node.kwargs.get("step", 1) != 1
+        ):
+            return None
+        size = node.args[0]
+        if type(size) is int:
+            return size
+        if isinstance(size, torch.fx.Node):
+            return self.static_int(size.meta.get("val"))
+        return None
 
     def index_load(self, node: Node) -> tuple[sympy.Symbol, tuple[int, ...]]:
         """A scalar integer table lookup used as a uniform tensor index."""
@@ -6172,6 +6904,10 @@ class _Matcher:
             raise _NotMine
         access = self.access(node)
         if access.dims:
+            raise _NotMine
+        if node in self.guarded and not self.constant_in_bounds(access):
+            # (The emitters read a root lookup with the bases, ahead of the
+            # guard that may be what makes its address valid.)
             raise _NotMine
         symbol = sympy.Symbol(f"_mma_dag_index_{len(self.index_loads)}", integer=True)
         self.index_loads[node] = symbol, access
@@ -6224,7 +6960,33 @@ class _Matcher:
                 )
                 else None
             )
-            if grid_loop is not None:
+            if (
+                isinstance(origin, (TileBeginOrigin, TileIdOrigin))
+                and self.canonical(origin.block_id) in self.step_blocks
+            ):
+                # The begin of a tile loop over a runtime range: the range's
+                # begin plus whole steps (its id, and a begin read ahead of
+                # the loop, are not mine).
+                loop = self.grid_blocks[self.canonical(origin.block_id)]
+                if not isinstance(origin, TileBeginOrigin) or (
+                    loop not in self.step_begins
+                ):
+                    raise _NotMine
+                known = self.loop_symbols.setdefault(
+                    loop,
+                    sympy.Symbol(
+                        f"_mma_dag_loop_{loop}", integer=True, nonnegative=True
+                    ),
+                )
+                begin, begin_loops = self.step_begins[loop]
+                tile_subs[cast("sympy.Symbol", symbol)] = sympy.Add(
+                    begin,
+                    sympy.Mul(known, self.step_blocks[self.canonical(origin.block_id)]),
+                )
+                for dependency in (*begin_loops, loop):
+                    if dependency not in loops:
+                        loops.append(dependency)
+            elif grid_loop is not None:
                 loop = grid_loop
                 known = self.loop_symbols.setdefault(loop, cast("sympy.Symbol", symbol))
                 if known != symbol:
@@ -6307,9 +7069,11 @@ class _Matcher:
             if not self.lead_coordinate(origin):
                 raise _NotMine
             assert isinstance(origin, GridOrigin)
-            highest[cast("sympy.Symbol", symbol)] = (
-                self.bound_coordinate_axis(origin.block_id).extent - 1
-            )
+            lead = self.bound_coordinate_axis(origin.block_id)
+            if lead.dynamic:
+                # (A runtime count of leading tiles bounds no offset.)
+                raise _NotMine
+            highest[cast("sympy.Symbol", symbol)] = lead.extent - 1
         try:
             poly = sympy.Poly(expr, *symbols) if symbols else None
         except sympy.PolynomialError:
@@ -6393,24 +7157,30 @@ class _Matcher:
             # (A per-iteration scalar -- ``decay[idx, i_t]`` -- is a side
             # load of the iteration, not a uniform of the CTA.)
             return None
-        if self.node_regions[node] >= 0:
-            # An enclosing loop may have no iterations, but these scalars
-            # are read at CTA entry. Only constant, proved in-bounds addresses
-            # are safe to speculate. Symbolic addresses (including table
-            # lookups) retain their declaring region. The finished program
-            # also rejects any loaded storage that it writes.
-            for subscript, size in zip(
-                access.subscripts, access.fake.shape, strict=True
-            ):
-                extent = self.static_int(size)
-                if (
-                    not isinstance(subscript.expr, sympy.Integer)
-                    or extent is None
-                    or not 0 <= subscript.expr < extent
-                ):
-                    return None
+        if self.node_regions[node] >= 0 or node in self.guarded:
+            # An enclosing loop may have no iterations and the root guard
+            # may be false, but these scalars are read at CTA entry. Only
+            # constant, proved in-bounds addresses are safe to speculate.
+            # Symbolic addresses (including table lookups) retain their
+            # declaring region. The finished program also rejects any
+            # loaded storage that it writes.
+            if not self.constant_in_bounds(access):
+                return None
         self.scalar_loads[node] = access
         return access
+
+    def constant_in_bounds(self, access: Access) -> bool:
+        """Whether every subscript of ``access`` is a constant inside its
+        tensor dim: an address any CTA may read at entry."""
+        for subscript, size in zip(access.subscripts, access.fake.shape, strict=True):
+            extent = self.static_int(size)
+            if (
+                not isinstance(subscript.expr, sympy.Integer)
+                or extent is None
+                or not 0 <= subscript.expr < extent
+            ):
+                return False
+        return True
 
     def uniform_value(self, node: Node) -> None:
         """An invariant scalar integer expression over uniform loads.
@@ -6438,6 +7208,8 @@ class _Matcher:
                 raise _NotMine
             if _is_call(node, memory_ops.load):
                 self.scalar_load(node)
+            elif self.scalar_reduction(node):
+                pass
             elif _is_pointwise(node) or any(
                 _is_call(node, target)
                 for target in (
@@ -6446,9 +7218,9 @@ class _Matcher:
                 )
             ):
                 if (
-                    self.node_regions[node] >= 0
+                    (self.node_regions[node] >= 0 or node in self.guarded)
                     and _is_pointwise(node)
-                    and not _is_scalar_index_pointwise(node)
+                    and not self.scalar_index_pointwise(node)
                 ):
                     # Speculating safe loads does not make every composed
                     # bound safe: a skipped loop may divide by zero, for
@@ -6604,13 +7376,595 @@ class _Matcher:
         return axis, divisor
 
     def access(self, node: Node) -> Access:
-        """Keep ordinary indexing first, then prove explicitly mapped storage."""
+        """Keep ordinary indexing first, then prove explicitly mapped storage
+        and last a tile whose rows a view folds over several dims."""
         if node in self.mapped_accesses:
             return self.mapped_accesses[node]
         try:
             return self._ordinary_access(node)
         except _NotMine:
+            pass
+        try:
             return self._mapped_access(node)
+        except _NotMine:
+            return self._row_mapped_access(node)
+
+    def merged_view(self, node: Node) -> Node:
+        """The only reader of load ``node``: a view that merges its leading
+        dims into one and keeps the last (``.flatten(0, 1)``)."""
+        users = list(node.users)
+        val = node.meta.get("val")
+        if len(users) != 1 or not isinstance(val, torch.Tensor) or val.ndim < 3:
+            raise _NotMine
+        view = users[0]
+        if not _is_call(view, torch.ops.aten.view.default) and not _is_call(
+            view, torch.ops.aten.reshape.default
+        ):
+            raise _NotMine
+        merged = view.meta.get("val")
+        if (
+            not isinstance(merged, torch.Tensor)
+            or merged.ndim != 2
+            or not self.env.known_equal(merged.shape[1], val.shape[-1])
+        ):
+            raise _NotMine
+        return view
+
+    def split_view_source(self, value: object, dtype: torch.dtype) -> Node:
+        """The fp32 2-D value a row-mapped store writes: ``value`` is that
+        value split along its rows by a view and rounded to the stored
+        ``dtype`` (``acc.view([q_block, heads, D]).to(out.dtype)``); the
+        store's pack rounds once, as the conversion does."""
+        if not isinstance(value, torch.fx.Node):
+            raise _NotMine
+        node = value
+        converted = False
+        chain: list[Node] = []
+        for _ in range(8):
+            if node in self.aliases:
+                node = self.aliases[node]
+            elif _is_call(node, torch.ops.prims.convert_element_type.default):
+                if converted or node.args[1] != dtype or len(node.users) != 1:
+                    raise _NotMine
+                converted = True
+                chain.append(node)
+                node = cast("Node", node.args[0])
+            elif _is_call(node, torch.ops.aten.view.default) or _is_call(
+                node, torch.ops.aten.reshape.default
+            ):
+                source = node.args[0]
+                val = node.meta.get("val")
+                if not isinstance(source, torch.fx.Node):
+                    raise _NotMine
+                inner = source.meta.get("val")
+                if (
+                    not isinstance(val, torch.Tensor)
+                    or not isinstance(inner, torch.Tensor)
+                    or val.ndim < 3
+                    or inner.ndim != 2
+                    or inner.dtype != torch.float32
+                    or converted is (dtype == torch.float32)
+                    or len(node.users) != 1
+                    or not self.env.known_equal(inner.shape[1], val.shape[-1])
+                ):
+                    raise _NotMine
+                self.split_values.update((*chain, node))
+                return source
+            else:
+                raise _NotMine
+        raise _NotMine
+
+    def arange_tile_loop(self, node: object) -> int | None:
+        """The tile loop over a runtime range whose block size is the
+        extent of ``hl.arange(B)`` (None: no such loop).  A value dim of a
+        loop's block size is the loop's tile inside its body: Helion masks
+        every load and store along it by the loop's range, so element ``k``
+        of the last tile exists only where ``tile.begin + k`` lies below
+        the range's end.  (A multiple of the block size, ``hl.arange(pages *
+        page_size)``, names no tile and takes no mask.)"""
+        if not isinstance(node, torch.fx.Node):
+            return None
+        node = self.resolve(node)
+        if not _is_call(node, torch.ops.prims.iota.default) or not node.args:
+            return None
+        size = node.args[0]
+        if not isinstance(size, torch.fx.Node):
+            return None
+        val = size.meta.get("val")
+        if not isinstance(val, torch.SymInt):
+            return None
+        block_id = self.env.get_block_id(val)
+        if block_id is None or self.canonical(block_id) not in self.step_blocks:
+            return None
+        return self.grid_blocks[self.canonical(block_id)]
+
+    def whole_range(self, loop: int) -> bool:
+        """Whether the tile loop ``loop`` over a runtime range is proved to
+        run whole tiles alone: from zero to a multiple of its step
+        (``analysis.whole_range``).  Its tiles then have no element past
+        the range to mask (``Loop.whole_trips``)."""
+        known = self.whole_ranges.get(loop)
+        if known is None:
+            from .analysis.whole_range import WholeRange
+
+            block_id = next(
+                block
+                for block, index in self.grid_blocks.items()
+                if index == loop and block in self.step_blocks
+            )
+            proof = WholeRange(
+                self.resolve,
+                (info.symbol() for info in self.env.block_sizes),
+                self.guard,
+            )
+            known = self.step_begins[loop][0] == 0 and proof.whole(
+                self.step_end_nodes[loop], self.step_blocks[block_id]
+            )
+            self.whole_ranges[loop] = known
+        return known
+
+    def row_part_index(
+        self, index: object
+    ) -> tuple[int, sympy.Expr, tuple[int, ...], RowTable | None, int | None]:
+        """A one-dim index of a folded tensor dim: ``(extent, base, loops,
+        table, tile loop)`` of ``hl.arange(E)``, ``base + hl.arange(E)``
+        (``base`` a uniform integer), or such indices read from a one-dim
+        integer table (``block_table[base + hl.arange(E)]``, through its
+        ``view`` and integer conversion).  The tile loop is the loop over a
+        runtime range that masks the index (``arange_tile_loop``)."""
+        from ...language import memory_ops
+        from .fx_matcher import _host_tensor_ref
+
+        if not isinstance(index, torch.fx.Node):
+            raise _NotMine
+        node = self.resolve(index)
+        val = node.meta.get("val")
+        if (
+            not isinstance(val, torch.Tensor)
+            or val.ndim != 1
+            or val.dtype not in (torch.int32, torch.int64)
+        ):
+            raise _NotMine
+        extent = self.static_int(val.shape[0])
+        if extent is None or extent < 1:
+            raise _NotMine
+        if self.arange_extent(node) == extent:
+            return extent, sympy.Integer(0), (), None, self.arange_tile_loop(node)
+        if (
+            _is_call(node, torch.ops.aten.add.Tensor)
+            and len(node.args) == 2
+            # (``alpha`` scales the second operand.)
+            and not node.kwargs
+        ):
+            for first, second in (node.args, node.args[::-1]):
+                if self.arange_extent(first) == extent:
+                    base, loops = self.uniform_expr(second)
+                    return extent, base, loops, None, self.arange_tile_loop(first)
+        table = node
+        for _ in range(4):
+            if _is_call(table, torch.ops.prims.convert_element_type.default):
+                # The lookup reads the table's own integers: a conversion
+                # on the way must keep every value (int32 to int64).
+                source = self.resolve(cast("Node", table.args[0]))
+                narrow = cast("torch.Tensor", source.meta["val"]).dtype
+                wide = cast("torch.Tensor", table.meta["val"]).dtype
+                if (
+                    narrow not in (torch.int32, torch.int64)
+                    or wide not in (torch.int32, torch.int64)
+                    or wide.itemsize < narrow.itemsize
+                ):
+                    raise _NotMine
+                table = source
+            elif (
+                _is_call(table, torch.ops.aten.view.default)
+                and isinstance(table.args[0], torch.fx.Node)
+                and cast("torch.Tensor", table.args[0].meta["val"]).ndim == 1
+            ):
+                table = self.resolve(cast("Node", table.args[0]))
+        if not _is_call(table, memory_ops.load):
+            raise _NotMine
+        ref = _host_tensor_ref(table.args[0])
+        indices = table.args[1]
+        if (
+            len(table.args) < 4
+            # (An ``extra_mask`` of the table load is not decoded: the
+            # slots a tile of a loop does not hold are the loop's mask.)
+            or table.args[2] is not None
+            or table.args[3] is not None
+            or ref is None
+            or ref.fake.ndim != 1
+            or ref.fake.dtype not in (torch.int32, torch.int64)
+            or self.baked_stride(ref.fake, 0) != 1
+            or not isinstance(indices, (list, tuple))
+            or len(indices) != 1
+        ):
+            raise _NotMine
+        inner_extent, base, loops, inner_table, tile_loop = self.row_part_index(
+            indices[0]
+        )
+        if inner_extent != extent or inner_table is not None:
+            raise _NotMine
+        self.table_loads.add(table)
+        # (A table read inside a loop is not dereferenced before that loop
+        # runs, whatever its address: ``index_load_loops``.)
+        region = self.node_regions.get(table, -1)
+        if region >= 0:
+            loops = tuple(sorted({*loops, region}))
+        return (
+            extent,
+            base,
+            loops,
+            RowTable(ref.fake, ref.name, ref.fake.dtype),
+            tile_loop,
+        )
+
+    def row_limit(
+        self,
+        mask: object,
+        ndim: int,
+        parts: Mapping[int, tuple[Node | None, RowPart]],
+    ) -> RowLimit:
+        """The limit a mask puts on the rows of a folded access:
+        ``extra_mask=tokens[:, None, None] < query_end`` drops the rows
+        whose token index is at or past the uniform ``query_end``.
+        ``parts`` are the folded value dims by position, with their index
+        nodes."""
+        from ...language import view_ops
+
+        if not isinstance(mask, torch.fx.Node):
+            raise _NotMine
+        node = self.resolve(mask)
+        if (
+            not (
+                _is_call(node, torch.ops.aten.lt.Tensor)
+                or _is_call(node, torch.ops.aten.lt.Scalar)
+            )
+            or len(node.args) != 2
+            or not isinstance(node.args[0], torch.fx.Node)
+        ):
+            raise _NotMine
+        limit, limit_loops = self.uniform_expr(node.args[1])
+        if limit_loops:
+            raise _NotMine
+        index = self.resolve(node.args[0])
+        position = 0
+        if _is_call(index, view_ops.subscript):
+            subscript = index.args[1]
+            if (
+                not isinstance(subscript, (list, tuple))
+                or len(subscript) != ndim
+                or subscript.count(slice(None)) != 1
+                or subscript.count(None) != ndim - 1
+            ):
+                raise _NotMine
+            position = list(subscript).index(slice(None))
+            index = self.resolve(cast("Node", index.args[0]))
+        elif ndim != 1:
+            raise _NotMine
+        if position not in parts:
+            raise _NotMine
+        source, part = parts[position]
+        if (
+            source is None
+            or self.resolve(source) is not index
+            or part.table
+            # The rows below a limit on the first part are a prefix of the
+            # tile, which the staging, the limit pass and the warps'
+            # liveness rely on; a part that wraps (heads < 2 of four a
+            # token) would keep rows 0, 1, 4, 5, ...
+            or part.wraps
+        ):
+            raise _NotMine
+        return RowLimit(part.divisor, part.base, limit)
+
+    def zero_filled_rows(self, view: Node, rows: int) -> RowLimit | None:
+        """The row limit of a load whose merged view is read only through
+        ``torch.where(positions[:, None] < limit, view, zeros)`` with
+        ``positions`` a uniform base plus ``hl.arange(rows)``: the rows at
+        or past ``limit`` read as zero, which the staging does itself (the
+        ``where`` then aliases the view).  The limit names the loops its
+        base and its bound vary in (a bound looked up in a table declared
+        in a loop names no loop symbol): the tile is staged inside them.
+        None: the view is read as it is."""
+        from ...language import view_ops
+
+        users = list(view.users)
+        if len(users) != 1 or not _is_call(users[0], torch.ops.aten.where.self):
+            return None
+        where = users[0]
+        condition, kept, fill = where.args
+        if (
+            kept is not view
+            or not isinstance(condition, torch.fx.Node)
+            or not isinstance(fill, torch.fx.Node)
+            or not _is_zero_fill(self.resolve(fill))
+        ):
+            return None
+        node = self.resolve(condition)
+        if (
+            not (
+                _is_call(node, torch.ops.aten.lt.Tensor)
+                or _is_call(node, torch.ops.aten.lt.Scalar)
+            )
+            or len(node.args) != 2
+            or not isinstance(node.args[0], torch.fx.Node)
+        ):
+            return None
+        index = self.resolve(node.args[0])
+        if (
+            not _is_call(index, view_ops.subscript)
+            or index.args[1] != [slice(None), None]
+            or not isinstance(index.args[0], torch.fx.Node)
+        ):
+            return None
+        try:
+            extent, base, loops, table, tile_loop = self.row_part_index(index.args[0])
+            limit, limit_loops = self.uniform_expr(node.args[1])
+        except _NotMine:
+            return None
+        if extent != rows or table is not None or tile_loop is not None:
+            return None
+        self.aliases[where] = view
+        return RowLimit(1, base, limit, tuple(sorted({*loops, *limit_loops})))
+
+    def _row_mapped_access(self, node: Node) -> Access:
+        """A load whose only reader merges its leading dims into the rows
+        of a 2-D tile, or the store of a 2-D fragment a view splits along
+        its rows (``RowMap``); ``_NotMine`` for anything else."""
+        from ...language import memory_ops
+        from ..indexing_strategy import is_tile_subscript
+        from ..indexing_strategy import subscript_tile_info
+        from .fx_matcher import _host_tensor_ref
+
+        is_load = _is_call(node, memory_ops.load)
+        if not is_load and not _is_call(node, memory_ops.store):
+            raise _NotMine
+        if len(node.args) < 4 or (is_load and node.args[3] is not None):
+            raise _NotMine
+        mask = node.args[2] if is_load else node.args[3]
+        ref = _host_tensor_ref(node.args[0])
+        indices = node.args[1]
+        if (
+            ref is None
+            or not isinstance(indices, (list, tuple))
+            or ref.fake.ndim != len(indices)
+        ):
+            raise _NotMine
+        fake = ref.fake
+        view: Node | None = None
+        if is_load:
+            view = self.merged_view(node)
+            shape = cast("torch.Tensor", view.meta["val"]).shape
+        else:
+            source = self.split_view_source(node.args[2], fake.dtype)
+            shape = cast("torch.Tensor", source.meta["val"]).shape
+        rows, cols = self.axis_of_size(shape[0]), self.axis_of_size(shape[1])
+        if (
+            rows is None
+            or cols is None
+            or rows is cols
+            or rows.kind != AXIS_RDIM
+            or cols.kind != AXIS_RDIM
+        ):
+            raise _NotMine
+        strides = [self.baked_stride(fake, dim) for dim in range(fake.ndim)]
+        # The value dims: every subscript but the uniform scalars.
+        value_dims: list[int] = []
+        scalars: dict[int, Subscript] = {}
+        tiles: dict[int, Axis] = {}
+        for dim, index in enumerate(indices):
+            if index == slice(None):
+                value_dims.append(dim)
+                continue
+            if isinstance(index, slice):
+                raise _NotMine
+            val = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
+            if isinstance(val, torch.Tensor) and val.ndim == 1:
+                value_dims.append(dim)
+                continue
+            # (A scalar of a tile -- its begin, its end, its id -- names
+            # the tile's block as well, and is an entry of one element.)
+            tile = (
+                subscript_tile_info(self.env, index)
+                if is_tile_subscript(index)
+                else None
+            )
+            if is_tile_subscript(index) and (
+                tile is None or self.canonical(tile.block_id) not in self.root_block_ids
+            ):
+                # The tile of a loop inside the kernel: its index is no
+                # launch-uniform scalar (``uniform_expr`` would read its
+                # block size), and the folded rows have no place for it.
+                raise _NotMine
+            if tile is not None:
+                # A leading group tile: the CTA's own coordinates along it.
+                axis = self.axis_of_block(tile.block_id)
+                if (
+                    axis.kind != AXIS_LEAD
+                    or not self.env.known_equal(tile.offset, 0)
+                    or self.static_int(fake.shape[dim]) != axis.extent
+                ):
+                    raise _NotMine
+                tiles[dim] = axis
+                value_dims.append(dim)
+                continue
+            expr, scalar_loops = self.uniform_expr(index)
+            scalars[dim] = Subscript(
+                "scalar",
+                None,
+                expr,
+                bool(scalar_loops),
+                scalar_loops,
+                end=self.scalar_end(index, fake.shape[dim]),
+            )
+        if len(value_dims) < 3:
+            raise _NotMine
+        cols_dim = value_dims[-1]
+        cols_index = indices[cols_dim]
+        if (
+            strides[cols_dim] != 1
+            or self.baked_size(fake.shape[cols_dim]) != cols.extent
+            or (
+                cols_index != slice(None)
+                and self.arange_extent(cols_index) != cols.extent
+            )
+        ):
+            # (The tile's columns are the whole contiguous dim.)
+            raise _NotMine
+        loops: set[int] = set()
+        # An access declared in a loop is staged inside it, also at an
+        # address that no iteration changes (``table[base + hl.arange(4)]``
+        # for a uniform ``base``): the loop may run no iteration, and the
+        # kernel then reads neither the tile nor the table slots that name
+        # its rows.  A symbolic address keeps its declaring region, as a
+        # scalar's does.
+        region = self.node_regions.get(node, -1)
+        if region >= 0:
+            loops.add(region)
+        decoded: list[
+            tuple[int, Node | None, int, sympy.Expr, RowTable | None, bool]
+        ] = []
+        # Part position -> the loop over a runtime range whose tile the
+        # part's index is (``arange_tile_loop``).
+        tile_loops: dict[int, int] = {}
+        for dim in value_dims[:-1]:
+            index = indices[dim]
+            if dim in tiles:
+                # (A leading tile of one element where the kernel fixes none.)
+                decoded.append(
+                    (dim, None, tiles[dim].size or 1, sympy.S.Zero, None, False)
+                )
+            elif index == slice(None):
+                extent = self.baked_size(fake.shape[dim])
+                if extent < 1:
+                    raise _NotMine
+                decoded.append((dim, None, extent, sympy.S.Zero, None, False))
+            else:
+                extent, base, part_loops, table, tile_loop = self.row_part_index(index)
+                loops.update(part_loops)
+                if tile_loop is not None:
+                    tile_loops[len(decoded)] = tile_loop
+                part_node = self.resolve(cast("Node", index))
+                count = cast("torch.Tensor", part_node.meta["val"]).shape[0]
+                flex = self.block_size_multiple(count) is not None
+                decoded.append((dim, cast("Node", index), extent, base, table, flex))
+        total = 1
+        for _dim, _index, extent, _base, _table, _flex in decoded:
+            total *= extent
+        if total != rows.extent:
+            raise _NotMine
+        parts: list[RowPart] = []
+        by_position: dict[int, tuple[Node | None, RowPart]] = {}
+        divisor = total
+        for position, (dim, index, extent, base, table, flex) in enumerate(decoded):
+            divisor //= extent
+            if (strides[dim] * fake.dtype.itemsize) % 16:
+                # (The staged packets are 16 bytes: whole packets per row.)
+                raise _NotMine
+            part = RowPart(
+                dim,
+                strides[dim],
+                divisor,
+                extent,
+                base,
+                table,
+                tiles.get(dim),
+                wraps=position > 0,
+                flex=flex,
+            )
+            parts.append(part)
+            by_position[position] = (index, part)
+        limits: list[RowLimit] = []
+        if mask is not None:
+            limits.append(self.row_limit(mask, len(value_dims), by_position))
+        if view is not None:
+            zero_fill = self.zero_filled_rows(view, rows.extent)
+            if zero_fill is not None:
+                limits.append(zero_fill)
+        for position, tile_loop in tile_loops.items():
+            # The part's index is a tile of loop ``tile_loop``: the access
+            # is staged inside it.  Its last trip may end past the range,
+            # and the elements there do not exist (``arange_tile_loop``):
+            # the tile's rows behind them are rows a limit drops, and no
+            # table slot is read for them -- unless the range is proved to
+            # hold whole tiles alone.
+            part = parts[position]
+            if self.node_regions.get(node) != tile_loop or part.wraps:
+                # (The mask is the loop body's; the rows below a limit are
+                # a prefix of the tile, ``row_limit``.)
+                raise _NotMine
+            loops.add(tile_loop)
+            if self.whole_range(tile_loop):
+                continue
+            block_id = next(
+                block
+                for block, loop in self.grid_blocks.items()
+                if loop == tile_loop and block in self.step_blocks
+            )
+            begin, begin_loops = self.step_begins[tile_loop]
+            end, end_loops = self.step_ends[tile_loop]
+            ordinal = self.loop_symbols.setdefault(
+                tile_loop,
+                sympy.Symbol(
+                    f"_mma_dag_loop_{tile_loop}", integer=True, nonnegative=True
+                ),
+            )
+            limits.append(
+                RowLimit(
+                    part.divisor,
+                    sympy.Add(begin, sympy.Mul(ordinal, self.step_blocks[block_id])),
+                    end,
+                    tuple(sorted({*begin_loops, *end_loops, tile_loop})),
+                    position,
+                )
+            )
+        for limit in limits:
+            loops.update(limit.loops)
+        if limits and any(
+            part.table is not None and part.table.dtype != torch.int32 for part in parts
+        ):
+            # A row past a limit reads no slot of the table (the slot may
+            # lie past it): the predicated read the emitters have is of
+            # int32.
+            raise _NotMine
+        for limit in limits:
+            for expr in (limit.base, limit.limit):
+                for symbol in expr.free_symbols:
+                    loop = next(
+                        (
+                            index
+                            for index, known in self.loop_symbols.items()
+                            if known == symbol
+                        ),
+                        None,
+                    )
+                    if loop is not None:
+                        loops.add(loop)
+        subscripts: list[Subscript] = []
+        for dim in range(fake.ndim):
+            if dim == cols_dim:
+                subscripts.append(Subscript("axis", cols))
+            elif dim in scalars:
+                subscripts.append(scalars[dim])
+            else:
+                subscripts.append(Subscript("scalar", None, sympy.S.Zero))
+        access = Access(
+            node=node,
+            fake=fake,
+            name=ref.name,
+            strides=tuple(strides),
+            subscripts=tuple(subscripts),
+            dims=(rows, cols),
+            dim_strides=(0, 1),
+            eviction_slot=self.eviction_slots.get(node) if is_load else None,
+            row_map=RowMap(tuple(parts), tuple(limits), tuple(sorted(loops))),
+        )
+        self.mapped_accesses[node] = access
+        self.mapped_rows = True
+        if view is not None:
+            # The merged view is the tile.
+            self.aliases[view] = node
+        return access
 
     def _mapped_access(self, node: Node) -> Access:
         from ...language import memory_ops
@@ -6628,7 +7982,9 @@ class _Matcher:
         if (
             ref is None
             or ref.fake.ndim != 1
-            or tuple(ref.fake.stride()) != (1,)
+            # (Not ``stride() != (1,)``: comparing a stride a launch chooses
+            # would guard it to one for every later lowering of the kernel.)
+            or self.env.known_stride(ref.fake, 0) != 1
             or mask is not None
             or not isinstance(indices, (tuple, list))
             or len(indices) != 1
@@ -6756,21 +8112,7 @@ class _Matcher:
         fake = ref.fake
         if fake.ndim != len(indices):
             raise _NotMine
-        strides: list[int] = []
-        for dim, stride in enumerate(fake.stride()):
-            known = self.env.known_stride(fake, dim)
-            static = self.static_int(stride)
-            if static is None:
-                # A dynamic-shape kernel's stride the kernel specializes
-                # (``hl.specialize(x.stride(d))``), or one its wrapper fixes.
-                static = known
-            if static is None:
-                raise _NotMine
-            if known != static:
-                # A trace literal (a contiguous dynamic input's size-derived
-                # stride) that only exact input metadata keys (``match``).
-                self.unkeyed_strides = True
-            strides.append(static)
+        strides = [self.baked_stride(fake, dim) for dim in range(fake.ndim)]
         value = node.meta.get("val") if is_load else node.args[2]
         value_fake = (
             value.meta.get("val") if isinstance(value, torch.fx.Node) else value
@@ -6839,6 +8181,9 @@ class _Matcher:
             tile = (
                 None if self.is_tile_id(index) else subscript_tile_info(self.env, index)
             )
+            if tile is not None and self.canonical(tile.block_id) in self.step_blocks:
+                # (The tile of a loop over a runtime range has no axis.)
+                raise _NotMine
             tile_blocks = [*self.root_block_ids, *self.loop_blocks]
             if tile is not None and self.canonical(tile.block_id) in tile_blocks:
                 if not value_sizes:
@@ -6905,6 +8250,54 @@ class _Matcher:
                 if (access.dim_strides[position] * fake.dtype.itemsize) % 16:
                     raise _NotMine
         return access
+
+    def baked_size(self, size: object) -> int:
+        """A tensor dim's size the program bakes in: its static value, or
+        for a runtime input size this binding's value, which ``match`` keys
+        the binding by (``_NotMine`` for a size reading anything else)."""
+        from ..host_function import HostFunction
+        from ..variable_origin import TensorSizeOrigin
+
+        static = self.static_int(size)
+        if static is not None:
+            return static
+        if not isinstance(size, torch.SymInt):
+            raise _NotMine
+        expr = self.env.specialize_expr(self.env.shape_env.replace(size._sympy_()))
+        origins = HostFunction.current().expr_to_origin
+        for symbol in expr.free_symbols:
+            info = origins.get(cast("sympy.Symbol", symbol))
+            if info is None or not isinstance(info.origin, TensorSizeOrigin):
+                raise _NotMine
+        self.unkeyed_sizes.update(
+            cast("sympy.Symbol", symbol) for symbol in expr.free_symbols
+        )
+        return self.env.size_hint(size)
+
+    def baked_stride(self, fake: torch.Tensor, dim: int) -> int:
+        """The element stride of dim ``dim`` of ``fake`` the program bakes
+        into its addresses (``_NotMine`` for a stride no trace literal
+        names)."""
+        known = self.env.known_stride(fake, dim)
+        stride = fake.stride(dim)
+        static = self.static_int(stride)
+        if static is None:
+            # A dynamic-shape kernel's stride the kernel specializes
+            # (``hl.specialize(x.stride(d))``), or one its wrapper fixes.
+            static = known
+        if static is None and isinstance(stride, torch.SymInt):
+            # A stride over a runtime size (``key_cache.stride(0)`` under
+            # dynamic shapes): this binding's value, which ``match`` keys
+            # the binding by.
+            static = self.env.size_hint(stride)
+            self.hinted_metadata = True
+        if static is None:
+            raise _NotMine
+        if known != static:
+            # A trace literal (a contiguous dynamic input's size-derived
+            # stride) that only exact input metadata keys (``match``).
+            self.unkeyed_strides[id(fake), dim] = (fake, dim)
+        return static
 
     def resolve(self, node: Node) -> Node:
         """``node`` through its ``_new_var`` copies, ``_mask_to`` and the
@@ -7008,6 +8401,13 @@ class _Matcher:
             # A vector of the program is a side input of a value (one
             # register per row / column), never its 2-D source.
             result = False
+        elif resolved in self.table_loads or resolved in self.reduction_loads:
+            # (An index table or a scalar recipe's vector: no tile.)
+            result = False
+        elif isinstance(resolved.meta.get("val"), (int, torch.SymInt)):
+            # A size (``qt.shape[0]`` as the extent of an ``hl.arange``)
+            # reads no element of the tile it is the size of.
+            result = False
         elif _is_call(resolved, memory_ops.load):
             result = False
             if _tile_index_position(resolved) is None:
@@ -7061,6 +8461,10 @@ class _Matcher:
             return
         if node.op != "call_function":
             raise _NotMine
+        if node in self.scalar_reductions:
+            # (A uniform scalar the CTA computes once at entry.)
+            self.uniform_value(node)
+            return
         if isinstance(node.meta.get("val"), torch.SymInt):
             expr, loops = self.uniform_expr(node, root_coordinates=True)
             if loops and vecs is None:
@@ -7154,6 +8558,14 @@ class _Matcher:
         ):
             self.aux_dag(cast("Node", node.args[0]), aux, seen, vecs)
             return
+        repeat = self.repeat_source(node)
+        if repeat is not None:
+            # ``x.repeat_interleave(G)``: element ``r`` is ``x[r // G]`` (the
+            # query position of each row of a folded tile).
+            self.shape_axes(node)
+            self.repeats[node] = repeat
+            self.aux_dag(repeat[0], aux, seen, vecs)
+            return
         if _is_call(node, view_ops.subscript):
             index = node.args[1] if len(node.args) > 1 else None
             if not isinstance(index, (list, tuple)) or any(
@@ -7187,7 +8599,12 @@ class _Matcher:
         raise _NotMine
 
     def trace_source(
-        self, node: Node, vecs: list[Node] | None = None
+        self,
+        node: Node,
+        vecs: list[Node] | None = None,
+        _branch_memo: dict[Node, tuple[Node, bool, tuple[object, ...]]] | None = None,
+        *,
+        allow_multi_branch: bool = False,
     ) -> tuple[Node, bool, list[Access], tuple[object, ...], bool]:
         """Follow the single 2-D source path under ``node``.
 
@@ -7249,12 +8666,65 @@ class _Matcher:
                 raise _NotMine
             pointwise = True
             inputs = _node_inputs(current)
-            # One source, however often the op reads it (``c * c``).
+            # One source, however often the op reads it (``c * c``), or a
+            # multi-branch pointwise DAG whose branches all resolve to the same
+            # single source leaf with identical transpose parity (e.g.
+            # ``silu(x) = x / (1 + exp(-x))``).
             sources = list(
                 dict.fromkeys(inp for inp in inputs if self.has_source(inp, memo))
             )
-            if len(sources) != 1:
+            if not sources:
                 raise _NotMine
+            if len(sources) > 1:
+                if not allow_multi_branch:
+                    raise _NotMine
+                if _branch_memo is None:
+                    _branch_memo = {}
+                for inp in inputs:
+                    if inp not in sources:
+                        self.aux_dag(inp, aux, seen, vecs)
+                branch_results: list[tuple[Node, bool, tuple[object, ...]]] = []
+                for src_inp in sources:
+                    if src_inp in _branch_memo:
+                        branch_results.append(_branch_memo[src_inp])
+                        continue
+                    b_leaf, b_swap, b_aux, b_chain, _b_pw = self.trace_source(
+                        src_inp, vecs, _branch_memo, allow_multi_branch=True
+                    )
+                    for a_acc in b_aux:
+                        if a_acc.node not in seen:
+                            seen.add(a_acc.node)
+                            aux.append(a_acc)
+                    res_tuple = (b_leaf, b_swap, b_chain)
+                    _branch_memo[src_inp] = res_tuple
+                    branch_results.append(res_tuple)
+                leaf0, swap0, _ = branch_results[0]
+                if any(
+                    bl is not leaf0 or bs != swap0 for bl, bs, _ in branch_results[1:]
+                ):
+                    raise _NotMine
+                branch_key_map = {
+                    src_inp: b_chain
+                    for src_inp, (_, _, b_chain) in zip(
+                        sources, branch_results, strict=True
+                    )
+                }
+                chain.append(
+                    (
+                        ("dag", current.target),
+                        tuple(
+                            ("branch", branch_key_map[arg])
+                            if isinstance(arg, torch.fx.Node) and arg in branch_key_map
+                            else _chain_arg(arg, current)
+                            for arg in current.args
+                        ),
+                        tuple(sorted((k, repr(v)) for k, v in current.kwargs.items())),
+                        tuple(inp for inp in inputs if inp not in branch_key_map),
+                    )
+                )
+                if swap0:
+                    chain.append(("permute",))
+                return leaf0, swap != swap0, aux, _chain_key(chain), True
             for inp in inputs:
                 if inp is not sources[0]:
                     self.aux_dag(inp, aux, seen, vecs)
@@ -7308,14 +8778,22 @@ class _Matcher:
         expected = (m_or_n, k) if role == "a" else (k, m_or_n)
         if operand_dims != expected:
             raise _NotMine
-        source, swap, aux, chain, pointwise = self.trace_source(value)
+        source, swap, aux, chain, pointwise = self.trace_source(
+            value, allow_multi_branch=True
+        )
         if self.is_frag_leaf(source):
             source_dims = self.slot_dims(source)
             swap = self.register_swap(source, swap)
             frame = self.region_of.get(source, -1)
         else:
-            source_dims = self.tile_dims(source)
-            frame = self.innermost_loop(self.access(source).loops)
+            loaded = self.access(source)
+            # (A row-mapped load's value still has the dims its view folds.)
+            source_dims = (
+                loaded.tile_dims
+                if loaded.row_map is not None
+                else self.tile_dims(source)
+            )
+            frame = self.innermost_loop(loaded.loops)
         if len(source_dims) != 2:
             raise _NotMine
         # The operand tile is written once per execution of its frame (the
@@ -7796,12 +9274,48 @@ class _Matcher:
             program = self._match()
         except _NotMine:
             return None
-        if self.unkeyed_strides and any(axis.dynamic for axis in self.axis_list):
-            # A runtime extent keys no exact input metadata (the DAG
-            # heuristic's ``seed_specialization_facts``): a stride the program
-            # bakes in must be one every call has (``known_stride``).
-            return None
-        return program
+        return program if self.key_baked_metadata() else None
+
+    def key_baked_metadata(self) -> bool:
+        """Key the binding by the input strides and sizes the matched
+        program bakes in that no binding fact covers; False when one of them
+        cannot be keyed (the program is then not mine).
+
+        A runtime extent keys no exact input metadata (the DAG heuristic's
+        ``seed_specialization_facts``): a stride the program bakes in must
+        be one every call has (``known_stride``).  An input's stride becomes
+        one by specializing it, as ``hl.specialize(x.stride(d))`` in the
+        kernel would: the binding is then keyed by it and a call with
+        another layout binds anew.  A size the program bakes in, likewise."""
+        from torch._dynamo.source import TensorProperty
+        from torch._dynamo.source import TensorPropertySource
+
+        if (self.hinted_metadata or self.unkeyed_sizes) and not self.mapped_rows:
+            # (Only the programs with row-mapped accesses bake in a runtime
+            # size or a stride over one so far.)
+            return False
+        if not (self.unkeyed_strides or self.unkeyed_sizes) or not any(
+            axis.dynamic for axis in self.axis_list
+        ):
+            return True
+        if not self.mapped_rows:
+            # (Likewise keyed by their strides: any other program keeps to
+            # the strides every call has.)
+            return False
+        sources = []
+        for fake, dim in self.unkeyed_strides.values():
+            source = self.env.tensor_input_source(fake)
+            if source is None or self.env.tensor_has_runtime_layout(fake):
+                return False
+            sources.append(TensorPropertySource(source, TensorProperty.STRIDE, dim))
+        if any(
+            not self.env.shape_env.var_to_sources.get(symbol)
+            for symbol in self.unkeyed_sizes
+        ):
+            return False
+        self.env.specialized_strides.update(sources)
+        self.env.specialized_vars.update(self.unkeyed_sizes)
+        return True
 
     def _number(self, graph: GraphInfo, counter: itertools.count[int]) -> None:
         """Program order of every node: a loop body is numbered at its
@@ -7814,12 +9328,18 @@ class _Matcher:
                 body = self.graph_by_id.get(cast("int", node.args[0]))
                 if body is not None:
                     self._number(body, counter)
+            elif _is_call(node, _tracing_ops._if) and len(node.args) > 1:
+                body = self.guard_graphs.get(cast("int", node.args[1]))
+                if body is not None:
+                    self._number(body, counter)
 
     def _match(self) -> MmaDagProgram:
         from ...language import _tracing_ops
         from ...language import memory_ops
+        from ..device_ir import ElseGraphInfo
         from ..device_ir import ForLoopGraphInfo
         from ..device_ir import HelperFunctionGraphInfo
+        from ..device_ir import IfGraphInfo
         from ..device_ir import ReductionLoopGraphInfo
         from ..device_ir import RootGraphInfo
         from ..host_function import HostFunction
@@ -7838,19 +9358,33 @@ class _Matcher:
         helpers = [
             graph for graph in graphs if isinstance(graph, HelperFunctionGraphInfo)
         ]
+        # A root ``if`` around the whole body and its empty ``else``
+        # (``_guard`` checks the shape).
+        guards = [graph for graph in graphs if isinstance(graph, IfGraphInfo)]
+        elses = [graph for graph in graphs if isinstance(graph, ElseGraphInfo)]
         # One root graph and its device loops (none at all is the loop-less
         # shape: one GEMM over staged tiles with a fused epilogue, lowered
         # as a root region of dots, derived values, reductions and stores).
-        if len(roots) != 1 or len(graphs) != 1 + len(loops) + len(helpers):
+        if (
+            len(roots) != 1
+            or len(guards) > 1
+            or len(elses) != len(guards)
+            or len(graphs) != 1 + len(loops) + len(helpers) + len(guards) + len(elses)
+        ):
             raise _NotMine
         root = roots[0]
         self.graph_by_id = {graph.graph_id: graph for graph in loops}
         self.helpers = {graph.graph_id: graph for graph in helpers}
+        self.guard_graphs = {graph.graph_id: graph for graph in guards}
+        self.else_graphs = {graph.graph_id: graph for graph in elses}
         self._number(root, itertools.count())
         if len(self.order) != sum(
-            len(graph.graph.nodes) for graph in graphs if graph not in helpers
+            len(graph.graph.nodes)
+            for graph in graphs
+            if graph not in helpers and graph not in elses
         ):
-            # A loop graph no ``_for_loop`` call reaches.
+            # A loop graph no ``_for_loop`` call reaches (or an ``if`` no
+            # root ``_if`` call does).
             raise _NotMine
         # The tunable eviction slots of the loads, numbered in program order
         # as the ordinary lowering numbers its load sites.  (The predicate's
@@ -7880,10 +9414,14 @@ class _Matcher:
             raise _NotMine
         for graph in graphs:
             for node in graph.graph.nodes:
-                if _is_dot(node) and (
-                    analyze_cute_mma_node(node, graphs=graphs) is not None
-                ):
-                    raise _NotMine
+                if _is_dot(node):
+                    cand = analyze_cute_mma_node(node, graphs=graphs)
+                    if (
+                        cand is not None
+                        and cand.operands.prologue is None
+                        and cand.side_k_reduction is None
+                    ):
+                        raise _NotMine
         if len(device_ir.grid_block_ids) != 1:
             raise _NotMine
         self.root_block_ids = tuple(
@@ -7925,6 +9463,19 @@ class _Matcher:
                     # ``hl.tile(n, block_size=C)`` with a specialized ``C``:
                     # a tile loop whose block size is the kernel's.
                     self.fixed_sizes[block_id] = fixed
+                if self.env.block_sizes[block_id].size is None:
+                    # A tile loop over a runtime range (tensor bounds): no
+                    # axis; ``_loop`` checks that it is uniform and
+                    # ``_ordinary_access`` that no access indexes its tile.
+                    if len(graph.block_ids) != 1:
+                        raise _NotMine
+                    self.grid_blocks[block_id] = index
+                    self.step_blocks[block_id] = (
+                        sympy.Integer(self.fixed_sizes.pop(block_id))
+                        if block_id in self.fixed_sizes
+                        else self.env.block_sizes[block_id].symbol()
+                    )
+                    continue
                 self.loop_blocks[block_id] = index
                 self.axis_of_block(block_id, AXIS_LOOP, loop=index)
 
@@ -7968,7 +9519,15 @@ class _Matcher:
                 self.axis_of_block(block_id, AXIS_ROOT)
             else:
                 if isinstance(source, FixedBlockSizeSource) and source.value != 1:
-                    raise _NotMine
+                    # A root tile of a fixed size that tiles no dot: a group
+                    # of leading coordinates (the query heads of one KV
+                    # head) whose accesses fold it into a row axis
+                    # (``RowMap``).  Whole groups only.
+                    fixed = self.static_int(source.value)
+                    extent = self.static_int(self.env.block_sizes[block_id].size)
+                    if fixed is None or extent is None or fixed < 1 or extent % fixed:
+                        raise _NotMine
+                    self.fixed_sizes[block_id] = fixed
                 self.axis_of_block(block_id, AXIS_LEAD)
 
         # -- the root region (loops recursively) in program order.
@@ -8060,6 +9619,9 @@ class _Matcher:
             index_values={
                 symbol: node for node, (symbol, _loops) in self.index_values.items()
             },
+            index_value_loops={
+                node: loops for node, (_symbol, loops) in self.index_values.items()
+            },
             index_exprs=dict(self.index_exprs),
             aux_positions={
                 node: tuple(sorted(positions))
@@ -8075,6 +9637,10 @@ class _Matcher:
                 for step in body
                 if isinstance(step, (Dot, Store))
             ),
+            guard=self.guard,
+            scalar_reductions=dict(self.scalar_reductions),
+            reduction_loads=dict(self.reduction_loads),
+            repeats=dict(self.repeats),
         )
         for d in program.dots:
             if d.a.dtype != d.b.dtype:
@@ -8088,6 +9654,23 @@ class _Matcher:
         if any(
             not _is_call(access.node, memory_ops.store) and _storage(access) in stored
             for access in program.accesses
+        ) or any(
+            StorageWeakRef(fake.untyped_storage()) in stored
+            for fake, _name in program.side_tensors
+        ):
+            raise _NotMine
+        # A leading group wider than one coordinate (the query heads of one
+        # KV head) reaches a tile only folded into its rows (``RowMap``): an
+        # access taking it as a leading dim would read the group's first
+        # coordinate for every one of them (a batch of matrices tiled two
+        # at a time).
+        wide = {
+            axis.index
+            for axis in program.axes
+            if axis.kind == AXIS_LEAD and self.fixed_sizes.get(axis.block_id, 1) != 1
+        }
+        if any(
+            axis.index in wide for access in program.accesses for axis in access.dims
         ):
             raise _NotMine
         if not padded_rows_zero_filled(program):
@@ -8108,8 +9691,21 @@ class _Matcher:
         self.node_regions.update((node, loop) for node in graph.graph.nodes)
         loaded: dict[tuple[object, ...], Node] = {}
         for node in graph.graph.nodes:
+            if _is_call(node, torch.ops.aten.sum.default):
+                # A scalar reduction's recipe claims its one-dim loads.
+                with contextlib.suppress(_NotMine):
+                    self.scalar_reduction(node)
+        undecoded: list[Node] = []
+        for node in graph.graph.nodes:
+            if node in self.reduction_loads:
+                continue
             if _is_call(node, memory_ops.load) and _tile_index_position(node) is None:
-                access = self.access(node)
+                try:
+                    access = self.access(node)
+                except _NotMine:
+                    # (Unless a row map claims it as its index table.)
+                    undecoded.append(node)
+                    continue
                 signature = _tile_signature(access)
                 if signature is None:
                     continue
@@ -8119,8 +9715,20 @@ class _Matcher:
                     # reads dL straight and transposed): one tile, every
                     # consumer reads the first load.
                     self.aliases[node] = first
+            elif _is_call(node, memory_ops.store):
+                # (A row-mapped store claims the values that split its
+                # fragment's rows.)
+                with contextlib.suppress(_NotMine):
+                    self.access(node)
+        if not all(node in self.table_loads for node in undecoded):
+            raise _NotMine
         for node in graph.graph.nodes:
             step: Step
+            if node in self.split_values:
+                continue
+            if _is_call(node, _tracing_ops._if):
+                steps.extend(self._guard(node, graph, loop, steps))
+                continue
             if _is_call(node, _tracing_ops._for_loop):
                 step = self._loop(node, loop)
             elif _is_dot(node):
@@ -8142,7 +9750,7 @@ class _Matcher:
                 self.scans.append(step)
             elif (
                 _is_pointwise(node)
-                and len(self.tile_dims(node)) == 2
+                and self.tile_rank(node) == 2
                 and (
                     len(self.sources(node)) > 1
                     or (
@@ -8177,7 +9785,8 @@ class _Matcher:
                 self.derived.append(step)
             elif (
                 _is_pointwise(node)
-                and len(self.tile_dims(node)) <= 1
+                and (self.tile_rank(node) or 0) <= 1
+                and self.tile_rank(node) is not None
                 and self.vec_sources(node)
                 and isinstance(node.meta.get("val"), torch.Tensor)
                 and node.meta["val"].dtype == torch.float32
@@ -8190,6 +9799,66 @@ class _Matcher:
         self._check_closure(graph, steps)
         return tuple(steps)
 
+    def _guard(
+        self, node: Node, graph: GraphInfo, loop: int, before: Sequence[Step]
+    ) -> tuple[Step, ...]:
+        """The root ``if`` that holds the whole body: the last call of the
+        root graph, ahead of which the root computes uniform scalars only
+        (no step), with an empty ``else`` and no value read after it.  The
+        guarded graph's steps are the root region's; its placeholders alias
+        the root's values."""
+        from ..device_ir import RootGraphInfo
+
+        if (
+            loop != -1
+            or not isinstance(graph, RootGraphInfo)
+            or before
+            or self.guard_call is not None
+            or node.users
+            or len(node.args) != 5
+        ):
+            raise _NotMine
+        test, if_id, else_id, if_args, else_args = node.args
+        body = self.guard_graphs.get(cast("int", if_id))
+        other = self.else_graphs.get(cast("int", else_id))
+        if (
+            body is None
+            or other is None
+            or not isinstance(test, torch.fx.Node)
+            or not isinstance(if_args, (list, tuple))
+            or else_args not in ([], ())
+        ):
+            raise _NotMine
+        # Nothing follows the ``if`` in the root, and the ``else`` is empty.
+        following = list(graph.graph.nodes)
+        following = following[following.index(node) + 1 :]
+        if any(later.op != "output" for later in following):
+            raise _NotMine
+        if any(
+            other_node.op != "output" or other_node.args not in (([],), ((),))
+            for other_node in other.graph.nodes
+        ):
+            raise _NotMine
+        val = test.meta.get("val")
+        if (
+            not isinstance(val, torch.Tensor)
+            or val.ndim != 0
+            or val.dtype != torch.bool
+        ):
+            raise _NotMine
+        self.uniform_value(test)
+        placeholders = list(body.graph.find_nodes(op="placeholder"))
+        if len(placeholders) != len(if_args) or not all(
+            isinstance(arg, torch.fx.Node) for arg in if_args
+        ):
+            raise _NotMine
+        for placeholder, arg in zip(placeholders, if_args, strict=True):
+            self.aliases[placeholder] = cast("Node", arg)
+        self.guard_call = node
+        self.guard = test
+        self.guarded.update(body.graph.nodes)
+        return self._region(body, -1)
+
     def _check_closure(self, graph: GraphInfo, steps: Sequence[Step]) -> None:
         """Every call in ``graph`` feeds a step (a loop's arguments and
         outputs included); the ``getitem`` / ``_phi`` nodes of its loops
@@ -8197,6 +9866,11 @@ class _Matcher:
         from ...language import _tracing_ops
 
         anchors: list[Node] = []
+        if self.guard_call is not None and self.guard_call.graph is graph.graph:
+            # The root of a guarded program computes what the guard and the
+            # guarded body read.
+            anchors.append(self.guard_call)
+            steps = ()
         for step in steps:
             if isinstance(step, Loop):
                 anchors.append(step.node)
@@ -8278,6 +9952,10 @@ class _Matcher:
                         raise _NotMine
                 if self.grid_blocks.get(block_id) != index:
                     raise _NotMine
+                if block_id in self.step_blocks:
+                    self.step_begins[index] = self.uniform_expr(lo)
+                    self.step_ends[index] = self.uniform_expr(hi)
+                    self.step_end_nodes[index] = hi
             else:
                 # A tile loop walks its axis' whole extent in block steps.
                 if self.loop_blocks.get(block_id) != index:
@@ -8486,6 +10164,15 @@ class _Matcher:
             steps=steps,
             innermost=not children,
             tile_end=tile_end,
+            step=next(
+                (
+                    self.step_blocks[block_id]
+                    for block_id in block_ids
+                    if block_id in self.step_blocks
+                ),
+                None,
+            ),
+            whole_trips=self.whole_ranges.get(index, False),
         )
         self.loops[index] = loop
         return loop
@@ -9189,10 +10876,17 @@ class _Matcher:
         region = "loop" if loop >= 0 else "epilogue"
         access = self.access(node)
         value = node.args[2]
+        if access.row_map is not None:
+            # The fp32 fragment value under the view that splits its rows
+            # and the rounding to the stored dtype, which the store's pack
+            # performs.
+            value = self.split_view_source(value, access.dtype)
         if not isinstance(value, torch.fx.Node):
             raise _NotMine
         value_fake = value.meta.get("val")
-        if not isinstance(value_fake, torch.Tensor) or value_fake.dtype != access.dtype:
+        if not isinstance(value_fake, torch.Tensor) or (
+            value_fake.dtype != access.dtype and access.row_map is None
+        ):
             raise _NotMine
         if len(access.tile_dims) <= 1:
             # A vector / scalar store: a vector value along the stored axis
@@ -9273,6 +10967,42 @@ def padded_row_axes(program: MmaDagProgram) -> frozenset[int]:
     )
 
 
+def padded_fragment_rows(program: MmaDagProgram) -> frozenset[int]:
+    """The padded rows (``padded_row_axes``) that fragments may run along:
+    a row axis the config sizes below the MMA atom
+    (``num_queries_per_kv * q_block`` at a ``q_block`` of one: four rows of
+    a sixteen-row fragment), used as the rows of fragments and row vectors
+    and nothing else.  The rows past the extent are then rows of their own:
+    their operand rows are zero-filled, their side loads predicated and
+    their stores dropped (``MmaDagPlan.ragged``, as for the rows a ragged
+    root tile overshoots), and whatever they compute meets no other row --
+    no dot contracts over the axis, no reduction runs along it and no
+    fragment has it as its columns."""
+    padded = {
+        axis.index
+        for axis in program.axes
+        if axis.index in padded_row_axes(program) and axis.configured is not None
+    }
+    padded.difference_update(dot.k.index for dot in program.dots)
+    padded.difference_update(cols.index for _rows, cols in program.slots)
+    for reduce in program.reduces:
+        slot = program.vec_slots[reduce.slot]
+        if slot.axis is None or reduce.orient != "rows":
+            # (A reduction to a scalar, or down the columns, sums the rows.)
+            if reduce.frag is not None:
+                rows, _cols = program.slots[
+                    program.frag_slots[program.resolve(reduce.frag)]
+                ]
+                padded.discard(rows.index)
+    for scan in program.scans:
+        rows, _cols = program.slots[program.frag_slots[program.resolve(scan.frag)]]
+        padded.discard(rows.index)
+    for slot in program.vec_slots:
+        if slot.axis is not None and slot.orient != "rows":
+            padded.discard(slot.axis.index)
+    return frozenset(padded)
+
+
 def padded_rows_zero_filled(program: MmaDagProgram) -> bool:
     """Whether every padded row of ``program`` (``padded_row_axes``) only
     contracts dots over tiles loaded from memory, which the staging
@@ -9300,7 +11030,7 @@ def padded_rows_zero_filled(program: MmaDagProgram) -> bool:
     would make it the columns of the output), and no other access reads it
     (a store, a side load, a window at a runtime offset, a folded index
     map): such programs stay with the other lowerings."""
-    padded = padded_row_axes(program)
+    padded = padded_row_axes(program) - padded_fragment_rows(program)
     if not padded:
         return True
     for rows, cols in program.slots:
@@ -9338,6 +11068,15 @@ def padded_rows_zero_filled(program: MmaDagProgram) -> bool:
     return True
 
 
+def _smallest_block_size(block_id: int) -> int | None:
+    """The smallest size a config may give tile block ``block_id`` (None for
+    a block the config does not size)."""
+    spec = CompileEnvironment.current().config_spec.block_sizes
+    if block_id not in spec.valid_block_ids():
+        return None
+    return spec.block_id_lookup(block_id).min_size
+
+
 def match_mma_dag(
     graphs: Sequence[GraphInfo],
     *,
@@ -9349,7 +11088,13 @@ def match_mma_dag(
     autotuner heuristic enters them; pre-codegen already runs inside them).
     Heuristics omit the resolver; plan-time matching uses configured extents.
     """
-    program = _Matcher(graphs, resolve_block_size).match()
+    matcher = _Matcher(graphs, resolve_block_size)
+    program = matcher.match()
+    if program is None and resolve_block_size is None and matcher.unresolved_sizes:
+        # A fragment dim is a multiple of a block size the config sets
+        # (``Axis.configured``): match at each block's smallest size, as a
+        # config may choose.  The facts size such an axis per config.
+        program = _Matcher(graphs, _smallest_block_size).match()
     if program is not None and not mma_dag_int_carries_ok(program):
         return None
     if program is not None and any(
@@ -9815,7 +11560,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
     tails = tail_root_axes(program)
     grid_blocks = 1
     for axis in program.lead_axes:
-        grid_blocks *= axis.extent
+        grid_blocks *= axis.extent // (axis.size or 1)
     tiles: list[TileFacts] = []
     seen: set[tuple[object, ...]] = set()
     # Exchange-tile keys numbered as ``mma_dag_frag_edges`` numbers them.
@@ -9925,6 +11670,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 min_blocks.get(a.index, 1),
                 tails.get(a.index, 0),
                 a.dynamic,
+                a.configured,
             )
             for a in program.axes
         ),
@@ -10053,6 +11799,23 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
             for operand in (dot.a, dot.b)
             for entry in cast("tuple[object, ...]", operand.chain_key[1])
         ),
+        owner_only=any(access.row_map is not None for access in program.accesses),
+        folded_stores=any(store.access.row_map is not None for store in program.stores),
+        configured_ranges=tuple(
+            (
+                block_id,
+                env.config_spec.block_sizes.block_id_lookup(block_id).min_size,
+                env.config_spec.block_sizes.block_id_lookup(block_id).max_size,
+            )
+            for block_id in sorted(
+                {
+                    axis.configured[0]
+                    for axis in program.axes
+                    if axis.configured is not None
+                }
+            )
+            if block_id in env.config_spec.block_sizes.valid_block_ids()
+        ),
     )
 
 
@@ -10180,6 +11943,8 @@ def staged_store_reason(env: CompileEnvironment, store: Store, bn: int) -> str |
     if store.region != "loop" or store.source != "carry_in" or store.swap:
         return "only loop-entry snapshots are staged"
     access = store.access
+    if access.row_map is not None:
+        return "a folded store is written by the lanes holding its rows"
     es = access.dtype.itemsize
     if access.tile_dim_strides[1] != 1 or (bn * es) % 16:
         return "the stored rows must be contiguous whole packets"
@@ -10485,8 +12250,11 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
     for axis in program.axes:
         if axis.kind in (AXIS_ROOT, AXIS_LOOP, AXIS_LEAD):
             sizes_by_block[axis.block_id] = df.resolved_block_size(axis.block_id)
+        elif axis.configured is not None:
+            source = axis.configured[0]
+            sizes_by_block[source] = df.resolved_block_size(source)
     for axis in program.lead_axes:
-        if sizes_by_block[axis.block_id] != 1:
+        if sizes_by_block[axis.block_id] != (axis.size or 1):
             raise _decline("leading root tiles must have block size 1")
     warps = get(MMA_DAG_WARPS_KEY, MMA_DAG_DEFAULT_WARPS)
     stages = get(MMA_DAG_STAGES_KEY, MMA_DAG_DEFAULT_STAGES)
@@ -10506,6 +12274,15 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
     if epilogue not in MMA_DAG_EPILOGUE_CHOICES:
         raise _decline(
             f"{MMA_DAG_EPILOGUE_KEY} {epilogue!r} must be one of {MMA_DAG_EPILOGUE_CHOICES}"
+        )
+    chain_groups = cast("int", get(MMA_DAG_CHAIN_GROUPS_KEY, 1))
+    if (
+        type(chain_groups) is not int
+        or chain_groups not in MMA_DAG_CHAIN_GROUPS_CHOICES
+    ):
+        raise _decline(
+            f"{MMA_DAG_CHAIN_GROUPS_KEY} {chain_groups!r} must be one of "
+            f"{MMA_DAG_CHAIN_GROUPS_CHOICES}"
         )
     lookahead = get(MMA_DAG_LOOKAHEAD_KEY, MMA_DAG_LOOKAHEAD_OFF)
     if lookahead not in MMA_DAG_LOOKAHEAD_CHOICES:
@@ -10546,6 +12323,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         aux=cast("str", aux_mode),
         persistent=persistent > 0,
         pass_warps=cast("str", pass_warps),
+        chain_groups=chain_groups,
     )
     if reason is not None:
         raise _decline(reason)
@@ -10650,6 +12428,31 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         if schedule is None:
             raise _decline("the selected plan cannot run the attention schedule")
         return dataclasses.replace(selected, attention=schedule)
+    if mode == MMA_DAG_TCGEN05 and epilogue == MMA_DAG_EPILOGUE_CHAIN:
+        from .cute_mma_dag_tcgen05_vertical import plan_tcgen05_vertical_chain
+
+        if persistent:
+            raise _decline(
+                f"{MMA_DAG_EPILOGUE_KEY}={MMA_DAG_EPILOGUE_CHAIN!r} manages its "
+                f"own persistent loop (set {MMA_DAG_PERSISTENT_KEY}=0)"
+            )
+        vc_plan = plan_tcgen05_vertical_chain(
+            program, facts, sizes, stages, n_groups=chain_groups
+        )
+        return MmaDagPlan(
+            program=program,
+            sizes=sizes,
+            warps=warps,
+            stages=stages,
+            routes={},
+            staged_stores=(vc_plan.store,),
+            exchange_mode=cast("str", exchange_mode),
+            compute=MMA_DAG_TCGEN05,
+            epilogue=MMA_DAG_EPILOGUE_CHAIN,
+            vertical_chain=vc_plan,
+            chain_groups=chain_groups,
+            blocks=blocks,
+        )
     layouts, routes = solve_mma_dag_layouts(program, facts, sizes, warps)
     bound_masks = mma_dag_bound_masks(program, sizes)
     if mma_dag_vec_violations(facts, sizes, layouts, warps):
@@ -10715,6 +12518,27 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
                 route = ROUTE_INPLACE
             else:
                 route = ROUTE_DIRECT
+            row_map = operand.load.row_map
+            if row_map is not None and route == ROUTE_SYNC:
+                # The lane loads of the synchronous pass address a row by
+                # one stride, which a folded tile has not.
+                raise _decline(
+                    "a folded operand tile is staged by packets or boxes: "
+                    f"{async_route_reason(env, operand, source_cols)}"
+                )
+            if (
+                row_map is not None
+                and row_map.limits
+                and mode == MMA_DAG_TCGEN05
+                and route != ROUTE_DIRECT
+            ):
+                # The tensor-memory passes rewrite the landed box whole: the
+                # rows a limit drops would reach the pointwise recipe (the
+                # limit pass zeroes them on the direct route only).
+                raise _decline(
+                    "a tensor-memory pass over a folded tile does not apply "
+                    "its row limit"
+                )
             routes[(dot.node, operand.role)] = route
     staged = tuple(
         store
@@ -11111,6 +12935,8 @@ __all__ = [
     "MMA_DAG_AUX_MAX_BYTES",
     "MMA_DAG_AUX_REGISTER",
     "MMA_DAG_AUX_RING",
+    "MMA_DAG_CHAIN_GROUPS_CHOICES",
+    "MMA_DAG_CHAIN_GROUPS_KEY",
     "MMA_DAG_CLUSTER_CHOICES",
     "MMA_DAG_CLUSTER_KEY",
     "MMA_DAG_CLUSTER_MAX",
@@ -11120,6 +12946,7 @@ __all__ = [
     "MMA_DAG_DERIVED_EXCHANGE",
     "MMA_DAG_DERIVED_KEY",
     "MMA_DAG_DERIVED_PASS",
+    "MMA_DAG_EPILOGUE_CHAIN",
     "MMA_DAG_EPILOGUE_CHOICES",
     "MMA_DAG_EPILOGUE_KEY",
     "MMA_DAG_EPILOGUE_ROW",

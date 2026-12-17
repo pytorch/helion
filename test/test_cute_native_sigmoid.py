@@ -16,6 +16,7 @@ import torch
 import helion
 from helion._compiler.cute import cute_epilogue
 from helion._compiler.cute import target_facts
+from helion._compiler.cute.tcgen05.pointwise_epilogue import silu_div_step_template
 from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
 
@@ -232,8 +233,10 @@ def test_native_and_pointwise_sigmoid_share_the_same_math(
     assert "tcgen05_acc_loaded" in native_source
     assert "tcgen05_chain_step" in native_source
     assert "1.0 /" not in native_source
-    cast = "cutlass.Float16" if dtype is torch.float16 else "cutlass.BFloat16"
-    assert f".to({cast}).to(cutlass.Float32)" in native_source
+    if dtype is torch.bfloat16:
+        assert "_cute_bf16_roundtrip_f32x2(" in native_source
+    else:
+        assert ".to(cutlass.Float16).to(cutlass.Float32)" in native_source
 
 
 def _fragment_sigmoid(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -418,6 +421,7 @@ def test_sigmoid_keeps_rounding_before_the_next_operation(
     values = torch.linspace(-4.125, 4.125, 64).reshape(4, 16)
     namespace = {
         "values": values,
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
         "cute": SimpleNamespace(math=SimpleNamespace(exp2=exp2, rcp=reciprocal)),
         "cutlass": SimpleNamespace(
             Float16=torch.float16, BFloat16=torch.bfloat16, Float32=torch.float32
@@ -448,10 +452,13 @@ def test_explicit_division_keeps_its_arithmetic_form() -> None:
     # SiLU's division templates route through the packed f32x2 helper: the
     # default form matches ``div.full.f32`` and ``cute_exact_division`` passes
     # ``exact_div=True`` (``div.rn.f32``).
-    assert cute_epilogue._SILU_DIVISION_TEMPLATE == "_cute_silu_exact_f32x2({inner})"
     assert (
-        cute_epilogue._SILU_EXACT_DIVISION_TEMPLATE
-        == "_cute_silu_exact_f32x2({inner}, exact_div=True)"
+        silu_div_step_template(fast_math=False, exact_division=False)
+        == "_cute_silu_exact_f32x2({x})"
+    )
+    assert (
+        silu_div_step_template(fast_math=False, exact_division=True)
+        == "_cute_silu_exact_f32x2({x}, exact_div=True)"
     )
 
 

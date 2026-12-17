@@ -29,12 +29,11 @@ from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import torch
-
     from ....autotuner.config_spec import BlockSizeSpec
     from ....autotuner.config_spec import ConfigSpec
     from ....runtime.config import PidTypeLiteral
     from ....runtime.settings import SplitKReduction
+    from ..cache_hint_forms import GroupedTmaPolicySlot
     from ..dense_gemm import DenseGemmFacts
     from ..epilogue_fanout import PairedFanoutPlan
     from ..fragment_epilogue import Tcgen05EpilogueDecline
@@ -46,6 +45,8 @@ if TYPE_CHECKING:
     from ..tcgen05_constants import Tcgen05RowvecAuxFacts
     from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 
+
+import torch
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
 from .knobs import CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS
@@ -123,6 +124,17 @@ class CuteTcgen05Config:
         # the root quantizes its gate again (``block_scaled_window_program``),
         # a dense result with one plane of codes; else zero.
         self.gate_window: int = 0
+        # Set by ``expose_scaled_dot`` (2-D whole-K ``hl.dot_scaled``) or by
+        # ``expose_scaled_contractions`` (2-D explicit scaled sum on paired-tile
+        # shapes): opens 2-D direct consumer knobs (two-stage overlapped
+        # accumulators, TMA output, L2 M-group swizzle, deeper direct stages).
+        self.direct_2d_scaled_offered: bool = False
+        # Set by ``expose_scaled_dot`` for a 2-D whole-K ``hl.dot_scaled``:
+        # ``"nvfp4"``, ``"mxfp4"``, or ``"mxfp8"``; None otherwise.
+        self.direct_2d_dot_format: str | None = None
+        # Set when a 2-D block-scaled kernel computes two contractions sharing
+        # one ``(A, scale_a)`` operand (dual-B shared-A pipeline).
+        self.direct_2d_dual_b: bool = False
         # ``register_search_surface`` has planned the search: from then on
         # ``search_enabled`` and ``matmul_block_ids`` name the GEMM it took,
         # and a batched fp32 dot it did not take gets no operand analysis
@@ -210,13 +222,24 @@ class CuteTcgen05Config:
         # them as one persistent launch (``merged_roots``).
         self.region_merge_search_enabled: bool = False
         # Proved ``(producer_region, consumer_region, dep_part)`` edges for an
-        # all-GEMM ``hl.barrier()`` chain (empty for independent roots).
+        # all-GEMM ``hl.barrier()`` chain (empty for independent roots):
+        # consumer ``s`` waits for producer ``d`` before K-part ``dep_part``
+        # (``0`` for non-K-parts or part 0; ``p > 0`` when parts ``0..p-1`` do
+        # not alias any tensor written by ``d``).
         self.region_phase_deps: tuple[tuple[int, int, int], ...] = ()
         # The batch of each GEMM launch of a materialized chain (1 for a
         # matrix, 0 when it is not static), beside
         # ``materialized_matmul_shapes``.
         self.materialized_matmul_batches: tuple[int, ...] = ()
         self.materialized_matmul_has_leading_passthrough: tuple[bool, ...] = ()
+        # Sequential K-parts facts per GEMM launch of a materialized/ordered
+        # chain (``tcgen05/k_parts.py``): part count (>1 for a K-parts root),
+        # per-part K extents (for exact per-part K-block costing in ``seeds``),
+        # and summed total K extent (for longest-K-first ordering in
+        # ``merged_roots`` and ``seeds``).
+        self.materialized_matmul_k_parts: tuple[int, ...] = ()
+        self.materialized_matmul_k_part_sizes: tuple[tuple[int, ...], ...] = ()
+        self.materialized_matmul_k_totals: tuple[int, ...] = ()
         # The planner's ceiling of each M / N block of independent GEMM roots
         # that ``enable_phase_mma_search`` let overshoot its extent for the
         # persistent region pipeline; a flat launch keeps it.
@@ -235,7 +258,11 @@ class CuteTcgen05Config:
             None,
         )
         self.matmul_input_dtype: torch.dtype | None = None
+        # True when RHS is K-major and codegen admits TMA B loading
+        # (both operands 16B TMA-aligned, or col-major A cp.async with TMA B).
+        self.matmul_rhs_k_major_tma_b: bool = False
         self.matmul_has_leading_passthrough: bool = False
+        self.matmul_rhs_is_grouped: bool = False
         # Product of the leading passthrough (batch) extents: the work-tile
         # multiplier of every (m, n) tile grid.
         self.matmul_leading_work_multiplier: int = 1
@@ -274,6 +301,39 @@ class CuteTcgen05Config:
         self.dual_b_preact_dtype_bytes: int = 0
         self.dual_b_interleaved_only: bool = False
         self.dual_b_allowed_stores: tuple[object, ...] | None = None
+        # Sequential K-loop accumulation (``tcgen05/k_parts.py``): number of
+        # sequential K-loops fused into one tcgen05 accumulator (>1 when active).
+        self.k_parts_count: int = 1
+        # Unified operand-A / operand-B pointwise & dequant prologue facts
+        # (``tcgen05/operand_prologue.py``).
+        self.prologue_active: bool = False
+        self.multi_root_kernel: bool = False
+        self.prologue_side: str | None = None
+        self.prologue_raw_mode: str = "inplace"
+        self.prologue_raw_itemsize: int = 2
+        self.prologue_is_packed_int4: bool = False
+        self.prologue_is_mn_major: bool = False
+        self.prologue_is_batched: bool = False
+        self.prologue_can_coop_n2: bool = False
+        self.prologue_fixed_k: bool = False
+        self.prologue_paired_k: bool = False
+        self.prologue_paired_half_k: int = 0
+        self.contraction_under_device_if: bool = False
+        self.prologue_min_bn: int = 8
+        self.prologue_side_2d_modes: tuple[str, ...] = ()
+        self.prologue_side_2d_itemsizes: tuple[int, ...] = ()
+        self.prologue_side_2d_sides: tuple[str, ...] = ()
+        self.prologue_has_group_vecs: bool = False
+        self.prologue_has_side_store: bool = False
+        self.prologue_primary_tma_aligned: bool = True
+        self.prologue_tma_store_available: bool = True
+        self.prologue_has_k_vecs: bool = False
+        self.a_prologue_k_vec_count: int = 0
+        # Side K-reduction facts (``tcgen05/side_k_reduction.py``).
+        self.a_side_k_reduction: bool = False
+        self.a_side_k_reduction_with_prologue: bool = False
+        self.a_side_k_reduction_term_count: int = 0
+        self.a_side_k_reduction_post_count: int = 0
         # Every analyzed store chain loads an auxiliary operand
         # (``aux_tensor.host_function_tcgen05_aux_loads_on_every_store``): the
         # proof that ``pre_acc_wait`` renders on the plain (non-fanout)
@@ -284,6 +344,7 @@ class CuteTcgen05Config:
         # model of the ``pre_acc_wait`` row stages the seeds request.
         self.rowvec_aux_facts: Tcgen05RowvecAuxFacts | None = None
         self.has_col_reduction_sink: bool = False
+        self.row_reduction_aux_rides_required: bool = False
         self.staged_epilogue: bool = False
         self.col_reduction_sink_count: int = 0
         # IR-level tile-factor widening descriptor (``tcgen05/tile_factor.py``).
@@ -350,6 +411,7 @@ class CuteTcgen05Config:
         ) = None
         self.grouped_worklist_smem_facts: Tcgen05GroupedWorklistSmemFacts | None = None
         self.grouped_device_worklist_supported: bool = False
+        self.grouped_tma_policy_sites: tuple[GroupedTmaPolicySlot | None, ...] = ()
         # False when this bind's worklist (the device's or the host's)
         # cannot have its TensorMaps: an operand fails the TensorMap proof
         # (``matmul_inputs_tma_provable``), or the worklist's store
@@ -432,6 +494,17 @@ class CuteTcgen05Config:
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
         self.grouped_d_shift_supported: bool = False
+        self.grouped_a_gather_required: bool = False
+        self.grouped_a_prologue_required: bool = False
+        self.grouped_epilogue: bool = False
+        self.grouped_epilogue_has_aux: bool = False
+        self.grouped_scatter_add: bool = False
+        self.grouped_dual_b: bool = False
+        # The single logical (M, N) carrier tile admitted for grouped worklist
+        # configs on this bind (256x128 by default; narrower only when the bind
+        # explicitly caps axis 0/1 via ``hl.register_block_size``).
+        self.grouped_carrier_bm: int = 256
+        self.grouped_carrier_bn: int = 128
         # The shift as a search proposal: compiler seeds that carry it and
         # the knob as a search coordinate (``grouped_d_shift.d_shift_searched``).
         # ``grouped_d_shift_supported`` alone admits a config that names it.
@@ -560,6 +633,7 @@ class CuteTcgen05Config:
         # floors, which ``_normalize_warp_mma_family`` clamps back to the
         # recorded tcgen05 floors for tcgen05-family configs.
         self.warp_mma_admitted: bool = False
+        self.simt_gemv_admitted: bool = False
         # The grouped row-union kernel (``static_shapes=False``) has no
         # compile-time extents: the family is admitted on the first binding's
         # (m, n, k) hints, which codegen specializes under shape guards like
@@ -574,6 +648,17 @@ class CuteTcgen05Config:
         # launches with their own dependent-launch protocol): ``cute_pdl``
         # is not searched for it.
         self.fission_bundle: bool = False
+        # Preferred ``(block_sizes_index, size)`` overrides for a hoisted 1-D
+        # row-statistics producer launch (``row_stats_fission``): 1 row/CTA and
+        # (for tiled Stage 0) a wide K reduction tile instead of the 16x16 default.
+        self.row_stats_stage_block_sizes: tuple[tuple[int, int], ...] = ()
+        # When Stage 0 collapsed into a full-row ``ReductionLoopGraphInfo``,
+        # store ``(rl_len, rl_idx, nt_len, nt_idx, threads, vw_len, vw_idx,
+        # vec, red_loop)`` so seeds size only Stage 0's exact reduction slot
+        # without clobbering other reduction loops.
+        self.row_stats_reduction_seed: (
+            tuple[int, int, int, int, int, int, int, int, int | None] | None
+        ) = None
         self.tcgen05_min_search_m: int = 64
         self.tcgen05_min_search_n: int = 8
         # A 16-bit output-edge GEMM (ragged M or N, K whole) admitted to the
@@ -604,6 +689,9 @@ class CuteTcgen05Config:
         # (``search_plan.batched_pair128_matrix``): the paired pipeline
         # searches and seeds them.
         self.batched_pair128_matrix: bool = False
+        # Ragged 16-bit batched GEMM (whole N >= 64, M edge and/or K tail > 64)
+        # admitted to the 1-CTA role-local persistent pipeline (bm=128).
+        self.batched_one_cta_ragged_persistent: bool = False
         # An unbatched plain 16-bit GEMM with N = 64 whose M ends in a partial
         # 128-row CTA pair tile (e.g. a transposed decode projection
         # 8256x64x4096 or 8200x64x4096): the paired pipeline seeds and samples
@@ -629,6 +717,19 @@ class CuteTcgen05Config:
         # The errors that refuse a tcgen05 config on such a kernel quote them.
         self.epilogue_decline: Tcgen05EpilogueDecline | None = None
         self.epilogue_plan_decline: Tcgen05EpilogueDecline | None = None
+
+    @property
+    def is_i4_tmem_compact(self) -> bool:
+        """Whether the active prologue uses the bf16 K-major packed-int4
+        compact_tma TMEM-A path."""
+        return (
+            self.prologue_raw_mode == "compact_tma"
+            and self.prologue_is_packed_int4
+            and not self.prologue_is_mn_major
+            and not self.prologue_side_2d_modes
+            and self.matmul_input_dtype is torch.bfloat16
+            and not self.prologue_has_k_vecs
+        )
 
     def note_epilogue_decline(self, decline: Tcgen05EpilogueDecline) -> None:
         """Keep the first reason the epilogue planner declined this kernel."""
@@ -687,6 +788,26 @@ class CuteTcgen05Config:
     @materialized_matmul_region_indices.setter
     def materialized_matmul_region_indices(self, value: tuple[int, ...]) -> None:
         self._materialized_matmul_region_indices = tuple(value)
+
+    def region_is_k_parts(self, region: int) -> bool:
+        """Whether materialized/ordered GEMM launch ``region`` accumulates
+        multiple sequential K-parts."""
+        return (
+            region < len(self.materialized_matmul_k_parts)
+            and self.materialized_matmul_k_parts[region] > 1
+        )
+
+    @property
+    def has_worklist_only_grouped_feature(self) -> bool:
+        """True when this bind uses a grouped worklist feature (dual-B,
+        gathered-A, pointwise A-prologue, or pointwise epilogue/scatter-add)
+        whose non-worklist lowering is absent or orders of magnitude slower."""
+        return (
+            self.grouped_a_gather_required
+            or self.grouped_a_prologue_required
+            or self.grouped_dual_b
+            or self.grouped_epilogue
+        )
 
 
 __all__ = [

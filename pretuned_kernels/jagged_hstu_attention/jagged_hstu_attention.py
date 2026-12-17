@@ -130,6 +130,8 @@ def reference_jagged_hstu_attention_bwd(
 
 
 @helion.aot_kernel(
+    # Intentional: per-sequence tiles over device-dependent offsets.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     backend="pallas",
     config=HSTU_CONFIG,
     static_shapes=True,
@@ -172,6 +174,8 @@ def jagged_hstu_attention_fwd(
 
 
 @helion.aot_kernel(
+    # Intentional: per-sequence tiles over device-dependent offsets.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     backend="pallas",
     config=HSTU_CONFIG,
     static_shapes=True,
@@ -219,6 +223,8 @@ def jagged_hstu_attention_bwd_dq(
 
 
 @helion.aot_kernel(
+    # Intentional: per-sequence tiles over device-dependent offsets.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     backend="pallas",
     config=HSTU_CONFIG,
     static_shapes=True,
