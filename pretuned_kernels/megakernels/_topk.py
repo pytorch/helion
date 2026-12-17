@@ -155,8 +155,9 @@ def cand_pick(cand, row, n, kept, k: int, out, lo: int, hi: int, steps: int):
 # number of them) that add every key to its bin atomically in counts[row, level, :] ([rows, levels,
 # RADIX_SLOTS] int32, zeroed before level 0); a level reads the previous ones' complete histograms (a root
 # apart). Then every chunk counts its keys above / equal to the threshold (``radix_stats``), and
-# ``radix_scatter`` places each chunk's picks from the counts of the chunks before it: the same picks, in
-# row order, as ``row_pick``. Three levels of up to 2048 bins: a level costs a root (its histogram complete
+# ``radix_scatter`` places each chunk's picks from the counts of the row's chunks (stats past them are a
+# longer row's of an earlier launch: never cleared, never read): the same picks, in row order, as
+# ``row_pick``. Three levels of up to 2048 bins: a level costs a root (its histogram complete
 # before the next reads it), a wider one a longer prefix scan.
 RADIX_SHIFTS = (20, 10, 0)
 RADIX_BINS = (2048, 1024, 1024)
@@ -219,13 +220,14 @@ def radix_stats(key, t, row, chunk, stats):
     hl.store(stats, [row, chunk, two], torch.where(two == 0, gt, eq))
 
 
-def radix_scatter(key, cols, t, row, chunk, k: int, stats, out):
+def radix_scatter(key, cols, t, row, chunk, chunks, k: int, stats, out):
     """The chunk's picks (``cols``: its keys' indices) into ``out[row]`` at their row-order positions,
-    from ``stats[row, :]`` (every chunk's, complete)."""
+    from ``stats[row, :chunks]`` (the row's ``chunks`` chunks', complete)."""
     nc = stats.size(1)
     ch = hl.arange(1 << (nc - 1).bit_length())
-    gt_all = hl.load(stats, [row, ch, 0], extra_mask=ch < nc)
-    eq_all = hl.load(stats, [row, ch, 1], extra_mask=ch < nc)
+    mine = (ch < nc) & (ch < chunks)
+    gt_all = hl.load(stats, [row, ch, 0], extra_mask=mine)
+    eq_all = hl.load(stats, [row, ch, 1], extra_mask=mine)
     before = ch < chunk
     room = k - _isum(gt_all)
     eq_before = _isum(torch.where(before, eq_all, 0))
@@ -236,7 +238,7 @@ def radix_scatter(key, cols, t, row, chunk, k: int, stats, out):
     sel = (key > t) | ((eq > 0) & (eq_before + _icumsum(eq) <= room))
     pos = picks_before + _icumsum(sel) - 1
     # (k picks at most, whatever the counts: a stray position never leaves the row)
-    hl.store(out, [row, pos], cols, extra_mask=sel & (pos < k))
+    hl.store(out, [row, pos], cols, extra_mask=sel & (pos >= 0) & (pos < k))
 
 
 # ---------------------------------------------------------------- check

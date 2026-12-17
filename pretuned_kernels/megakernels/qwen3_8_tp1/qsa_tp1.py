@@ -791,6 +791,7 @@ def q38_qsa_front(
                             tk_th,
                             tk_row,
                             tk_c // tk_chunk,
+                            (tk_n + tk_chunk - 1) // tk_chunk,
                             512,
                             tk_stat,
                             topk,
@@ -1612,14 +1613,16 @@ def _synthetic_weights(device, seed: int = 1) -> dict:
     }
 
 
-def _synthetic_state(device, prefixes, seed: int = 2, ring: int = 8):
+def _synthetic_state(device, prefixes, seed: int = 2, ring: int = 8, width: int = 0):
     """A pool with B requests of committed lengths ``prefixes`` (random pages,
-    K / V, pending-ring keys and compressed keys): (state, metadata, positions)."""
+    K / V, pending-ring keys and compressed keys): (state, metadata, positions).
+    ``width``: the page table's tokens (a CUDA graph's: the max context's; 0: the
+    longest request's)."""
     g = torch.Generator(device=device).manual_seed(seed)
     B = len(prefixes)
     page = _qsa.PAGE
     need = [(p + _qsa.W + page - 1) // page for p in prefixes]
-    width = (max(prefixes) + _qsa.W + 2 * page) // page * page
+    width = width or (max(prefixes) + _qsa.W + 2 * page) // page * page
     pool_pages = sum(need) + 8
     perm = (torch.randperm(pool_pages - 1, generator=g, device=device) + 1).tolist()
     r2t = torch.zeros(B + 1, width, dtype=torch.int32, device=device)
@@ -1663,7 +1666,7 @@ def _errors(got, exp) -> tuple[float, float]:
     return diff.abs().max().item(), (diff.norm() / exp.norm().clamp_min(1e-30)).item()
 
 
-def _check_case(prefixes, fold: bool) -> bool:
+def _check_case(prefixes, fold: bool, width: int = 0) -> bool:
     """The chain against ``_qsa.reference`` (FP32) on a synthetic pool: the pool
     writes, the queries, the index logits, the selection (as sets: ties may flip a
     group), the attention and the output on the kernels' own selection, and a
@@ -1671,7 +1674,7 @@ def _check_case(prefixes, fold: bool) -> bool:
     dev = torch.device("cuda")
     w = _synthetic_weights(dev)
     pw = prepared_weights(w)
-    st0, md, positions = _synthetic_state(dev, prefixes)
+    st0, md, positions = _synthetic_state(dev, prefixes, width=width)
     cos_sin = _qsa.rope_cache(65536, dev)
     amap = _qsa.axis_map(dev)
     B = len(prefixes)
@@ -1728,6 +1731,8 @@ def _check_case(prefixes, fold: bool) -> bool:
         got = set(topk[t][topk[t] >= 0].tolist())
         exp = set(ref["topk"][t][ref["topk"][t] >= 0].tolist())
         if got != exp:
+            # (a few groups may swap at a near-tie: the kernels' FP32 logits vs the reference's)
+            ok &= len(got ^ exp) <= 8
             lines.append(f"  topk r{t}: {len(got ^ exp)} of {len(exp)} groups differ")
     ref2 = _qsa.reference(
         x, w, clone(st0), md, positions, cos_sin, topk_override=tk.to(topk.device)
@@ -1765,7 +1770,31 @@ def correctness_check() -> bool:
     ok = True
     for prefixes, fold in cases:
         ok &= _check_case(prefixes, fold)
-    return ok
+    # scratch reuse: the second window's rows have fewer top-512 chunks than the
+    # first's on the same scratch (one page-table width, as a CUDA graph's); topk
+    # and tk_stat sit between -7 sentinels, which no store may reach
+    dev, width = torch.device("cuda"), 12288
+    md = _synthetic_state(dev, [9000, 9000], width=width)[1]
+    sc = scratch(dev, 2 * _qsa.W, md["page_table"].shape[1] * _qsa.CPAGE)
+    pads = _sentinel(sc, ("topk", "tk_stat"))
+    for prefixes in ([9000, 9000], [5000, 5000]):
+        ok &= _check_case(prefixes, False, width)
+    clean = all(bool((p == -7).all()) for p in pads)
+    print(f"q38_qsa scratch reuse: sentinels {'intact' if clean else 'WRITTEN'}")
+    return ok and clean
+
+
+def _sentinel(sc: dict, names, pad: int = 1024) -> list:
+    """Re-seat ``sc``'s ``names`` between ``pad`` -7 elements on each side: the
+    paddings (a store out of its buffer lands in one)."""
+    pads = []
+    for name in names:
+        t = sc[name]
+        big = torch.full((2 * pad + t.numel(),), -7, dtype=t.dtype, device=t.device)
+        big[pad : pad + t.numel()] = t.reshape(-1)
+        sc[name] = big[pad : pad + t.numel()].view(t.shape)
+        pads += [big[:pad], big[pad + t.numel() :]]
+    return pads
 
 
 def benchmark(layers: int = 12, reps: int = 4) -> None:
