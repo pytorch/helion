@@ -1238,6 +1238,11 @@ class CompileEnvironment:
         # Set while ``generate_ast`` regenerates a kernel whose ring's operand
         # fills the lowering rejected (``RingFillFallback``): the reason.
         self.ring_fills_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
+        # overfilled tensor memory (``AccRingsShort``): each ring's merged ring,
+        # and whether per-step dots issue from the body.
+        self.acc_merged: dict[object, tuple[object, str, str]] | None = None
+        self.acc_steps_body = False
         # Set while ``generate_ast`` regenerates a kernel whose mirrors' tagged
         # words, the compiler's pick (no ``cross_loop_transport``), a rule only
         # codegen checks refused (``TaggedRefusal``): the refusal; the mirrors

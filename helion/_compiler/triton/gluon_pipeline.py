@@ -245,7 +245,7 @@ def sink_waits(
 
 
 # The body's on-chip writes, which wait for nothing but their own stores.
-_STORES = frozenset(["acc_put"])
+_STORES = frozenset(["acc_put", "carry_ready", "carry_store"])
 
 
 def _waits_for_nothing(statement: ast.stmt) -> bool:
@@ -326,15 +326,19 @@ def _carried_in_tmem(
     to rescale it into its next MMA (``acc_get`` after the dot, read before its
     ``acc_put``) stays in tensor memory: the rescale reads it there; the loop's
     ends store it once and read it once (statements ahead of and behind it).
-    Legality is a fact of the partitioned body, not of FX: which partition kept
-    the MMAs, whether anything else (a nested loop) touches the tensor memory,
-    and the copies of the carried value the loop's lowering emits."""
+    So does a carried accumulator the MMA partition accumulates onto
+    (``carry_take`` after its ``acc_put``, the MMA elsewhere): the read, now
+    at the first use, waits for the previous step's MMAs there.  Legality is a
+    fact of the partitioned body, not of FX: which partition kept the MMAs,
+    whether anything else (a nested loop) touches the tensor memory, and the
+    copies of the carried value the loop's lowering emits."""
     ahead: list[ast.stmt] = []
     behind: list[ast.stmt] = []
     for get in [st for st in loop.body if isinstance(st, ast.Assign)]:
         value, target = get.value, get.targets[0]
+        carried = _is_tl_call(value, frozenset(["carry_take"]), _MODULES)
         if not (
-            _is_tl_call(value, frozenset(["acc_get"]), _MODULES)
+            (carried or _is_tl_call(value, frozenset(["acc_get"]), _MODULES))
             and isinstance(target, ast.Name)
             and stores[target.id] > 1  # carried: also assigned ahead of the loop
             and isinstance(tm := cast("ast.Call", value).args[0], ast.Name)
@@ -364,8 +368,9 @@ def _carried_in_tmem(
         mmas = [st for st in touches if _is_mma(st)]
         if (
             len(puts) != 1
-            # Its put, MMAs (a chain's, ``gluon_ops.chained``), read only.
-            or not mmas
+            # Its put, MMAs (a chain's, ``gluon_ops.chained``; a carried
+            # accumulator's, the MMA partition's), read only.
+            or (not mmas) != carried
             or touches != [puts[0], *mmas, get]
             or not uses
             or uses[-1] is not get
