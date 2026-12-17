@@ -168,7 +168,7 @@ def warp_result_chain(
                     # Preserve symbolic proof rather than relying on tracing hints.
                     output_shape = static_sizes(sizes, env)
                 else:
-                    if user.args[3] != "relaxed":
+                    if not atomic_ops.plain_relaxed_atomic_add(user):
                         return {}
                     if user.users:
                         if (

@@ -664,6 +664,12 @@ class Backend(abc.ABC):
         return True
 
     @property
+    def supports_masked_atomics(self) -> bool:
+        """Whether ``hl.atomic_*`` takes an ``extra_mask`` here: its atomics'
+        lowering predicates their lanes."""
+        return False
+
+    @property
     def folds_static_program_counts(self) -> bool:
         """Whether a statically known program count may be folded into the
         grouped-ordering arithmetic (``L2GroupingProgramIDs``)."""

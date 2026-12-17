@@ -12,6 +12,7 @@ import torch
 from .....autotuner.config_fragment import EnumFragment
 from .....exc import InvalidConfig
 from .....language.atomic_ops import atomic_add as language_atomic_add
+from .....language.atomic_ops import plain_relaxed_atomic_add
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
 from .....runtime.config import Config
@@ -126,15 +127,9 @@ def _nest_facts(
             module = getattr(node.target, "__module__", "") or ""
             if node.op == "call_function" and module.startswith("helion.language"):
                 if (
-                    node.target is language_atomic_add
+                    plain_relaxed_atomic_add(node)
                     and info is loops[0]
                     and not node.users
-                    and (
-                        node.args[3]
-                        if len(node.args) > 3
-                        else node.kwargs.get("sem", "relaxed")
-                    )
-                    == "relaxed"
                 ):
                     continue
                 if module not in _PLAIN_LANGUAGE_MODULES or (

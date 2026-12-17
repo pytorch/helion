@@ -217,7 +217,7 @@ def terminal_finalizer_inputs(
         ):
             reject()
         if value.target is atomic_ops.atomic_add:
-            target, indices, contribution, sem = value.args
+            target, indices, contribution, sem, _extra_mask = value.args
             if (
                 not isinstance(target, Node)
                 or target.target is not _tracing_ops._host_tensor
@@ -696,7 +696,7 @@ def prove_local_atomics(graphs: list[GraphInfo]) -> frozenset[Node]:
                     if user.target is atomic_ops.atomic_add and user.args[0] is alias:
                         if user.args[2] is alias or alias in user.args[1]:
                             reject("updates that do not read their mutable target")
-                        if user.args[3] != "relaxed":
+                        if not atomic_ops.plain_relaxed_atomic_add(user):
                             reject("relaxed local atomics")
                         if user.users and dtype != torch.int32:
                             reject("int32 returned local atomic values")

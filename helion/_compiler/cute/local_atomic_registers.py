@@ -49,9 +49,8 @@ def local_atomic_register_chain(
     """
     fake = node.meta.get("val")
     if (
-        node.target is not atomic_ops.atomic_add
+        not atomic_ops.plain_relaxed_atomic_add(node)
         or not node.users
-        or node.args[3] != "relaxed"
         or not isinstance(fake, torch.Tensor)
         or fake.dtype != torch.int32
         or not fake.ndim
@@ -109,7 +108,7 @@ def local_atomic_register_chain(
             value = user.meta["val"]
             if (
                 user.users
-                or user.args[3] != "relaxed"
+                or not atomic_ops.plain_relaxed_atomic_add(user)
                 or target.target is not creation_ops.full
                 or target.meta["val"].dtype != torch.int32
                 or not isinstance(value, torch.Tensor)

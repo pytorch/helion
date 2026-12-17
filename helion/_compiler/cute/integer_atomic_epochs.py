@@ -34,7 +34,7 @@ def integer_atomic_loop_graphs(graphs: list[GraphInfo]) -> frozenset[int]:
             and isinstance(origins[n].meta.get("val"), torch.Tensor)
             and origins[n].meta["val"].dtype == torch.int32
             and not n.users
-            and n.args[3] == "relaxed"
+            and atomic_ops.plain_relaxed_atomic_add(n)
             for n in updates
         ):
             result.add(info.graph_id)
