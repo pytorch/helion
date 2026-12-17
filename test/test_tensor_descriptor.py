@@ -796,15 +796,25 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             return out
 
         x = torch.arange(32 * 32, device=DEVICE, dtype=torch.float32).reshape(32, 32)
+        cases = ([0, 1, 10], [-4, 0, 6], [0, 0, 0], [0, 0, -3], [4, 0, 10])
+        if self._in_ref_eager_mode:
+            runner = copy_bounded_window
+        else:
+            sample_window = torch.tensor([cases[0]], dtype=torch.int32, device=DEVICE)
+            sample_out = torch.full((32, 32), -7.0, device=DEVICE, dtype=torch.float32)
+            bound = copy_bounded_window.bind((x, sample_out, sample_window))
+            code = bound.to_triton_code()
+            self.assertEqual(code.count(get_tensor_descriptor_fn_name()), 2)
+            runner = bound.compile_config()
         # Case 0: misaligned base_c=1 with dynamic row_end=10 (hits pointer fallback).
         # Case 1: negative base_r=-4 with dynamic row_end=6 (hits pointer fallback).
         # Case 2: non-positive row_end=0 (must be a no-op, not write row 0).
         # Case 3: negative row_end=-3 (must be a no-op).
         # Case 4: aligned positive base_r=4, base_c=0 with row_end=10 (descriptor path).
-        for case in ([0, 1, 10], [-4, 0, 6], [0, 0, 0], [0, 0, -3], [4, 0, 10]):
+        for case in cases:
             window = torch.tensor([case], dtype=torch.int32, device=DEVICE)
             out = torch.full((32, 32), -7.0, device=DEVICE, dtype=torch.float32)
-            code, result = code_and_output(copy_bounded_window, (x, out, window))
+            result = runner(x, out, window)
             expected = torch.full((32, 32), -7.0, device=DEVICE, dtype=torch.float32)
             br, bc, re = case
             for r in range(br, br + 16):
@@ -812,7 +822,6 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                     if 0 <= r < min(re, 32) and 0 <= c < 32:
                         expected[r, c] = x[r, c] + 1.0
             torch.testing.assert_close(result, expected)
-            self.assertEqual(code.count(get_tensor_descriptor_fn_name()), 2)
 
     @skipUnlessTensorDescriptor("TensorDescriptor support is required")
     def test_tensor_descriptor_block_multiple_whole_box_and_aligned_store(self):

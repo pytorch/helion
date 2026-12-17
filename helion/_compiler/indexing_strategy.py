@@ -2133,13 +2133,14 @@ def _origin_multiple(
     )
 
 
-def is_whole_box_descriptor(
+def _whole_box_contiguous_axis(
     state: CodegenState,
     indexing: BlockedSubscriptIndexing,
     subscript: list[object],
-) -> bool:
-    """Whether every unproven axis of ``indexing`` starts at a whole-box
-    multiple and its contiguous axis is 16-byte aligned."""
+) -> tuple[int, set[int]] | None:
+    """Return ``(contiguous_axis, unproven_axes)`` when every unproven axis of
+    ``indexing`` starts at a whole-box multiple and its contiguous axis is
+    16-byte aligned; otherwise ``None``."""
     tensor = indexing.base
     layout = CompileEnvironment.current().tensor_descriptor_layout_signature(tensor)
     assert layout is not None and layout[0] is not None
@@ -2153,8 +2154,18 @@ def is_whole_box_descriptor(
         if dim == contiguous and dim not in indexing.aligned_descriptor_axes:
             divisor = max(divisor, 16 // tensor.element_size())
         if divisor != 1 and not _origin_multiple(state, k, pos, width, divisor):
-            return False
-    return True
+            return None
+    return contiguous, unknown
+
+
+def whole_box_origins_aligned(
+    state: CodegenState,
+    indexing: BlockedSubscriptIndexing,
+    subscript: list[object],
+) -> bool:
+    """Pure check for whether every unproven axis of ``indexing`` starts at a
+    whole-box multiple and its contiguous axis is 16-byte aligned."""
+    return _whole_box_contiguous_axis(state, indexing, subscript) is not None
 
 
 def whole_box_descriptor(
@@ -2171,13 +2182,11 @@ def whole_box_descriptor(
     there), so the access has no branch. A ring load requires this (it cannot
     switch to a pointer load); another access takes it when it holds, else the
     guarded TMA and pointer arms."""
-    if not is_whole_box_descriptor(state, indexing, subscript):
+    aligned = _whole_box_contiguous_axis(state, indexing, subscript)
+    if aligned is None:
         return False
+    contiguous, unknown = aligned
     tensor = indexing.base
-    layout = CompileEnvironment.current().tensor_descriptor_layout_signature(tensor)
-    assert layout is not None and layout[0] is not None
-    contiguous = layout[0]
-    unknown = set(range(tensor.ndim)) - indexing.proven_descriptor_axes
     if predicate := indexing.descriptor_box_live(state, dynamic_bound_vars):
         # Descriptor extents fit int32. One past a non-contiguous axis is a
         # representable, aligned OOB box even if the contiguous extent is INT_MAX.
@@ -3452,6 +3461,11 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                     seen_dims.add(t_dim)
                     return True
                 return False
+            # Only fold dynamic bounds on non-stride-one dims: shrinking the
+            # contiguous dimension's descriptor shape to an arbitrary runtime
+            # bound (including 1 for non-positive bounds) can violate contiguous
+            # width alignment contracts (e.g., 4-byte width alignment on 2D
+            # block I/O) and invalidate contiguous-axis alignment assumptions.
             if (
                 not host_td
                 and t_dim != stride_one_dim
@@ -3737,7 +3751,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 eviction_policy,
                 cache_modifier,
             )
-        if _in_warp_specialized_loop(state) and not is_whole_box_descriptor(
+        if _in_warp_specialized_loop(state) and not whole_box_origins_aligned(
             state, indexing, subscript
         ):
             # Guarded descriptor loads emit nested scf.if branches mixing TMA
@@ -3891,7 +3905,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
-        if warp_specialized and not is_whole_box_descriptor(state, indexing, subscript):
+        if warp_specialized and not whole_box_origins_aligned(
+            state, indexing, subscript
+        ):
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
@@ -4000,7 +4016,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         if (
             warp_specialized
             and not half_extrema
-            and not is_whole_box_descriptor(state, indexing, subscript)
+            and not whole_box_origins_aligned(state, indexing, subscript)
         ):
             return fallback(op, state, fake_tensor, subscript, value, sem)
         state.device_function.note_tma_store(warp_specialized=warp_specialized)

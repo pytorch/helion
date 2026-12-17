@@ -151,7 +151,9 @@ _SOURCE = textwrap.dedent(inspect.getsource(grouped_gemm_jagged_persistent.fn))
 _SOURCE = _SOURCE[_SOURCE.index("def ") :]
 
 # (replacements, rewritten): schedule variants of the live persistent example
-# (stepped ``hl.grid`` + ``group_m`` L2 swizzle).
+# (stepped ``hl.grid`` + ``group_m`` L2 swizzle). Each case isolates one
+# distinct admission or rejection check (worker count, group_m form, swizzle
+# arithmetic, keyword step, tile coverage, non-positive group_m, masks, store).
 _VARIANTS = {
     "constant_worker_count": (
         (("helion.runtime.get_num_sm(A_packed.device)", "8"),),
@@ -171,6 +173,15 @@ _VARIANTS = {
             (
                 "pid_in_group - n_tile_idx * group_size_m",
                 "pid_in_group % group_size_m",
+            ),
+        ),
+        True,
+    ),
+    "keyword_step_grid": (
+        (
+            (
+                "hl.grid(worker_id, num_group_tiles, num_workers)",
+                "hl.grid(worker_id, num_group_tiles, step=num_workers)",
             ),
         ),
         True,

@@ -494,6 +494,10 @@ class DeviceFunction:
         self._tensor_args: dict[torch.Tensor, TensorArg] = {}
         # By (tensor, box, swizzle, host-built, gather_rows[, scope_id, bounds_key]).
         self._tensor_descriptor_args: dict[tuple[object, ...], TensorDescriptorArg] = {}
+        # Retain statement-list containers keyed by ``id(target_stmts)`` so
+        # transient lists (e.g. ``wrapped_body``) cannot be GC'd and have their
+        # id reused by a later scope while ``DeviceFunction`` is alive.
+        self._descriptor_scope_stmts: dict[int, list[ast.AST]] = {}
         self.prefetch_map_args: dict[tuple[torch.Tensor, tuple[int, ...]], str] = {}
         self._expr_args: dict[sympy.Expr, NumericArgument] = {}
         self._constexpr_exprs: set[sympy.Expr] = set()
@@ -1722,6 +1726,8 @@ class DeviceFunction:
                 if self.codegen.statements_stack
                 else self.preamble
             )
+            scope_id = id(target_stmts)
+            self._descriptor_scope_stmts[scope_id] = target_stmts
             bounds_key = tuple(
                 (dim, ast.dump(bound_ast))
                 for dim, bound_ast in sorted(dynamic_bounds.items())
@@ -1732,7 +1738,7 @@ class DeviceFunction:
                 swizzle,
                 use_host,
                 gather_rows,
-                id(target_stmts),
+                scope_id,
                 bounds_key,
             )
         if key not in self._tensor_descriptor_args:

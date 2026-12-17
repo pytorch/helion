@@ -45,6 +45,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
+from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
@@ -2065,6 +2066,43 @@ class TestExamples(RefEagerTestBase, TestCase):
             expected,
             fn_name="grouped_gemm_jagged_persistent",
         )
+
+    @onlyBackends(["triton"])
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_grouped_gemm_jagged_persistent_tensor_descriptor_uneven_groups(self):
+        # Uneven and empty groups with tiles spanning group boundaries and
+        # partial N tiles under device tensor descriptors with L2 swizzling.
+        torch.manual_seed(0)
+        K, N = 64, 80
+        sizes = [33, 0, 64, 31]
+        dtype = torch.bfloat16
+        group_A = [
+            torch.randn(m, K, device=DEVICE, dtype=dtype).contiguous() for m in sizes
+        ]
+        B_shared = torch.randn(K, N, device=DEVICE, dtype=dtype).contiguous()
+        starts = [0]
+        for m in sizes:
+            starts.append(starts[-1] + m)
+        group_offsets = torch.tensor(starts, device=DEVICE, dtype=torch.int32)
+        A_packed = torch.cat(group_A, dim=0).contiguous()
+        expected = torch.cat([a @ B_shared for a in group_A], dim=0)
+
+        mod = import_example("grouped_gemm")
+        with patch.object(
+            mod.grouped_gemm_jagged_persistent.settings, "static_shapes", True
+        ):
+            code = check_example(
+                "grouped_gemm",
+                (A_packed, B_shared, group_offsets),
+                expected,
+                fn_name="grouped_gemm_jagged_persistent",
+                indexing="tensor_descriptor",
+                block_sizes=[32, 32, 32],
+                group_m=4,
+            )
+        if not self._in_ref_eager_mode:
+            self.assertEqual(code.count(_compat.get_tensor_descriptor_fn_name()), 3)
+            self.assertIn("out_desc.store(", code)
 
     def test_grouped_gemm_jagged_moe(self):
         # One weight matrix per group. Uneven groups: an empty one, and ones

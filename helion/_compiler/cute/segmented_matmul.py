@@ -177,18 +177,26 @@ def _grid_loop(
 def _stepped_grid_loop(
     node: ast.AST, host: HostFunction, local_names: set[str]
 ) -> tuple[ast.For, ast.expr, ast.expr, ast.expr] | None:
-    """``for NAME in hl.grid(start, end, step):`` with no ``else``."""
-    if (
+    """``for NAME in hl.grid(start, end, step):`` (positional or ``step=``
+    keyword) with no ``else``."""
+    if not (
         isinstance(node, ast.For)
         and isinstance(node.target, ast.Name)
         and isinstance(node.iter, ast.Call)
         and _global_value(node.iter.func, host, local_names) is hl.grid
-        and len(node.iter.args) == 3
-        and not node.iter.keywords
         and not node.orelse
     ):
+        return None
+    if len(node.iter.args) == 3 and not node.iter.keywords:
         start, end, step = node.iter.args
         return node, start, end, step
+    if (
+        len(node.iter.args) == 2
+        and len(node.iter.keywords) == 1
+        and node.iter.keywords[0].arg == "step"
+    ):
+        start, end = node.iter.args
+        return node, start, end, node.iter.keywords[0].value
     return None
 
 
