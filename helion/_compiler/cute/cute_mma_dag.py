@@ -8650,6 +8650,9 @@ class _Matcher:
             # (``hl.specialize(x.stride(d))``), or one its wrapper fixes.
             static = known
         if static is None and isinstance(stride, torch.SymInt):
+            allocated = self.allocated_stride(fake, dim)
+            if allocated is not None:
+                return allocated
             # A stride over a runtime size (``key_cache.stride(0)`` under
             # dynamic shapes): this binding's value, which ``match`` keys
             # the binding by.
@@ -8662,6 +8665,50 @@ class _Matcher:
             # stride) that only exact input metadata keys (``match``).
             self.unkeyed_strides[id(fake), dim] = (fake, dim)
         return static
+
+    def allocated_stride(self, fake: torch.Tensor, dim: int) -> int | None:
+        """The element stride of dim ``dim`` of ``fake`` when ``fake`` has
+        the layout of the host code's ``torch.empty_like(x)`` of an input
+        ``x`` whose layout the binding keys
+        (``CompileEnvironment.empty_like_template``), as
+        ``out = torch.empty_like(q)`` of a ``q`` that is a view of a fused
+        projection; None for any other tensor, and where the layout is not
+        derived (below).
+
+        ``empty_like`` keeps ``x``'s strides where ``x`` is non-overlapping
+        and dense (dims of one element aside) and lays the tensor out densely
+        in the order of ``x``'s strides otherwise.  With ``x``'s strides
+        keyed (``baked_stride``), pairwise distinct and positive, both give
+        the dense strides in that order in every dim of more than one
+        element, which are this binding's at every launch when no dim inside
+        ``dim`` has a runtime size.  Tied or zero strides give no such
+        order: ``empty_like`` orders tied dims by their sizes and leaves a
+        dim of stride 0 where it is, which no order of the strides alone
+        gives.  For those, and for a runtime size inside ``dim``, the answer
+        is None: ``baked_stride`` takes the stride's hint, as for any other
+        runtime stride, which a binding keeps only where it keys exact input
+        metadata (``key_baked_metadata``).  The two can differ in a dim of
+        one element, which no address reads past its first element, and in
+        a tensor without elements, which no address reads."""
+        template = self.env.empty_like_template(fake)
+        if (
+            template is None
+            or self.env.tensor_input_source(template) is None
+            or self.env.tensor_has_runtime_layout(template)
+        ):
+            return None
+        strides = [self.baked_stride(template, d) for d in range(template.ndim)]
+        if min(strides) <= 0 or len(set(strides)) != len(strides):
+            return None
+        dense = 1
+        for inner in sorted(range(template.ndim), key=strides.__getitem__):
+            if inner == dim:
+                break
+            size = self.static_int(template.size(inner))
+            if size is None:
+                return None
+            dense *= max(size, 1)
+        return dense
 
     def resolve(self, node: Node) -> Node:
         """``node`` through its ``_new_var`` copies, ``_mask_to`` and the

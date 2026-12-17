@@ -11,13 +11,17 @@ from __future__ import annotations
 import copy
 import dataclasses
 import functools
+import itertools
 import random
 import re
 from typing import TYPE_CHECKING
+from typing import cast
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
 
 import helion
 from helion._compiler.cute import cute_mma_dag as dag
@@ -46,6 +50,7 @@ from helion._testing.paged_attention_batch import PARTIAL_FULL_TILES
 from helion._testing.paged_attention_batch import POOL_SIZE_SPECIALIZED
 from helion._testing.paged_attention_batch import TABLE_SIZE_SPECIALIZED
 from helion._testing.paged_attention_batch import example_variant
+from helion._testing.paged_attention_batch import fused_projection_query
 from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
@@ -54,9 +59,11 @@ from helion._testing.paged_attention_batch import shared_page_batch
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     import types
 
+    from helion._compiler.compile_environment import CompileEnvironment
     from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
@@ -208,6 +215,254 @@ def test_one_binding_serves_every_size_of_a_bucket() -> None:
         for witness in group.witnesses
     } == {"warp"}
     assert not [key for key in spec._flat_fields() if key.startswith("cute_fragment")]
+
+
+def _differ_in_the_query_stride(contiguous: str, fused: str) -> None:
+    """``fused``, a render for the queries of ``fused_projection_query``, is
+    ``contiguous`` (the same config for contiguous queries) but in the
+    lines that address q, which read its token stride: 12288 bytes (48
+    heads of 128 elements) for 8192 (32).  The output, laid out densely
+    like contiguous queries, is addressed as before."""
+    (base,) = re.findall(r"(\w+) = q\.iterator\.toint\(\)", contiguous)
+    before, after = contiguous.splitlines(), fused.splitlines()
+    assert len(before) == len(after)
+    changed = [(old, new) for old, new in zip(before, after, strict=True) if old != new]
+    assert changed
+    for old, new in changed:
+        assert base in old and new == old.replace(" * 8192", " * 12288")
+
+
+def test_queries_of_a_fused_projection() -> None:
+    # The queries as a view of a fused query-key-value projection: a token
+    # stride of 48 heads, not 32.  ``out = torch.empty_like(q)`` lays the
+    # output out densely in q's order at every launch, so the owner lowers
+    # the example in both modes.  The binding keys q's strides: it serves
+    # the bucket's sizes, and a contiguous q binds apart.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    kernel = module.paged_attention_kernel
+    batches = (
+        fused_projection_query(paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS), 8),
+        fused_projection_query(paged_batch([1] * 3, [100, 3, 17], **_HEADS), 8),
+        paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS),
+    )
+    assert batches[0][0].stride() == (6144, 128, 1)
+    kernel.reset()
+    try:
+        with (
+            cpu_target(),
+            patch_target_facts(capability=(10, 0), num_sm=148, is_hip=False),
+        ):
+            fused, other, contiguous = [
+                kernel.bind(kernel_arguments(module, args)) for args in batches
+            ]
+    finally:
+        kernel.reset()
+    assert other is fused and contiguous is not fused
+    for bound in (fused, contiguous):
+        assert bound._cache_managed
+        assert cute_env_state(bound.env).runtime_owner_only
+        assert bound.config_spec.cute_mma_dag_facts is not None
+        q_source = bound.env.tensor_input_source(bound.fake_args[0])
+        assert q_source is not None
+        assert {
+            TensorPropertySource(q_source, TensorProperty.STRIDE, dim)
+            for dim in range(3)
+        } <= bound.env.specialized_strides
+    config = helion.Config(block_sizes=[1, 4, 4], cute_mma_dag="warp")
+    with cpu_target():
+        _differ_in_the_query_stride(contiguous.to_code(config), fused.to_code(config))
+
+
+def test_queries_of_a_fused_projection_in_tensor_memory() -> None:
+    # The tensor-memory mode's tensor map of q takes its strides at the
+    # launch: only q's (unused) base differs.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    mixed = fused_projection_query(paged_batch([1, 5, 40], [40, 37, 200], **_HEADS), 8)
+    bound = _bind(module, mixed)
+    config = helion.Config(block_sizes=[32, 4, 4], cute_mma_dag="tcgen05")
+    with cpu_target():
+        _differ_in_the_query_stride(_bound().to_code(config), bound.to_code(config))
+
+
+def test_query_layouts_the_owner_declines() -> None:
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = paged_batch([1, 5, 40], [40, 37, 200], **_HEADS)
+    q = args[0]
+    assert isinstance(q, torch.Tensor)
+    # A token stride of 4100 elements is no whole number of 16-byte packets.
+    padded = torch.zeros(q.size(0), 4100, dtype=q.dtype)[:, :4096].view(q.shape)
+    assert _bind(module, (padded, *args[1:])).config_spec.cute_mma_dag_facts is None
+    # Heads ahead of tokens: the output, laid out like q, has a head stride
+    # of a runtime number of tokens, which no binding of the bucket fixes.
+    heads_first = q.transpose(0, 1).contiguous().transpose(0, 1)
+    bound = _bind(module, (heads_first, *args[1:]))
+    assert bound.config_spec.cute_mma_dag_facts is None
+    # The same queries for every token (a token stride of 0): q's strides
+    # do not order its dims, and ``empty_like`` keeps the contiguous order.
+    expanded = q[:1].expand(q.shape)
+    bound = _bind(module, (expanded, *args[1:]))
+    assert bound.config_spec.cute_mma_dag_facts is None
+
+
+# The kernel's allocation of its output (the reference allocates one too),
+# and host code in its place: each with the output's layout at a launch for
+# the queries of a fused projection, which the owner must address, or None
+# where it declines.
+_OUT = "    out = torch.empty_like(q)\n"
+_KERNEL_OUT = "== value_cache.size(3)\n\n" + _OUT
+_OUT_FORMS: dict[str, tuple[str, Callable[[torch.Tensor], torch.Tensor] | None]] = {
+    # Views that keep the allocation's layout, a second allocation, another
+    # dtype: the layout ``empty_like`` gives the queries.
+    "slice": ("    out = torch.empty_like(q)[:]\n", lambda q: torch.empty_like(q)[:]),
+    "view": (
+        "    out = torch.empty_like(q).view(q.shape)\n",
+        lambda q: torch.empty_like(q).view(q.shape),
+    ),
+    "transposed_back": (
+        "    out = torch.empty_like(q).transpose(0, 1).transpose(0, 1)\n",
+        lambda q: torch.empty_like(q).transpose(0, 1).transpose(0, 1),
+    ),
+    "second_allocation": (_OUT + _OUT, torch.empty_like),
+    "float32": (
+        "    out = torch.empty_like(q, dtype=torch.float32)\n",
+        lambda q: torch.empty_like(q, dtype=torch.float32),
+    ),
+    # A fresh tensor of q's sizes: contiguous whatever q's layout.
+    "new_empty": ("    out = q.new_empty(q.shape)\n", lambda q: q.new_empty(q.shape)),
+    # The allocation relaid, its heads inside its columns; and the
+    # allocation transposed and back in place, reshaped or made contiguous
+    # (the allocation itself at a launch), to which the trace gives strides
+    # of their own (the in-place transposes, sizes too), not the strides
+    # recorded for the allocation.
+    "relaid": (
+        (
+            "    out = torch.empty_like(q).as_strided(\n"
+            "        q.shape, (num_heads * head_dim, 1, num_heads)\n"
+            "    )\n"
+        ),
+        None,
+    ),
+    "transposed_in_place": (
+        _OUT + "    out.transpose_(0, 1)\n    out.transpose_(0, 1)\n",
+        None,
+    ),
+    "reshape": ("    out = torch.empty_like(q).reshape(q.shape)\n", None),
+    "contiguous": ("    out = torch.empty_like(q).contiguous()\n", None),
+    # An ``empty_like`` of a tensor that is not an input, whose layout no
+    # binding keys; ``zeros_like``, of which no record is kept.
+    "of_the_output": (_OUT + "    out = torch.empty_like(out)\n", None),
+    "of_a_view_of_q": ("    out = torch.empty_like(q[:, :, :])\n", None),
+    "zeros_like": ("    out = torch.zeros_like(q)\n", None),
+}
+
+
+# One case per form, each binding its own variant of the example.
+@pytest.mark.parametrize("form", list(_OUT_FORMS))
+def test_output_forms_for_the_queries_of_a_fused_projection(
+    tmp_path: Path, form: str
+) -> None:
+    allocation, layout = _OUT_FORMS[form]
+    module = example_variant(
+        tmp_path, f"out_{form}", (_KERNEL_OUT, _KERNEL_OUT.replace(_OUT, allocation))
+    )
+    args = fused_projection_query(paged_batch([1, 5, 40], [40, 37, 200], **_HEADS), 8)
+    q = args[0]
+    assert isinstance(q, torch.Tensor) and q.stride() == (6144, 128, 1)
+    bound = _bind(module, args)
+    if layout is None:
+        assert bound.config_spec.cute_mma_dag_facts is None
+        return
+    assert bound.config_spec.cute_mma_dag_facts is not None
+    (store,) = _program(bound, [4, 2, 2]).stores
+    assert store.access.name == "out"
+    assert store.access.strides == layout(q).stride() == (4096, 128, 1)
+
+
+def test_output_memory_format_is_no_host_value(tmp_path: Path) -> None:
+    # ``empty_like_template`` takes an allocation to keep its template's
+    # layout (preserve format): host code cannot name another format.
+    allocation = "    out = torch.empty_like(q, memory_format=torch.preserve_format)\n"
+    module = example_variant(
+        tmp_path,
+        "out_memory_format",
+        (_KERNEL_OUT, _KERNEL_OUT.replace(_OUT, allocation)),
+    )
+    with pytest.raises(helion.exc.UnsupportedPythonType, match="memory_format"):
+        _bind(module)
+
+
+# A helper of the example's module that relays a tensor of fewer than four
+# tokens, its heads inside its columns: a call the trace cannot see into.
+_HELPER_ANCHOR = "def _next_power_of_2(n: int) -> int:"
+_RELAY = (
+    "def _relay(t: torch.Tensor) -> None:\n"
+    "    if t.size(0) < 4:\n"
+    "        t.as_strided_(t.shape, (4096, 1, 32))\n\n\n"
+)
+
+
+def test_an_opaque_host_call_voids_the_output_layout(tmp_path: Path) -> None:
+    # The helper called on the allocation: traced at four tokens it leaves
+    # ``out`` as it is, but a call of three tokens, which the binding of
+    # the bucket serves, relays it.  The call voids the allocation's
+    # provenance, as it voids a contiguous q's exact output layout, so the
+    # owner derives no layout of ``out`` and declines.
+    module = example_variant(
+        tmp_path,
+        "out_opaque_call",
+        (_HELPER_ANCHOR, _RELAY + _HELPER_ANCHOR),
+        (_KERNEL_OUT, _KERNEL_OUT + "    _relay(out)\n"),
+    )
+    args = fused_projection_query(paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS), 8)
+    assert _bind(module, args).config_spec.cute_mma_dag_facts is None
+
+
+def test_allocated_strides_are_those_of_empty_like() -> None:
+    # ``_Matcher.allocated_stride`` on constructed facts: ``empty_like`` of
+    # a template ``x`` whose keyed strides are these numbers.  It derives
+    # ``torch.empty_like(x)``'s stride in every dim of more than one
+    # element, or derives none (None: ``baked_stride`` then reads the
+    # stride as any other runtime stride); it derives the strides that
+    # order the dims (pairwise distinct and positive).  Tied or zero
+    # strides do not:
+    # ``empty_like`` lays sizes (3, 1, 3) at strides (2, 4, 2) out at
+    # (3, 9, 1), dim 2 inside dim 0, and an expanded ``x`` of sizes (2, 2)
+    # at strides (0, 1) at (2, 1).  (A tensor without elements has no
+    # address to read.)
+    class _Facts:
+        def __init__(self, template: torch.Tensor) -> None:
+            self.template = template
+
+        def empty_like_template(self, tensor: torch.Tensor) -> torch.Tensor:
+            return self.template
+
+        def tensor_input_source(self, tensor: torch.Tensor) -> object:
+            return "x"
+
+        def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
+            return False
+
+        def known_stride(self, tensor: torch.Tensor, dim: int) -> int:
+            return tensor.stride(dim)
+
+    storage = torch.empty(64)
+    for rank in (1, 2, 3):
+        for sizes in itertools.product((1, 2, 3), repeat=rank):
+            for strides in itertools.product((0, 1, 2, 3, 7), repeat=rank):
+                x = storage.as_strided(sizes, strides)
+                matcher = dag._Matcher(())
+                matcher.env = cast("CompileEnvironment", _Facts(x))
+                derived = [matcher.allocated_stride(x, d) for d in range(rank)]
+                if min(strides) == 0 or len(set(strides)) < rank:
+                    assert derived == [None] * rank, (sizes, strides)
+                    continue
+                assert None not in derived, (sizes, strides)
+                expected = torch.empty_like(x).stride()
+                wide = [d for d in range(rank) if sizes[d] > 1]
+                assert [derived[d] for d in wide] == [expected[d] for d in wide], (
+                    sizes,
+                    strides,
+                )
 
 
 def test_fragment_knobs_cover_no_owner_only_program() -> None:
@@ -422,6 +677,25 @@ def test_a_runtime_owner_binding_needs_bases_the_owner_can_stage(bases: str) -> 
         pytest.raises(helion.exc.InternalError, match="trial match"),
     ):
         _bind(module, args)
+
+
+def test_queries_of_a_fused_projection_at_a_base_the_owner_cannot_stage() -> None:
+    # A projection 2 bytes into its allocation: the owner cannot stage the
+    # query rows, so the binding is no runtime-owner binding and ``off``
+    # leads its mode domain.  A config that names tiles alone takes the
+    # ordinary lowering, which runs at the smallest tile, as it did when
+    # the owner declined the queries of a fused projection.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS)
+    bound = _bind(module, _shifted(fused_projection_query(args, 8), 0, 1))
+    assert not cute_env_state(bound.env).runtime_owner_only
+    spec = bound.config_spec
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("off", "warp", "tcgen05")
+    config = helion.Config(block_sizes=[1, 1, 1])
+    assert spec.normalized_config(config)["cute_mma_dag"] == "off"
+    with cpu_target():
+        assert "_helion_mma_dag" not in bound.to_code(config)
 
 
 def _column_strided_query(args: tuple[object, ...]) -> tuple[object, ...]:
@@ -938,6 +1212,28 @@ def test_an_owner_program_without_a_runtime_extent_keeps_the_ordinary_keys(
         pytest.raises(helion.exc.InternalError, match="trial match"),
     ):
         _bind(module)
+
+
+def test_an_output_layout_not_derived_takes_the_exact_metadata(
+    tmp_path: Path,
+) -> None:
+    # Over specialized sizes the binding keys exact input metadata, so the
+    # owner may read a stride at its hint, the output's as well.  Queries
+    # whose strides do not order their dims (the same queries for every
+    # token, a token stride of 0) give ``allocated_stride`` no layout to
+    # derive: the owner takes the output's strides at their hints, as
+    # without the derivation, and stores at those eager ``empty_like``
+    # gives.
+    module = example_variant(tmp_path, "fixed_lead_expanded", (_LEAD, _FIXED_LEAD))
+    args = paged_batch([1, 5, 40], [40, 37, 200], **_HEADS)
+    q = args[0]
+    assert isinstance(q, torch.Tensor)
+    expanded = q[:1].expand(q.shape)
+    bound = _bind(module, (expanded, *args[1:]))
+    assert bound.config_spec.cute_mma_dag_facts is not None
+    (store,) = _program(bound, [4, 2, 2]).stores
+    assert store.access.strides == torch.empty_like(expanded).stride()
+    assert store.access.strides == (4096, 128, 1)
 
 
 def test_runtime_layouts_in_the_warp_mode() -> None:
