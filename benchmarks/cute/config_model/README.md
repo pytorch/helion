@@ -26,8 +26,9 @@ repository), with the config model of `helion/autotuner/config_model/`.
 - `offline_eval.py`: leave one kernel out: train on the others' logged
   searches and rank the held-out kernel's logged configs. `--save` keeps
   a model trained on all kernels but `--only`'s.
-- `online_eval.py`: compile a point with each kernel's config chosen by
-  `ConfigModelSearch` (`--top-k 0`: no kernel timed; `--top-k K`: the
+- `online_eval.py`: compile a point with each kernel's config chosen by a
+  config model (`helion.inductor.config.config_model`: `--model builtin` or
+  a model's JSON file; `--top-k 0`: no kernel timed; `--top-k K`: the
   fastest of the model's best K) and time the graph.
 
 Run the GPU scripts under `scripts/gpu_board.py run -n 1 -- ...`, from a
@@ -49,8 +50,11 @@ over the fastest logged one, geometric mean over the 57 kernels:
 | one decision tree (`--kind tree`) | 1.79x | 1.24x | 0.21 | 19 / 57 |
 | the search's first timed config | 3.46x | | | |
 
-End to end (`online_eval.py`), the layernorm `var_mean_f7906a6c6957`,
-models trained on the other 56 kernels, cold caches:
+End to end, the layernorm `var_mean_f7906a6c6957`, models trained on the
+other 56 kernels, cold caches, the search run in the compiling process
+(`online_eval.py` registered ConfigModelSearch itself then; it now goes
+through `helion.inductor.config.config_model` and helion.inductor's tuner
+process):
 
 | config | graph time | first call |
 |---|---|---|

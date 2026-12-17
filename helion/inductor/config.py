@@ -53,6 +53,20 @@ autotune_effort: Literal["none", "quick", "full"] = _env_get_literal(
     "quick",
     mapping={key: key for key in ("none", "quick", "full")},
 )
+# Choose each kernel's config with a config model instead of searching it
+# (Helion's autotune_config_model setting, experimental): "builtin" for the
+# model Helion ships for the backend (a backend it ships none for keeps the
+# search), or the path of a model's JSON file (relative to the working
+# directory of the compile); "" searches as before. The model scores configs
+# without running them, so the first call costs a few compiles, not a search.
+# Only kernels that search their config (autotune_effort other than "none")
+# read it.
+config_model: str = ""
+# How many of the config model's best configs a kernel times
+# (autotune_config_model_top_k): 1 compiles, checks and times its first
+# choice (moving down its ranking past one that fails); 0 takes the first
+# choice unchecked.
+config_model_top_k: int = 1
 # Helion's fast_math: approximate fp32 division and exp (on CuTe also erf and
 # rsqrt; exc.FastMathUnused lists the rest). Off, as in Triton kernels, leaves
 # Helion's default, which HELION_FAST_MATH=1 turns on.
