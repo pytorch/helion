@@ -44,11 +44,6 @@ Each issuer reads its operands through a **ring channel** of its own,
   loop the compiler has to keep sequential is reset, and a claim-group
   request without claimed dispatch is removed. The generated code is the only
   proof that an entry took effect.
-- **Removed keys fail.** `cross_loop_mma_issue`, `cross_loop_async_release`,
-  `producer_warps` and `cross_loop_body_groups` no longer exist; a config
-  holding one is refused (`Invalid config keys`). What they chose is now the
-  compiler's (last section). `worker_registers` is one flat list again (no
-  per-phase lists).
 - **Many keys are positional lists** (one slot per loop, per memory op or per
   candidate): `block_sizes`, `indexing`, `range_*`, `cross_loop_*`. Moving a
   loop or adding a load silently rebinds every later slot. Derive these lists
