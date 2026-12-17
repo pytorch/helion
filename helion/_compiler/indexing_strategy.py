@@ -2310,6 +2310,7 @@ class IndexingStrategy:
         subscript: list[object],
         value: ast.AST,
         sem: ast.AST,
+        extra_mask: ast.AST | None = None,
     ) -> ast.AST:
         raise NotImplementedError
 
@@ -3895,11 +3896,16 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         subscript: list[object],
         value: ast.AST,
         sem: ast.AST,
+        extra_mask: ast.AST | None = None,
     ) -> ast.AST:
         fallback = PointerIndexingStrategy().codegen_atomic
-        # TileIR doesn't support tt.descriptor_reduce yet
-        if CompileEnvironment.current().backend_name == "tileir":
-            return fallback(op, state, fake_tensor, subscript, value, sem)
+        # A TMA reduction takes no per-lane mask; TileIR doesn't support
+        # tt.descriptor_reduce yet
+        if (
+            extra_mask is not None
+            or CompileEnvironment.current().backend_name == "tileir"
+        ):
+            return fallback(op, state, fake_tensor, subscript, value, sem, extra_mask)
         # Only certain ops are supported by TMA reduce
         if op not in self._TMA_ATOMIC_OPS:
             return fallback(op, state, fake_tensor, subscript, value, sem)

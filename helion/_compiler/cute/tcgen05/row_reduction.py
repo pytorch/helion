@@ -810,21 +810,17 @@ def analyze_tcgen05_row_reduction_store(
 ) -> Tcgen05RowReductionSink | None:
     """The sink ``store`` is, or ``None`` when it is no sink of a matmul in
     ``target_fx_nodes``."""
-    if store.op != "call_function" or len(store.args) != 4:
+    if store.op != "call_function":
         return None
     is_atomic = store.target is atomic_ops.atomic_add
     if is_atomic:
-        if store.users:
+        if store.users or not atomic_ops.plain_relaxed_atomic_add(store):
             # ``hl.atomic_add`` returns the previous value; row-reduction sinks
             # discard the return value and cannot satisfy downstream readers.
-            return None
-        sem = store.args[3]
-        if sem != "relaxed":
             return None
     elif store.target is memory_ops.store:
         if store.args[3] is not None:
             return None
-        sem = "relaxed"
     else:
         return None
     dest_node, index, value = store.args[:3]
@@ -1077,7 +1073,6 @@ def analyze_tcgen05_row_reduction_store(
         leading_index=leading_index,
         is_atomic=is_atomic,
         leading_indices=leading_indices,
-        sem=sem,
         per_cta_128=per_cta_128,
         per_strip_128=per_strip_128,
     )

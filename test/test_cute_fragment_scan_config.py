@@ -1357,7 +1357,7 @@ def test_register_loads_proof_rejects_remapping_reduction_carry_branch_and_mutat
             torch.empty(16) if mode == "shape_change" else torch.empty(4, 4)
         )
         atomic = graph.call_function(
-            atomic_ops.atomic_add, (target, [0, 0], user, "relaxed")
+            atomic_ops.atomic_add, (target, [0, 0], user, "relaxed", None)
         )
         atomic.meta["val"] = torch.empty(4, 4)
         graph.output(atomic if mode == "atomic_return" else None)

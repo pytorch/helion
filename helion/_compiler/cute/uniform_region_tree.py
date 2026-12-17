@@ -863,11 +863,8 @@ def uniform_local_regions(graphs: Sequence[GraphInfo]) -> UniformRegionTree:
                             "no mutation through parent captures",
                         )
                         require(
-                            bool(
-                                isinstance(user.args[3], str)
-                                and user.args[3] == "relaxed"
-                                and (not user.users or dtype is torch.int32)
-                            ),
+                            atomic_ops.plain_relaxed_atomic_add(user)
+                            and (not user.users or dtype is torch.int32),
                             "local atomic type/order",
                         )
                         require(

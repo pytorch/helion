@@ -56,7 +56,7 @@ def lane_private_load(node: Node, env: CompileEnvironment) -> bool:
         if user.target is atomic_ops.atomic_add:
             if (
                 user.users
-                or user.args[3] != "relaxed"
+                or not atomic_ops.plain_relaxed_atomic_add(user)
                 or user.args[0] is node
                 or user.args[0] in visited
                 or not isinstance(value, torch.Tensor)
