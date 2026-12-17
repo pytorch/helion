@@ -29,6 +29,7 @@ from .helion_blockscaled import _atom_offset
 from .helion_blockscaled import _mx_scale_inverse
 from .helion_blockscaled import _quant_mx_group
 from .helion_blockscaled_activation import _activation_terms
+from .helion_blockscaled_activation import _clamped_up
 
 # Fixed configs chosen in the order a call runs the two projections (W13,
 # W2, W13, ...: 88 + 44 MB of weights against a 100 MiB L2; run x1-sweep-b01,
@@ -317,10 +318,8 @@ def _mxfp8_batched_gated_rows(
         x = x.reshape(m.block_size, n.block_size // 2).float()
         y = y.reshape(m.block_size, n.block_size // 2).float()
         if clamped:
-            # The native min/max select their numeric operand for unordered input.
-            x = torch.where(x < limit, x, limit)
-            lo = torch.where(y > -limit, y, -limit)
-            y = torch.where(lo < limit, lo, limit) + 1.0
+            x = torch.clamp_max(x, limit)
+            y = _clamped_up(y, limit)
             sig = 1.0 / (1.0 + torch.exp(-(alpha * x)))
         elif situ:
             # The terms of ``_activation_terms``. Its ``1 + tg * tg`` is
@@ -585,8 +584,7 @@ def _mxfp8_batched_gate_table_rows(
         x = x.reshape(m.block_size, n.block_size // 2).view(torch.int16).to(torch.int32)
         up = y.reshape(m.block_size, n.block_size // 2).float()
         if clamped:
-            lo = torch.where(up > -limit, up, -limit)
-            up = torch.where(lo < limit, lo, limit) + 1.0
+            up = _clamped_up(up, limit)
         value = hl.load(gate_table, [x & 65535]) * up
         windows = n.block_size // 64
         payload, code = _quant_mx_group(value.reshape(m.block_size * windows, 32))

@@ -14,13 +14,16 @@ import helion.language as hl
 import torch
 
 
+def _clamped_up(y, limit):
+    """Preserve NaNs in both the gate product and its gate gradient."""
+    return torch.clamp(y, -limit, limit) + 1.0
+
+
 def _activation_terms(x, y, clamped, alpha, limit, situ, gate_beta, up_beta, fast):
     """Compute the unrounded gate and the factors needed for its derivative."""
     if clamped:
-        # The native min/max select their numeric operand for unordered input.
-        g = torch.where(x < limit, x, limit)
-        y_lo = torch.where(y > -limit, y, -limit)
-        u = torch.where(y_lo < limit, y_lo, limit) + 1.0
+        g = torch.clamp_max(x, limit)
+        u = _clamped_up(y, limit)
         sigmoid_arg = alpha * g
     elif situ:
         # Torch decomposes division by a compile-time beta into reciprocal
@@ -122,7 +125,7 @@ def _gradient_pair(x, y, dz, u, s, gate, sigmoid_arg, tg, tu, clamped, limit, si
             1,
         )
         dx = torch.where(x > limit, 0.0, (dz * u) * ds)
-        dy = torch.where((y > limit) | (y < -limit), 0.0, dz * gate)
+        dy = torch.where((y >= -limit) & (y <= limit), dz * gate, 0.0)
     elif situ:
         ds = (1.0 - tg * tg) * s + gate * (1.0 - s)
         dx = (dz * u) * ds

@@ -39,6 +39,7 @@ import torch
 from .helion_blockscaled import _atom_offset
 from .helion_blockscaled import _mx_scale_inverse
 from .helion_blockscaled_activation import _activation_terms
+from .helion_blockscaled_activation import _clamped_up
 from .helion_blockscaled_activation import _gradient_pair
 from .helion_mxfp8_batched import _bf16_pair
 from .helion_mxfp8_batched import _gate_pair
@@ -383,12 +384,6 @@ def _factors_of(word, table):
     return a0, a1, b0, b1
 
 
-def _clamped_up(y, limit):
-    """The up factor of the clamped gate, as ``_activation_terms`` forms it."""
-    low = torch.where(y > -limit, y, -limit)
-    return torch.where(low < limit, low, limit) + 1.0
-
-
 def _products(
     gate, up, gate_factors, up_factors, clamped, alpha, limit, situ, gate_beta, up_beta
 ):
@@ -425,8 +420,8 @@ def _gradients(
         return (
             torch.where(x0 > limit, 0.0, (z0 * u0) * b0),
             torch.where(x1 > limit, 0.0, (z1 * u1) * b1),
-            torch.where((y0 > limit) | (y0 < -limit), 0.0, z0 * a0),
-            torch.where((y1 > limit) | (y1 < -limit), 0.0, z1 * a1),
+            torch.where((y0 >= -limit) & (y0 <= limit), z0 * a0, 0.0),
+            torch.where((y1 >= -limit) & (y1 <= limit), z1 * a1, 0.0),
         )
     return (
         ((z0 * y0) * a0) * b0,
