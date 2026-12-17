@@ -1978,11 +1978,12 @@ def _normalize_cute_mma_dag(
     derived = cast("str", config[MMA_DAG_DERIVED_KEY])
     block_sizes = config.get("block_sizes")
     assert isinstance(block_sizes, list)
+    valid_block_ids = config_spec.block_sizes.valid_block_ids()
     indices = {
         axis.block_id: config_spec.block_sizes.block_id_to_index(axis.block_id)
         for axis in facts.axes
         if axis.kind in (AXIS_ROOT, AXIS_LOOP, AXIS_LEAD)
-        and axis.block_id in config_spec.block_sizes.valid_block_ids()
+        and axis.block_id in valid_block_ids
     }
     # Leading root tiles are batch coordinates: one row per CTA.
     for axis in facts.axes:
@@ -1993,7 +1994,7 @@ def _normalize_cute_mma_dag(
     }
     for block_id in facts.configured_blocks:
         # The blocks the configured rdims are multiples of.
-        if block_id in config_spec.block_sizes.valid_block_ids():
+        if block_id in valid_block_ids:
             sizes_by_block[block_id] = block_sizes[
                 config_spec.block_sizes.block_id_to_index(block_id)
             ]
@@ -2326,23 +2327,14 @@ def _normalize_cute_mma_dag(
             # No ordinary lowering to fall back to
             # (``enable_cute_mma_dag_search``): the binding's first config
             # the owner lowers (``CuteMmaDagFacts.witness``), which the
-            # binding has (``key_runtime_owner_pass``).  The repairs only
-            # shrink a tile: at head dim 512 or with 128 query heads over
-            # one KV head none runs the default request, which takes it.
+            # binding has (``key_runtime_owner_pass``).  The warp repair
+            # only shrinks a tile: at head dim 512 or with 128 query heads
+            # over one KV head none runs the default request, which takes it.
             witness = facts.witness
             if witness is None:
                 raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
             config[MMA_DAG_KEY] = witness.mode
             repaired = (dict(witness.sizes), witness.warps, witness.stages)
-            # (The write-back below leaves the configured blocks to the
-            # config.  The witness names them, as the ladders' seeds do, or
-            # was admitted at the smallest sizes of those it does not name,
-            # as a repair's is: the facts are matched at them,
-            # ``match_mma_dag``.)
-            for block_id, low, _high in facts.configured_ranges:
-                block_sizes[config_spec.block_sizes.block_id_to_index(block_id)] = (
-                    witness.sizes.get(block_id, low)
-                )
         if repaired is None:
             config[MMA_DAG_KEY] = MMA_DAG_OFF
             _pin_paired_knobs(config)
@@ -2377,6 +2369,12 @@ def _normalize_cute_mma_dag(
         for block_id, index in indices.items():
             if block_id in new_sizes:
                 block_sizes[index] = new_sizes[block_id]
+        for block_id in facts.configured_blocks:
+            # (The repair resized the configured rdims through their blocks.)
+            if block_id in new_sizes and block_id in valid_block_ids:
+                block_sizes[config_spec.block_sizes.block_id_to_index(block_id)] = (
+                    new_sizes[block_id]
+                )
         sizes_by_block = dict(new_sizes)
         # The repaired split axis slice names the split count (1 when
         # the repair kept the whole axis, or fell back to the warp mode);

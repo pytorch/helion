@@ -1167,6 +1167,36 @@ def _ladder_for(facts: CuteMmaDagFacts, index: int) -> tuple[int, ...]:
     return TCGEN05_N_LADDER
 
 
+def _configured_ladder(facts: CuteMmaDagFacts, block_id: int) -> tuple[int, ...]:
+    """The sizes of configured block ``block_id`` within its range at which
+    every fragment rdim it sizes is a tile of that rdim's ladder
+    (``_ladder_for``), in the first such rdim's ladder order: a ``q_block``
+    of 16 or 32 for rows of ``4 * q_block``, 4, 8, 2 or 1 pages for columns
+    of ``16 * pages``.  Empty where no size does (a decode bucket's
+    ``q_block`` of one)."""
+    low, high = next(
+        (low, high) for block, low, high in facts.configured_ranges if block == block_id
+    )
+    rdims = [
+        index
+        for index, axis in enumerate(facts.axes)
+        if axis.configured is not None
+        and axis.configured[0] == block_id
+        and any(index in frag for frag in facts.frags)
+    ]
+    if not rdims:
+        return ()
+    ladders = [_ladder_for(facts, index) for index in rdims]
+    ranked: list[tuple[int, int]] = []
+    for size in (1 << shift for shift in range(12)):
+        if not low <= size <= high:
+            continue
+        tiles = [facts.block_size(index, {block_id: size}) for index in rdims]
+        if all(tile in ladder for tile, ladder in zip(tiles, ladders, strict=True)):
+            ranked.append((ladders[0].index(cast("int", tiles[0])), size))
+    return tuple(size for _rank, size in sorted(ranked))
+
+
 def _tunable_axes(facts: CuteMmaDagFacts) -> list[tuple[int, AxisFacts]]:
     """The axes a tcgen05 seed / repair chooses sizes for: the root and
     loop tiles and the cluster-split axis's per-CTA slice."""
@@ -1194,8 +1224,11 @@ def tcgen05_repair(
 ) -> tuple[dict[int, int], int, int] | None:
     """A legal tcgen05 ``(sizes, warps, stages)`` near the request: fewer
     stages first, then the other warp count, then the tunable tiles from
-    the ladders (None: nothing legal)."""
+    the ladders (None: nothing legal).  The blocks the configured rdims
+    are multiples of walk the sizes that put their fragment rdims on the
+    ladders (``_configured_ladder``), after the requested size."""
     from .cute_mma_dag import mma_dag_config_reason
+    from .cute_mma_dag import mma_dag_configured_repair_sizes
 
     tc = facts.tcgen05
     if tc is None:
@@ -1208,6 +1241,8 @@ def tcgen05_repair(
             current[axis.block_id] = value
         else:
             current[axis.block_id] = axis.extent if index == facts.split_axis else 64
+    configured = mma_dag_configured_repair_sizes(facts, sizes)
+    current.update(configured)
     warps_now = warps if warps in TCGEN05_WARP_CHOICES else TCGEN05_DEFAULT_WARPS
     stages_now = stages if stages in MMA_DAG_STAGE_CHOICES else TCGEN05_DEFAULT_STAGES
     assert type(warps_now) is int and type(stages_now) is int
@@ -1216,9 +1251,14 @@ def tcgen05_repair(
     ] or [1]
     ladders = [
         (current[axis.block_id], *_ladder_for(facts, index)) for index, axis in tunable
+    ] + [
+        tuple(dict.fromkeys((size, *_configured_ladder(facts, block_id))))
+        for block_id, size in configured.items()
     ]
-    for choice in itertools.product(*ladders):
+    for full_choice in itertools.product(*ladders):
+        choice = full_choice[: len(tunable)]
         candidate = dict(current)
+        candidate.update(zip(configured, full_choice[len(tunable) :], strict=True))
         for (_index, axis), tile in zip(tunable, choice, strict=True):
             if axis.extent % tile:
                 break

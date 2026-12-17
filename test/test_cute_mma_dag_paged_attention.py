@@ -8,8 +8,10 @@ mode at any tile and in the tensor-memory mode at 64 or 128 fragment rows.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
+import random
 import re
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -22,7 +24,9 @@ from helion._compiler.cute import cute_mma_dag as dag
 from helion._compiler.cute import cute_mma_dag_tcgen05_regions as regions
 from helion._compiler.cute import ir_passes
 from helion._compiler.cute.autotune.heuristics.cute_mma_dag import CuteMmaDagHeuristic
+from helion._compiler.cute.cute_mma_dag_tcgen05 import _configured_ladder
 from helion._compiler.cute.cute_mma_dag_tcgen05 import _tma_dims
+from helion._compiler.cute.cute_mma_dag_tcgen05 import tcgen05_repair
 from helion._compiler.cute.memory_ops import (
     _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
 )
@@ -192,9 +196,17 @@ def test_one_binding_serves_every_size_of_a_bucket() -> None:
         for signature in signatures
     )
     # The ordinary lowering's knobs are no coordinates of the search, and
-    # cover no config with the mode off.
+    # cover no config with the mode off: the one group, the launch-bounds
+    # hint's, pairs the owner's decoded default.
     spec = bound.config_spec
-    assert spec.compiler_coverage_groups == ()
+    assert [group.mechanism for group in spec.compiler_coverage_groups] == [
+        "cute.matmul_min_blocks"
+    ]
+    assert {
+        witness.carrier.config["cute_mma_dag"]
+        for group in spec.compiler_coverage_groups
+        for witness in group.witnesses
+    } == {"warp"}
     assert not [key for key in spec._flat_fields() if key.startswith("cute_fragment")]
 
 
@@ -251,14 +263,12 @@ def test_off_is_no_value_of_a_runtime_owner_binding() -> None:
         witness.warps,
         witness.stages,
     )
-    # Its tiles too, not the request's: of every configured block the size
-    # the witness names, else the smallest, at which it was admitted.  The
-    # result normalizes to itself.
-    lows = {block: low for block, low, _high in facts.configured_ranges}
-    assert sorted(lows) == [0, 1, 2]
-    assert config["block_sizes"] == [
-        witness.sizes.get(block, lows[block]) for block in (0, 1, 2)
-    ]
+    # Its tiles too, not the request's: the size the witness names for
+    # every configured block, at which it was admitted.  The result
+    # normalizes to itself.
+    blocks = [block for block, _low, _high in facts.configured_ranges]
+    assert blocks == [0, 1, 2]
+    assert config["block_sizes"] == [witness.sizes[block] for block in blocks]
     with cpu_target(), bound.env:
         assert dict(spec.normalized_config(config)) == config
     # A tensor-memory request that no tensor-memory tile repairs takes the
@@ -298,7 +308,7 @@ def test_off_is_no_value_of_a_runtime_owner_binding() -> None:
         reference = dict(spec.autotune_reference_config())
         knobs = dag.mma_dag_owner_knobs(
             facts,
-            {block: reference["block_sizes"][block] for block in lows},
+            {block: reference["block_sizes"][block] for block in blocks},
             None,
             None,
         )
@@ -644,9 +654,9 @@ def test_the_runtime_owner_decision_follows_the_owner_admission() -> None:
     assert "off" not in bound.config_spec.cute_mma_dag.choices
 
 
-# Heads whose runtime-owner binding no warp repair runs.  The repairs only
-# shrink a tile: at head dim 512, 32 query heads over one KV head at one
-# page a loop are a 32x16 fragment that eight warps cannot tile and four
+# Heads whose runtime-owner binding no warp repair runs.  The warp repair
+# only shrinks a tile: at head dim 512, 32 query heads over one KV head at
+# one page a loop are a 32x16 fragment that eight warps cannot tile and four
 # cannot hold in registers, and the first seed of the warp ladder (two
 # pages at eight warps) is the witness; 128 query heads over one KV head
 # have no warp tile at all, and the tensor-memory repair's is.
@@ -703,13 +713,10 @@ def test_a_runtime_owner_binding_no_warp_repair_runs(heads: str) -> None:
                 witness.warps,
                 witness.stages,
             )
-        # The request takes the witness's tiles as well: of the configured
-        # blocks the size it names, else the smallest, which it was admitted
-        # at.  The result normalizes to itself.
-        lows = {block: low for block, low, _high in facts.configured_ranges}
-        assert request["block_sizes"] == [
-            witness.sizes.get(block, lows.get(block)) for block in (0, 1, 2)
-        ]
+        # The request takes the witness's tiles as well: the size it names
+        # for every configured block, which it was admitted at.  The result
+        # normalizes to itself.
+        assert request["block_sizes"] == [witness.sizes[b] for b in (0, 1, 2)]
         for config in (request, reference):
             assert dict(spec.normalized_config(config)) == config
         if heads == "head dim 512":
@@ -742,7 +749,7 @@ def test_a_runtime_owner_binding_no_warp_repair_runs(heads: str) -> None:
 def test_the_witness_fallback_sizes_the_query_block_too(heads: str) -> None:
     # A prefill bucket, whose query block the config sizes (at decode it is
     # one token): the fallback gives every configured block the size the
-    # witness names, else the smallest, the query block included.
+    # witness names, the query block included.
     module = import_path(EXAMPLES_DIR / "paged_attention.py")
     args = paged_batch([40, 33], [100, 200], **_NO_WARP_REPAIR[heads])
     bound = _bind(module, args)
@@ -765,9 +772,7 @@ def test_the_witness_fallback_sizes_the_query_block_too(heads: str) -> None:
         with patch.object(dag, "mma_dag_repair", return_value=None):
             spec.normalize(request, _fix_invalid=True)
         assert request["cute_mma_dag"] == witness.mode
-        assert request["block_sizes"] == [
-            witness.sizes.get(block, lows[block]) for block in (0, 1, 2)
-        ]
+        assert request["block_sizes"] == [witness.sizes[b] for b in (0, 1, 2)]
         assert dict(spec.normalized_config(request)) == request
 
 
@@ -2001,19 +2006,16 @@ def test_shared_memory_exchange_counts_in_the_warp_mode() -> None:
 
 
 def test_repaired_tile_keeps_a_shared_memory_exchange_that_fits() -> None:
-    # One warp cannot run 32 tokens (128 rows): the config is refused, and
-    # its repair, which searches under the solver's routes, returns a tile,
-    # warps and stages (patched in: [32, 4, 2] at eight warps).  The
-    # exchange is judged at that tile: it stays ``smem`` where its tiles fit
+    # One warp cannot run 64 tokens (256 rows): the config is refused, and
+    # the repair, which searches under the solver's routes, halves q_block
+    # to 32 tokens at eight warps and keeps the stage depth.  The exchange
+    # is judged at the repaired tile: it stays ``smem`` where its tiles fit
     # beside the tile's (four slots) and takes the solver's routes where
     # they do not (six).
-    config = {**_SMEM_EXCHANGE, "block_sizes": [32, 4, 4], "cute_mma_dag_warps": 1}
-    tile = dict(
-        zip(_bound().config_spec.block_sizes.valid_block_ids(), [32, 4, 2], strict=True)
-    )
+    config = {**_SMEM_EXCHANGE, "block_sizes": [64, 4, 4], "cute_mma_dag_warps": 1}
     for stages, exchange in ((6, "auto"), (4, "smem")):
-        with patch.object(dag, "mma_dag_repair", return_value=(tile, 8, stages)):
-            repaired = _repaired(**config)
+        repaired = _repaired(**{**config, "cute_mma_dag_stages": stages})
+        assert repaired["block_sizes"] == [32, 4, 4]
         assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (
             8,
             stages,
@@ -2048,3 +2050,150 @@ def test_unnamed_stages_are_chosen_under_the_shared_memory_exchange() -> None:
     repaired = _repaired(**six)
     assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (8, 6)
     assert repaired["cute_mma_dag_exchange"] == "auto"
+
+
+def test_repair_resizes_the_configured_blocks() -> None:
+    # The example's tiles are its configured blocks: q_block sizes the rows
+    # (4 * q_block) and the query rows' vector (q_block), each loop's pages
+    # its keys (16 * pages).  A refused tile is repaired through them, and
+    # the config's block sizes carry the repaired tile.
+    facts = _bound().config_spec.cute_mma_dag_facts
+    assert facts is not None
+    sizes, warps, stages = dag.mma_dag_repair(facts, {0: 64, 1: 32, 2: 32}, 4, 2)
+    assert ({block: sizes[block] for block in (0, 1, 2)}, warps, stages) == (
+        {0: 16, 1: 8, 2: 8},
+        8,
+        2,
+    )
+    assert dag.mma_dag_config_reason(facts, sizes, warps, stages) is None
+    # A halving of q_block halves both of its rdims, down to the padded
+    # row: two tokens are eight rows of a sixteen-row fragment, as one is.
+    assert dag.mma_dag_configured_halving(facts, {**sizes, 0: 8}, 0) == 32
+    assert dag.mma_dag_configured_halving(facts, {**sizes, 0: 2}, 0) is None
+    # The tensor-memory repair walks q_block onto its 64- and 128-row tiles
+    # rather than leaving the mode.  Each block tries its requested size
+    # first, then its ladder: the 64-key tile of four pages before 128, 32
+    # and 16 keys.
+    assert _configured_ladder(facts, 0) == (16, 32)
+    assert _configured_ladder(facts, 1) == (4, 8, 2, 1)
+    tensor = tcgen05_repair(facts, {0: 8, 1: 4, 2: 4}, 4, 2)
+    assert tensor is not None
+    assert {block: tensor[0][block] for block in (0, 1, 2)} == {0: 16, 1: 4, 2: 4}
+    # Two pages a loop run at 64 rows: only q_block moves.
+    tensor = tcgen05_repair(facts, {0: 8, 1: 2, 2: 2}, 4, 2)
+    assert tensor is not None
+    assert {block: tensor[0][block] for block in (0, 1, 2)} == {0: 16, 1: 2, 2: 2}
+    # 16 pages (256 keys) and 8 (128 keys) hold too many fp32 columns a
+    # thread at 64 rows: both loops take four pages, not one.
+    tensor = tcgen05_repair(facts, {0: 16, 1: 16, 2: 16}, 4, 2)
+    assert tensor is not None
+    assert {block: tensor[0][block] for block in (0, 1, 2)} == {0: 16, 1: 4, 2: 4}
+    repaired = _repaired(
+        block_sizes=[64, 32, 32],
+        cute_mma_dag="warp",
+        cute_mma_dag_warps=4,
+        cute_mma_dag_stages=2,
+    )
+    assert repaired["block_sizes"] == [16, 8, 8]
+    assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (8, 2)
+    assert "_helion_mma_dag" in _source(**repaired)
+
+
+# The example's ``main`` batches: decodes, prefills and a 2048-token prompt
+# (q_block up to 2048), and 32 decodes (a q_block of one).
+_MAIN_BATCHES = {
+    "mixed": (
+        [1, 1, 1, 128, 512, 2048, 333, 1],
+        [4096, 1023, 77, 512, 1024, 2048, 1000, 3],
+    ),
+    "decode": ([1] * 32, [1024 + 7 * i for i in range(32)]),
+}
+
+
+@functools.cache
+def _main_bound(batch: str) -> BoundKernel[object]:
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    return _bind(module, paged_batch(*_MAIN_BATCHES[batch], **_HEADS))
+
+
+def test_repair_keeps_a_configured_block_in_its_range() -> None:
+    # The decode batch's bucket registers q_block over (1, 1): a refused
+    # request of 32 tokens (an example config written for prefills) is
+    # repaired from one token, which runs at the requested warps and stages,
+    # rather than keeping 128 rows for the bucket's four at eight warps.
+    facts = _main_bound("decode").config_spec.cute_mma_dag_facts
+    assert facts is not None
+    assert facts.configured_ranges[0] == (0, 1, 1)
+    sizes, warps, stages = dag.mma_dag_repair(facts, {0: 32, 1: 4, 2: 4}, 2, 4)
+    assert ({block: sizes[block] for block in (0, 1, 2)}, warps, stages) == (
+        {0: 1, 1: 4, 2: 4},
+        2,
+        4,
+    )
+
+
+# The example with its query blocks counted by a root tile of q_block
+# tokens, which tiles no dot: q_block's block is a lead's as well as the
+# block of the configured rows.
+_LEAD_BLOCK = (
+    (_LEAD, "    num_q_blocks = q.size(0) + num_seqs * q_block_size\n"),
+    (
+        "[num_q_blocks, num_heads], block_size=[1, num_queries_per_kv]",
+        "[num_q_blocks, num_heads], block_size=[q_block_size, num_queries_per_kv]",
+    ),
+    ("        gid = q_blk_tile.begin\n", "        gid = q_blk_tile.id\n"),
+)
+
+
+def test_repair_leaves_a_lead_block_at_one_row(tmp_path: Path) -> None:
+    # Normalization pins a lead to one row: four rows of a padded 16-row
+    # fragment, which no tensor-memory tile takes.  The repair keeps the
+    # block there, so a tensor-memory request takes the warp mode rather
+    # than a 64-row tile that the next normalization undoes.
+    bound = _bind(example_variant(tmp_path, "lead_block", *_LEAD_BLOCK))
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    leads = [axis.block_id for axis in facts.axes if axis.kind == dag.AXIS_LEAD]
+    assert 0 in leads and any(axis.configured == (0, 4) for axis in facts.axes)
+    assert dag.mma_dag_configured_repair_sizes(facts, {0: 1, 1: 4, 2: 4}) == {
+        1: 4,
+        2: 4,
+    }
+    config = dict(helion.Config(block_sizes=[1, 4, 4], cute_mma_dag="tcgen05"))
+    with cpu_target(), bound.env:
+        spec.normalize(config, _fix_invalid=True)
+        assert (config["block_sizes"], config["cute_mma_dag"]) == ([1, 4, 4], "warp")
+        assert dict(spec.normalized_config(config)) == config
+
+
+@pytest.mark.parametrize("batch", sorted(_MAIN_BATCHES))
+def test_random_draws_repair_to_configs_that_run(batch: str) -> None:
+    # A search decodes its random draws with the repair (``fix_invalid``)
+    # and admits a config only where strict normalization keeps it, as
+    # ``to_code`` does first: every repaired draw must pass, and one renders
+    # (the first tensor-memory draw where the mode has tiles, as the mixed
+    # batch's 64- and 128-row ones).
+    bound = _main_bound(batch)
+    spec = bound.config_spec
+    state = random.getstate()
+    random.seed(5284)
+    try:
+        with cpu_target(), bound.env:
+            generation = spec.create_config_generation()
+            configs = [
+                generation.unflatten(generation.random_flat()) for _ in range(64)
+            ]
+            for config in configs:
+                spec.normalize(copy.deepcopy(config.config))
+    finally:
+        random.setstate(state)
+    modes = {config["cute_mma_dag"] for config in configs}
+    assert modes == ({"tcgen05", "warp"} if batch == "mixed" else {"warp"})
+    shown = next(
+        config
+        for config in configs
+        if config["cute_mma_dag"] == ("tcgen05" if batch == "mixed" else "warp")
+    )
+    with cpu_target():
+        assert "_helion_mma_dag" in bound.to_code(shown)
