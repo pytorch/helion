@@ -1274,6 +1274,7 @@ class TritonBackend(Backend):
             "_helion_tensor_descriptor": "from triton.tools.tensor_descriptor import TensorDescriptor as _helion_tensor_descriptor",
             "helion_dist_utils": "from helion.runtime.triton import dist_utils as helion_dist_utils",
             "helion_prefetch_code": "from helion.runtime.triton import prefetch_code as helion_prefetch_code",
+            "helion_tma_cache_policy": "from helion.runtime.triton import tma_cache_policy as helion_tma_cache_policy",
             "helion_tensor_maps": "from helion.runtime.triton import tensor_maps as helion_tensor_maps",
             "helion_triton_helpers": "from helion.runtime.triton import helpers as helion_triton_helpers",
             "nvshmem": "import torch.distributed._symmetric_memory._nvshmem_triton as nvshmem",
