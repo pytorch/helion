@@ -149,8 +149,8 @@ def cand_pick(cand, row, n, kept, k: int, out, lo: int, hi: int, steps: int):
 
 # A row's threshold digit by digit over the key's bits (keys >= 0, 31 bits): level l histograms the row's
 # keys by their digit (key - prefix) >> RADIX_SHIFTS[l] (bins 0 .. RADIX_BINS[l] - 1; bin RADIX_ABOVE: keys
-# above the prefix's range, counted once a chunk; keys below it or none go to the 128 discard bins from
-# RADIX_DISCARD, which nothing reads), and the digit is the largest j with at least k keys >= prefix |
+# above the prefix's range, counted once a chunk; keys below it or none add nothing: their atomics are
+# masked off), and the digit is the largest j with at least k keys >= prefix |
 # (j << shift); after the last level the prefix is the threshold. The row's chunks are separate tasks (any
 # number of them) that add every key to its bin atomically in counts[row, level, :] ([rows, levels,
 # RADIX_SLOTS] int32, zeroed before level 0); a level reads the previous ones' complete histograms (a root
@@ -161,8 +161,7 @@ def cand_pick(cand, row, n, kept, k: int, out, lo: int, hi: int, steps: int):
 RADIX_SHIFTS = (20, 10, 0)
 RADIX_BINS = (2048, 1024, 1024)
 RADIX_ABOVE = 2048
-RADIX_DISCARD = 2176
-RADIX_SLOTS = 2304
+RADIX_SLOTS = 2176  # (the bins and RADIX_ABOVE, padded to 128 words)
 
 
 def radix_digit(counts, row, level: int, k: int):
@@ -185,30 +184,31 @@ def radix_prefix(counts, row, level: int, k: int):
     return pfx
 
 
-def radix_count(key, cols, pfx, row, level: int, counts):
-    """Add the chunk's ``key`` (int32, -1 for none; ``cols``: their indices) to level ``level``'s
-    histogram in ``counts[row]`` (``pfx``: ``radix_prefix``'s, None at level 0). Keys above the range count once a chunk;
-    keys below it (and none) go to 128 discard bins (by col % 128) so their atomics do not queue on
-    one address."""
+def radix_count(key, pfx, row, level: int, counts):
+    """Add the chunk's ``key`` (int32, -1 for none) to level ``level``'s histogram in ``counts[row]``
+    (``pfx``: ``radix_prefix``'s, None at level 0). Keys above the range count once a chunk; keys below
+    it (and none) do no atomic (masked off: most keys past level 0)."""
     shift = RADIX_SHIFTS[level]
-    discard = RADIX_DISCARD + (cols & 127)
     if pfx is None:  # (level 0: every key is in the range)
-        d = torch.where(key < 0, discard, key >> shift)
+        keep = key >= 0
+        d = key >> shift
     else:
         rel = key - pfx
         above = rel >= (RADIX_BINS[level] << shift)
-        d = torch.where((rel < 0) | above, discard, rel >> shift)
+        keep = (rel >= 0) & ~above
+        d = rel >> shift
         hl.atomic_add(counts, [row, level, RADIX_ABOVE], _count(above))
-    hl.atomic_add(counts, [row, level, d], d * 0 + 1)
+    hl.atomic_add(counts, [row, level, d], d * 0 + 1, extra_mask=keep)
 
 
-def radix_count0_rows(key, cols, row, counts_flat, n: int):
-    """Level 0 of several rows' keys at once: ``key`` [rows, m] (int32, -1 for none), ``cols`` [1, m]
-    their indices, ``row`` [rows, 1] the rows, into ``counts_flat`` (``counts`` flattened: a single
-    gather index, n = rows * m elements)."""
-    d = torch.where(key < 0, RADIX_DISCARD + (cols & 127), key >> RADIX_SHIFTS[0])
-    idx = (row * (len(RADIX_SHIFTS) * RADIX_SLOTS) + d).reshape(n)
-    hl.atomic_add(counts_flat, [idx], idx * 0 + 1)
+def radix_count0_rows(key, row, counts_flat, n: int):
+    """Level 0 of several rows' keys at once: ``key`` [rows, m] (int32, -1 for none), ``row``
+    [rows, 1] the rows, into ``counts_flat`` (``counts`` flattened: a single gather index, n = rows * m
+    elements)."""
+    idx = (row * (len(RADIX_SHIFTS) * RADIX_SLOTS) + (key >> RADIX_SHIFTS[0])).reshape(
+        n
+    )
+    hl.atomic_add(counts_flat, [idx], idx * 0 + 1, extra_mask=(key >= 0).reshape(n))
 
 
 def radix_stats(key, t, row, chunk, stats):
