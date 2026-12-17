@@ -164,6 +164,15 @@ class AccRingsShort(exc.Base):
         return f"gluon ring: {self}"
 
 
+class RingShareFallback(exc.Base):
+    """The gluon ring cannot give an operand several dots read one slot
+    (``RingLowering._take_shared``): regenerate it with a slot a reader, as
+    before."""
+
+    def report(self) -> str:
+        return f"gluon ring share fallback: {self}"
+
+
 class RingFillFallback(exc.Base):
     """The gluon ring cannot take this kernel's computed dot operands as body
     fills (``RingLowering._fill``): regenerate it with the ring but no fills,
@@ -421,6 +430,9 @@ class SyncRole:
     publication: bool = False
     # A zero-valued wait token feeding task PIDs.
     zero: bool = False
+    # A CTA barrier's own proxy fence (``cta_barrier``): it orders the CTA's own
+    # accesses around the barrier, no dependency on another root's writes.
+    local: bool = False
     # The wait as a one-warp partition runs it, free of the body's tensor
     # layouts (None: as emitted).
     scalar: ast.stmt | None = None
@@ -1560,20 +1572,28 @@ class DeviceFunction:
         )
         return [drain]
 
-    def async_load_fence(self) -> list[ast.stmt]:
-        """Order a completed acquire before later TMA global reads or writes."""
+    def async_load_fence(self, local: bool = False) -> list[ast.stmt]:
+        """Order a completed acquire before later TMA global reads or writes
+        (``local``: a CTA barrier's, ``SyncRole.local``)."""
         if not self.uses_async_proxy_global:
             return []
-        return [
-            self._thread_asm("async_load_fence", "fence.proxy.async.global;", "wait")
-        ]
+        fence = self._thread_asm(
+            "async_load_fence", "fence.proxy.async.global;", "wait"
+        )
+        if local:
+            name = cast("ast.Name", cast("ast.Assign", fence).targets[0]).id
+            self.sync_roles[name].local = True
+        return [fence]
 
-    def cta_barrier(self, barrier: str = "tl.debug_barrier()") -> list[ast.stmt]:
-        """A barrier that also orders TMA global accesses across threads."""
+    def cta_barrier(
+        self, barrier: str = "tl.debug_barrier()", local: bool = True
+    ) -> list[ast.stmt]:
+        """A barrier that also orders TMA global accesses across threads; its
+        fence ``local`` but for a grid barrier's (other CTAs' writes)."""
         return [
             *self.async_store_drain(),
             statement_from_string(barrier),
-            *self.async_load_fence(),
+            *self.async_load_fence(local=local),
         ]
 
     def cta_read_barrier(self) -> list[ast.stmt]:
@@ -1581,7 +1601,10 @@ class DeviceFunction:
         loaded or stored with plain accesses: bar.sync completes those, and
         the proxy fence orders them before a later TMA write.  A TMA store
         among them needs ``async_store_drain`` first."""
-        return [statement_from_string("tl.debug_barrier()"), *self.async_load_fence()]
+        return [
+            statement_from_string("tl.debug_barrier()"),
+            *self.async_load_fence(local=True),
+        ]
 
     def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
         """Drop ``fence.proxy.async.global`` from each drain or wait whose

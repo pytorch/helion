@@ -2465,6 +2465,8 @@ def codegen_tmem_dot(
     scale_slots: tuple[str, str] | None = None,
     step: bool = False,
     carry: tuple[str, ...] | None = None,
+    keep: bool = False,
+    counted: bool = True,
 ) -> ast.AST | TensorMemoryValue:
     """The dot as a tcgen05 MMA, its accumulator in tensor memory through its loop
     (``resident``, or ``ring``'s: claimed and taken around the loop, or around
@@ -2473,7 +2475,10 @@ def codegen_tmem_dot(
     its result in (``chained``), its own result read only if no dot accumulates
     onto it.  It completes on ``completion`` (a ring channel's ``done``,
     ``count``, ``S``), else on its own; a scaled one on a channel takes its
-    block scales in ``scale_slots`` (the ring's ``slot_scales`` of each)."""
+    block scales in ``scale_slots`` (the ring's ``slot_scales`` of each).
+    ``keep``: its MMA frees no channel slot (``KEEP``: other readers of a shared
+    slot follow); ``counted``: it steps the channel's counter (not a shared
+    slot's later reader, which completes on the step its first reader took)."""
     cg = cast("GenerateAST", interp.cg)
     device_function = cg.device_function
     a_pos, b_pos = matmul_operand_positions()[node.target]
@@ -2699,9 +2704,15 @@ def codegen_tmem_dot(
             b_scale=operand_asts[b_scale],
         )
     else:
+        if keep and sync:
+            from ..device_function import RingShareFallback
+
+            raise RingShareFallback(
+                f"{node.name}: a synchronous MMA reads a shared slot"
+            )
         call = expr_from_string(
             f"{ALIAS}.tmem_dot({{a}}, {{b}}, {tmem}, {sync}"
-            f"{f', {own[0]}' if beside else ''})",
+            f"{f', {own[0]}' if beside else ''}{', KEEP=True' if keep else ''})",
             a=operand_asts[a_pos],
             b=operand_asts[b_pos],
         )
@@ -2711,7 +2722,7 @@ def codegen_tmem_dot(
         if tmem_ops
         else create(ast.Expr, value=call)
     )
-    for counter in (count, own[1]) if beside else (count,):
+    for counter in (*((count,) if counted else ()), *((own[1],) if beside else ())):
         cg.add_statement(statement_from_string(f"{counter} = {counter} + 1"))
     if fresh not in ("0", "1"):
         cg.add_statement(statement_from_string(f"{fresh} = 0"))

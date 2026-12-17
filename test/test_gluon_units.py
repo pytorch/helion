@@ -105,6 +105,26 @@ pytestmark = pytest.mark.cpu_only
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def _keys_against_two_queries(
+    k: torch.Tensor, qa: torch.Tensor, qb: torch.Tensor
+) -> torch.Tensor:
+    """Each step's keys read by two dots fresh at each step (one TMA load, two
+    readers: a shared slot), their products summed over the steps."""
+    batches, steps, n, d = k.size()
+    m = qa.size(1)
+    out = torch.empty([batches, m, n], dtype=torch.float32, device=k.device)
+    for tile_b in hl.tile(batches, block_size=1):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for tile_s in hl.tile(steps, block_size=1):
+            keys = k[tile_b.begin, tile_s.begin, :, :]
+            a = hl.dot(qa[tile_b.begin, :, :], keys.T, out_dtype=torch.float32)
+            b = hl.dot(qb[tile_b.begin, :, :], keys.T, out_dtype=torch.float32)
+            acc = acc + a * b
+        out[tile_b.begin, :, :] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def _scale_then_wtx(x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
     """``scale_then_wx`` with the weight stored transposed ([k, n])."""
     m, k = x.size()
@@ -3957,7 +3977,7 @@ class TestMmaLoop(TestCase):
         acquire the MMA side keeps only for a slot it names (dead-assignment
         elimination drops the rest): a dot reading a slot by any other name
         would run ahead of its TMA.  Plain and packed slots (flash attention,
-        two page boxes a slot), and the held and carried operands beside them."""
+        two page boxes a slot), a slot two dots read (F28), and the held and carried operands beside them."""
 
         def waits(code: str) -> int:
             (mma,) = [
@@ -4018,6 +4038,8 @@ class TestMmaLoop(TestCase):
         w = torch.empty([256, 512], dtype=torch.bfloat16)
         packed = torch.empty([8, 2, 64, 64], dtype=torch.bfloat16)
         bounds = torch.empty([2], dtype=torch.int32)
+        keys = torch.empty([4, 6, 128, 64], dtype=torch.bfloat16)
+        queries = torch.empty([4, 64, 64], dtype=torch.bfloat16)
         for kernel, args, config, needle in (
             (paired_attention, (q, pages, pages), {"block_sizes": []}, "hold_wait("),
             (
@@ -4028,6 +4050,12 @@ class TestMmaLoop(TestCase):
                     "range_warp_specializes": [None, True, None, True],
                 },
                 "pack_n",
+            ),
+            (
+                _keys_against_two_queries,
+                (keys, queries, queries),
+                {"block_sizes": []},
+                "KEEP=True",
             ),
         ):
             with self.subTest(kernel=kernel.name):
