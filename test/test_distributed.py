@@ -1005,7 +1005,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     @skipIfNotCUDA()
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
-    def test_async_release_publishes_keyed_counters(self) -> None:
+    def test_publisher_publishes_keyed_counters(self) -> None:
         """A ring kernel's body posts its dot tiles' keyed peer releases to the
         publisher partition, which issues them in batches
         (most workers run two tasks, on a ring of two posts: it wraps and the
