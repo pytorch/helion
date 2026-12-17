@@ -1306,7 +1306,7 @@ class TestInbandCodegen(TestCase):
             compile_ttgir(code, args, pathlib.Path(directory) / "kernel.py")
 
     @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
-    def test_async_release_posts_to_a_publisher(self) -> None:
+    def test_keyed_releases_post_to_a_publisher(self) -> None:
         """A ring kernel's body posts each task's keyed peer release (the
         counter word) after its drain and CTA barrier, and its end word right
         after the last (ahead of the next root); a one-warp publisher partition
