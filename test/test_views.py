@@ -21,11 +21,14 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfPallas
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessChunkLowering
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
+from helion._testing.squeeze_overloads import squeeze_overloads
+from helion._testing.tensor_views import chunk_unbind_axes
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -93,6 +96,16 @@ class TestViews(RefEagerTestBase, TestCase):
         torch.testing.assert_close(
             result, torch.nn.functional.softmax(x, dim=1), rtol=1e-2, atol=1e-1
         )
+
+    @skipIfPallas("Pallas has no pre-Inductor squeeze overload lowering")
+    def test_squeeze_default_and_dims(self):
+        x = torch.randn(19, 23, device=DEVICE)
+        for mode in range(4):
+            with self.subTest(mode=mode):
+                _code, actual = code_and_output(
+                    squeeze_overloads, (x, mode), block_sizes=[8, 16]
+                )
+                torch.testing.assert_close(actual, x.sin())
 
     @skipUnlessTensorDescriptor("Tensor descriptor support is required")
     def test_squeeze(self):
@@ -563,29 +576,7 @@ class TestViews(RefEagerTestBase, TestCase):
 
     @skipUnlessChunkLowering
     def test_torch_chunk_unbind_axes(self):
-        @helion.kernel(autotune_effort="none")
-        def fn(
-            x: torch.Tensor, leading_axis: hl.constexpr
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            n, d, k = x.shape
-            d, k = hl.specialize((d, k))
-            lo = x.new_empty((n, d // 2, k))
-            hi = torch.empty_like(lo)
-            for tile in hl.tile(n):
-                values = x[tile, :, :].reshape(tile, d, k)
-                if leading_axis:
-                    # Default dim=0 and the unbound Tensor method form.
-                    transposed = values.permute(1, 0, 2)
-                    left, right = torch.Tensor.chunk(transposed, 2)
-                    a = left.permute(1, 0, 2)
-                    b = right.permute(1, 0, 2)
-                else:
-                    a, b = values.chunk(2, dim=-2)
-                grouped = torch.stack((a, b), dim=0)
-                c, e = grouped.unbind()
-                lo[tile, :, :] = c
-                hi[tile, :, :] = e
-            return lo, hi
+        fn = helion.kernel(chunk_unbind_axes, autotune_effort="none")
 
         x = torch.arange(65 * 8 * 4, device=DEVICE, dtype=torch.float32).reshape(
             65, 8, 4
@@ -612,6 +603,80 @@ class TestViews(RefEagerTestBase, TestCase):
             fn, (x,), block_sizes=[2, 8], flatten_loops=[True]
         )
         torch.testing.assert_close(result, x.flip(-1))
+
+    @onlyBackends(["triton"])
+    def test_stack_promotes_signed_and_unsigned_inputs(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def stack_values(
+            positive: torch.Tensor, negative: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty(
+                (2, positive.numel()), device=positive.device, dtype=torch.int16
+            )
+            for tile in hl.tile(positive.numel()):
+                out[:, tile] = torch.stack((positive[tile], negative[tile]))
+            return out
+
+        positive = torch.tensor([128, 201, 254, 255], device=DEVICE, dtype=torch.uint8)
+        negative = torch.tensor([-1, -128, -5, 17], device=DEVICE, dtype=torch.int8)
+        _, actual = code_and_output(stack_values, (positive, negative), block_sizes=[4])
+        torch.testing.assert_close(actual, torch.stack((positive, negative)))
+
+    @onlyBackends(["triton"])
+    def test_stack_preserves_integer_precision_across_three_dtypes(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def stack_values(
+            x: torch.Tensor, half: torch.Tensor, single: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty((3, x.numel()), device=x.device, dtype=torch.float32)
+            for tile in hl.tile(x.numel()):
+                out[:, tile] = torch.stack((x[tile], half[tile], single[tile]))
+            return out
+
+        integer = torch.tensor([2049, -2049, 4099, 7], device=DEVICE, dtype=torch.int32)
+        half = torch.arange(4, device=DEVICE, dtype=torch.float16)
+        single = torch.arange(4, device=DEVICE, dtype=torch.float32)
+        _, actual = code_and_output(
+            stack_values, (integer, half, single), block_sizes=[4]
+        )
+        torch.testing.assert_close(
+            actual, torch.stack((integer, half, single)), atol=0, rtol=0
+        )
+
+    @onlyBackends(["triton"])
+    def test_stack_rounds_half_values_before_and_during_promotion(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def compute(integer, bf16, x, y, fp32):
+            packed_integer = torch.empty(
+                (2, integer.numel()), dtype=bf16.dtype, device=bf16.device
+            )
+            packed_float = torch.empty(
+                (2, x.numel()), dtype=fp32.dtype, device=fp32.device
+            )
+            for tile in hl.tile(x.numel(), block_size=8):
+                packed_integer[:, tile] = torch.stack((integer[tile], bf16[tile]))
+                packed_float[:, tile] = torch.stack((x[tile] / y[tile], fp32[tile]))
+            return packed_integer, packed_float
+
+        # These integers straddle a bf16 midpoint. Conversion through
+        # fp32 rounds both immediate neighbors onto that midpoint.
+        # The fp16 quotient includes overflow and finite inexact values.
+        values = [16842753, 16842751, -16842753, -16842751, 16842754, 16842752, 2, 17]
+        x = torch.tensor(
+            [65504, -65504, 1, 2, -1, 0.3, 7, 11], device=DEVICE, dtype=torch.float16
+        )
+        y = torch.tensor([0.5, 0.5, 3, 3, 17, 7, 3, 7], device=DEVICE, dtype=x.dtype)
+        fp32 = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        bf16 = fp32.to(torch.bfloat16)
+        for dtype in (torch.int32, torch.int64):
+            integer = torch.tensor(values, dtype=dtype, device=DEVICE)
+            _, (packed, divided) = code_and_output(compute, (integer, bf16, x, y, fp32))
+            torch.testing.assert_close(
+                packed, torch.stack((integer, bf16)), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                divided, torch.stack((x / y, fp32)), rtol=0, atol=0
+            )
 
     @onlyBackends(["triton", "cute"])
     def test_torch_stack_flattened_tiles_dim_zero(self):
@@ -792,7 +857,7 @@ class TestViews(RefEagerTestBase, TestCase):
         ).view(128, 64)
         torch.testing.assert_close(result, expected)
 
-    @skipIfPallas("hl.split/hl.join over pair views is not verified on Pallas")
+    @skipIfPallasTpu("hl.split/hl.join over pair views is not verified on a TPU")
     @skipIfRefEager("checks the backend lowering of hl.split over a masked load")
     def test_split_join_masked_load(self):
         # The pair tile comes from a load with ``extra_mask``: positions where
@@ -1234,10 +1299,12 @@ class TestViews(RefEagerTestBase, TestCase):
                 val = x[n_tile]
                 val = val.view(n_tile.block_size // 2, 2)
                 val_a, val_b = hl.split(val)
-                out[n_tile.begin + hl.arange(0, n_tile.block_size // 2)] = val_a + val_b
+                out[n_tile.begin // 2 + hl.arange(0, n_tile.block_size // 2)] = (
+                    val_a + val_b
+                )
             return out
 
-        x = torch.randn(1024, dtype=torch.bfloat16, device=DEVICE)
+        x = torch.randn(1024, dtype=torch.float32, device=DEVICE)
         code, result = code_and_output(foo, (x,))
         self.assertEqual(result.numel(), x.numel() // 2)
         if _get_backend() == "triton":
@@ -1355,6 +1422,28 @@ class TestViews(RefEagerTestBase, TestCase):
                 "Expected bitcast to int16 via .to() or tl.cast()",
             )
 
+    @skipIfRefEager("ref eager does not support view dtype")
+    @xfailIfPallas("view dtype reinterpret not supported on pallas")
+    def test_view_dtype_masked_lanes(self):
+        """A view of a value whose masked lanes hold -0.0 (bits 0x8000) isn't
+        zero there, so the integer sum over a 100-wide row keeps its mask."""
+
+        @helion.kernel(static_shapes=True)
+        def negated_row_bit_sums(t: torch.Tensor) -> torch.Tensor:
+            m, _ = t.shape
+            out = torch.empty([m], dtype=torch.int32, device=t.device)
+            for tile_m in hl.tile(m):
+                bits = (-t[tile_m, :]).view(dtype=torch.int16).to(torch.int32)
+                out[tile_m] = bits.sum(-1)
+            return out
+
+        t = torch.rand(8, 100, dtype=torch.float16, device=DEVICE) + 0.5
+        _, result = code_and_output(negated_row_bit_sums, (t,), block_sizes=[4])
+        expected = (
+            (-t).view(dtype=torch.int16).to(torch.int32).sum(-1, dtype=torch.int32)
+        )
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
     @onlyBackends(["cute"])
     @skipIfRefEager("checks generated numeric bitcasts")
     def test_numeric_view_dtype_preserves_bits(self):
@@ -1457,10 +1546,7 @@ def _execute_triton_stack_lowering(values, dim):
             device_function=SimpleNamespace(
                 new_var=lambda name: f"{name}_{next(sequence)}",
                 tile_strategy=SimpleNamespace(
-                    compact_shape=lambda shape: [
-                        SimpleNamespace(user_indices=[axis])
-                        for axis in range(len(shape))
-                    ]
+                    physical_dims=lambda shape: [[axis] for axis in range(len(shape))]
                 ),
             ),
         ),

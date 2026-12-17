@@ -10,22 +10,52 @@
 **[Try In AMD DevCloud](https://amd-ai-academy.com/github/pytorch/helion/blob/main/notebooks/softmax.ipynb)**
 
 **Helion** is a Python-embedded domain-specific language (DSL) for
-authoring machine learning kernels, designed to compile down to [Triton],
-a performant backend for programming GPUs and other devices. Helion aims
-to raise the level of abstraction compared to Triton, making it easier
-to write correct and efficient kernels while enabling more automation
-in the autotuning process.
+authoring machine learning kernels. A Helion kernel expresses an algorithm
+as PyTorch operations over tiles; the compiler derives a configuration
+space for each kernel and hardware target and autotunes it, so the same
+kernel adapts across input shapes and hardware targets.
+
+## Backends
+
+**On NVIDIA B200 or B300, set `HELION_BACKEND=cute` for better performance.**
+Use PyTorch built with CUDA 13 or later and install the
+[CuTe dependencies](#cute-backend-cuda-13).
+
+Helion supports the following code generation backends. These status labels
+refer to Helion's integration with each compiler.
+
+<!-- backend-table-start -->
+
+| Backend (`HELION_BACKEND`) | Status | Hardware and when to choose it |
+| --- | --- | --- |
+| **Triton** (`triton`, default) | Stable | General-purpose GPU backend for NVIDIA and AMD; other targets require a compatible Triton distribution. |
+| **CuTe DSL** (`cute`) | Beta | NVIDIA GPUs, with Blackwell-focused optimizations. Recommended for B200/B300 performance; requires CUDA 13+ PyTorch and the pinned CuTe dependencies. |
+| **TileIR** (`tileir`) | Stable | NVIDIA Blackwell (compute capability 10.x or 12.x), through Triton-to-tile-IR. Requires its Triton distribution and `ENABLE_TILE=1`. |
+| **Pallas** (`pallas`) | Beta | Google TPUs through JAX/Pallas. CPU interpret mode is available for development. |
+| **Gluon** (`gluon`) | Experimental | NVIDIA Blackwell (compute capability 10.x), using Triton's Gluon compiler. Requires Triton 3.8+. |
+| **Metal** (`metal`) | Experimental | Apple GPUs through Metal Shading Language, using PyTorch MPS tensors on macOS. |
+| **FlyDSL** (`flydsl`) | Experimental | AMD GPUs through FlyDSL and ROCm; requires the separate `flydsl` package. |
+
+<!-- backend-table-end -->
+
+Select a backend with `HELION_BACKEND` before importing your kernels, or use
+`@helion.kernel(backend="cute")` for a per-kernel choice. The decorator
+argument takes precedence; Triton remains the default. Helion autotunes
+within the selected backend, so retune when switching backends or hardware.
+
+See the [Backend Guide](docs/backends.md) for status definitions, setup,
+limitations and guidance on choosing a backend.
 
 [Triton]: https://github.com/triton-lang/triton
 
 The name *Helion* refers to the nucleus of a helium-3 atom, while *Triton*
 refers to hydrogen-3.
 
-Helion can be viewed either as *PyTorch with tiles* or as *a higher-level Triton*. Compared to
-Triton, Helion reduces manual coding effort through autotuning. Helion spends more time (approx
-10 min) autotuning as it evaluates hundreds of potential Triton implementations generated
-from a single Helion kernel. This larger search space also makes kernels more performance
-portable between different hardware. Helion automates and autotunes over:
+Helion can be viewed as *PyTorch with tiles*. Compared to writing kernels directly in a
+lower-level language such as Triton, Helion reduces manual coding effort through autotuning.
+Helion spends more time autotuning as it evaluates hundreds of potential
+implementations generated from a single Helion kernel. This larger search space also makes
+kernels more performance portable between different hardware. Helion automates and autotunes over:
 
 1. **Tensor Indexing:**
 
@@ -89,9 +119,9 @@ The code outside the `for` loops is standard PyTorch code executed on
 the CPU. It is typically used for tasks like allocating output tensors
 and performing shape computations.
 
-The code inside the `for` loops is compiled into a Triton kernel,
-resulting in a single GPU kernel.  A single Helion kernel is always
-compiled to exactly one GPU kernel.
+The code inside the `for` loops is compiled by the selected backend
+(Triton by default) into device code. A Helion kernel can use one or more
+device launches, depending on its operations and the backend.
 
 The `hl.tile` function subdivides the iteration space (in this case `m` by
 `n`) into tiles. These tiles are executed in parallel on the GPU. Tiling
@@ -108,7 +138,7 @@ tile size.
 and its tile size is also determined automatically.
 
 Within a Helion kernel, standard PyTorch operators (like
-`torch.addmm`) are automatically mapped to Triton operations using
+`torch.addmm`) are automatically mapped to backend operations using
 [TorchInductor](https://github.com/pytorch/pytorch/tree/main/torch/_inductor).
 Thus, familiarity with PyTorch means you already know most of
 Helion. Helion supports a wide range of operations including pointwise
@@ -199,7 +229,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 ## Configurations
 
-Helion configurations include the following options:
+Helion configurations include the following options for the default Triton
+backend; other backends add or replace backend-specific options:
 
 * **block\_sizes** (`list[int]`):
 Controls tile sizes corresponding to each dimension passed `hl.tile` or call
@@ -259,7 +290,12 @@ Specifies the memory indexing strategy for load and store operations. Can be:
   - A single strategy (applies to all loads and stores): `indexing="block_ptr"`
   - A list of strategies (one per load/store in execution order): `indexing=["pointer", "pointer", "block_ptr"]`
   - Empty/omitted (defaults to `"pointer"` for all operations)
-  - When using a list, provide strategies in order: `[load1, load2, ..., store1, store2, ...]`
+  - When using a list, provide one strategy per load and store, numbered together in the
+    order the kernel has them: `[load x, store a, load y, store b]` for a kernel that
+    loads `x`, stores `a`, then loads `y` and stores `b`. A load of a `tile.index`
+    value or of a stack tensor is not counted in its place (its entry is the list's
+    last, which is not read), and a config that rolls a reduction numbers the loads
+    that the reduction's loop does not need ahead of the loop's
 
   The `"tensor_descriptor"` option uses Tensor Memory Accelerators (TMAs) but
   requires a Hopper or newer GPU and the latest development version of Triton.
@@ -275,34 +311,37 @@ Sets the number of warps the kernel will use.
 * **num\_stages** (`int`):
 Defines the number of pipeline stages to be passed to Triton.
 
-* **load_eviction_policies** (`list[str]`):
-Controls eviction policy used for loads discovered in device loops. Each entry
-corresponds to a load site; allowed values are `""` (no policy), `"first"`
-(maps to Triton `evict_first`), and `"last"` (maps to Triton `evict_last`).
-Explicit `eviction_policy=...` on `hl.load` overrides this config.
+* **load_eviction_policies** (`str` or `list[str]`):
+One value applies to every tunable device load. A list sets one value per site.
+The common values are `""`, `"first"`, and `"last"`. CuTe also supports
+`"streaming"`, `"l2_last"`, `"l1_l2_first"`, `"l1_l2_last"`, and
+`"nc_l2_first"` on eligible load forms. An explicit `eviction_policy` on
+`hl.load` takes precedence.
 
 Changing these options results in often significantly different
 output Triton code, allowing the autotuner to explore a wide range of
 implementations from a single Helion kernel.
 
-## TileIR Backend (Blackwell GPUs)
+## TileIR Backend
 
 Helion supports the [Triton-TileIR backend](https://github.com/triton-lang/Triton-to-tile-IR) for NVIDIA Blackwell GPUs (compute capability 10.x/12.x). This backend provides optimized code generation targeting [TileIR](https://docs.nvidia.com/cuda/tile-ir/latest/index.html) with additional tuning knobs.
 
 To enable the TileIR backend:
 
 1. Install the [Triton-TileIR backend](https://github.com/triton-lang/Triton-to-tile-IR)
-2. Set the environment variable:
+2. Set the environment variables:
 
 ```bash
 export ENABLE_TILE=1
+export HELION_BACKEND=tileir
 ```
 
 For detailed documentation, see the [TileIR Backend Guide](docs/tileir_backend.md).
 
 ## CuTe Backend (CUDA 13+)
 
-Helion has a beta [CUTLASS CuTe DSL](https://github.com/NVIDIA/cutlass) backend that lowers kernels through CuTe instead of Triton.
+Helion has a beta [CUTLASS CuTe DSL](https://github.com/NVIDIA/cutlass) backend.
+**We recommend it on NVIDIA B200/B300 for better performance.**
 
 **Requirements:** PyTorch must be built against **CUDA 13 or later** (`torch.version.cuda >= "13"`). The backend will refuse to launch on older CUDA builds.
 
@@ -329,10 +368,10 @@ do this, set the environment variable `HELION_AUTOTUNE_EFFORT=none` or use the d
 `@helion.kernel(autotune_effort="none")`. **Warning:** The default configuration is slow and not intended for
 production or performance testing.
 
-To view the generated Triton code, set the environment variable `HELION_PRINT_OUTPUT_CODE=1` or include
-`print_output_code=True` in the `@helion.kernel` decorator. This prints the Triton code to `stderr`, which is
+To view the generated code, set the environment variable `HELION_PRINT_OUTPUT_CODE=1` or include
+`print_output_code=True` in the `@helion.kernel` decorator. This prints the generated code to `stderr`, which is
 helpful for debugging and understanding Helion's compilation process.  One can also use
-`foo_kernel.bind(args).to_triton_code(config)` to get the Triton code as a string.
+`foo_kernel.bind(args).to_code(config)` to get the generated code as a string.
 
 To emit a repro script that includes the Helion kernel definition, the config decorator, and a
 `helion_repro_caller()` helper that recreates the runtime inputs before invoking the Helion kernel, set
@@ -358,12 +397,14 @@ for DEBUG-level logs. Alternatively, you can specify logging for specific module
 
 ## Requirements
 
-Helion currently targets Linux systems and requires a recent Python and PyTorch environment:
+The NVIDIA and AMD backends target Linux and require a recent Python and
+PyTorch environment. The experimental Metal backend targets macOS; see the
+[Backend Guide](docs/backends.md) for platform-specific requirements.
 
-- Linux-based OS
+- Linux for NVIDIA/AMD GPUs, or macOS for the experimental Metal backend
 - Python 3.10–3.14
 - [PyTorch] 2.9 or later
-- [Triton] 3.5 or later
+- [Triton] 3.5 or later for the default backend
   *(Older versions may work, but will lack support for features like
   TMA on Hopper/Blackwell GPUs and may exhibit lower performance.)*
 - [Triton-to-tile-IR](https://github.com/triton-lang/Triton-to-tile-IR) *(Optional)* 3.5 or later

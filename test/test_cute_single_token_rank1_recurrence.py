@@ -13,13 +13,20 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 import helion
+from helion import exc
+from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler.ast_extension import unparse
 from helion._compiler.cute.fx_matcher import _xyz_grid_fits
-from helion._testing import skipUnlessBackends
-import helion.language as hl
+from helion._testing import onlyBackends
+from helion._testing.cute_single_token_rank1 import fast_single_rank1 as _fast_rank1
+from helion._testing.cute_single_token_rank1 import (
+    precise_single_rank1 as _precise_rank1,
+)
+from helion._testing.cute_single_token_rank1 import single_rank1_config as _config
+from helion._testing.cute_single_token_rank1 import single_rank1_inputs as _inputs
 
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
-pytestmark = skipUnlessBackends(["cute"])
 _single_token_rank1_recurrence = importlib.import_module(
     "helion._compiler.cute.single_token_rank1_recurrence"
 )
@@ -33,136 +40,6 @@ if TYPE_CHECKING:
 
     from helion._compiler.device_ir import DeviceIR
 
-_LOG2_E = 1.4426950408889634
-
-
-def _rank1_body(
-    packed: torch.Tensor,
-    gate_input: torch.Tensor,
-    beta_input: torch.Tensor,
-    log_a: torch.Tensor,
-    gate_bias: torch.Tensor,
-    query_scale: float,
-    decay_bound: float,
-    state_pool: torch.Tensor,
-    result: torch.Tensor,
-    slots: torch.Tensor,
-    epsilon: hl.constexpr,
-    subtract_projection: hl.constexpr,
-    norm_alpha: hl.constexpr,
-    narrow_state_index: hl.constexpr,
-) -> torch.Tensor:
-    batch = packed.size(0)
-    value_heads = hl.specialize(state_pool.size(-3))
-    value_width = hl.specialize(state_pool.size(-2))
-    key_width = hl.specialize(state_pool.size(-1))
-    query_heads = hl.specialize(
-        (packed.size(1) - value_heads * value_width) // (2 * key_width)
-    )
-    heads_per_query = value_heads // query_heads
-    hl.specialize(
-        (
-            packed.stride(0),
-            packed.stride(1),
-            gate_input.stride(0),
-            gate_input.stride(1),
-            beta_input.stride(0),
-            beta_input.stride(1),
-            log_a.stride(0),
-            gate_bias.stride(0),
-            state_pool.stride(0),
-            state_pool.stride(1),
-            state_pool.stride(2),
-            state_pool.stride(3),
-            result.stride(0),
-            result.stride(1),
-            result.stride(2),
-            result.stride(3),
-            slots.stride(0),
-        )
-    )
-    block_v = hl.register_block_size(1, value_width)
-    for tile_batch, tile_head, tile_value in hl.tile(
-        [batch, value_heads, value_width], block_size=[1, 1, block_v]
-    ):
-        key_offset = hl.arange(key_width)
-        batch_id = tile_batch.id
-        value_head = tile_head.id
-        query_head = value_head // heads_per_query
-        if narrow_state_index:
-            state_index = slots[batch_id].int().long()
-        else:
-            state_index = slots[batch_id].long()
-        if state_index < 0:
-            result[batch_id, 0, value_head, tile_value] = 0.0
-        else:
-            query_offset = query_head * key_width + key_offset
-            key_input_offset = (
-                query_heads * key_width + query_head * key_width + key_offset
-            )
-            value_offset = (
-                2 * query_heads * key_width
-                + value_head * value_width
-                + tile_value.index
-            )
-            gate = gate_input[batch_id, value_head * key_width + key_offset].float()
-            gate = gate + gate_bias[value_head * key_width + key_offset]
-            a_value = torch.exp2(log_a[value_head].float() * _LOG2_E)
-            decay = torch.exp2(decay_bound * torch.sigmoid(a_value * gate) * _LOG2_E)
-            beta = torch.sigmoid(beta_input[batch_id, value_head].float())
-            state = state_pool[
-                state_index, value_head, tile_value.index, key_offset
-            ].float()
-            state = state * decay[None, :]
-            key = packed[batch_id, key_input_offset].float()
-            # pyrefly: ignore [unsupported-operation]
-            key_norm = (key * key).sum()
-            if norm_alpha == 1:
-                key_norm = key_norm + epsilon  # pyrefly: ignore [unsupported-operation]
-            else:
-                key_norm = torch.add(  # pyrefly: ignore [no-matching-overload]
-                    key_norm, epsilon, alpha=norm_alpha
-                )
-            key = key * torch.rsqrt(key_norm)
-            value = packed[batch_id, value_offset].float()
-            projection = (state * key[None, :]).sum(-1)
-            if subtract_projection:
-                residual = value - projection
-            else:
-                residual = value + projection
-            residual = residual * beta
-            state = state + residual[:, None] * key[None, :]
-            query = packed[batch_id, query_offset].float()
-            # pyrefly: ignore [unsupported-operation]
-            query_norm = (query * query).sum()
-            if norm_alpha == 1:
-                query_norm = query_norm + epsilon  # pyrefly: ignore [unsupported-operation]
-            else:
-                query_norm = torch.add(  # pyrefly: ignore [no-matching-overload]
-                    query_norm, epsilon, alpha=norm_alpha
-                )
-            query = query * torch.rsqrt(query_norm)
-            query = query * query_scale
-            result[batch_id, 0, value_head, tile_value] = (
-                (state * query[None, :]).sum(-1).to(result.dtype)
-            )
-            state_pool[state_index, value_head, tile_value.index, key_offset] = state
-    return result
-
-
-_fast_rank1 = helion.kernel(
-    _rank1_body,
-    backend="cute",
-    static_shapes=False,
-    fast_math=True,
-)
-_precise_rank1 = helion.kernel(
-    _rank1_body,
-    backend="cute",
-    static_shapes=False,
-    fast_math=False,
-)
-
 
 def _to_cuda_fake_tensor(_backend: object, tensor: torch.Tensor) -> torch.Tensor:
     assert isinstance(tensor, FakeTensor)
@@ -174,52 +51,6 @@ def _to_cuda_fake_tensor(_backend: object, tensor: torch.Tensor) -> torch.Tensor
             device="meta",  # @ignore-device-lint
         )
     return FakeTensor(tensor.fake_mode, elem, torch.device("cuda"))
-
-
-def _inputs(
-    value_width: int = 128,
-    slot_dtype: torch.dtype = torch.int32,
-    batch_size: int = 1,
-    value_heads: int = 12,
-    query_heads: int | None = None,
-) -> tuple[object, ...]:
-    query_heads = value_heads if query_heads is None else query_heads
-    packed_width = 2 * query_heads * 128 + value_heads * value_width
-    packed_stride = max(6144, packed_width)
-    state_slot_width = value_heads * value_width * 128
-    return (
-        torch.empty_strided(
-            (batch_size, packed_width), (packed_stride, 1), dtype=torch.bfloat16
-        ),
-        torch.empty((batch_size, value_heads * 128), dtype=torch.bfloat16),
-        torch.empty((batch_size, value_heads), dtype=torch.bfloat16),
-        torch.empty((value_heads,), dtype=torch.float32),
-        torch.empty((value_heads * 128,), dtype=torch.float32),
-        128**-0.5,
-        -5.0,
-        torch.empty_strided(
-            (2, value_heads, value_width, 128),
-            (state_slot_width + 256, value_width * 128, 128, 1),
-            dtype=torch.bfloat16,
-        ),
-        torch.empty((batch_size, 1, value_heads, value_width), dtype=torch.bfloat16),
-        torch.empty((batch_size,), dtype=slot_dtype),
-    )
-
-
-def _config(
-    block_v: int = 16,
-    num_warps: int = 8,
-    num_threads: list[int] | None = None,
-) -> helion.Config:
-    return helion.Config(
-        block_sizes=[block_v],
-        num_threads=num_threads,
-        num_warps=num_warps,
-        num_stages=1,
-        indexing="pointer",
-        pid_type="flat",
-    )
 
 
 def _permute_root_task_axes(device_ir: DeviceIR) -> None:
@@ -254,6 +85,8 @@ def _shorten_root_task_extent(device_ir: DeviceIR) -> None:
     )
 
 
+# unittest runners see neither pytest marks nor the conftest path gate.
+@onlyBackends(["cute"])
 class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
     def _code(
         self,
@@ -275,6 +108,7 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
         num_warps: int = 8,
         num_threads: list[int] | None = None,
         mutate: Callable[[DeviceIR], None] | None = None,
+        dynamic_graph: str | None = None,
     ) -> str:
         with ExitStack() as stack:
             stack.enter_context(
@@ -361,9 +195,27 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
             if mutate is not None:
                 assert bound.host_function is not None
                 mutate(bound.host_function.device_ir)
-            return bound.to_triton_code(
-                _config(block_v, num_warps, num_threads=num_threads)
-            )
+            config = _config(block_v, num_warps, num_threads=num_threads)
+            if dynamic_graph is not None:
+                from helion._compiler._inductor.template_buffer import (
+                    inductor_call_facts,
+                )
+                from helion._compiler._inductor.template_buffer import (
+                    render_inductor_ast,
+                )
+
+                if dynamic_graph == "render":
+                    # Inductor's render of a dynamic-shape graph.
+                    return unparse(
+                        render_inductor_ast(bound, config, symbolic_input_layouts=True)
+                    )
+                # What the lowering's tuner compiles for that graph: the
+                # binding's code, from its example inputs, under the graph's
+                # facts.
+                assert dynamic_graph == "tuning"
+                with inductor_call_facts(bound, symbolic_input_layouts=True):
+                    return bound.to_code(config)
+            return bound.to_code(config)
 
     def test_structural_match_emits_packed_rank1_kernel(self) -> None:
         code = self._code()
@@ -476,9 +328,9 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
             self.assertFalse(_xyz_grid_fits((1, 1, 8)))
 
     def test_generated_locals_do_not_shadow_tensor_arguments(self) -> None:
-        from helion._compiler.cute import single_token_rank1_recurrence
+        from helion._compiler.cute import fx_matcher
 
-        original = single_token_rank1_recurrence._host_tensor_ref
+        original = fx_matcher._host_tensor_ref
 
         for batch_size, num_warps, colliding, renamed in (
             (1, 8, "rank1_work", "rank1_work_1"),
@@ -488,12 +340,12 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
 
                 def colliding_name(node: object, collision: str = colliding) -> object:
                     ref = original(node)
-                    if ref is not None and ref.suggested_name == "packed":
-                        return dataclasses.replace(ref, suggested_name=collision)
+                    if ref is not None and ref.name == "packed":
+                        return dataclasses.replace(ref, name=collision)
                     return ref
 
                 with patch.object(
-                    single_token_rank1_recurrence,
+                    fx_matcher,
                     "_host_tensor_ref",
                     side_effect=colliding_name,
                 ):
@@ -589,7 +441,7 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
                 tile_rows = transferred.block_sizes[0]
                 transferred_packed_seeds[tile_rows] = (
                     transferred,
-                    bound.to_triton_code(transferred),
+                    bound.to_code(transferred),
                 )
 
         self.assertIn(
@@ -619,6 +471,25 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
         for transferred, code in transferred_packed_seeds.values():
             self.assertEqual(transferred.num_threads, [1, 32])
             self.assertIn("packed_rank1_codegen_abi_version = 2", code)
+
+    @unittest.skipUnless(
+        supports_torch_compile_template_lowering(),
+        "this PyTorch build lacks Helion's Inductor template lowering",
+    )
+    def test_dynamic_graph_tuning_refuses_what_its_render_refuses(self) -> None:
+        # Both schedules bake the binding's exact sizes into the kernel (the
+        # state pool's slot count bounds the slot index), which a
+        # dynamic-shape graph's calls need not have.  Its render has no
+        # example input to plan from and refuses these configs; the tuner
+        # compiles from its binding's example inputs, and refuses them too
+        # rather than timing a schedule the render never emits.
+        for kwargs in ({}, {"batch_size": 32, "num_warps": 1}):
+            for dynamic_graph in ("render", "tuning"):
+                with (
+                    self.subTest(dynamic_graph=dynamic_graph, **kwargs),
+                    self.assertRaises(exc.BackendUnsupported),
+                ):
+                    self._code(dynamic_graph=dynamic_graph, **kwargs)
 
     def test_int64_state_index_uses_wide_immutable_load(self) -> None:
         code = self._code(slot_dtype=torch.int64)

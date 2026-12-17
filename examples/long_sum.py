@@ -16,6 +16,7 @@ import torch
 
 import helion
 from helion._testing import DEVICE
+from helion._testing import is_rocm
 from helion._testing import run_example
 import helion.language as hl
 
@@ -48,7 +49,10 @@ def baseline_sum(x: torch.Tensor) -> torch.Tensor:
     config=helion.Config(
         block_sizes=[1],
         reduction_loops=[None],
-        num_warps=32,
+        # 1024 threads, the most one program has: 32 warps of 32 threads, or
+        # 16 of the 64-thread waves of an MI300 or MI350 (a ROCm GPU with
+        # 32-thread waves runs 512).
+        num_warps=16 if is_rocm() else 32,
         num_stages=4,
         indexing="block_ptr",
     )

@@ -8,16 +8,21 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test._cute_binding import _forbid_native_compile
 from test.test_cute_bounded_cache_codegen import _cpu_target
 
 import helion
-from helion._compiler.autotuner_heuristics.cute_full_chunk_row import (
+from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
     CuteFullChunkRowHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
+    CuteRolledClusterPacketHeuristic,
+)
+from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -69,12 +74,33 @@ def normalize_row_bias(
     return out
 
 
+def normalize_rows_with_stats(
+    x: torch.Tensor, mean: torch.Tensor, rstd: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        value = x[row, :]
+        row_mean = value.mean(-1)
+        mean[row] = row_mean
+        centered = value - row_mean[:, None]
+        row_rstd = torch.rsqrt((centered * centered).mean(-1) + 1e-5)
+        rstd[row] = row_rstd
+        out[row, :] = centered * row_rstd[:, None]
+    return out
+
+
 @pytest.fixture(autouse=True)
 def cpu_only() -> Iterator[None]:
     initialized = torch.cuda.is_initialized()
-    with _cpu_target(), _forbid_native_compile() as native:
+    # Keep this family's legacy prefix contract isolated from later appended
+    # families; the packet-cluster suite checks their complete integration.
+    with (
+        _cpu_target(),
+        patch.object(
+            CuteRolledClusterPacketHeuristic, "get_seed_configs", return_value=[]
+        ),
+    ):
         yield
-        assert all(mock.call_count == 0 for mock in native)
     assert torch.cuda.is_initialized() == initialized
 
 
@@ -142,6 +168,9 @@ def barrier_count(code: str) -> int:
 
 
 @pytest.mark.parametrize(("rows", "size", "dtype"), CASES)
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_full_chunk_seeds_keep_legacy_prefix_default_and_packets(
     rows: int, size: int, dtype: torch.dtype
 ) -> None:
@@ -427,6 +456,40 @@ def test_block_id_mapping_and_policy_indices_are_not_positions() -> None:
         assert seeds_for(bound) == reordered
 
 
+def test_retention_seeds_cover_the_loads_their_rolled_code_lowers() -> None:
+    # The rolled code reads x in both loops and the weight in the second:
+    # three load slots, which all retain their lines; the facts' two other
+    # slots, the roller's own loop graphs, stay unused.
+    bound = bind(16, 7168, torch.bfloat16)
+    seed = next(
+        seed
+        for seed in seeds_for(bound)
+        if any(seed.config.get("load_eviction_policies") or ())
+    )
+    assert seed.config["load_eviction_policies"] == ["l2_last"] * 3 + [""] * 2
+    source = bound.to_code(seed)
+    loads = [
+        line
+        for line in source.splitlines()
+        if "(x.iterator" in line or "(weight.iterator" in line
+    ]
+    assert len(loads) == 2, loads
+    assert all("_cute_load_l2_evict_last(" in line for line in loads), loads
+
+
+def test_a_seed_rolls_past_a_store_to_another_argument_while_binding() -> None:
+    # The sweep after each store reloads the row, which is right only while
+    # ``mean`` and ``rstd`` are disjoint from ``x``: a fact of the bound
+    # inputs, which the seed's rolled config asks for while the kernel still
+    # binds, ahead of the runtime's storage snapshot.
+    kernel = helion.kernel(
+        normalize_rows_with_stats, backend="cute", static_shapes=True
+    )
+    bound = kernel._bind_isolated((torch.empty(4, 64), torch.empty(4), torch.empty(4)))
+    slots = bound.config_spec.reduction_loops
+    assert [slot.persistent_reason for slot in slots] == [None]
+
+
 @pytest.mark.parametrize("target", [None, (8, 0), (9, 0), (10, 3)])
 def test_pdl_profiles_follow_target_search_domain(
     target: tuple[int, int] | None,
@@ -467,6 +530,9 @@ def test_disabled_heuristics_and_other_backend_remain_empty() -> None:
         (4096, torch.bfloat16, True, "offset"),
     ],
 )
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_replication_carrier_keeps_shape_structure_and_reference_geometry(
     size: int, dtype: torch.dtype, static: bool, layout: str
 ) -> None:

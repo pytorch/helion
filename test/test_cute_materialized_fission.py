@@ -1,32 +1,36 @@
 from __future__ import annotations
 
 import ast
-from contextlib import ExitStack
-import dataclasses
 import hashlib
 import inspect
-import operator
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from typing import cast
 from unittest.mock import Mock
 from unittest.mock import patch
 
-from examples.squeeze_and_excitation_net import squeeze_and_excitation_net_fwd
 import pytest
 import torch
 
-from test._cute_binding import _mock_cuda_unavailable
+from test.cute_population_contracts import _cpu_target
 from test.cute_population_contracts import with_flat_min_blocks_default
 
 import helion
-from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.mma_support import CuteMmaSupport
 from helion._compiler.cute.promote_output_axis import _access_tensor
+from helion._compiler.cute.state import cute_env_state
+from helion._compiler.cute.target_facts import TargetFacts
 from helion._compiler.device_ir import ForLoopGraphInfo
-from helion._testing import skipUnlessBackends
+from helion._compiler.zero_fill_kernels import ZERO_FILL_KERNEL_PREFIX
+from helion._testing import cpu_render_target
+from helion._testing import import_example
+from helion._testing.cute_codegen import _HostModules
+from helion._testing.cute_codegen import compile_reference
+from helion._testing.cute_codegen import reference_host_function
+from helion._testing.cute_codegen import run_cpu_reference
+from helion._testing.cute_codegen import stage_sources as _sources
+from helion._testing.cute_structural_kernels import _se_args
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _load_compiled_fn
@@ -35,9 +39,13 @@ from helion.autotuner.precompile_future import _unload_compiled_fn
 import helion.language as hl
 from helion.language import memory_ops
 from helion.runtime.ref_mode import RefMode
-from helion.runtime.ref_mode import RefModeContext
-from helion.runtime.ref_mode import RefModeTorchFunctionMode
 from helion.runtime.settings import Settings
+
+pytestmark = pytest.mark.cpu_only
+
+squeeze_and_excitation_net_fwd = import_example(
+    "squeeze_and_excitation_net"
+).squeeze_and_excitation_net_fwd
 
 CPU_DEVICE = "cpu"
 
@@ -83,6 +91,19 @@ def _pointwise_pair(
             middle[row, column] = x[row, column] + 1
         for column in hl.tile(columns):
             out[row, column] = middle[row, column] * scale
+    return out, middle
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _zero_filled_pointwise_pair(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, columns = x.shape
+    middle = torch.zeros_like(x)
+    out = torch.zeros_like(x)
+    for row in hl.tile(rows):
+        for column in hl.tile(columns):
+            middle[row, column] = x[row, column] + 1
+        for column in hl.tile(columns):
+            out[row, column] = middle[row, column] * 2
     return out, middle
 
 
@@ -400,28 +421,15 @@ def _transposed_row_read(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _cpu_target() -> ExitStack:
-    stack = ExitStack()
-    for name, value in (
-        ("helion.runtime.kernel.target_device_capability", (10, 0)),
-        ("helion._compiler.compile_environment.target_device_capability", (10, 0)),
-        ("helion.runtime.get_num_sm", 148),
-        ("helion._compat._is_hip", False),
-    ):
-        stack.enter_context(patch(name, return_value=value))
-    return stack
-
-
 @pytest.fixture(autouse=True)
 def _cpu_only() -> Generator[None, None, None]:
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     # Hardware specialization also runs for CPU arguments. Keep these target
-    # mocks independent of whether this pytest worker can see a real GPU.
-    with (
-        _mock_cuda_unavailable(),
-        patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU use forbidden")),
-    ):
+    # mocks independent of whether this pytest worker can see a real GPU.  No
+    # device facts are modelled here: tests that need the B200 model enter
+    # ``_cpu_target()`` themselves.
+    with cpu_render_target(TargetFacts()):
         yield
     torch.set_num_threads(previous_threads)
 
@@ -442,117 +450,11 @@ def _bind(
         return kernel._bind_isolated(tuple(args))
 
 
-def _se_args(
-    shape: tuple[int, int, int] = (32, 64, 16), dtype: torch.dtype = torch.bfloat16
-) -> tuple[torch.Tensor, ...]:
-    m, n, k = shape
-    generator = torch.Generator(device=CPU_DEVICE).manual_seed(27)
-    return tuple(
-        torch.randn(dimensions, generator=generator, dtype=dtype) * 0.25
-        for dimensions in ((m, n), (n, k), (k, n))
-    )
-
-
-def _sources(source: str) -> list[str]:
-    module = ast.parse(source)
-    return [
-        cast("str", node.value)
-        for stmt in module.body
-        if isinstance(stmt, ast.Assign)
-        and isinstance(stmt.value, ast.Call)
-        and isinstance(stmt.value.func, ast.Attribute)
-        and stmt.value.func.attr == "load"
-        for node in stmt.value.args
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    ]
-
-
-class _HostModules:
-    """Load actual generated host code, replacing device functions with tokens."""
-
-    def __init__(self) -> None:
-        self.sources: list[str] = []
-        self.markers: list[SimpleNamespace] = []
-
-    def load(self, source: str, extra: str = "") -> SimpleNamespace:
-        self.sources.append(source)
-        module = ast.parse(source)
-        namespace: dict[str, object] = {
-            "torch": torch,
-            "operator": operator,
-            "_default_cute_launcher": None,
-            "PyCodeCache": self,
-            "__file__": "<cpu-fission-test>",
-        }
-        stage_hosts = [
-            stmt
-            for stmt in module.body
-            if isinstance(stmt, ast.FunctionDef)
-            and "__region_" in stmt.name
-            and not stmt.name.startswith("_helion_")
-        ]
-        if stage_hosts:
-            assert len(stage_hosts) == 1
-            host = stage_hosts[0]
-            marker = SimpleNamespace(index=len(self.markers))
-            self.markers.append(marker)
-            namespace[f"_helion_{host.name}"] = marker
-            statements = [host]
-        else:
-            statements = [
-                stmt
-                for stmt in module.body
-                if not isinstance(stmt, (ast.Import, ast.ImportFrom))
-            ]
-        statements.insert(
-            0,
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-        )
-        exec(
-            compile(
-                ast.fix_missing_locations(ast.Module(body=statements, type_ignores=[])),
-                "<cpu-fission-test>",
-                "exec",
-            ),
-            namespace,
-        )
-        return SimpleNamespace(**namespace)
-
-
-class _CpuRefMode(RefModeTorchFunctionMode):
-    def _handle_mm_with_bias(
-        self,
-        args: tuple[object, ...],
-        kwargs: dict[str, object],
-        mm_func: object,
-        op_name: str,
-    ) -> torch.Tensor:
-        # CPU torch.mm does not implement out_dtype; preserve the FP32
-        # accumulator explicitly for the reference path only.
-        assert op_name == "addmm"
-        bias, lhs, rhs = (cast("torch.Tensor", value) for value in args[:3])
-        assert bias.dtype is torch.float32
-        assert bias.device.type == lhs.device.type == rhs.device.type == "cpu"
-        return (
-            cast("float", kwargs.get("alpha", 1)) * (lhs.float() @ rhs.float())
-            + cast("float", kwargs.get("beta", 1)) * bias
-        )
-
-
 def _run_reference(
     bound: BoundKernel[Any], args: tuple[object, ...], transformed: bool
 ) -> object:
     if transformed:
-        with bound.env, bound.host_function:
-            definition = bound.host_function.codegen_function_def(
-                bound.host_function.body
-            )
-        definition = cast(
-            "ast.FunctionDef",
-            ast.parse(ast.unparse(ast.fix_missing_locations(definition))).body[0],
-        )
+        definition = reference_host_function(bound)
         # Use different row and column tile sizes in the two launch domains.
         roots = [stmt for stmt in definition.body if isinstance(stmt, ast.For)]
         for root, blocks in zip(roots, ((8, 8), (16, 16)), strict=True):
@@ -566,41 +468,20 @@ def _run_reference(
                     ),
                 )
             )
-        namespace = dict(bound.kernel.fn.__globals__)
-        namespace["_default_cute_launcher"] = None
-        exec(
-            compile(
-                ast.fix_missing_locations(
-                    ast.Module(body=[definition], type_ignores=[])
-                ),
-                "<fission-reference>",
-                "exec",
-            ),
-            namespace,
-        )
-        fn = namespace[definition.name]
+        fn = compile_reference(bound, definition, "<fission-reference>")
     else:
         fn = bound.kernel.fn
-    with _cpu_target():
-        env = CompileEnvironment(
-            torch.device("cpu"),
-            dataclasses.replace(bound.settings, ref_mode=RefMode.EAGER),
-        )
-    context = RefModeContext(env, None)
-    context.func_mode = _CpuRefMode()
-    with context:
-        return fn(*args)
+    return run_cpu_reference(bound, fn, args)
 
 
 @pytest.mark.parametrize("static_shapes", [False, True])
-@skipUnlessBackends(["cute"])
 def test_fission_gives_each_stage_independent_axis_and_config_slots(
     static_shapes: bool,
 ) -> None:
     bound = _bind(
         squeeze_and_excitation_net_fwd, *_se_args(), static_shapes=static_shapes
     )
-    assert bound.env.cute_fission_plan is not None
+    assert cute_env_state(bound.env).fission_plan is not None
     ir = bound.host_function.device_ir
     assert ir.grid_block_ids == [[0, 1], [3, 4]]
     assert [
@@ -645,7 +526,6 @@ def test_fission_gives_each_stage_independent_axis_and_config_slots(
 @pytest.mark.parametrize(
     "pid_type", ["flat", "persistent_blocked", "persistent_interleaved", "xyz"]
 )
-@skipUnlessBackends(["cute"])
 def test_codegen_isolates_stages_and_inactive_reductions(pid_type: str) -> None:
     bound = _bind(squeeze_and_excitation_net_fwd, *_se_args())
     with _cpu_target():
@@ -664,7 +544,6 @@ def test_codegen_isolates_stages_and_inactive_reductions(pid_type: str) -> None:
     assert "torch.empty(" in source
 
 
-@skipUnlessBackends(["cute"])
 def test_generated_wrapper_preserves_shared_allocations_order_and_compile_cache() -> (
     None
 ):
@@ -732,13 +611,12 @@ def test_generated_wrapper_preserves_shared_allocations_order_and_compile_cache(
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("shape", [(32, 64, 16), (13, 37, 19)])
-@skipUnlessBackends(["cute"])
 def test_cpu_reference_preserves_materialization_with_independent_tiles(
     dtype: torch.dtype, shape: tuple[int, int, int]
 ) -> None:
     args = _se_args(shape, dtype)
     bound = _bind(squeeze_and_excitation_net_fwd, *args)
-    assert bound.env.cute_fission_plan is not None
+    assert cute_env_state(bound.env).fission_plan is not None
     expected = _run_reference(bound, args, False)
     actual = _run_reference(bound, args, True)
     for value, reference in zip(actual, expected, strict=True):
@@ -749,11 +627,10 @@ def test_cpu_reference_preserves_materialization_with_independent_tiles(
     assert actual[0] is not actual[1] and actual[1] is not actual[2]
 
 
-@skipUnlessBackends(["cute"])
 def test_general_pointwise_program_and_default_arguments() -> None:
     x = torch.randn(13, 37)
     bound = _bind(_pointwise_pair, x, 2)
-    assert bound.env.cute_fission_plan is not None
+    assert cute_env_state(bound.env).fission_plan is not None
     out, middle = _run_reference(bound, (x, 2), True)
     torch.testing.assert_close(middle, x + 1)
     torch.testing.assert_close(out, (x + 1) * 2)
@@ -763,6 +640,49 @@ def test_general_pointwise_program_and_default_arguments() -> None:
     module = modules.load(source)
     compiled = getattr(module, bound.kernel.name)
     assert inspect.signature(compiled).parameters["scale"].default == 2
+
+
+def test_dependent_launch_stages_leave_zero_fills_to_the_wrapper() -> None:
+    # ``cute_pdl`` launches a kernel's surviving zero fills as fill kernels.
+    # A stage sees the whole host prelude beside its own root: to the second
+    # stage ``middle`` is a zero-filled tensor it only loads.  A fill kernel
+    # launched there would zero what the first stage stored.  The wrapper
+    # allocates and fills the shared tensors once, and no stage fills again.
+    bound = _bind(_zero_filled_pointwise_pair, torch.empty(13, 37))
+    with _cpu_target():
+        config = bound.config_spec.default_config()
+        source = bound.to_code(
+            helion.Config.from_dict({**config.config, "cute_pdl": True})
+        )
+    assert ZERO_FILL_KERNEL_PREFIX not in source
+    (wrapper,) = [
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == bound.kernel.name
+    ]
+    allocations = [
+        ast.unparse(statement)
+        for statement in wrapper.body
+        if isinstance(statement, ast.Assign)
+    ]
+    # Once, whichever factory the dead-fill proof leaves it (the first region
+    # writes all of ``middle``).
+    assert sum(text.startswith("middle = torch.") for text in allocations) == 1
+    stages = _sources(source)
+    assert len(stages) == 2
+    for index, stage in enumerate(stages):
+        kernel = f"_helion__zero_filled_pointwise_pair__region_{index}"
+        assert stage.count("_launcher(") == 1
+        assert f"_launcher({kernel}," in stage
+        assert f"{kernel}._helion_cute_use_pdl = True" in stage
+        # Each stage's kernel waits for the launch before it ahead of
+        # everything else.
+        (definition,) = [
+            node
+            for node in ast.parse(stage).body
+            if isinstance(node, ast.FunctionDef) and node.name == kernel
+        ]
+        assert ast.unparse(definition.body[0]) == "cute.arch.griddepcontrol_wait()"
 
 
 @pytest.mark.parametrize(
@@ -787,14 +707,13 @@ def test_general_pointwise_program_and_default_arguments() -> None:
         _masked_producer,
     ],
 )
-@skipUnlessBackends(["cute"])
 def test_rejects_unsafe_fission_and_leaves_original_structure(
     kernel: Kernel[Any],
 ) -> None:
     x = torch.empty(13, 37)
     original = _bind(kernel, x, enabled=False)
     candidate = _bind(kernel, x, enabled=True)
-    assert candidate.env.cute_fission_plan is None
+    assert cute_env_state(candidate.env).fission_plan is None
     assert (
         candidate.host_function.device_ir.grid_block_ids
         == original.host_function.device_ir.grid_block_ids
@@ -804,7 +723,6 @@ def test_rejects_unsafe_fission_and_leaves_original_structure(
     )
 
 
-@skipUnlessBackends(["cute"])
 def test_opt_in_and_reference_mode_do_not_run_analysis_by_default() -> None:
     assert not Settings(cute_region_fission=False).cute_region_fission
     with patch(
@@ -812,7 +730,7 @@ def test_opt_in_and_reference_mode_do_not_run_analysis_by_default() -> None:
         side_effect=AssertionError("unexpected analysis"),
     ):
         bound = _bind(_pointwise_pair, torch.empty(13, 37), 2, enabled=False)
-        assert bound.env.cute_fission_plan is None
+        assert cute_env_state(bound.env).fission_plan is None
         reference = helion.kernel(
             backend="cute", cute_region_fission=True, ref_mode=RefMode.EAGER
         )(_pointwise_pair.fn)
@@ -822,7 +740,6 @@ def test_opt_in_and_reference_mode_do_not_run_analysis_by_default() -> None:
 
 @pytest.mark.parametrize("region_enabled", [False, True])
 @pytest.mark.parametrize("operand_enabled", [False, True])
-@skipUnlessBackends(["cute"])
 def test_planners_respect_independent_opt_outs(
     region_enabled: bool, operand_enabled: bool
 ) -> None:
@@ -845,22 +762,19 @@ def test_planners_respect_independent_opt_outs(
         ) as region_planner,
     ):
         bound = kernel._bind_isolated((torch.empty(13, 37), 2))
-    assert bound.env.cute_fission_plan is None
+    assert cute_env_state(bound.env).fission_plan is None
     assert operand_planner.call_count == int(operand_enabled)
     assert region_planner.call_count == int(region_enabled)
 
 
-@skipUnlessBackends(["cute"])
 def test_second_gemm_exposes_tcgen05_search_after_fission() -> None:
-    support = CuteMmaSupport(
-        universal=True, warp_f16bf16=True, warpgroup_f16bf16=True, tcgen05_f16bf16=True
-    )
+    support = CuteMmaSupport(universal=True, warp_f16bf16=True, tcgen05_f16bf16=True)
     with patch(
         "helion._compiler.cute.mma_support.get_cute_mma_support", return_value=support
     ):
         bound = _bind(squeeze_and_excitation_net_fwd, *_se_args((128, 256, 64)))
-    assert bound.env.cute_fission_plan is not None
-    assert bound.config_spec.cute_tcgen05_search_enabled
+    assert cute_env_state(bound.env).fission_plan is not None
+    assert bound.config_spec.tcgen05.search_enabled
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -872,13 +786,10 @@ def test_second_gemm_exposes_tcgen05_search_after_fission() -> None:
         ((2048, 512, 64), "persistent_interleaved"),
     ],
 )
-@skipUnlessBackends(["cute"])
 def test_tcgen05_codegen_preserves_second_stage_wrapper_metadata(
     shape: tuple[int, int, int], pid_type: str, dtype: torch.dtype
 ) -> None:
-    support = CuteMmaSupport(
-        universal=True, warp_f16bf16=True, warpgroup_f16bf16=True, tcgen05_f16bf16=True
-    )
+    support = CuteMmaSupport(universal=True, warp_f16bf16=True, tcgen05_f16bf16=True)
     with (
         _cpu_target(),
         patch(
@@ -889,7 +800,7 @@ def test_tcgen05_codegen_preserves_second_stage_wrapper_metadata(
             "helion._compiler.cute.cute_mma.get_cute_mma_support", return_value=support
         ),
         patch(
-            "helion._compiler.cute.tcgen05_config.CuteTcgen05Config.per_cta_smem_budget_bytes",
+            "helion._compiler.cute.target_facts.per_cta_smem_budget_bytes",
             return_value=232448,
         ),
     ):
@@ -911,7 +822,7 @@ def test_tcgen05_codegen_preserves_second_stage_wrapper_metadata(
     assert "cute.gemm(" not in stages[0]
     assert "cute.gemm(" in stages[1]
     assert "tcgen05_ab_tma" in stages[1]
-    plans = bound.env.cute_resolved_wrapper_plans
+    plans = cute_env_state(bound.env).resolved_wrapper_plans
     assert (plans[0]["lhs_idx"], plans[0]["rhs_idx"]) == (0, 1)
     if shape != (73, 88, 56):
         assert [plan["kind"] for plan in plans] == [
@@ -947,7 +858,6 @@ def test_tcgen05_codegen_preserves_second_stage_wrapper_metadata(
     assert "indices_3" not in stages[1] and "indices_4" not in stages[1]
 
 
-@skipUnlessBackends(["cute"])
 def test_forwarding_keeps_the_materialized_cast_and_store() -> None:
     cases = (
         (squeeze_and_excitation_net_fwd, _se_args()),
@@ -987,11 +897,8 @@ def test_forwarding_keeps_the_materialized_cast_and_store() -> None:
         )
 
 
-@skipUnlessBackends(["cute"])
 def test_paired_m_subtiles_reject_multioutput_lifecycle() -> None:
-    support = CuteMmaSupport(
-        universal=True, warp_f16bf16=True, warpgroup_f16bf16=True, tcgen05_f16bf16=True
-    )
+    support = CuteMmaSupport(universal=True, warp_f16bf16=True, tcgen05_f16bf16=True)
     inputs = (
         torch.empty((1024, 128), dtype=torch.bfloat16),
         torch.empty((128, 256), dtype=torch.bfloat16),
@@ -1006,7 +913,7 @@ def test_paired_m_subtiles_reject_multioutput_lifecycle() -> None:
             "helion._compiler.cute.cute_mma.get_cute_mma_support", return_value=support
         ),
         patch(
-            "helion._compiler.cute.tcgen05_config.CuteTcgen05Config.per_cta_smem_budget_bytes",
+            "helion._compiler.cute.target_facts.per_cta_smem_budget_bytes",
             return_value=232448,
         ),
     ):
@@ -1030,14 +937,13 @@ def test_paired_m_subtiles_reject_multioutput_lifecycle() -> None:
 @pytest.mark.parametrize(
     "kernel", [_reload_feeds_dot, _reload_feeds_dot_after_pointwise]
 )
-@skipUnlessBackends(["cute"])
 def test_forwarding_retains_zero_padded_reload_before_dot(kernel: Kernel[Any]) -> None:
     args = (
         torch.ones((13, 19), dtype=torch.float16),
         torch.ones((19, 19), dtype=torch.float16),
     )
     bound = _bind(kernel, *args)
-    assert bound.env.cute_fission_plan is not None
+    assert cute_env_state(bound.env).fission_plan is not None
     ir = bound.host_function.device_ir
     root = ir.graphs[ir.root_ids[1]].graph
     stores = [node for node in root.nodes if node.target is memory_ops.store]
@@ -1057,7 +963,6 @@ def test_forwarding_retains_zero_padded_reload_before_dot(kernel: Kernel[Any]) -
     assert torch.isfinite(reloaded @ padded)
 
 
-@skipUnlessBackends(["cute"])
 def test_load_hints_keep_global_positions_across_stages() -> None:
     bound = _bind(squeeze_and_excitation_net_fwd, *_se_args(dtype=torch.float32))
     config = helion.Config(
@@ -1080,7 +985,6 @@ def test_load_hints_keep_global_positions_across_stages() -> None:
     assert policies == [{"streaming"}, {"last"}]
 
 
-@skipUnlessBackends(["cute"])
 def test_subprocess_roundtrip_and_cleanup_cover_every_stage(tmp_path: Path) -> None:
     bound = _bind(_pointwise_pair, torch.empty(13, 37), 2)
     with _cpu_target():
@@ -1113,7 +1017,6 @@ def test_subprocess_roundtrip_and_cleanup_cover_every_stage(tmp_path: Path) -> N
         assert not marker._helion_cute_launch_arg_cache
 
 
-@skipUnlessBackends(["cute"])
 def test_analysis_does_not_repeat_opaque_host_callbacks() -> None:
     x = torch.empty(13, 37)
     _allocation_calls.clear()
@@ -1122,14 +1025,13 @@ def test_analysis_does_not_repeat_opaque_host_callbacks() -> None:
     assert original_count > 0
     _allocation_calls.clear()
     candidate = _bind(_opaque_host_callback, x, enabled=True)
-    assert candidate.env.cute_fission_plan is None
+    assert cute_env_state(candidate.env).fission_plan is None
     assert len(_allocation_calls) == original_count
 
 
-@skipUnlessBackends(["cute"])
 def test_rejects_input_rows_broadcast_on_a_different_axis() -> None:
     bound = _bind(_transposed_row_read, torch.empty(32, 32))
-    assert bound.env.cute_fission_plan is None
+    assert cute_env_state(bound.env).fission_plan is None
 
 
 def test_single_kernel_cache_helpers_keep_legacy_behavior() -> None:

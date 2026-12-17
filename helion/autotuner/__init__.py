@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .accuracy import AccuracyCheck as AccuracyCheck
 from .aot_cache import AOTAutotuneCache as AOTAutotuneCache
 from .aot_kernel import aot_kernel as aot_kernel
 from .config_fragment import BooleanFragment as BooleanFragment
@@ -34,12 +35,16 @@ from .handoff import HandoffProgress as HandoffProgress
 from .handoff import find_handoff as find_handoff
 from .handoff_agent import HandoffAgentResult as HandoffAgentResult
 from .handoff_agent import HandoffAgentRound as HandoffAgentRound
+from .handoff_agent import HandoffRequest as HandoffRequest
 from .handoff_bundle import HandoffBundle as HandoffBundle
 from .handoff_bundle import build_handoff as build_handoff
-from .handoff_cli import CLISourceAgent as CLISourceAgent
 from .handoff_evaluation import HandoffCaseResult as HandoffCaseResult
 from .handoff_evaluation import HandoffEvaluation as HandoffEvaluation
 from .handoff_evaluation import evaluate_handoff as evaluate_handoff
+from .heuristic_policy import HeuristicMove as HeuristicMove
+from .heuristic_policy import HeuristicPolicy as HeuristicPolicy
+from .heuristic_policy import LoopAxis as LoopAxis
+from .heuristic_search import HeuristicSearch as HeuristicSearch
 from .llm_search import LLMGuidedSearch as LLMGuidedSearch
 from .llm_seeded_lfbo import LLMSeededLFBOTreeSearch as LLMSeededLFBOTreeSearch
 from .llm_seeded_lfbo import LLMSeededSearch as LLMSeededSearch
@@ -66,6 +71,7 @@ search_algorithms: dict[str, type[BaseSearch]] = {
     "LLMSeededLFBOTreeSearch": LLMSeededLFBOTreeSearch,
     "DifferentialEvolutionSearch": DifferentialEvolutionSearch,
     "FiniteSearch": FiniteSearch,
+    "HeuristicSearch": HeuristicSearch,
     "PatternSearch": PatternSearch,
     "RandomSearch": RandomSearch,
 }

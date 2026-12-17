@@ -5,6 +5,7 @@ import dataclasses
 import enum
 import math
 import random
+import struct
 from typing import TYPE_CHECKING
 from typing import Iterable
 from typing import TypeAlias
@@ -12,14 +13,21 @@ from typing import TypeGuard
 from typing import cast
 
 from ..exc import InvalidConfig
+from ..runtime.config import _config_value_key
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
     from typing import Callable
 
     from . import ConfigSpec
 
 
 FragmentFingerprint: TypeAlias = tuple[str | int, ...]
+
+
+def _same_search_value(left: object, right: object) -> bool:
+    """Search choices follow compiled identity, not Python numeric equality."""
+    return _config_value_key(left) == _config_value_key(right)
 
 
 def integer_power_of_two(n: object) -> TypeGuard[int]:
@@ -43,7 +51,15 @@ class ConfigSpecFragment:
         return Category.UNSET
 
     def default(self) -> object:
-        """Return the default value for this fragment."""
+        """Return the default value for this fragment.
+
+        The same value on every call: a config that leaves the fragment's
+        knob out is normalized by more than one step of a search (its
+        compile, its timing, the installation of the winner), and each
+        normalization fills the knob in with a call of this method. A
+        fragment whose default varies would have those steps work on
+        different configs.
+        """
         raise NotImplementedError
 
     def random(self) -> object:
@@ -364,19 +380,26 @@ class EnumFragment(ConfigSpecFragment):
         # the knob to a value off the searched surface (e.g. cute tcgen05
         # knobs on configs that opt out of tcgen05); every searched choice is
         # then a neighbor so the search can step back onto the surface.
-        return [choice for choice in self._active_choices() if choice != current]
+        return [
+            choice
+            for choice in self._active_choices()
+            if not _same_search_value(choice, current)
+        ]
 
     def differential_mutation(self, a: object, b: object, c: object) -> object:
         active_choices = self._active_choices()
-        if b == c:
-            if a not in active_choices:
+        if _same_search_value(b, c):
+            if not any(_same_search_value(a, choice) for choice in active_choices):
                 return self.random()
             return a
-        choices = [choice for choice in (b, c) if choice in active_choices]
+        choices = [
+            choice
+            for choice in (b, c)
+            if any(_same_search_value(choice, active) for active in active_choices)
+        ]
         if not choices:
             return self.random()
-        if a in choices:
-            choices.remove(a)
+        choices = [choice for choice in choices if not _same_search_value(a, choice)]
         if not choices:
             return self.random()
         return random.choice(choices)
@@ -411,10 +434,14 @@ class EnumFragment(ConfigSpecFragment):
         the searched surface (e.g. cute tcgen05 knobs on configs that opt
         out of tcgen05), and this encoding only feeds surrogate models.
         """
-        try:
-            choice_idx = self.choices.index(value)
-        except ValueError:
-            choice_idx = -1
+        choice_idx = next(
+            (
+                i
+                for i, choice in enumerate(self.choices)
+                if _same_search_value(choice, value)
+            ),
+            -1,
+        )
         return [1.0 if i == choice_idx else 0.0 for i in range(len(self.choices))]
 
 
@@ -452,6 +479,26 @@ class BooleanFragment(ConfigSpecFragment):
 
 
 class BlockSizeFragment(PowerOfTwoFragment):
+    #: The least default, above ``low`` where a block's search goes below its
+    #: default's floor (``BlockSizeSpec.default_floor``).  An instance holds
+    #: its own only then, so every other fragment keeps its fields.
+    default_floor: int = 1
+
+    def __init__(
+        self,
+        low: int,
+        high: int,
+        default_val: int | None = None,
+        *,
+        default_floor: int = 1,
+    ) -> None:
+        super().__init__(low, high, default_val)
+        if default_floor > low:
+            self.default_floor = default_floor
+
+    def default(self) -> int:
+        return self.clamp(max(self.default_val, self.default_floor))
+
     def category(self) -> Category:
         return Category.BLOCK_SIZE
 
@@ -539,6 +586,27 @@ class ListOf(ConfigSpecFragment):
     inner: ConfigSpecFragment
     length: int
 
+    def _tuple_is_per_slot(self, value: tuple[object, ...]) -> bool:
+        """A tuple of recognized entries is per-slot unless it is itself an inner choice."""
+        if isinstance(self.inner, EnumFragment):
+            choices = self.inner.choices
+        elif type(self.inner) in _BUILTIN_TUNABLE_FRAGMENTS:
+            # The remaining built-in scalar fragments describe numbers.
+            return True
+        else:
+            available = self.inner.search_values()
+            if available is None:
+                return False
+            choices = tuple(available)
+        # An enum's declared domain can be wider than its active choices.
+        # A donor suffix beyond this binding's slots cannot disqualify its prefix.
+        if any(_same_search_value(value, choice) for choice in choices):
+            return False
+        return all(
+            any(_same_search_value(item, choice) for choice in choices)
+            for item in value[: self.length]
+        )
+
     def default(self) -> list[object]:
         """Return a list of default values."""
         return [self.inner.default() for _ in range(self.length)]
@@ -553,12 +621,20 @@ class ListOf(ConfigSpecFragment):
             raise ValueError(f"Expected list of length {self.length}, got {current!r}")
 
         neighbors: list[object] = []
+        # The search keys each position's neighbors take, for the uniform
+        # lists below, and whether every neighbor is a plain list.
+        proposed: list[set[Hashable]] = []
+        plain = True
         # For each position, try all neighbors from the inner fragment
         for i in range(self.length):
+            keys: set[Hashable] = set()
             for neighbor_value in self.inner.pattern_neighbors(current[i], radius):
                 neighbor = current.copy()
                 neighbor[i] = neighbor_value
                 neighbors.append(neighbor)
+                keys.add(_config_value_key(neighbor_value))
+                plain = plain and type(neighbor) is list
+            proposed.append(keys)
         # Also propose uniform lists (every element set to the same value):
         # element-at-a-time moves can require crossing worse mixed
         # configurations (e.g. flipping five memory ops from pointer to
@@ -570,11 +646,34 @@ class ListOf(ConfigSpecFragment):
                 self.inner.default(),
                 *self.inner.pattern_neighbors(self.inner.default(), radius),
             ]:
-                if value not in values:
+                if not any(_same_search_value(value, prior) for prior in values):
                     values.append(value)
+            current_keys = [_config_value_key(item) for item in current]
             for value in values:
                 uniform = [value] * self.length
-                if uniform != current and uniform not in neighbors:
+                if _same_search_value(uniform, current):
+                    continue
+                if not plain:
+                    # A list subclass whose copy keeps its type: its neighbors'
+                    # keys carry the type, so compare them one by one.
+                    if not any(
+                        _same_search_value(uniform, prior) for prior in neighbors
+                    ):
+                        neighbors.append(uniform)
+                    continue
+                # Each neighbor above is a plain list differing from
+                # ``current`` at one position at most, so the uniform list
+                # repeats one only where ``current`` differs from it at that
+                # position alone (or nowhere, for a list subclass whose copy is
+                # a plain list) and the position proposed the value; the values
+                # are distinct, and so are their uniform lists.
+                key = _config_value_key(value)
+                differing = [
+                    i for i, item_key in enumerate(current_keys) if item_key != key
+                ]
+                if len(differing) > 1 or not any(
+                    key in proposed[i] for i in (differing or range(self.length))
+                ):
                     neighbors.append(uniform)
         return neighbors
 
@@ -603,7 +702,209 @@ class ListOf(ConfigSpecFragment):
 
     def encode(self, value: object) -> list[float]:
         assert isinstance(value, list)
-        encoded = []
+        encoded: list[float] = []
+        if not _encodes_by_value_key(self.inner):
+            # Another fragment may encode two values of one key apart: it
+            # encodes every element, as before.
+            for v in value:
+                encoded.extend(self.inner.encode(v))
+            return encoded
+        # Two plain values of one key are one value in all that can be read
+        # of them (``_key_holds_value``), and a fragment of this module gives
+        # them one encoding: it encodes each distinct plain value of the list
+        # once.  Any other element is encoded where it stands, as before.
+        parts: dict[Hashable, tuple[float, ...]] = {}
         for v in value:
-            encoded.extend(self.inner.encode(v))
+            if not _key_holds_value(v):
+                encoded.extend(self.inner.encode(v))
+                continue
+            key = _config_value_key(v)
+            part = parts.get(key)
+            if part is None:
+                part = parts[key] = tuple(self.inner.encode(v))
+            encoded.extend(part)
         return encoded
+
+
+_BUILTIN_TUNABLE_FRAGMENTS = (
+    BaseIntegerFragment,
+    IntegerFragment,
+    PowerOfTwoFragment,
+    BlockSizeFragment,
+    NumWarpsFragment,
+    BooleanFragment,
+    NumThreadsFragment,
+    EnumFragment,
+)
+
+
+def _encodes_by_value_key(fragment: ConfigSpecFragment) -> bool:
+    """Whether ``fragment`` is known to encode by the class of this module
+    that it is an instance of: a tunable fragment of this module itself that
+    holds its fields and nothing else (``_plain_builtin_fragment_fields``),
+    or such a list of one.  A subclass, a fragment from elsewhere, or an
+    instance with a state of its own (an ``encode`` set on it) may encode
+    another way."""
+    if type(fragment) is ListOf:
+        return set(vars(fragment)) == {"inner", "length"} and _encodes_by_value_key(
+            fragment.inner
+        )
+    # (the class itself, not one that compares equal to it)
+    return (
+        any(type(fragment) is kind for kind in _BUILTIN_TUNABLE_FRAGMENTS)
+        and _plain_builtin_fragment_fields(fragment) is not None
+    )
+
+
+def _key_holds_value(value: object) -> bool:
+    """Whether the key of ``value`` (``_config_value_key``) holds all that
+    can be read of it: ``value`` is exactly a bool, an int, a float, a str
+    or None, or exactly a list or a tuple of such values.  The key of
+    another value may follow that value's own equality, which can be coarser
+    than what an encoding reads."""
+    kind = type(value)
+    # (each class itself: ``in`` would take a class that compares equal to one)
+    if kind is list or kind is tuple:
+        return all(
+            _key_holds_value(item)
+            for item in cast("list[object] | tuple[object, ...]", value)
+        )
+    return kind is str or kind is int or kind is bool or kind is float or value is None
+
+
+_FRAGMENT_CHANGED_MESSAGE = (
+    "Config fragment changed during compilation; keep registered domains immutable."
+)
+
+
+def _fragment_domain_fields(
+    fragment: ConfigSpecFragment,
+) -> tuple[tuple[str, object], ...] | None:
+    """Declared built-in domain fields, separate from flat-layout identity.
+
+    Subclasses retain these common fields; custom extra domain state belongs
+    in their existing fingerprint() implementation.
+    """
+    if isinstance(fragment, BaseIntegerFragment):
+        fields: tuple[tuple[str, object], ...] = (
+            ("low", fragment.low),
+            ("high", fragment.high),
+            ("default_val", fragment.default_val),
+        )
+        if isinstance(fragment, BlockSizeFragment) and fragment.default_floor > 1:
+            fields += (("default_floor", fragment.default_floor),)
+        return fields
+    if isinstance(fragment, NumThreadsFragment):
+        return (("high", fragment.high),)
+    if isinstance(fragment, BooleanFragment):
+        return ()
+    if isinstance(fragment, EnumFragment):
+        return (
+            ("choices", fragment.choices),
+            ("search_choices", fragment.search_choices),
+            ("coverage_choices", fragment.coverage_choices),
+        )
+    return None
+
+
+def _plain_builtin_fragment_fields(
+    fragment: ConfigSpecFragment,
+) -> tuple[tuple[str, object], ...] | None:
+    """Complete domain fields for exact built-ins with no extra instance state.
+
+    Unlike persistent fingerprint fields, these fields can replace object
+    equality only when they describe the whole instance. Subclasses and
+    instances with additional state retain their existing equality policy.
+    Values are neither normalized nor copied here.
+    """
+    if type(fragment) not in _BUILTIN_TUNABLE_FRAGMENTS:
+        return None
+    fields = _fragment_domain_fields(fragment)
+    assert fields is not None
+    if set(vars(fragment)) != {name for name, _ in fields}:
+        return None
+    return fields
+
+
+def _plain_builtin_fragment_key(
+    fragment: ConfigSpecFragment,
+    *,
+    resolve: Callable[[object], object] | None = None,
+    for_identity_equality: bool = False,
+) -> Hashable | None:
+    """Canonical concrete domain shared by binding, revisits and constexpr keys.
+
+    A revisit may resolve a recorded literal before registration snapshots it.
+    Other callers already have concrete fields. Extra state and subclasses
+    continue to use their own equality rather than this value key. Identity
+    equality replacement is limited to the two built-ins without value equality
+    and their original concrete domains; constexpr keys encode all plain fields.
+    """
+    if for_identity_equality and type(fragment) not in (
+        BooleanFragment,
+        NumThreadsFragment,
+    ):
+        return None
+    fields = _plain_builtin_fragment_fields(fragment)
+    if fields is None:
+        return None
+    if resolve is not None:
+        fields = tuple((name, resolve(value)) for name, value in fields)
+    if (
+        for_identity_equality
+        and type(fragment) is NumThreadsFragment
+        and type(fields[0][1]) is not int
+    ):
+        return None
+    return _immutable_fragment_key(fields)
+
+
+def _scalar_fragment_key(value: object) -> Hashable | None:
+    """Exact scalar type and value, including float zero signs and NaN bits."""
+    kind = type(value)
+    if kind in (bool, int):
+        return kind, value
+    if kind is float:
+        value = cast("float", value)
+        # hex() erases NaN signs and payloads. Keep all other encodings stable.
+        return float, struct.pack("!d", value) if math.isnan(value) else value.hex()
+    return None
+
+
+def _same_scalar(left: object, right: object) -> bool:
+    key = _scalar_fragment_key(left)
+    return key is not None and key == _scalar_fragment_key(right)
+
+
+def _immutable_fragment_key(value: object) -> Hashable | None:
+    """Encode only plain immutable metadata; never retain opaque objects."""
+    kind = type(value)
+    if value is None:
+        return (type(None),)
+    if kind in (bool, int, float):
+        return _scalar_fragment_key(value)
+    if kind is str:
+        return str, value
+    if kind in (tuple, list):
+        result: list[Hashable] = []
+        for item in cast("tuple[object, ...] | list[object]", value):
+            key = _immutable_fragment_key(item)
+            if key is None:
+                return None
+            result.append(key)
+        return kind, tuple(result)
+    if kind is dict:
+        entries: list[tuple[str | int, Hashable]] = []
+        for item, field in cast("dict[object, object]", value).items():
+            if type(item) not in (str, int):
+                return None
+            key = _immutable_fragment_key(field)
+            if key is None:
+                return None
+            entries.append((cast("str | int", item), key))
+        try:
+            entries.sort()
+        except TypeError:
+            return None
+        return dict, tuple(entries)
+    return None

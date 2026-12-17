@@ -15,12 +15,24 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 from ... import exc
-from .. import tile_strategy
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
+from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import call_path_str
+from ._ast_pass_utils import live_in
+from ._ast_pass_utils import loop_extent
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .dtypes import cute_unsigned_buffer_read
+from .lane_loops.markers import _HELION_LANE_REDUCE_MARKER
+from .lane_loops.markers import _dtype_ctor_from_identity
+from .lane_loops.markers import _is_lane_reduce_marker_assign
+from .lane_loops.markers import _lane_reduce_marker_expr
+from .lane_loops.markers import _LaneReduceMarker
+from .math_templates import nan_extremum_expr
+from .packet_access import match_packet_access
+from .resident_reductions import ResidentPassContext
 from .resident_reductions import _pointer_parts
 from .scalar_recipe import _MATH_CALLS
 from .scalar_recipe import _NUMERIC_TYPES
@@ -31,11 +43,14 @@ from .scalar_recipe import build_recipe
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     import torch
 
     from ..inductor_lowering import CodegenState
-    from ..reduction_strategy import BlockReductionStrategy
+    from .packet_access import PacketAccess
+    from .reduction_emitter import CuteBlockReductionEmitter
+    from .resident_sequence_cache import ConsumerLoopKeys
     from .resident_sequence_cache import SequenceCache
 
 
@@ -51,6 +66,7 @@ _GLOBALS = frozenset(
         "range",
         "float",
         "int",
+        "abs",
         *_CUTE_CACHE_LOAD_HELPER_NAMES,
         _MARKER,
     }
@@ -87,7 +103,7 @@ class SequenceRegion:
 
 
 def sequence_reduction_expr(
-    strategy: BlockReductionStrategy,
+    emitter: CuteBlockReductionEmitter,
     state: CodegenState,
     input_name: str,
     reduction_type: str,
@@ -101,6 +117,7 @@ def sequence_reduction_expr(
     from ..compile_environment import CompileEnvironment
     from ..tile_strategy import DeviceLoopState
 
+    strategy = emitter.strategy
     env = CompileEnvironment.current()
     fn = state.device_function
     if (
@@ -162,7 +179,7 @@ def sequence_reduction_expr(
         raise exc.BackendUnsupported(
             "cute", "sequence reduction exceeds the resident lane bound"
         )
-    axes, sizes = strategy._active_thread_layout()
+    axes, sizes = emitter._active_thread_layout()
     axis = axes.get(strategy.block_index)
     threads = sizes.get(axis, 0) if axis is not None else 0
     pre = 1
@@ -182,7 +199,7 @@ def sequence_reduction_expr(
         or total > 1024
         or total % threads
         or not linear
-        or strategy._lane_reduce_cluster_n() != 1
+        or emitter._lane_reduce_cluster_n(state) != 1
         or any(size != sizes.get(dimension, 1) for dimension, size in enumerate(launch))
     ):
         raise exc.BackendUnsupported(
@@ -201,14 +218,14 @@ def sequence_reduction_expr(
         thread_count=total,
         linear_thread=linear,
     )
-    fn.cute_state.resident_sequence_regions[id(loop.for_node)] = region
+    fn.cute_state.lanes.resident_sequence_regions[id(loop.for_node)] = region
     identity = env.backend.cast_expr(
         constant_repr(default),
         env.backend.dtype_str(get_computation_dtype(fake_output.dtype)),
     )
-    return tile_strategy._lane_reduce_marker_expr(
+    return _lane_reduce_marker_expr(
         input_name, reduction_type, identity, min(threads, 32)
-    ).replace(tile_strategy._HELION_LANE_REDUCE_MARKER, _MARKER, 1)
+    ).replace(_HELION_LANE_REDUCE_MARKER, _MARKER, 1)
 
 
 class _Decline(Exception):
@@ -216,22 +233,11 @@ class _Decline(Exception):
 
 
 def _qualified(node: ast.AST) -> str | None:
-    return tile_strategy._qualified_name(node)
+    return call_path_str(node)
 
 
 def _literal_loop_extent(loop: ast.For) -> int | None:
-    iterator = loop.iter
-    if (
-        isinstance(iterator, ast.Call)
-        and _qualified(iterator.func) in {"range", "cutlass.range_constexpr"}
-        and len(iterator.args) == 1
-        and not iterator.keywords
-        and isinstance(iterator.args[0], ast.Constant)
-        and type(iterator.args[0].value) is int
-        and iterator.args[0].value > 0
-    ):
-        return iterator.args[0].value
-    return None
+    return loop_extent(loop, minimum=1)
 
 
 def _clone(node: ast.AST) -> ast.stmt:
@@ -252,44 +258,15 @@ def _canonical(node: ast.AST, renames: Mapping[str, str]) -> ast.AST:
     return Names().visit(_clone(node))
 
 
-def _live_in(statements: list[ast.AST], live_out: set[str]) -> set[str]:
-    """Scalar liveness with zero-trip loops and branch definition dominance."""
-    live = set(live_out)
-    for statement in reversed(statements):
-        name = _assignment(statement)
-        if name is not None:
-            live.discard(name)
-            live.update(_reads(statement))
-        elif isinstance(statement, ast.If):
-            live = (
-                _live_in(list(statement.body), live)
-                | _live_in(list(statement.orelse), live)
-                | _reads(statement.test)
-            )
-        elif isinstance(statement, ast.For) and isinstance(statement.target, ast.Name):
-            carried = set(live)
-            while True:
-                needed = _live_in(list(statement.body), carried) - {statement.target.id}
-                updated = carried | needed
-                if updated == carried:
-                    break
-                carried = updated
-            live |= carried | _reads(statement.iter)
-            live = _live_in(list(statement.orelse), live)
-        else:
-            live.update(_reads(statement))
-    return live
-
-
 def _reads(node: ast.AST) -> set[str]:
     return set(ReadWrites.from_ast(node).reads)
 
 
 def _assignment(node: ast.AST) -> str | None:
-    return tile_strategy._plain_assignment_name(node)
+    return assigned_name(node)
 
 
-def _marker(node: ast.AST) -> tile_strategy._LaneReduceMarker | None:
+def _marker(node: ast.AST) -> _LaneReduceMarker | None:
     if not isinstance(node, ast.Assign):
         return None
     calls = [
@@ -310,8 +287,8 @@ def _marker(node: ast.AST) -> tile_strategy._LaneReduceMarker | None:
             and isinstance(item.func, ast.Name)
             and item.func.id == _MARKER
         ):
-            item.func.id = tile_strategy._HELION_LANE_REDUCE_MARKER
-    result = tile_strategy._is_lane_reduce_marker_assign(copied)
+            item.func.id = _HELION_LANE_REDUCE_MARKER
+    result = _is_lane_reduce_marker_assign(copied)
     if result is None:
         raise _Decline
     return result
@@ -329,7 +306,9 @@ def _pointer_root(expression: ast.expr) -> str:
     return parts[0]
 
 
-def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
+def _memory_roots(
+    body: list[ast.AST], tensor_dtypes: Mapping[str, str]
+) -> tuple[set[str], set[str]]:
     """Fail closed on unmodelled memory effects throughout this device function."""
     reads: set[str] = set()
     writes: set[str] = set()
@@ -385,13 +364,16 @@ def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
                 root = _pointer_root(node.func.value)
                 (reads if node.func.attr == "load" else writes).add(root)
             elif path in _VECTOR_LOADS:
-                if not _valid_vector_load(node):
+                if not _valid_direct_load(node, tensor_dtypes):
                     raise _Decline
                 reads.add(_pointer_root(node.args[0]))
             elif path in {
+                "_cute_store_u8_vec",
                 "_cute_store_u16_vec",
                 "_cute_store_u32_vec",
                 "_cute_store_u64_vec",
+                "_cute_store_fp8e4m3fn_vec",
+                "_cute_store_fp8e5m2_vec",
             }:
                 writes.add(_pointer_root(node.args[0]))
             elif (
@@ -402,6 +384,7 @@ def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
                     "cutlass.range_constexpr",
                     "float",
                     "int",
+                    "abs",
                     "ir.VectorType.get",
                 }
                 or path is not None
@@ -434,36 +417,72 @@ def _memory_roots(body: list[ast.AST]) -> tuple[set[str], set[str]]:
 
 
 def _valid_vector_load(node: ast.Call) -> bool:
+    """A plain or L2-hinted packet load whose keywords match ``CachePolicy``."""
+    access = match_packet_access(node)
     return (
-        _qualified(node.func) in _VECTOR_LOADS
-        and len(node.args) == 2
-        and isinstance(node.args[1], ast.Call)
-        and _qualified(node.args[1].func) == "ir.VectorType.get"
-        and all(
-            keyword.arg
-            in {"cop", "level1_eviction_priority", "level2_eviction_priority"}
-            and isinstance(keyword.value, ast.Constant)
-            and isinstance(keyword.value.value, str)
-            for keyword in node.keywords
-        )
+        access is not None
+        and access.kind in ("packet", "hinted_packet")
+        and access.cache_policy() is not None
+    )
+
+
+def _valid_scalar_arch_load(
+    node: ast.Call, tensor_dtypes: Mapping[str, str]
+) -> PacketAccess | None:
+    """A hinted scalar element ``cute.arch.load(ptr, cutlass.T, ...)`` whose
+    cache-hint keywords match ``CachePolicy`` and whose carrier matches
+    ``tensor_dtypes`` for ``ptr``'s root tensor.
+
+    Requires at least one cache-hint keyword and a matching element carrier, so
+    unhinted byte/packed-integer loads (``Uint8``, ``Uint16/32/64``) and
+    mismatched-dtype loads are declined.
+    """
+    access = match_packet_access(node)
+    if (
+        access is None
+        or access.kind != "arch_load"
+        or not access.keywords
+        or access.cache_policy() is None
+        or access.carrier is None
+        or not access.carrier.startswith("cutlass.")
+        or access.carrier[8:] not in _NUMERIC_TYPES
+    ):
+        return None
+    parts = _pointer_parts(access.pointer)
+    if parts is None or tensor_dtypes.get(parts[0]) != access.carrier:
+        return None
+    return access
+
+
+def _valid_direct_load(node: ast.Call, tensor_dtypes: Mapping[str, str]) -> bool:
+    """A validated packet load or hinted scalar element ``cute.arch.load``."""
+    return (
+        _valid_vector_load(node)
+        or _valid_scalar_arch_load(node, tensor_dtypes) is not None
     )
 
 
 def _vector_loads(statements: list[ast.stmt]) -> set[str]:
+    """Names assigned from a ``cute.arch.load`` (scalar or packet) or an
+    L2-hinted packet helper."""
     result: set[str] = set()
     for statement in statements:
         name = _assignment(statement)
-        if (
-            name is not None
-            and isinstance(statement, ast.Assign)
-            and isinstance(statement.value, ast.Call)
-            and _qualified(statement.value.func) in _VECTOR_LOADS
+        if name is None or not isinstance(statement, ast.Assign):
+            continue
+        access = match_packet_access(statement.value)
+        if access is not None and access.kind in (
+            "arch_load",
+            "packet",
+            "hinted_packet",
         ):
             result.add(name)
     return result
 
 
-def _pure_expression(expression: ast.expr, vectors: set[str]) -> bool:
+def _pure_expression(
+    expression: ast.expr, vectors: set[str], tensor_dtypes: Mapping[str, str]
+) -> bool:
     """Validate vector leaves separately, then use the scalar recipe grammar."""
 
     class VectorLeaves(ast.NodeTransformer):
@@ -474,9 +493,9 @@ def _pure_expression(expression: ast.expr, vectors: set[str]) -> bool:
 
         def visit_Call(self, node: ast.Call) -> ast.AST:
             if _qualified(node.func) in _VECTOR_LOADS:
-                if not _valid_vector_load(node):
+                if not _valid_direct_load(node, tensor_dtypes):
                     raise _Decline
-                # The compiler emitted this vector type; only the pointer can
+                # The compiler emitted this load type; only the pointer can
                 # read memory or depend on a scalar coordinate.
                 _pointer_root(node.args[0])
                 if build_recipe(node.args[0], [], _reads(node.args[0])) is None:
@@ -489,10 +508,12 @@ def _pure_expression(expression: ast.expr, vectors: set[str]) -> bool:
     return build_recipe(value, [], _reads(value)) is not None
 
 
-def _pure_statement(statement: ast.stmt, vectors: set[str]) -> bool:
+def _pure_statement(
+    statement: ast.stmt, vectors: set[str], tensor_dtypes: Mapping[str, str]
+) -> bool:
     if isinstance(statement, ast.Assign) and _assignment(statement) is not None:
         return _marker(statement) is not None or _pure_expression(
-            statement.value, vectors
+            statement.value, vectors, tensor_dtypes
         )
     return False
 
@@ -521,6 +542,11 @@ def _dtype(expression: ast.expr, tensor_dtypes: Mapping[str, str]) -> str | None
                 and path[8:] in _NUMERIC_TYPES
                 else None
             )
+        if path in _VECTOR_LOADS:
+            access = _valid_scalar_arch_load(expression, tensor_dtypes)
+            if access is None:
+                return None
+            return access.carrier
         if (
             isinstance(expression.func, ast.Attribute)
             and expression.func.attr == "load"
@@ -586,14 +612,25 @@ def _uniform(
     )
 
 
-def _combine(kind: str, left: str, right: str) -> str:
+def _combine(kind: str, left: str, right: str, chain_dtype: str | None = None) -> str:
+    """``left`` combined with ``right`` as the reduction ``kind`` does.
+
+    ``chain_dtype`` is the accumulator's dtype where ``right`` is the tile's
+    next element: such an accumulate is a chain of extrema, which
+    ``nan_extremum_expr`` takes over unsigned keys for Int32 and Int16.  The
+    warps' partials come from shared memory and the steps of a warp
+    reduction from shuffles; those keep the plain form, and so does fp32
+    everywhere in this lowering.
+    """
     if kind in {"max", "min"}:
-        return f"cute.math.{kind}({left}, {right}, propagate_nan=True)"
+        return nan_extremum_expr(
+            kind, left, right, float32=False, chain_dtype=chain_dtype
+        )
     return f"({left}) {'+' if kind == 'sum' else '*'} ({right})"
 
 
 def _finalize(
-    marker: tile_strategy._LaneReduceMarker,
+    marker: _LaneReduceMarker,
     accumulator: str,
     region: SequenceRegion,
     new_var: Callable[..., str],
@@ -609,12 +646,18 @@ def _finalize(
                 f"{marker.result_var} = {marker.finalize_expr(partial)}"
             )
         ]
-    dtype = tile_strategy._dtype_ctor_from_identity(marker.identity_expr)
+    dtype = _dtype_ctor_from_identity(marker.identity_expr)
     assert dtype is not None
     warps = region.threads // 32
     pointer, buffer, tid, value, index = (
         new_var("sequence_" + name)
         for name in ("smem_ptr", "smem", "tid", "group_value", "warp")
+    )
+    # The shared-memory tensor of an unsigned dtype reads back as the signed
+    # dtype of its width, which the DSL refuses to combine with the unsigned
+    # accumulator.
+    partial_read = cute_unsigned_buffer_read(
+        f"{buffer}[({tid} // {region.threads}) * {warps} + {index}]", dtype
     )
     return [
         statement_from_string(
@@ -631,7 +674,7 @@ def _finalize(
         statement_from_string("cute.arch.sync_threads()"),
         statement_from_string(f"{value} = {marker.identity_expr}"),
         statement_from_string(
-            f"for {index} in cutlass.range_constexpr({warps}):\n    {value} = {_combine(marker.reduction_type, value, f'{buffer}[({tid} // {region.threads}) * {warps} + {index}]')}"
+            f"for {index} in cutlass.range_constexpr({warps}):\n    {value} = {_combine(marker.reduction_type, value, partial_read)}"
         ),
         # The same static allocation is reused on the next logical tile.
         statement_from_string("cute.arch.sync_threads()"),
@@ -647,7 +690,7 @@ class _Step:
     reads: set[str]
     varying: bool
     level: int
-    marker: tile_strategy._LaneReduceMarker | None
+    marker: _LaneReduceMarker | None
 
 
 @dataclasses.dataclass
@@ -656,6 +699,312 @@ class _LoweredSequence:
     body: list[ast.stmt]
     caches: list[SequenceCache]
     uniform_carries: frozenset[str]
+
+
+_EXPENSIVE_MATH_OPS = frozenset(
+    {
+        "cute.math.erf",
+        "cute.math.exp",
+        "cute.math.exp2",
+        "cute.math.log",
+        "cute.math.log2",
+        "cute.math.log10",
+        "cute.math.rsqrt",
+        "cute.math.sqrt",
+        "cute.math.sin",
+        "cute.math.cos",
+        "cute.math.tanh",
+    }
+)
+_PRESERVED_FLOAT_MATH_OPS = frozenset(
+    {
+        *_EXPENSIVE_MATH_OPS,
+        "cute.math.abs",
+        "cute.math.fma",
+    }
+)
+
+
+_PY_SCALAR_DTYPE = "_py_scalar"
+
+
+def _inferred_expr_dtype(
+    expression: ast.expr,
+    step_dtypes: Mapping[str, str],
+    tensor_dtypes: Mapping[str, str],
+) -> str | None:
+    """Exact emitted CuTe dtype of a pure inner expression, never guessing."""
+    direct = _dtype(expression, tensor_dtypes)
+    if direct is not None:
+        return direct
+    if (
+        isinstance(expression, ast.Constant)
+        and isinstance(expression.value, (int, float))
+        and not isinstance(expression.value, bool)
+    ):
+        return _PY_SCALAR_DTYPE
+    if isinstance(expression, ast.Name):
+        return step_dtypes.get(expression.id)
+    if isinstance(expression, ast.UnaryOp) and isinstance(
+        expression.op, (ast.UAdd, ast.USub)
+    ):
+        return _inferred_expr_dtype(expression.operand, step_dtypes, tensor_dtypes)
+    if isinstance(expression, ast.BinOp) and isinstance(
+        expression.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+    ):
+        ld = _inferred_expr_dtype(expression.left, step_dtypes, tensor_dtypes)
+        rd = _inferred_expr_dtype(expression.right, step_dtypes, tensor_dtypes)
+        if isinstance(expression.op, ast.Div):
+            # In CuTe DSL ``Int32 / Int32`` promotes to Float32, so only preserve
+            # floating-point dtypes for true division.
+            if ld in {"cutlass.Float32", "cutlass.Float64"} and rd in {
+                ld,
+                _PY_SCALAR_DTYPE,
+            }:
+                return ld
+            if rd in {"cutlass.Float32", "cutlass.Float64"} and ld == _PY_SCALAR_DTYPE:
+                return rd
+            return None
+        if ld is not None and ld == rd:
+            return ld
+        if ld in {"cutlass.Float32", "cutlass.Float64"} and rd == _PY_SCALAR_DTYPE:
+            return ld
+        if rd in {"cutlass.Float32", "cutlass.Float64"} and ld == _PY_SCALAR_DTYPE:
+            return rd
+        return None
+    if isinstance(expression, ast.Call):
+        path = _qualified(expression.func)
+        if path in _PRESERVED_FLOAT_MATH_OPS and expression.args:
+            arg_dt = _inferred_expr_dtype(
+                expression.args[0], step_dtypes, tensor_dtypes
+            )
+            if arg_dt in {"cutlass.Float32", "cutlass.Float64"}:
+                return arg_dt
+    return None
+
+
+def _identity_matches(expr: ast.expr, identity_expr: str) -> bool:
+    """True when ``expr`` is the exact same numeric identity constant as ``identity_expr``."""
+    raw = ast.unparse(expr).strip()
+    target = identity_expr.strip()
+    if raw == target:
+        return True
+    # Normalize float literal forms like ``cutlass.Float32(0)`` vs ``cutlass.Float32(0.0)``.
+    for norm in (
+        ("cutlass.Float32(0)", "cutlass.Float32(0.0)"),
+        ("cutlass.Float32(1)", "cutlass.Float32(1.0)"),
+        ("cutlass.Float64(0)", "cutlass.Float64(0.0)"),
+        ("cutlass.Float64(1)", "cutlass.Float64(1.0)"),
+    ):
+        if raw in norm and target in norm:
+            return True
+    return False
+
+
+def _oob_zero_value(
+    expr: ast.expr,
+    *,
+    bound_names: set[str],
+    extent: int,
+    defs: Mapping[str, ast.expr],
+    depth: int = 0,
+) -> bool:
+    """True when ``expr`` provably evaluates to 0 whenever ``bound_names >= extent``."""
+    if depth > 12:
+        return False
+    from .resident_sequence_cache import _cond_enforces_lt
+
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (int, float)):
+        return not isinstance(expr.value, bool) and expr.value == 0
+    if isinstance(expr, ast.Name):
+        sub = defs.get(expr.id)
+        return (
+            _oob_zero_value(
+                sub,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+            if sub is not None
+            else False
+        )
+    if isinstance(expr, ast.IfExp):
+        if _cond_enforces_lt(
+            expr.test, bound_names=bound_names, extent=extent, defs=defs
+        ):
+            return _oob_zero_value(
+                expr.orelse,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+        return False
+    if isinstance(expr, ast.Call):
+        path = _qualified(expr.func)
+        if (
+            path is not None
+            and path.startswith("cutlass.")
+            and path[8:] in _NUMERIC_TYPES
+            and len(expr.args) == 1
+            and not expr.keywords
+        ):
+            return _oob_zero_value(
+                expr.args[0],
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+        return False
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        return _oob_zero_value(
+            expr.operand,
+            bound_names=bound_names,
+            extent=extent,
+            defs=defs,
+            depth=depth + 1,
+        )
+    if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, (ast.Add, ast.Sub)):
+            return _oob_zero_value(
+                expr.left,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            ) and _oob_zero_value(
+                expr.right,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+        if isinstance(expr.op, ast.Mult):
+            # Both operands are pure finite lane values (e.g. ``v_2 * v_2``);
+            # require both zero so ``0 * inf`` cannot produce NaN.
+            return _oob_zero_value(
+                expr.left,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            ) and _oob_zero_value(
+                expr.right,
+                bound_names=bound_names,
+                extent=extent,
+                defs=defs,
+                depth=depth + 1,
+            )
+    return False
+
+
+def _strided_region_live_lanes(
+    region: SequenceRegion,
+    lane_loop: ast.For,
+    steps: list[_Step],
+    one_trip_bound: int | None,
+) -> int:
+    """Return ``ceil(E / (T * V))`` when trailing lanes of a one-trip strided
+    region are provably out of bounds and every reduction folds its identity."""
+    if one_trip_bound is None or not lane_loop.body:
+        return region.lane_extent
+    from .resident_sequence_cache import _cond_enforces_lt
+    from .resident_sequence_cache import collect_strided_bounds_and_defs
+    from .resident_sequence_cache import match_strided_lane_base
+
+    assert isinstance(region.loop.target, ast.Name)
+    matched = match_strided_lane_base(
+        lane_loop.body[0],
+        origin_var=region.loop.target.id,
+        lane_var=region.lane_var,
+    )
+    if matched is None:
+        return region.lane_extent
+    base_name, threads, stride_v = matched
+    live = (one_trip_bound + threads * stride_v - 1) // (threads * stride_v)
+    if not (1 <= live < region.lane_extent):
+        return region.lane_extent
+    bound_names, defs = collect_strided_bounds_and_defs(
+        lane_loop, base_name=base_name, vector_var=region.vector_var
+    )
+    for step in steps:
+        if step.marker is None:
+            continue
+        inp = defs.get(step.marker.input_name)
+        explicit_identity = (
+            isinstance(inp, ast.IfExp)
+            and _cond_enforces_lt(
+                inp.test, bound_names=bound_names, extent=one_trip_bound, defs=defs
+            )
+            and _identity_matches(inp.orelse, step.marker.identity_expr)
+        )
+        zero_sum_identity = (
+            step.marker.reduction_type == "sum"
+            and inp is not None
+            and _identity_matches(
+                cast("ast.expr", expr_from_string("cutlass.Float32(0.0)")),
+                step.marker.identity_expr,
+            )
+            and _oob_zero_value(
+                inp, bound_names=bound_names, extent=one_trip_bound, defs=defs
+            )
+        )
+        if not (explicit_identity or zero_sum_identity):
+            return region.lane_extent
+    return live
+
+
+def _step_has_expensive_or_multi_load(
+    step_name: str,
+    steps: list[_Step],
+    by_name: Mapping[str, int],
+    vectors: set[str],
+) -> bool:
+    """True when ``step_name``'s producer DAG either evaluates a transcendental/
+    division op (e.g. ``erf`` in GELU) or combines >= 2 distinct memory leaves
+    (e.g. ``r + y`` in residual LayerNorm)."""
+    visited: set[int] = set()
+    pending = [step_name]
+    mem_leaves = 0
+    has_expensive = False
+    while pending:
+        name = pending.pop()
+        idx = by_name.get(name)
+        if idx is None or idx in visited:
+            continue
+        visited.add(idx)
+        step = steps[idx]
+        if not isinstance(step.statement, ast.Assign):
+            continue
+        val = step.statement.value
+        if _is_memory_leaf(val, vectors):
+            if not step.outer:
+                mem_leaves += 1
+            continue
+        for node in ast.walk(val):
+            if (
+                (
+                    isinstance(node, ast.Call)
+                    and _qualified(node.func) in _EXPENSIVE_MATH_OPS
+                )
+                or isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Div)
+            ):
+                has_expensive = True
+        pending.extend(step.reads)
+    return has_expensive or mem_leaves >= 2
+
+
+def _dtype_bits(dtype: str) -> int:
+    if dtype.endswith(("64",)):
+        return 64
+    if dtype.endswith(("16",)):
+        return 16
+    if dtype.endswith(("8",)):
+        return 8
+    return 32
 
 
 def _lower_region(
@@ -669,8 +1018,12 @@ def _lower_region(
     new_var: Callable[..., str],
     live_out: set[str],
     known_carries: Mapping[int, tuple[SequenceRegion, frozenset[str]]],
+    constexpr_values: Mapping[str, int],
+    consumer_loops: Sequence[ConsumerLoopKeys] = (),
 ) -> _LoweredSequence:
     from .resident_sequence_cache import cache_for_value
+    from .resident_sequence_cache import memory_key
+    from .resident_sequence_cache import one_trip_extent
 
     body = region.loop.body
     if len(body) != 1 or not isinstance(body[0], ast.For):
@@ -700,7 +1053,7 @@ def _lower_region(
     vectors = _vector_loads(outer)
     statements = [*outer, *inner]
     if len(statements) > _MAX_STATEMENTS or not all(
-        _pure_statement(statement, vectors) for statement in statements
+        _pure_statement(statement, vectors, tensor_dtypes) for statement in statements
     ):
         raise _Decline
     assigned = [_assignment(statement) for statement in statements]
@@ -812,18 +1165,82 @@ def _lower_region(
             if canonical in varying:
                 raise _Decline
 
+    one_trip_bound = one_trip_extent(region.loop, constexpr_values)
+    effective_lane_extent = _strided_region_live_lanes(
+        region, lane_loop, steps, one_trip_bound
+    )
+    effective_elements = effective_lane_extent * region.vector_width
+
     candidates: dict[str, str] = {}
+    cross_loop_candidates: dict[str, str] = {}
     if resident:
-        for step in steps:
-            if (
-                step.varying
-                and not step.outer
-                and isinstance(step.statement, ast.Assign)
-                and _is_memory_leaf(step.statement.value, vectors)
-            ):
+        step_dtypes: dict[str, str] = {}
+        derived_with_key: dict[str, tuple[str, str]] = {}
+        matching_consumers = [
+            cl
+            for cl in consumer_loops
+            if (cl.lane_extent, cl.vector_width)
+            == (region.lane_extent, region.vector_width)
+        ]
+        for idx_s, step in enumerate(steps):
+            if not isinstance(step.statement, ast.Assign):
+                continue
+            inferred_dt = _inferred_expr_dtype(
+                step.statement.value, step_dtypes, tensor_dtypes
+            )
+            if inferred_dt is not None:
+                step_dtypes[step.name] = inferred_dt
+            if not step.varying or step.outer:
+                continue
+            if _is_memory_leaf(step.statement.value, vectors):
                 dtype = _dtype(step.statement.value, tensor_dtypes)
                 if dtype is not None:
                     candidates[step.name] = dtype
+            if (
+                matching_consumers
+                and inferred_dt is not None
+                and inferred_dt != _PY_SCALAR_DTYPE
+            ):
+                assert isinstance(region.loop.target, ast.Name)
+                key = memory_key(
+                    step.statement.value,
+                    [*prefix, *statements[:idx_s]],
+                    origin=region.loop.target.id,
+                    lane=region.lane_var,
+                    vector=region.vector_var,
+                    rename_groups=rename_groups,
+                    tensor_dtypes=tensor_dtypes,
+                )
+                if key is not None:
+                    derived_with_key[step.name] = (key, inferred_dt)
+        if derived_with_key and matching_consumers:
+            key_to_step: dict[str, tuple[str, str]] = {}
+            for sname, (skey, sdt) in derived_with_key.items():
+                key_to_step.setdefault(skey, (sname, sdt))
+            maximal_keys: set[str] = set()
+            for cl in matching_consumers:
+                matched_lhs: dict[str, str] = {
+                    lhs: key
+                    for lhs, key, _ in cl.entries
+                    if key is not None and key in key_to_step
+                }
+                if not matched_lhs:
+                    continue
+                unmatched_reads: set[str] = set(cl.external_reads)
+                for lhs, _, entry_reads in cl.entries:
+                    if lhs not in matched_lhs:
+                        unmatched_reads.update(entry_reads)
+                for lhs, key in matched_lhs.items():
+                    if lhs in unmatched_reads:
+                        maximal_keys.add(key)
+            for mkey in key_to_step:
+                if mkey not in maximal_keys:
+                    continue
+                sname, sdt = key_to_step[mkey]
+                if sname not in candidates and _step_has_expensive_or_multi_load(
+                    sname, steps, by_name, vectors
+                ):
+                    cross_loop_candidates[sname] = sdt
     caches: dict[str, str] = {}
     cached: set[str] = set()
     result: list[ast.stmt] = []
@@ -870,45 +1287,51 @@ def _lower_region(
                 pending.extend(step.reads)
         return selected
 
-    needed_later: dict[str, bool] = {}
-    for name in candidates:
-        visits = 0
-        for level in range(stages):
-            roots = set().union(
+    level_closures = [
+        closure(
+            set().union(
                 *(
                     _reads(
                         expr_from_string(
-                            cast(
-                                "tile_strategy._LaneReduceMarker", step.marker
-                            ).input_name
+                            cast("_LaneReduceMarker", step.marker).input_name
                         )
                     )
                     for step in steps
                     if step.marker is not None and step.level == level
                 )
-            )
-            visits += int(by_name[name] in closure(roots, level))
-        needed_later[name] = visits > 1
-    for name, dtype in candidates.items():
-        if not needed_later[name]:
-            continue
-        bits = (
-            64
-            if dtype.endswith(("64",))
-            else 16
-            if dtype.endswith(("16",))
-            else 8
-            if dtype.endswith(("8",))
-            else 32
+            ),
+            level,
         )
-        fragment_bytes += region.elements_per_thread * bits // 8
+        for level in range(stages)
+    ]
+    for name, dtype in candidates.items():
+        visits = sum(int(by_name[name] in selected) for selected in level_closures)
+        if visits <= 1:
+            continue
+        fragment_bytes += effective_elements * _dtype_bits(dtype) // 8
         if fragment_bytes > _MAX_FRAGMENT_BYTES:
             raise _Decline
         buffer = new_var("sequence_values")
         caches[name] = buffer
         setup.append(
             statement_from_string(
-                f"{buffer} = cute.make_rmem_tensor(({region.elements_per_thread},), {dtype})"
+                f"{buffer} = cute.make_rmem_tensor(({effective_elements},), {dtype})"
+            )
+        )
+    for name, dtype in cross_loop_candidates.items():
+        # Only export a cross-loop cache for a step actually emitted by at
+        # least one producer marker level (otherwise its buffer is never written).
+        if not any(by_name[name] in selected for selected in level_closures):
+            continue
+        add_bytes = effective_elements * _dtype_bits(dtype) // 8
+        if fragment_bytes + add_bytes > _MAX_FRAGMENT_BYTES:
+            continue
+        fragment_bytes += add_bytes
+        buffer = new_var("sequence_values")
+        caches[name] = buffer
+        setup.append(
+            statement_from_string(
+                f"{buffer} = cute.make_rmem_tensor(({effective_elements},), {dtype})"
             )
         )
     if caches:
@@ -934,6 +1357,9 @@ def _lower_region(
                 initialized,
                 origin,
                 rename_groups,
+                tensor_dtypes=tensor_dtypes,
+                effective_lane_extent=effective_lane_extent,
+                one_trip_bound=one_trip_bound,
             )
             if cache is not None:
                 exports.append(cache)
@@ -949,7 +1375,7 @@ def _lower_region(
         else:
             contents = inner_body
         loop = statement_from_string(
-            f"for {region.lane_var} in cutlass.range_constexpr({region.lane_extent}):\n    pass"
+            f"for {region.lane_var} in cutlass.range_constexpr({effective_lane_extent}):\n    pass"
         )
         assert isinstance(loop, ast.For)
         loop.body = contents
@@ -969,9 +1395,7 @@ def _lower_region(
         roots = set().union(
             *(
                 _reads(
-                    expr_from_string(
-                        cast("tile_strategy._LaneReduceMarker", step.marker).input_name
-                    )
+                    expr_from_string(cast("_LaneReduceMarker", step.marker).input_name)
                 )
                 for step in current
             )
@@ -979,7 +1403,7 @@ def _lower_region(
         selected = closure(roots, level)
         accumulators = {step.name: new_var("sequence_acc") for step in current}
         for step in current:
-            marker = cast("tile_strategy._LaneReduceMarker", step.marker)
+            marker = cast("_LaneReduceMarker", step.marker)
             result.append(
                 statement_from_string(
                     f"{accumulators[step.name]} = {marker.identity_expr}"
@@ -1007,8 +1431,8 @@ def _lower_region(
                     )
                     cached.add(step.name)
         for step in current:
-            marker = cast("tile_strategy._LaneReduceMarker", step.marker)
-            dtype = tile_strategy._dtype_ctor_from_identity(marker.identity_expr)
+            marker = cast("_LaneReduceMarker", step.marker)
+            dtype = _dtype_ctor_from_identity(marker.identity_expr)
             if dtype is None:
                 raise _Decline
             accumulator = accumulators[step.name]
@@ -1016,7 +1440,7 @@ def _lower_region(
             inner_body.append(
                 replay(
                     statement_from_string(
-                        f"{accumulator} = {_combine(marker.reduction_type, accumulator, value)}"
+                        f"{accumulator} = {_combine(marker.reduction_type, accumulator, value, dtype)}"
                     )
                 )
             )
@@ -1024,7 +1448,7 @@ def _lower_region(
         for step in current:
             result.extend(
                 _finalize(
-                    cast("tile_strategy._LaneReduceMarker", step.marker),
+                    cast("_LaneReduceMarker", step.marker),
                     accumulators[step.name],
                     region,
                     new_var,
@@ -1049,22 +1473,23 @@ def materialize_resident_sequences(
     body: list[ast.AST],
     *,
     regions: Mapping[int, SequenceRegion],
-    tensor_dtypes: Mapping[str, str],
-    rename_groups: Mapping[str, str],
-    disjoint_pairs: set[frozenset[str]],
-    boundary_names: set[str],
+    context: ResidentPassContext,
     resident: bool,
-    new_var: Callable[..., str],
 ) -> list[ast.AST]:
     """Apply all admitted regions transactionally, or decline this config."""
+    from .resident_sequence_cache import collect_consumer_loops
+    from .resident_sequence_cache import one_trip_extent
     from .resident_sequence_cache import reuse_sequence_cache
+    from .resident_sequence_cache import strided_live_lanes_for_consumer
 
+    rename_groups = context.rename_groups
+    region_ids = set(regions)
     try:
         if not regions:
             raise _Decline
-        reads, writes = _memory_roots(body)
+        reads, writes = _memory_roots(body, context.tensor_dtypes)
         if any(
-            frozenset((read, write)) not in disjoint_pairs
+            frozenset((read, write)) not in context.disjoint_pairs
             for read in reads
             for write in writes
         ):
@@ -1085,8 +1510,8 @@ def materialize_resident_sequences(
             live = set(live_out)
             for statement in reversed(statements):
                 live_after[id(statement)] = set(live)
-                live = _live_in([_canonical(statement, rename_groups)], live)
-            for statement in statements:
+                live = live_in([_canonical(statement, rename_groups)], live)
+            for stmt_idx, statement in enumerate(statements):
                 region = regions.get(id(statement))
                 if region is not None:
                     iterator = region.loop.iter
@@ -1108,7 +1533,7 @@ def materialize_resident_sequences(
                     ):
                         raise _Decline
                     body_live = (
-                        _live_in(
+                        live_in(
                             [
                                 _canonical(item, rename_groups)
                                 for item in region.loop.body
@@ -1117,16 +1542,29 @@ def materialize_resident_sequences(
                         )
                         | live_after[id(statement)]
                     )
+                    consumer_loops = (
+                        collect_consumer_loops(
+                            statements[stmt_idx + 1 :],
+                            prefix=[*dominating, cast("ast.stmt", statement)],
+                            region_ids=region_ids,
+                            rename_groups=rename_groups,
+                            tensor_dtypes=context.tensor_dtypes,
+                        )
+                        if resident
+                        else []
+                    )
                     lowered = _lower_region(
                         region,
                         prefix=dominating,
                         boundaries=boundaries,
-                        tensor_dtypes=tensor_dtypes,
+                        tensor_dtypes=context.tensor_dtypes,
                         rename_groups=rename_groups,
                         resident=resident,
-                        new_var=new_var,
+                        new_var=context.new_var,
                         live_out=body_live,
                         known_carries=known_carries,
+                        constexpr_values=context.constexpr_values,
+                        consumer_loops=consumer_loops,
                     )
                     replacement = _clone(statement)
                     assert isinstance(replacement, ast.For)
@@ -1148,7 +1586,13 @@ def materialize_resident_sequences(
                     )
                     reused = (
                         reuse_sequence_cache(
-                            statement, caches, dominating, rename_groups
+                            statement,
+                            caches,
+                            dominating,
+                            rename_groups,
+                            tensor_dtypes=context.tensor_dtypes,
+                            constexpr_values=context.constexpr_values,
+                            live_out=live_after[id(statement)],
                         )
                         if not nested_regions and caches
                         else None
@@ -1173,7 +1617,7 @@ def materialize_resident_sequences(
                     replacement = _clone(statement)
                     assert isinstance(replacement, ast.For)
                     body_live = (
-                        _live_in(
+                        live_in(
                             [
                                 _canonical(item, rename_groups)
                                 for item in statement.body
@@ -1191,6 +1635,45 @@ def materialize_resident_sequences(
                             body_live,
                         ),
                     )
+                    if (
+                        not nested_regions
+                        and len(replacement.body) == 1
+                        and isinstance(replacement.body[0], ast.For)
+                        and isinstance(replacement.target, ast.Name)
+                        and (
+                            ot_e := one_trip_extent(
+                                replacement, context.constexpr_values
+                            )
+                        )
+                        is not None
+                    ):
+                        inner_lane = replacement.body[0]
+                        if (
+                            isinstance(inner_lane.target, ast.Name)
+                            and getattr(inner_lane, HELION_LANE_LOOP_VAR_ATTR, None)
+                            == inner_lane.target.id
+                            and (inner_ext := _literal_loop_extent(inner_lane))
+                            is not None
+                            and (
+                                trimmed := strided_live_lanes_for_consumer(
+                                    inner_lane,
+                                    origin_var=replacement.target.id,
+                                    extent=ot_e,
+                                    lane_extent=inner_ext,
+                                    live_out=live_after[id(statement)],
+                                    rename_groups=rename_groups,
+                                )
+                            )
+                            is not None
+                        ):
+                            # Keep ``range(trimmed)`` here so one_trip_packets
+                            # unrolls to ``cutlass.range_constexpr`` only when
+                            # joining shared packets (avoiding forced unrolling
+                            # of standalone loops).
+                            inner_lane.iter = cast(
+                                "ast.expr",
+                                expr_from_string(f"range({trimmed})"),
+                            )
                     result.append(replacement)
                 elif isinstance(statement, ast.If):
                     proof_prefix = [
@@ -1232,7 +1715,7 @@ def materialize_resident_sequences(
                     dominating.append(statement)
             return result
 
-        result = visit(body, [], boundary_names, set())
+        result = visit(body, [], context.uniform_names, set())
         if encountered != set(regions):
             raise _Decline
         return result

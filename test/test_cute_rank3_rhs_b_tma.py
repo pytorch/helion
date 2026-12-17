@@ -26,14 +26,12 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._testing import DEVICE
 from helion._testing import matchesBackends
 from helion._testing import patch_cute_mma_support
-from helion._testing import skipUnlessBackends
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 import helion.runtime as helion_runtime
-from helion.runtime import _append_cute_wrapper_plan
-from helion.runtime.cute.launcher import _tcgen05_grouped_static_quotas
+from helion.runtime.cute.host_wrappers.grouped_static import grouped_static_quotas
+from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 
-pytestmark = skipUnlessBackends(["cute"])
 if matchesBackends(["cute"]):
     pytest.importorskip("cutlass")
     pytest.importorskip("cutlass.cute")
@@ -491,13 +489,15 @@ def _code_for(
         args = _make_full_args()
     if config is None:
         config = _rank3_rhs_tma_config()
+    # Direct codegen reads the tensors from the original bind to infer group tails.
+    kernel.reset()
     bound = kernel.bind(args)
-    bound.env.config_spec.cute_tcgen05_search_enabled = True
+    bound.env.config_spec.tcgen05.search_enabled = True
     with (
         patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False),
         patch_cute_mma_support(),
     ):
-        return bound.to_triton_code(config)
+        return bound.to_code(config)
 
 
 def _wrapper_plans(code: str) -> list[dict[str, Any]]:
@@ -571,7 +571,7 @@ def test_rank3_rhs_grouped_nt_codegen_uses_nkg_tma_view() -> None:
     assert any(
         re.search(
             r"cute\.local_tile\(tma_tensor_b, \(128, 128\), "
-            r"\([^,]+ // cutlass\.Int32\(128\), None, tcgen05_rhs_safe_group\)\)",
+            r"\((?:[^,]+ // cutlass\.Int32\(128\)|_helion_tc_pro\.floordiv_nonneg\([^,]+, 128\)), None, tcgen05_rhs_safe_group\)\)",
             line.strip(),
         )
         for line in code.splitlines()
@@ -614,7 +614,7 @@ def test_rank3_rhs_grouped_static_codegen_uses_group_scheduler() -> None:
     assert ".layout.iterator" not in code
     assert re.search(
         r"cute\.local_tile\(tma_tensor_b, \(128, 128\), "
-        r"\([^,]+ // cutlass\.Int32\(128\), None, tcgen05_grouped_group_idx\)\)",
+        r"\((?:[^,]+ // cutlass\.Int32\(128\)|_helion_tc_pro\.floordiv_nonneg\([^,]+, 128\)), None, tcgen05_grouped_group_idx\)\)",
         code,
     )
     assert grouped_plan["group_count"] == 4
@@ -773,7 +773,7 @@ def test_rank3_rhs_grouped_static_problem_signature_rejects_l2_swizzle(
         80,
         16,
     ]
-    with pytest.raises(exc.BackendUnsupported, match=message):
+    with pytest.raises(exc.InvalidConfig, match=message):
         _code_for(
             _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes,
             _make_documented_mixed_k_args(),
@@ -844,7 +844,7 @@ def test_grouped_static_quota_allocation(
     expected: tuple[int, ...],
 ) -> None:
     assert (
-        _tcgen05_grouped_static_quotas(
+        grouped_static_quotas(
             problem_shapes,
             bm=128,
             bn=64,
@@ -856,7 +856,7 @@ def test_grouped_static_quota_allocation(
 
 
 def test_rank3_rhs_grouped_direct_deep_pipeline_checks_target_smem() -> None:
-    from helion.autotuner.config_spec import ConfigSpec
+    from helion._compiler.cute.tcgen05_config import smem
 
     _require_cuda("rank3 RHS B TMA codegen test needs CUDA fake inputs")
     args = _make_documented_mixed_k_args()
@@ -866,8 +866,8 @@ def test_rank3_rhs_grouped_direct_deep_pipeline_checks_target_smem() -> None:
 
     with (
         patch.object(
-            ConfigSpec,
-            "_tcgen05_grouped_dynamic_stages_fit_for_target",
+            smem,
+            "grouped_dynamic_stages_fit_for_target",
             autospec=True,
             return_value=False,
         ) as fit,
@@ -1018,7 +1018,17 @@ def test_grouped_proof_rejects_unproven_aten_targets(target: Any) -> None:
 @pytest.mark.parametrize(
     ("kernel", "args_fn", "config_fn"),
     [
-        (_rank3_rhs_grouped_nt, _make_non_k_contiguous_args, _rank3_rhs_tma_config),
+        # The staging pass would relay the strided B out into a contiguous
+        # copy; the generic fallback is tested on the operand as passed.
+        (
+            helion.kernel(
+                _rank3_rhs_grouped_nt.fn,
+                backend="cute",
+                cute_stage_unaligned_operands=False,
+            ),
+            _make_non_k_contiguous_args,
+            _rank3_rhs_tma_config,
+        ),
         (_rank3_rhs_grouped_nt, _make_mn_major_args, _grouped_config),
         (
             _bad_mn_tail_zero_store,
@@ -1077,16 +1087,23 @@ def _require_tcgen05_runtime_test() -> None:
         pytest.skip("tcgen05 F16/BF16 MMA is not supported on this machine")
 
 
-def _run_configured(
+def _run_bound(
     kernel: Any, args: tuple[torch.Tensor, ...], config: helion.Config
-) -> torch.Tensor:
+) -> tuple[Any, torch.Tensor]:
+    """Bind ``kernel``, run ``config`` once: the bound kernel and the output."""
     with patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False):
         bound = kernel.bind(args)
-        bound.env.config_spec.cute_tcgen05_search_enabled = True
+        bound.env.config_spec.tcgen05.search_enabled = True
         bound.set_config(config)
         out = bound(*args)
         torch.cuda.synchronize()
-    return out
+    return bound, out
+
+
+def _run_configured(
+    kernel: Any, args: tuple[torch.Tensor, ...], config: helion.Config
+) -> torch.Tensor:
+    return _run_bound(kernel, args, config)[1]
 
 
 def test_rank3_rhs_grouped_nt_persistent_runtime() -> None:
@@ -1127,7 +1144,7 @@ def test_rank3_rhs_grouped_static_exact_signature_runtime() -> None:
 
     with patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False):
         bound = _rank3_rhs_grouped_nt.bind(args)
-        bound.env.config_spec.cute_tcgen05_search_enabled = True
+        bound.env.config_spec.tcgen05.search_enabled = True
         bound.set_config(config)
         out = bound(*args)
         torch.cuda.synchronize()
@@ -1181,7 +1198,7 @@ def test_rank3_rhs_grouped_exact_signature_low_capacity_fallback_runtime() -> No
 
     with patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False):
         bound = _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes.bind(args)
-        bound.env.config_spec.cute_tcgen05_search_enabled = True
+        bound.env.config_spec.tcgen05.search_enabled = True
         bound.set_config(config)
         out = bound(*args)
         torch.cuda.synchronize()
@@ -1238,13 +1255,63 @@ def test_rank3_rhs_unsafe_store_fallback_runtime() -> None:
 def test_rank3_rhs_grouped_static_dynamic_bk64_runtime(direct: bool) -> None:
     _require_tcgen05_runtime_test()
     args = _make_documented_mixed_k_args()
-    out = _run_configured(
-        _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes,
-        args,
-        _dynamic_bk64_config(direct=direct),
+    config = _dynamic_bk64_config(direct=direct)
+    bound, out = _run_bound(
+        _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes, args, config
     )
     assert out is args[-1]
     _assert_mixed_result(out, args)
+
+    # The compiled launcher takes any destination (the bound kernel's own
+    # call binds again for other arguments). The schedule's groups reach row
+    # 400: the first 128 rows of an allocation are refused for a
+    # destination, whether the device builds each group's D TensorMap from
+    # it or takes it from the host's tables, and nothing is stored behind
+    # the view.
+    launch = bound.compile_config(config)
+    backing = torch.full_like(out, -77.0)
+    refusal = (
+        "D segment exceeds the output extent"
+        if direct
+        else "rows and columns that the schedule of this launch reaches"
+    )
+    with pytest.raises(exc.BackendUnsupported, match=refusal):
+        launch(*args[:-1], backing[:128])
+    torch.cuda.synchronize()
+    assert bool((backing == -77.0).all())
+
+    # It takes any A and weights as well. The layout names four groups that
+    # reach row 400, the largest of K 1536: the first 256 rows of A, the
+    # first two groups of the weights and rows of half that K are refused,
+    # whether the device builds each group's maps from them at the
+    # schedule's rows or takes them from the host's tables; nothing is
+    # stored, and the kernel's own operands compute the reference again.
+    a, b_grouped = args[:2]
+    a_half = a[:, :768].contiguous()
+    for operands, by_the_tables in (
+        ((a[:256], b_grouped), "A segment exceeds the source extent"),
+        ((a, b_grouped[:2]), "B group is out of range"),
+        ((a_half, b_grouped), "A segment exceeds the source extent"),
+    ):
+        refusal = by_the_tables if direct else "schedule of this launch reaches"
+        with pytest.raises(exc.BackendUnsupported, match=refusal):
+            launch(*operands, *args[2:-1], backing)
+        torch.cuda.synchronize()
+        assert bool((backing == -77.0).all())
+    out.fill_(-77.0)
+    launch(*args)
+    torch.cuda.synchronize()
+    _assert_mixed_result(out, args)
+
+    # Under sizes that fit them, the rows of half the K and weights to match
+    # are launched: the kernel reads each group's own N and K, whatever K
+    # it was compiled for, and computes each group's product.
+    k_half = torch.tensor((32, 768, 16, 16), device=DEVICE, dtype=torch.int32)
+    half = (a_half, b_grouped[:, :, :768].contiguous(), *args[2:4], k_half, out)
+    out.fill_(-77.0)
+    launch(*half)
+    torch.cuda.synchronize()
+    _assert_mixed_result(out, half)
 
 
 @pytest.mark.parametrize(
@@ -1279,7 +1346,7 @@ def test_rank3_rhs_grouped_deep_pipeline_runtime(
 
     with patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False):
         bound = _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes.bind(args)
-        bound.env.config_spec.cute_tcgen05_search_enabled = True
+        bound.env.config_spec.tcgen05.search_enabled = True
         bound.set_config(config)
         out = bound(*args)
         torch.cuda.synchronize()

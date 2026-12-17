@@ -16,14 +16,19 @@ import torch
 
 from ... import exc
 from ._ast_pass_utils import _bound_names
+from .compile_options import compile_options_keyword
+from .compile_options import config_compile_options
+from .materialized_fission_codegen import drop_launch_count
 from .row_matrix_transport import ROW_MATRIX_MODE
 from .row_matrix_transport import prove_row_matrix_transport
 from .row_resident import ROW_RESIDENT_KEY
 from .row_resident import prove_row_resident
+from .state import cute_env_state
 
 if TYPE_CHECKING:
     from ...runtime.config import Config
     from ..host_function import HostFunction
+    from .cute_epilogue import _LeafBindings
     from .row_resident import RowResidentPlan
 
 
@@ -185,7 +190,7 @@ for slot in cutlass.range_constexpr(cute.size({p}_acc.shape)):
         return f"{p}_{prefix}_{counter}"
 
     for store in stage.stores:
-        aux_locals = {}
+        aux_locals: _LeafBindings = {}
         for aux in store.chain.auxiliary_tensor_loads:
             node = aux.load_node.args[0]
             assert isinstance(node, torch.fx.Node)
@@ -238,10 +243,17 @@ operand_b_ptr = cute.arch.alloc_smem(cutlass.Float16, {max(n * k for n, k in zip
         + "\ncute.arch.sync_threads()\n"
         + _stage_source(plan, 1)
     )
+    helper_import = (
+        "from helion._compiler.cute.epilogue_helpers import "
+        "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2\n"
+        if "_cute_bf16_roundtrip_f32x2" in body
+        else ""
+    )
     source = (
         "from __future__ import annotations\nimport cutlass\nimport cutlass.cute as cute\n"
         "from cutlass._mlir.dialects import llvm\nfrom cutlass._mlir.extras import types as ir_types\n"
         "from cutlass.cutlass_dsl import dsl_user_op\n"
+        + helper_import
         + _MATRIX_LOAD
         + f"\n@cute.kernel\ndef _helion_row_resident({arguments}):\n"
         + textwrap.indent(body, "    ")
@@ -287,7 +299,8 @@ def generate_row_resident(
         for stmt in module.body
         if isinstance(stmt, ast.FunctionDef) and stmt.name == func.name
     )
-    fission = env.cute_fission_plan
+    env_state = cute_env_state(env)
+    fission = env_state.fission_plan
     assert fission is not None
     # The ordinary fission emitter records its exact two owned module callees.
     # Verify that metadata and replace only their calls; keep the complete
@@ -342,8 +355,9 @@ def generate_row_resident(
         source = row_resident_module(plan, min_blocks)
     kernel = f"{module_name}._helion_row_resident"
     argument_text = ", ".join(plan.arguments)
+    options = compile_options_keyword(config_compile_options(config))
     replacement = ast.parse(
-        f"_launcher({kernel}, ({(plan.rows + 1) // 2}, 1, 1), {argument_text}, block=(256, 1, 1))"
+        f"_launcher({kernel}, ({(plan.rows + 1) // 2}, 1, 1), {argument_text}, block=(256, 1, 1){options})"
     ).body[0]
     start = host.body.index(calls[0])
     host.body[start : start + 2] = [replacement]
@@ -370,5 +384,8 @@ def generate_row_resident(
         f"from torch._inductor.codecache import PyCodeCache as {code_cache}\n{module_name} = {code_cache}.load({source!r})\n{kernel}._helion_cute_source_hash = {hashlib.sha256(source.encode()).hexdigest()!r}\n"
     ).body
     metadata[0].value = ast.parse(f"({kernel},)", mode="eval").body
-    env.cute_resolved_wrapper_plans = []
+    # One launch replaced the fission host's two stage launches, so the launch
+    # count the benchmark timers read goes too.
+    drop_launch_count(module, func.name)
+    env_state.resolved_wrapper_plans = []
     return module

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 from typing import TYPE_CHECKING
 
@@ -228,6 +229,19 @@ class GetItemOrigin(WrappedOrigin):
 
 
 @dataclasses.dataclass
+class CollectionLengthOrigin(WrappedOrigin):
+    """Length of an already evaluated host collection, not its type examples."""
+
+    def host_str(self) -> str:
+        # The projection is limited to built-in collections. A direct method
+        # call also remains correct when the user has a local named ``len``.
+        return f"({self.value.host_str()}).__len__()"
+
+    def suggest_var_name(self) -> str:
+        return f"{self.value.suggest_var_name()}_length"
+
+
+@dataclasses.dataclass
 class TensorSizeOrigin(WrappedOrigin):
     key: int
 
@@ -260,6 +274,20 @@ class TensorStrideOrigin(WrappedOrigin):
 
 
 @dataclasses.dataclass
+class FlattenOrigin(WrappedOrigin):
+    """A host tensor with dims ``start..end`` flattened into one (a view)."""
+
+    start: int
+    end: int
+
+    def host_str(self) -> str:
+        return f"{self.value.host_str()}.flatten({self.start}, {self.end})"
+
+    def suggest_var_name(self) -> str:
+        return f"{self.value.suggest_var_name()}_flat"
+
+
+@dataclasses.dataclass
 class ClosureOrigin(WrappedOrigin):
     key: int
 
@@ -276,6 +304,42 @@ class ClosureOrigin(WrappedOrigin):
         return AttrSource(
             GetItemSource(AttrSource(self.value.to_source(), "__closure__"), self.key),
             "cell_contents",
+        )
+
+
+@dataclasses.dataclass
+class ScalarArithmeticOrigin(HostOrigin):
+    """An ordered, non-raising float operation over existing host scalars."""
+
+    op: type[ast.operator | ast.unaryop]
+    operands: tuple[Origin | int | float | bool, ...]
+
+    def host_str(self) -> str:
+        from .host_function import HostFunction
+
+        args = [
+            ast.parse(value.host_str(), mode="eval").body
+            if isinstance(value, Origin)
+            else ast.parse(
+                HostFunction.current()._float_literal_expr(value), mode="eval"
+            ).body
+            if type(value) is float
+            else ast.Constant(value=value)
+            for value in self.operands
+        ]
+        if issubclass(self.op, ast.unaryop):
+            expr = ast.UnaryOp(op=self.op(), operand=args[0])
+        else:
+            expr = ast.BinOp(left=args[0], op=self.op(), right=args[1])
+        return ast.unparse(expr)
+
+    def suggest_var_name(self) -> str:
+        return "host_float"
+
+    def depth(self) -> int:
+        return 1 + max(
+            (value.depth() for value in self.operands if isinstance(value, Origin)),
+            default=0,
         )
 
 
@@ -340,25 +404,9 @@ class TileBeginOrigin(GridOrigin):
 @dataclasses.dataclass
 class TileEndOrigin(GridOrigin):
     def host_str(self) -> str:
-        from .compile_environment import CompileEnvironment
         from .device_function import DeviceFunction
 
-        device_fn = DeviceFunction.current()
-        codegen = device_fn.codegen
-        offset = codegen.tile_begin_var(self.block_id)
-        block_size = device_fn.block_size_var(self.block_id) or "1"
-        naive_end = f"{offset} + {block_size}"
-        mask = codegen.mask_var(self.block_id)
-        if mask is None:
-            return naive_end
-        end_var = (
-            codegen.active_device_loops[self.block_id][-1]
-            .block_id_to_info[self.block_id]
-            .end_var_name
-        )
-        assert end_var is not None
-        backend = CompileEnvironment.current().backend
-        return backend.minimum_expr(naive_end, end_var)
+        return DeviceFunction.current().codegen.tile_end_expr(self.block_id)
 
 
 @dataclasses.dataclass
@@ -386,6 +434,8 @@ class TileCountOrigin(GridOrigin):
         loop_info = device_fn.codegen.active_device_loops[self.block_id][
             -1
         ].block_id_to_info[self.block_id]
+        if (count := loop_info.root_tile_count) is not None:
+            return count
         begin_var_name = loop_info.begin_var_name or "0"
         end_var = loop_info.end_var_name
         assert end_var is not None
@@ -399,10 +449,11 @@ class TileCountOrigin(GridOrigin):
 class TileIdOrigin(GridOrigin):
     def host_str(self) -> str:
         from .device_function import DeviceFunction
+        from .indexing_strategy import tile_id_expr
 
         device_fn = DeviceFunction.current()
         offset = device_fn.codegen.tile_begin_var(self.block_id)
         block_size = device_fn.block_size_var(self.block_id)
         if block_size is None:
             return offset
-        return f"{offset} // {block_size}"
+        return tile_id_expr(offset, block_size, self.block_id)

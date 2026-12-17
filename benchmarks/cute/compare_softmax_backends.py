@@ -193,6 +193,8 @@ def _check(actual, expected) -> None:  # noqa: ANN001
 def _run_impl(args: argparse.Namespace) -> dict[str, Any]:
     import torch
 
+    from helion._testing import import_example
+
     x = _make_input(args)
     expected = torch.nn.functional.softmax(x, dim=-1)
     elem_bytes = x.element_size()
@@ -209,12 +211,10 @@ def _run_impl(args: argparse.Namespace) -> dict[str, Any]:
         from quack.cute_dsl_utils import (  # pyrefly: ignore [missing-import]
             torch2cute_dtype_map,
         )
-        from quack.softmax import (  # pyrefly: ignore [missing-import]
-            _compile_softmax_fwd,
-        )
+        from quack.softmax import Softmax  # pyrefly: ignore [missing-import]
 
         cute_dtype = torch2cute_dtype_map[x.dtype]
-        compiled_kernel = _compile_softmax_fwd(cute_dtype, cute_dtype, args.n)
+        compiled_kernel = Softmax.compile(cute_dtype, cute_dtype, args.n)
         out = torch.empty_like(x)
         fn = lambda: compiled_kernel(x, out)  # noqa: E731
         fn()
@@ -225,8 +225,9 @@ def _run_impl(args: argparse.Namespace) -> dict[str, Any]:
             "driver must set HELION_BACKEND to match --impl"
         )
         os.environ["HELION_BACKEND"] = backend
-        from examples.softmax import softmax as softmax_simple
-        from examples.softmax import softmax_two_pass
+        _examples_softmax = import_example("softmax")
+        softmax_simple = _examples_softmax.softmax
+        softmax_two_pass = _examples_softmax.softmax_two_pass
 
         import helion
 

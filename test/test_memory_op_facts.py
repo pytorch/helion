@@ -7,7 +7,7 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import onlyBackends
-from helion._testing import skipIfNotCUDA
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 import helion.language as hl
 
@@ -63,14 +63,15 @@ class TestMemoryOpFacts(RefEagerTestBase, TestCase):
             sum(1 for s in specs if s.eviction_index is not None),
         )
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @onlyBackends(["triton", "cute"])
     def test_reduction_fact_indexing_slot_invariant(self):
         """The ReductionKernelFact is built after _collect_memory_op_facts, but the collector
         still runs after the reduction rolling, so every rolled-subgraph load/store keeps
-        its ``Config.indexing`` slot and the ``memory_op_facts[i].indexing_index == i``
-        invariant holds. Collecting before the rolling would desync ``Config.indexing``
-        from codegen."""
+        its ``Config.indexing`` slot: in this kernel, whose loads and stores all take one
+        (``tile.index`` and stack tensor loads take the slots after the others), fact
+        ``i`` has slot ``i``. Collecting before the rolling would desync
+        ``Config.indexing`` from codegen."""
         x = torch.randn([256, 512], device=DEVICE, dtype=torch.float32)
         spec = row_sum_kernel.bind((x,)).config_spec
         specs = spec.memory_op_facts
@@ -146,7 +147,7 @@ class TestMemoryOpFacts(RefEagerTestBase, TestCase):
         self.assertIsNone(operands.get("c"))
         self.assertEqual(operands.get("b"), "rhs")
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @onlyBackends(["triton", "cute"])
     def test_dot_scaled_operand_roles(self):
         """dot_scaled's rhs matrix is arg 3 (mat2), not arg 1 (mat1_scale)."""

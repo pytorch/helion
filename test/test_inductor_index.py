@@ -1,0 +1,1537 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+import unittest
+
+import pytest
+import sympy
+import torch
+from torch._inductor import config
+from torch._inductor.codecache import PyCodeCache
+from torch._inductor.codegen.common import CSEVariable
+from torch._inductor.codegen.common import IndentedBuffer
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+from torch._inductor.graph import GraphLowering
+from torch._inductor.ir import FixedLayout
+from torch._inductor.ir import InputBuffer
+from torch._inductor.utils import sympy_index_symbol
+from torch._inductor.virtualized import V
+import torch.nn.functional as F
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import ModularIndexing
+from torch.utils._sympy.value_ranges import ValueRanges
+
+import helion
+from helion._compat import requires_torch_version
+from helion._testing import TestCase
+from helion._testing import skipIfFn
+from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCuteAvailable
+
+if not requires_torch_version("2.16"):
+    pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
+
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.inductor_cpu import FAKE_MODE
+from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import helion_sources
+from helion._testing.inductor_cpu import inductor_names_z0
+from helion._testing.inductor_cpu import symbolic_size
+from helion.inductor.codegen.kernel import HelionKernel
+from helion.inductor.codegen.unroll_runs import unroll_runs
+
+pytestmark = pytest.mark.cpu_only
+
+# Kernels over a z0_ tiling, which the torch nightlies from before the rename
+# of Inductor's z axis to z0_ cannot build.
+z0_axis = skipIfFn(
+    lambda: not inductor_names_z0(),
+    "the installed Inductor names its z axis z, not z0_ as HelionKernel does",
+)
+
+
+def features(numel: int) -> SIMDKernelFeatures:
+    """The features of a pointwise kernel of `numel` elements and no nodes."""
+    return SIMDKernelFeatures([], sympy.Integer(numel))
+
+
+class TestIndexWidening(TestCase):
+    def test_sum_without_values(self):
+        # 2**30*x + 2**30*y + (2**30 + 1)*tmp0 prints its terms without the
+        # value first: each fits int32, but their sum, taken in int32 before the
+        # int64 value joins, reaches 2**31, so the tile indices widen.
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            kernel = HelionKernel({"y": 2, "x": 2}, features=features(4))
+            with V.set_kernel_handler(kernel):
+                value = kernel.cse.generate(
+                    kernel.compute, "src", dtype=torch.int64, shape=("tile_y", "tile_x")
+                )
+                tmp = sympy_index_symbol(str(value))
+                kernel.indirect[tmp] = value
+                x, y = kernel.symbols["x"], kernel.symbols["y"]
+                index = 2**30 * x + 2**30 * y + (2**30 + 1) * tmp
+                self.assertEqual(
+                    kernel.index_tensor_expr(index, ["y", "x"]),
+                    "1073741824*tile_x.index.to(torch.int64)"
+                    " + 1073741824*tile_y.index.reshape([tile_y, 1]).to(torch.int64)"
+                    " + 1073741825*tmp0",
+                )
+
+    def test_scalar_value(self):
+        # A 0-d value, as in x.repeat(2**26).view(-1, 4).gather(0, i) with one
+        # i, does not promote the int32 tile index it is added to: in int32,
+        # (tile_x.index + 4*tmp0) % 100 wraps for tmp0 = 2**29.
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            kernel = HelionKernel({"x": 4}, features=features(4))
+            with V.set_kernel_handler(kernel):
+                value = kernel.cse.generate(
+                    kernel.compute, "src", dtype=torch.int64, shape=()
+                )
+                tmp = sympy_index_symbol(str(value))
+                kernel.indirect[tmp] = value
+                x = kernel.symbols["x"]
+                index = ModularIndexing(x + 4 * tmp, 1, 100)
+                self.assertEqual(
+                    kernel.index_tensor_expr(index, ["x"]),
+                    "((tile_x.index.to(torch.int64) + 4*tmp0) % 100)",
+                )
+
+
+@z0_axis
+class TestIndexTensorExpr(TestCase):
+    """index_tensor_expr() writes a flat index in the printer's order; the CuTe
+    backend moves a flat gather's lane last where the reordering keeps each
+    add's dtype and value (flat_gather_lane.reassociate_flat_gather_lanes(),
+    whose tests, the declines among them, are in
+    test_cute_flat_gather_sink.py)."""
+
+    def check(self, index_of, expected):
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            sizes = {"z0_": 128, "y": 4, "x": 160}
+            kernel = HelionKernel(sizes, features=features(128 * 4 * 160))
+            with V.set_kernel_handler(kernel):
+                # A gathered index read from a tensor (an embedding's), [tile_y].
+                value = kernel.cse.generate(
+                    kernel.compute, "src", dtype=torch.int64, shape=("tile_y",)
+                )
+                tmp = sympy_index_symbol(str(value))
+                kernel.indirect[tmp] = value
+                symbols = kernel.symbols
+                index = index_of(symbols["z0_"], symbols["y"], symbols["x"], tmp)
+                self.assertEqual(kernel.index_tensor_expr(index, list(sizes)), expected)
+
+    def test_the_printers_order(self):
+        # The H/W-swapped operand of better-benchmark's sum_9683f50f2dcf, read
+        # flat: the innermost tile's index first, as the printer writes it.
+        self.check(
+            lambda z, y, x, tmp: (
+                x + 160 * FloorDiv(y, 2) + 4480 * ModularIndexing(y, 1, 2) + 125440 * z
+            ),
+            "tile_x.index + 160*(tile_y.index.reshape([tile_y, 1]) // 2)"
+            " + 4480*((tile_y.index.reshape([tile_y, 1]) % 2))"
+            " + 125440*tile_z.index.reshape([tile_z, 1, 1])",
+        )
+
+    def test_a_rest_whose_partial_sums_may_wrap_widens(self):
+        # A term read from a tensor beside int32 terms whose sum fits int32
+        # but whose partial sums need not: -2**31 - 8*((y + 1) // 2) leaves
+        # it before 64*((y + 4) // 3) brings it back, and 16*tmp0 (int64) can
+        # join between them (the index 56 of x = 0, y = 1, tmp0 = 2**27 read
+        # as 4294967352). The tile indices widen to int64, so no order wraps:
+        # neither the printer's nor the CuTe backend's reassociated one.
+        self.check(
+            lambda z, y, x, tmp: (
+                x - 2**31 - 8 * FloorDiv(y + 1, 2) + 16 * tmp + 64 * FloorDiv(y + 4, 3)
+            ),
+            "((-2147483648) + tile_x.index.to(torch.int64)"
+            " + (-8)*((1 + tile_y.index.reshape([tile_y, 1]).to(torch.int64)) // 2)"
+            " + 16*tmp0.reshape([tile_y, 1])"
+            " + 64*((4 + tile_y.index.reshape([tile_y, 1]).to(torch.int64)) // 3))"
+            ".expand(tile_z, tile_y, tile_x)",
+        )
+
+    def test_a_value_in_a_nested_sum_widens(self):
+        # The same sum inside a ModularIndexing, whose dividend wraps the
+        # same way before 16*tmp0 joins (56 % 257 read as 4294967352 % 257,
+        # 57): the tile indices widen too.
+        self.check(
+            lambda z, y, x, tmp: ModularIndexing(
+                x - 2**31 - 8 * FloorDiv(y + 1, 2) + 16 * tmp + 64 * FloorDiv(y + 4, 3),
+                1,
+                257,
+            ),
+            "((((-2147483648) + tile_x.index.to(torch.int64)"
+            " + (-8)*((1 + tile_y.index.reshape([tile_y, 1]).to(torch.int64)) // 2)"
+            " + 16*tmp0.reshape([tile_y, 1])"
+            " + 64*((4 + tile_y.index.reshape([tile_y, 1]).to(torch.int64)) // 3))"
+            " % 257)).expand(tile_z, tile_y, tile_x)",
+        )
+
+    def test_a_rest_whose_partial_sums_fit_stays_int32(self):
+        # The same kind of rest with no negative term but the constant (8*y):
+        # every partial sum of the int32 terms stays in [-2**31, -2**31 +
+        # 24], so nothing widens.
+        self.check(
+            lambda z, y, x, tmp: x - 2**31 + 8 * y + 16 * tmp,
+            "((-2147483648) + tile_x.index + 8*tile_y.index.reshape([tile_y, 1])"
+            " + 16*tmp0.reshape([tile_y, 1])).expand(tile_z, tile_y, tile_x)",
+        )
+
+
+class TestSpanSubscript(TestCase):
+    """HelionKernel.span_subscript(): a flat index that adds the innermost
+    tile, with coefficient 1, to a multiple of its extent the other tiles
+    select reads a view of spans of that extent."""
+
+    def span(
+        self, sizes, index, numel, dtype=torch.bfloat16, persistent=None, axes=None
+    ):
+        axes = list(sizes) if axes is None else axes
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            total = 1
+            for size in sizes.values():
+                total *= size
+            reduction = sizes.get("r0_")
+            kernel = HelionKernel(
+                sizes,
+                features=SIMDKernelFeatures(
+                    [],
+                    sympy.Integer(total // (reduction or 1)),
+                    sympy.Integer(reduction or 1),
+                ),
+                **(
+                    {}
+                    if persistent is None
+                    else {"override_persistent_reduction": persistent}
+                ),
+            )
+            buffer = InputBuffer(
+                name="arg0_1",
+                layout=FixedLayout(torch.device("cuda"), dtype, [numel], [1]),
+            )
+            with V.set_kernel_handler(kernel):
+                found = kernel.span_subscript(buffer, index(**kernel.symbols), axes)
+                # A store's subscript, and one with spans off, as store() asks
+                # within a kernel emitted over segments.
+                stores = [
+                    kernel.subscript(
+                        buffer,
+                        index(**kernel.symbols),
+                        axes,
+                        output=True,
+                        spans=spans,
+                    )[1]
+                    for spans in (True, False)
+                ]
+        if found is None:
+            return None, stores
+        arg, coordinates, shape = found
+        layout = arg.operand.get_layout()
+        layout_facts = (list(layout.size), list(layout.stride), layout.offset)
+        return (*layout_facts, coordinates, shape), stores
+
+    @z0_axis
+    def test_swin_window_partition(self):
+        # Swin's window partition after a roll of 3 over [28672, 7, 128]
+        # tiles: x plus 128 times the rolled, windowed token, of a [64, 56,
+        # 56, 128] input, reads the [200704, 128] view by the token's span.
+        token = lambda z, y: (  # noqa: E731
+            ModularIndexing(3 + y + 7 * ModularIndexing(z, 1, 8), 1, 56)
+            + 56
+            * ModularIndexing(
+                3 + 7 * ModularIndexing(z, 56, 8) + ModularIndexing(z, 8, 7), 1, 56
+            )
+            + 3136 * FloorDiv(z, 448)
+        )
+        found, stored = self.span(
+            {"z0_": 28672, "y": 7, "x": 128},
+            lambda z0_, y, x: x + 128 * token(z0_, y),
+            25690112,
+        )
+        assert found is not None
+        sizes, strides, offset, coordinates, shape = found
+        self.assertEqual((sizes, strides, offset), ([200704, 128], [128, 1], 0))
+        self.assertEqual(coordinates[1], "tile_x")
+        self.assertNotIn("tile_x", coordinates[0])
+        self.assertIn("tile_z.index.reshape([tile_z, 1])", coordinates[0])
+        self.assertEqual(shape, ("tile_z", "tile_y", "tile_x"))
+        # Its store writes the span view too, but within a kernel emitted over
+        # segments (store() turns spans off) through the flat index: the CuTe
+        # backend cannot tell the segments' spans of one output apart.
+        span_store, flat_store = stored
+        self.assertEqual(len(span_store), 2)
+        self.assertEqual(span_store[1], "tile_x")
+        self.assertEqual(len(flat_store), 1)
+        self.assertTrue(flat_store[0].startswith("tile_x.index + "))
+
+    def test_persistent_rdim_and_offset(self):
+        # A persistent rdim is the innermost tile: a cat's second part, read
+        # from 128 elements before x's span (an offset of -128 = -1 span),
+        # and a part starting 32 elements into a span (an offset that is no
+        # multiple of the extent) keeps a view starting there.
+        found, _ = self.span(
+            {"x": 1000, "r0_": 128},
+            lambda x, r0_: r0_ - 128 + 128 * ModularIndexing(x, 1, 500),
+            128000,
+            persistent=True,
+        )
+        assert found is not None
+        sizes, strides, offset, coordinates, shape = found
+        self.assertEqual((sizes, strides, offset), ([1000, 128], [128, 1], 0))
+        self.assertEqual(coordinates[1], ":")
+        self.assertEqual(shape, ("tile_x", "tile_r"))
+        found, _ = self.span(
+            {"x": 999, "r0_": 128},
+            lambda x, r0_: r0_ + 32 + 128 * ModularIndexing(x, 1, 500),
+            128000,
+            persistent=True,
+        )
+        assert found is not None
+        self.assertEqual(found[:3], ([999, 128], [128, 1], 32))
+
+    @z0_axis
+    def test_declines(self):
+        # An offset no multiple of the extent, a scaled innermost tile, a
+        # looped rdim (the backend reads its flat index as a lane of the
+        # loop's tile, match_flat_gather_lane()) and a span outside the view's
+        # whole spans keep the flat index.
+        cases = [
+            (
+                {"y": 7, "x": 128},
+                lambda y, x: x + 100 * ModularIndexing(y, 1, 5),
+                1024,
+                None,
+            ),
+            (
+                {"y": 7, "x": 64},
+                lambda y, x: 2 * x + 128 * ModularIndexing(y, 1, 5),
+                1024,
+                None,
+            ),
+            (
+                {"x": 64, "r0_": 4096},
+                lambda x, r0_: r0_ + 4096 * ModularIndexing(x, 1, 32),
+                262144,
+                False,
+            ),
+            # F.pad(x, (0, 4)) of a [4, 17, 304] tensor's [:, :16, :300]: its
+            # last tokens' span (15 + 17 * 3 = 66) reaches past the 66 whole
+            # spans of 304 its 20364-element storage holds.
+            (
+                {"z0_": 4, "y": 16, "r0_": 304},
+                lambda z0_, y, r0_: r0_ + 304 * (y + 17 * z0_),
+                20364,
+                True,
+            ),
+            # F.pad(x, (96, 0)) of a [2, 128] tensor's [:, :32]: a view from
+            # 32 elements in, whose span y - 1 is -1 for y = 0, where the
+            # left pad's lanes read the storage's first 32 elements.
+            (
+                {"y": 2, "r0_": 128},
+                lambda y, r0_: r0_ - 96 + 128 * y,
+                160,
+                True,
+            ),
+        ]
+        for sizes, index, numel, persistent in cases:
+            found, _ = self.span(sizes, index, numel, persistent=persistent)
+            self.assertIsNone(found, sizes)
+        # So does any access in the loop over tile_r, whose flat index (an
+        # offset plus the lane) the backend's V-loop sink reads in packets:
+        # a load there over tiles of y and x only, x + 128 * (y % 4), which
+        # outside the loop reads the [4, 128] view by span.
+        index = lambda y, x, r0_: x + 128 * ModularIndexing(y, 1, 4)  # noqa: E731
+        sizes = {"y": 8, "x": 128, "r0_": 4096}
+        for persistent in (False, True):
+            found, _ = self.span(
+                sizes, index, 512, persistent=persistent, axes=["y", "x"]
+            )
+            self.assertEqual(found is None, not persistent)
+
+    @z0_axis
+    def test_spans_on_16_byte_boundaries(self):
+        # Spans of 6156 elements: 24624 bytes in fp32, on 16-byte boundaries,
+        # read the view; 12312 bytes in bf16, every other span 8 bytes off
+        # them, and spans of 257 bf16 elements keep the flat index.
+        index = lambda y, x: x + 6156 * ModularIndexing(y, 1, 4)  # noqa: E731
+        found, _ = self.span({"y": 8, "x": 6156}, index, 24624, dtype=torch.float32)
+        assert found is not None
+        self.assertEqual(found[:3], ([4, 6156], [6156, 1], 0))
+        found, _ = self.span({"y": 8, "x": 6156}, index, 24624)
+        self.assertIsNone(found)
+        found, _ = self.span(
+            {"z0_": 512, "x": 257},
+            lambda z0_, x: x + 257 * ModularIndexing(z0_, 1, 256),
+            65792,
+        )
+        self.assertIsNone(found)
+
+    def test_a_stride_the_span_does_not_divide(self):
+        # x [16, 64] rolled along dim 0 and summed reads its rolled rdims as
+        # spans of 64; x[:, :64] of x [16, 72], 72 elements apart, keeps the
+        # flat index: its span would be (9/8)*((15 + y) % 16).
+        def fn(x):
+            return torch.roll(x[:, :64], 1, 0).sum(-1)
+
+        (source,) = helion_sources(fn, cuda_tensor(16, 64), backend="triton")
+        self.assertIn("in0[((15 + tile_x.index) % 16), :]", source)
+        (source,) = helion_sources(fn, cuda_tensor(16, 72), backend="triton")
+        self.assertIn("in0[hl.arange(rdim) + 72*(((15 + tile_x.index", source)
+        # x[:16] of a dynamic x [s0, 64]: a kernel of static tiles over a
+        # symbolic storage, no count of spans, keeps the flat index.
+        mode, s0 = symbolic_size(32)
+        x = cuda_tensor(s0, 64, mode=mode)
+        (source,) = helion_sources(
+            lambda x: torch.roll(x[:16], 1, 0).sum(-1), x, backend="triton"
+        )
+        self.assertIn("in0[hl.arange(rdim) + 64*(((15 + tile_x.index", source)
+
+    @z0_axis
+    def test_masked_off_load_keeps_the_flat_index(self):
+        # b's load of cat([a, b], 1), a and b bf16 [4, 256, 64], over tiles of
+        # a's 256 y: under its mask y >= 256, which the tiles' ranges prove
+        # false, it reads nothing and keeps its flat index (load()); under a
+        # mask they prove nothing of, it reads b's [1024, 64] view by span.
+        layout = FixedLayout(
+            torch.device("cuda"), torch.bfloat16, [4, 256, 64], [16384, 64, 1]
+        )
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        graph.name_to_buffer["buf0"] = InputBuffer(name="buf0", layout=layout)
+        masks = [
+            CSEVariable(name, ValueRanges.unknown(), torch.bool, ("tile_y",))
+            for name in ("off", "unknown")
+        ]
+        interpreter = SimpleNamespace(current_node=None)
+        # The kernel's device, as in a compile: from PyTorch 2.17 on, the bf16
+        # load's compute dtype is asked of it (upcast_compute_type()).
+        with (
+            V.set_graph_handler(graph),
+            V.set_interpreter_handler(interpreter),
+            graph.set_current_device(layout.device),
+        ):
+            features = SIMDKernelFeatures([], sympy.Integer(65536), sympy.Integer(1))
+            kernel = HelionKernel({"z0_": 4, "y": 256, "x": 64}, features=features)
+            z, y, x = (kernel.symbols[axis] for axis in ("z0_", "y", "x"))
+            kernel.predicates["off"] = [sympy.Ge(y, 256, evaluate=False)]
+            with V.set_kernel_handler(kernel):
+                for mask in masks:
+                    kernel.load_masks.append(mask)
+                    kernel.load("buf0", x + 64 * (y - 256) + 16384 * z)
+                    kernel.load_masks.pop()
+        off, unknown = kernel.compute.getvalue().splitlines()
+        self.assertIn(
+            "[(-16384) + tile_x.index + 64*tile_y.index.reshape([tile_y, 1])"
+            " + 16384*tile_z.index.reshape([tile_z, 1, 1])]",
+            off,
+        )
+        self.assertIn("extra_mask=off.reshape([tile_y, 1])", off)
+        self.assertIn(
+            "[(-256) + tile_y.index + 256*tile_z.index.reshape([tile_z, 1]), tile_x]",
+            unknown,
+        )
+
+    @z0_axis
+    def test_non_innermost_unit_stride_span_and_declines(self):
+        # Sliding-window gather over [4096, 192, 7] tiles where tile_y (192
+        # bf16 = 384B, a multiple of 16B) has unit stride and tile_z + tile_x
+        # selects the span: reads the [4096, 192] view as [span, tile_y] and
+        # load() permutes back to [tile_z, tile_y, tile_x].
+        sizes = {"z0_": 4096, "y": 192, "x": 7}
+        index = lambda z0_, y, x: (-576) + y + 192 * x + 192 * z0_  # noqa: E731
+        found, stores = self.span(sizes, index, 4096 * 192)
+        assert found is not None
+        self.assertEqual(found[:3], ([4096, 192], [192, 1], 0))
+        self.assertEqual(
+            found[3],
+            ["(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1])", "tile_y"],
+        )
+        self.assertEqual(found[4], ("tile_z", "tile_x", "tile_y"))
+        # Stores keep the flat index rather than emitting a permuted view.
+        self.assertEqual(len(stores[0]), 1)
+        self.assertEqual(stores[0], stores[1])
+
+        # load() permutes the loaded tile back to kernel axis order and aligns
+        # an extra_mask over (tile_z, tile_x) to (tile_z, tile_x, 1).
+        layout = FixedLayout(
+            torch.device("cuda"), torch.bfloat16, [4096, 192], [192, 1]
+        )
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        graph.name_to_buffer["buf0"] = InputBuffer(name="buf0", layout=layout)
+        mask_zx = CSEVariable(
+            "m_zx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_x")
+        )
+        mask_zyx = CSEVariable(
+            "m_zyx", ValueRanges.unknown(), torch.bool, ("tile_z", "tile_y", "tile_x")
+        )
+        interpreter = SimpleNamespace(current_node=None)
+        with (
+            V.set_graph_handler(graph),
+            V.set_interpreter_handler(interpreter),
+            graph.set_current_device(layout.device),
+        ):
+            features = SIMDKernelFeatures(
+                [], sympy.Integer(4096 * 192 * 7), sympy.Integer(1)
+            )
+            kernel = HelionKernel(sizes, features=features)
+            z, y, x = (kernel.symbols[axis] for axis in ("z0_", "y", "x"))
+            expr = (-576) + y + 192 * x + 192 * z
+            with V.set_kernel_handler(kernel):
+                kernel.load_masks.append(mask_zx)
+                res_ok = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+                # A mask that mixes tile_y and tile_x declines the permuted view.
+                kernel.load_masks.append(mask_zyx)
+                res_flat = kernel.load("buf0", expr)
+                kernel.load_masks.pop()
+        self.assertEqual(res_ok.shape, ("tile_z", "tile_y", "tile_x"))
+        self.assertEqual(res_flat.shape, ("tile_z", "tile_y", "tile_x"))
+        lines = kernel.compute.getvalue().splitlines()
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y],"
+            " extra_mask=m_zx.reshape([tile_z, tile_x, 1])).permute(0, 2, 1)",
+            lines[0],
+        )
+        self.assertNotIn(".permute(", lines[1])
+
+        # Reduction axes in `axes` decline non-innermost span views.
+        found_r, _ = self.span(
+            {"y": 192, "r0_": 7},
+            lambda y, r0_: y + 192 * r0_,
+            192 * 7,
+            persistent=True,
+        )
+        self.assertIsNone(found_r)
+
+    @z0_axis
+    def test_sliding_window_unfold_non_innermost_span_end_to_end(self):
+        def fn(x):
+            b, seq, chan, win = 16, 256, 192, 7
+            pad = (win - 1) // 2
+            unsq = x.view(b, seq, chan).permute(0, 2, 1).contiguous().unsqueeze(-1)
+            padded = torch.ops.aten.constant_pad_nd.default(unsq, [0, 0, pad, pad], 0.0)
+            i_l = torch.ops.prims.iota.default(
+                seq,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(0)
+            i_k = torch.ops.prims.iota.default(
+                win,
+                start=0,
+                step=1,
+                dtype=torch.int64,
+                device=x.device,
+                requires_grad=False,
+            ).unsqueeze(-1)
+            idx = (i_l + i_k).unsqueeze(-1).unsqueeze(-1)
+            zero = torch.ops.aten.full.default(
+                [1, 1], 0, dtype=torch.int64, layout=torch.strided, device=x.device
+            )
+            gathered = torch.ops.aten.index.Tensor(padded, [None, None, idx, zero])
+            return (
+                gathered.permute(0, 1, 2, 4, 3, 5)
+                .view(b, chan * win, seq)
+                .permute(0, 2, 1)
+                .view(b, seq, chan, win)
+                .contiguous()
+            )
+
+        (source,) = helion_sources(fn, cuda_tensor(4096, 192), backend="triton")
+        self.assertIn(
+            "[(-3) + tile_x.index + tile_z.index.reshape([tile_z, 1]), tile_y]",
+            source,
+        )
+        self.assertIn(".permute(0, 2, 1)", source)
+
+
+@z0_axis
+class TestAxisSplit(TestCase):
+    """HelionKernel.axis_splits() and split_axes(): the pointwise axes that
+    the kernel's indices no view reads divide, or take modulo, by sizes that
+    form a mixed radix of their extents are tiled as one tile per size, over
+    which those indices are affine; where one divided axis cannot be split,
+    none is."""
+
+    def split(
+        self,
+        sizes,
+        *indices,
+        loads=(),
+        cuts=(),
+        then=None,
+        itemsize=4,
+        load_bounds=None,
+    ):
+        """The splits axis_splits() takes after the kernel over `sizes` saw
+        the stores' `indices` and the `loads`' (note_unit_strides(),
+        note_axis_divisors()), of tensors of `itemsize` bytes, with `cuts`
+        axes that segments cut and optional `load_bounds` passed as masked
+        extents to load divisor checks; and `then` over the tile indices once
+        split_axes() took them."""
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            total = 1
+            for size in sizes.values():
+                total *= size
+            kernel = HelionKernel(
+                sizes,
+                features=SIMDKernelFeatures([], sympy.Integer(total), sympy.Integer(1)),
+            )
+            for axis in cuts:
+                kernel.axis_cuts[axis] = OrderedSet([1])
+            bounds = (
+                {axis: sympy.Integer(bound) for axis, bound in load_bounds.items()}
+                if load_bounds is not None
+                else None
+            )
+            with V.set_kernel_handler(kernel):
+                for index, output in [
+                    *((index, True) for index in indices),
+                    *((index, False) for index in loads),
+                ]:
+                    kernel.note_unit_strides(index(**kernel.symbols), itemsize)
+                    kernel.note_axis_divisors(
+                        index(**kernel.symbols),
+                        output,
+                        itemsize,
+                        None if output else bounds,
+                    )
+                found = kernel.axis_splits()
+                if not found or then is None:
+                    return found, None
+                symbols = dict(kernel.symbols)
+                kernel.split_axes(found)
+                index = kernel.tile_index(then(**symbols))
+                axes = kernel.outer_axes
+                extents = [kernel.extents[axis] for axis in axes]
+                # The index over tile_w (w), tile_v (v) and the other tiles,
+                # by axis.
+                names = {kernel.symbols[axis]: axis.rstrip("0_") for axis in axes}
+                return found, (
+                    str(
+                        index.xreplace(
+                            {
+                                symbol: sympy.Symbol(name)
+                                for symbol, name in names.items()
+                            }
+                        )
+                    ),
+                    axes,
+                    extents,
+                )
+
+    def test_unfold(self):
+        # MobileViT's unfold, a cat of three trimmed [512, 4, 256, 40] parts
+        # copied to [512, 256, 3, 4, 36]: the store divides y of 1024 by 256
+        # and takes it modulo 256, so y is tiled as tile_w of 4 by tile_y of
+        # 256, over which the store and the load are affine.
+        store = lambda z0_, y, x: (  # noqa: E731
+            x + 36 * FloorDiv(y, 256) + 432 * ModularIndexing(y, 1, 256) + 110592 * z0_
+        )
+        load = lambda z0_, y, x: x + 40 * y + 40960 * z0_  # noqa: E731
+        found, split = self.split(
+            {"z0_": 512, "y": 1024, "x": 36}, store, loads=[load], then=store
+        )
+        self.assertEqual(found, [("y", [256])])
+        self.assertEqual(
+            split,
+            (
+                "36*w + x + 432*y + 110592*z",
+                ("z0_", "w_", "y", "x"),
+                [512, 4, 256, 36],
+            ),
+        )
+        # The load: 40 * y is 10240 * tile_w + 40 * tile_y.
+        _, split = self.split({"z0_": 512, "y": 1024, "x": 36}, store, then=load)
+        self.assertEqual(split[0], "10240*w + x + 40*y + 40960*z")
+
+    def test_several_sizes_and_axes(self):
+        sizes = {"y": 1024, "x": 36}
+        # Two sizes of one axis, each dividing the next: y of 1024 is tiled
+        # as tile_v of 4 by tile_w of 2 by tile_y of 128.
+        two = lambda y, x: FloorDiv(y, 256) + ModularIndexing(y, 1, 128)  # noqa: E731
+        found, split = self.split(sizes, two, then=two)
+        self.assertEqual(found, [("y", [128, 256])])
+        self.assertEqual(split, ("v + y", ("v_", "w_", "y", "x"), [4, 2, 128, 36]))
+        # Two outer axes, named outermost first.
+        both = lambda z0_, y, x: FloorDiv(y, 256) + 7 * ModularIndexing(z0_, 1, 4)  # noqa: E731
+        found, split = self.split({"z0_": 64, **sizes}, both, then=both)
+        self.assertEqual(found, [("z0_", [4]), ("y", [256])])
+        self.assertEqual(
+            split, ("v + 7*z", ("w_", "z0_", "v_", "y", "x"), [16, 4, 4, 256, 36])
+        )
+        # The innermost axis beside an outer one, where no index reads it
+        # with a unit stride: x of 36 is tiled as 9 by 4.
+        outer = lambda y, x: FloorDiv(y, 256) + 7 * ModularIndexing(x, 1, 4)  # noqa: E731
+        found, split = self.split(sizes, outer, then=outer)
+        self.assertEqual(found, [("y", [256]), ("x", [4])])
+        self.assertEqual(split, ("w + 7*x", ("w_", "y", "v_", "x"), [4, 256, 9, 4]))
+        # A size of the whole extent divides nothing: y // 1024 is 0.
+        whole = lambda y, x: FloorDiv(y, 1024) + FloorDiv(y, 256)  # noqa: E731
+        self.assertEqual(self.split(sizes, whole)[0], [("y", [256])])
+
+    def test_innermost_packets(self):
+        # The per-(z, x) statistics of a LayerNorm that an unfold stores at
+        # 2*(x % 4) + 16*(x // 4): split at 4, x holds runs of four float32
+        # values where a load reads it with a unit stride, one 16-byte
+        # packet, and splits; four bfloat16 values are half a packet.
+        sizes = {"y": 240, "x": 16}
+        store = lambda y, x: (  # noqa: E731
+            2 * ModularIndexing(x, 1, 4) + 16 * FloorDiv(x, 4) + 64 * y
+        )
+        stats = lambda y, x: x + 16 * y  # noqa: E731
+        self.assertEqual(self.split(sizes, store, loads=[stats])[0], [("x", [4])])
+        self.assertEqual(self.split(sizes, store, loads=[stats], itemsize=2)[0], [])
+        # The store alone reads x with a stride of 2, and x splits whatever
+        # the element size.
+        self.assertEqual(self.split(sizes, store, itemsize=2)[0], [("x", [4])])
+        # Runs of 513 float32 values, as the band kernels of a Longformer
+        # graph read x of 512 * 513: odd and misaligned for packets.
+        band = lambda y, x: (  # noqa: E731
+            ModularIndexing(x, 1, 513) + 1024 * FloorDiv(x, 513) + 524288 * y
+        )
+        self.assertEqual(self.split({"y": 4, "x": 512 * 513}, band)[0], [])
+
+    def test_a_view_read_of_the_innermost_axis_keeps_its_packets(self):
+        # check_split_axes()'s fold after a LayerNorm (test_inductor_backend.py),
+        # scaled by g [16] per patch position, which the normalize reads at x
+        # through its own view: four float32 values of g are a 16-byte
+        # packet and the axes split; four bf16 values are half of one, so x
+        # stays whole, and with it the other axes.
+        def fold(x, a, w, b, g):
+            h = F.layer_norm((x + a).float(), (48,), w.float(), b.float())
+            h = (h * g.float().view(1, 16, 1)).to(torch.bfloat16)
+            h = h.view(32, 4, 16, 48).permute(0, 3, 2, 1).contiguous()
+            h = h.view(-1, 4, 2, 2).permute(0, 2, 1, 3).contiguous()
+            return h.view(32, 48, 8, 8)
+
+        args = [
+            *(cuda_tensor(128, 16, 48, dtype=torch.bfloat16) for _ in range(2)),
+            *(cuda_tensor(48, dtype=torch.bfloat16) for _ in range(2)),
+        ]
+        sources = helion_sources(fold, *args, cuda_tensor(16))
+        self.assertTrue(
+            any("hl.tile([2, 2, 32, 48, 4, 4])" in source for source in sources)
+        )
+        sources = helion_sources(fold, *args, cuda_tensor(16, dtype=torch.bfloat16))
+        self.assertFalse(any("tile_w" in source for source in sources))
+
+    def test_declines(self):
+        sizes = {"y": 1024, "x": 36}
+        # Two sizes of one axis, neither dividing the other: no tiles make
+        # both affine.
+        apart = lambda y, x: FloorDiv(y, 256) + ModularIndexing(y, 1, 96)  # noqa: E731
+        self.assertEqual(self.split({"y": 768, "x": 36}, apart)[0], [])
+        # A size that does not divide the extent.
+        self.assertEqual(self.split(sizes, lambda y, x: FloorDiv(y, 300))[0], [])
+        # Where one divided axis cannot be split, neither is the other: its
+        # accesses would stay flat anyway.
+        some = lambda y, x: FloorDiv(y, 256) + 7 * FloorDiv(x, 5)  # noqa: E731
+        self.assertEqual(self.split(sizes, some)[0], [])
+        # An axis the segments cut, which they make affine.
+        self.assertEqual(
+            self.split(sizes, lambda y, x: FloorDiv(y, 256), cuts=["y"])[0], []
+        )
+        # A load that adds a size the store does not divide: Swin's window
+        # partition stores z of 3584 at 7*((z // 2) % 7) + 49*(z % 2)
+        # + 98*(z // 14), and its roll reads z // 28.
+        swin = lambda z0_, y, x: (  # noqa: E731
+            x
+            + 512 * y
+            + 3584 * ModularIndexing(z0_, 2, 7)
+            + 25088 * ModularIndexing(z0_, 1, 2)
+            + 50176 * FloorDiv(z0_, 14)
+        )
+        roll = lambda z0_, y, x: x + 512 * y + 100352 * FloorDiv(z0_, 28)  # noqa: E731
+        self.assertEqual(
+            self.split({"z0_": 3584, "y": 7, "x": 512}, swin, loads=[roll])[0], []
+        )
+        # More sizes than split tiles.
+        many = lambda z0_, y, x: (  # noqa: E731
+            FloorDiv(z0_, 2)
+            + FloorDiv(z0_, 4)
+            + FloorDiv(y, 2)
+            + FloorDiv(y, 4)
+            + FloorDiv(y, 8)
+        )
+        self.assertEqual(self.split({"z0_": 64, **sizes}, many)[0], [])
+
+    def test_unpaired_or_non_contiguous_loads_do_not_split(self):
+        # A broadcast copy of [2048, 12, 257] to [8, 256, 12, 257] (G02's
+        # sum_7ba9dcb96142_39dafa96): the load reads in0[x + 257*(z % 256)]
+        # (no z // 256 and stride 257), while the store is a tile store.
+        # Unpaired or non-contiguous load-only divisions stay unsplit.
+        sizes = {"z0_": 2048, "y": 12, "x": 257}
+        load = lambda z0_, y, x: x + 257 * ModularIndexing(z0_, 1, 256)  # noqa: E731
+        store = lambda z0_, y, x: x + 257 * y + 3084 * z0_  # noqa: E731
+        self.assertEqual(self.split(sizes, store, loads=[load])[0], [])
+        # A Longformer band copy whose load divides y of 768 by 256 with
+        # non-contiguous remainder stride 2052 (neither 1 nor extent(x)=513):
+        # no split either.
+
+        def band(y, x):
+            return x + 513 * FloorDiv(y, 256) + 2052 * ModularIndexing(y, 1, 256)
+
+        self.assertEqual(
+            self.split({"y": 768, "x": 513}, lambda y, x: x + 513 * y, loads=[band])[0],
+            [],
+        )
+        # The same division in a store splits.
+        self.assertEqual(self.split(sizes, load, loads=[store])[0], [("z0_", [256])])
+
+    def test_paired_contiguous_load_splits(self):
+        # A reshaped permute-copy or masked slice-scatter load whose remainder
+        # is contiguous (stride `step == 1`, or `step` equal to a unit-stride
+        # innermost axis's extent or masked bound) with contiguous byte span
+        # `K * step * itemsize` filling whole 16-byte packets splits its axis
+        # even when the store is a tile store:
+        # 1) load in0[(z % 16) + 16*x + 1024*(z // 16) + 16384*y] (bf16).
+        sizes = {"z0_": 256, "y": 512, "x": 64}
+        store = lambda z0_, y, x: x + 64 * y + 32768 * z0_  # noqa: E731
+        load = lambda z0_, y, x: (  # noqa: E731
+            ModularIndexing(z0_, 1, 16) + 16 * x + 1024 * FloorDiv(z0_, 16) + 16384 * y
+        )
+        found, split = self.split(sizes, store, loads=[load], then=load, itemsize=2)
+        self.assertEqual(found, [("z0_", [16])])
+        self.assertEqual(
+            split,
+            (
+                "1024*w + 16*x + 16384*y + z",
+                ("w_", "z0_", "y", "x"),
+                [16, 16, 512, 64],
+            ),
+        )
+        # 2) load in0[x + 128*(z % 128) + 16384*y + 262144*(z // 128)] (bf16):
+        # remainder stride equals extent(x) == 128 while x has unit stride.
+        sizes2 = {"z0_": 4096, "y": 16, "x": 128}
+        store2 = lambda z0_, y, x: x + 128 * y + 2048 * z0_  # noqa: E731
+        load2 = lambda z0_, y, x: (  # noqa: E731
+            x
+            + 128 * ModularIndexing(z0_, 1, 128)
+            + 16384 * y
+            + 262144 * FloorDiv(z0_, 128)
+        )
+        found2, split2 = self.split(
+            sizes2, store2, loads=[load2], then=load2, itemsize=2
+        )
+        self.assertEqual(found2, [("z0_", [128])])
+        self.assertEqual(
+            split2,
+            (
+                "262144*w + x + 16384*y + 128*z",
+                ("w_", "z0_", "y", "x"),
+                [32, 128, 16, 128],
+            ),
+        )
+        # 3) A paired load whose remainder is smaller than a 16-byte packet
+        # (2 bf16 = 4 bytes at unit stride) does not split.
+        load_small = lambda z0_, y, x: (  # noqa: E731
+            ModularIndexing(z0_, 1, 2) + 2 * x + 128 * FloorDiv(z0_, 2) + 16384 * y
+        )
+        self.assertEqual(
+            self.split(sizes, store, loads=[load_small], itemsize=2)[0], []
+        )
+        # 4) An outer paired load above a unit-stride innermost axis whose own
+        # remainder K*itemsize is not a multiple of 16 bytes (K=12 bf16 = 24B)
+        # still splits when its contiguous byte span K*step*itemsize fills
+        # whole 16-byte packets (12*64*2 = 1536B).
+        sizes3 = {"z0_": 384, "y": 512, "x": 64}
+        store3 = lambda z0_, y, x: x + 64 * y + 32768 * z0_  # noqa: E731
+        load3 = lambda z0_, y, x: (  # noqa: E731
+            x + 64 * ModularIndexing(z0_, 1, 12) + 768 * y + 393216 * FloorDiv(z0_, 12)
+        )
+        found3, split3 = self.split(
+            sizes3, store3, loads=[load3], then=load3, itemsize=2
+        )
+        self.assertEqual(found3, [("z0_", [12])])
+        self.assertEqual(
+            split3,
+            (
+                "393216*w + x + 768*y + 64*z",
+                ("w_", "z0_", "y", "x"),
+                [32, 12, 512, 64],
+            ),
+        )
+        # 5) A masked slice-scatter load whose remainder stride equals the
+        # masked innermost bound (36 < extent 40) splits when `load_bounds`
+        # supplies that bound (4*36*2 = 288B % 16 == 0), and stays unsplit
+        # without the bound (stride 36 != extent 40).
+        sizes4 = {"z0_": 2048, "y": 256, "x": 40}
+        store4 = lambda z0_, y, x: x + 40 * y + 10240 * z0_  # noqa: E731
+        load4 = lambda z0_, y, x: (  # noqa: E731
+            x + 36 * ModularIndexing(z0_, 1, 4) + 144 * y + 36864 * FloorDiv(z0_, 4)
+        )
+        self.assertEqual(self.split(sizes4, store4, loads=[load4], itemsize=2)[0], [])
+        found4, split4 = self.split(
+            sizes4,
+            store4,
+            loads=[load4],
+            then=load4,
+            itemsize=2,
+            load_bounds={"x": 36},
+        )
+        self.assertEqual(found4, [("z0_", [4])])
+        self.assertEqual(
+            split4,
+            (
+                "36864*w + x + 144*y + 36*z",
+                ("w_", "z0_", "y", "x"),
+                [512, 4, 256, 40],
+            ),
+        )
+        # 6) An outer paired load whose combined byte span K*step*itemsize is
+        # still not a multiple of 16 bytes (3*3*2 = 18B) does not split.
+        sizes5 = {"z0_": 12, "y": 16, "x": 3}
+        store5 = lambda z0_, y, x: x + 3 * y + 48 * z0_  # noqa: E731
+        load5 = lambda z0_, y, x: (  # noqa: E731
+            x + 3 * ModularIndexing(z0_, 1, 3) + 9 * y + 144 * FloorDiv(z0_, 3)
+        )
+        self.assertEqual(self.split(sizes5, store5, loads=[load5], itemsize=2)[0], [])
+
+    def test_permute_copy_load_splits_axis_end_to_end(self):
+        # End-to-end Inductor codegen check: a 4D permute-copy whose load
+        # divides tile_z into paired quotient/contiguous-remainder terms splits
+        # into a 4-axis view loop with no // or % in the emitted Helion source.
+        def permute_copy(x):
+            return x.permute(1, 3, 0, 2).clone(memory_format=torch.contiguous_format)
+
+        sources = helion_sources(
+            permute_copy, cuda_tensor(32, 16, 64, 16, dtype=torch.bfloat16)
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([16, 16, 32, 64]):"
+                in source
+                and "in0[tile_w, tile_z, tile_y, tile_x]" in source
+                and "//" not in source
+                and "%" not in source
+                for source in sources
+            )
+        )
+
+        # Outer head-permute [B, S, H, D] -> [B, H, S, D] with H=12, D=64
+        # (H*itemsize = 24B not a multiple of 16B, H*D*itemsize = 1536B is):
+        # splits tile_z into [32, 12] so in0 becomes a direct 4D view.
+        def head_permute(x):
+            return (
+                x.view(32, 512, 12, 64)
+                .permute(0, 2, 1, 3)
+                .clone(memory_format=torch.contiguous_format)
+            )
+
+        head_sources = helion_sources(
+            head_permute, cuda_tensor(16384, 768, dtype=torch.bfloat16)
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([32, 12, 512, 64]):"
+                in source
+                and "in0[tile_w, tile_z, tile_y, tile_x]" in source
+                and "//" not in source
+                and "%" not in source
+                for source in head_sources
+            )
+        )
+
+        # Masked slice_scatter of a 4D head-permute [B, S, 4, 36] into
+        # [B, 4, S, 40]: remainder stride 36 equals the masked tile_x bound,
+        # splitting tile_z into [512, 4] for a masked 4D strided load.
+        def permute_slice_scatter(x, dst):
+            p = x.view(512, 256, 4, 36).permute(0, 2, 1, 3)
+            return torch.ops.aten.slice_scatter.default(dst, p, -1, 0, 36)
+
+        scatter_sources = helion_sources(
+            permute_slice_scatter,
+            cuda_tensor(131072, 144, dtype=torch.bfloat16),
+            cuda_tensor(512, 4, 256, 40, dtype=torch.bfloat16),
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([512, 4, 256, 40]):"
+                in source
+                and "hl.load(in0, [tile_w, tile_z, tile_y, tile_x], extra_mask="
+                in source
+                and "//" not in source
+                and "%" not in source
+                for source in scatter_sources
+            )
+        )
+
+
+class TestSegmentLoopView(TestCase):
+    """HelionKernel.flat_subscript() in a segment's loop of its own
+    (segment_axis() with loops): the flat view starts at the index's positive
+    constant term only where it holds every element the rest of the index
+    reaches."""
+
+    def view(self, index, size):
+        """The offset of the view, of a storage of `size` elements, that
+        flat_subscript() reads at `index` in the loop of the second segment
+        of x, cut at 64 of 160 in a [4, 160] kernel over an rdim of 2048, and
+        the subscript."""
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            sizes = {"y": 4, "x": 160, "r0_": 2048}
+            kernel = HelionKernel(
+                sizes,
+                features=SIMDKernelFeatures(
+                    [], sympy.Integer(4 * 160), sympy.Integer(2048)
+                ),
+                override_persistent_reduction=False,
+            )
+            buffer = InputBuffer(
+                name="arg0_1",
+                layout=FixedLayout(torch.device("cuda"), torch.float32, [size], [1]),
+            )
+            kernel.segment_axis("x", [(0, 64), (64, 160)], loops=True)
+            with V.set_kernel_handler(kernel), kernel.pointwise_segment(64, 160):
+                arg, coordinates, _ = kernel.flat_subscript(
+                    buffer, index(**kernel.symbols), list(sizes)
+                )
+        return arg.operand.get_layout().offset, coordinates[0]
+
+    def test_view_from_the_segment_start(self):
+        # The second segment's part of a [4, 160, 2048] storage, 64 x of 2048
+        # elements in: 131072 + 2048*x + ... reads a view at 131072.
+        part = lambda y, x, r0_: 131072 + 2048 * x + 327680 * y + r0_  # noqa: E731
+        offset, subscript = self.view(part, 4 * 160 * 2048)
+        self.assertEqual(offset, 131072)
+        self.assertNotIn("131072", subscript)
+        # A storage of a symbolic size (a dynamic dim) is not known to hold
+        # 131072 elements, where comparing them crashed: the whole storage.
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        offset, subscript = self.view(part, s0)
+        self.assertEqual(offset, 0)
+        self.assertIn("131072", subscript)
+        # Nor a storage that ends at the constant: another part's load, whose
+        # mask the segment proves false.
+        self.assertEqual(self.view(part, 64 * 2048)[0], 0)
+        # A flip along x reads below its constant: 194560 - 2048*x reaches 0.
+        flip = lambda y, x, r0_: 194560 - 2048 * x + 327680 * y + r0_  # noqa: E731
+        self.assertEqual(self.view(flip, 4 * 160 * 2048)[0], 0)
+
+    def test_equal_loops_share_block_sizes(self):
+        # x cut at 64 and 96 of 128: the two loops over 32 share their blocks
+        # (y, x and the r of their loop over tile_r); the loop over 64 keeps
+        # its own.
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            kernel = HelionKernel(
+                {"y": 4, "x": 128, "r0_": 2048},
+                features=SIMDKernelFeatures(
+                    [], sympy.Integer(4 * 128), sympy.Integer(2048)
+                ),
+                override_persistent_reduction=False,
+            )
+            kernel.segment_axis("x", [(0, 64), (64, 96), (96, 128)], loops=True)
+            with V.set_kernel_handler(kernel):
+                self.assertIsNone(kernel.shared_segment_blocks(64))
+                self.assertEqual(
+                    kernel.shared_segment_blocks(32),
+                    {"y": "block_y0", "x": "block_x0", "r0_": "block_r0"},
+                )
+
+    def test_shared_loops_keep_a_block_per_pass(self):
+        # A reduction a later pass reads again loops over tile_r once per pass:
+        # the loops of the two segments of 32 share a block per pass, block_r0
+        # and then block_r0_1, and the loop over 64 keeps its own.
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph):
+            kernel = HelionKernel(
+                {"y": 4, "x": 128, "r0_": 2048},
+                features=SIMDKernelFeatures(
+                    [], sympy.Integer(4 * 128), sympy.Integer(2048)
+                ),
+                override_persistent_reduction=False,
+            )
+            segments = [(0, 64), (64, 96), (96, 128)]
+            kernel.segment_axis("x", segments, loops=True)
+            with V.set_kernel_handler(kernel):
+                for start, end in segments:
+                    with kernel.pointwise_segment(start, end):
+                        for index in range(2):
+                            kernel.loads.writeline(f"tmp{index} = {index}")
+                            kernel.codegen_body()
+                        kernel.end_segment_loop(start, end)
+                code = IndentedBuffer()
+                kernel.codegen_segment_loops(code)
+        source = code.getvalue()
+        for name in ("block_r0", "block_r0_1"):
+            self.assertIn(f"{name} = hl.register_block_size(2048)", source)
+            self.assertEqual(source.count(f"block_size={name})"), 2)
+        self.assertEqual(source.count("for tile_r in hl.tile(2048):"), 2)
+
+
+class TestPersistentLoad(TestCase):
+    def test_masked_load_through_layout(self):
+        # In a persistent reduction a masked load through its buffer's own
+        # layout lists the whole row as slice(None), as [tile_x, :] is a
+        # SyntaxError in hl.load's index list (HelionKernel.index_list()).
+        # Inductor's cat and pad index their inputs through Identity(), e.g.
+        # F.pad(x[:32], (0, 0, 0, 32)) reads x at r0_1 + 32*Identity(x0), which
+        # matches no layout and reads through a flat view, so this emits such a
+        # load directly.
+        layout = FixedLayout(torch.device("cuda"), torch.float32, [64, 300], [300, 1])
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        graph.name_to_buffer["buf0"] = InputBuffer(name="buf0", layout=layout)
+        mask = CSEVariable("mask", ValueRanges.unknown(), torch.bool, ("tile_x",))
+        interpreter = SimpleNamespace(current_node=None)
+        with V.set_graph_handler(graph), V.set_interpreter_handler(interpreter):
+            reduction = SIMDKernelFeatures([], sympy.Integer(64), sympy.Integer(300))
+            kernel = HelionKernel(
+                {"x": 64, "r0_": 300},
+                features=reduction,
+                override_persistent_reduction=True,
+            )
+            with V.set_kernel_handler(kernel):
+                kernel.load_masks.append(mask)
+                x, r = kernel.symbols["x"], kernel.symbols["r0_"]
+                kernel.load("buf0", 300 * x + r)
+        self.assertEqual(
+            kernel.compute.getvalue(),
+            "tmp0 = hl.load(__arg0__, [tile_x, slice(None)],"
+            " extra_mask=mask.reshape([tile_x, 1]))\n",
+        )
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("the refused configs are the CuTe backend's")
+    def test_masked_load_of_an_in_place_buffer_reads_its_parameter(self):
+        # A conv's output y, updated in place under a mask (y[:, :, :8] * 2)
+        # beside its amax over rdims of 513: the kernel writes y in place and
+        # reads it under tile_x < 8 through the in-place parameter, so it takes
+        # y once. Through a view of the mask's bound, y was two parameters,
+        #     kernel(in0: torch.Tensor, in_out0: torch.Tensor, out0: ...)
+        # and the CuTe backend refused the configs whose lane loops run the
+        # reduction (256 threads over 513): "synthetic-lane reduction would
+        # reorder a potentially aliasing write".
+        def fn(x, w):
+            y = torch.nn.functional.conv2d(x, w, padding=1)
+            z = y.clone()
+            z[:, :, :8] = y[:, :, :8] * 2
+            return z, z.float().amax(-1)
+
+        sources = helion_sources(
+            fn,
+            cuda_tensor(8, 16, 32, 513, dtype=torch.bfloat16),
+            cuda_tensor(16, 16, 3, 3, dtype=torch.bfloat16),
+        )
+        (source,) = [source for source in sources if "torch.amax" in source]
+        self.assertIn("def kernel(in_out0: torch.Tensor, out0: torch.Tensor)", source)
+        self.assertRegex(
+            source, r"hl\.load\(in_out0, \[tile_y, tile_x, slice\(None\)\]"
+        )
+        kernel = PyCodeCache.load(source).kernel
+        y = torch.randn(8, 16, 32, 513).to(torch.bfloat16)
+        args = (y.view(128, 32, 513), torch.empty(128, 32))
+        with cpu_target():
+            bound = cpu_bind(kernel, args)
+            lanes = {
+                **bound.config_spec.default_config(),
+                "num_threads": [0, 0, 256],
+                "cute_vector_widths": [1, 1, 1],
+                "cute_reduction_reloads": ["register"],
+            }
+            self.assertIn("_helion_kernel", bound.to_code(helion.Config(**lanes)))
+
+    def test_short_rdim_is_named_by_an_input(self):
+        # A softmax over rdims of 9 (ConvBert's dynamic convolution), its
+        # bias read at (r + 9*x) % 54: no factory names an rdim of under 16
+        # that is no power of two, hl.zeros([tile_x, 9]).size(1) being 9, so
+        # the kernel looped over tile_r in one block of 16, twice,
+        #     for tile_r in hl.tile(9):
+        #         tmp0 = in0[tile_x, tile_r].to(torch.float32)
+        #     ...
+        #     for tile_r in hl.tile(9):
+        #         tmp31 = in0[tile_x, tile_r].to(torch.float32)
+        # reading x from memory again for the normalize pass. Named by the
+        # input's full rdim, the reduction is persistent.
+        def softmax(x, b):
+            y = (x + b.to(torch.bfloat16)).view(-1, 9).float()
+            return torch.softmax(y, -1).to(torch.bfloat16)
+
+        args = cuda_tensor(512, 54, dtype=torch.bfloat16), cuda_tensor(54)
+        (source,) = helion_sources(softmax, *args)
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+        self.assertIn("tmp0 = in0[tile_x, :].to(torch.float32)", source)
+        self.assertNotIn("tile_r", source)
+
+        # A sum over rdims of 12 needs no name: one block too.
+        def total(x):
+            return x.view(-1, 12).float().sum(-1)
+
+        (source,) = helion_sources(total, cuda_tensor(512, 48))
+        self.assertIn("tmp0 = in0[tile_x, :]", source)
+        self.assertNotIn("tile_r", source)
+
+        # No input reads the full rdim, which the flip gathers at 8 - r, and
+        # the kernel names it (hl.arange(rdim)): the loop stays.
+        def flipped(x):
+            return torch.softmax(x.view(-1, 9).flip(-1).float(), -1)
+
+        (source,) = helion_sources(flipped, cuda_tensor(512, 54, dtype=torch.bfloat16))
+        self.assertIn("for tile_r in hl.tile(9):", source)
+
+        # A Welford reduction over rdims of 9 keeps its loop, whose mean is the
+        # scaled sum's (9 values of 2**126 keep a finite mean there and overflow
+        # summed), and so do the runs of 12 of a sum over the first and last
+        # dims (rdim_runs()).
+        def var_mean(x):
+            return torch.var_mean(x.view(-1, 9), -1)
+
+        (source,) = helion_sources(var_mean, cuda_tensor(512, 54))
+        self.assertIn("for tile_r in hl.tile(9):", source)
+
+        def runs(x):
+            return x.sum([0, 2])
+
+        sources = helion_sources(runs, cuda_tensor(3, 16, 12))
+        self.assertTrue(any("for tile_r in hl.tile(12):" in s for s in sources))
+
+        # A BatchNorm's statistics over a channels-last [128, 64, 147, 147]:
+        # the split var_mean's last kernel combines 14 partials per channel
+        # (welford_combine) as one block, reading them as in0[:, tile_x],
+        # rather than a loop over tile_r in hl.tile(14).
+        x = cuda_tensor(128, 64, 147, 147, dtype=torch.bfloat16)
+        with FAKE_MODE:
+            x = x.contiguous(memory_format=torch.channels_last)
+        stats = helion_sources(
+            lambda x: torch.var_mean(x.float(), (0, 2, 3), correction=0), x
+        )
+        self.assertEqual(len(stats), 3)
+        self.assertIn("tmp0 = in0[:, tile_x]", stats[2])
+        self.assertNotIn("tile_r", stats[2])
+
+
+# A persistent kernel that reads its rdim as 2 runs of a tile of the runs
+# (HelionKernel.rdim_runs()): the mean over both runs, each run centered on it,
+# and the mean written in place into in1.
+RUNS_KERNEL = """\
+@helion.kernel(backend="cute", static_shapes=True)
+def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
+    for tile_x, tile_q in hl.tile([8, 2], block_size=[None, 2]):
+        tmp0 = in0[tile_x, tile_q, :].to(torch.float32)
+        tmp1 = in1[tile_x]
+        tmp2 = torch.sum(tmp0, -1)
+        tmp3 = torch.sum(tmp2, -1)
+        tmp4 = tmp3.reshape([tile_x, 1, 1])
+        tmp5 = tmp1.reshape([tile_x, 1, 1])
+        out0[tile_x, tile_q, :] = ((tmp0 - tmp4) * tmp5).to(torch.bfloat16)
+        in1[tile_x] = tmp3
+"""
+
+
+# The forms of a run's index that the kernel of a cat's parts takes (DenseNet's
+# BatchNorm over a cat of channels): a masked load of a part's view at the
+# runs' tile, one flat over a part, and rdim from a run's load.
+CAT_RUNS_KERNEL = """\
+@helion.kernel(backend="cute", static_shapes=True)
+def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
+    for tile_x, tile_q in hl.tile([96, 2], block_size=[None, 2]):
+        rdim = in0[tile_x, tile_q, :].size(2)
+        tmp0 = tile_x.index < 64
+        tmp1 = hl.load(in0, [tile_x, tile_q, slice(None)], extra_mask=tmp0.reshape([tile_x, 1, 1]))
+        tmp2 = hl.load(in1, [(-64) + tile_x.index.reshape([tile_x, 1]) + 32*tile_q.index, slice(None)])
+        tmp3 = hl.load(in1, [hl.arange(rdim) + 49*tile_x.index.reshape([tile_x, 1, 1]) + 1568*tile_q.index.reshape([tile_q, 1])])
+        tmp4 = torch.where(tmp0.reshape([tile_x, 1, 1]), tmp1, tmp2 + tmp3)
+        tmp5 = torch.sum(tmp4, -1)
+        tmp6 = torch.sum(tmp5, -1)
+        out0[tile_x] = tmp6
+"""
+
+
+class TestUnrollRuns(TestCase):
+    """unroll_runs(): one value per run instead of a tile of the runs, added
+    elementwise before each reduction over the run; None for a kernel it does
+    not recognize."""
+
+    def test_one_value_per_run(self):
+        source = unroll_runs(RUNS_KERNEL, 2)
+        assert source is not None
+        lines = [line.strip() for line in source.splitlines()]
+        for line in (
+            "for tile_x in hl.tile(8):",
+            "tmp0_0 = in0[tile_x, 0, :].to(torch.float32)",
+            "tmp0_1 = in0[tile_x, 1, :].to(torch.float32)",
+            # The sum over each run and the sum over the runs: one sum of the
+            # runs' values added elementwise.
+            "tmp3 = torch.sum(tmp0_0 + tmp0_1, -1)",
+            # Reshapes drop the runs' dim, also of values that are no run's.
+            "tmp4 = tmp3.reshape([tile_x, 1])",
+            "tmp5 = tmp1.reshape([tile_x, 1])",
+            "out0[tile_x, 0, :] = ((tmp0_0 - tmp4) * tmp5).to(torch.bfloat16)",
+            "out0[tile_x, 1, :] = ((tmp0_1 - tmp4) * tmp5).to(torch.bfloat16)",
+            "in1[tile_x] = tmp3",
+        ):
+            self.assertIn(line, lines)
+        self.assertNotIn("tile_q", source)
+        self.assertNotIn("tmp2", source)
+
+    def test_padded_block_of_runs(self):
+        # 3 runs in a block of 4, whose lane past the runs the tile masks: the
+        # copies are the runs' 3.
+        source = unroll_runs(
+            RUNS_KERNEL.replace(
+                "[8, 2], block_size=[None, 2]", "[8, 3], block_size=[None, 4]"
+            ),
+            3,
+        )
+        assert source is not None
+        self.assertIn("tmp3 = torch.sum(tmp0_0 + (tmp0_1 + tmp0_2), -1)", source)
+        self.assertNotIn("tmp0_3", source)
+
+    def test_run_indices(self):
+        source = unroll_runs(CAT_RUNS_KERNEL, 2)
+        assert source is not None
+        lines = [line.strip() for line in source.splitlines()]
+        for line in (
+            "rdim = in0[tile_x, 0, :].size(1)",
+            "tmp1_1 = hl.load(in0, [tile_x, 1, slice(None)], extra_mask=tmp0.reshape([tile_x, 1]))",
+            "tmp2_1 = hl.load(in1, [-64 + tile_x.index.reshape([tile_x]) + 32 * 1, slice(None)])",
+            "tmp3_1 = hl.load(in1, [hl.arange(rdim) + 49 * tile_x.index.reshape([tile_x, 1]) + 1568 * 1])",
+            "tmp6 = torch.sum(tmp4_0 + tmp4_1, -1)",
+        ):
+            self.assertIn(line, lines)
+        self.assertNotIn("tile_q", source)
+
+    def test_declines(self):
+        # Another count of runs than the tile's.
+        self.assertIsNone(unroll_runs(RUNS_KERNEL, 3))
+        cases = {
+            # A block of fewer lanes than runs.
+            "block": RUNS_KERNEL.replace(
+                "[8, 2], block_size=[None, 2]", "[8, 2], block_size=[None, 1]"
+            ),
+            # A tiled outer axis.
+            "tiled x": RUNS_KERNEL.replace("block_size=[None, 2]", "block_size=[4, 2]"),
+            # A reshape that keeps a dim of the runs.
+            "reshape": RUNS_KERNEL.replace(
+                "tmp4 = tmp3.reshape([tile_x, 1, 1])",
+                "tmp4 = tmp0.reshape([tile_x, 2, 16])",
+            ),
+            # A sum over each run that something but the sum over the runs
+            # reads.
+            "partial": RUNS_KERNEL.replace(
+                "tmp3 = torch.sum(tmp2, -1)", "tmp3 = torch.sum(tmp2 * 2.0, -1)"
+            ),
+            # Another reduction over each run than a sum: its reduction over
+            # the runs would take the runs' values otherwise than added.
+            "amax": RUNS_KERNEL.replace(
+                "tmp2 = torch.sum(tmp0, -1)\n        tmp3 = torch.sum(tmp2, -1)",
+                "tmp2 = torch.amax(tmp0, -1)\n        tmp3 = torch.amax(tmp2, -1)",
+            ),
+            # A sum over each run read twice, which the first sum over the
+            # runs drops.
+            "twice": RUNS_KERNEL.replace(
+                "tmp4 = tmp3.reshape([tile_x, 1, 1])",
+                "tmp4 = torch.sum(tmp2, -1).reshape([tile_x, 1, 1])",
+            ),
+            # A run's values stored where no index of the run tells them apart.
+            "store": RUNS_KERNEL.replace(
+                "out0[tile_x, tile_q, :] = ", "out0[tile_x, 0, :] = "
+            ),
+            # A statement that is no assignment.
+            "statement": RUNS_KERNEL.replace(
+                "in1[tile_x] = tmp3", "if tmp3:\n            in1[tile_x] = tmp3"
+            ),
+            # tile_q read as a tile, which a run's index cannot stand for:
+            # its begin, and its size in a shape.
+            "begin": RUNS_KERNEL.replace(
+                "tmp1 = in1[tile_x]", "tmp1 = in1[tile_x] + tile_q.begin"
+            ),
+            "shape": RUNS_KERNEL.replace(
+                "tmp1 = in1[tile_x]",
+                "tmp1 = hl.zeros([tile_x, tile_q], dtype=torch.float32)",
+            ),
+            # A tensor method of an expression of the run's index alone,
+            # which the run's number, a Python int, lacks.
+            "method": RUNS_KERNEL.replace(
+                "tmp1 = in1[tile_x]",
+                "tmp1 = in1[tile_x] + tile_q.index.reshape([tile_q, 1]).to(torch.int64)",
+            ),
+            "method of an expression": RUNS_KERNEL.replace(
+                "tmp1 = in1[tile_x]",
+                "tmp1 = in1[tile_x] + (784 * tile_q.index).to(torch.int64)",
+            ),
+            # Dims named by position, which the unrolled kernel numbers one
+            # lower past the runs' dim.
+            "unsqueeze": RUNS_KERNEL.replace(
+                "tmp4 = tmp3.reshape([tile_x, 1, 1])", "tmp4 = tmp3.unsqueeze(1)"
+            ),
+            "dim": RUNS_KERNEL.replace(
+                "tmp2 = torch.sum(tmp0, -1)", "tmp2 = torch.sum(tmp0, 2)"
+            ),
+            "indexing": RUNS_KERNEL.replace(
+                "tmp4 = tmp3.reshape([tile_x, 1, 1])", "tmp4 = tmp3[:, None, None]"
+            ),
+        }
+        for name, source in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(source, RUNS_KERNEL)
+                self.assertIsNone(unroll_runs(source, 2))
+
+    @skipUnlessCuteAvailable("the kernels are the CuTe backend's")
+    def test_an_index_of_half_the_run(self):
+        # A BatchNorm's normalized x [4, 32, 7, 7] plus y with each image
+        # twice, y read at w + 1568*(q // 2) + 49*c: equal at runs 0 and 1,
+        # which broadcast_run_loads() takes for constant along the runs, so
+        # the kernel reads its rdim flat, where its runs would unroll.
+        def fn(x, y):
+            var, mean = torch.var_mean(x, dim=(0, 2, 3), correction=0, keepdim=True)
+            return (x - mean) * torch.rsqrt(var + 1e-5) + y.repeat_interleave(2, 0)
+
+        (source,) = helion_sources(
+            fn, cuda_tensor(4, 32, 7, 7), cuda_tensor(2, 32, 7, 7)
+        )
+        self.assertIn("1568*(hl.arange(rdim) // 98)", source)
+        self.assertNotIn("tmp0_3", source)
+
+    @skipUnlessCuteAvailable("the kernels are the CuTe backend's")
+    def test_two_pointwise_tiles(self):
+        # The statistics of x [4, 6, 8, 7, 7] over N, H and W: the kernel of
+        # tiles (y, x) unrolls its 4 runs of 49, both tiles kept in the loop.
+        def norm(x, w):
+            y = x * w.view(1, -1, 1, 1, 1)
+            var, mean = torch.var_mean(y, dim=(0, 3, 4), correction=0, keepdim=True)
+            return (y - mean) * torch.rsqrt(var + 1e-5)
+
+        args = cuda_tensor(4, 6, 8, 7, 7), cuda_tensor(6)
+        (source,) = helion_sources(norm, *args)
+        self.assertIn("for tile_y, tile_x in hl.tile([6, 8]):", source)
+        self.assertIn("tmp0_3 = in0[tile_y, tile_x, 3, :]", source)
+
+        # w[y] read with the statistics over y and x, as their [tile_y, 1]:
+        # a value of fewer dims than tile_q's place in (y, x, q), which the
+        # unroll declines, and the rdim is read flat.
+        def scaled(x, w):
+            var, mean = torch.var_mean(x, dim=(0, 3, 4), correction=0, keepdim=True)
+            return (x - mean) * (w.view(1, -1, 1, 1, 1) * torch.rsqrt(var + 1e-5))
+
+        (source,) = helion_sources(scaled, *args)
+        self.assertIn("tmp14 = tmp9.reshape([tile_y, 1])", source)
+        self.assertIn("2352*(hl.arange(rdim) // 49)", source)
+        self.assertNotIn("tile_q", source)
+
+
+class TestGatherSubscript(TestCase):
+    def test_gather_subscript_for_atomic_add(self):
+        # An embedding-backward atomic_add into [V, E] at tile_x + E * tmp
+        # uses gather_subscript() to keep the trailing tile axis structured so
+        # backends can vectorize along E:
+        #     hl.atomic_add(out0, [tmp..., tile_x], ...)
+        # Without gather_subscript(), store() linearized the address to
+        # tile_x.index + E * tmp.reshape([tile_y, 1]), forcing scalar atomics.
+        def scatter_2d(idx, grad):
+            out = torch.zeros(64, 128, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources = helion_sources(
+                scatter_2d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256, 128),
+            )
+        (atomic_src,) = [s for s in sources if "hl.atomic_add" in s]
+        self.assertRegex(atomic_src, r"hl\.atomic_add\(out0, \[tmp\d+, tile_x\],")
+        self.assertNotIn("128*tmp", atomic_src)
+
+        # A 1-D indirect atomic_add has no trailing tile axis and stays flat.
+        def scatter_1d(idx, grad):
+            out = torch.zeros(64, device=grad.device, dtype=grad.dtype)
+            return out.index_put((idx,), grad, accumulate=True)
+
+        with config.patch(assert_indirect_indexing=False):
+            sources_1d = helion_sources(
+                scatter_1d,
+                cuda_tensor(256, dtype=torch.int64),
+                cuda_tensor(256),
+            )
+        (atomic_1d,) = [s for s in sources_1d if "hl.atomic_add" in s]
+        self.assertRegex(atomic_1d, r"hl\.atomic_add\(out0, \[tmp\d+\],")
+
+
+@z0_axis
+class TestNaturalTilingGrouping(TestCase):
+    def test_rotary_with_transposed_output_keeps_both_stores_affine(self):
+        # Partial rotary over [128, 16, 256] with a broadcast [128, 1, 32]
+        # table, pair-swap on [:64], and a transposed [16, 256, 128] output.
+        # Distinct-byte weighting and exact grouping with the 16-byte inner
+        # tie-break choose [128, 16, 256] so both outputs stay affine tiles:
+        #     for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):
+        #         out0[tile_z, tile_y, tile_x] = ...
+        #         out1[tile_z, tile_y, tile_x] = ...
+        # Without this, greedy pairwise joining with full-space weights on
+        # broadcast loads and repeated index expressions joined (128, 16) first
+        # into [2048, 128, 2], scattering out1 and capping tile_x at 2.
+        def rotary_transpose(q, k, cos, sin):
+            q4 = q.view(128, 16, 256)
+            k4 = k.view(128, 16, 256)
+            cos2 = (
+                cos.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            sin2 = (
+                sin.unsqueeze(1).unsqueeze(-1).expand(128, 1, 32, 2).reshape(128, 1, 64)
+            )
+            q_rot, q_pass = q4[:, :, :64], q4[:, :, 64:]
+            k_rot, k_pass = k4[:, :, :64], k4[:, :, 64:]
+            q_pair = torch.stack((-q_rot[..., 1::2], q_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            k_pair = torch.stack((-k_rot[..., 1::2], k_rot[..., 0::2]), dim=-1).reshape(
+                128, 16, 64
+            )
+            q_out = torch.cat((q_rot * cos2 + q_pair * sin2, q_pass), dim=-1)
+            k_out = torch.cat((k_rot * cos2 + k_pair * sin2, k_pass), dim=-1)
+            return q_out, k_out.permute(1, 2, 0).contiguous()
+
+        sources = helion_sources(
+            rotary_transpose,
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 4096, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+            cuda_tensor(128, 32, dtype=torch.bfloat16),
+        )
+        (rope_src,) = [s for s in sources if "out1[" in s]
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([128, 16, 256]):", rope_src
+        )
+        self.assertIn("out0[tile_z, tile_y, tile_x] =", rope_src)
+        self.assertIn("out1[tile_z, tile_y, tile_x] =", rope_src)
+
+    def test_innermost_unit_stride_broadcast_stays_affine(self):
+        # Channels-last [128, 14, 14, 672] reading a padded [128, 17, 17, 672]
+        # slice alongside 1-D per-channel [672] weights: joining the inner
+        # (14, 672) pair into 9408 would break the unit-stride [672] loads
+        # into scalar `in[tile_x.index % 672]` gathers across every element.
+        # Paying full-space cost when joining into the innermost pointwise dim
+        # breaks a unit-stride access keeps [1792, 14, 672] so the [672] loads
+        # stay affine `in[tile_x]` while the padded input still loads
+        # contiguously along `tile_x`.
+        def padded_channels_last_affine(padded, w0, w1, w2):
+            cropped = padded[:, 1:15, 1:15, :]
+            return (cropped * w0 + w1) * w2
+
+        sources = helion_sources(
+            padded_channels_last_affine,
+            cuda_tensor(128, 17, 17, 672, dtype=torch.bfloat16),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+            cuda_tensor(672, dtype=torch.float32),
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([1792, 14, 672]):", sources[0]
+        )
+        self.assertIn("in1[tile_x]", sources[0])
+        self.assertNotIn("% 672", sources[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

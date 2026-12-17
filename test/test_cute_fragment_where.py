@@ -17,14 +17,11 @@ pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
 import helion
+from helion._compiler.cute import target_facts
 from helion._compiler.cute.fragment_epilogue import _is_literal_scalar
-from helion._compiler.cute.tcgen05_config import CuteTcgen05Config
 from helion._testing import DEVICE
 from helion._testing import patch_cute_mma_support
-from helion._testing import skipUnlessBackends
 import helion.language as hl
-
-pytestmark = skipUnlessBackends(["cute"])
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -43,6 +40,8 @@ def _fragment_where(
             condition = ni.index[None, None, :] % 2 == 0
         elif mode == "data":
             condition = acc >= 0.0
+        elif mode == "data_coord":
+            condition = (acc >= 0.0) & (mi.index[None, :, None] >= 0)
         elif mode == "cross_thread_condition":
             condition = acc.transpose(-1, -2) >= 0.0
         else:
@@ -92,23 +91,40 @@ def _code(args: tuple[torch.Tensor, ...], mode: str, n: int) -> str:
             return_value=(10, 3),
         ),
         patch("helion.runtime.get_num_sm", return_value=148),
-        patch.object(
-            CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
-        ),
+        patch.object(target_facts, "per_cta_smem_capacity_bytes", return_value=232448),
     ):
         bound = _fragment_where._bind_isolated((*args, mode))
-        assert bound.config_spec.cute_tcgen05_search_enabled
+        assert bound.config_spec.tcgen05.search_enabled
         return bound.to_code(_config(n))
 
 
+# Full n x mode product: n in (64, 128) exercises narrow vs full epilogue tiles
+# and each mode exercises a distinct predicate/branch lowering path.
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("n", [64, 128])
 @pytest.mark.parametrize(
     "mode",
-    ["causal", "row", "column", "data", "nan_false", "nan_true", "nested", "promoted"],
+    [
+        "causal",
+        "row",
+        "column",
+        "data",
+        "data_coord",
+        "nan_false",
+        "nan_true",
+        "nested",
+        "promoted",
+    ],
 )
 def test_fragment_where_codegen(mode: str, n: int) -> None:
     code = _code(_args("cpu", n=n), mode, n)
     assert "cute.gemm(" in code
+    if mode == "data":
+        # Pure carrier-condition selects lower through the vectorized TensorSSA
+        # epilogue chain (``cute.where``) rather than the scalar fragment loop;
+        # ``data_coord`` keeps coverage of data-dependent ``tcgen05_epi_where``.
+        assert "cute.where(" in code
+        return
     assert "tcgen05_epi_where" in code
     selections = [
         node
@@ -238,11 +254,23 @@ def test_fragment_where_real_cpu_compile(mode: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+# Full dtype x mode product: bf16 and fp16 exercise distinct conversion and
+# store-packing paths for each where predicate/branch form.
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "mode",
-    ["causal", "row", "column", "data", "nan_false", "nan_true", "nested", "promoted"],
+    [
+        "causal",
+        "row",
+        "column",
+        "data",
+        "data_coord",
+        "nan_false",
+        "nan_true",
+        "nested",
+        "promoted",
+    ],
 )
 def test_fragment_where_runtime(dtype: torch.dtype, mode: str) -> None:
     args = _args(DEVICE, dtype)
@@ -262,6 +290,8 @@ def test_fragment_where_runtime(dtype: torch.dtype, mode: str) -> None:
         condition = col % 2 == 0
     elif mode == "data":
         condition = acc >= 0.0
+    elif mode == "data_coord":
+        condition = (acc >= 0.0) & (row >= 0)
     other: torch.Tensor | float = 0.0
     if mode == "nan_false":
         other = float("nan")

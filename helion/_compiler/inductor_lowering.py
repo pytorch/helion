@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import contextvars
 import dataclasses
 import functools
+import math
+import operator
 from operator import getitem
+import traceback
 from typing import TYPE_CHECKING
 from typing import ContextManager
 from typing import NamedTuple
@@ -15,7 +19,11 @@ import torch
 from torch._dynamo.convert_frame import compile_lock
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import get_scheduling_for_device
+from torch._inductor.codegen.common import init_backend_registration
 from torch._inductor.codegen.simd import SIMDKernelFeatures
+from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.triton import TritonKernel
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer
@@ -25,12 +33,15 @@ from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
+from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import to_dtype
 from torch._inductor.ops_handler import DefaultHandler
 from torch._inductor.utils import triton_type
 from torch._inductor.virtualized import OpsValue
 from torch._inductor.virtualized import V
 from torch._ops import OpOverload
+from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.sym_node import SymNode
@@ -43,38 +54,49 @@ from .. import exc
 from ..exc import InductorLoweringError
 from ..language._decorators import APIFunc
 from ..language._decorators import is_api_func
+from ..language.view_ops import subscript
 from .ast_extension import ExtendedAST
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .aten_lowering import Lowering
 from .aten_lowering import LoweringContext
-from .aten_lowering import _should_use_cute_argreduce_lowering
+from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
+from .aten_lowering import is_full_slice
+from .aten_lowering import sort_lowering
 from .compile_environment import CompileEnvironment
+from .compile_environment import ConfigValueExpression
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
 from .compile_environment import _symint_sympy_expr
-from .cute.cute_reshape import REBOUND_CHECK_TARGETS
-from .cute.cute_reshape import check_pointwise_rebound_block_ids
-from .cute.view_subtile import check_view_coord_consumers
+from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .host_function import float_rounding
+from .inductor_lowering_extra import check_scalar_operand
+from .inductor_lowering_extra import compound_sixteen_bit_dtype
+from .inductor_lowering_extra import fp32_operands
+from .inductor_lowering_extra import host_number_read_in
+from .inductor_lowering_extra import int_past_a_double
+from .inductor_lowering_extra import power_keeps_eagers_steps
+from .inductor_lowering_extra import settled_by_the_config
+from .inductor_lowering_extra import wrapped_by_eagers_sub
 from .node_masking import inductor_masked_value
 from .node_masking import mask_node_inputs
+from .tensor_utils import exact_tensor_factories
+from .tensor_utils import sizes_tell_dims_apart
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
     from torch.utils._ordered_set import OrderedSet
 
     from .. import Config
+    from .backend import HandlerOpOverrides
     from .backend import InductorOpOverrides
-    from .cute.layout import MatmulAxisModel
-    from .cute.layout import MatmulExecutionPlan
-    from .cute.layout import ThreadLayout
-    from .device_function import DeviceFunction
     from .device_ir import GraphInfo
     from .generate_ast import GenerateAST
     from .helper_function import CodegenInterface
@@ -84,21 +106,57 @@ if TYPE_CHECKING:
 def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
     settings = CompileEnvironment.current().settings
     patch: dict[str, object] = {
+        # Lower as for Inductor's Triton backend, whatever cuda_backend the
+        # caller set: with cuda_backend "helion" (helion.inductor) before
+        # PyTorch 2.17, Inductor's upcast_compute_type() keeps bf16, and
+        # x * 0.1 multiplies by tl.full([], 0.1, tl.bfloat16) rather than
+        # tl.float32.
+        "cuda_backend": "triton",
         # Allow implicit upcasts to FP32 for elementwise math correctness
         "triton.codegen_upcast_to_fp32": True,
         # Ensure Inductor preserves reductions (even tiny ones) as Reduction IR
         # so we can attach ReductionLowering instead of seeing pointwise fusions.
         "split_reductions": False,
         "unroll_reductions_threshold": 1,
+        # The kernel's setting, not the process's: Inductor's fast forms
+        # (``tl_math.exp``) would also apply under TORCHINDUCTOR_USE_FAST_MATH=1,
+        # which a kernel without fast_math does not opt into, and which its
+        # cache keys do not include.
+        "use_fast_math": settings.fast_math,
     }
-    if settings.fast_math:
-        patch["use_fast_math"] = True
     return inductor_config.patch(patch)
+
+
+class HelionGraphLowering(GraphLowering):
+    """The ``GraphLowering`` Helion lowers its device graphs under."""
+
+    def has_feature(
+        self,
+        device: ir.IRNode | torch.device | None,
+        feature: BackendFeature,
+    ) -> bool:
+        """A device that Inductor has no scheduling for has no backend
+        feature.  Inductor asks which features a device's scheduling has and
+        asserts that the device has a scheduling.  Helion also lowers ops of
+        tensors on a device Inductor generates no code for: a kernel bound
+        on ``meta`` tensors, which have a shape and no storage.  Since
+        https://github.com/pytorch/pytorch/pull/207500 the lowering of every
+        reduction asks for a feature of its input's device
+        (``LOGICAL_INDEX_ARGREDUCE``), where it asked by backend name
+        before, so a ``sum`` on ``meta`` failed with "no scheduling
+        registered for device meta".  No feature is the answer the name
+        checks gave such a device."""
+        device_type = ir.get_device_type(device)
+        if device_type is not None:
+            init_backend_registration()
+            if get_scheduling_for_device(device_type) is None:
+                return False
+        return super().has_feature(device, feature)
 
 
 def prepare_graph_lowerings(graph: torch.fx.Graph) -> None:
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = HelionGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )
@@ -122,6 +180,18 @@ def prepare_graph_lowerings(graph: torch.fx.Graph) -> None:
                             lowering._check_reduction_broadcast_keepdim(node)
 
 
+def prepare_added_node_lowering(graph: torch.fx.Graph, node: Node) -> None:
+    """``prepare_graph_lowerings`` for one node added to ``graph`` after the
+    graph's lowerings were prepared (its inputs already carry ``meta["val"]``)."""
+    with compile_lock:
+        graph_lowering = HelionGraphLowering(
+            _LazyGraphModule({}, graph),
+            shape_env=CompileEnvironment.current().shape_env,
+        )
+        with V.set_graph_handler(graph_lowering), node.meta["location"]:
+            prepare_node_lowering(graph_lowering, node)
+
+
 @functools.cache
 def _functional_twins() -> dict[OpOverload, OpOverload]:
     """In-place aten overloads Inductor lowers, mapped to the functional
@@ -134,7 +204,13 @@ def _functional_twins() -> dict[OpOverload, OpOverload]:
     buffer, which fails the ``ComputedBuffer`` check in
     ``prepare_node_lowering`` since PyTorch nightly stopped swinging a realized
     buffer's data pointer onto the new value.  Only pairs Inductor can lower on
-    both sides are mapped; anything else keeps its original lowering.
+    both sides and with an SSA result are mapped. A void mutation has no
+    result for the functional twin to replace.  The in-place overload of
+    another pointwise op that Inductor lowers, with the same arguments, does
+    not reach a graph: the trace decomposes it into the op
+    (``device_ir._kept_in_the_tensor``).  One that Inductor does not lower
+    and the trace does not decompose reaches a graph and is refused there
+    (``aten.round_.decimals``, ``aten.ldexp_``).
     """
     from torch._inductor.lowering import lowerings
 
@@ -145,7 +221,7 @@ def _functional_twins() -> dict[OpOverload, OpOverload]:
     }
     twins: dict[OpOverload, OpOverload] = {}
     for (name, overload), op in by_name.items():
-        if name.endswith("_") and not name.endswith("__"):
+        if op._schema.returns and name.endswith("_") and not name.endswith("__"):
             twin = by_name.get((name[:-1], overload))
             if twin is not None:
                 twins[op] = twin
@@ -163,21 +239,108 @@ _OPMATH_SCALAR_TARGETS = {
 }
 
 
+def _value_input_occurrences(node: Node) -> list[Node]:
+    """Current operand occurrences, without post-lowering scheduler edges."""
+    inputs: list[Node] = []
+    map_arg(
+        (node.args, {**node.kwargs, "_extra_deps": None}),
+        lambda source: inputs.append(source),
+    )
+    return inputs
+
+
+def _is_a_number_of(node: Node, arg: Node) -> bool:
+    """Whether ``arg`` stands where ``node``'s operator takes a number: a
+    ``Tensor`` or ``Scalar`` parameter of its schema, which the operator
+    converts to the dtype it computes in.  An ``int`` parameter (a dim, a
+    shift, an index) is none."""
+    if not isinstance(node.target, torch._ops.OpOverload):
+        return False
+    schema = node.target._schema
+    parameters = {parameter.name: parameter for parameter in schema.arguments}
+    bound = dict(zip(parameters, node.args, strict=False))
+    bound.update(node.kwargs)
+    for name, value in bound.items():
+        if value is not arg or name not in parameters:
+            continue
+        kind = parameters[name].type
+        if isinstance(kind, torch.OptionalType):
+            kind = kind.getElementType()
+        if not isinstance(kind, (torch.TensorType, torch.NumberType)):
+            return False
+    return any(value is arg for value in bound.values())
+
+
+def float_rounding_dtype(node: Node, arg: Node) -> torch.dtype | None:
+    """The float dtype in which ``node`` takes ``arg``, one rounding of
+    float scalars to an integer (``host_function.float_rounding``), where
+    it takes it as a float: as a number of its operator among float
+    tensors, on a backend that rounds a float as a float.  Otherwise None.
+
+    The operator converts such an integer to the float dtype of its
+    tensors, so it takes the float rounding itself, in that dtype.  As an
+    ``int`` parameter or among integer tensors the rounding stays the
+    integer."""
+    if (
+        not CompileEnvironment.current().backend.rounds_floats_as_floats
+        or float_rounding(arg.meta["val"]) is None
+        or not _is_a_number_of(node, arg)
+    ):
+        return None
+    dtypes = [
+        value.dtype
+        for source in _value_input_occurrences(node)
+        if isinstance(value := source.meta["val"], torch.Tensor)
+    ]
+    if (
+        dtypes
+        and (dtype := functools.reduce(torch.promote_types, dtypes)).is_floating_point
+    ):
+        return dtype
+    # Integer operands with a float result: a true division.  A
+    # comparison's result is no float.
+    result = node.meta["val"]
+    if isinstance(result, torch.Tensor) and result.dtype.is_floating_point:
+        return result.dtype
+    return None
+
+
+def lowering_input_nodes(node: Node) -> list[Node]:
+    """Inductor input slots, or unique value operands for other lowerings.
+
+    Prepared slots remain distinct after CSE merges their source nodes.
+    Nodes without an InductorLowering have no named slots, including unprepared
+    nodes and AtenLowering/APIFuncLowering nodes; each source is listed once.
+    """
+    if isinstance(lowering := node.meta.get("lowering"), InductorLowering):
+        return lowering.input_nodes(node)
+    return list(dict.fromkeys(_value_input_occurrences(node)))
+
+
 def opmath_scalar_dtype(node: Node) -> torch.dtype | None:
     """The fp16/bf16 dtype of ``node`` when it combines a SymFloat or SymInt
     (a Python host scalar) with 16-bit tensors and torch computes it at
-    float32 opmath, otherwise None.
+    float32 opmath, otherwise None.  So does a float or an int a scalar node
+    holds: a value computed from a reduction dim's extent
+    (``resolve_reduction_sizes``).
 
     Such a node keeps the scalar at float32 and rounds its result to this
     dtype, as a static-shape literal scalar does.
     """
     if node.target not in _OPMATH_SCALAR_TARGETS or not any(
         isinstance(arg, Node)
-        and isinstance(arg.meta["val"], (torch.SymFloat, torch.SymInt))
+        and isinstance(arg.meta["val"], (torch.SymFloat, torch.SymInt, float, int))
+        and not isinstance(arg.meta["val"], bool)
         for arg in node.args
     ):
         return None
-    tensors = InductorLowering.input_fake_tensors(node)
+    # Preparation may replace a stale lowering after an operand rewrite.
+    # Dtype promotion uses the current operands, never the previous slots.
+    tensors = [
+        value
+        for source in _value_input_occurrences(node)
+        if isinstance(value := source.meta["val"], torch.Tensor)
+    ]
     if not tensors:
         return None
     dtype = functools.reduce(torch.promote_types, [t.dtype for t in tensors])
@@ -186,18 +349,261 @@ def opmath_scalar_dtype(node: Node) -> torch.dtype | None:
     return dtype
 
 
+def computes_in_fp32(node: Node) -> bool:
+    """Whether ``node`` is a compound operation of 16-bit floats, which its
+    lowering computes in fp32 and rounds once
+    (``InductorLowering.computes_in_fp32``)."""
+    lowering = node.meta.get("lowering")
+    return isinstance(lowering, InductorLowering) and lowering.computes_in_fp32
+
+
+def _keeps_inductors_subtraction(node: Node) -> bool:
+    """Whether ``node`` is a 16-bit ``torch.sub`` whose lowering leaves it
+    to Inductor's as it stands, an ``alpha`` past 2**63
+    (``wrapped_by_eagers_sub``): eager wraps that scalar, so its fp32 form
+    is not eager's either."""
+    if functional_target(node) not in (
+        torch.ops.aten.sub.Tensor,
+        torch.ops.aten.sub.Scalar,
+    ):
+        return False
+    alpha = node.kwargs.get("alpha", node.args[2] if len(node.args) > 2 else 1)
+    return wrapped_by_eagers_sub(alpha)
+
+
+def _truncates_a_host_scalar_division(node: Node) -> bool:
+    """Whether ``node`` is a truncating division by a host scalar: a Python
+    number, a scalar kernel argument or a tunable.  On a CUDA device eager's
+    kernel reads the scalar as a float32, truncates a float32 value and
+    returns it in the tensor's dtype: for 16-bit tensors the division is
+    computed in float32 and rounded once (``compound_sixteen_bit_dtype``).
+    In the dtype, the value is rounded before it is truncated, Triton's
+    ``trunc`` takes no 16-bit value, and a scalar kernel argument or a
+    tunable is read in the tensor's dtype.
+
+    Eager's float32 value is the product with the scalar's reciprocal.
+    Inductor lowers a Python number to that product; a scalar kernel
+    argument or a tunable keeps the correctly rounded quotient
+    (``GenerateASTFromInductor.truediv``), which is the documented one and
+    not eager's where the product truncates to another whole number."""
+    if (
+        functional_target(node) not in _MODE_DIVISION_TARGETS
+        or _division_rounding_mode(node) != "trunc"
+    ):
+        return False
+    divisor = node.args[1]
+    if isinstance(divisor, Node):
+        divisor = divisor.meta["val"]
+    return isinstance(divisor, (int, float, torch.SymInt, torch.SymFloat))
+
+
+# The keyword of the Python number that a sum's second term is scaled by.
+# (``aten.add.Scalar`` carries its alpha positionally, which Inductor's
+# ``add`` does not take: that overload does not lower.)
+_SCALE_KEYWORDS: dict[object, str] = {
+    torch.ops.aten.add.Tensor: "alpha",
+    torch.ops.aten.addcmul.default: "value",
+    torch.ops.aten.addcdiv.default: "value",
+}
+
+
+def _with_the_scale_eager_reads(
+    node: Node, arguments: tuple[object, ...]
+) -> tuple[object, ...]:
+    """The positional and keyword ``arguments`` of ``node``'s lowering, with
+    the int scale of a ``torch.add`` (its ``alpha``), ``torch.addcmul`` or
+    ``torch.addcdiv`` (their ``value``) that a double does not hold replaced
+    by the float32 eager's kernel reads (``host_number_read_in``), where
+    the sum is computed in float32 or in a 16-bit dtype: Inductor's
+    lowerings build the constant from the int, which the backends print
+    from its double.  The dtype is the one the operands promote to
+    (``division_dtype``): ``x.add_(y, alpha=n)`` with a float32 ``x`` and a
+    float64 ``y`` is computed in float64, with the int's double.
+    ``torch.sub`` reads its ``alpha`` in its own lowering."""
+    keyword = _SCALE_KEYWORDS.get(functional_target(node))
+    if keyword is None or division_dtype(node) not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        return arguments
+    args, kwargs = arguments
+    assert isinstance(kwargs, dict)
+    if not int_past_a_double(kwargs.get(keyword)):
+        return arguments
+    scale = host_number_read_in(kwargs[keyword], torch.float32)
+    return args, {**kwargs, keyword: scale}
+
+
+def _with_the_destination_of_a_copy(
+    node: Node, arguments: tuple[object, ...]
+) -> tuple[object, ...]:
+    """The positional and keyword ``arguments`` of ``node``'s lowering, with
+    the destination of a ``copy`` that is prepared a second time.
+
+    The lowering of ``x.copy_(y)`` reads the destination's dtype and size and
+    none of its values, so the first preparation takes it out of the node
+    (``strip_unused_inputs``).  A backend that rewrites the node prepares it
+    again (Pallas's pre-broadcast) and has no destination to give: the node's
+    own value has its dtype and its size."""
+    args, kwargs = arguments
+    assert isinstance(args, tuple)
+    if node.target is not torch.ops.aten.copy.default or args[0] is not None:
+        return arguments
+    value = node.meta["val"]
+    destination = TensorBox.create(
+        InputBuffer(
+            name=f"{node.name}_destination",
+            layout=FixedLayout(
+                value.device,
+                value.dtype,
+                [*map(_unpack_symint, value.size())],
+                [*map(_unpack_symint, value.stride())],
+            ),
+        )
+    )
+    return (destination, *args[1:]), kwargs
+
+
 def _rounded_result_dtype(node: Node) -> torch.dtype | None:
     """The 16-bit dtype ``node``'s float32 result is rounded to, as eager
     rounds it before the next op, or None to leave it as computed."""
+    if computes_in_fp32(node):
+        # The inner function rounds its fp32 result itself.
+        return None
     if (dtype := opmath_scalar_dtype(node)) is not None:
         # The float32 scalar promoted the math to float32.
         return dtype
-    if node.target is torch.ops.aten.reciprocal.default:
-        # Lowered as 1.0 / x with a float32 1.0.
+    if node.target is torch.ops.aten.reciprocal.default or (
+        node.target in _OPMATH_SCALAR_TARGETS
+        and any(
+            isinstance(arg, (int, float)) for arg in (*node.args, *node.kwargs.values())
+        )
+    ):
+        # A literal can promote the backend's arithmetic to fp32, including
+        # reciprocal's 1.0 / x. Round the completed FX op, not its inner math.
         dtype = node.meta["val"].dtype
         if dtype in (torch.float16, torch.bfloat16):
             return dtype
     return None
+
+
+# The ops that always lower as a selection along a dim. A stable sort does
+# when a backend takes it to ``sort_lowering``; elsewhere it is Inductor's,
+# which returns a 0-dim value itself, at index 0.
+_SELECTIONS = frozenset({torch.ops.aten.topk.default, torch.ops.aten.sort.default})
+
+
+def _refuse_a_0dim_selection(node: Node) -> None:
+    """A selection (``torch.topk``, ``torch.sort``) runs along a dim, which a
+    0-dim source lacks: refuse it before loop pinning, reduction rolling or
+    a backend's codegen fails on it, as a scalar ``torch.gather`` source is
+    refused."""
+    source = node.args[0]
+    assert isinstance(source, Node)
+    if source.meta["val"].ndim == 0:
+        op = "topk" if node.target is torch.ops.aten.topk.default else "sort"
+        raise exc.BackendUnsupported(
+            CompileEnvironment.current().backend_name, f"torch.{op} of a 0-dim value"
+        )
+
+
+def _write_elsewhere(buffer: ComputedBuffer) -> tuple[str, str] | None:
+    """Where ``buffer`` writes and what a kernel can do instead, when it is
+    a write into another buffer at other positions than its own, else None.
+
+    Beside the buffers that hold values, a lowering can register a write
+    into one of them.  ``index_put`` and ``scatter`` clone their operand and
+    add an ``ir.Scatter``, a ``Pointwise`` by class, that ranges over the
+    index: its ``output_indexer`` says where each value goes and its
+    ``scatter_mode`` whether the value is added there.  ``diagonal_scatter``
+    and ``as_strided_scatter`` add a copy whose mutation layout has a view
+    of the clone for its target.  ``prepare_node_lowering`` makes of every
+    buffer a value at the loop's own positions, of the last one the node's,
+    so such a write would hand its values back where the loop stands.  (A
+    write over the whole of its target, position for position, would be the
+    target's new value and is left alone.  No lowering registers one today:
+    for a fresh value ``mutate_to`` swings the buffer instead, and the
+    in-place operations are lowered as their functional twins.)
+    """
+    if isinstance(buffer.data, ir.Scatter):
+        return (
+            "at the positions that an index gives (Inductor's Scatter)",
+            (
+                "Store the values through the index into a tensor of the "
+                "kernel instead: out[index[tile]] = values, or "
+                "hl.atomic_add(out, [index[tile]], values) to accumulate"
+            ),
+        )
+    layout = buffer.layout
+    if isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+        target = layout.target
+        while isinstance(target, ir.MutableBox):
+            target = target.data
+        if isinstance(target, ir.BaseView):
+            return (
+                "into a view of another value",
+                (
+                    "Select between the old and the new values with "
+                    "torch.where over a mask of the view's positions instead, "
+                    "or store the values into those positions of a tensor of "
+                    "the kernel"
+                ),
+            )
+    return None
+
+
+def _asked_for_the_eager_kernel(error: BaseException) -> bool:
+    """Whether a lowering failed where it asked Inductor for a call of the
+    operation's eager kernel (``ir.FallbackKernel.create``).
+
+    Inductor has no element-wise lowering for such an operation, or none
+    for these arguments: ``index_reduce``, whose whole lowering is the
+    fallback handler, and with a CPU device ``masked_scatter`` (the same)
+    and ``torch.isin`` (the lowering of ``searchsorted`` asks for the
+    kernel itself).  The call fails as it enters Inductor's fake mode,
+    which no Helion compile sets, and the ``LoweringException`` carries the
+    traceback of that failure.
+    """
+    create = ir.FallbackKernel.create.__func__.__code__
+    return any(
+        frame.f_code is create for frame, _ in traceback.walk_tb(error.__traceback__)
+    )
+
+
+def _has_no_lowering(target: object) -> bool:
+    """Whether Inductor has no lowering at all for the overload ``target``.
+
+    ``GraphLowering.call_function`` then registers its fallback handler for
+    the overload at the call (``make_fallback``) and lowers through it: a
+    call of the eager kernel as well.  Where the environment sets ``CI``
+    and the overload has a decomposition, ``make_fallback`` raises an
+    ``AssertionError`` instead ("a decomposition exists, we should switch
+    to it"), ahead of the lowering and so outside the ``LoweringException``
+    that ``_asked_for_the_eager_kernel`` reads.  The answer is taken ahead
+    of the call: it is the same with and without that variable, and
+    Inductor's table of lowerings stays as it was.
+    """
+    return isinstance(target, OpOverload) and target not in lowerings
+
+
+def _eager_kernel_refusal(target: object) -> InductorLoweringError:
+    """The refusal of a lowering that is a call of the eager kernel.  It
+    says what was asked for, not how the call ended."""
+    return InductorLoweringError(
+        f"Lowering {target} calls the operation's eager "
+        "kernel (Inductor's fallback: it has no element-wise "
+        "lowering of the operation for these arguments), which "
+        "Helion device loops do not support.  Call the "
+        "operation on whole tensors outside the device loop, "
+        "or write it with element-wise operations, reductions, "
+        "and loads and stores through an index."
+    )
+
+
+# The dtype of the tensor that an in-place method updates, on the node whose
+# target ``prepare_node_lowering`` swapped for the functional one.
+_IN_PLACE_DTYPE = "in_place_dtype"
 
 
 def prepare_node_lowering(
@@ -209,34 +615,71 @@ def prepare_node_lowering(
         node.meta["lowering"] = APIFuncLowering(api)
         return
 
-    inplace_dtype: torch.dtype | None = None
+    if node.target in _SELECTIONS:
+        _refuse_a_0dim_selection(node)
     if (twin := _functional_twins().get(node.target)) is not None:  # pyrefly: ignore [bad-argument-type]
         # ``x.mul_(y)`` lowers as ``aten.mul``; the in-place result keeps the
-        # dtype of ``x`` where the functional op would promote.
+        # dtype of ``x`` where the functional op would promote.  The update
+        # reaches only the receiver's later uses, not other views of its
+        # storage: a backend that aliases a view to its source reads that
+        # the kernel updated a tensor here.  The dtype stays on the node: a
+        # node is prepared a second time where a backend rewrites it
+        # (Pallas's pre-broadcast), with the functional target then.
         node.target = twin
-        inplace_dtype = node.meta["val"].dtype
+        node.meta["lowered_from_inplace"] = True
+        node.meta[_IN_PLACE_DTYPE] = node.meta["val"].dtype
+    inplace_dtype: torch.dtype | None = node.meta.get(_IN_PLACE_DTYPE)
+
+    if node.target in (torch.ops.aten.pow.Tensor_Scalar, torch.ops.aten.pow.Scalar):
+        check_scalar_operand(node)
 
     backend_lowering = CompileEnvironment.current().backend.pre_inductor_lowering(node)
+    if backend_lowering is sort_lowering:
+        # A backend that takes a stable sort as a selection (``sort.stable``).
+        _refuse_a_0dim_selection(node)
     if backend_lowering is not None:
         node.meta["lowering"] = backend_lowering
+        return
+
+    if is_full_slice(node):
+        # A no-op view (``aten_lowering.is_full_slice``) passes its input through.
+        node.meta["lowering"] = alias_lowering
         return
 
     if node.target in aten_lowering_dispatch:
         if node.target in {
             torch.ops.aten.argmax.default,
             torch.ops.aten.argmin.default,
-        } and not _should_use_cute_argreduce_lowering(node):
+        } and not CompileEnvironment.current().backend.argreduce_uses_aten_lowering(
+            node
+        ):
             pass
         else:
             node.meta["lowering"] = aten_lowering_dispatch[node.target](node)
             return
 
-    if isinstance(
-        val := node.meta["val"], (torch.SymInt, torch.SymFloat, torch.SymBool)
+    if (
+        isinstance(node.target, torch._ops.OpOverload)
+        and not node.target._schema.returns
     ):
-        # SymBool's `_sympy_()` is a boolean rather than the Expr the field holds.
-        # pyrefly: ignore [bad-argument-type]
-        node.meta["lowering"] = SympyExprLowering(val._sympy_())
+        # Helion's Inductor path below needs result metadata and an output buffer.
+        raise CompileEnvironment.current().backend.unsupported(
+            f"{node.target} in device code"
+        )
+
+    if isinstance(
+        val := node.meta["val"],
+        (torch.SymInt, torch.SymFloat, torch.SymBool, int, float, bool),
+    ):
+        # A constant is a value computed from a reduction dim's extent
+        # (``resolve_reduction_sizes``).  ``sympify`` takes a Sym value's
+        # `_sympy_()`, for a SymBool a boolean rather than the Expr the field
+        # holds.
+        node.meta["lowering"] = SympyExprLowering(
+            # pyrefly: ignore [bad-argument-type]
+            sympy.sympify(val),
+            isinstance(val, torch.SymFloat) and settled_by_the_config(node),
+        )
         return
 
     # Track arguments to reuse names for duplicates
@@ -254,16 +697,20 @@ def prepare_node_lowering(
             arg_to_name[arg] = name
             input_names.append(name)
 
-        if isinstance(example, (torch.SymInt, torch.SymFloat, torch.SymBool)):
-            dtype = {
-                torch.SymInt: torch.int64,
-                torch.SymFloat: torch.float32,
-                torch.SymBool: torch.bool,
-            }[type(example)]
-            if (
-                isinstance(example, (torch.SymFloat, torch.SymInt))
-                and opmath_dtype is not None
-            ):
+        if isinstance(
+            example, (int, float, bool, torch.SymInt, torch.SymFloat, torch.SymBool)
+        ):
+            if isinstance(example, (bool, torch.SymBool)):
+                dtype = torch.bool
+            elif (rounding_dtype := float_rounding_dtype(node, arg)) is not None:
+                # A float's rounding among float tensors is a float to the
+                # operation.
+                dtype = rounding_dtype
+            elif isinstance(example, (int, torch.SymInt)):
+                dtype = torch.int64
+            else:
+                dtype = torch.float32
+            if dtype != torch.bool and opmath_dtype is not None:
                 # Typed as the op's dtype, promotion leaves it unrounded; the
                 # kernel value is float32 (see opmath_scalar_dtype).
                 dtype = opmath_dtype
@@ -279,6 +726,7 @@ def prepare_node_lowering(
                     ),
                 )
             )
+            host_scalars.append(result)
         else:
             assert isinstance(example, torch.Tensor), (
                 f"Expected Tensor, got {type(example)}: {node.target}"
@@ -298,17 +746,71 @@ def prepare_node_lowering(
     prior_buffers = len(graph_lowering.buffers)
     input_names: list[str] = []
     input_layouts: dict[str, tuple[list[sympy.Expr], list[sympy.Expr]]] = {}
+    lowering_context = CompileEnvironment.current().backend.inductor_lowering_context
+    # The 0-dim inputs that stand for scalar kernel arguments.
+    host_scalars: list[object] = []
+    in_fp32 = False
     with _patched_inductor_config():
         with node.meta["location"], graph_lowering.set_current_node(node):
+            # The operands are built in front of the backend's context, on
+            # the kernel's device; the scale eager reads is rounded on the
+            # CPU whatever the default device is (``host_number_read_in``).
+            arguments = cast(
+                "tuple[object, ...]",
+                # pyrefly: ignore [bad-argument-type]
+                map_arg((node.args, node.kwargs), convert_arg),
+            )
+            arguments = _with_the_scale_eager_reads(node, arguments)
+            arguments = _with_the_destination_of_a_copy(node, arguments)
+            if _has_no_lowering(node.target):
+                raise _eager_kernel_refusal(node.target)
             try:
-                result = graph_lowering.call_function(
+                with lowering_context(node):
                     # pyrefly: ignore [bad-argument-type]
-                    node.target,
-                    # pyrefly: ignore [bad-argument-type]
-                    *map_arg((node.args, node.kwargs), convert_arg),
-                )
+                    result = graph_lowering.call_function(node.target, *arguments)
+                # A compound operation of 16-bit floats is lowered again, on
+                # operands widened to fp32, and its fp32 result rounded once
+                # (``compound_sixteen_bit_dtype``).  A lowering that has
+                # realized a buffer (a reduction) is none, and the powers
+                # that eager's kernel computes by several steps in the
+                # tensor's dtype are excepted (``power_keeps_eagers_steps``):
+                # ``x ** 3`` is ``base * base * base`` there, which the
+                # lowering's two 16-bit products equal bit for bit, and
+                # ``x ** -2`` is ``1 / (base * base)``.  So is a floor
+                # division, whose lowering is eager's kernel step for step
+                # (``_floor_divide_float``): that kernel rounds to the dtype
+                # twice before its result, the floored quotient and the
+                # whole number above it.  A subtraction scaled by an int
+                # past 2**63 keeps Inductor's lowering as it stands.  A
+                # truncating division by a host scalar is compound with its
+                # one step (``_truncates_a_host_scalar_division``).
+                if (
+                    len(graph_lowering.buffers) == prior_buffers
+                    and not power_keeps_eagers_steps(node)
+                    and not _is_floor_division(node)
+                    and not _keeps_inductors_subtraction(node)
+                    and (
+                        dtype := compound_sixteen_bit_dtype(
+                            result,
+                            truncated=division_dtype(node)
+                            if _truncates_a_host_scalar_division(node)
+                            else None,
+                        )
+                    )
+                    is not None
+                ):
+                    operands = fp32_operands(arguments, dtype, host_scalars)
+                    with lowering_context(node):
+                        result = to_dtype(
+                            # pyrefly: ignore [bad-argument-type]
+                            graph_lowering.call_function(node.target, *operands),
+                            dtype,
+                        )
+                    in_fp32 = True
             # pyrefly: ignore [implicit-import]
             except torch._inductor.exc.LoweringException as e:
+                if _asked_for_the_eager_kernel(e):
+                    raise _eager_kernel_refusal(node.target) from e
                 # Wrap in Helion exception to get location automatically
                 raise InductorLoweringError(str(e)) from e
             if inplace_dtype is not None and result.get_dtype() != inplace_dtype:
@@ -348,6 +850,13 @@ def prepare_node_lowering(
             raise InductorLoweringError(
                 f"Lowering {node.target} returned buffer type {type(buffer)}, expected ComputedBuffer(Pointwise|Reduction): {buffer}"
             )
+        if (elsewhere := _write_elsewhere(buffer)) is not None:
+            where, instead = elsewhere
+            raise InductorLoweringError(
+                f"Lowering {node.target} writes its values {where}, which "
+                "Helion device loops do not support: element-wise ops are "
+                f"lowered position by position.  {instead}."
+            )
         if i == len(new_buffers) - 1:
             new_node = node
             if nodes:
@@ -373,13 +882,16 @@ def prepare_node_lowering(
         for inp_node in current_input_nodes:
             current_input_names.append(node_to_buf_name_mapping[inp_node])
 
-        used_input_names = strip_unused_inputs(
+        used_input_names, input_slots = strip_unused_inputs(
             new_node,
             buffer.get_read_names(),
             dict(zip(current_input_nodes, current_input_names, strict=True)),
         )
-        new_node.meta["lowering"] = lowering = lowering_cls(buffer, used_input_names)
+        new_node.meta["lowering"] = lowering = lowering_cls(
+            buffer, used_input_names, input_slots
+        )
         lowering.input_layouts = input_layouts
+        lowering.computes_in_fp32 = in_fp32
         new_node.meta["orig_node"] = node
         if isinstance(lowering, ReductionLowering):
             lowering.add_input_mask(new_node)
@@ -409,10 +921,12 @@ def strip_unused_inputs(
     node: torch.fx.Node,
     used_input_names: OrderedSet[str],
     input_names: dict[torch.fx.Node, str],
-) -> list[str]:
+) -> tuple[list[str], tuple[int, ...]]:
     """
-    Remove unused inputs from the node.  Inplace updates node.args and
-    node.kwargs to replace unused inputs with None.
+    Replace unused inputs with None, retaining repeated used operands.
+
+    The FX arguments also describe the operation to semantic matchers. Their
+    multiplicity must survive even though Inductor names each input only once.
 
     Args:
         node: Node to mutate args of
@@ -420,21 +934,52 @@ def strip_unused_inputs(
         input_names: Mapping of node inputs to their names.
 
     Returns:
-        list[str]: List of names that were used in the lowering.
+        Used names and a lowering slot for each occurrence. Slots preserve the
+        input-name association if CSE later merges distinct nodes.
     """
 
     def mask_unused_inputs(n: torch.fx.Node) -> torch.fx.Node | None:
-        if (name := input_names[n]) in used_input_names and name not in seen_names:
-            seen_names.setdefault(name)
+        if (name := input_names[n]) in used_input_names:
+            slot = seen_names.setdefault(name, len(seen_names))
+            input_slots.append(slot)
             return n
         return None
 
     assert len(input_names) == len(node._input_nodes)
-    seen_names: dict[str, None] = {}
+    seen_names: dict[str, int] = {}
+    input_slots: list[int] = []
     node.args = map_arg(node.args, mask_unused_inputs)
     node.kwargs = map_arg(node.kwargs, mask_unused_inputs)
     assert len(seen_names) == len(used_input_names)
-    return [*seen_names]
+    return [*seen_names], tuple(input_slots)
+
+
+# While the lowerings of a kernel's graphs are prepared: the placeholders of
+# the nested graphs with the nodes of the outer graphs that they stand for,
+# and the ``for`` loops and branches with the graphs of their bodies.
+_OUTER_NODES: contextvars.ContextVar[dict[torch.fx.Node, torch.fx.Node] | None] = (
+    contextvars.ContextVar("_OUTER_NODES", default=None)
+)
+_NESTED_GRAPHS: contextvars.ContextVar[
+    dict[torch.fx.Node, list[torch.fx.Graph]] | None
+] = contextvars.ContextVar("_NESTED_GRAPHS", default=None)
+
+
+@contextlib.contextmanager
+def outer_nodes_of_placeholders(
+    outer_nodes: dict[torch.fx.Node, torch.fx.Node],
+    nested_graphs: dict[torch.fx.Node, list[torch.fx.Graph]],
+) -> Iterator[None]:
+    """Inside the block ``create_extra_node`` knows the node of the outer
+    graph that each placeholder of a nested graph stands for, and the graphs
+    that each ``for`` loop and each branch of ``nested_graphs`` runs."""
+    outer = _OUTER_NODES.set(outer_nodes)
+    nested = _NESTED_GRAPHS.set(nested_graphs)
+    try:
+        yield
+    finally:
+        _NESTED_GRAPHS.reset(nested)
+        _OUTER_NODES.reset(outer)
 
 
 def create_extra_node(
@@ -444,7 +989,11 @@ def create_extra_node(
 ) -> torch.fx.Node:
     """When inductor lowerings produce multiple buffers,
     we add extra nodes to maintain a 1:1 mapping between fx nodes and buffers."""
+    from ..language._tracing_ops import _for_loop
+    from ..language._tracing_ops import _for_loop_step
+    from ..language._tracing_ops import _if
     from ..language._tracing_ops import _inductor_lowering_extra
+    from ..language._tracing_ops import _while_loop
 
     graph = original_node.graph
     with graph.inserting_before(original_node):
@@ -455,10 +1004,69 @@ def create_extra_node(
             {},
             name=f"{original_node.name}_extra",
         )
-    with proxy_tensor.disable_proxy_modes_tracing():
+    # The buffer's own sizes.  Padded to powers of two, as the sizes of a
+    # factory that the kernel calls are, a buffer of three elements had a
+    # value of four, and a ``_mask_to`` of it found no block of that size.
+    # Not where the sizes of the buffer, or of a value it is computed from,
+    # do not tell their dims apart (``sizes_tell_dims_apart``): an operand
+    # of such a value may stand at the wrong one of two dims of one size.
+    # A variance of it is stopped today by an accident of the padding: the
+    # sum of its mean keeps the reduced dim, R x 1, and the padded value of
+    # that buffer fails the broadcast check of the squared deviations
+    # against the value (a ``ShapeMismatch``) where R is no power of two.
+    # The padded value stays there, so that the kernel stops as it did.
+    # Every value below the buffer is asked, not its inputs alone: a
+    # reduction of such a value has lost the dim of the repeated size, and
+    # what is computed from it is as wrong as the value.  The walk crosses
+    # the graphs (``outer_nodes_of_placeholders``):
+    # - a value that a ``for`` loop or a branch assigns is computed in the
+    #   body: every value of the graphs that the loop or the branch runs is
+    #   asked, whichever of them the assigned one is computed from;
+    # - a value that a nested graph is handed is followed to the node of the
+    #   outer graph that it stands for.  A loop carries a value from one
+    #   iteration to the next, and that value's update is in the loop's own
+    #   body, so every value of the placeholder's graph is asked as well.
+    # A ``while`` loop is not entered, and a placeholder may have no known
+    # outer node: what the value is computed from is then not known either,
+    # and the padded value stays.
+    sizes = [*map(to_symint, buffer.get_size())]
+    shapes: list[Sequence[object]] = [sizes]
+    outer_nodes = _OUTER_NODES.get() or {}
+    nested_graphs = _NESTED_GRAPHS.get() or {}
+    followed = True
+    pending = [*input_nodes]
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        below = pending.pop()
+        if below in seen:
+            continue
+        seen.add(below)
+        if below.target in (_for_loop, _for_loop_step, _if):
+            if below in nested_graphs:
+                for graph in nested_graphs[below]:
+                    pending.extend(graph.nodes)
+            else:
+                followed = False
+        elif below.target is _while_loop:
+            followed = False
+        if isinstance(value := below.meta.get("val"), torch.Tensor):
+            shapes.append([*value.shape])
+            if below.op == "placeholder":
+                if below in outer_nodes:
+                    pending.append(outer_nodes[below])
+                    pending.extend(below.graph.nodes)
+                else:
+                    followed = False
+        pending.extend(below.all_input_nodes)
+    exact = (
+        exact_tensor_factories()
+        if followed and all(map(sizes_tell_dims_apart, shapes))
+        else contextlib.nullcontext()
+    )
+    with proxy_tensor.disable_proxy_modes_tracing(), exact:
         node.meta["val"] = torch.empty(
             # pyrefly: ignore [no-matching-overload]
-            [*map(to_symint, buffer.get_size())],
+            sizes,
             dtype=buffer.get_dtype(),
             device=buffer.get_device(),
         )
@@ -489,15 +1097,49 @@ def _unpack_symint(x: torch.SymInt | int) -> sympy.Expr:
 class InductorLowering(Lowering):
     buffer: ComputedBuffer
     input_names: list[str]
+    # Each occurrence retains its original lowering slot. Slots are numbered
+    # in first-seen order; CSE may merge them, but a repeated group cannot split.
+    input_slots: tuple[int, ...]
     # Size and stride of each node input the inner function loads, by name.
     input_layouts: dict[str, tuple[list[sympy.Expr], list[sympy.Expr]]] = (
         dataclasses.field(default_factory=dict)
     )
+    # A compound operation of 16-bit floats: the inner function widens its
+    # 16-bit operands to fp32, computes in fp32 and rounds its result to the
+    # node's dtype (``compound_sixteen_bit_dtype``).
+    computes_in_fp32: bool = False
+
+    def input_nodes(self, node: torch.fx.Node) -> list[torch.fx.Node]:
+        """Value inputs aligned with lowering names, excluding scheduler edges."""
+        if node.op != "call_function":
+            # Rolled graph-boundary values can inherit a producer's metadata;
+            # they do not call that producer or consume its operand slots.
+            return []
+        inputs = _value_input_occurrences(node)
+        if len(inputs) != len(self.input_slots):
+            raise exc.InternalError(
+                AssertionError(
+                    f"{node.name}: lowered value inputs changed "
+                    f"({len(self.input_slots)} occurrences expected, {len(inputs)} found)"
+                )
+            )
+        values: list[torch.fx.Node] = []
+        for source, slot in zip(inputs, self.input_slots, strict=True):
+            if slot == len(values):
+                values.append(source)
+            elif source is not values[slot]:
+                raise exc.InternalError(
+                    AssertionError(f"{node.name}: repeated lowered value input changed")
+                )
+        return values
 
     def input_asts(self, ctx: LoweringContext, node: torch.fx.Node) -> list[ast.AST]:
         def visit(n: torch.fx.Node) -> None:
             ast_val = cast("ast.AST", ctx.env[n])
             if isinstance(fake_val := n.meta["val"], torch.Tensor):
+                ast_val = backend.numeric_pointwise_operand(
+                    ast_val, fake_val.dtype, node.target, device_function
+                )
                 # Don't expand scalars (0-D tensors) - let Triton handle broadcasting naturally
                 # Expanding scalars with [None, None] creates incorrect broadcast shapes
                 # The expands_broadcast_dims() check lets FlyDSL skip the
@@ -515,13 +1157,29 @@ class InductorLowering(Lowering):
                             "{tensor}[" + ", ".join(expand) + "]",
                             tensor=ast_val,
                         )
-            elif isinstance(fake_val, torch.SymFloat):
+            elif (dtype := float_rounding_dtype(node, n)) is not None:
+                # ``math.floor(s)`` of a float scalar among float tensors:
+                # the float rounding, in the dtype the operator converts an
+                # integer to (float32 for the opmath of 16-bit tensors, as
+                # below).  The rounding of float32 scalars is a float32.
+                text = device_function.float_rounding_expr(fake_val)
+                assert text is not None
+                if opmath_dtype is not None:
+                    dtype = torch.float32
+                ast_val = backend.cast_ast(expr_from_string(text), dtype)
+            elif isinstance(fake_val, (torch.SymFloat, float)):
+                # Or a float a scalar node holds: a value computed from a
+                # reduction dim's extent (``resolve_reduction_sizes``).
                 ast_val = backend.scalar_float_operand_ast(
                     ast_val, fake_val, computes_in_float64=computes_in_float64
                 )
-            elif isinstance(fake_val, torch.SymInt) and opmath_dtype is not None:
+            elif (
+                isinstance(fake_val, (torch.SymInt, int))
+                and not isinstance(fake_val, bool)
+                and opmath_dtype is not None
+            ):
                 # An integer would take the 16-bit operand's type.
-                ast_val = backend.cast_ast(ast_val, torch.float32)
+                ast_val = backend.scalar_integer_operand_ast(ast_val)
             if (
                 isinstance(ast_val, ast.Name)
                 and ast_val.id in device_function._constexpr_args
@@ -552,21 +1210,17 @@ class InductorLowering(Lowering):
         )
         opmath_dtype = opmath_scalar_dtype(node)
         input_asts: list[ast.AST] = []
-        # _extra_deps should not be included in the inductor node inputs
-        map_arg((node.args, {**node.kwargs, "_extra_deps": None}), visit)
+        for source in self.input_nodes(node):
+            visit(source)
         assert len(input_asts) == len(self.input_names)
         return input_asts
 
-    @staticmethod
-    def input_fake_tensors(node: torch.fx.Node) -> list[torch.Tensor]:
-        def visit(n: torch.fx.Node) -> torch.fx.Node:
-            if isinstance(val := n.meta["val"], torch.Tensor):
-                result.append(val)
-            return n
-
-        result: list[torch.Tensor] = []
-        map_arg((node.args, node.kwargs), visit)
-        return result
+    def input_fake_tensors(self, node: torch.fx.Node) -> list[torch.Tensor]:
+        return [
+            val
+            for source in self.input_nodes(node)
+            if isinstance(val := source.meta["val"], torch.Tensor)
+        ]
 
     def codegen(self, ctx: LoweringContext, node: torch.fx.Node) -> object:
         raise NotImplementedError(
@@ -604,7 +1258,7 @@ def dummy_gm() -> torch.fx.GraphModule:
     return torch.fx.symbolic_trace(lambda: None)
 
 
-class FakeGraphLowering(GraphLowering):
+class FakeGraphLowering(HelionGraphLowering):
     def __init__(self) -> None:
         env = CompileEnvironment.current()
         super().__init__(dummy_gm(), shape_env=env.shape_env)
@@ -612,15 +1266,50 @@ class FakeGraphLowering(GraphLowering):
         self.current_device = env.device
 
 
+def size1_reduction_positions(
+    value_sizes: Sequence[int | torch.SymInt],
+    result_sizes: Sequence[int | torch.SymInt],
+) -> list[int] | None:
+    """The result dim each dim of a size-1 reduction's input meets, or
+    ``None`` when ``value_sizes`` are no such input's.
+
+    Inductor lowers a reduction whose reduced dims all have extent 1
+    element-wise (``Reduction.create``; ``PointwiseLowering`` then reshapes
+    the result, ``_reshape_for_size1_reduction``), which is how a pointwise
+    operand gets more dims than the result: ``x[tile][:, :, None].sum(-1)``
+    reads a ``[tile0, tile1, 1]`` input for a ``[tile0, tile1]`` result.  The
+    result drops the reduced dims and keeps the others in order, so the
+    input's dims wider than 1 meet the result's in order, where
+    right-aligning would pair ``tile1`` with ``tile0``.  A dim of extent 1,
+    reduced or kept, binds nothing and meets none (-1).  Dims wider than 1
+    that do not pair up, in order and with known-equal extents (a size-1
+    reduction keeps its kept dims' very sizes), make no such input.  The
+    backends' dim analyses place such an operand by it (CuTe's
+    ``operand_positions``, Metal's ``positional_rebind``).
+    """
+    env = CompileEnvironment.current()
+
+    def wide(sizes: Sequence[int | torch.SymInt]) -> list[int]:
+        return [dim for dim, size in enumerate(sizes) if not env.known_equal(size, 1)]
+
+    value_dims = wide(value_sizes)
+    result_dims = wide(result_sizes)
+    if len(value_dims) != len(result_dims) or not all(
+        env.known_equal(value_sizes[dim], result_sizes[position])
+        for dim, position in zip(value_dims, result_dims, strict=True)
+    ):
+        return None
+    positions = [-1] * len(value_sizes)
+    for dim, position in zip(value_dims, result_dims, strict=True):
+        positions[dim] = position
+    return positions
+
+
 class PointwiseLowering(InductorLowering):
     def codegen(self, ctx: LoweringContext, node: torch.fx.Node) -> object:
-        if (
-            node.target is torch.ops.aten.clone.default
-            and CompileEnvironment.current().backend_name == "cute"
-        ):
-            from .cute.cute_reshape import codegen_cute_virtual_clone
-
-            if (result := codegen_cute_virtual_clone(ctx, node)) is not None:
+        if node.target is torch.ops.aten.clone.default:
+            result = CompileEnvironment.current().backend.emit_virtual_clone(ctx, node)
+            if result is not None:
                 return result
         return self.codegen_from_input_asts(ctx, node, self.input_asts(ctx, node))
 
@@ -650,8 +1339,10 @@ class PointwiseLowering(InductorLowering):
         ):
             output_name = _unpack_opsvalue(self.buffer.data.inner_fn(indices))
             result = expr_from_string(output_name)
+        backend = CompileEnvironment.current().backend
         if (dtype := _rounded_result_dtype(node)) is not None:
-            result = CompileEnvironment.current().backend.cast_ast(result, dtype)
+            result = backend.cast_ast(result, dtype)
+        result = backend.pointwise_result_ast(node, result)
 
         return self._reshape_for_size1_reduction(ctx, node, result, input_asts)
 
@@ -989,14 +1680,14 @@ class ReductionLowering(InductorLowering):
         self,
         buffer: ComputedBuffer,
         input_names: list[str],
+        input_slots: tuple[int, ...],
     ) -> None:
-        super().__init__(buffer, input_names)
+        super().__init__(buffer, input_names, input_slots)
         reduction = self.buffer.data
         assert isinstance(reduction, Reduction)
         reduction_ranges = reduction.reduction_ranges
         if len(reduction_ranges) != 1:
-            # TODO(jansel): can this happen?
-            raise NotImplementedError("multiple reduction dimensions")
+            raise exc.MultipleReductionDims
         # In Inductor IR, reduction_ranges holds sizes, not loop vars.
         # Support both symbolic and constant sizes by allocating/looking up
         # a matching reduction dimension in the current environment.
@@ -1005,6 +1696,19 @@ class ReductionLowering(InductorLowering):
         env = CompileEnvironment.current()
         if isinstance(reduction_size, sympy.Symbol):
             block_index: int | None = env.get_block_id(reduction_size)
+            if block_index is None:
+                # A tile whose block size is a host value: the dim reads as
+                # that value's symbol (``CompileEnvironment.fixed_block_id``).
+                block_index = env.fixed_block_id(reduction_size)
+            if block_index is not None:
+                env.record_reduction_over(block_index)
+                # A registered extent is a config value, not a tile coordinate.
+                # Its reduction alias carries the full symbolic domain and can
+                # own lanes independently in a materialized consumer stage.
+                if env.registered_extent_owner(block_index) is not None:
+                    block_index = env.allocate_reduction_dimension(
+                        to_symint(reduction_size)
+                    ).block_id
         elif isinstance(reduction_size, (int, sympy.Integer)):
             # Allocate or find a reduction dimension matching this size.
             # Convert to a SymInt when needed.
@@ -1016,10 +1720,25 @@ class ReductionLowering(InductorLowering):
                 size_symint = to_symint(reduction_size)
                 block_index = env.allocate_reduction_dimension(size_symint).block_id
             else:
-                raise exc.ReductionOnNonTile(reduction_size)
+                block_index = None
         else:
             raise exc.ReductionOnNonTile(reduction_size)
-        assert block_index is not None
+        if block_index is None:
+            # A dim no block covers: a bare symbol that is not a block size
+            # (a runtime int), or one a config value sizes
+            # (``hl.zeros([tile, helion.next_power_of_2(foo)])``).
+            size: object = reduction_size
+            config_size = (
+                env.config_value_expression(reduction_size)
+                if isinstance(reduction_size, sympy.Expr)
+                else None
+            )
+            if isinstance(config_size, ConfigValueExpression):
+                size = (
+                    f"{config_size}, a size the config sets (size a tunable "
+                    "reduction dim with hl.register_block_size)"
+                )
+            raise exc.ReductionOnNonTile(size)
         self.block_index: int = block_index
 
     @property
@@ -1042,12 +1761,11 @@ class ReductionLowering(InductorLowering):
         mask_node_inputs(node, default)
 
     def codegen(self, ctx: LoweringContext, node: torch.fx.Node) -> object:
-        if CompileEnvironment.current().backend.name == "cute":
-            from .cute.completed_matmul_sum import completed_matmul_sum_input
-
-            completed = completed_matmul_sum_input(ctx, node)
-            if completed is not None:
-                return completed
+        completed = CompileEnvironment.current().backend.emit_completed_matmul_sum(
+            ctx, node
+        )
+        if completed is not None:
+            return completed
         reduction = self.buffer.data
         assert isinstance(reduction, Reduction)
         indices = [sympy.Symbol(f"i{n}") for n in range(len(reduction.ranges))]
@@ -1074,107 +1792,54 @@ class ReductionLowering(InductorLowering):
 
         if len(inputs) == 1:
             repr_input = inputs[0]
-        elif node.meta["orig_node"].target == torch.ops.aten.var_mean.correction:
-            assert len(inputs) == 2
-            # `inputs[0]` is the original input tensor to var_mean
-            repr_input = inputs[0]
         else:
             # TODO(jansel): combine multiple inputs into a single fake value
             raise NotImplementedError("reductions with >1 input")
 
         dims = self._get_reduction_dims(node.meta["orig_node"], repr_input)
         if len(dims) != 1:
-            # TODO(jansel): support multiple reduction dims
             raise exc.MultipleReductionDims
 
         env = CompileEnvironment.current()
 
-        def match_active_block_id(size: object) -> int | None:
-            candidates: set[int] = set()
-            block_id = env.resolve_block_id(size)
-            if block_id is not None:
-                block_id = env.resolve_codegen_block_id(
-                    block_id,
-                    state.codegen,
-                    node.graph,
-                )
-                if state.codegen.active_device_loops.get(block_id) or (
-                    state.codegen.device_function.tile_strategy.thread_axis_for_block_id(
-                        block_id
-                    )
-                    is not None
-                ):
-                    candidates.add(block_id)
-            for strategy in state.codegen.device_function.tile_strategy.strategies:
-                for candidate_block_id in strategy.block_ids:
-                    if (
-                        state.codegen.device_function.tile_strategy.thread_axis_for_block_id(
-                            candidate_block_id
-                        )
-                        is None
-                    ):
-                        continue
-                    candidate_size = env.block_sizes[candidate_block_id].size
-                    candidate_source = getattr(
-                        env.block_sizes[candidate_block_id].block_size_source,
-                        "value",
-                        None,
-                    )
-                    if (
-                        isinstance(size, torch.SymInt)
-                        and isinstance(candidate_source, torch.SymInt)
-                        and candidate_source._sympy_() == size._sympy_()
-                    ):
-                        candidates.add(candidate_block_id)
-                        continue
-                    if isinstance(size, (int, torch.SymInt)) and isinstance(
-                        candidate_size, (int, torch.SymInt)
-                    ):
-                        if env.known_equal(candidate_size, size):
-                            candidates.add(candidate_block_id)
-
-            seen: set[int] = set()
-            for loops in state.codegen.active_device_loops.values():
-                for loop_state in loops:
-                    key = id(loop_state)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    for candidate_block_id, info in loop_state.block_id_to_info.items():
-                        if isinstance(
-                            size, (int, torch.SymInt)
-                        ) and info.is_end_matching(size):
-                            candidates.add(candidate_block_id)
-            if len(candidates) == 1:
-                return next(iter(candidates))
-            return None
-
         active_block_id = (
-            match_active_block_id(repr_input.size(dims[0]))
-            if env.backend.name == "cute"
-            and not env.block_sizes[self.block_index].reduction
+            env.backend.reduction_active_block_id(state, node, repr_input.size(dims[0]))
+            if not env.block_sizes[self.block_index].reduction
             else None
         )
         if active_block_id is not None:
-            from .reduction_strategy import BlockReductionStrategy
-
-            strategy = BlockReductionStrategy(state, active_block_id)
+            strategy = env.backend.create_block_reduction_strategy(
+                state, active_block_id
+            )
         elif env.block_sizes[self.block_index].reduction:
             strategy = ctx.cg.device_function.tile_strategy.get_reduction_strategy(
                 self.block_index
             )
         else:
-            from .reduction_strategy import BlockReductionStrategy
-
-            strategy = BlockReductionStrategy(state, self.block_index)
+            strategy = env.backend.create_block_reduction_strategy(
+                state, self.block_index
+            )
 
         env.backend.validate_reduction_input(strategy.block_index, repr_input)
-        from .reduction_strategy import cute_mark_cross_block_vec_lanes
+        if (emitter := strategy.emitter) is not None:
+            emitter.mark_cross_block_vec_lanes(state)
+        from .reduction_strategy import PersistentReductionStrategy
 
-        cute_mark_cross_block_vec_lanes(state, strategy.block_index)
+        if isinstance(strategy, PersistentReductionStrategy):
+            output_name = self._mask_padded_range_lanes(
+                ctx,
+                node,
+                output_name,
+                reduction,
+                dims[0],
+                repr_input,
+                env.block_sizes[strategy.block_index].size,
+            )
         result_ast = strategy.codegen_reduction(
             state,
-            output_name,
+            env.backend.numeric_reduction_operand(
+                output_name, reduction.src_dtype, ctx.cg.device_function
+            ),
             reduction.reduction_type,
             dims[0],
             repr_input,
@@ -1208,13 +1873,62 @@ class ReductionLowering(InductorLowering):
         return None
 
     @staticmethod
+    def _mask_padded_range_lanes(
+        ctx: LoweringContext,
+        node: torch.fx.Node,
+        input_name: str,
+        reduction: Reduction,
+        dim: int,
+        fake_input: torch.Tensor,
+        block_size: object,
+    ) -> str:
+        """The reduction's input with the lanes of a padded ``hl.arange``
+        past its length set to the reduction's identity.
+
+        ``hl.load(x, [i, hl.arange(200)])`` has 256 lanes, and an op between
+        the load and the reduction makes the 56 past the range nonzero
+        (``row + 1.0``, an ``amax`` of a negative row): reduced, they would
+        count as elements, also in a mean that divides by 200.  A reduction
+        dim of the range's own length (a tile kernel's) masks them already, and
+        a backend that masks them itself leaves the input alone
+        (``Backend.mask_padded_range_lanes``).  ``codegen`` takes reductions
+        of one tensor input, whose fake value ``fake_input`` is.
+        """
+        from .inductor_lowering_extra import padded_range_lengths
+
+        (value,) = [
+            arg
+            for arg in node.all_input_nodes
+            if isinstance(arg.meta["val"], torch.Tensor)
+        ]
+        lengths = padded_range_lengths(value, fake_input.ndim)
+        if (length := lengths[dim]) is None or block_size == length:
+            return input_name
+        identity = Reduction.default_accumulator(
+            reduction.reduction_type, reduction.src_dtype
+        )
+        # A scalar, as ``add_input_mask`` asserts of every reduction.
+        assert isinstance(identity, (bool, int, float))
+        masked = CompileEnvironment.current().backend.mask_padded_range_lanes(
+            input_name, length, dim, fake_input.ndim, constant_repr(identity)
+        )
+        if masked is None:
+            return input_name
+        return ctx.cg.lift(expr_from_string(masked), prefix="padded_range_masked").id
+
+    @staticmethod
     def _get_reduction_dims(node: torch.fx.Node, fake_input: torch.Tensor) -> list[int]:
         if fake_input.ndim == 1:
             return [0]
 
         dims = node.kwargs.get("dim", node.kwargs.get("dims"))
         if dims is None:
-            schema = node.meta["original_aten"]._schema
+            # Decomposition may change the overload (e.g. any.default into
+            # amax.default). Positional arguments belong to the actual FX target,
+            # while original_aten describes the user operation for diagnostics.
+            target = node.target
+            assert isinstance(target, torch._ops.OpOverload)
+            schema = target._schema
             assert isinstance(schema, torch._C.FunctionSchema)
             for index, arg in enumerate(schema.arguments):
                 if arg.name in {"dim", "dims"}:
@@ -1255,13 +1969,11 @@ class APIFuncLowering(Lowering):
         proxy_args = [*map_arg(node.args, lambda arg: arg.meta["val"])]
 
         env = CompileEnvironment.current()
-        try:
-            codegen_fn = self.api_func._codegen[env.codegen_name]
-        except KeyError:
-            raise exc.BackendImplementationMissing(
-                env.backend_name,
-                f"codegen for API function {self.api_func.__qualname__}",
-            ) from None
+        codegen_fn = self.api_func._codegen.lookup(
+            env.codegen_name,
+            backend_name=env.backend_name,
+            what=f"codegen for API function {self.api_func.__qualname__}",
+        )
         from .generate_ast import GenerateAST
 
         if not isinstance(ctx.cg, GenerateAST):
@@ -1295,12 +2007,145 @@ class APIFuncLowering(Lowering):
         return None
 
 
+class _NoConfigScalar(Exception):
+    """A scalar that the config does not settle (``config_scalar_value``)."""
+
+
+# Python's operations on scalars as a device graph records them.  Each takes
+# Python numbers and returns what Python computes for it.  ``//`` of floats
+# is none of them: the graph has the floor of the quotient in its place
+# (PyTorch's ``SymFloat.__floordiv__``), one too high where the exact
+# quotient lies just below a whole number, as it was (KNOWN_GAPS.md,
+# host-scalar-float-floor-division).
+_SCALAR_OPERATIONS: frozenset[object] = frozenset(
+    {
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.neg,
+        operator.pos,
+        operator.abs,
+        operator.mod,
+        operator.pow,
+        math.floor,
+        math.ceil,
+        round,
+        torch.sym_float,
+    }
+)
+
+
+def config_scalar_value(
+    node: object, config: Config, graph_infos: Sequence[GraphInfo]
+) -> object:
+    """The value under ``config`` of ``node``, a scalar of device code that
+    the config settles: a number, a tunable that the device loop declares, a
+    copy of either (``_new_var``, an argument of a nested graph of
+    ``graph_infos``), or Python's arithmetic on such values.  It is computed
+    by that arithmetic on the config's numbers, operation by operation in
+    the order of the kernel's source, as the statements compute it outside a
+    kernel (but for ``//``: ``_SCALAR_OPERATIONS``).  None for any other
+    scalar, and where a statement raises for the config (a division by a
+    tunable that is zero).
+
+    The scalar's expression has the same symbols and another order: sympy
+    combines the constants of a sum, so ``(h + 0.1) + 0.2`` is ``h + 0.3`` to
+    it, a double beside the statement's for some ``h``.
+
+    Whether a loop carries a copied name is not asked here: the caller
+    knows that the scalar is a value of the config
+    (``settled_by_the_config``)."""
+    from ..language import _tracing_ops
+    from ..language.tunable_ops import _get_tunable
+    from .device_ir import NodeArgsGraphInfo
+
+    def value(node: object) -> object:
+        if node is None or isinstance(node, (int, float, bool)):
+            return node
+        if not isinstance(node, Node):
+            raise _NoConfigScalar
+        while node.op == "placeholder":
+            graph = node.graph
+            info = next((info for info in graph_infos if info.graph is graph), None)
+            if not isinstance(info, NodeArgsGraphInfo):
+                raise _NoConfigScalar
+            node = info.placeholder_to_outer_arg(node)
+        if node.op != "call_function" or node.kwargs:
+            raise _NoConfigScalar
+        if node.target is _get_tunable:
+            (name,) = node.args
+            assert isinstance(name, str)
+            return config[name]
+        if node.target is _tracing_ops._new_var:
+            (copied,) = node.args
+            return value(copied)
+        if node.target not in _SCALAR_OPERATIONS:
+            raise _NoConfigScalar
+        operation = cast("Callable[..., object]", node.target)
+        return operation(*map(value, node.args))
+
+    try:
+        return value(node)
+    except (_NoConfigScalar, ArithmeticError, ValueError, KeyError):
+        return None
+
+
+def _reads_by_name(user: Node) -> bool:
+    """Whether ``user`` reads its operand by the name of its variable: the
+    ``_phi`` behind a loop or a branch, which makes one name of the value
+    ahead of it and the one that it assigns, the output of a loop's or a
+    branch's graph, which that ``_phi`` reads, and a branch, which names
+    what its arms read.  A number has no name."""
+    from ..language import _tracing_ops
+
+    return user.op == "output" or user.target in (
+        _tracing_ops._phi,
+        _tracing_ops._if,
+    )
+
+
 @dataclasses.dataclass
 class SympyExprLowering(Lowering):
     expr: sympy.Expr
+    # Whether the node is a float that device code computes from the config
+    # alone (``settled_by_the_config``).
+    of_the_config: bool = False
 
     def codegen(self, ctx: LoweringContext, node: torch.fx.Node) -> object:
-        return expr_from_string(ctx.cg.device_function.user_sympy_expr(self.expr))
+        device_function = ctx.cg.device_function
+        if self.of_the_config:
+            # The number that the statements compute.  The expression's value
+            # can be a double beside it (``config_scalar_value``), and a power
+            # selects eager's kernel by the double.
+            value = config_scalar_value(
+                node, device_function.config, device_function.graph_infos()
+            )
+            if isinstance(value, float):
+                backend = CompileEnvironment.current().backend
+                literal = expr_from_string(backend.scalar_literal_expr(value))
+                if isinstance(literal, ast.Constant) and any(
+                    _reads_by_name(user) for user in node.users
+                ):
+                    # A statement that takes a variable.  The expression is
+                    # one where it names a copy (``q = t``, ``e = q + 0.25``):
+                    # the number gets that variable.  Where it is a number
+                    # too (``e = t + 0.25``) there is none, as there was.
+                    expression = device_function.user_sympy_expr(self.expr)
+                    if isinstance(expr_from_string(expression), ast.Constant):
+                        raise backend.unsupported(
+                            "a float that the device loop computes from "
+                            "tunables that it declares (`e = t + 0.25`) and that "
+                            "is zero or more, where a nested loop or a branch "
+                            "assigns the name again or a branch reads it: those "
+                            "statements take a variable, and the kernel's code "
+                            f"has the number ({value!r}) for `{node.name}`. "
+                            "Compute it from a copy of the tunable (`q = t`, "
+                            "then `e = q + 0.25`)"
+                        )
+                    return ctx.cg.lift(literal, prefix=node.name)
+                return literal
+        return expr_from_string(device_function.user_sympy_expr(self.expr))
 
     def get_masked_value(self, node: torch.fx.Node) -> float | bool | None:
         if isinstance(self.expr, sympy.Integer):
@@ -1323,6 +2168,13 @@ _MODE_DIVISION_TARGETS: frozenset[object] = frozenset(
 )
 
 
+def functional_target(node: torch.fx.Node) -> object:
+    """``node``'s target, or for an in-place aten op the functional overload
+    it lowers as (``_functional_twins``): ``x.div_(y)`` is ``aten.div.Tensor``
+    to a table keyed by target."""
+    return _functional_twins().get(node.target, node.target)  # pyrefly: ignore [no-matching-overload]
+
+
 def _is_plain_true_division(node: torch.fx.Node) -> bool:
     """Whether ``node`` is a true division whose quotient is the node's result.
 
@@ -1330,15 +2182,113 @@ def _is_plain_true_division(node: torch.fx.Node) -> bool:
     division and remainder lower their quotient into a rounding step inside the
     same node, so an approximate quotient would change the integer result.
     """
-    target = node.target
+    target = functional_target(node)
     if target in _PLAIN_TRUE_DIVISION_TARGETS:
         return True
     if target in _MODE_DIVISION_TARGETS:
-        rounding_mode = node.kwargs.get("rounding_mode")
-        if rounding_mode is None and len(node.args) > 2:
-            rounding_mode = node.args[2]
-        return rounding_mode is None
+        return _division_rounding_mode(node) is None
     return False
+
+
+def _division_rounding_mode(node: torch.fx.Node) -> object:
+    """The ``rounding_mode`` of ``node``, an ``aten.div`` with one."""
+    if len(node.args) > 2:
+        return node.args[2]
+    return node.kwargs.get("rounding_mode")
+
+
+def _is_floor_division(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is a floor division: ``//``, ``floor_divide`` and
+    ``div`` with ``rounding_mode="floor"`` all trace to that ``aten.div``."""
+    return (
+        functional_target(node) in _MODE_DIVISION_TARGETS
+        and _division_rounding_mode(node) == "floor"
+    )
+
+
+# Quotient dtypes the GPU backends divide in fp32 (16-bit operands widened).
+_FP32_DIVIDED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def libdevice_import(name: str, alternate: str) -> str:
+    """``name``, a libdevice function that the Triton backend imports by name
+    (``fast_expf``, ``fast_dividef``), as the device code calls it: imported
+    under ``alternate`` when the kernel's host or device function or an
+    ``hl.triton_kernel`` source (whose functions after the first keep their
+    names) takes the name, whose definition would otherwise replace the
+    import, and in a kernel with ``hl.inline_triton`` code, whose locals
+    could take it.  The alias is reserved against the inline Triton code's
+    names, as ``interpreter_hasattr`` reserves its helper."""
+    from .triton.inline_triton_ops import inline_module_names
+
+    fn = DeviceFunction.current()
+    names = inline_module_names(fn)
+    if (
+        name not in names
+        and not fn.codegen.device_function._has_raw_inline
+        and fn.module_helper_name(name, alternate) == name
+    ):
+        return name
+    alias = fn.reserve_module_helper_name(
+        alternate, f"{alternate}_", libdevice_import, source_names=names, libdevice=name
+    )
+    fn.codegen.ensure_module_statements(
+        f"from triton.language.extra.libdevice import {name} as {alias}",
+        generated_helpers=True,
+    )
+    return alias
+
+
+def rounds_its_quotient(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is a truncating or a floor division: ``div`` with a
+    rounding mode, which ``//`` and ``floor_divide`` decompose to.  One wrong
+    last bit in a quotient that is truncated is a whole unit in the result
+    (an approximate 33 / 33 truncates to 0), and eager's floor division
+    divides exactly (``inductor_lowering_extra._floor_divide_float``), so
+    its divisions are the correctly rounded one."""
+    return node.target in _MODE_DIVISION_TARGETS and not _is_plain_true_division(node)
+
+
+def _rounds_before_truncating(
+    node: torch.fx.Node, dtype: torch.dtype, device: torch.device
+) -> bool:
+    """Whether eager on ``device`` rounds the quotient of ``node``, a
+    truncating division computed in ``dtype``, to that dtype before it
+    truncates it.  Its tensor-by-tensor kernel divides in the dtype, so a
+    16-bit quotient of 2.9998 is 3 by then; with a host scalar for a divisor
+    it multiplies by the scalar's fp32 reciprocal and truncates that product.
+    XPU's fp16 kernel truncates the unrounded quotient (2144 / 65 is 32
+    there and 33 on CUDA); its bf16 kernel rounds first."""
+    if dtype == torch.float16 and device.type == "xpu":
+        return False
+    divisor = node.args[1]
+    return (
+        dtype in (torch.float16, torch.bfloat16)
+        and isinstance(divisor, torch.fx.Node)
+        and isinstance(divisor.meta["val"], torch.Tensor)
+    )
+
+
+def division_dtype(node: torch.fx.Node) -> torch.dtype | None:
+    """The dtype ``node`` divides in: its result dtype, or the wider one its
+    tensor operands promote to.  ``x.div_(y)`` with a float32 ``x`` and a
+    float64 ``y`` lowers as ``aten.div`` on operands Inductor has promoted to
+    float64, and only the result is cast back to the dtype of ``x``
+    (``prepare_node_lowering``).  None when the result is not a tensor."""
+    result = node.meta.get("val")
+    if not isinstance(result, torch.Tensor):
+        return None
+    operands = [
+        value
+        for source in _value_input_occurrences(node)
+        if isinstance(value := source.meta["val"], torch.Tensor)
+    ]
+    if not operands:
+        return result.dtype
+    _, promoted = elementwise_dtypes(
+        *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    return torch.promote_types(result.dtype, promoted)
 
 
 class GenerateASTFromInductor(DefaultHandler):
@@ -1349,12 +2299,16 @@ class GenerateASTFromInductor(DefaultHandler):
         load_check: Callable[[str, sympy.Expr], None] | None = None,
     ) -> None:
         super().__init__()
-        self.parent_handler: InductorOpOverrides = (
-            CompileEnvironment.current().backend.inductor_op_overrides()
-        )
+        backend = CompileEnvironment.current().backend
+        self.parent_handler: InductorOpOverrides = backend.inductor_op_overrides()
+        self.handler_overrides: HandlerOpOverrides = backend.handler_op_overrides()
         self.cg = cg
         self.input_name_lookup = input_name_lookup
         self.load_check = load_check
+        # The backends whose lowerings call module helpers they reserve
+        # against inline Triton code (``libdevice_import``, the fast_math
+        # exp's wrapper).
+        self._marks_helper_calls = backend.uses_triton_compiler
 
     def _cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         backend = CompileEnvironment.current().backend
@@ -1370,10 +2324,23 @@ class GenerateASTFromInductor(DefaultHandler):
     def _to_ast(self, x: object) -> ast.AST:
         if isinstance(x, ast.AST):
             return x
-        return expr_from_string(_unpack_opsvalue(x))
+        return self._parse_op(x)
+
+    def _parse_op(self, x: object) -> ast.AST:
+        """The AST of an expression the parent handler returned (or one of
+        its operands), which is written in the backend's device language."""
+        backend = CompileEnvironment.current().backend
+        return backend.parse_op_expression(_unpack_opsvalue(x))
 
     def _lift(self, expr: ast.AST) -> str:
-        return self.cg.lift(expr).id
+        if self._marks_helper_calls:
+            # The lowerings call the module helpers they reserve by name (the
+            # fast_math exp's wrapper, the libdevice aliases): mark the calls,
+            # so that a raw inline snippet's name renames them with the
+            # helpers.
+            marked = ast.Expr(cast("ast.expr", expr))
+            self.cg.device_function.mark_generated_module_statement(marked)
+        return self.cg.lift_pointwise(expr).id
 
     def _expected_tensor_dtype(self) -> torch.dtype | None:
         """Best-effort retrieval of the current FX node's tensor dtype."""
@@ -1415,14 +2382,9 @@ class GenerateASTFromInductor(DefaultHandler):
     def _default(
         self, name: str, args: tuple[object, ...], kwargs: dict[str, object]
     ) -> str:
-        result_str = _unpack_opsvalue(
-            getattr(self.parent_handler, name)(*args, **kwargs)
+        return self._lift(
+            self._parse_op(getattr(self.parent_handler, name)(*args, **kwargs))
         )
-        # C++ namespace syntax (::) is not valid Python.  Replace with dot
-        # notation so expr_from_string can parse it as attribute access.
-        if CompileEnvironment.current().backend_name == "metal" and "::" in result_str:
-            result_str = result_str.replace("::", ".")
-        return self._lift(expr_from_string(result_str))
 
     def to_dtype(
         self,
@@ -1437,16 +2399,9 @@ class GenerateASTFromInductor(DefaultHandler):
         device context during compute-type selection, and to guarantee a visible
         cast in generated code that matches PyTorch's dtype semantics.
         """
-        if (
-            CompileEnvironment.current().backend.name == "cute"
-            and src_dtype is torch.float8_e4m3fn
-            and dtype is torch.float32
-        ):
-            cast_expr = expr_from_string(
-                "_cute_fp8e4m3fn_to_float32({x})",
-                x=self._to_ast(x),
-            )
-            return self._lift(cast_expr)
+        override = self.handler_overrides.to_dtype(self, x, dtype, src_dtype)
+        if override is not None:
+            return override
         cast_expr = self._create_cast_expr(x, dtype)
         return self._lift(cast_expr)
 
@@ -1458,71 +2413,139 @@ class GenerateASTFromInductor(DefaultHandler):
         inner_name = self._lift(self._create_cast_expr(x, torch.float32))
 
         env = CompileEnvironment.current()
-        if env.settings.fast_math and env.backend.name == "triton":
+        if env.settings.fast_math and env.backend.uses_triton_compiler:
             # libdevice's fast_dividef / fast_expf exist on the Triton backend
             # only; TileIR shares the Triton codegen and keeps the exact form.
+            # The exponent is of -|x| so it never overflows (``fast_expf`` of a
+            # large argument gave inf, and 1 / inf NaN on XPU): for x >= 0
+            # sigmoid is 1 / (1 + e), for x < 0 it is e / (1 + e) = e * r.
+            fast_expf = libdevice_import("fast_expf", "_helion_libdevice_fast_expf")
+            fast_dividef = libdevice_import(
+                "fast_dividef", "_helion_libdevice_fast_dividef"
+            )
+            exponential = self._lift(
+                expr_from_string(f"{fast_expf}(-tl.abs({inner_name}))")
+            )
+            reciprocal = self._lift(
+                expr_from_string(f"{fast_dividef}(1.0, 1.0 + {exponential})")
+            )
             result = expr_from_string(
-                f"fast_dividef(1.0, 1.0 + fast_expf(-{inner_name}))"
+                f"tl.where({inner_name} >= 0, {reciprocal}, {exponential} * {reciprocal})"
             )
         else:
-            result = expr_from_string(
-                _unpack_opsvalue(self.parent_handler.sigmoid(inner_name))
-            )
+            result = self._parse_op(self.parent_handler.sigmoid(inner_name))
 
         expected_dtype = self._expected_tensor_dtype()
         if expected_dtype is not None and expected_dtype != torch.float32:
             result = self._maybe_cast_to_expected_dtype(result)
         return self._lift(result)
 
+    def _division_dtype(self) -> torch.dtype | None:
+        """The dtype the current FX node divides in (``division_dtype``)."""
+        node = V.current_node
+        return None if node is None else division_dtype(node)
+
+    def _div_rn(self, a: object, b: object, dtype: torch.dtype | None) -> str | None:
+        """The correctly rounded fp32 quotient of a division computed in
+        ``dtype`` when that is done in fp32 (32-bit and 16-bit floats) and the
+        backend's ``/`` is not correctly rounded
+        (``HandlerOpOverrides.div_rn``), else None."""
+        if dtype not in _FP32_DIVIDED_DTYPES:
+            return None
+        return self.handler_overrides.div_rn(self, a, b)
+
+    def div_rn(self, a: object, b: object) -> str:  # type: ignore[override]
+        """The round-to-nearest quotient a lowering asks for (floor division,
+        ``addcdiv``).
+
+        Inductor's Triton ``div_rn`` picks ``tl.div_rn`` by the dtype its
+        operands carry, and the names this handler passes carry none, so it
+        fell back to ``/``: floor division then floored the approximate
+        quotient (``div.full`` gives 33 / 33 just below 1, so ``33 // 33``
+        was 0).
+
+        ``addcdiv`` asks so that its quotient rounds as eager's, not because
+        an integer comes out of it: under ``fast_math`` it keeps ``/``.
+        """
+        node = V.current_node
+        if (
+            CompileEnvironment.current().settings.fast_math
+            and node is not None
+            and not rounds_its_quotient(node)
+        ):
+            return self._default("div_rn", (a, b), {})
+        exact = self._div_rn(a, b, self._division_dtype())
+        return self._default("div_rn", (a, b), {}) if exact is None else exact
+
+    def mul_rn(self, a: object, b: object) -> str:  # type: ignore[override]
+        """The product a lowering rounds before it uses it: the backend's
+        (``HandlerOpOverrides.mul_rn``), else Inductor's."""
+        rounded = self.handler_overrides.mul_rn(self, a, b)
+        return self._default("mul_rn", (a, b), {}) if rounded is None else rounded
+
     def truediv(self, a: object, b: object) -> str:  # type: ignore[override]
         """Divide; under ``fast_math`` the Triton backend takes the approximate divide.
 
-        Triton's ``/`` on fp32 is ``div.full.f32`` (2 ulp over the full range).
-        ``fast_dividef`` is ``div.approx.ftz.f32``: cheaper at the same 2 ulp,
-        but a subnormal divisor gives +-inf, a subnormal quotient flushes to
-        zero and a divisor above 2**126 gives 0, so it is only emitted when the
-        ``fast_math`` setting opts the kernel into approximations -- the same
-        contract the CuTe backend follows (IEEE divide by default, approximate
-        reciprocal multiply under the setting).  It is emitted only for the
-        plain true divisions (``aten.div`` without a rounding mode); a quotient
-        that feeds ``trunc``/``floor`` in the same node must be exact, so the
-        rounding-mode divisions, ``floor_divide`` and ``remainder`` keep the
-        default.  Like Triton's ``/``, the result stays fp32 (half-precision
-        and integer operands are promoted to fp32 first); the consumer casts.
-        TileIR shares the Triton codegen but has no libdevice ``fast_dividef``,
-        so it keeps the exact divide under the setting.
+        Triton's ``/`` on fp32 is ``div.full.f32`` (2 ulp over the full range,
+        a reciprocal and a multiply), and so is the CuTe backend's
+        (``HelionCuteDSLOpOverrides.truediv``).  ``fast_dividef`` is
+        ``div.approx.ftz.f32``: cheaper at the same 2 ulp, but a subnormal
+        divisor gives +-inf, a subnormal quotient flushes to zero and a
+        divisor above 2**126 gives 0, so it is only emitted when the
+        ``fast_math`` setting opts the kernel into approximations.  Like
+        Triton's ``/``, the result stays fp32 (half-precision and integer
+        operands are promoted to fp32 first); the consumer casts.  TileIR
+        shares the Triton codegen but has no libdevice ``fast_dividef``, so
+        it keeps ``/`` under the setting.
+
+        A quotient its node truncates (``div`` with ``rounding_mode="trunc"``;
+        the floor mode's comes through ``div_rn``) is the correctly rounded
+        one where the backend has it (``HandlerOpOverrides.div_rn``),
+        with or without ``fast_math``: one wrong last bit there is a whole
+        unit in the result.  Inductor's lowering truncates ``/``, which gave
+        ``torch.div(33., 33., rounding_mode="trunc")`` as 0.  That quotient
+        is then rounded to a 16-bit dtype where eager's is
+        (``_rounds_before_truncating``) and widened again, for a backend's
+        ``trunc`` that takes no 16-bit value.  The quotient by a scalar
+        kernel argument is this correctly rounded one as well, where eager
+        multiplies by the scalar's reciprocal (41 * RN(1 / 41) truncates to
+        0): for 16-bit tensors on a CUDA device it is computed from the
+        scalar as a float32 and rounded once it is truncated
+        (``_truncates_a_host_scalar_division``).
         """
         env = CompileEnvironment.current()
-        if env.backend.name != "triton" or not env.settings.fast_math:
-            return self._default("truediv", (a, b), {})
         node = V.current_node
+        if node is not None and rounds_its_quotient(node):
+            dtype = division_dtype(node)
+            exact = self._div_rn(a, b, dtype)
+            if exact is None:
+                return self._default("truediv", (a, b), {})
+            if dtype is not None and _rounds_before_truncating(node, dtype, env.device):
+                rounded = self._cast_ast(self._to_ast(exact), dtype)
+                return self._lift(self._cast_ast(rounded, torch.float32))
+            return exact
+        if not env.backend.uses_triton_compiler or not env.settings.fast_math:
+            return self._default("truediv", (a, b), {})
         if node is None or not _is_plain_true_division(node):
             return self._default("truediv", (a, b), {})
-        if self._expected_tensor_dtype() not in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        ):
+        if self._division_dtype() not in _FP32_DIVIDED_DTYPES:
             return self._default("truediv", (a, b), {})
+        fast_dividef = libdevice_import(
+            "fast_dividef", "_helion_libdevice_fast_dividef"
+        )
         return self._lift(
             expr_from_string(
-                "fast_dividef({a}, {b})",
+                f"{fast_dividef}({{a}}, {{b}})",
                 a=self._create_cast_expr(a, torch.float32),
                 b=self._create_cast_expr(b, torch.float32),
             )
         )
 
     def rsqrt(self, x: object) -> str:  # type: ignore[override]
+        override = self.handler_overrides.rsqrt(self, x)
+        if override is not None:
+            return override
         backend_name = CompileEnvironment.current().backend_name
-        if backend_name == "cute":
-            suffix = (
-                ", fastmath=True"
-                if CompileEnvironment.current().settings.fast_math
-                else ""
-            )
-            return self._lift(
-                expr_from_string(f"cute.math.rsqrt({{x}}{suffix})", x=self._to_ast(x))
-            )
         if backend_name == "pallas":
             return self._lift(expr_from_string("lax.rsqrt({x})", x=self._to_ast(x)))
         try:
@@ -1532,25 +2555,127 @@ class GenerateASTFromInductor(DefaultHandler):
             # Fall back to reciprocal(sqrt(x)) so lowering remains backend-agnostic.
             return self.reciprocal(self.sqrt(x))
 
+    def _integer_binary(self, name: str, x: object, y: object) -> str:
+        override = self.handler_overrides.integer_binary(self, name, x, y)
+        if override is not None:
+            return override
+        return self._default(name, (x, y), {})
+
     def _integer_shift(self, name: str, x: object, y: object) -> str:
-        dtype = self._expected_tensor_dtype()
-        if (
-            dtype is None
-            or CompileEnvironment.current().backend_name != "cute"
-            or dtype
-            not in (
-                torch.int8,
-                torch.uint8,
-                torch.int16,
-                torch.uint16,
+        """``x << y`` or ``x >> y`` of a shift node.
+
+        Eager converts the count to the dtype that it shifts in, which wraps
+        a literal, and shifts every bit out when the converted count is
+        negative or at least the width of that dtype: the result is zero,
+        and the sign of each element for the right shift of a signed dtype.
+        The backends' shift by such a count is undefined.  LLVM folds it
+        into an arbitrary value wherever it can evaluate the count (a
+        literal, a constant tensor such as ``torch.full_like(x, 9)``, a
+        block size), and at run time PTX's shift takes the low 32 bits of a
+        64-bit count.
+
+        - A literal count that is out of range states the result without
+          shifting by it, and one in range is shifted by as it is.
+        - Any other count (a tensor, a host scalar, a block size) is tested
+          in the generated code as eager's kernels test it: not negative
+          and below the width.  The test selects zero in place of a left
+          shift or of the right shift of an unsigned dtype, and the last
+          bit as the count of the right shift of a signed dtype.  A count
+          that its own ops keep in range (``x << (y & 7)``,
+          ``_integer_bounds``) is not tested.
+
+        A shift that the lowering of another op emits is left as it is.
+        """
+        node = V.current_node
+        if node is None or not _is_shift_node(node):
+            return self._shift(name, x, y, self._expected_tensor_dtype())
+        # The dtype that the lowering has promoted the operands to, in
+        # which eager shifts too.  The node's own dtype is narrower for an
+        # in-place shift by a count of a wider dtype.
+        dtype = _shift_dtype(node)
+        if dtype is None or dtype.is_floating_point or dtype == torch.bool:
+            return self._shift(name, x, y, dtype)
+        count = node.args[1]
+        bits = torch.iinfo(dtype).bits
+        keeps_sign = name == "bitwise_right_shift" and dtype.is_signed
+        if isinstance(count, int):
+            # A negative converted count is at least 2 ** (bits - 1) unsigned.
+            if count & ((1 << bits) - 1) < bits:
+                return self._shift(name, x, y, dtype)
+            if keeps_sign:
+                last_bit = self._default("constant", (bits - 1, dtype), {})
+                return self._shift(name, x, last_bit, dtype)
+            zero = self._default("constant", (0, dtype), {})
+            return self._default("bitwise_and", (x, zero), {})
+        bounds = _integer_bounds(count)
+        if bounds is not None and bounds[0] >= 0 and bounds[1] < bits:
+            # A count that its own ops keep in range, such as ``y & 7``.
+            return self._shift(name, x, y, dtype)
+        # Eager's test of the count, in the count's own type: not negative
+        # (no unsigned count is; a backend that holds one in a signed type
+        # reads the upper half of its range as negative) and below the width.
+        zero = self._select_arm(0, dtype)
+        width = self._default("constant", (bits, dtype), {})
+        in_range = self._default(
+            "bitwise_and",
+            (
+                self._default("ge", (y, zero), {}),
+                self._default("lt", (y, width), {}),
+            ),
+            {},
+        )
+        if keeps_sign:
+            last_bit = self._select_arm(bits - 1, dtype)
+            taken = self._default(
+                "where", (in_range, self._select_arm(y, dtype), last_bit), {}
             )
-        ):
-            return self._default(name, (x, y), {})
-        # CuTe promotes a narrow integer combined with a Python shift count
-        # to Int32. Torch truncates each tensor operation to its result dtype,
-        # before any subsequent shift or conversion.
-        result = _unpack_opsvalue(getattr(self.parent_handler, name)(x, y))
-        return self._lift(self._create_cast_expr(expr_from_string(result), dtype))
+            return self._shift(name, x, taken, dtype)
+        shifted = self._shift(name, x, y, dtype, selected=True)
+        joined = self.handler_overrides.join_arm(self, zero, shifted, dtype)
+        return self._default(
+            "where", (in_range, shifted, zero if joined is None else joined), {}
+        )
+
+    def _select_arm(self, value: object, dtype: torch.dtype) -> object:
+        """``value``, an integer literal or an operand, as an arm of a
+        select whose other arm has ``dtype``."""
+        override = self.handler_overrides.select_arm(self, value, dtype)
+        if override is not None:
+            return override
+        if isinstance(value, int):
+            return self._default("constant", (value, dtype), {})
+        return value
+
+    def _shift(
+        self,
+        name: str,
+        x: object,
+        y: object,
+        dtype: torch.dtype | None,
+        *,
+        selected: bool = False,
+    ) -> str:
+        """The backend's shift of ``x`` by ``y``, computed in ``dtype``.
+        ``selected``: the result is used where ``y`` is in range only,
+        behind a select on it."""
+        override = self.handler_overrides.integer_shift(
+            self, name, x, y, dtype, selected=selected
+        )
+        if override is not None:
+            return override
+        return self._default(name, (x, y), {})
+
+    def floordiv(self, x0: object, x1: object) -> str:
+        return self._integer_binary("floordiv", x0, x1)
+
+    def truncdiv(self, x0: object, x1: object) -> str:
+        return self._integer_binary("truncdiv", x0, x1)
+
+    def mod(self, x0: object, x1: object) -> str:
+        return self._integer_binary("mod", x0, x1)
+
+    def remainder(self, x0: object, x1: object) -> str:
+        return self._integer_binary("remainder", x0, x1)
 
     def bitwise_left_shift(self, x0: object, x1: object) -> str:
         return self._integer_shift("bitwise_left_shift", x0, x1)
@@ -1559,72 +2684,143 @@ class GenerateASTFromInductor(DefaultHandler):
         return self._integer_shift("bitwise_right_shift", x0, x1)
 
     def neg(self, x: object) -> str:  # type: ignore[override]
-        if CompileEnvironment.current().backend_name != "cute":
-            return self._default("neg", (x,), {})
-        return self._lift(expr_from_string("-({x})", x=self._to_ast(x)))
+        override = self.handler_overrides.neg(self, x)
+        if override is not None:
+            return override
+        return self._default("neg", (x,), {})
 
     def abs(self, x: object) -> str:  # type: ignore[override]
-        if CompileEnvironment.current().backend_name != "cute":
-            return self._default("abs", (x,), {})
-        dtype = self._expected_tensor_dtype()
-        if dtype is not None and not dtype.is_signed:
-            # The DSL's abs reads an unsigned value as signed.
-            return _unpack_opsvalue(x)
-        return self._lift(expr_from_string("abs({x})", x=self._to_ast(x)))
+        override = self.handler_overrides.abs(self, x)
+        if override is not None:
+            return override
+        return self._default("abs", (x,), {})
+
+    def isnan(self, x: object) -> str:  # type: ignore[override]
+        return self._float_test("isnan", x)
+
+    def isinf(self, x: object) -> str:  # type: ignore[override]
+        return self._float_test("isinf", x)
+
+    def signbit(self, x: object) -> str:  # type: ignore[override]
+        return self._float_test("signbit", x)
+
+    def eq(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("eq", a, b)
+
+    def ne(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("ne", a, b)
+
+    def lt(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("lt", a, b)
+
+    def le(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("le", a, b)
+
+    def gt(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("gt", a, b)
+
+    def ge(self, a: object, b: object) -> str:  # type: ignore[override]
+        return self._compare("ge", a, b)
+
+    def _compare(self, name: str, a: object, b: object) -> str:
+        dtypes = self.compared_dtypes(name)
+        override = self.handler_overrides.compare(self, name, a, b, dtypes)
+        if override is not None:
+            return override
+        return self._default(name, (a, b), {})
+
+    @staticmethod
+    def compared_dtypes(name: str) -> frozenset[torch.dtype]:
+        """The dtypes of the tensors that the node being lowered compares,
+        when that node is the compare ``name`` itself (``torch.eq``, ``ne``,
+        ``lt``, ``le``, ``gt``, ``ge`` of two tensors or of a tensor and a
+        number): the values it compares are then elements of those tensors,
+        and a number in their dtype.  Empty when the node being lowered is
+        another operation, whose lowering compares values of its own."""
+        node = V.current_node
+        packet = getattr(torch.ops.aten, name)
+        if not isinstance(node, torch.fx.Node) or node.target not in (
+            packet.Tensor,
+            packet.Scalar,
+        ):
+            return frozenset()
+        values = (
+            operand.meta.get("val")
+            for operand in node.args
+            if isinstance(operand, torch.fx.Node)
+        )
+        return frozenset(
+            value.dtype for value in values if isinstance(value, torch.Tensor)
+        )
+
+    def _float_test(self, name: str, x: object) -> str:
+        dtype = self.tested_dtype(name)
+        override = self.handler_overrides.float_test(self, name, x, dtype)
+        if override is not None:
+            return override
+        return self._default(name, (x,), {})
+
+    @staticmethod
+    def tested_dtype(name: str) -> torch.dtype | None:
+        """The dtype of the tensor that the node being lowered tests, when
+        that node is ``torch.<name>`` itself (``isnan``, ``isinf``,
+        ``signbit``): the value it tests is then an element of that tensor.
+
+        None when the node being lowered is another operation, whose
+        lowering asks for the test of a value of its own:
+        ``torch.remainder`` for the signs of a remainder and a divisor that
+        it holds in fp32, floor division for its operands.  The dtypes of
+        such a node's tensors do not say what the tested value is.  None
+        also when what the node tests is no tensor."""
+        node = V.current_node
+        target = getattr(torch.ops.aten, name).default
+        if not isinstance(node, torch.fx.Node) or node.target is not target:
+            return None
+        operand = node.args[0]
+        value = operand.meta.get("val") if isinstance(operand, torch.fx.Node) else None
+        return value.dtype if isinstance(value, torch.Tensor) else None
 
     def maximum(self, a: object, b: object) -> str:  # type: ignore[override]
-        if CompileEnvironment.current().backend_name != "cute":
-            return self._default("maximum", (a, b), {})
-        dtype = self._expected_tensor_dtype()
-        if dtype is not None:
-            a = self._create_cast_expr(a, dtype)
-            b = self._create_cast_expr(b, dtype)
-        return self._lift(
-            expr_from_string(
-                "cute.math.max({a}, {b}, propagate_nan=True)",
-                a=self._to_ast(a),
-                b=self._to_ast(b),
-            )
-        )
+        override = self.handler_overrides.maximum(self, a, b)
+        if override is not None:
+            return override
+        return self._default("maximum", (a, b), {})
 
     def minimum(self, a: object, b: object) -> str:  # type: ignore[override]
-        if CompileEnvironment.current().backend_name != "cute":
-            return self._default("minimum", (a, b), {})
-        dtype = self._expected_tensor_dtype()
-        if dtype is not None:
-            a = self._create_cast_expr(a, dtype)
-            b = self._create_cast_expr(b, dtype)
-        return self._lift(
-            expr_from_string(
-                "cute.math.min({a}, {b}, propagate_nan=True)",
-                a=self._to_ast(a),
-                b=self._to_ast(b),
-            )
-        )
+        override = self.handler_overrides.minimum(self, a, b)
+        if override is not None:
+            return override
+        return self._default("minimum", (a, b), {})
+
+    def pow(self, a: object, b: object) -> str:  # type: ignore[override]
+        override = self.handler_overrides.pow(self, a, b)
+        if override is not None:
+            return override
+        return self._default("pow", (a, b), {})
 
     def mul(self, a: object, b: object) -> str:  # type: ignore[override]
-        # Triton promotes scalar*tensor results to float32, deviating from
-        # PyTorch semantics (e.g. x_bf16 * 0.1).  Emit an explicit cast back.
-        if CompileEnvironment.current().backend.name != "triton":
+        # Retain the legacy dtype correction for non-opmath Triton products.
+        # Opmath products round once at the FX node boundary instead, including
+        # fused inner math such as the scalar multiplication in add(alpha=...).
+        if not CompileEnvironment.current().backend.uses_triton_compiler:
             return self._default("mul", (a, b), {})
 
-        def has_scalar_operand() -> bool:
-            current_node = V.current_node
-            if current_node is None:
-                return False
-            return any(isinstance(arg, (int, float, bool)) for arg in current_node.args)
+        result_expr = self._parse_op(self.parent_handler.mul(a, b))
 
-        result_str = _unpack_opsvalue(self.parent_handler.mul(a, b))
-        result_expr = expr_from_string(result_str)
-
-        # Only cast if we have a scalar operand and expected dtype is not float32.
-        # This is to handle cases like `x_bf16 * 0.1` where Triton would promote the result to float32,
-        # deviating from PyTorch semantics.
         expected_dtype = self._expected_tensor_dtype()
+        current_node = V.current_node
+        # Keep the legacy args-only scope; kwargs must not newly enable this
+        # inner-operation cast for unrelated FX operators.
         if (
-            has_scalar_operand()
+            current_node is not None
+            and any(isinstance(arg, (int, float, bool)) for arg in current_node.args)
             and expected_dtype is not None
             and expected_dtype != torch.float32
+            and _rounded_result_dtype(current_node) != expected_dtype
+            # Eager's floor division by a host scalar keeps its quotient, a
+            # product with the scalar's reciprocal, in float32.
+            and not _is_floor_division(current_node)
+            and not computes_in_fp32(current_node)
         ):
             result_expr = self._maybe_cast_to_expected_dtype(result_expr)
 
@@ -1650,6 +2846,113 @@ class GenerateASTFromInductor(DefaultHandler):
             return name
 
         return self._lift(self._cast_scalar_ast(expr_from_string(name), dtype))
+
+
+_SHIFT_PACKETS = frozenset(
+    {
+        torch.ops.aten.bitwise_left_shift,
+        torch.ops.aten.bitwise_right_shift,
+        torch.ops.aten.__lshift__,
+        torch.ops.aten.__rshift__,
+    }
+)
+
+
+# The ops whose result holds the elements of their first argument.
+_SAME_ELEMENTS = frozenset(
+    {
+        subscript,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.permute.default,
+        torch.ops.aten.alias.default,
+        torch.ops.aten.clone.default,
+    }
+)
+
+
+def _is_shift_node(node: Node) -> bool:
+    """Whether ``node`` is a shift of ``args[0]`` by the count ``args[1]``
+    (the in-place forms reach the device graph as these)."""
+    target = node.target
+    return isinstance(target, OpOverload) and target.overloadpacket in _SHIFT_PACKETS
+
+
+def _shift_dtype(node: Node) -> torch.dtype | None:
+    """The dtype that the shift ``node`` is computed in: its result dtype,
+    or the wider one that its tensor operands promote to.  An in-place
+    shift by a count of a wider dtype is computed in the count's dtype, on
+    operands that Inductor has promoted, and only its result is converted
+    to the dtype of the value.  A 0-dim operand does not widen a
+    dimensioned one, in eager as in the lowering.  None when the result is
+    not a tensor."""
+    result = node.meta.get("val")
+    if not isinstance(result, torch.Tensor):
+        return None
+    operands = [
+        value
+        for arg in node.args[:2]
+        if isinstance(arg, Node)
+        and isinstance(value := arg.meta.get("val"), torch.Tensor)
+    ]
+    if not operands:
+        return result.dtype
+    _, promoted = elementwise_dtypes(
+        *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    return torch.promote_types(result.dtype, promoted)
+
+
+def _integer_bounds(value: object) -> tuple[int, int] | None:
+    """Bounds that the ops of the integer FX value ``value`` give its
+    elements, else None: a literal; a remainder by, or a mask with, a
+    positive literal; such a value times or plus a literal; a view or a
+    copy of one.  A literal that the op's dtype does not hold, or a result
+    that could wrap in it, has no bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, Node)):
+        return None
+    if isinstance(value, int):
+        return value, value
+    traced = value.meta.get("val")
+    if (
+        value.op != "call_function"
+        or not isinstance(traced, torch.Tensor)
+        or traced.dtype.is_floating_point
+        or traced.dtype.is_complex
+        or traced.dtype == torch.bool
+        or value.kwargs
+    ):
+        return None
+    info = torch.iinfo(traced.dtype)
+    target, args = value.target, value.args
+    if target in _SAME_ELEMENTS or is_full_slice(value):
+        # A full slice is the no-op view that ``x[None, :]`` traces to in a
+        # helper function, where the kernel's body has a ``subscript``.
+        return _integer_bounds(args[0])
+    if len(args) != 2 or isinstance(args[1], bool) or not isinstance(args[1], int):
+        return None
+    literal = args[1]
+    if not 0 <= literal <= info.max:
+        return None
+    if target is torch.ops.aten.remainder.Scalar:
+        return (0, literal - 1) if literal > 0 else None
+    if target in (torch.ops.aten.bitwise_and.Scalar, torch.ops.aten.__and__.Scalar):
+        return 0, literal
+    operand = _integer_bounds(args[0])
+    if operand is None:
+        return None
+    if target is torch.ops.aten.mul.Tensor:
+        low, high = operand[0] * literal, operand[1] * literal
+    elif target is torch.ops.aten.add.Tensor:
+        low, high = operand[0] + literal, operand[1] + literal
+    else:
+        return None
+    return (low, high) if info.min <= low and high <= info.max else None
 
 
 def _unpack_opsvalue(value: object) -> str:
@@ -1678,39 +2981,6 @@ class GraphInterpreter(LoweringContext, Interpreter):
         if isinstance(value, ast.AST):
             return value
         raise TypeError(f"Unsupported value type for AST conversion: {type(value)}")
-
-    @property
-    def cute_layout(self) -> ThreadLayout | None:
-        if V.current_node is None:
-            return None
-        from .cute.layout_propagation import META_KEY
-
-        constraint = V.current_node.meta.get(META_KEY)
-        if constraint is None:
-            return None
-        return constraint.primary_layout()
-
-    @property
-    def cute_matmul_axes(self) -> MatmulAxisModel | None:
-        if V.current_node is None:
-            return None
-        from .cute.layout_propagation import META_KEY
-
-        constraint = V.current_node.meta.get(META_KEY)
-        if constraint is None:
-            return None
-        return constraint.matmul_axes
-
-    @property
-    def cute_matmul_plan(self) -> MatmulExecutionPlan | None:
-        if V.current_node is None:
-            return None
-        from .cute.layout_propagation import META_KEY
-
-        constraint = V.current_node.meta.get(META_KEY)
-        if constraint is None:
-            return None
-        return constraint.matmul_plan
 
     def _create_named_result(self, node: Node, result: ast.expr) -> str:
         """Create a named variable for a node result, handling block-size-only expressions as constexpr."""
@@ -1841,55 +3111,31 @@ class GraphInterpreter(LoweringContext, Interpreter):
                 V.set_current_node(n),
             ):
                 try:
-                    cute_state = self.cg.device_function.cute_state
-                    if cute_state.has_tcgen05_fragment_epilogue_plan:
-                        if cute_state.is_deferred_tcgen05_fragment_epilogue_node(n):
-                            n.meta["codegen"] = _DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
-                            return _DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
-                        if (
-                            any(
-                                self.env.get(input_node)
-                                is _DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
-                                for input_node in n.all_input_nodes
-                            )
-                            and cute_state.tcgen05_fragment_epilogue_plan_for_store(n)
-                            is None
-                        ):
-                            raise exc.BackendUnsupported(
-                                "cute",
-                                "deferred tcgen05 fragment epilogue escaped its "
-                                "committed store",
-                            )
                     # Operands exchanged between threads for this node only.
                     exchanged: dict[torch.fx.Node, ast.AST] = {}
                     # ``has_current``: test_cute_fx_replay replays ``run_node``
                     # with no CompileEnvironment.
-                    if (
-                        CompileEnvironment.has_current()
-                        and CompileEnvironment.current().backend.name == "cute"
-                    ):
-                        # Local import: at module level, cute.repeated_block_ids
-                        # -> completed_matmul_sum -> device_ir -> ``from helion
-                        # import Config`` fails while helion/__init__ is still
-                        # importing (via language -> ... -> runtime.kernel ->
-                        # generate_ast -> this module).
-                        from .cute.repeated_block_ids import check_repeated_block_ids
-
-                        check_repeated_block_ids(self.cg, n)
-                        check_view_coord_consumers(self.cg, n)
-                        if (
-                            isinstance(n.meta["lowering"], PointwiseLowering)
-                            or n.target in REBOUND_CHECK_TARGETS
-                        ):
-                            exchanged = check_pointwise_rebound_block_ids(
-                                self.cg, n, operand_env=self.env
-                            )
+                    if CompileEnvironment.has_current():
+                        backend = CompileEnvironment.current().backend
+                        deferred = backend.deferred_node_codegen(self.cg, n, self.env)
+                        if deferred is not None:
+                            n.meta["codegen"] = deferred
+                            return deferred
+                        exchanged = backend.exchanged_node_operands(
+                            self.cg, n, self.env
+                        )
                     lowering: Lowering = n.meta["lowering"]
                     own_values = {operand: self.env[operand] for operand in exchanged}
                     # pyrefly: ignore [no-matching-overload]
                     self.env.update(exchanged)
                     try:
-                        result = lowering.codegen(self, n)
+                        result = (
+                            CompileEnvironment.current().backend.codegen_node(self, n)
+                            if CompileEnvironment.has_current()
+                            else NotImplemented
+                        )
+                        if result is NotImplemented:
+                            result = lowering.codegen(self, n)
                     finally:
                         self.env.update(own_values)
                     n.meta["codegen"] = result
@@ -1923,20 +3169,36 @@ class GraphInterpreter(LoweringContext, Interpreter):
                         ):
                             expr = val._sympy_()
                         if isinstance(expr, sympy.Expr) and len(expr.free_symbols) > 0:
+                            env = CompileEnvironment.current()
                             # Keep track of what variable symints are stored in to support DeviceFunction.sympy_expr()
                             with contextlib.suppress(Exception):
-                                expr = CompileEnvironment.current().shape_env.simplify(
-                                    expr
-                                )
-                            if isinstance(result, ast.Name):
-                                self.cg.device_function.expr_to_var_info[expr] = (
-                                    VarInfo(result.id, n)
-                                )
-                            else:
-                                assert isinstance(result, ast.Constant)
-                                self.cg.device_function.expr_to_var_info[expr] = (
-                                    VarInfo(repr(result.value), n)
-                                )
+                                expr = env.shape_env.simplify(expr)
+                            # A value that is exactly a reduction dim's block
+                            # size symbol may lower to the dim's extent: the reduction
+                            # lowering inlines the extent where the dim's size
+                            # is read (``resolve_reduction_sizes``), but the
+                            # read's users (an iota's sub and floordiv) keep
+                            # the symbol in their fake values and lower to the
+                            # extent, a constant or with dynamic shapes the
+                            # size's name.  Recorded, that would print wherever
+                            # the symbol means the block size (a tensor
+                            # descriptor's block shape).  A value computed from
+                            # the symbol is recorded under its own expression,
+                            # which a nested graph's capture of it prints.
+                            block_id = env.get_block_id(expr)
+                            if (
+                                block_id is None
+                                or not env.block_sizes[block_id].reduction
+                            ):
+                                if isinstance(result, ast.Name):
+                                    self.cg.device_function.expr_to_var_info[expr] = (
+                                        VarInfo(result.id, n)
+                                    )
+                                else:
+                                    assert isinstance(result, ast.Constant)
+                                    self.cg.device_function.expr_to_var_info[expr] = (
+                                        VarInfo(repr(result.value), n)
+                                    )
                         self._record_final_codegen_result(n, result)
                         return result
                     if not isinstance(result, (ast.Name, ast.Constant)):
@@ -1952,13 +3214,6 @@ class GraphInterpreter(LoweringContext, Interpreter):
         return super().run_node(n)
 
 
-_DEFERRED_TCGEN05_FRAGMENT_EPILOGUE = object()
-
-
-def is_deferred_tcgen05_fragment_epilogue(value: object) -> bool:
-    return value is _DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
-
-
 def codegen_call_with_graph(
     cg: GenerateAST,
     graph: torch.fx.Graph,
@@ -1967,9 +3222,7 @@ def codegen_call_with_graph(
     copy_named_args: bool = True,
 ) -> list[object]:
     with compile_lock:
-        from .cute.cute_mma import prepare_cute_collective_lane_loop_suppression
-
-        prepare_cute_collective_lane_loop_suppression(cg, graph)
+        CompileEnvironment.current().backend.prepare_graph_codegen(cg, graph)
         new_args = []
         placeholders = graph.find_nodes(op="placeholder")
         for arg, placeholder in zip(args, placeholders, strict=True):
@@ -2004,6 +3257,15 @@ class CodegenState(NamedTuple):
     def proxy_arg(self, i: int) -> object:
         return self.proxy_args[i]
 
+    def proxy_tensor_arg(self, i: int) -> torch.Tensor:
+        """``proxy_arg(i)``, a tensor or a tuple of them (the input of
+        ``hl.reduce`` or ``hl.associative_scan``): the first tensor."""
+        value = self.proxy_args[i]
+        if isinstance(value, (tuple, list)):
+            value = value[0]
+        assert isinstance(value, torch.Tensor)
+        return value
+
     def ast_arg(self, i: int) -> ast.AST:
         rv = self.ast_args[i]
         if isinstance(rv, int | float | bool | None):
@@ -2035,41 +3297,17 @@ class CodegenState(NamedTuple):
     def add_statement(self, statement: ast.AST | str) -> None:
         return self.codegen.add_statement(statement)
 
+    def tuple_results(
+        self, expr: ast.AST, count: int, *, prefix: str, dce: bool = True
+    ) -> list[ast.AST]:
+        """``expr[0] .. expr[count - 1]`` over ``expr`` bound to a name once: each
+        result indexing the expression itself would emit the call once per
+        result (MLIR CSE does not merge region ops such as ``tt.reduce``)."""
+        result = self.codegen.lift(expr, dce=dce, prefix=prefix)
+        return [
+            expr_from_string("{result}[{index}]", result=result, index=ast.Constant(i))
+            for i in range(count)
+        ]
+
     def sympy_expr(self, expr: sympy.Expr) -> str:
         return self.codegen.device_function.sympy_expr(expr)
-
-    @property
-    def cute_layout(self) -> ThreadLayout | None:
-        """Return the resolved CuTe ThreadLayout for the current FX node, if any."""
-        if self.fx_node is None:
-            return None
-        from .cute.layout_propagation import META_KEY
-
-        constraint = self.fx_node.meta.get(META_KEY)
-        if constraint is None:
-            return None
-        return constraint.primary_layout()  # type: ignore[return-value]
-
-    @property
-    def cute_matmul_axes(self) -> MatmulAxisModel | None:
-        """Return the planner-owned CuTe matmul axis model for the current FX node."""
-        if self.fx_node is None:
-            return None
-        from .cute.layout_propagation import META_KEY
-
-        constraint = self.fx_node.meta.get(META_KEY)
-        if constraint is None:
-            return None
-        return constraint.matmul_axes
-
-    @property
-    def cute_matmul_plan(self) -> MatmulExecutionPlan | None:
-        """Return the planner-owned CuTe matmul execution plan for the node."""
-        if self.fx_node is None:
-            return None
-        from .cute.layout_propagation import META_KEY
-
-        constraint = self.fx_node.meta.get(META_KEY)
-        if constraint is None:
-            return None
-        return constraint.matmul_plan

@@ -15,6 +15,7 @@ from torch import Tensor
 
 import helion
 from helion._testing import DEVICE
+from helion._testing import is_rocm
 from helion._testing import run_example
 import helion.language as hl
 from helion.runtime.settings import _get_backend
@@ -140,13 +141,15 @@ def check(m: int, k: int, n: int) -> None:
         k (int): Shared dimension.
         n (int): Number of cols.
     """
-    # Pallas tiles the K reduction and the CuTe backend runs the cast operand
-    # through its tensor-core GEMM, so the fp32 accumulation order differs from
-    # torch.matmul's full-K dot. bf16 x bf16 products are exact in fp32, so the
-    # only effect is on outputs that nearly cancel: a tiny fraction lands on the
-    # other side of a bf16 rounding boundary (by up to a few units on cute,
-    # where partial sums reach ~1e7).
-    max_mismatch_pct = 1e-4 if _get_backend() in ("pallas", "cute") else None
+    # Pallas tiles the K reduction, the CuTe backend runs the cast operand
+    # through its tensor-core GEMM, and ROCm's torch.matmul adds the products
+    # in another order than the kernel's tiles, so the fp32 accumulation order
+    # differs from the reference's full-K dot. bf16 x bf16 products are exact
+    # in fp32, so the only effect is on outputs that nearly cancel: a tiny
+    # fraction lands on the other side of a bf16 rounding boundary (by up to a
+    # few units on cute and ROCm, where partial sums reach ~1e7).
+    reorders_k = _get_backend() in ("pallas", "cute") or is_rocm()
+    max_mismatch_pct = 1e-4 if reorders_k else None
     max_mismatched_abs_diff = 0.5 if _get_backend() == "pallas" else None
 
     x = torch.randn([m, k], device=DEVICE, dtype=torch.bfloat16)

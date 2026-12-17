@@ -1,26 +1,25 @@
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
 from copy import deepcopy
 import random
 import re
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-from examples.layer_norm import layer_norm_bwd
-from examples.rms_norm import rms_norm_bwd
 import pytest
 import torch
 
-from test._cute_binding import _cpu_bind
-from test._cute_binding import _mock_cuda_unavailable
-
 import helion
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
-from helion._compiler.autotuner_heuristics.cute_resident_reductions import (
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
+from helion._testing import cpu_render_target
+from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.local_cache import LocalAutotuneCache
@@ -28,7 +27,10 @@ from helion.autotuner.metrics import AutotuneMetrics
 import helion.language as hl
 from helion.runtime.settings import default_autotuner_fn
 
-pytestmark = skipUnlessBackends(["cute"])
+layer_norm_bwd = import_example("layer_norm").layer_norm_bwd
+rms_norm_bwd = import_example("rms_norm").rms_norm_bwd
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -39,6 +41,42 @@ if TYPE_CHECKING:
 
 
 KEY = "cute_host_paired_sum"
+# The tails that leave the sum to the host after the launch (ATen's, or a
+# helper in one of two layouts), and the one the kernel computes itself (where
+# the row count is static).
+_HOST_TAILS = ("off", "mapped", "narrow")
+_KERNEL_TAILS = ("epilogue",)
+
+# The computed-fragment lowering's coverage groups a layer-norm backward
+# kernel also carries (the resident family is its promoted route; the
+# fragment route is a search alternative whose witnesses append after the
+# whole legacy population).  The historical-prefix tests build their "old"
+# population without these registrations, as test_cute_fragment_scan_config's
+# fixture does: a new fragment knob extends this list, never the prefix.
+_FRAGMENT_COVERAGE_REGISTRATIONS = (
+    "register_fragment_reduction_coverage",
+    "register_fragment_threads_coverage",
+    "register_fragment_padded_rows_coverage",
+    "register_fragment_unrolled_loops_coverage",
+    "register_fragment_vector_io_coverage",
+    "register_fragment_batched_loads_coverage",
+    "register_fragment_split_k_coverage",
+    "register_fragment_slab_loads_coverage",
+    "register_fragment_packet_loads_coverage",
+)
+_FRAGMENT_COVERAGE_MECHANISMS = frozenset(
+    {
+        "cute.computed_fragment_reduction",
+        "cute.computed_fragment_threads",
+        "cute.fragment_padded_rows",
+        "cute.fragment_unrolled_loops",
+        "cute.fragment_vector_io",
+        "cute.fragment_batched_loads",
+        "cute.fragment_split_k",
+        "cute.fragment_slab_loads",
+        "cute.fragment_packet_loads",
+    }
+)
 
 
 @pytest.fixture(autouse=True)
@@ -55,14 +93,7 @@ def _cpu_only(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "HELION_CUTE_MATERIALIZE_TRANSFORMED_OPERANDS",
     ):
         monkeypatch.delenv(name, raising=False)
-    with (
-        _mock_cuda_unavailable(),
-        patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
-        patch(
-            "helion._compiler.reduction_strategy._cute_shared_memory_budget_bytes",
-            return_value=232448,
-        ),
-    ):
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
         yield
 
 
@@ -104,7 +135,7 @@ def _bind(
         ignore_warnings=[helion.exc.TensorOperationInWrapper],
         **settings,
     )
-    return _cpu_bind(kernel, args), args
+    return cpu_bind(kernel, args), args
 
 
 def _family(bound: BoundKernel) -> list[helion.Config]:
@@ -113,6 +144,12 @@ def _family(bound: BoundKernel) -> list[helion.Config]:
         return CuteResidentReductionHeuristic.serial_row_seed_configs(
             bound.env, bound.host_function.device_ir
         )
+
+
+def _tail(family: Sequence[helion.Config], mode: str) -> helion.Config:
+    """The family's seed with host tail ``mode``."""
+    (seed,) = (seed for seed in family if seed[KEY] == mode)
+    return seed
 
 
 def _search(bound: BoundKernel, args: tuple[object, ...]) -> LFBOTreeSearch:
@@ -162,26 +199,26 @@ def _initial_population_with_legacy_prefix(
     # population. Check the actual benchmark boundary, exact order and RNG.
     spec = bound.config_spec
     groups = spec.compiler_coverage_groups
-    with (
-        patch(
-            "helion._compiler.autotuner_heuristics.register_fragment_reduction_coverage"
-        ),
-        patch(
-            "helion._compiler.autotuner_heuristics.register_fragment_threads_coverage"
-        ),
-    ):
-        old_bound = _cpu_bind(bound.kernel, args)
-    _old_search, old, old_rng = _capture_initial_population(old_bound, args, seed)
+    with ExitStack() as stack:
+        for registration in _FRAGMENT_COVERAGE_REGISTRATIONS:
+            stack.enter_context(
+                patch("helion._compiler.cute.autotune.heuristics." + registration)
+            )
+        old_bound = cpu_bind(bound.kernel, args)
+    old_search, old, old_rng = _capture_initial_population(old_bound, args, seed)
     search, delivered, rng = _capture_initial_population(bound, args, seed)
-    assert len(old) == 100
+    # The packed V-lane knob's witnesses, registered before the fragment
+    # groups, follow the 100 rows in both populations.
+    assert len(old) == 100 + sum(
+        outcome.outcome == "added" for outcome in old_search.compiler_coverage_outcomes
+    )
     assert delivered[: len(old)] == old
     assert rng == old_rng
     additions = delivered[len(old) :]
     assert all(config not in old for config in additions)
     assert all(
         any(
-            group.mechanism
-            in ("cute.computed_fragment_reduction", "cute.computed_fragment_threads")
+            group.mechanism in _FRAGMENT_COVERAGE_MECHANISMS
             and config.config.get(group.key, group.legacy) != group.legacy
             for group in groups
         )
@@ -240,14 +277,21 @@ def test_entire_old_seed_prefix_and_default_are_preserved(
         if not seed.config.get("cute_reduction_local_tree")
         and not seed.config.get("cute_reduction_row_schedule")
     ]
-    assert current == [*old, *_family(bound), *deeper]
-    assert len(current) == len(old) + 3 + len(deeper)
+    family = _family(bound)
+    assert current == [*old, *family, *deeper]
+    # One seed a tail; the kernel sums the rows itself only where their count
+    # is static.
+    assert [seed[KEY] for seed in family] == [
+        *_HOST_TAILS,
+        *(_KERNEL_TAILS if static else ()),
+    ]
     assert [
         group.mechanism
         for group in spec.compiler_coverage_groups
-        if group.mechanism
-        not in ("cute.computed_fragment_reduction", "cute.computed_fragment_threads")
+        if group.mechanism not in _FRAGMENT_COVERAGE_MECHANISMS
     ] == [
+        "cute.pair_lane_math",
+        "cute.uniform_lane_compares",
         "cute.resident_row_consumption",
         "cute.resident_terminal_product",
     ]
@@ -260,7 +304,7 @@ def test_typed_feature_width_and_real_slot_mapping_survive_normalization(
 ) -> None:
     bound, _args = _bind(17, columns, dtype=dtype)
     family = _family(bound)
-    assert [seed[KEY] for seed in family] == ["off", "mapped", "narrow"]
+    assert [seed[KEY] for seed in family] == [*_HOST_TAILS, *_KERNEL_TAILS]
     assert bound.host_function is not None
     spec = bound.config_spec
     with bound.env:
@@ -291,7 +335,7 @@ def test_typed_feature_width_and_real_slot_mapping_survive_normalization(
             assert normalized["cute_reduction_reloads"] == ["auto"]
             assert normalized["cute_reduction_group_rows"] == 1
             assert normalized[KEY] == seed[KEY]
-    code = bound.to_code(family[-1])
+    code = bound.to_code(_tail(family, "narrow"))
     assert f"block=({columns}, 1, 1)" in code
     assert "m_block = 4" in code
     assert "_cute_try_single_sum_cast(" in code
@@ -312,7 +356,10 @@ def test_family_reaches_actual_first_full_lfbo_benchmark(
         flat, normalized = search.config_gen.strict_config_pair(seed)
         assert search.config_gen.unflatten(flat) == normalized
         assert normalized in delivered
-    assert {config[KEY] for config in delivered} == {"off", "mapped", "narrow"}
+    assert {config[KEY] for config in delivered} == {
+        *_HOST_TAILS,
+        *(_KERNEL_TAILS if static else ()),
+    }
 
 
 @pytest.mark.parametrize("columns", (1, 16, 31, 33, 1025, 2048, 4096))
@@ -342,8 +389,12 @@ def test_inaccessible_tile_or_thread_fragment_is_not_silently_repaired(
         block_id = plan.coarse_block if field == "coarse" else plan.row_block
         item = spec.block_sizes[spec.block_sizes.block_id_to_index(block_id)]
         key, value = "max_size", 2
-    with patch.object(item, key, value):
+    original = getattr(item, key)
+    try:
+        setattr(item, key, value)
         assert not _family(bound)
+    finally:
+        setattr(item, key, original)
 
 
 def test_disabled_heuristics_keep_explicit_config_support() -> None:
@@ -356,10 +407,12 @@ def test_disabled_heuristics_keep_explicit_config_support() -> None:
     hook.assert_not_called()
     assert not bound.config_spec.compiler_seed_configs
     assert bound.config_spec.cute_host_paired_sum_available
-    assert "_cute_try_single_sum_cast(" in bound.to_code(_family(bound)[-1])
+    assert "_cute_try_single_sum_cast(" in bound.to_code(
+        _tail(_family(bound), "narrow")
+    )
 
 
-@pytest.mark.parametrize("mode", ("off", "mapped", "narrow"))
+@pytest.mark.parametrize("mode", (*_HOST_TAILS, *_KERNEL_TAILS))
 def test_explicit_host_mode_remains_authoritative(mode: str) -> None:
     bound, args = _bind(autotune_config_overrides={KEY: mode})
     search = _search(bound, args)
@@ -385,8 +438,9 @@ def test_family_owns_nested_lists_and_helper_does_not_change_producer() -> None:
     bound, _args = _bind()
     family = _family(bound)
     original = deepcopy(family)
+    assert [seed[KEY] for seed in original] == [*_HOST_TAILS, *_KERNEL_TAILS]
     family[1].config["num_threads"][0] = 2
-    assert family[0] == original[0] and family[2] == original[2]
+    assert family[0] == original[0] and family[2:] == original[2:]
     producers = []
     for seed in original:
         tree = ast.parse(bound.to_code(seed))
@@ -398,6 +452,8 @@ def test_family_owns_nested_lists_and_helper_does_not_change_producer() -> None:
             ]
         )
     assert producers[0] == producers[1] == producers[2]
+    # The kernel-side sum is the one tail that is part of the producer.
+    assert producers[3] != producers[0]
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -412,7 +468,7 @@ def _unreturned_feature_partial(x: torch.Tensor) -> torch.Tensor:
 
 
 def test_structural_family_without_host_sum_has_only_ordinary_producer() -> None:
-    bound = _cpu_bind(
+    bound = cpu_bind(
         _unreturned_feature_partial, (torch.empty((17, 128), dtype=torch.float16),)
     )
     assert not bound.config_spec.cute_host_paired_sum_available
@@ -423,7 +479,7 @@ def test_structural_family_without_host_sum_has_only_ordinary_producer() -> None
 
 def test_narrow_seed_keeps_the_row_mean_collective_in_the_consume_pass() -> None:
     bound, _args = _bind(17, 32)
-    code = bound.to_code(_family(bound)[-1])
+    code = bound.to_code(_tail(_family(bound), "narrow"))
     assert "_cute_try_single_sum_cast(" in code
     assert "block=(32, 1, 1)" in code
     # The grad_weight lane sum over the four resident rows splits into an

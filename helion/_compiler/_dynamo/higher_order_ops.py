@@ -15,7 +15,14 @@ from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 from torch.fx.experimental.proxy_tensor import get_proxy_slot
 from torch.fx.experimental.proxy_tensor import track_tensor_tree
+from torch.fx.immutable_collections import immutable_dict
+from torch.fx.immutable_collections import immutable_list
 import torch.utils._pytree as pytree
+
+from helion._compiler._dynamo.variables import _DEVICE_HOST_ALIAS_MUTATION
+from helion._compiler._dynamo.variables import _KEYWORD_SAME_INPUTS
+from helion._compiler._dynamo.variables import _KEYWORD_WRITE_ERROR
+from helion._compiler._dynamo.variables import _STACK_TENSOR_STORES_ALONE
 
 if TYPE_CHECKING:
     from torch._subclasses.functional_tensor import BaseFunctionalizeAPI
@@ -112,13 +119,53 @@ def get_helion_kernel(kernel_idx: int) -> Kernel:
 
 
 def _clone_tensors(
-    tensor_args: dict[str, torch.Tensor], tensors_to_clone: list[str]
+    tensor_args: dict[str, torch.Tensor],
+    tensors_to_clone: list[str],
+    same: dict[str, str],
 ) -> dict[str, torch.Tensor]:
-    return {
+    cloned = {
         name: tensor_args[name].clone()  # pyrefly: ignore[unsupported-operation]
         for name in tensors_to_clone
-        if name in tensor_args
+        if name in tensor_args and name not in same
     }
+    for name in tensors_to_clone:
+        if name in same:
+            cloned[name] = cloned[same[name]]
+    return cloned
+
+
+def _plain_constant(value: object) -> object:
+    """``value`` with the ``immutable_list`` and ``immutable_dict`` that an FX
+    node holds for a list or dict given back as a ``list`` and a ``dict``,
+    also inside plain tuples."""
+    if isinstance(value, immutable_list):
+        return [_plain_constant(item) for item in value]
+    if isinstance(value, immutable_dict):
+        return {key: _plain_constant(item) for key, item in value.items()}
+    if type(value) is tuple:
+        return tuple(_plain_constant(item) for item in value)
+    return value
+
+
+def plain_constant_args(constant_args: dict[str, object]) -> dict[str, object]:
+    """The kernel's constant arguments as it was called with them.
+
+    A graph node keeps a list or dict argument as an ``immutable_list`` or
+    ``immutable_dict``, so the HOP's ``constant_args`` hold those where the
+    graph runs its nodes (an ``autograd.Function``'s forward, Inductor's
+    lowering), and the kernel's binding, which looks argument types up exactly
+    (``Kernel._specialization_key``, type propagation), rejects them.
+
+    A call with a container argument (``__container_specs``) keeps them all:
+    the capture numbers a container's items where ``_rebuild_container_args``
+    unflattens its treespec's leaves, so a list among them would come back
+    nested in another, and it does not track the writes into a container's
+    tensors, which a call that binds could then lose (KNOWN_GAPS.md,
+    torch-compile-loses-the-leaves-of-container-arguments).
+    """
+    if "__container_specs" in constant_args:
+        return constant_args
+    return {name: _plain_constant(value) for name, value in constant_args.items()}
 
 
 def _rebuild_container_args(all_args: dict[str, object]) -> None:
@@ -141,7 +188,7 @@ def helion_kernel_wrapper_mutation_dense(
     output_spec: dict[str, object],
 ) -> tuple[torch.Tensor | object, ...]:
     kernel = get_helion_kernel(kernel_idx)
-    all_args = {**constant_args, **tensor_args}
+    all_args = {**plain_constant_args(constant_args), **tensor_args}
     _rebuild_container_args(all_args)
     args = [
         all_args.get(n, p.default)
@@ -164,8 +211,13 @@ def helion_kernel_wrapper_mutation_fake(
     """Create fake output tensors from spec."""
     specs = cast("list[dict[str, object]]", output_spec["leaf_specs"])
     result = []
-    for spec in specs:
+    repeated = cast("dict[int,int]", output_spec.get("repeated_outputs", {}))
+    tensor_at: dict[int, torch.Tensor] = {}
+    for i, spec in enumerate(specs):
         if spec["type"] == "tensor":
+            if i in repeated:
+                result.append(tensor_at[repeated[i]])
+                continue
             assert all(key in spec for key in ("shape", "dtype", "device")), (
                 f"output_spec missing required keys: {spec}"
             )
@@ -176,6 +228,8 @@ def helion_kernel_wrapper_mutation_fake(
                     device=spec["device"],  # type: ignore[arg-type]
                 )
             )
+            if repeated:
+                tensor_at[i] = result[-1]
     return tuple(result)
 
 
@@ -243,6 +297,39 @@ def helion_kernel_wrapper_mutation_functionalize(
     tensor_args: dict[str, torch.Tensor],
     output_spec: dict[str, object],
 ) -> tuple[torch.Tensor | object, ...]:
+    reason = output_spec.get(_DEVICE_HOST_ALIAS_MUTATION)
+    if keyword_error := output_spec.get(_KEYWORD_WRITE_ERROR):
+        detail = (
+            keyword_error
+            if isinstance(keyword_error, str)
+            else "the storage of the destination may overlap another tensor"
+        )
+        raise RuntimeError(
+            f"Functionalizing a direct keyword tensor write is unsafe: {detail}"
+        )
+    if isinstance(reason, str):
+        raise RuntimeError(
+            f"Functionalizing a newly resolved Helion tensor alias cannot preserve its effects: {reason}"
+        )
+    if reason:
+        raise RuntimeError(
+            "Functionalizing a newly resolved Helion tensor alias cannot preserve the kernel's input mutation or output layout. Call the kernel outside torch.compile."
+        )
+    if output_spec.get(_STACK_TENSOR_STORES_ALONE):
+        # The functional call below declares what the capture recorded: no
+        # value and no written param.  A backend that removes calls without
+        # a declared effect (aot_eager, Inductor) would remove it, and which
+        # backend follows is not known here.
+        raise RuntimeError(
+            "A kernel that stores through a stack tensor, returns no tensor "
+            "and has no argument that the capture records as written in place "
+            "is not supported with torch.compile where the backend makes the "
+            "captured graph functional: the stores go through device "
+            "addresses, a write that the functional call cannot declare, and "
+            "a backend that removes a call without declared effects "
+            "(aot_eager, inductor) would then run without the kernel. Call "
+            "the kernel outside the compiled function."
+        )
     unwrapped = ctx.unwrap_tensors(tensor_args)  # pyrefly: ignore[bad-argument-type]
     mutated_inputs = cast("list[str]", output_spec.get("mutated_inputs", []))
     with ctx.redispatch_to_next():
@@ -275,11 +362,13 @@ def helion_kernel_wrapper_functional_dense(
     output_spec: dict[str, object],
     tensors_to_clone: list[str],
 ) -> tuple[tuple[torch.Tensor | object, ...], dict[str, Any]]:
-    cloned = _clone_tensors(tensor_args, tensors_to_clone)
+    same = cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {}))
+    cloned = _clone_tensors(tensor_args, tensors_to_clone, same)
+    live = {k: cloned.get(same.get(k, k), v) for k, v in tensor_args.items()}
     kernel_outputs = helion_kernel_wrapper_mutation(
         kernel_idx=kernel_idx,
         constant_args=constant_args,
-        tensor_args={k: cloned.get(k, v) for k, v in tensor_args.items()},  # pyrefly: ignore[bad-argument-type]
+        tensor_args=live,  # pyrefly: ignore[bad-argument-type]
         output_spec=output_spec,
     )
     return (kernel_outputs, cloned)
@@ -301,7 +390,11 @@ def helion_kernel_wrapper_functional_fake(
             tensor_args=tensor_args,
             output_spec=output_spec,
         ),
-        _clone_tensors(tensor_args, tensors_to_clone),
+        _clone_tensors(
+            tensor_args,
+            tensors_to_clone,
+            cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {})),
+        ),
     )
 
 

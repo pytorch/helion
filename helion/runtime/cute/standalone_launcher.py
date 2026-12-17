@@ -2,25 +2,44 @@
 
 from __future__ import annotations
 
-import math
+import inspect
+import shlex
+import struct as _standalone_struct
 import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
 # pyrefly: ignore [missing-import]
+import cuda.bindings.driver as _standalone_cuda_driver
+
+# pyrefly: ignore [missing-import]
 from cuda.bindings.driver import CUstream  # noqa: F401  # Emitted wrapper annotation.
 import cutlass
+from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
 import cutlass.torch as cutlass_torch
 import torch
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
+# Frozen copies of ``compile_cache.FULL_RANGE_DIVISION_COMPILE_OPTION``, of
+# the two division options a launch may name and of
+# ``compile_cache.NO_FP_CONTRACTION_COMPILE_OPTION`` (a test keeps the two
+# launchers' option handling equal).
+_STANDALONE_DIVISION_OPTION = "nvvm-options=-prec-div=0"
+_STANDALONE_DIVISION_OPTIONS = (
+    _STANDALONE_DIVISION_OPTION,
+    "nvvm-options=-prec-div=1",
+)
+_STANDALONE_NO_CONTRACTION_OPTION = "nvvm-options=-fma=0"
 _STANDALONE_LAUNCHES: dict[str, tuple[Any, ...]] = {}
 _STANDALONE_COMPILED: dict[tuple[str, int], Any] = {}
+# A frozen copy of ``helion._compiler.cute.dtypes.CUTLASS_POINTER_DTYPE_NAME``
+# keyed by ``str(dtype)`` (this module stays Helion-free; a test keeps them equal).
 _STANDALONE_DTYPES = {
     "torch.float16": cutlass.Float16,
     "torch.bfloat16": cutlass.BFloat16,
@@ -36,6 +55,7 @@ _STANDALONE_DTYPES = {
     "torch.bool": cutlass.Uint8,
     "torch.float8_e4m3fn": cutlass.Float8E4M3FN,
     "torch.float8_e5m2": cutlass.Float8E5M2,
+    "torch.float8_e8m0fnu": cutlass.Float8E8M0FNU,
     "torch.float4_e2m1fn_x2": cutlass.Uint8,
 }
 
@@ -46,9 +66,27 @@ def _standalone_num_sm(device: torch.device, *, reserved_sms: int = 0) -> int:
     )
 
 
+# Frozen copies of ``helion.cdiv`` and ``helion.next_power_of_2``, which the
+# host code of a kernel may call (a test keeps them equal).
+def _standalone_cdiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _standalone_next_power_of_2(n: int) -> int:
+    if n <= 0:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
 helion = types.SimpleNamespace(
-    runtime=types.SimpleNamespace(get_num_sm=_standalone_num_sm)
+    cdiv=_standalone_cdiv,
+    next_power_of_2=_standalone_next_power_of_2,
+    runtime=types.SimpleNamespace(get_num_sm=_standalone_num_sm),
 )
+
+
+def _standalone_float_key(value: float) -> object:
+    return _standalone_struct.pack("!d", value) if value != value else value.hex()
 
 
 def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
@@ -66,13 +104,24 @@ def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
             raise ValueError("Argument does not match the exported CuTe tensor layout")
     elif kind in ("constant", "scalar_constexpr"):
         expected = entry[-1]
-        if arg != expected and not (
-            isinstance(arg, float)
-            and isinstance(expected, float)
-            and math.isnan(arg)
-            and math.isnan(expected)
-        ):
-            raise ValueError("Argument does not match the exported CuTe constant")
+        # Ints, bools and floats match exactly, type included, like the
+        # launcher's keys (an int constant takes neither 2.0 nor True):
+        # floats by ``hex``, to the sign of zero, and a NaN, of which ``hex``
+        # has neither the sign nor the payload, by its bits.  (A pinned NaN
+        # is ``float("nan")``: the export refuses any other.)
+        if type(expected) is float:
+            mismatch = type(arg) is not float or _standalone_float_key(
+                arg
+            ) != _standalone_float_key(expected)
+        elif type(expected) in (bool, int):
+            mismatch = type(arg) is not type(expected) or arg != expected
+        else:
+            mismatch = arg != expected
+        if mismatch:
+            raise ValueError(
+                f"Argument {arg!r} does not match the exported CuTe constant "
+                f"{expected!r}"
+            )
     elif kind == "device":
         if not isinstance(arg, torch.device) or str(arg) != entry[1]:
             raise ValueError("Argument does not match the exported CuTe device")
@@ -137,6 +186,16 @@ def _standalone_validate_aliases(
         raise ValueError("Tensor aliasing does not match the exported CuTe workload")
 
 
+def _standalone_validate_one_device(
+    args: Sequence[torch.Tensor], expected: bool
+) -> None:
+    """The one-device fact of a grouped worklist whose rows are placed
+    through a table: whether the packed rows, the tables and the
+    destinations are on one device, as at the export."""
+    if (len({tensor.device for tensor in args}) <= 1) != expected:
+        raise ValueError("Tensor devices do not match the exported CuTe workload")
+
+
 def _standalone_validate_mma_dag_aliases(
     args: Sequence[object], indices: tuple[int, ...], stored: tuple[bool, ...]
 ) -> None:
@@ -170,6 +229,102 @@ def _standalone_validate_mma_dag_aliases(
                 )
 
 
+# Looked up once: every launch checks the context, the fast relaunch included.
+_STANDALONE_CUDA_SUCCESS = _standalone_cuda_driver.CUresult.CUDA_SUCCESS
+_standalone_cu_ctx_get_current = _standalone_cuda_driver.cuCtxGetCurrent
+
+
+def _standalone_ensure_cuda_context() -> None:
+    """Make the current device's primary CUDA context current on this thread,
+    before every launch: the compiled host code of a launch that sets function
+    attributes aborts without one, and a thread can lack one at any launch."""
+    # Helion's own launcher runs this check too, and its
+    # helion.runtime.cute.launcher._ensure_cuda_context says why.
+    success = _STANDALONE_CUDA_SUCCESS
+    error, context = _standalone_cu_ctx_get_current()
+    if error == success and int(context) == 0:
+        error, device = _standalone_cuda_driver.cuDeviceGet(torch.cuda.current_device())
+        if error == success:
+            error, context = _standalone_cuda_driver.cuDevicePrimaryCtxRetain(device)
+        if error == success:
+            (error,) = _standalone_cuda_driver.cuCtxSetCurrent(context)
+    if error != success:
+        raise RuntimeError(f"No CUDA context for a CuTe launch: {error}")
+
+
+def _standalone_compile(
+    wrapper: object,
+    launch_args: Sequence[object],
+    options: str | None,
+    *,
+    tvm_ffi: bool = True,
+) -> Callable[..., object]:
+    """Compile under the options Helion's launcher compiles with: the FFI
+    bridge, and fp32 ``/`` as ``div.full.f32`` unless the kernel chose the
+    IEEE division (``helion.runtime.cute.compile_cache
+    .merge_default_compile_options`` names the same defaults for the cache
+    key; a test keeps the two equal).  The DSL's option string has no
+    spelling for a libNVVM option, so those go in as raw pass options, next
+    to the DSL's option objects for the options a kernel launches with.
+    Helion's launcher compiles through this function too
+    (``compile_with_options``).
+
+    The compile reads one ``nvvm-options`` value: a second one replaces the
+    first, so ``nvvm-options=-prec-div=0 nvvm-options=-fma=0`` would compile
+    an fp32 ``/`` as the IEEE ``div.rn.f32``. The division and the
+    contraction option (``-fma=0``) join in one value,
+    ``nvvm-options='-prec-div=0 -fma=0'``.
+
+    ``tvm_ffi=False`` compiles without the FFI bridge, whether ``options``
+    name it or not, and with every other option as above: the C entry point
+    that ``export_to_c`` writes takes the launch's plain arguments (Helion's
+    ahead-of-time C export, ``helion.experimental.cute_export``).  The DSL's
+    ``CUTE_DSL_ENABLE_TVM_FFI`` environment variable still turns the bridge
+    on, over any option."""
+    tokens = shlex.split(options or "")
+    if not tvm_ffi:
+        tokens = [token for token in tokens if token != "--enable-tvm-ffi"]
+    elif "--enable-tvm-ffi" not in tokens:
+        tokens.append("--enable-tvm-ffi")
+    if not any(token in _STANDALONE_DIVISION_OPTIONS for token in tokens):
+        tokens.append(_STANDALONE_DIVISION_OPTION)
+    compile_options: list[object] = []
+    division = []
+    contraction = []
+    remaining = iter(tokens)
+    for token in remaining:
+        if token in _STANDALONE_DIVISION_OPTIONS:
+            division.append(token)
+        elif token == _STANDALONE_NO_CONTRACTION_OPTION:
+            contraction.append(token)
+        elif token == "--enable-tvm-ffi":
+            compile_options.append(cute.EnableTVMFFI(True))
+        elif token == "--generate-line-info":
+            compile_options.append(cute.GenerateLineInfo(True))
+        elif token.startswith("--ptxas-options="):
+            compile_options.append(cute.PtxasOptions(token.partition("=")[2]))
+        elif token == "--opt-level":
+            level = next(remaining, "")
+            if not level.isdecimal():
+                raise ValueError(
+                    f"CuTe compile option --opt-level needs a level: {options!r}"
+                )
+            compile_options.append(cute.OptLevel(int(level)))
+        else:
+            raise ValueError(f"Unsupported CuTe compile option: {token!r}")
+    if len(division) > 1:
+        raise ValueError(f"More than one division option: {options!r}")
+    if len(contraction) > 1:
+        raise ValueError(f"More than one contraction option: {options!r}")
+    nvvm = [token.partition("=")[2] for token in (*division, *contraction)]
+    compile_options.append(
+        ExtraCompilerOpts(
+            division[0] if len(nvvm) == 1 else f"nvvm-options='{' '.join(nvvm)}'"
+        )
+    )
+    return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+
+
 def _default_cute_launcher(
     kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
 ) -> None:
@@ -184,11 +339,20 @@ def _default_cute_launcher(
         return
     launch_args: list[object] = []
     devices = set()
-    for entry, arg in zip(schema, args, strict=True):
+    for index, (entry, arg) in enumerate(zip(schema, args, strict=True)):
         _standalone_validate(arg, entry)
         kind = entry[0]
         if kind == "tensor":
             assert isinstance(arg, torch.Tensor)
+            if arg.is_neg():
+                # The launch passes the data pointer, which holds the unnegated
+                # values (a tensor the host code reads only for its metadata
+                # never reaches here).
+                raise ValueError(
+                    "Argument is a negative view, whose data pointer holds the "
+                    "unnegated values: pass tensor.resolve_neg() (for a tensor the "
+                    "kernel writes, copy the result back into the view afterwards)"
+                )
             _, dtype, rank, shape, strides, alignment = entry
             devices.add(arg.device)
             launch_args.append(
@@ -200,6 +364,20 @@ def _default_cute_launcher(
                 )
             )
         elif kind != "scalar_constexpr":
+            if type(arg) is int and not -(2**63) <= arg < 2**63:
+                # The wrapper takes a runtime int as ``cutlass.Int64``, as
+                # Helion's launcher refuses one that does not fit
+                # (``helion.runtime.cute.arg_signature.check_runtime_int``).
+                # An int of the module's own arguments that only host code
+                # reads is not a launch's argument and is not checked.  The
+                # kernel's parameters are the schema's entries, in order.
+                parameter = tuple(inspect.signature(cast("Any", kernel)).parameters)[
+                    index
+                ]
+                raise OverflowError(
+                    f"The int argument `{parameter}` of the CuTe kernel "
+                    f"{kernel_name} is {arg}, which does not fit in int64"
+                )
             launch_args.append(arg)
     if alias is not None:
         _standalone_validate_mma_dag_aliases(args, *alias)
@@ -208,13 +386,11 @@ def _default_cute_launcher(
     device = devices.pop()
     launch_args.extend(grid)
     with torch.cuda.device(device):
+        _standalone_ensure_cuda_context()
         launch_args.append(cutlass_torch.current_stream())
         key = (kernel_name, torch.cuda.current_device())
         compiled = _STANDALONE_COMPILED.get(key)
         if compiled is None:
-            compile_options = options or ""
-            if "--enable-tvm-ffi" not in compile_options:
-                compile_options = (compile_options + " --enable-tvm-ffi").strip()
-            compiled = cute.compile(wrapper, *launch_args, options=compile_options)
+            compiled = _standalone_compile(wrapper, launch_args, options)
             _STANDALONE_COMPILED[key] = compiled
         compiled(*launch_args)

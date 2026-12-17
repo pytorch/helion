@@ -10,15 +10,21 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from dataclasses import field
 import itertools
 from typing import TYPE_CHECKING
 
 from ..ast_read_writes import ReadWrites
+from ._ast_pass_utils import COMPARISON_CALLS
+from ._ast_pass_utils import flatten_addition
+from ._ast_pass_utils import same_expr as _same
 from .scalar_recipe import _clone
 from .scalar_recipe import _read_names
 from .scalar_recipe import build_recipe
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -53,10 +59,13 @@ class GatheredMmaRegion:
     n_size: int
     k_size: int
     tensor_reads: frozenset[str]
-
-
-def _same(left: ast.AST, right: ast.AST) -> bool:
-    return ast.dump(left) == ast.dump(right)
+    # The kernel's own scalar bindings that dominate the region and hold a
+    # value the row recipe or the row predicate re-expand: ``ast.dump`` of the
+    # expanded expression -> the bound name.  The emitter reuses the register
+    # the kernel already waited for (its ``if count != 0`` branch) instead of
+    # re-issuing the load ahead of the pipeline's CTA-wide sync, which would
+    # stall on it.
+    scalar_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 def _expr(source: str) -> ast.expr:
@@ -150,14 +159,6 @@ def _pointer_indices(
     tensors: Mapping[str, GatherTensorFacts],
 ) -> tuple[str, tuple[ast.expr, ...]] | None:
     """Match the compiler's explicit per-dimension pointer arithmetic."""
-    terms: list[ast.expr] = []
-
-    def flatten(value: ast.expr) -> None:
-        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
-            flatten(value.left)
-            flatten(value.right)
-        else:
-            terms.append(value)
 
     def uncast(value: ast.expr) -> ast.expr:
         while (
@@ -169,7 +170,7 @@ def _pointer_indices(
             value = value.args[0]
         return value
 
-    flatten(pointer)
+    terms = flatten_addition(pointer)
     bases = [
         value
         for value in terms
@@ -239,19 +240,11 @@ class _Normalize(ast.NodeTransformer):
             and not node.keywords
         ):
             return node.args[0]
-        comparisons = {
-            "operator.lt": ast.Lt,
-            "operator.le": ast.LtE,
-            "operator.gt": ast.Gt,
-            "operator.ge": ast.GtE,
-            "operator.eq": ast.Eq,
-            "operator.ne": ast.NotEq,
-        }
-        if name in comparisons and len(node.args) == 2 and not node.keywords:
+        if name in COMPARISON_CALLS and len(node.args) == 2 and not node.keywords:
             return self.visit_Compare(
                 ast.Compare(
                     left=node.args[0],
-                    ops=[comparisons[name]()],
+                    ops=[COMPARISON_CALLS[name]()],
                     comparators=[node.args[1]],
                 )
             )
@@ -410,7 +403,12 @@ def _direct_load(
     return *pointer, predicate
 
 
-def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -> bool:
+def _integer_recipe(
+    value: ast.expr,
+    tensors: Mapping[str, GatherTensorFacts],
+    constants: Mapping[str, int],
+    groups: int,
+) -> bool:
     """Admit exact integer/boolean replay without floating-point contraction."""
     integer_calls = {
         "cutlass.Int32",
@@ -424,18 +422,50 @@ def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -
         "operator.xor",
         "operator.lshift",
         "operator.rshift",
-        "operator.lt",
-        "operator.le",
-        "operator.gt",
-        "operator.ge",
-        "operator.eq",
-        "operator.ne",
+        *COMPARISON_CALLS,
         "operator.neg",
         "operator.pos",
         "operator.invert",
         "cute.arch.block_idx",
     }
+    # What is no number.  The operands of an integer recipe are numbers: an
+    # operator on a runtime value then yields a runtime value, which
+    # ``_and_or_may_end_early`` relies on.  CuTe decides an identity test at trace
+    # time, and so a comparison of a runtime value with a tuple, a tensor or
+    # its shape, which falls back to one.  (The caller refuses the tuple of
+    # block indices with every ``cute.arch`` call it does not normalize.)
+    objects = {*tensors, "cutlass", "cute", "operator"}
+    # The addends of the admitted loads' addresses: a tensor's pointer is one.
+    addends: set[int] = set()
     for node in ast.walk(value):
+        if isinstance(node, ast.Tuple) or (
+            isinstance(node, ast.Compare)
+            and any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
+        ):
+            return False
+        operands: Sequence[ast.expr] = ()
+        if isinstance(node, ast.BinOp):
+            operands = (node.left, node.right)
+        elif isinstance(node, ast.UnaryOp):
+            operands = (node.operand,)
+        elif isinstance(node, ast.Compare):
+            operands = (node.left, *node.comparators)
+        elif isinstance(node, ast.BoolOp):
+            operands = node.values
+        elif isinstance(node, ast.IfExp):
+            operands = (node.test, node.body, node.orelse)
+        elif isinstance(node, ast.Call):
+            operands = (*node.args, *(keyword.value for keyword in node.keywords))
+        if any(
+            id(operand) not in addends
+            and (
+                isinstance(operand, ast.Attribute)
+                or isinstance(operand, ast.Name)
+                and operand.id in objects
+            )
+            for operand in operands
+        ):
+            return False
         if isinstance(node, ast.Subscript):
             if (
                 isinstance(node.value, ast.Call)
@@ -476,6 +506,20 @@ def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -
                 pointer = _pointer_indices(node.func.value, tensors)
                 if pointer is None or tensors[pointer[0]].dtype != "cutlass.Int32":
                     return False
+                addends.update(map(id, flatten_addition(node.func.value)))
+            elif (
+                ast.unparse(node.func) == "cutlass.Int64"
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(group := node.args[0], ast.BinOp)
+                and isinstance(group.op, ast.Mod)
+                and _same(group.left, _expr("cutlass.Int32(cute.arch.block_idx()[0])"))
+                and _integer_constant(group.right, constants) == groups
+            ):
+                # The grid widens its decoded Int32 group before pointer math.
+                # Keep that exact cast when replaying the row; unrelated wide
+                # metadata arithmetic remains outside the integer proof.
+                continue
             elif ast.unparse(node.func) not in integer_calls:
                 return False
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Pow)):
@@ -483,6 +527,121 @@ def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -
         if isinstance(node, ast.Constant) and type(node.value) not in (int, bool):
             return False
     return True
+
+
+def _is_load(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "load"
+    )
+
+
+def _guardable(node: ast.AST, constants: Mapping[str, int]) -> bool:
+    """Whether ``node`` is an operation the kernel may have to guard.
+
+    A load reads memory.  CuTe leaves an integer division and a remainder
+    undefined for a divisor of zero or minus one, and a shift for a negative
+    or oversized amount; by a positive Int32 constant, or one of 0 to 31,
+    they are defined for every operand.  (A wider literal is an Int64 to
+    CuTe, and ``0xffffffffffffffff`` is minus one.)
+    """
+    if _is_load(node):
+        return True
+    if isinstance(node, ast.BinOp):
+        op, amount = type(node.op), node.right
+    elif isinstance(node, ast.Call) and len(node.args) == 2:
+        op, amount = (
+            {
+                "operator.floordiv": ast.FloorDiv,
+                "operator.mod": ast.Mod,
+                "operator.lshift": ast.LShift,
+                "operator.rshift": ast.RShift,
+            }.get(ast.unparse(node.func)),
+            node.args[1],
+        )
+    else:
+        return False
+    constant = _integer_constant(amount, constants)
+    if op in (ast.FloorDiv, ast.Mod):
+        return constant is None or not 0 < constant < 1 << 31
+    if op in (ast.LShift, ast.RShift):
+        return constant is None or not 0 <= constant < 32
+    return False
+
+
+def _unguarded(value: ast.expr, wanted: Callable[[ast.AST], bool]) -> set[str]:
+    """``ast.dump`` of the ``wanted`` nodes every evaluation of ``value`` reaches.
+
+    A node in a branch of a conditional expression is guarded: CuTe runs only
+    the branch the test selects, which is how a masked load
+    (``x.load() if mask else zero``) keeps its address in bounds.  Nothing
+    else guards an operation of an admitted recipe:
+    ``_and_or_may_end_early`` finds the ``and`` / ``or`` that could.
+    """
+    reached: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.IfExp):
+            visit(node.test)
+            return
+        if wanted(node):
+            reached.add(ast.dump(node))
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(value)
+    return reached
+
+
+def _and_or_may_end_early(value: ast.expr, coordinates: Collection[str]) -> bool:
+    """Whether an ``and`` / ``or`` of ``value`` may end ahead of an operand.
+
+    CuTe evaluates every operand of ``and`` / ``or`` once one is a runtime
+    value: the others become arguments of ``and_`` / ``or_``.  Ahead of that,
+    a trace-time ``bool`` ends the evaluation as in Python, and the kernel
+    neither traces nor evaluates the operands behind it.  The replay cannot
+    keep that: it flattens the store's tests into one conjunction, behind
+    runtime operands, and takes what stands outside the branches of a
+    conditional expression as reached by every evaluation (``_unguarded``).
+    So an operand may have others behind it only behind a runtime value, or
+    if it is the literal that cannot end the evaluation.  The runtime values
+    are the tile coordinates, a load, the block and thread indices and what
+    the operators of an integer recipe make of them.  Branches of
+    conditional expressions are left out: they stay as they are, guards
+    included.
+    """
+    ends_early = False
+
+    def visit(node: ast.AST) -> bool:
+        """Is the value of ``node`` a runtime one?"""
+        nonlocal ends_early
+        if isinstance(node, ast.IfExp):
+            return visit(node.test)
+        if isinstance(node, ast.BoolOp):
+            runtime = False
+            for operand in node.values[:-1]:
+                runtime |= visit(operand)
+                if not runtime and not (
+                    isinstance(operand, ast.Constant)
+                    and operand.value is isinstance(node.op, ast.And)
+                ):
+                    ends_early = True
+            return visit(node.values[-1]) or runtime
+        runtime = (
+            _is_load(node)
+            or isinstance(node, ast.Name)
+            and node.id in coordinates
+            or isinstance(node, ast.Call)
+            and ast.unparse(node.func)
+            in {"cute.arch.block_idx", "cute.arch.thread_idx"}
+        )
+        for child in ast.iter_child_nodes(node):
+            runtime |= visit(child)
+        return runtime
+
+    visit(value)
+    return ends_early
 
 
 def _find_store_path(
@@ -538,6 +697,57 @@ def _linear(value: ast.expr) -> dict[str, int] | None:
         if set(right) <= {""}:
             return {key: number * right.get("", 0) for key, number in left.items()}
     return None
+
+
+def gathered_operands_admitted(
+    dtype: str,
+    lhs: GatherTensorFacts,
+    rhs: GatherTensorFacts,
+    out: GatherTensorFacts | None,
+) -> bool:
+    """Whether the pipeline can address its tensors: A of rows x K, B of
+    groups x K x N and the rows x N output, each of ``dtype`` on a 16-byte
+    aligned base with a unit inner stride, A's rows and B's rows and groups
+    a multiple of 8 elements apart, every span within signed 32-bit element
+    addressing.
+
+    No config changes these facts, so the same question is asked of a
+    binding before the pipeline's seeds are kept
+    (``gathered_operands_seedable``); ``out`` is None there where the one
+    output cannot be named, and the operands then decide alone.
+    """
+    if (len(lhs.shape), len(rhs.shape)) != (2, 3):
+        return False
+    _groups, k_size, n_size = rhs.shape
+    tensors = (lhs, rhs) if out is None else (lhs, rhs, out)
+    return not (
+        any(facts.dtype != dtype or facts.alignment < 16 for facts in tensors)
+        or min(*lhs.shape, *rhs.shape) <= 0
+        or lhs.shape[1] != k_size
+        or lhs.strides[1] != 1
+        or rhs.strides[2] != 1
+        or lhs.strides[0] < k_size
+        or rhs.strides[1] < n_size
+        or rhs.strides[0] < k_size * rhs.strides[1]
+        or lhs.strides[0] % 8
+        or rhs.strides[0] % 8
+        or rhs.strides[1] % 8
+        or out is not None
+        and (
+            out.shape != (lhs.shape[0], n_size)
+            or out.strides[1] != 1
+            or out.strides[0] < n_size
+        )
+        or any(
+            any(stride <= 0 for stride in facts.strides)
+            or sum(
+                (size - 1) * stride
+                for size, stride in zip(facts.shape, facts.strides, strict=True)
+            )
+            >= 1 << 31
+            for facts in tensors
+        )
+    )
 
 
 def analyze_gathered_mma_region(
@@ -756,37 +966,9 @@ def analyze_gathered_mma_region(
     if output_name not in tensors:
         return None
     out_facts = tensors[output_name]
-    e_size, k_size, n_size = b_facts.shape
-    if (
-        a_facts.dtype != site.dtype
-        or b_facts.dtype != site.dtype
-        or out_facts.dtype != site.dtype
-        or min(*a_facts.shape, *b_facts.shape) <= 0
-        or a_facts.shape[1] != k_size
-        or out_facts.shape != (a_facts.shape[0], n_size)
-        or a_facts.strides[1] != 1
-        or b_facts.strides[2] != 1
-        or a_facts.strides[0] < k_size
-        or b_facts.strides[1] < n_size
-        or b_facts.strides[0] < k_size * b_facts.strides[1]
-        or out_facts.strides[1] != 1
-        or out_facts.strides[0] < n_size
-        or min(a_facts.alignment, b_facts.alignment, out_facts.alignment) < 16
-        or a_facts.strides[0] % 8
-        or b_facts.strides[0] % 8
-        or b_facts.strides[1] % 8
-    ):
+    if not gathered_operands_admitted(site.dtype, a_facts, b_facts, out_facts):
         return None
-    for facts in (a_facts, b_facts, out_facts):
-        if (
-            any(stride <= 0 for stride in facts.strides)
-            or sum(
-                (size - 1) * stride
-                for size, stride in zip(facts.shape, facts.strides, strict=True)
-            )
-            >= 1 << 31
-        ):
-            return None
+    e_size, k_size, n_size = b_facts.shape
 
     def normal(value: ast.expr) -> ast.expr:
         return _normalize(value, constants, thread_dims)
@@ -893,7 +1075,11 @@ def analyze_gathered_mma_region(
         for node in ast.walk(row_key)
     ):
         return None
-    if not _integer_recipe(row, tensors):
+    if not _integer_recipe(row, tensors, constants, e_size):
+        return None
+
+    coordinates = {site.m_index, site.n_index, site.k_index}
+    if _and_or_may_end_early(a_indices[0], coordinates):
         return None
     if _read_names(row) - (
         set(tensors)
@@ -972,6 +1158,8 @@ def analyze_gathered_mma_region(
     if not isinstance(value, ast.Name) or value.id != accumulator:
         return None
     predicates: list[ast.expr] = []
+    # The tests of the ``if`` statements inside the M loop, outermost first.
+    row_tests: list[ast.expr] = []
     inside_m = False
     for depth, (part, index) in enumerate(store_path[:-1]):
         statement = part[index]
@@ -990,6 +1178,9 @@ def analyze_gathered_mma_region(
         if store_path[depth + 1][0] is statement.orelse:
             predicate = ast.UnaryOp(op=ast.Not(), operand=predicate)
         if inside_m:
+            if _and_or_may_end_early(predicate, coordinates):
+                return None
+            row_tests.append(predicate)
             predicates.extend(_conjuncts(predicate))
         else:
             # This enclosing condition remains around a 288x1x1 CTA. Even a
@@ -1035,7 +1226,9 @@ def analyze_gathered_mma_region(
         if len(row_predicates) > 1
         else row_predicates[0]
     )
-    if not _integer_recipe(row_predicate, tensors) or _read_names(row_predicate) - (
+    if not _integer_recipe(row_predicate, tensors, constants, e_size) or _read_names(
+        row_predicate
+    ) - (
         set(tensors)
         | set(constants)
         | _read_names(m_range[1])
@@ -1072,6 +1265,31 @@ def analyze_gathered_mma_region(
         ReadWrites.from_ast(m_loop).writes
     ):
         return None
+    scalar_aliases = _dominating_scalar_aliases(
+        dominating, scalar_boundaries, m_loop, (row, row_predicate)
+    )
+    # The kernel evaluates a test under another ``if`` of the M loop, and the
+    # definitions under that ``if``, only where the ``if`` holds (``if group +
+    # 1 < groups:`` around a read of the next group's count).  The scatter
+    # tests the conjunction of the nested tests, and CuTe evaluates every
+    # operand of a runtime ``and``: a load of such a test would lose the guard
+    # that keeps its address in bounds, a division the one that keeps its
+    # divisor from zero.  Admitted are the operations the kernel evaluates in
+    # every row anyway, in its row recipe or its first test, and the loads a
+    # register of the kernel holds, which issue nothing.
+
+    def guardable(node: ast.AST) -> bool:
+        return _guardable(node, constants)
+
+    every_row = _unguarded(row, guardable) | _unguarded(row_tests[0], guardable)
+    if any(
+        guardable(node)
+        and ast.dump(node) not in every_row
+        and ast.dump(node) not in scalar_aliases
+        for test in row_tests[1:]
+        for node in ast.walk(test)
+    ):
+        return None
     return GatheredMmaRegion(
         a_name,
         b_name,
@@ -1087,4 +1305,63 @@ def analyze_gathered_mma_region(
         n_size,
         k_size,
         frozenset(reads),
+        scalar_aliases,
     )
+
+
+def _dominating_scalar_aliases(
+    dominating: Sequence[ast.stmt],
+    boundaries: set[str],
+    m_loop: ast.For,
+    expressions: Sequence[ast.expr],
+) -> dict[str, str]:
+    """Names the kernel binds once ahead of the region whose expansion is a
+    coordinate-free ``.load()`` the recipe or the predicate re-expands (the
+    group's token count and offset: the kernel loaded them for its
+    ``if count != 0`` guard, and the region's expressions were expanded
+    through those very definitions)."""
+    loads = {
+        ast.dump(node)
+        for expression in expressions
+        for node in ast.walk(expression)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "load"
+    }
+    if not loads:
+        return {}
+    assigned: dict[str, int] = {}
+    for statement in dominating:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    assigned[target.id] = assigned.get(target.id, 0) + 1
+    loop_writes = set(ReadWrites.from_ast(m_loop).writes)
+    aliases: dict[str, str] = {}
+    for statement in dominating:
+        if not (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+        ):
+            continue
+        name = statement.targets[0].id
+        if (
+            assigned[name] != 1
+            or name in loop_writes
+            or name in boundaries
+            or not any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "load"
+                for node in ast.walk(statement.value)
+            )
+        ):
+            continue
+        expanded = _expanded(_expr(name), dominating, boundaries)
+        if expanded is None:
+            continue
+        key = ast.dump(expanded)
+        if key in loads:
+            aliases.setdefault(key, name)
+    return aliases

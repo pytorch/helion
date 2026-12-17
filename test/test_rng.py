@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import unittest
 from unittest.mock import patch
 
@@ -10,18 +9,17 @@ from torch._environment import is_fbcode
 from torch._inductor import inductor_prims
 
 import helion
-from helion._compiler.backend import PallasBackend
+from helion._compiler.pallas.backend import PallasBackend
 from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
-from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import xfailIfPallas
@@ -29,6 +27,13 @@ import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
 from helion.runtime.settings import _get_backend
+
+# Recent PyTorch versions reject integer random tensors during FakeTensor
+# tracing, before Helion's implicit RNG rewrite validates the dtype.
+_NON_FLOATING_RNG_ERROR = (
+    "implicit RNG only supports floating-point dtypes"
+    r'|"check_uniform_bounds" not implemented for torch\.int32'
+)
 
 try:
     triton = importlib.import_module("triton")
@@ -39,7 +44,10 @@ except ModuleNotFoundError:
 
 
 def _assert_uses_philox(testcase: TestCase, code: str) -> None:
-    if os.environ.get("HELION_INTERPRET") == "1":
+    if in_ref_eager_mode():
+        return
+    if "tl.randint4x(" in code:
+        # Triton's own Philox4x32-10 (``TritonBackend.lowers_philox_words``).
         return
     testcase.assertTrue(
         ("3528531795" in code and "3449720151" in code)
@@ -568,9 +576,7 @@ class TestRNG(RefEagerTestBase, TestCase):
             return out
 
         x = torch.ones((13, 29), device=DEVICE, dtype=torch.float32)
-        with self.assertRaisesRegex(
-            Exception, "implicit RNG only supports floating-point dtypes"
-        ):
+        with self.assertRaisesRegex(Exception, _NON_FLOATING_RNG_ERROR):
             code_and_output(bad_rand_dtype, (x,), block_sizes=[8, 16])
 
     @skipIfRefEager(
@@ -588,9 +594,7 @@ class TestRNG(RefEagerTestBase, TestCase):
             return out
 
         x = torch.ones((13, 29), device=DEVICE, dtype=torch.int32)
-        with self.assertRaisesRegex(
-            Exception, "implicit RNG only supports floating-point dtypes"
-        ):
+        with self.assertRaisesRegex(Exception, _NON_FLOATING_RNG_ERROR):
             code_and_output(bad_rand_like_dtype, (x,), block_sizes=[8, 16])
 
     @skipIfRefEager(
@@ -611,9 +615,7 @@ class TestRNG(RefEagerTestBase, TestCase):
             return out
 
         x = torch.ones((13, 29), device=DEVICE, dtype=torch.float32)
-        with self.assertRaisesRegex(
-            Exception, "implicit RNG only supports floating-point dtypes"
-        ):
+        with self.assertRaisesRegex(Exception, _NON_FLOATING_RNG_ERROR):
             code_and_output(bad_aten_rand_dtype, (x,), block_sizes=[8, 16])
 
     @skipIfRefEager(
@@ -654,13 +656,9 @@ class TestRNG(RefEagerTestBase, TestCase):
     @skipIfXPU("RNG with specialized dimensions not supported on XPU")
     @xfailIfPallas("specialized-dimension rand_like hits TPU MLIR refinement mismatch")
     @skipIfRefEager("compiled codegen inspection is not applicable in ref eager mode")
-    @skipIfRocm("ROCm Triton worker crashes on specialized-dimension rand_like")
     # The TileIR B200 job loses its xdist worker in this test with no
     # traceback (several times since 2026-10-11, on main as well), like the
     # rand tests in test_random.py; the same test takes ~6s on Triton.
-    @skipIfTileIR(
-        "TileIR job loses its xdist worker on specialized-dimension rand_like"
-    )
     def test_rand_like_with_specialized_dimension(self):
         """Test torch.rand_like with specialized (constant) dimensions."""
 
@@ -977,7 +975,7 @@ class TestPallasRNGRegression(TestCase):
         self.assertTrue(torch.equal(seed_buffer.cpu(), seeds64))
 
 
-@onlyBackends(["triton", "cute"])
+@onlyBackends(["cute"])
 @skipUnlessCuteAvailable("requires CUTLASS CuTe Python DSL")
 @unittest.skipIf(
     is_fbcode(),

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 from typing import TypeGuard
 from typing import cast
 
+from ..ast_read_writes import binding_names
+from ._ast_pass_utils import substitute_names
 from .philox_stream import PACKET_ASM
 from .philox_stream import PACKET_CONSTRAINTS
 from .philox_stream import SCALAR_ASM
@@ -16,6 +18,7 @@ from .scalar_recipe import _read_names
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
 
 _CASTS = {f"cutlass.{name}" for name in ("Int32", "Int64", "Uint32", "Uint64")}
 
@@ -76,16 +79,6 @@ def _rng_call(node: ast.AST) -> TypeGuard[ast.Call]:
             )
         )
     )
-
-
-class _Substitute(ast.NodeTransformer):
-    def __init__(self, values: dict[str, ast.expr]) -> None:
-        self.values = values
-
-    def visit_Name(self, node: ast.Name) -> ast.AST:
-        if isinstance(node.ctx, ast.Load) and node.id in self.values:
-            return _clone(self.values[node.id])
-        return node
 
 
 class _ReplaceCall(ast.NodeTransformer):
@@ -168,15 +161,18 @@ def _aligned_packet_adjacency(expression: ast.expr, lane: str, known: set[str]) 
 def lower_philox_packets(
     body: list[ast.stmt],
     *,
-    seed_names: set[str],
+    seed_exprs: set[str],
     integer_names: set[str],
     new_name: Callable[[str], str],
+    rename_groups: Mapping[str, str] | None = None,
     vectorize_packet: Callable[[ast.For, ast.Subscript, frozenset[str]], list[ast.stmt]]
     | None = None,
 ) -> list[ast.stmt]:
     """Leave the scalar new stream unchanged whenever a packet proof declines.
 
-    Only immutable compiler-owned seed tensors may move their read. Integer
+    Only the compiler's own seed operands (``seed_exprs``: the ``cutlass.Int64``
+    constants and kernel scalar arguments ``stage_explicit_seed`` emitted,
+    which nothing in the kernel can write) may move their read. Integer
     replay excludes loads, divisions, shifts and conversions from unknown
     scalar types. A narrow cast/add proof can remove redundant equalities;
     other expressions retain runtime checks for narrow-integer wrap behavior.
@@ -186,7 +182,23 @@ def lower_philox_packets(
     this same packet and scalar I/O.
     """
 
-    def attempt(loop: ast.For, known: set[str]) -> list[ast.stmt] | None:
+    renames = rename_groups or {}
+
+    aliases: dict[str, set[str]] = {}
+    for name, final in renames.items():
+        aliases.setdefault(final, {final}).add(name)
+
+    def written_names(statement: ast.stmt) -> set[str]:
+        names = binding_names(statement)
+        return names | {
+            alias
+            for name in names
+            for alias in aliases.get(renames.get(name, name), ())
+        }
+
+    def attempt(
+        loop: ast.For, known: set[str], writes: set[str]
+    ) -> list[ast.stmt] | None:
         if (
             not isinstance(loop.target, ast.Name)
             or loop.orelse
@@ -204,15 +216,12 @@ def lower_philox_packets(
             return None
         call = calls[0]
         seed, offset = cast("ast.Tuple", call.args[0]).elts
-        if not (
-            isinstance(seed, ast.Subscript)
-            and isinstance(seed.value, ast.Name)
-            and seed.value.id in seed_names
-            and isinstance(seed.slice, ast.Constant)
-            and seed.slice.value == 0
-        ):
+        if ast.unparse(seed) not in seed_exprs:
             return None
         lane = loop.target.id
+        # Tuple extraction uses the induction value that selected the lane.
+        if any(lane in written_names(statement) for statement in loop.body):
+            return None
         definitions: dict[str, ast.expr] = {}
         available = known | {lane}
         found = False
@@ -227,30 +236,33 @@ def lower_philox_packets(
                 found = True
                 break
             name = statement.targets[0].id
-            expression = _Substitute(definitions).visit(_clone(statement.value))
+            expression = substitute_names(
+                _clone(statement.value), definitions, clone=_clone
+            )
+            # The emitted function gives a carried value's names one binding.
+            # A later write invalidates a saved expression for any of them.
+            reassigned = aliases.get(renames.get(name, name), {name})
+            for alias in reassigned:
+                definitions.pop(alias, None)
             if _integer(expression, available):
                 definitions[name] = expression
-            else:
-                definitions.pop(name, None)
             # An earlier body write is not an invariant external input.
-            available.discard(name)
+            available.difference_update(reassigned)
         if not found:
             return None
-        expanded = _Substitute(definitions).visit(_clone(offset))
+        expanded = substitute_names(_clone(offset), definitions, clone=_clone)
         if not _integer(expanded, known | {lane}):
             return None
         # An invariant used in replay cannot be changed anywhere in the loop.
-        writes = {
-            node.id
-            for node in ast.walk(loop)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-        }
-        if (_read_names(expanded) - {lane}) & writes:
+        invariants = (_read_names(expanded) - {lane}) | _read_names(seed)
+        if invariants & writes:
             return None
         aligned_adjacency = _aligned_packet_adjacency(expanded, lane, known)
         width = loop.iter.args[0].value
         offsets = [
-            _Substitute({lane: ast.Constant(index)}).visit(_clone(expanded))
+            substitute_names(
+                _clone(expanded), {lane: ast.Constant(index)}, clone=_clone
+            )
             for index in range(width)
         ]
         preamble: list[ast.stmt] = []
@@ -326,18 +338,17 @@ def lower_philox_packets(
         result: list[ast.stmt] = []
         known = set(known)
         for statement in statements:
+            writes = written_names(statement)
+            retained = known - writes
             if isinstance(statement, ast.For):
-                replacement = attempt(statement, known)
+                replacement = attempt(statement, known, writes)
                 if replacement is not None:
                     result.extend(replacement)
-                    known.difference_update(
-                        node.id
-                        for node in ast.walk(statement)
-                        if isinstance(node, ast.Name)
-                        and isinstance(node.ctx, ast.Store)
-                    )
+                    known = retained
                     continue
-                nested = set(known)
+                # A later iteration starts after every write in the body.
+                # The device function coalesces loop-carried names at emission.
+                nested = set(retained)
                 if (
                     isinstance(statement.target, ast.Name)
                     and isinstance(statement.iter, ast.Call)
@@ -349,20 +360,13 @@ def lower_philox_packets(
             elif isinstance(statement, ast.If):
                 statement.body = walk(statement.body, known)
                 statement.orelse = walk(statement.orelse, known)
-            if not isinstance(statement, ast.Assign):
-                # Control-flow and other writes invalidate earlier scalar-kind facts.
-                known.difference_update(
-                    node.id
-                    for node in ast.walk(statement)
-                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            if isinstance(statement, ast.Assign) and _integer(statement.value, known):
+                retained.update(
+                    target.id
+                    for target in statement.targets
+                    if isinstance(target, ast.Name)
                 )
-            if isinstance(statement, ast.Assign):
-                for target in statement.targets:
-                    if isinstance(target, ast.Name):
-                        if _integer(statement.value, known):
-                            known.add(target.id)
-                        else:
-                            known.discard(target.id)
+            known = retained
             result.append(statement)
         return result
 

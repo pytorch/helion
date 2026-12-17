@@ -10,9 +10,16 @@ elementwise mul on B200.  This emits the same PTX via inline asm.
 
 Called during ``@cute.kernel`` tracing (plain Python building MLIR),
 like ``vec_utils``.
+
+The ``load_v{4,8,16,32}b_*`` packet loads are ``_policy_load`` rows, declared
+as plain ``name = _policy_load(...)`` assignments so the standalone exporter
+copies each by name; ``cache_policy_loads.PACKET_LOAD_HELPERS`` lists the
+rows generated code binds.
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import cutlass
 from cutlass._mlir import ir
@@ -22,17 +29,31 @@ from cutlass.cutlass_dsl import dsl_user_op
 import torch
 
 from . import cutedsl_compat
+from .cache_hint_forms import L2_POLICY_FORMS
 from .cutedsl_compat import L2_EVICT_LAST_STORE_ABI_VERSION
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = [
     "L2_EVICT_LAST_STORE_ABI_VERSION",
     "fixed_l2_evict_last_store_policy_supported",
+    "load_f32x2_to_bf16x2_evict_first",
+    "load_f32x2_to_fp16x2_evict_first",
+    "load_f32x4_to_e4m3x4_evict_first",
+    "load_u32_evict_first",
+    "load_u32x2_evict_first",
+    "load_u32x4_evict_first",
+    "store_u16x8_streaming",
+    "store_u32x4",
+    "store_u32x4_streaming",
 ]
 
 
 def _vector_operand(words: int) -> str:
     """The PTX destination operand of a ``words``-word load: a brace list
-    for the ``.v2``/``.v4`` forms, a bare register for the scalar form."""
+    for the ``.v2``/``.v4``/``.v8`` forms, a bare register for the scalar
+    form."""
     registers = ",".join(f"${index}" for index in range(words))
     return f"{{{registers}}}" if words > 1 else registers
 
@@ -41,25 +62,33 @@ def _vector_suffix(words: int) -> str:
     return f".v{words}.b32" if words > 1 else ".b32"
 
 
-def _l2_only_assembly(words: int = 4) -> str:
-    """``createpolicy.fractional.L2::evict_last`` + a cache-hinted load of
-    ``words`` 32-bit words (16, 8 or 4 bytes)."""
+def _policy_assembly(words: int, family: str) -> str:
+    """``createpolicy.fractional.L2::<policy>`` + a cache-hinted load of
+    ``words`` 32-bit words (32, 16, 8 or 4 bytes; the 32-byte ``.v8`` form
+    is SM100+ PTX) in the form of the L2 cache-policy ``family``
+    (``L2_POLICY_FORMS``: its descriptor's policy and its L1 qualifier)."""
+    level1, policy = L2_POLICY_FORMS[family]
     return (
         "{\n"
         ".reg .b64 pol;\n"
-        "createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
-        f"ld.global.L2::cache_hint{_vector_suffix(words)} "
+        f"createpolicy.fractional.L2::{policy}.b64 pol, 1.0;\n"
+        f"ld.global{level1}.L2::cache_hint{_vector_suffix(words)} "
         f"{_vector_operand(words)}, [${words}], pol;\n"
         "}"
     )
 
 
-_ASM_V4_B32_L2_EVICT_LAST = _l2_only_assembly(4)
-
 _ASM_STORE_V4_B32_L2_EVICT_LAST = (
     "st.global.L2::cache_hint.v4.u32 [$0], {$1,$2,$3,$4}, $5;"
 )
 _L2_EVICT_LAST_POLICY = 0x14F0000000000000
+# Plain 128-bit coalesced global store (normal L2 write-back allocation so an
+# immediate consumer such as a block-scaled GEMM can hit the output in L2).
+_ASM_STORE_V4_U32 = "st.global.v4.u32 [$0], {$1,$2,$3,$4};"
+# The ``.cs`` (cache streaming) operator: evict-first at L1 and L2, so an
+# output written once does not displace the inputs the next launch re-reads.
+# Portable PTX (no policy descriptor).
+_ASM_STORE_V4_B32_STREAMING = "st.global.cs.v4.b32 [$0], {$1,$2,$3,$4};"
 
 
 @dsl_user_op
@@ -135,7 +164,7 @@ def _load_vector_with_policy(
     ip: ir.InsertionPoint | None = None,
 ) -> ir.Value:
     """Load ``words`` aligned 32-bit words and bitcast them to the requested
-    vector type (``words`` is 4, 2 or 1: a 16-, 8- or 4-byte packet)."""
+    vector type (``words`` is 8, 4, 2 or 1: a 32-, 16-, 8- or 4-byte packet)."""
     addr = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
     u32 = cutlass.Uint32.mlir_type
     # One output is the scalar result type; two or more form a struct.
@@ -166,59 +195,53 @@ def _load_vector_with_policy(
     return _vector_dialect.bitcast(vec_type, v4, loc=loc, ip=ip)
 
 
-@dsl_user_op
-def load_v16b_l2_evict_last(
-    ptr: object,
-    vec_type: ir.VectorType,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """16-byte vector load with an L2 retention hint."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _ASM_V4_B32_L2_EVICT_LAST, loc=loc, ip=ip
-    )
+def _policy_load(name: str, words: int, family: str) -> Callable[..., ir.Value]:
+    """The ``@dsl_user_op`` loading one ``words``-word packet (``4 * words``
+    bytes) with the hint of the L2 cache-policy ``family`` (``l2_last``,
+    ``l1_l2_first`` or ``l1_l2_last``), bitcast to the requested vector
+    type."""
+    assembly = _policy_assembly(words, family)
+
+    def load(
+        ptr: object,
+        vec_type: ir.VectorType,
+        *,
+        loc: ir.Location | None = None,
+        ip: ir.InsertionPoint | None = None,
+    ) -> ir.Value:
+        return _load_vector_with_policy(
+            ptr, vec_type, assembly, words=words, loc=loc, ip=ip
+        )
+
+    load.__name__ = load.__qualname__ = name
+    load.__doc__ = f"{4 * words}-byte vector load with the ``{family}`` cache hint."
+    return dsl_user_op(load)
 
 
-def _two_level_assembly(priority: str, words: int = 4) -> str:
-    """Matching L1 eviction priority and L2 policy on a load of ``words``
-    32-bit words (16, 8 or 4 bytes)."""
-    return (
-        "{\n"
-        ".reg .b64 pol;\n"
-        f"createpolicy.fractional.L2::{priority}.b64 pol, 1.0;\n"
-        f"ld.global.L1::{priority}.L2::cache_hint{_vector_suffix(words)} "
-        f"{_vector_operand(words)}, [${words}], pol;\n"
-        "}"
-    )
-
-
-@dsl_user_op
-def load_v16b_l1_l2_evict_first(
-    ptr: object,
-    vec_type: ir.VectorType,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """16-byte vector load with matching L1 and L2 eviction hints."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _two_level_assembly("evict_first"), loc=loc, ip=ip
-    )
-
-
-@dsl_user_op
-def load_v16b_l1_l2_evict_last(
-    ptr: object,
-    vec_type: ir.VectorType,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """16-byte vector load with matching L1 and L2 retention hints."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _two_level_assembly("evict_last"), loc=loc, ip=ip
-    )
+load_v4b_l2_evict_last = _policy_load("load_v4b_l2_evict_last", 1, "l2_last")
+load_v4b_l1_l2_evict_first = _policy_load(
+    "load_v4b_l1_l2_evict_first", 1, "l1_l2_first"
+)
+load_v4b_l1_l2_evict_last = _policy_load("load_v4b_l1_l2_evict_last", 1, "l1_l2_last")
+load_v8b_l2_evict_last = _policy_load("load_v8b_l2_evict_last", 2, "l2_last")
+load_v8b_l1_l2_evict_first = _policy_load(
+    "load_v8b_l1_l2_evict_first", 2, "l1_l2_first"
+)
+load_v8b_l1_l2_evict_last = _policy_load("load_v8b_l1_l2_evict_last", 2, "l1_l2_last")
+load_v16b_l2_evict_last = _policy_load("load_v16b_l2_evict_last", 4, "l2_last")
+load_v16b_l1_l2_evict_first = _policy_load(
+    "load_v16b_l1_l2_evict_first", 4, "l1_l2_first"
+)
+load_v16b_l1_l2_evict_last = _policy_load("load_v16b_l1_l2_evict_last", 4, "l1_l2_last")
+# 32-byte packets (``cute_vector_widths`` 8 fp32 / 16 bf16-fp16 on SM100+):
+# one ``ld.global...v8.b32`` carrying the same policies as the 16-byte forms.
+# Rendered only under the ``cute_wide_packet_hints`` config knob
+# (``cache_policy_loads.hint_wide_packets``).
+load_v32b_l2_evict_last = _policy_load("load_v32b_l2_evict_last", 8, "l2_last")
+load_v32b_l1_l2_evict_first = _policy_load(
+    "load_v32b_l1_l2_evict_first", 8, "l1_l2_first"
+)
+load_v32b_l1_l2_evict_last = _policy_load("load_v32b_l1_l2_evict_last", 8, "l1_l2_last")
 
 
 def _store_u32x4_l2_evict_last(ptr: object, values: list[object]) -> None:
@@ -239,16 +262,21 @@ def _store_u32x4_l2_evict_last(ptr: object, values: list[object]) -> None:
     )
 
 
-def store_u16x8_l2_evict_last(ptr: object, values: list[object]) -> None:
-    """Store one 16-byte Uint16 fragment with an L2 retention hint."""
+def _pack_u16x8(values: list[object]) -> list[object]:
+    """Eight Uint16 lanes as four little-endian Uint32 words."""
 
     assert len(values) == 8
-    words = [
+    return [
         cutlass.Uint32(values[index])
         | (cutlass.Uint32(values[index + 1]) << cutlass.Uint32(16))
         for index in range(0, 8, 2)
     ]
-    _store_u32x4_l2_evict_last(ptr, words)
+
+
+def store_u16x8_l2_evict_last(ptr: object, values: list[object]) -> None:
+    """Store one 16-byte Uint16 fragment with an L2 retention hint."""
+
+    _store_u32x4_l2_evict_last(ptr, _pack_u16x8(values))
 
 
 def store_u32x4_l2_evict_last(ptr: object, values: list[object]) -> None:
@@ -257,85 +285,228 @@ def store_u32x4_l2_evict_last(ptr: object, values: list[object]) -> None:
     _store_u32x4_l2_evict_last(ptr, values)
 
 
-@dsl_user_op
-def load_v8b_l1_l2_evict_first(
+def _store_u32x4_streaming(ptr: object, values: list[object]) -> None:
+    """Store four packed words with the ``.cs`` streaming cache operator."""
+
+    assert len(values) == 4
+    address = ptr.toint().ir_value()
+    words = [cutlass.Uint32(value).ir_value() for value in values]
+    llvm.inline_asm(
+        None,
+        [address, *words],
+        _ASM_STORE_V4_B32_STREAMING,
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+def store_u16x8_streaming(ptr: object, values: list[object]) -> None:
+    """Store one 16-byte Uint16 fragment as a streaming (evict-first) store."""
+
+    _store_u32x4_streaming(ptr, _pack_u16x8(values))
+
+
+def store_u32x4_streaming(ptr: object, values: list[object]) -> None:
+    """Store one 16-byte Uint32 fragment as a streaming (evict-first) store."""
+
+    _store_u32x4_streaming(ptr, values)
+
+
+def _load_u32_words_evict_first(
     ptr: object,
-    vec_type: ir.VectorType,
+    words: int,
     *,
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """8-byte vector load with matching L1 and L2 eviction hints."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _two_level_assembly("evict_first", 2), words=2, loc=loc, ip=ip
+) -> list[ir.Value]:
+    """Load ``words`` aligned 32-bit words with ``L1::evict_first`` /
+    ``L2::evict_first`` and a ``~{memory}`` clobber for PDL ordering safety."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    u32 = cutlass.Uint32.mlir_type
+    res_ty = llvm.StructType.get_literal([u32] * words) if words > 1 else u32
+    res = llvm.inline_asm(
+        res_ty,
+        [addr],
+        _policy_assembly(words, "l1_l2_first"),
+        ",".join(["=r"] * words + ["l", "~{memory}"]),
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    if words == 1:
+        return [res]
+    return [llvm.extractvalue(u32, res, [i], loc=loc, ip=ip) for i in range(words)]
+
+
+@dsl_user_op
+def load_u32_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> cutlass.Uint32:
+    """Coalesced 4-byte ``Uint32`` load with ``L1/L2::evict_first``."""
+    return cutlass.Uint32(_load_u32_words_evict_first(ptr, 1, loc=loc, ip=ip)[0])
+
+
+@dsl_user_op
+def load_u32x2_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> tuple[cutlass.Uint32, cutlass.Uint32]:
+    """Coalesced 8-byte ``v2.b32`` load with ``L1/L2::evict_first``."""
+    w0, w1 = _load_u32_words_evict_first(ptr, 2, loc=loc, ip=ip)
+    return cutlass.Uint32(w0), cutlass.Uint32(w1)
+
+
+@dsl_user_op
+def load_u32x4_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> tuple[cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32]:
+    """Coalesced 16-byte ``v4.b32`` load with ``L1/L2::evict_first``."""
+    w0, w1, w2, w3 = _load_u32_words_evict_first(ptr, 4, loc=loc, ip=ip)
+    return (
+        cutlass.Uint32(w0),
+        cutlass.Uint32(w1),
+        cutlass.Uint32(w2),
+        cutlass.Uint32(w3),
     )
 
 
 @dsl_user_op
-def load_v8b_l1_l2_evict_last(
+def load_f32x4_to_e4m3x4_evict_first(
     ptr: object,
-    vec_type: ir.VectorType,
     *,
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """8-byte vector load with matching L1 and L2 eviction hints."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _two_level_assembly("evict_last", 2), words=2, loc=loc, ip=ip
+) -> cutlass.Uint32:
+    """Coalesced 16-byte ``f32x4`` load packed into 4 ``e4m3fn`` bytes."""
+    f32 = cutlass.Float32.mlir_type
+    i16 = cutlass.Int16.mlir_type
+    i32 = cutlass.Uint32.mlir_type
+    f = [
+        llvm.bitcast(f32, w, loc=loc, ip=ip)
+        for w in _load_u32_words_evict_first(ptr, 4, loc=loc, ip=ip)
+    ]
+    lo = llvm.inline_asm(
+        i16,
+        [f[1], f[0]],
+        "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;",
+        "=h,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
+    hi = llvm.inline_asm(
+        i16,
+        [f[3], f[2]],
+        "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;",
+        "=h,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo32 = llvm.zext(i32, lo, loc=loc, ip=ip)
+    hi32 = llvm.zext(i32, hi, loc=loc, ip=ip)
+    return cutlass.Uint32(lo32) | (cutlass.Uint32(hi32) << cutlass.Uint32(16))
 
 
 @dsl_user_op
-def load_v8b_l2_evict_last(
+def load_f32x2_to_bf16x2_evict_first(
     ptr: object,
-    vec_type: ir.VectorType,
     *,
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """8-byte vector load with an L2 retention hint."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _l2_only_assembly(2), words=2, loc=loc, ip=ip
+) -> cutlass.Uint32:
+    """Coalesced 8-byte ``f32x2`` load packed into 2 ``bf16`` lanes."""
+    f32 = cutlass.Float32.mlir_type
+    i32 = cutlass.Uint32.mlir_type
+    f0, f1 = [
+        llvm.bitcast(f32, w, loc=loc, ip=ip)
+        for w in _load_u32_words_evict_first(ptr, 2, loc=loc, ip=ip)
+    ]
+    packed = llvm.inline_asm(
+        i32,
+        [f1, f0],
+        "cvt.rn.bf16x2.f32 $0, $1, $2;",
+        "=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
+    return cutlass.Uint32(packed)
 
 
 @dsl_user_op
-def load_v4b_l2_evict_last(
+def load_f32x2_to_fp16x2_evict_first(
     ptr: object,
-    vec_type: ir.VectorType,
     *,
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """4-byte vector load with an L2 retention hint."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _l2_only_assembly(1), words=1, loc=loc, ip=ip
+) -> cutlass.Uint32:
+    """Coalesced 8-byte ``f32x2`` load packed into 2 ``fp16`` lanes."""
+    f32 = cutlass.Float32.mlir_type
+    i32 = cutlass.Uint32.mlir_type
+    f0, f1 = [
+        llvm.bitcast(f32, w, loc=loc, ip=ip)
+        for w in _load_u32_words_evict_first(ptr, 2, loc=loc, ip=ip)
+    ]
+    packed = llvm.inline_asm(
+        i32,
+        [f1, f0],
+        "cvt.rn.f16x2.f32 $0, $1, $2;",
+        "=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
+    return cutlass.Uint32(packed)
 
 
 @dsl_user_op
-def load_v4b_l1_l2_evict_first(
+def store_u32x4(
     ptr: object,
-    vec_type: ir.VectorType,
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
     *,
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """4-byte vector load with matching L1 and L2 eviction hints."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _two_level_assembly("evict_first", 1), words=1, loc=loc, ip=ip
-    )
-
-
-@dsl_user_op
-def load_v4b_l1_l2_evict_last(
-    ptr: object,
-    vec_type: ir.VectorType,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> ir.Value:
-    """4-byte vector load with matching L1 and L2 retention hints."""
-    return _load_vector_with_policy(
-        ptr, vec_type, _two_level_assembly("evict_last", 1), words=1, loc=loc, ip=ip
+) -> None:
+    """Coalesced 16-byte ``v4.u32`` global store with ``~{memory}`` for PDL safety."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [
+            address,
+            w0.ir_value(loc=loc, ip=ip),
+            w1.ir_value(loc=loc, ip=ip),
+            w2.ir_value(loc=loc, ip=ip),
+            w3.ir_value(loc=loc, ip=ip),
+        ],
+        _ASM_STORE_V4_U32,
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )

@@ -22,13 +22,21 @@ launch wrappers can instead implement ``Backend.build_standalone_code``.
 from __future__ import annotations
 
 import ast
+import builtins
+import inspect
+import symtable
 from typing import TYPE_CHECKING
 from typing import Any
 
+from .._utils import cdiv
+from .._utils import next_power_of_2
 from .backend import dedupe_preserve_order
 from .backend import read_launcher_source
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Sequence
+
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import OutputCodeOptions
@@ -42,6 +50,25 @@ _SHIM_DOC = (
     "the ``helion`` namespace built from this function. The launcher is inlined in "
     "this private scope so its symbols can never collide with the kernel name."
 )
+
+
+# The functions of the ``helion`` package that the host code of a kernel may
+# call. An export keeps that code as the user wrote it, so the ``helion``
+# namespace of the export has to hold the ones that it calls.
+_HOST_FUNCTIONS = (cdiv, next_power_of_2)
+
+
+def host_functions_read(body: ast.AST) -> list[Callable[..., object]]:
+    """The functions of ``_HOST_FUNCTIONS`` that ``body`` reads from the name
+    ``helion`` (``helion.cdiv``)."""
+    read = {
+        node.attr
+        for node in ast.walk(body)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "helion"
+    }
+    return [fn for fn in _HOST_FUNCTIONS if fn.__name__ in read]
 
 
 def build_dependency_free_code(
@@ -71,9 +98,10 @@ def build_dependency_free_code(
     _reject_body_helion_imports(body_root, kernel_name)
     embedded = backend.embedded_helper_source(ast.unparse(body_root))
     import_lines[:] = dedupe_preserve_order(
-        [imp for imp in import_lines if "helion" not in imp] + ["import types"]
+        [imp for imp in import_lines if not imports_helion(ast.parse(imp))]
+        + ["import types"]
     )
-    preamble: list[ast.stmt] = _runtime_shim_statements(info)
+    preamble: list[ast.stmt] = _runtime_shim_statements(info, body_root)
     if embedded:
         preamble += ast.parse(embedded).body
     body_root.body[:0] = preamble
@@ -138,49 +166,114 @@ def _raise_needs_helion(kernel_name: str) -> None:
     )
 
 
-def _runtime_shim_statements(info: LauncherInfo) -> list[ast.stmt]:
+def dependency_free_runtime_names(info: LauncherInfo) -> list[str]:
+    return dedupe_preserve_order(
+        [*info.runtime_helper_names, info.launcher_symbol, "_grid_range_length"]
+    )
+
+
+def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt]:
     """The dependency-free launcher inlined as a local ``helion.runtime`` shim,
     returned as AST statements to prepend to the module body.
 
-    The launcher is inlined inside ``_make_helion_runtime`` -- a private function
-    scope, so none of its symbols (``get_num_sm``, ``default_launcher``, ...) land at
-    module level where they could clash with the generated kernel -- and re-exported
-    on a ``types.SimpleNamespace`` as ``helion.runtime`` so the body's verbatim
-    ``helion.runtime.<fn>(...)`` calls resolve against it.
-
-    Built by editing the AST: parse a small template, splice the launcher body into
-    the function and the exports into the returned namespace -- no string surgery.
+    The launcher is inlined inside ``_make_helion_runtime``
+    (:func:`private_module_statements`), so none of its symbols
+    (``get_num_sm``, ``default_launcher``, ...) land at module level where they
+    could clash with the generated kernel, and re-exported as ``helion.runtime``
+    so the body's verbatim ``helion.runtime.<fn>(...)`` calls resolve against it.
+    The functions of ``helion`` itself that ``body`` calls (``helion.cdiv``)
+    are inlined in the same way and set on the namespace.
     """
-    launcher_ast = ast.parse(read_launcher_source(info.launcher_module))
-    # Everything but the module docstring and ``from __future__`` (illegal inside a
-    # function) is inlined into ``_make_helion_runtime``; the launcher's own imports
-    # come along as function-local imports.
-    launcher_stmts = [
+    from ..runtime import _grid_range_length
+
+    functions = host_functions_read(body)
+    host_functions: list[ast.stmt] = []
+    namespace = "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
+    if functions:
+        host_functions = private_module_statements(
+            "".join(inspect.getsource(fn) for fn in functions),
+            "_make_helion_functions",
+            [fn.__name__ for fn in functions],
+        )
+        namespace += "helion.__dict__.update(_make_helion_functions().__dict__)\n"
+    module = ast.parse(
+        f"{namespace}{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
+    )
+    return [
+        *private_module_statements(
+            read_launcher_source(info.launcher_module)
+            + "\n"
+            + inspect.getsource(_grid_range_length),
+            "_make_helion_runtime",
+            dependency_free_runtime_names(info),
+            doc=_SHIM_DOC,
+            bind_builtins=True,
+        ),
+        *host_functions,
+        *module.body,
+    ]
+
+
+def private_module_statements(
+    source: str,
+    factory: str,
+    exports: Sequence[str],
+    doc: str | None = None,
+    *,
+    bind_builtins: bool = False,
+) -> list[ast.stmt]:
+    """Module ``source`` inlined into a private function ``factory`` that
+    returns its ``exports`` on a ``types.SimpleNamespace``, as AST statements:
+    none of its names land at module level, where they could clash with the
+    generated kernel.
+
+    Built by editing the AST: everything but the module docstring and
+    ``from __future__`` (illegal inside a function) is spliced into the
+    function, the module's own imports becoming function-local imports, and
+    its ``global`` declarations become ``nonlocal`` (its module-level state is
+    a local of ``factory`` once inlined).
+
+    ``bind_builtins``: ``factory`` starts by importing every builtin that
+    ``source`` reads (``builtins_read``), so its functions find them in its
+    scope rather than in the module's globals, where the generated kernel,
+    defined after the call of ``factory`` under its own name, hides the
+    builtin of that name (a kernel named ``type`` or ``enumerate``).  Only
+    for host code: Triton looks a name of a ``triton.jit`` function up in
+    its globals and closure before its own builtins, and would take a
+    builtin found there for its device function of that name (``min``,
+    ``max``, ``print``).  The host code of a module inlined at module level
+    (the launcher slice of Pallas's pure-JAX module) does not go through a
+    factory, and is not bound.
+    """
+    source_ast = ast.parse(source)
+    statements = [
         stmt
-        for stmt in launcher_ast.body
+        for stmt in source_ast.body
         if not _is_future_import(stmt) and not _is_docstring_expr(stmt)
     ]
-    # The launcher's module-level state (e.g. a ``global``-mutated cache) becomes a
-    # ``_make_helion_runtime`` local once inlined, so rewrite those ``global``
-    # declarations to ``nonlocal`` -- otherwise a nested helper would look for a
-    # module global that no longer exists.
-    global_to_nonlocal = _GlobalToNonlocal(set(_module_level_names(launcher_ast)))
-    launcher_stmts = [global_to_nonlocal.visit(stmt) for stmt in launcher_stmts]
-    exports = dedupe_preserve_order([*info.runtime_helper_names, info.launcher_symbol])
-    module = ast.parse(
-        "def _make_helion_runtime():\n"
-        "    return types.SimpleNamespace()\n"
-        "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
-        f"{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
-    )
+    global_to_nonlocal = _GlobalToNonlocal(set(_module_level_names(source_ast)))
+    statements = [global_to_nonlocal.visit(stmt) for stmt in statements]
+    if bind_builtins and (names := builtins_read(source)):
+        statements.insert(
+            0,
+            ast.ImportFrom(
+                module="builtins",
+                names=[ast.alias(name=name) for name in names],
+                level=0,
+            ),
+        )
+    module = ast.parse(f"def {factory}():\n    return types.SimpleNamespace()\n")
     make_fn = module.body[0]
     assert isinstance(make_fn, ast.FunctionDef)
     return_stmt = make_fn.body[0]
     assert isinstance(return_stmt, ast.Return)
     namespace_call = return_stmt.value
     assert isinstance(namespace_call, ast.Call)
-    # Docstring explaining the shim, then the inlined launcher, then the return.
-    make_fn.body = [ast.Expr(ast.Constant(_SHIM_DOC)), *launcher_stmts, return_stmt]
+    make_fn.body = [
+        *([ast.Expr(ast.Constant(doc))] if doc is not None else []),
+        *statements,
+        return_stmt,
+    ]
     namespace_call.keywords = [
         ast.keyword(arg=name, value=ast.Name(id=name, ctx=ast.Load()))
         for name in exports
@@ -189,11 +282,115 @@ def _runtime_shim_statements(info: LauncherInfo) -> list[ast.stmt]:
     return module.body
 
 
-def dependency_free_runtime_source(info: LauncherInfo) -> str:
-    """Render the canonical dependency-free runtime shim as module source."""
-    module = ast.Module(body=_runtime_shim_statements(info), type_ignores=[])
+def inlined_module_statements(source: str, name: str) -> list[ast.stmt]:
+    """Module ``source`` inlined as a module object ``name`` of its own, as
+    AST statements, for generated code that needs the module itself and not
+    some of its names on a namespace: the device helpers that a Triton
+    kernel calls.
+
+    The module's statements become the body of a function ``_define_<name>``
+    that declares every name they bind ``global``: the names that Python's
+    symbol table has as assigned or imported in the module's own scope
+    (definitions, assignments, imports, loop and ``with`` targets, also under
+    an ``if``).  The function is never called: its code runs once with the
+    new module's namespace for its globals, and the function is deleted.  So
+    the names land in that module and not in the generated one, where they
+    could clash with the kernel, and every function of the source has the
+    module's namespace for its globals, as in the imported module: a helper
+    finds the module's imports and its other functions there.  (In the
+    factory of :func:`private_module_statements` it would find them in a
+    closure, which Triton's compiler follows and its CPU interpreter does
+    not.)
+    """
+    statements = [
+        _UnannotatedModuleScope().visit(stmt)
+        for stmt in ast.parse(source).body
+        if not _is_future_import(stmt) and not _is_docstring_expr(stmt)
+    ]
+    scope = symtable.symtable(
+        ast.unparse(ast.Module(body=statements, type_ignores=[])), name, "exec"
+    )
+    names = sorted(
+        symbol.get_name()
+        for symbol in scope.get_symbols()
+        if symbol.is_assigned() or symbol.is_imported()
+    )
+    module = ast.parse(
+        f"def _define_{name}():\n"
+        "    pass\n"
+        f"{name} = types.ModuleType({name!r})\n"
+        f"types.FunctionType(_define_{name}.__code__, vars({name}))()\n"
+        f"del _define_{name}\n"
+    )
+    define = module.body[0]
+    assert isinstance(define, ast.FunctionDef)
+    if statements:
+        define.body = [*([ast.Global(names=names)] if names else []), *statements]
+    ast.fix_missing_locations(module)
+    return module.body
+
+
+class _UnannotatedModuleScope(ast.NodeTransformer):
+    """A module-scope ``name: T = value`` as ``name = value`` (a bare
+    ``name: T`` as ``pass``): a name that is declared ``global`` cannot be
+    annotated.  A function's and a class's body are other scopes."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        if node.value is None:
+            return ast.copy_location(ast.Pass(), node)
+        return ast.copy_location(
+            ast.Assign(targets=[node.target], value=node.value), node
+        )
+
+
+def builtins_read(source: str) -> list[str]:
+    """The public builtins that some scope of module ``source`` reads as a
+    global (a name that no scope around the read binds) and that the module
+    does not bind at its top level, sorted."""
+    module = symtable.symtable(source, "<inlined>", "exec")
+    bound = {symbol.get_name() for symbol in module.get_symbols() if symbol.is_local()}
+    read: set[str] = set()
+    tables = [module]
+    while tables:
+        table = tables.pop()
+        tables.extend(table.get_children())
+        read.update(
+            symbol.get_name() for symbol in table.get_symbols() if symbol.is_global()
+        )
+    return sorted(
+        name
+        for name in read - bound
+        if not name.startswith("_") and name in vars(builtins)
+    )
+
+
+def dependency_free_runtime_source(info: LauncherInfo, body: ast.AST) -> str:
+    """Render the dependency-free runtime shim for ``body`` as module source."""
+    module = ast.Module(body=_runtime_shim_statements(info, body), type_ignores=[])
     ast.fix_missing_locations(module)
     return ast.unparse(module)
+
+
+def imports_helion(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".")[0] == "helion" for alias in node.names):
+                return True
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "").split(".")[0] == "helion"
+        ):
+            return True
+    return False
 
 
 def _is_future_import(node: ast.stmt) -> bool:

@@ -32,13 +32,17 @@ from ..aten_lowering import argmax_lowering
 from ..aten_lowering import argmin_lowering
 from ..aten_lowering import baddbmm_lowering
 from ..aten_lowering import bmm_lowering
+from ..aten_lowering import codegen_full
+from ..aten_lowering import codegen_scalar_tensor
 from ..aten_lowering import expand_lowering
+from ..aten_lowering import full_lowering
 from ..aten_lowering import gather_lowering
 from ..aten_lowering import iota_lowering
 from ..aten_lowering import mm_lowering
 from ..aten_lowering import permute_lowering
 from ..aten_lowering import reshape_lowering
 from ..aten_lowering import rolled_reduction_iota_index
+from ..aten_lowering import scalar_tensor_lowering
 from ..aten_lowering import sort_lowering
 from ..aten_lowering import squeeze_lowering
 from ..aten_lowering import stack_lowering
@@ -48,10 +52,13 @@ from ..aten_lowering import view_dtype_lowering
 from ..aten_lowering import view_lowering
 from ..aten_lowering import where_lowering
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _to_sympy
 from ..dtype_utils import cast_ast
 from .argreduce import codegen_cute_tile_argreduce
 from .cute_mma import codegen_cute_mma
 from .cute_mma import codegen_cute_mma_direct_mm
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_read
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import CuteShapeChainView
@@ -63,6 +70,8 @@ from .iota_utils import cute_free_arange_lanes
 from .iota_utils import cute_free_arange_memory_index_positions
 from .iota_utils import cute_iota_has_atomic_tensor_index_only_users
 from .iota_utils import cute_iota_is_free_memory_index
+from .iota_utils import cute_padded_range_reduction_block
+from .math_templates import bool_extremum_expr
 from .matmul_fallback import _emit_cute_matmul
 from .matmul_fallback import _emit_cute_matmul_n_collapse
 from .matmul_utils import cute_lower_rhs_for_matmul
@@ -80,20 +89,21 @@ from .matmul_utils import cute_synthetic_lane_k_extent
 from .matmul_utils import emit_cute_serial_mm_from_load_views
 from .matmul_utils import emit_cute_serial_scalar_mm_from_loads
 from .matmul_utils import emit_cute_synthetic_lane_fold_mm
-from .strategies import is_pure_matmul_role_lifecycle_config
+from .memory_ops import _cute_constant_along_needs
+from .memory_ops import is_raw_e4m3fn_load_value
+from .state import cute_codegen_state
+from .synthetic_axes import allocate_arange_coord
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..generate_ast import GenerateAST
 
 _SYNTHETIC_LANE_FOLD_UNSUPPORTED = (
     "CuTe synthetic-lane K matmul fold only supports scaled or permuted "
     "direct-load operands"
 )
-
-
-def _requested_pure_matmul_role_lifecycle(ctx: LoweringContext) -> bool:
-    return is_pure_matmul_role_lifecycle_config(ctx.cg.device_function.config)
 
 
 def _requested_tcgen05_flat_role_coordinates(ctx: LoweringContext) -> bool:
@@ -142,13 +152,55 @@ def _serial_mm_from_load_views(
     if result is not None:
         if _requested_tcgen05_flat_role_coordinates(ctx):
             _reject_tcgen05_flat_role_coordinates_fallback()
-        if _requested_pure_matmul_role_lifecycle(ctx):
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05_strategy='pure_matmul_role_lifecycle' requires the "
-                "active-K-loop tcgen05 matmul lowering, not serial scalar fallback",
-            )
     return result
+
+
+def _converted_fill_cute(ctx: LoweringContext, node: Node, value: object) -> object:
+    """One element per thread: the fill's ``value`` converted as the
+    pointwise lowering converts it, where that is not the DSL's own
+    conversion: an integer or a bool to the float dtype
+    (``integer_to_float_expr``), where MLIR could fold an 8-bit float
+    conversion into it, and a constant of the config or a literal to a
+    16-bit float or to fp32, which the fill holds as a tensor of its dtype
+    does (``converted_scalar``, ``fill_literal_in_dtype``); None for any
+    other fill."""
+    from .handler_ops import converted_scalar
+    from .handler_ops import fill_literal_in_dtype
+    from .handler_ops import keeps_the_dsls_doubles
+    from .handler_ops import scalar_value_dtype
+
+    dtype = node.kwargs.get("dtype", torch.get_default_dtype())
+    if not isinstance(dtype, torch.dtype):
+        return None
+    if not isinstance(value, Node):
+        if keeps_the_dsls_doubles(node, ctx.cg.device_function):
+            # A fill of an expression with a reciprocal root of a number in
+            # a power keeps its double.
+            return None
+        return fill_literal_in_dtype(value, dtype)
+    value_ast = _env_arg(ctx, value)
+    if not isinstance(value_ast, ast.AST):
+        return None
+    return converted_scalar(
+        value_ast,
+        dtype,
+        scalar_value_dtype(value.meta.get("val")),
+        ctx.cg.device_function,
+        fill=True,
+        node=node,
+    )
+
+
+@full_lowering.register_codegen("cute")
+def codegen_full_cute(ctx: LoweringContext, node: Node) -> object:
+    converted = _converted_fill_cute(ctx, node, node.args[1])
+    return codegen_full(ctx, node) if converted is None else converted
+
+
+@scalar_tensor_lowering.register_codegen("cute")
+def codegen_scalar_tensor_cute(ctx: LoweringContext, node: Node) -> object:
+    converted = _converted_fill_cute(ctx, node, node.args[0])
+    return codegen_scalar_tensor(ctx, node) if converted is None else converted
 
 
 @where_lowering.register_codegen("cute")
@@ -167,8 +219,25 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
     x_ast = ensure_ast(x)
     y_ast = ensure_ast(y)
     if isinstance(output, torch.Tensor):
-        x_ast = env.backend.cast_ast(x_ast, output.dtype)
-        y_ast = env.backend.cast_ast(y_ast, output.dtype)
+        from .handler_ops import unsigned_word_numeric_type
+
+        def arm(expr: ast.AST, source: object) -> ast.AST:
+            val = source.meta.get("val") if isinstance(source, Node) else None
+            carrier = (
+                unsigned_word_numeric_type(val.dtype, ctx.cg.device_function)
+                if isinstance(val, torch.Tensor) and val.dtype != output.dtype
+                else None
+            )
+            if carrier is not None:
+                expr = expr_from_string(f"{carrier}({{value}})", value=expr)
+            if output.dtype is torch.float8_e4m3fn and is_raw_e4m3fn_load_value(source):
+                return expr_from_string(
+                    "({value}).bitcast(cutlass.Float8E4M3FN)", value=expr
+                )
+            return env.backend.cast_ast(expr, output.dtype)
+
+        x_ast = arm(x_ast, node.args[1])
+        y_ast = arm(y_ast, node.args[2])
     return expr_from_string(
         env.backend.where_expr("{cond}", "{x}", "{y}"),
         cond=ensure_ast(cond),
@@ -434,19 +503,10 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
         if k_block_id is not None or static_k_extent is not None
         else cute_static_serial_matmul_k_extent(lhs_node, rhs_node)
     )
-    env = CompileEnvironment.current()
-    size_hint = getattr(env, "size_hint", None)
-
-    def hinted(size: int | torch.SymInt) -> int:
-        if callable(size_hint):
-            hinted_size = size_hint(size)
-            assert isinstance(hinted_size, int)
-            return hinted_size
-        return int(size)
-
+    size_hint = CompileEnvironment.current().size_hint
     k_is_one = (
-        hinted(lhs_node.meta["val"].shape[-1]) == 1
-        and hinted(rhs_node.meta["val"].shape[-2]) == 1
+        _hinted_size(lhs_node.meta["val"].shape[-1], size_hint) == 1
+        and _hinted_size(rhs_node.meta["val"].shape[-2], size_hint) == 1
     )
     out_dtype = node.meta["val"].dtype if "val" in node.meta else None
     outer_acc_dtype = cute_outer_accumulator_dtype(node, is_acc_none=True)
@@ -480,12 +540,6 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
     if direct_mma_result is not None:
         if _requested_tcgen05_flat_role_coordinates(ctx):
             _reject_tcgen05_flat_role_coordinates_fallback()
-        if _requested_pure_matmul_role_lifecycle(ctx):
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05_strategy='pure_matmul_role_lifecycle' requires the "
-                "active-K-loop tcgen05 matmul lowering, not direct-mm fallback",
-            )
         # The direct warp-MMA path always yields its fp32 accumulator; round it
         # to the declared (non-fp32) output dtype so a later widening cast
         # observes the same bf16/fp16 result as every other matmul lowering.
@@ -502,12 +556,6 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
     if serial_result is not None:
         if _requested_tcgen05_flat_role_coordinates(ctx):
             _reject_tcgen05_flat_role_coordinates_fallback()
-        if _requested_pure_matmul_role_lifecycle(ctx):
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05_strategy='pure_matmul_role_lifecycle' requires the "
-                "active-K-loop tcgen05 matmul lowering, not serial scalar fallback",
-            )
         return serial_result
     if serial_k_extent is not None:
         view_result = _serial_mm_from_load_views(ctx, node, effective_out_dtype)
@@ -517,19 +565,13 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
             "cute",
             "CuTe direct mm without an active K tile only supports contiguous direct-load operands",
         )
-    if _requested_pure_matmul_role_lifecycle(ctx):
-        raise exc.BackendUnsupported(
-            "cute",
-            "tcgen05_strategy='pure_matmul_role_lifecycle' requires aten.mm "
-            "to lower through the tcgen05 K-loop path",
-        )
     if _requested_tcgen05_flat_role_coordinates(ctx):
         _reject_tcgen05_flat_role_coordinates_fallback()
     lane_fold_k = cute_synthetic_lane_k_extent(ctx.cg, k_block_id)
     if lane_fold_k is not None:
         assert k_block_id is not None
         fold_result = emit_cute_synthetic_lane_fold_mm(
-            ctx,
+            ctx.cg,
             lhs_node,
             rhs_node,
             k_block_id=k_block_id,
@@ -565,22 +607,40 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
     )
 
 
-@addmm_lowering.register_codegen("cute")
-def codegen_addmm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
-    assert not node.kwargs, "addmm kwargs not supported"
-    from .cute_mma import codegen_cute_mma
+def _hinted_size(
+    size: int | torch.SymInt, size_hint: Callable[[int | torch.SymInt], int]
+) -> int:
+    """``size`` as an int, through the environment's ``size_hint``."""
+    hinted_size = size_hint(size)
+    assert isinstance(hinted_size, int)
+    return hinted_size
 
+
+def _codegen_fused_mm_add_cute(
+    ctx: LoweringContext, node: Node, *, batched: bool
+) -> ast.AST:
+    """Shared ``aten.addmm`` / ``aten.baddbmm`` lowering (``batched`` selects
+    the baddbmm-only N-collapse fold and its error text)."""
+    from .cute_mma import codegen_cute_mma
+    from .tcgen05.fixed_n import is_suppressed_interleaved_partner
+
+    cute_state = ctx.cg.device_function.cute_state
+    if (
+        not batched
+        and cute_state.tcgen05.matmul_fx_nodes
+        and isinstance(node.args[0], Node)
+        and is_suppressed_interleaved_partner(
+            ctx.cg.device_function.codegen.codegen_graphs,
+            node,
+            committed_anchors=cute_state.tcgen05.matmul_fx_nodes,
+        )
+    ):
+        return cast("ast.AST", _env_arg(ctx, node.args[0]))
     result = codegen_cute_mma(ctx, node, with_acc=True)
     if result is not None:
         return result
     if _requested_tcgen05_flat_role_coordinates(ctx):
         _reject_tcgen05_flat_role_coordinates_fallback()
-    if _requested_pure_matmul_role_lifecycle(ctx):
-        raise exc.BackendUnsupported(
-            "cute",
-            "tcgen05_strategy='pure_matmul_role_lifecycle' requires the "
-            "active-K-loop tcgen05 addmm lowering",
-        )
     acc, lhs, rhs = map_arg(node.args, lambda arg: _env_arg(ctx, arg))
     assert isinstance(acc, ast.AST)
     assert isinstance(lhs, (ast.AST, CutePackedAffineLoad, CutePackedTerms))
@@ -617,19 +677,10 @@ def codegen_addmm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
     )
     if collective is not None:
         return collective
-    env = CompileEnvironment.current()
-    size_hint = getattr(env, "size_hint", None)
-
-    def hinted(size: int | torch.SymInt) -> int:
-        if callable(size_hint):
-            hinted_size = size_hint(size)
-            assert isinstance(hinted_size, int)
-            return hinted_size
-        return int(size)
-
+    size_hint = CompileEnvironment.current().size_hint
     k_is_one = (
-        hinted(lhs_node.meta["val"].shape[-1]) == 1
-        and hinted(rhs_node.meta["val"].shape[-2]) == 1
+        _hinted_size(lhs_node.meta["val"].shape[-1], size_hint) == 1
+        and _hinted_size(rhs_node.meta["val"].shape[-2], size_hint) == 1
     )
     if static_k_extent is None and k_block_id is None and not k_is_one:
         view_result = _serial_mm_from_load_views(
@@ -641,11 +692,25 @@ def codegen_addmm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
             "cute",
             "CuTe scalar matmul fallback requires an active K tile or a K-invariant static shortcut",
         )
+    if batched:
+        n_collapse_result = _maybe_codegen_cute_baddbmm_n_collapse(
+            ctx,
+            node,
+            lhs=lhs,
+            acc=acc,
+            lhs_node=lhs_node,
+            rhs_node=rhs_node,
+            acc_node=acc_node,
+            k_block_id=k_block_id,
+            static_k_extent=static_k_extent,
+        )
+        if n_collapse_result is not None:
+            return n_collapse_result
     lane_fold_k = cute_synthetic_lane_k_extent(ctx.cg, k_block_id)
     if lane_fold_k is not None:
         assert k_block_id is not None
         fold_result = emit_cute_synthetic_lane_fold_mm(
-            ctx,
+            ctx.cg,
             lhs_node,
             rhs_node,
             k_block_id=k_block_id,
@@ -678,6 +743,12 @@ def codegen_addmm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
         acc_node=acc_node,
         fx_node=node,
     )
+
+
+@addmm_lowering.register_codegen("cute")
+def codegen_addmm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
+    assert not node.kwargs, "addmm kwargs not supported"
+    return _codegen_fused_mm_add_cute(ctx, node, batched=False)
 
 
 def _cute_baddbmm_result_reduced_over_block(
@@ -836,129 +907,7 @@ def _maybe_codegen_cute_baddbmm_n_collapse(
 @baddbmm_lowering.register_codegen("cute")
 def codegen_baddbmm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
     assert not node.kwargs, "baddbmm kwargs not supported"
-    from .cute_mma import codegen_cute_mma
-
-    result = codegen_cute_mma(ctx, node, with_acc=True)
-    if result is not None:
-        return result
-    if _requested_tcgen05_flat_role_coordinates(ctx):
-        _reject_tcgen05_flat_role_coordinates_fallback()
-    if _requested_pure_matmul_role_lifecycle(ctx):
-        raise exc.BackendUnsupported(
-            "cute",
-            "tcgen05_strategy='pure_matmul_role_lifecycle' requires "
-            "aten.baddbmm to lower through the tcgen05 K-loop path",
-        )
-    acc, lhs, rhs = map_arg(node.args, lambda arg: _env_arg(ctx, arg))
-    assert isinstance(acc, ast.AST)
-    assert isinstance(lhs, (ast.AST, CutePackedAffineLoad))
-    acc_node = node.args[0]
-    lhs_node = node.args[1]
-    rhs_node = node.args[2]
-    assert isinstance(acc_node, Node)
-    assert isinstance(lhs_node, Node)
-    assert isinstance(rhs_node, Node)
-    assert isinstance(rhs, ast.AST)
-    rhs, packed_rhs = cute_lower_rhs_for_matmul(ctx.env, lhs, rhs_node, rhs)
-    k_block_id = cute_resolve_active_matmul_k_block_id(
-        ctx.cg,
-        lhs_node.meta["val"].shape[-1],
-        rhs_node.meta["val"].shape[-2],
-        rhs_node.meta["val"].shape[-1],
-        lhs_m_size=lhs_node.meta["val"].shape[-2],
-    )
-    if k_block_id is None and packed_rhs is not None:
-        packed_nodes, _ = packed_rhs
-        packed_node = packed_nodes[0]
-        k_block_id = cute_resolve_active_block_id(
-            ctx.cg, packed_node.meta["val"].shape[0]
-        )
-    static_k_extent = (
-        None
-        if k_block_id is not None
-        else cute_static_k_invariant_extent(lhs_node, rhs_node)
-    )
-    from .collective_matmul import mark_collective_matmul
-
-    collective = mark_collective_matmul(
-        ctx, node, k_block_id=k_block_id, lhs=lhs, rhs=rhs, acc=acc
-    )
-    if collective is not None:
-        return collective
-    env = CompileEnvironment.current()
-    size_hint = getattr(env, "size_hint", None)
-
-    def hinted(size: int | torch.SymInt) -> int:
-        if callable(size_hint):
-            hinted_size = size_hint(size)
-            assert isinstance(hinted_size, int)
-            return hinted_size
-        return int(size)
-
-    k_is_one = (
-        hinted(lhs_node.meta["val"].shape[-1]) == 1
-        and hinted(rhs_node.meta["val"].shape[-2]) == 1
-    )
-    if static_k_extent is None and k_block_id is None and not k_is_one:
-        view_result = _serial_mm_from_load_views(
-            ctx, node, node.meta["val"].dtype, acc=acc
-        )
-        if view_result is not None:
-            return view_result
-        raise exc.BackendUnsupported(
-            "cute",
-            "CuTe scalar matmul fallback requires an active K tile or a K-invariant static shortcut",
-        )
-    n_collapse_result = _maybe_codegen_cute_baddbmm_n_collapse(
-        ctx,
-        node,
-        lhs=lhs,
-        acc=acc,
-        lhs_node=lhs_node,
-        rhs_node=rhs_node,
-        acc_node=acc_node,
-        k_block_id=k_block_id,
-        static_k_extent=static_k_extent,
-    )
-    if n_collapse_result is not None:
-        return n_collapse_result
-    lane_fold_k = cute_synthetic_lane_k_extent(ctx.cg, k_block_id)
-    if lane_fold_k is not None:
-        assert k_block_id is not None
-        fold_result = emit_cute_synthetic_lane_fold_mm(
-            ctx,
-            lhs_node,
-            rhs_node,
-            k_block_id=k_block_id,
-            k_extent=lane_fold_k,
-            acc=acc,
-            out_dtype=node.meta["val"].dtype if "val" in node.meta else None,
-            acc_dtype=acc_node.meta["val"].dtype,
-            lhs_dtype=lhs_node.meta["val"].dtype,
-            rhs_dtype=rhs_node.meta["val"].dtype,
-        )
-        if fold_result is None:
-            fold_result = _serial_mm_from_load_views(
-                ctx, node, node.meta["val"].dtype, acc=acc
-            )
-        if fold_result is not None:
-            return fold_result
-        raise exc.BackendUnsupported("cute", _SYNTHETIC_LANE_FOLD_UNSUPPORTED)
-    return _emit_cute_matmul(
-        ctx.cg,
-        lhs,
-        rhs,
-        k_block_id=k_block_id,
-        static_k_extent=static_k_extent,
-        acc=acc,
-        acc_dtype=acc_node.meta["val"].dtype,
-        lhs_dtype=lhs_node.meta["val"].dtype,
-        rhs_dtype=rhs_node.meta["val"].dtype,
-        lhs_node=lhs_node,
-        rhs_node=rhs_node,
-        acc_node=acc_node,
-        fx_node=node,
-    )
+    return _codegen_fused_mm_add_cute(ctx, node, batched=True)
 
 
 def _cute_compacted_tile_begin_lane_expr(
@@ -994,6 +943,108 @@ def _cute_compacted_tile_begin_lane_expr(
     return _wrap_iota_coord_expr(ctx, expr, start, step, dtype)
 
 
+def _cute_ranges_along(node: Node, dim: int) -> set[Node]:
+    """The ``hl.arange`` nodes that the index tensor ``node`` provably varies
+    with along its dim ``dim``.
+
+    This is the walk of ``_cute_constant_along`` over (value, dim) pairs
+    (``_cute_constant_along_needs``: a reshape that keeps the dims, an
+    ``expand``, a subscript of slices, a pointwise op, whose operands line up
+    from the right), which here collects the ranges it ends at.  A dim that
+    provably holds one element has no range (a range of one element among
+    them: it holds its start on every thread and takes no coordinate), and
+    neither has a value that no rule sees through (a load, a host tensor).
+    """
+    ranges: set[Node] = set()
+    pending: list[tuple[object, int]] = [(node, dim)]
+    seen: set[tuple[Node, int]] = set()
+    while pending:
+        value, value_dim = pending.pop()
+        if not isinstance(value, Node) or (value, value_dim) in seen:
+            continue
+        seen.add((value, value_dim))
+        needs = _cute_constant_along_needs(value, value_dim)
+        if needs == []:
+            continue
+        if value.target is torch.ops.prims.iota.default:
+            ranges.add(value)
+        else:
+            pending.extend(needs or ())
+    return ranges
+
+
+def _cute_refuse_ranges_of_one_broadcast_dim(source_node: Node) -> None:
+    """Refuse the free range ``source_node`` where a load or store broadcasts
+    its index tensor together with one made of another ``hl.arange``, and
+    both vary along one dim of the broadcast shape with their ranges:
+    ``x[tile, a, b, c]`` with ``a`` of two dims reads element ``j`` of the
+    last dim at ``b[j]`` and ``c[j]``.
+
+    The two ranges would have to run on one thread coordinate.  Two ranges
+    that index one load or store never do: where their keys are the same,
+    the claim check of ``_cute_free_arange_axis_expr`` refuses the second,
+    and otherwise each has a coordinate of its own (a thread axis, or the one
+    an earlier lowering gave the other).  A thread ``(j1, j2)`` would hold
+    ``x[.., b[j1], c[j2]]``, and whatever reads the value would read other
+    elements than the access names.
+
+    A partner is an entry that the other range reaches as an index of this
+    access (``cute_free_arange_memory_index_positions``: through the ops a
+    range's coordinate is followed through) and that varies with it along
+    the dim (``_cute_ranges_along``).  An index tensor that holds one element
+    along the dim, or varies along it with this range alone (``rows +
+    offsets[cols]`` beside ``cols``), is none.  Neither is one that another
+    range reaches only through a value (``offsets[hl.arange(4)]``,
+    ``torch.abs``): that range is placed by its own uses, on this range's
+    axis or on another, which this access does not show (KNOWN_GAPS.md,
+    cute-free-ranges-met-through-a-value-on-two-thread-axes).
+    """
+    env = CompileEnvironment.current()
+    for access, position in cute_free_arange_memory_index_positions(source_node):
+        entries = access.args[1]
+        assert isinstance(entries, (list, tuple))
+        values = [
+            entry.meta.get("val") if isinstance(entry, Node) else entry
+            for entry in entries
+        ]
+        tensors = [
+            entry
+            for entry in entries
+            if isinstance(entry, Node)
+            and isinstance(entry.meta.get("val"), torch.Tensor)
+        ]
+        if len(tensors) < 2 or not env.should_broadcast_tensor_indexers(values):
+            continue
+        mine = entries[position]
+        for sized_by in env.tensor_indexer_broadcast_sources(
+            [entry.meta["val"] for entry in tensors]
+        ):
+            along = [
+                (tensors[which], _cute_ranges_along(tensors[which], dim))
+                for which, dim in sized_by
+            ]
+            if not any(
+                entry is mine and source_node in ranges for entry, ranges in along
+            ):
+                continue
+            for entry, ranges in along:
+                if entry is mine:
+                    continue
+                for other in ranges - {source_node}:
+                    if any(
+                        user is access and entries[at] is entry
+                        for user, at in cute_free_arange_memory_index_positions(other)
+                    ):
+                        raise exc.BackendUnsupported(
+                            "cute",
+                            "two hl.arange() index tensors of one load/store "
+                            "run along one dim of the shape they broadcast to "
+                            "on different thread coordinates; the SIMT "
+                            "lowering has no one coordinate for both (index "
+                            "the dim through one range)",
+                        )
+
+
 def _cute_free_arange_axis_expr(
     cg: GenerateAST,
     source_node: Node,
@@ -1013,6 +1064,7 @@ def _cute_free_arange_axis_expr(
         return None
     if not cute_iota_is_free_memory_index(source_node, cg):
         return None
+    _cute_refuse_ranges_of_one_broadcast_dim(source_node)
     # The synthetic axis is keyed by the arange dim's positional lane class
     # (``FreeArangeLanes``): the dims that meet in the kernel's values share
     # one axis whatever their start and step, so a value loaded on a lane is
@@ -1045,7 +1097,7 @@ def _cute_free_arange_axis_expr(
     # collapse: Helion indexes two tensor entries as a cartesian tile, so
     # ``x[r.unsqueeze(1), r.unsqueeze(0)]`` and ``x[r + 1, r + 2]`` both need a
     # second lane coordinate that this arange's one axis cannot provide.
-    positions = cg.cute_synthetic_arange_access_positions
+    positions = cute_codegen_state(cg).synthetic_arange_access_positions
     claimed: set[Node] = set()
     for access, position in cute_free_arange_memory_index_positions(source_node):
         if (
@@ -1058,7 +1110,7 @@ def _cute_free_arange_axis_expr(
                 "the SIMT lowering addresses one lane coordinate per thread axis",
             )
         claimed.add(access)
-    return cg.allocate_cute_synthetic_arange_coord(key, length_hint)
+    return allocate_arange_coord(cg, key, length_hint)
 
 
 def _arange_endpoint_key(value: object) -> object:
@@ -1088,7 +1140,9 @@ def _wrap_iota_coord_expr(
     if start != 0:
         expr = f"{{start}} + ({expr})"
     if dtype != torch.int32:
-        expr = f"{CompileEnvironment.current().backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(
+            expr, CompileEnvironment.current().backend.dtype_str(dtype)
+        )
     return expr_from_string(
         expr,
         start=ctx.to_ast(start),
@@ -1168,7 +1222,7 @@ def _cute_iota_expr(
         # dim is a scalar, so the range is its ``start``.
         expr = "{start}"
         if dtype != torch.int32:
-            expr = f"{env.backend.dtype_str(dtype)}({expr})"
+            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(expr, start=ctx.to_ast(start))
     length_hint: int | None = None
     if isinstance(length_arg, (int, torch.SymInt)):
@@ -1295,7 +1349,7 @@ def _cute_iota_expr(
         if start != 0:
             expr = f"{{start}} + ({expr})"
         if dtype != torch.int32:
-            expr = f"{env.backend.dtype_str(dtype)}({expr})"
+            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(
             expr,
             start=ctx.to_ast(start),
@@ -1348,7 +1402,7 @@ def _cute_iota_expr(
                 if start != 0:
                     expr = f"{{start}} + ({expr})"
                 if dtype != torch.int32:
-                    expr = f"{env.backend.dtype_str(dtype)}({expr})"
+                    expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
                 return expr_from_string(
                     expr,
                     start=ctx.to_ast(start),
@@ -1381,6 +1435,17 @@ def _cute_iota_expr(
                 ]
                 if len(grid_candidates) == 1:
                     block_id = grid_candidates[0]
+            if (
+                block_id is None
+                and (
+                    padded := cute_padded_range_reduction_block(
+                        cg, source_node, length_hint
+                    )
+                )
+                is not None
+            ):
+                block_id = padded
+                cute_codegen_state(cg).padded_range_blocks[source_node] = padded
     if block_id is None:
         if (active_expr := active_iota_expr()) is not None:
             return active_expr
@@ -1479,7 +1544,7 @@ def _cute_iota_expr(
     if start != 0:
         expr = f"{{start}} + ({expr})"
     if dtype != torch.int32:
-        expr = f"{env.backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
     return expr_from_string(
         expr,
         start=ctx.to_ast(start),
@@ -1489,6 +1554,7 @@ def _cute_iota_expr(
 
 @iota_lowering.register_codegen("cute")
 def codegen_iota_cute(ctx: LoweringContext, node: Node) -> object:
+    _refuse_size_derived_range(ctx, node.args[0])
     return _cute_iota_expr(
         ctx,
         source_node=node,
@@ -1499,8 +1565,56 @@ def codegen_iota_cute(ctx: LoweringContext, node: Node) -> object:
     )
 
 
+def _refuse_size_derived_range(ctx: LoweringContext, length: object) -> None:
+    """Refuse a range whose length is computed from a reduction dim's size
+    (``hl.arange(row.size(1) // 2)``) other than the size itself, unless the
+    dim's block size gives it the value the dim's extent gives, with any other
+    block size in it (``row.size(1) // row.size(0)``) from the config on both
+    sides.  The range runs over the lanes of the dim registered for its
+    shape, which keeps the length traced over the block size
+    (``resolve_reduction_sizes``): half of 129 columns, in 64-column chunks,
+    would run 32 lanes, not 64."""
+    from ..generate_ast import GenerateAST
+    from .cute_reshape import _resolve_tile_extent
+
+    value = length.meta.get("val") if isinstance(length, Node) else length
+    if not isinstance(value, torch.SymInt):
+        return
+    env = CompileEnvironment.current()
+    expr = value.node.expr
+    if env.get_block_id(expr) is not None:
+        return
+    reductions = [
+        (symbol, env.block_sizes[block_id])
+        for symbol in expr.free_symbols
+        if (block_id := env.get_block_id(symbol)) is not None
+        and env.block_sizes[block_id].reduction
+    ]
+    if not reductions:
+        return
+    extents = {
+        symbol: _to_sympy(info.size)
+        for symbol, info in reductions
+        if isinstance(info.size, (int, torch.SymInt))
+    }
+    assert isinstance(ctx.cg, GenerateAST)
+    config = ctx.cg.device_function.config
+    traced = _resolve_tile_extent(value, env, config)
+    extent = expr.xreplace(extents)
+    assert isinstance(extent, sympy.Expr)
+    if (
+        traced is None
+        or len(extents) < len(reductions)
+        or _resolve_tile_extent(extent, env, config) != traced
+    ):
+        raise exc.BackendUnsupported(
+            "cute", "a range whose length is computed from a reduction dim's size"
+        )
+
+
 @arange_default_lowering.register_codegen("cute")
 def codegen_arange_default_cute(ctx: LoweringContext, node: Node) -> object:
+    _refuse_size_derived_range(ctx, node.args[0])
     return _cute_iota_expr(
         ctx,
         source_node=node,
@@ -1598,59 +1712,233 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     assert isinstance(dim, int)
     assert isinstance(index_node, Node)
 
-    from ...language.memory_ops import _cute_combined_mask
-    from ...language.memory_ops import _cute_index_exprs
     from ...language.memory_ops import load
+    from ..generate_ast import GenerateAST
+    from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
+    from ..tile_strategy import DeviceLoopState
+    from ..tile_strategy import NDTileStrategy
+    from ..variable_origin import GridOrigin
+    from .cute_reshape import _resolve_tile_extent
+    from .emitters.memory_access import _cute_active_index_var
+    from .emitters.memory_access import _cute_combined_mask
+    from .emitters.memory_access import _cute_remap_block_id
+    from .emitters.memory_access import _cute_resolve_subscript
 
     if input_node.target is not load:
         raise exc.BackendUnsupported("cute", "torch.gather input")
-    tensor_node = input_node.args[0]
-    if not isinstance(tensor_node, Node):
-        raise exc.BackendUnsupported("cute", "torch.gather tensor input")
+    unsupported = "torch.gather source must be an unmasked rectangular load; materialize the source and gather outside the kernel"
+    tensor_node, indices, extra_mask, _ = input_node.args
+    if (
+        not isinstance(tensor_node, Node)
+        or not isinstance(indices, (list, tuple))
+        or (extra_mask is not None and extra_mask is not True)
+    ):
+        raise exc.BackendUnsupported("cute", unsupported)
     tensor = tensor_node.meta["val"]
     if not isinstance(tensor, torch.Tensor):
-        raise exc.BackendUnsupported("cute", "torch.gather tensor input")
-    input_subscript = input_node.args[1]
-    if not isinstance(input_subscript, (list, tuple)):
-        raise exc.BackendUnsupported("cute", "torch.gather input subscript")
-
-    ndim = len(input_subscript)
-    if dim < 0:
-        dim += ndim
-    if not (0 <= dim < ndim):
-        raise exc.InvalidReductionDim(dim)
-
-    proxy_subscript = cast(
-        "list[object]",
-        list(map_arg(tuple(input_subscript), lambda arg: arg.meta["val"])),
-    )
-    ast_subscript = cast(
-        "list[object]",
-        list(map_arg(tuple(input_subscript), lambda arg: _env_arg(ctx, arg))),
-    )
-    index_ast = _env_arg(ctx, index_node)
-    assert isinstance(index_ast, ast.AST)
-    proxy_subscript[dim] = index_node.meta["val"]
-    ast_subscript[dim] = index_ast
-
-    from ..generate_ast import GenerateAST
-
+        raise exc.BackendUnsupported("cute", unsupported)
     if not isinstance(ctx.cg, GenerateAST):
         raise exc.NotAllowedInHelperFunction
+    from .loop_carries import prepare_gather_range
 
-    state = CodegenState(ctx.cg, fx_node=node, env=ctx.env)
-    index_exprs = _cute_index_exprs(
+    for active in ctx.cg.active_device_loops.values():
+        for loop in active:
+            if isinstance(loop, DeviceLoopState):
+                prepare_gather_range(loop, ctx.cg)
+    env = CompileEnvironment.current()
+    state = CodegenState(ctx.cg, fx_node=input_node, env=ctx.env)
+    proxies = [idx.meta["val"] if isinstance(idx, Node) else idx for idx in indices]
+    expressions: list[object] = [
+        _env_arg(ctx, idx) if isinstance(idx, Node) else idx for idx in indices
+    ]
+
+    # Bare tiles and full slices contribute result axes; scalar indices select
+    # planes. A direct identity iota selects a prefix starting at zero.
+    axes: list[int] = []
+    blocks: dict[int, int] = {}
+    iota_length: str | None = None
+    for pos, idx in enumerate(proxies):
+        if type(idx) is int:
+            continue
+        if isinstance(idx, torch.SymInt):
+            block = env.get_block_id(idx)
+            origin = HostFunction.current().expr_to_origin.get(idx.node.expr)
+            if origin is not None and type(origin.origin) is GridOrigin:
+                continue  # hl.grid selects one plane, not a result axis.
+            if (
+                block is None
+                or env.is_jagged_tile(block)
+                or not env.known_equal(idx, env.block_sizes[block].var)
+                or block in blocks.values()
+            ):
+                raise exc.BackendUnsupported("cute", unsupported)
+            blocks[pos] = block
+        elif isinstance(idx, torch.Tensor):
+            iota = indices[pos]
+            if not (
+                isinstance(iota, Node)
+                and iota.target is torch.ops.prims.iota.default
+                and iota.kwargs.get("start") == 0
+                and iota.kwargs.get("step") == 1
+                and idx.dtype in (torch.int32, torch.int64)
+            ):
+                raise exc.BackendUnsupported("cute", unsupported)
+            if idx.dtype == torch.int32:
+                capacity = _resolve_tile_extent(
+                    idx.shape[0], env, ctx.cg.device_function.config
+                )
+                if capacity is None or capacity - 1 > torch.iinfo(idx.dtype).max:
+                    raise exc.BackendUnsupported("cute", unsupported)
+            length = iota.args[0]
+            if isinstance(length, Node):
+                expr = _env_arg(ctx, length)
+                if not isinstance(expr, ast.AST):
+                    raise exc.BackendUnsupported("cute", unsupported)
+                iota_length = ast.unparse(expr)
+            elif type(length) is int:
+                iota_length = str(length)
+            else:
+                raise exc.BackendUnsupported("cute", unsupported)
+        elif not (isinstance(idx, slice) and idx == slice(None)):
+            raise exc.BackendUnsupported("cute", unsupported)
+        axes.append(pos)
+    # Only replay a lone iota on a scalar-indexed plane. Multiple tensor
+    # indexers can share an axis instead of denoting independent slices.
+    if iota_length is not None and len(axes) != 1:
+        raise exc.BackendUnsupported("cute", unsupported)
+    if not -len(axes) <= dim < len(axes):
+        raise exc.InvalidReductionDim(dim)
+    pos = axes[dim]
+    # A full source slice starts at zero. With a tiled index on this axis,
+    # use its local lane; two full slices share the existing load coordinate.
+    full_slice_lanes: dict[int, str] = {}
+    for result_axis, axis in enumerate(axes):
+        if axis == pos or axis in blocks:
+            continue
+        extent = index_node.meta["val"].shape[result_axis]
+        if env.known_equal(input_node.meta["val"].shape[result_axis], extent):
+            continue
+        if env.known_equal(tensor.shape[axis], 1):
+            full_slice_lanes[axis] = "0"
+            continue
+        bid = env.resolve_block_id(extent)
+        if bid is None or not env.known_equal(env.block_sizes[bid].var, extent):
+            raise exc.BackendUnsupported("cute", unsupported)
+        lane = _cute_active_index_var(state, bid)
+        if lane is None:
+            raise exc.BackendUnsupported("cute", unsupported)
+        begin = ctx.cg.tile_begin_var(_cute_remap_block_id(state, bid))
+        full_slice_lanes[axis] = f"(({lane}) - ({begin}))"
+
+    # The gather index is relative to the source tile. The original lane's
+    # mask cannot guard the selected lane at the tail of a different tile.
+    # Keep the other source dimensions' coordinates and automatic masks.
+    ids = _env_arg(ctx, index_node)
+    assert isinstance(ids, ast.AST)
+    local = ctx.cg.lift(ids, dce=True, prefix="gather_index").id
+    selected = local
+    terms = [f"({local}) >= 0"]
+    if pos in blocks:
+        block = _cute_remap_block_id(state, blocks[pos])
+        loops = ctx.cg.active_device_loops.get(block)
+        owner = loops[-1] if loops else ctx.cg.current_grid_state
+        info = owner.block_id_to_info.get(block) if owner else None
+        if info is None or info.unsigned_grid_end:
+            raise exc.BackendUnsupported("cute", unsupported)
+        end = info.end_var_name
+        end_expr = (
+            info.grid_end_expr if info.grid_end_expr is not None else info.end_expr
+        )
+        if end is None and end_expr is not None:
+            end = state.device_function.literal_expr(end_expr)
+        if end is None:
+            raise exc.BackendUnsupported("cute", unsupported)
+        begin = ctx.cg.tile_begin_var(block)
+        selected = ctx.cg.lift(
+            expr_from_string(f"cutlass.Int64({begin}) + cutlass.Int64({local})"),
+            dce=True,
+            prefix="gather_coord",
+        ).id
+        terms.append(
+            f"({local}) < ({state.device_function.block_size_var(block) or '1'})"
+        )
+
+        def physical_bound(value: str) -> str:
+            # A guarded ND loop compares signed Int32 bounds, even when
+            # the saved tensor-index value carries the same bits as Uint32.
+            if isinstance(owner, DeviceLoopState) and isinstance(
+                owner.strategy, NDTileStrategy
+            ):
+                return f"cutlass.Int32({value})"
+            return value
+
+        wide_extent = ctx.cg.unsigned_tile_edge(block, extent=True)
+        if wide_extent is not None:
+            # A literal unsigned stop must not be compared as a signed CuTe
+            # operand. Every lane of a tile with a negative signed origin fits.
+            terms.append(f"(({begin}) < 0 or ({local}) < ({wide_extent}))")
+        else:
+            # A nonnegative local index cannot move backwards unless the
+            # signed coordinate overflows. Test that and the exclusive stop
+            # directly: Uint64 zero-extends narrower signed CuTe scalars.
+            terms.extend(
+                (
+                    f"({selected}) >= ({begin})",
+                    f"({selected}) < ({physical_bound(end)})",
+                )
+            )
+        if info.mask_has_lower_bound:
+            lower = info.begin_var_name
+            if lower is None and info.begin_expr is not None:
+                lower = state.device_function.literal_expr(info.begin_expr)
+            if lower is None:
+                raise exc.BackendUnsupported("cute", unsupported)
+            terms.append(f"({selected}) >= ({physical_bound(lower)})")
+
+    # Resolve the original load before replacing the gathered coordinate. Its
+    # tile still owns its block; a neighbouring full slice cannot borrow it.
+    resolution = _cute_resolve_subscript(
         state,
-        proxy_subscript,
-        ast_subscript,
+        proxies,
+        expressions,
         tensor=tensor,
         inactive_slice_expr="None",
         inactive_singleton_slice_expr="0",
     )
+    index_exprs = resolution.index_exprs
+    for axis in axes:
+        if axis == pos or axis in full_slice_lanes:
+            proxies[axis] = 0  # The selected coordinates are guarded below.
+        elif axis not in blocks:
+            # Mask each full slice with the block that supplied its address.
+            bid = resolution.dims[axis].block_id
+            proxies[axis] = 0 if bid is None else env.block_sizes[bid].var
+    for axis, coord in full_slice_lanes.items():
+        index_exprs[axis] = coord
+        size = state.device_function.tensor_size(tensor, axis).name
+        terms.extend((f"({coord}) >= 0", f"({coord}) < ({size})"))
+    if pos in blocks and env.known_equal(tensor.shape[pos], 1):
+        index_exprs[pos] = "0"
+    else:
+        index_exprs[pos] = selected
+        physical = state.device_function.tensor_size(tensor, pos).name
+        if iota_length is not None and iota_length != physical:
+            terms.append(f"({local}) < ({iota_length})")
+        terms.extend((f"({selected}) >= 0", f"({selected}) < ({physical})"))
+    other_mask = _cute_combined_mask(state, proxies, None, tensor=tensor)
+    if other_mask is not None:
+        terms.append(other_mask)
+    mask_expr = " and ".join(f"({term})" for term in terms)
     tensor_name = ctx.cg.device_function.tensor_arg(tensor).name
-    load_expr = f"{tensor_name}[{', '.join(index_exprs)}]"
-    mask_expr = _cute_combined_mask(state, proxy_subscript, None, tensor=tensor)
+    # The read of an unsigned tensor is a signed value, and of a packed fp4
+    # tensor a signed byte (``dtypes.cute_unsigned_read``): cast back to the
+    # tensor's type, it joins the unsigned zero of its masked lanes (the DSL
+    # refuses a join of a signed and an unsigned value).  Signed, bool and
+    # float reads are returned as they are.
+    load_expr = cute_unsigned_read(
+        f"{tensor_name}[{', '.join(index_exprs)}]", tensor.dtype
+    )
     if tensor.dtype is torch.bool:
         load_expr = f"({load_expr} != cutlass.Uint8(0))"
         if mask_expr is None:
@@ -1681,9 +1969,20 @@ def _topk_args(node: Node) -> tuple[int, int, bool]:
 
 @topk_lowering.register_codegen("cute")
 def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
-    from ...language import memory_ops
-    from .memory_ops import _cute_topk_cast_input
+    from .selection.ordered_selection import topk_outputs_keep_sort_lanes
 
+    cute_state = ctx.cg.device_function.cute_state
+    if cute_state.tcgen05.matmul_fx_nodes:
+        staged = cute_state.tcgen05_staged_epilogue(
+            ctx.cg.device_function.codegen.codegen_graphs, node
+        )
+        if staged is not None and node in staged.owned_nodes:
+            from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
+
+            return (
+                cast("ast.AST", DEFERRED_TCGEN05_ROW_REDUCTION),
+                cast("ast.AST", DEFERRED_TCGEN05_ROW_REDUCTION),
+            )
     k, _, largest = _topk_args(node)
     input_node = node.args[0]
     assert isinstance(input_node, Node)
@@ -1693,28 +1992,12 @@ def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
         load = input_node.meta.get("cute_sortable_load")
     if not isinstance(load, CuteSortableLoad):
         raise exc.BackendUnsupported("cute", "torch.topk input")
-    # Output ``j`` is held on the lane at position ``j`` of the sorted input
-    # dim, which only a store addresses (``_cute_topk_store_index_exprs``);
-    # dtype conversions retain that lane. Other consumers would read it on
-    # the output dim's own lanes.
-    pending = list(node.users)
-    visited: set[Node] = set()
-    while pending:
-        output = pending.pop()
-        if output in visited:
-            continue
-        visited.add(output)
-        for user in output.users:
-            if user.target is memory_ops.store and user.args[2] is output:
-                continue
-            if _cute_topk_cast_input(user) is output:
-                pending.append(user)
-                continue
-            raise exc.BackendUnsupported(
-                "cute",
-                "torch.topk output that feeds anything but a store: its "
-                "elements are held on the lanes of the sorted input dim",
-            )
+    if not topk_outputs_keep_sort_lanes(node):
+        raise exc.BackendUnsupported(
+            "cute",
+            "torch.topk output that feeds anything but a store: its "
+            "elements are held on the lanes of the sorted input dim",
+        )
     if k == 1 and CompileEnvironment.current().known_equal(input_tensor.shape[-1], 1):
         # A singleton keeps its original masked load and has index zero. Its
         # size-one axis has no block owner or sorting coordinates to publish.
@@ -1733,12 +2016,26 @@ class NumericExtremumLowering(Lowering):
     def codegen(self, ctx: LoweringContext, node: Node) -> ast.AST:
         backend = CompileEnvironment.current().backend
         dtype = node.meta["val"].dtype
-        operands = map_arg(node.args, lambda arg: _env_arg(ctx, arg))
-        assert all(isinstance(arg, ast.AST) for arg in operands)
-        left, right = (
-            backend.cast_ast(cast("ast.AST", arg), dtype) for arg in operands
-        )
+        from .handler_ops import unsigned_word_numeric_expr
+
+        def operand(source: object) -> ast.AST:
+            assert isinstance(source, Node)
+            value = _env_arg(ctx, source)
+            assert isinstance(value, ast.AST)
+            numeric = unsigned_word_numeric_expr(
+                value, source.meta["val"].dtype, ctx.cg.device_function
+            )
+            return backend.cast_ast(numeric, dtype)
+
+        left, right = map(operand, node.args)
         operation = "min" if node.target is torch.ops.aten.fmin.default else "max"
+        if dtype == torch.bool:
+            # No ``cute.math`` extremum: it orders one-bit values as signed ones.
+            return expr_from_string(
+                bool_extremum_expr(operation, "{left}", "{right}"),
+                left=left,
+                right=right,
+            )
         if dtype == torch.float32:
             cg = cast("GenerateAST", ctx.cg)
             module = "helion.runtime.cute.register_tensor"

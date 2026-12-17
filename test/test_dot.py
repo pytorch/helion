@@ -27,6 +27,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import get_test_dot_precision
+from helion._testing import in_ref_eager_mode
 from helion._testing import is_cuda
 from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
@@ -34,7 +35,6 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
-from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 import helion.language as hl
 
@@ -341,6 +341,45 @@ class TestDot(RefEagerTestBase, TestCase):
             sums, torch.exp(x).sum(-1)[:, None].expand(32, 32), rtol=1e-4, atol=1e-4
         )
 
+    @skipIfRefEager("Compares generated code")
+    @skipIfNotTriton("The transposed-operand loads are a Triton lowering")
+    @skipIfFn(lambda: not _compat.is_hip(), "transposed_dot_loads is a ROCm option")
+    def test_hl_dot_transposed_operand_loads(self):
+        """Both operands reach the dot through a transpose; with
+        ``transposed_dot_loads`` they are loaded in the transposed order
+        (test_transposed_dot_loads.py), which must give the same result as
+        transposing the loaded tiles."""
+
+        def transposed_operands(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            k, m = x.size()
+            n = y.size(0)
+            out = torch.empty([m, n], device=x.device, dtype=torch.float32)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = hl.dot(x[tile_k, tile_m].T, y[tile_n, tile_k].T, acc=acc)
+                out[tile_m, tile_n] = acc
+            return out
+
+        def compile_and_run(fold: bool) -> tuple[str, torch.Tensor]:
+            config = helion.Config(
+                block_sizes=[32, 32, 32], num_stages=2, transposed_dot_loads=fold
+            )
+            kernel = helion.kernel(
+                transposed_operands, static_shapes=True, config=config
+            )
+            return code_and_output(kernel, (x, y))
+
+        # Masked tiles along every dim.
+        x = torch.randn(72, 100, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(80, 72, device=DEVICE, dtype=torch.bfloat16)
+        code, out = compile_and_run(fold=True)
+        plain_code, plain_out = compile_and_run(fold=False)
+        torch.testing.assert_close(out, x.float().T @ y.float().T, rtol=1e-3, atol=1e-3)
+        self.assertEqual(plain_code.count("tl.permute"), 2)
+        self.assertEqual(code.count("tl.permute"), 0)
+        self.assertTrue(torch.equal(out, plain_out))
+
     @skipIfCudaCapabilityLessThan((9, 0), reason="FP8 requires CUDA capability >= 9.0")
     def test_hl_dot_masks_computed_float8_operands_along_k(self):
         """Float8 conversions of computed operands hold real values past the K
@@ -413,7 +452,6 @@ class TestDot(RefEagerTestBase, TestCase):
         # Check that we cast the result to acc_dtype
         self.assertIn("tl.cast", code3)
 
-    @skipIfTileIR("not yet verified on TileIR")
     @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
     def test_hl_dot_out_dtype_argument(self):
         @helion.kernel(
@@ -503,7 +541,6 @@ class TestDot(RefEagerTestBase, TestCase):
         expected = torch.bmm(A, B).to(result.dtype) * 2
         torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)
 
-    @skipIfTileIR("not yet verified on TileIR")
     def test_hl_dot_3d_out_dtype(self):
         @helion.kernel(
             config=helion.Config(block_sizes=[1, 16, 16]),
@@ -1557,7 +1594,7 @@ for input_dtype, acc_dtype, static_shapes_option in itertools.product(
         # For e4m3fn tests, only skip if GPU capability < 9
         _test_func = skipIfFn(
             lambda: (
-                os.environ.get("HELION_INTERPRET") == "1"
+                in_ref_eager_mode()
                 and torch.cuda.is_available()
                 and torch.cuda.get_device_capability(0)[0] < 9
             ),

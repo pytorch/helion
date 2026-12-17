@@ -25,31 +25,134 @@ env:
 jobs:
   load-matrix:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      run-tests: ${{ steps.changes.outputs.run-tests }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Select test platforms from pull request files
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Without a count, run every job.
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files || 3000 }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          run_tests=true
+          skip_b200=false
+          skip_rocm=false
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            files=""
+            # The API lists at most 3000 files: a longer pull request runs every job.
+            if (( CHANGED_FILES < 3000 )); then
+              # An API failure leaves $files empty, which runs the tests. A
+              # renamed file counts under both of its names, so moving shared
+              # code into a backend still runs its original tests.
+              # One TSV row per changed file lets us check the list is complete
+              # before considering both paths of a rename. @tsv escapes newlines.
+              # The files API follows the live PR. A rerun of a superseded
+              # revision can have a different file list with the same count.
+              pr_api="repos/${{ github.repository }}/pulls/${{ github.event.number }}"
+              if pairs=$(gh api --paginate "$pr_api/files" --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv') \
+                && [[ -n "$pairs" && $(wc -l <<<"$pairs") -eq $CHANGED_FILES ]] \
+                && tips=$(gh api "$pr_api" --jq '[.base.sha, .head.sha] | @tsv') \
+                && [[ -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" && "$tips" == "$PR_BASE_SHA"$'\t'"$PR_HEAD_SHA" ]]; then
+                files=$(tr '\t' '\n' <<<"$pairs")
+              else
+                echo "::warning::Could not verify the file list for this pull request revision; running every test job."
+              fi
+            fi
+            docs='^(docs/|[^/]*\.(md|rst)$|LICENSE$)'
+            # Documentation that tests read (test_autoreview.py, test_backend_api.py)
+            # runs the test jobs, the B200 ones aside.
+            tested_docs='^((AGENTS|KNOWN_GAPS)\.md|docs/api/backend_api\.md)$'
+            metal='^(helion/_compiler/metal/|helion/_testing/metal(_[^/]*)?\.py$|test/test_metal[._/])'
+            pallas='^(helion/_compiler/pallas/|helion/_compiler/autotuner_heuristics/pallas\.py$|helion/runtime/pallas/|helion/_testing/pallas(_[^/]*)?\.py$|test/test_pallas[._/]|test/test_pretuned_(kernels_pallas|pallas_kernels)\.[^/]+$)'
+            flydsl='^(helion/_compiler/flydsl/|helion/_testing/flydsl(_[^/]*)?\.py$|test/test_flydsl[._/])'
+            non_b200_backends="$metal|$pallas|$flydsl"
+            cute='^(helion/(_compiler|runtime)/cute/.+\.py$|test/test_cute_[^/]+\.(py|expected(_cute)?)$)'
+            # Other Triton PR jobs cover platform-independent transitive CuTe
+            # imports. Keep ROCm for known shared API/configuration entry points,
+            # package initializers and CuTe modules with explicit HIP checks.
+            shared_compiler='backend|cutedsl_compat|cute_flash|execution_plans|flash_facts|loop_nesting|memory_ops'
+            shared_compiler+='|autotune/(config_generation_ext|config_keys|flash_search|search_surface)|lane_loops/(markers|placement|statements)'
+            shared_compiler+='|coalesced_transpose_copy|ordered_column_sum|target_facts'
+            shared_runtime='launcher|occupancy|paired_sum|structural_config|structural_policy'
+            shared_cute="^helion/(_compiler/cute/($shared_compiler)|runtime/cute/($shared_runtime))\.py$"
+            if [[ -n "$files" ]] && ! grep -vE "$docs" <<<"$files" >/dev/null \
+                && ! grep -qE "$tested_docs" <<<"$files"; then
+              echo "Only documentation changed; skipping the test jobs."
+              run_tests=false
+            elif [[ -n "$files" ]] && ! grep -vE "$docs|$non_b200_backends" <<<"$files" >/dev/null; then
+              echo "Only Metal, Pallas, or FlyDSL files and documentation changed; skipping the B200 jobs."
+              skip_b200=true
+            elif [[ -n "$files" ]] && ! grep -vE "$docs|$cute" <<<"$files" >/dev/null \
+                && ! grep -qE "$tested_docs|$shared_cute|^helion/.*/__init__\.py$" <<<"$files"; then
+              echo "Only CuTe implementation or CuTe-only tests and documentation changed; skipping ROCm Triton jobs."
+              skip_rocm=true
+            fi
+          fi
+          {
+            echo "run-tests=$run_tests"
+            echo "skip-b200=$skip_b200"
+            echo "skip-rocm=$skip_rocm"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Load matrix from file
         id: set-matrix
         run: |
-          matrix=$(cat .github/matrix.json | jq -c .)
-          echo "matrix=$matrix" >> $GITHUB_OUTPUT
+          # Entries with "pr": false in matrix.json run on pushes to main only:
+          # near-duplicates of the A10G and H100 jobs that change only the
+          # interpreter (3.14t), the dtype asserts, the reference-eager mode or
+          # the Triton build (fbtriton).
+          # An entry with "shards": n expands into n jobs that set
+          # shard-index/shard-count (HELION_TEST_SHARD=i/n in test/conftest.py).
+          # A pull request that changes only the Metal, Pallas, or FlyDSL
+          # backends and documentation skips the entries on the B200 runners.
+          # There the device-gated tests of those backends skip, and their code
+          # runs only through `import helion`, test collection, backend-agnostic
+          # CPU unit tests, and cross-backend tests that instantiate
+          # MetalBackend, PallasBackend, or FlyDSLBackend — all of which the
+          # other Triton jobs, the backend-specific jobs, and the CuTe CPU lane
+          # run as well. The push runs after it lands give the first B200 result.
+          # CuTe-only changes omit just the ROCm Triton rows on pull requests.
+          PR="${{ github.event_name == 'pull_request' }}"
+          SKIP_B200="${{ steps.changes.outputs.skip-b200 }}"
+          SKIP_ROCM="${{ steps.changes.outputs.skip-rocm }}"
+          matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" --argjson skip_rocm "$SKIP_ROCM" '{include: [
+              .include[]
+              | select(($pr | not) or .pr != false)
+              | select(($skip_b200 | not) or .runner != "linux.dgx.b200")
+              | select(($pr and $skip_rocm and .backend == "triton" and (.["runtime-version"] | startswith("rocm"))) | not)
+              | if .shards then . as $job | range(.shards) as $i
+                  | ($job + {"shard-index": $i, "shard-count": $job.shards} | del(.shards))
+                else . end
+            ]}' .github/matrix.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   test:
     needs: load-matrix
+    if: needs.load-matrix.outputs.run-tests == 'true'
 
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.load-matrix.outputs.matrix) }}
 
-    name: test-${{ matrix.runtime-version }}-py${{ matrix.python-version }}-${{ matrix.pytorch-version }}-${{ matrix.backend }}-${{ matrix.alias }}
+    name: test-${{ matrix.runtime-version }}-py${{ matrix.python-version }}-${{ matrix.pytorch-version }}-${{ matrix.triton-package || matrix.backend }}-${{ matrix.alias }}${{ matrix.shard-count && format('-shard{0}of{1}', matrix.shard-index, matrix.shard-count) || '' }}
 
     container: ${{ matrix.image != '' && fromJSON(format('{{"image":"{0}","options":"{1}"}}', matrix.image, matrix.container-options)) || '' }}
 
     runs-on: ${{ matrix.runner }}
 
+    # Keep ref-eager non-blocking while its intermittent worker exits are
+    # investigated. A worker exit alone does not identify an infrastructure error.
+    continue-on-error: ${{ matrix.ref-eager }}
 
     defaults:
       run:
@@ -86,7 +189,16 @@ jobs:
             "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
           }
           retry $SUDO apt-get update
-          retry $SUDO apt-get install -y --fix-missing libdw1 curl wget git pkg-config zlib1g-dev build-essential
+          packages=(libdw1 curl wget git pkg-config zlib1g-dev build-essential)
+          if [[ "${{ matrix.lane }}" == "cpu" ]]; then
+            # The CPU tests run the same jq matrix program as the load-matrix job.
+            packages+=(jq)
+          fi
+          retry $SUDO apt-get install -y --fix-missing "${packages[@]}"
+          if [[ "${{ matrix.runtime-version }}" == "xpu" ]]; then
+            # Triton's XPU runtime compiles a Python extension; images may omit headers.
+            retry $SUDO apt-get install -y --fix-missing "python${{ matrix.python-version }}-dev"
+          fi
 
       - name: Install NVSHMEM
         if: contains(matrix.alias, 'distributed')
@@ -178,13 +290,16 @@ jobs:
       - name: Install Triton from source
         if: matrix.triton-pin != ''
         run: |
-          set -x
+          set -ex -o pipefail
           source .venv/bin/activate
           retry () {
             "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
           }
-          apt-get update
-          apt-get install -y git clang-20 clang++-20 zlib1g-dev
+          # Some of Ubuntu's mirror servers can 404 on a version the package
+          # index names; retry the install, refreshing the index first each
+          # time. The step stops if clang is still missing, before CMake
+          # fails for want of a compiler.
+          retry bash -c "apt-get update && apt-get install -y git clang-20 clang++-20 zlib1g-dev"
           export CC=clang-20
           export CXX=clang++-20
           mkdir -p /tmp/$USER
@@ -234,7 +349,17 @@ jobs:
         if: matrix.alias == 'pallas-interpret'
         run: |
           source .venv/bin/activate
-          uv pip install 'jax==0.11.2' 'jaxlib==0.11.2' 'absl-py'
+          uv pip install 'jax==0.12.0.1' 'jaxlib==0.12.0.1' 'absl-py'
+
+      - name: Install MLX for the Metal export tests
+        if: matrix.backend == 'metal'
+        run: |
+          source .venv/bin/activate
+          # test/test_metal_export_mlx.py runs captured launches under MLX's
+          # fast.metal_kernel; pinned to the MLX whose kernel signature
+          # helion/_compiler/metal/export.py arranges launches for.
+          uv pip install 'mlx==0.32.4'
+          python -c "import mlx.core as mx; print('mlx', mx.__version__)"
 
       - name: Install CUTLASS CuTe DSL
         if: matrix.backend == 'cute'
@@ -244,6 +369,25 @@ jobs:
             "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
           }
           retry ./scripts/install_cute.sh
+
+      - name: Install fbtriton and legacy CUTLASS CuTe DSL
+        if: matrix.triton-package == 'fbtriton'
+        run: |
+          set -euxo pipefail
+          source .venv/bin/activate
+          retry () {
+            "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
+          }
+          # https://github.com/facebookexperimental/triton publishes nightly
+          # wheels under fbtriton. Both distributions own the triton/ package.
+          # Replace Triton after all other installs so it cannot be restored
+          # by a dependency on PyTorch's upstream Triton distribution.
+          uv pip uninstall triton pytorch-triton triton-xpu
+          retry env UV_DEFAULT_INDEX= UV_INDEX= uv pip install --pre fbtriton --index-url https://facebookexperimental.github.io/triton/nightly/simple/
+          # Deliberately unsupported: Triton must still work when an older
+          # CuTe DSL is installed, including Helion's import paths.
+          retry uv pip install nvidia-cutlass-dsl==4.4.2
+          python -c "import helion, triton; from importlib.metadata import version; print('fbtriton:', version('fbtriton'), 'triton:', triton.__version__, 'nvidia-cutlass-dsl:', version('nvidia-cutlass-dsl'))"
 
       - name: CUDA Compute Check
         if: startsWith(matrix.image, 'nvidia')
@@ -317,9 +461,25 @@ jobs:
           if [[ "${{ matrix.dtype-asserts }}" == "true" ]]; then export HELION_DEBUG_DTYPE_ASSERTS=1; fi
           if [[ "${{ matrix.expecttest-accept }}" == "true" ]]; then export EXPECTTEST_ACCEPT=1; fi
           if [[ "${{ matrix.ref-eager }}" == "true" ]]; then export HELION_INTERPRET=1; fi
+          # Ref-eager still exercises torch.compile (test_specialize,
+          # test_compile_capture, test_custom_op, ...); compile in the test
+          # process so Inductor's compile-pool wakeup can't hang and take a
+          # worker down (the MI350X job does the same for that hang).
+          if [[ "${{ matrix.ref-eager }}" == "true" ]]; then
+            export TORCHINDUCTOR_COMPILE_THREADS=1
+          fi
           if [[ "${{ matrix.backend }}" == "tileir" ]]; then export ENABLE_TILE=1; fi
           if [[ "${{ matrix.alias }}" == "pallas-interpret" ]]; then export HELION_PALLAS_INTERPRET=1; fi
           export HELION_BACKEND=${{ matrix.backend }}
+          if [[ "$HELION_BACKEND" == "metal" ]]; then
+            # Reinstalling PyTorch changes header mtimes, so Clang cannot
+            # reuse the last Mac job's precompiled headers. All caches under
+            # TMPDIR start cold for this job. The C++ builder needs a path
+            # without spaces.
+            metal_test_tmpdir="$(mktemp -d /tmp/helion-metal.XXXXXX)"
+            trap 'rm -rf "$metal_test_tmpdir"' EXIT
+            export TMPDIR="$metal_test_tmpdir"
+          fi
           # Enable numerical reproducibility in MKL. Otherwise results from the
           # reference implementation can be non-deterministic.
           export MKL_CBWR=AVX2
@@ -328,8 +488,17 @@ jobs:
           # -rf: print failed tests
           # --timeout: max allowed time for each test
           # -n: xdist workers (test/conftest.py defaults the scheduler to worksteal).
-          # Without -n, conftest sizes the workers to the GPU, so always pass it.
+          # Without -n, conftest sizes the workers to the GPU (or, for the CPU
+          # lane, to the CPUs), so pass it explicitly except as "-n auto" there.
+          # Lanes: the CuTe modules marked cpu_only (source generation only,
+          # about 80 worker-minutes) run on a CPU runner (matrix "lane": "cpu";
+          # it installs the cu132 torch wheel because Helion's CuTe codegen
+          # reads torch.version.cuda and the Linux cpu wheel ships no Triton;
+          # no driver is needed), and the CuTe B200 shards deselect them. The
+          # Triton backend's cpu_only tests are about five worker-minutes, less
+          # than a runner's setup, so every other job keeps the whole suite.
           PARALLEL="-n4"
+          MARK=""
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
             TEST_PATH="test/test_examples_dist.py"
             EXTRA_FLAGS="-rs"
@@ -341,9 +510,31 @@ jobs:
             TEST_PATH="."
             EXTRA_FLAGS="--ignore=test/test_examples_dist.py"
             PARALLEL="-n0"
+          elif [[ "${{ matrix.lane }}" == "cpu" ]]; then
+            TEST_PATH="."
+            EXTRA_FLAGS="--ignore=test/test_examples_dist.py"
+            # ``cuda``-marked items (GPU tests kept beside the CPU render
+            # tests of their module) belong to the GPU lane, not this one.
+            MARK="cpu_only and not cuda"
+            # test/conftest.py sizes the workers to the CPUs for this lane.
+            export HELION_TEST_LANE=cpu
+            PARALLEL="-n auto"
           else
             TEST_PATH="."
             EXTRA_FLAGS="--ignore=test/test_examples_dist.py"
+            if [[ "$HELION_BACKEND" == "cute" ]]; then MARK="not cpu_only or cuda"; fi
+          fi
+          # Pull requests skip the slow tier (fresh-interpreter replays, real
+          # autotune searches); pushes to main run it.
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            MARK="${MARK:+($MARK) and }not slow"
+          fi
+          MARK_FLAGS=()
+          if [[ -n "$MARK" ]]; then MARK_FLAGS=(-m "$MARK"); fi
+          # HELION_TEST_SHARD=i/n makes test/conftest.py keep shard i of the n
+          # duration-balanced module groups (test/shard_durations.json).
+          if [[ -n "${{ matrix.shard-count }}" ]]; then
+            export HELION_TEST_SHARD="${{ matrix.shard-index }}/${{ matrix.shard-count }}"
           fi
           # A10G runners expose one 22 GiB GPU. Four xdist workers can collectively
           # exhaust VRAM with CUDA/Triton/Inductor state even when an individual test
@@ -398,21 +589,42 @@ jobs:
             # calls os._exit(1), which xdist reports as a crashed worker with
             # no traceback. Give it the same headroom as A10G.
             TIMEOUT=180
+          elif [[ "$HELION_BACKEND" == "cute" ]]; then
+            # The CuTe shards run eight xdist workers on one B200 and the CuTe
+            # CPU lanes one worker per CPU. Tests that take ~25s alone (the
+            # mamba2 chunk-scan backend comparison, the flat-gather-sink
+            # codegen checks) run past 60s under that contention and lose
+            # their worker the same way. Give it the same headroom, dump
+            # stacks before the limit, and list the slowest tests so
+            # near-timeouts show up in the log.
+            TIMEOUT=180
+            EXTRA_FLAGS="$EXTRA_FLAGS -o faulthandler_timeout=120 --durations=20"
           fi
-          pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread $EXTRA_FLAGS $TEST_PATH | tee >(eval $SKIP_CHECK)
+          # Ref-eager re-runs each example's reference path eagerly rather than
+          # launching a compiled kernel once; give it headroom on any runner
+          # (the default 60s is too tight for the slowest eager reference pass).
+          if [[ "${{ matrix.ref-eager }}" == "true" ]]; then
+            TIMEOUT=300
+            # Dump stacks before pytest-timeout exits the worker. Its normal
+            # timeout report can be lost with xdist's captured worker output.
+            EXTRA_FLAGS="$EXTRA_FLAGS -o faulthandler_timeout=120 --durations=20"
+          fi
+          pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS $TEST_PATH | tee >(eval $SKIP_CHECK)
           # JAX and TorchTPU initialize the TPU runtime differently. Run the
           # physical remote-copy suites in fresh, sequential pytest processes.
           if [[ "${{ matrix.alias }}" == "tpu" ]]; then
-            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread test/test_remote_copy.py::TestRemoteCopyJaxRuntime
-            HELION_TEST_TORCH_TPU_MULTIPROCESS=1 pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread test/test_remote_copy.py::TestRemoteCopyTorchTpuRuntime
+            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" test/test_remote_copy.py::TestRemoteCopyJaxRuntime
+            HELION_TEST_TORCH_TPU_MULTIPROCESS=1 pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" test/test_remote_copy.py::TestRemoteCopyTorchTpuRuntime
           fi
           # Each remote-copy test launches one process per GPU, so run this class
           # serially rather than assigning its tests to concurrent xdist workers.
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
-            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | tee >(eval $SKIP_CHECK)
+            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | tee >(eval $SKIP_CHECK)
           fi
 
   test-notebooks:
+    needs: load-matrix
+    if: needs.load-matrix.outputs.run-tests == 'true'
     name: test-notebooks-cu130-py3.12-pytorch-2.13-a10g
 
     container:

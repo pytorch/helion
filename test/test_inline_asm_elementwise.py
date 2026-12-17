@@ -39,6 +39,93 @@ _MUL_F32X2_ASM = """
 
 @onlyBackends(["triton", "cute"])
 class TestInlineAsmElementwise(RefEagerTestDisabled, TestCase):
+    def _check_discarded_impure_outputs(self, multiple_outputs: bool) -> None:
+        @helion.kernel(autotune_effort="none")
+        def kernel_discarded_impure(
+            x: torch.Tensor, addresses: torch.Tensor, multiple: hl.constexpr
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                address = addresses[tile]
+                if multiple:
+                    hl.inline_asm_elementwise(
+                        "atom.global.exch.b32 $0, [$2], $3; mov.b32 $1, $3;",
+                        "=r,=r,l,r",
+                        [address, value],
+                        dtype=(torch.int32, torch.int32),
+                        is_pure=False,
+                        pack=1,
+                    )
+                else:
+                    hl.inline_asm_elementwise(
+                        "atom.global.exch.b32 $0, [$1], $2;",
+                        "=r,l,r",
+                        [address, value],
+                        dtype=torch.int32,
+                        is_pure=False,
+                        pack=1,
+                    )
+                out[tile] = value + 9
+            return out
+
+        # Every physical lane has a valid pointer: use one complete tile, with
+        # no tail or masked address. Keep the pointed-to allocation alive until
+        # both the external effect and the ordinary output have been checked.
+        x = torch.arange(1, 129, dtype=torch.int32, device=DEVICE)
+        effects = torch.zeros_like(x)
+        addresses = (
+            torch.arange(128, dtype=torch.int64, device=DEVICE) * effects.element_size()
+            + effects.data_ptr()
+        )
+        code, out = code_and_output(
+            kernel_discarded_impure,
+            (x, addresses, multiple_outputs),
+            block_sizes=[128],
+            num_warps=4,
+        )
+        self.assertIn(_INLINE_ASM_CALL, code)
+        torch.testing.assert_close(out, x + 9)
+        # Exchange is idempotent: this proves retention and native execution,
+        # while the separate CPU tests check whether an effect is duplicated.
+        torch.testing.assert_close(effects, x)
+
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="inline assembly requires CUDA")
+    @skipIfRocm("PTX inline assembly requires CUDA")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    def test_inline_asm_discarded_impure_single_output(self):
+        self._check_discarded_impure_outputs(False)
+
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="inline assembly requires CUDA")
+    @skipIfRocm("PTX inline assembly requires CUDA")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    def test_inline_asm_discarded_impure_multiple_outputs(self):
+        self._check_discarded_impure_outputs(True)
+
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="inline assembly requires CUDA")
+    @skipIfRocm("PTX inline assembly requires CUDA")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    def test_inline_asm_single_element_output_tuple(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel_singleton_tuple(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                (value,) = hl.inline_asm_elementwise(
+                    "add.u32 $0, $1, 7;",
+                    "=r,r",
+                    [x[tile]],
+                    dtype=(torch.int32,),
+                    is_pure=False,
+                    pack=1,
+                )
+                out[tile] = value
+            return out
+
+        x = torch.arange(32, dtype=torch.int32, device=DEVICE)
+        code, out = code_and_output(kernel_singleton_tuple, (x,))
+        self.assertIn(_INLINE_ASM_CALL, code)
+        torch.testing.assert_close(out, x + 7)
+
     @pytest.mark.skipif(
         DEVICE.type != "cuda", reason="inline_asm_elementwise is only supported on CUDA"
     )
@@ -342,8 +429,167 @@ class TestInlineAsmElementwisePacked(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(result_d, a)
 
 
+@onlyBackends(["triton"])
+@unittest.skipIf(torch.version.hip is None, "ROCm only")
+class TestTritonInlineAsmOnRocm(RefEagerTestDisabled, TestCase):
+    def test_nvptx_constraints_are_rejected(self) -> None:
+        """Triton's AMD backend drops asm with NVPTX register classes and
+        still builds, so the kernel would compute garbage: refuse it."""
+
+        @helion.kernel(autotune_effort="none")
+        def ptx_f16(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.inline_asm_elementwise(
+                    "mov.b16 $0, $1;",
+                    "=h,h",
+                    [x[tile]],
+                    dtype=torch.float16,
+                    is_pure=True,
+                    pack=1,
+                )
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def ptx_input_only(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.inline_asm_elementwise(
+                    "v_mov_b32 $0, $1",
+                    "=v,f",
+                    [x[tile]],
+                    dtype=torch.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+            return out
+
+        x = torch.ones([64], device=DEVICE)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, r"\['h'\]"):
+            ptx_f16(x.half())
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, r"\['f'\]"):
+            ptx_input_only(x)
+
+    def test_read_write_constraints(self) -> None:
+        """Without an '=' output (GCC's read-write "+v,v") LLVM aborts the
+        process, so it is refused; an input spelled "+v" still works."""
+
+        @helion.kernel(autotune_effort="none")
+        def no_output(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.inline_asm_elementwise(
+                    "v_mov_b32 $0, $1",
+                    "+v,v",
+                    [x[tile]],
+                    dtype=torch.int32,
+                    is_pure=True,
+                    pack=1,
+                )
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def plus_input(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.inline_asm_elementwise(
+                    "v_lshlrev_b32 $0, 3, $1",
+                    "=v,+v",
+                    [x[tile]],
+                    dtype=torch.int32,
+                    is_pure=True,
+                    pack=1,
+                )
+            return out
+
+        x = torch.arange(1, 65, device=DEVICE, dtype=torch.int32)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, "no '=' output"):
+            no_output(x)
+        _code, result = code_and_output(plus_input, (x,))
+        torch.testing.assert_close(result, x << 3)
+
+    def test_amdgcn_asm_runs(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def amdgcn_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.inline_asm_elementwise(
+                    "v_mov_b32 $0, $1",
+                    "=v,v",
+                    [x[tile]],
+                    dtype=torch.int32,
+                    is_pure=True,
+                    pack=1,
+                )
+            return out
+
+        x = torch.arange(1, 65, device=DEVICE, dtype=torch.int32)
+        _code, result = code_and_output(amdgcn_copy, (x,))
+        torch.testing.assert_close(result, x)
+
+
 @onlyBackends(["cute"])
 class TestCuteInlineAsmElementwise(RefEagerTestDisabled, TestCase):
+    @pytest.mark.skipif(
+        DEVICE.type != "cuda", reason="inline_asm_elementwise is only supported on CUDA"
+    )
+    @skipIfRocm("only works on cuda")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    def test_read_write_constraint_rejected(self) -> None:
+        """LLVM has no ``+`` constraint prefix (``+r,r`` crashes the DSL
+        compiler; ``=r,+r,r`` silently binds a plain input), so the lowering
+        rejects it up front."""
+
+        @helion.kernel(autotune_effort="none")
+        def kernel_read_write(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            result = torch.empty_like(x)
+            for tile in hl.tile(x.size(0), block_size=16):
+                result[tile] = hl.inline_asm_elementwise(
+                    "add.s32 $0, $0, $1;",
+                    "+r,r",
+                    [x[tile], y[tile]],
+                    dtype=torch.int32,
+                    is_pure=True,
+                    pack=1,
+                )
+            return result
+
+        x = torch.arange(16, device=DEVICE, dtype=torch.int32)
+        with self.assertRaisesRegex(
+            helion.exc.BackendUnsupported, r"'\+' \(read-write\) constraint"
+        ):
+            code_and_output(kernel_read_write, (x, x))
+
+    @pytest.mark.skipif(
+        DEVICE.type != "cuda", reason="inline_asm_elementwise is only supported on CUDA"
+    )
+    @skipIfRocm("only works on cuda")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    def test_tied_half_operand_binds_as_bits(self) -> None:
+        """A half operand tied to an ``=h`` output through a matching
+        constraint is handed over as its 16 bits like a direct ``h`` input,
+        so ``=h,0,h`` multiplies exactly like ``=h,h,h``."""
+
+        @helion.kernel(autotune_effort="none")
+        def kernel_tied(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            result = torch.empty_like(a)
+            for tile in hl.tile(a.size(0), block_size=32):
+                result[tile] = hl.inline_asm_elementwise(
+                    "mul.rn.f16 $0, $1, $2;",
+                    "=h,0,h",
+                    [a[tile], b[tile]],
+                    dtype=torch.float16,
+                    is_pure=True,
+                    pack=1,
+                )
+            return result
+
+        a = torch.randn(256, device=DEVICE, dtype=torch.float16) * 64
+        b = torch.randn(256, device=DEVICE, dtype=torch.float16) / 64
+        _, result = code_and_output(kernel_tied, (a, b))
+        expected = (a.float() * b.float()).to(torch.float16)
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
     def test_pure_inline_asm_computed_scan_and_reuse(self) -> None:
         @helion.kernel(autotune_effort="none", static_shapes=True)
         def kernel(

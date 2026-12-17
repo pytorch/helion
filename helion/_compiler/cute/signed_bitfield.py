@@ -6,21 +6,19 @@ import ast
 from dataclasses import dataclass
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from typing import Protocol
-from typing import cast
 
 import torch
 from torch.fx import Node
 
 from ...language import _tracing_ops
 from ...language import memory_ops
-from ..host_function import HostFunction
 from .promote_output_axis import _access_tensor
-from .promote_output_axis import _fresh_tensors
 from .promote_output_axis import _ordinary_operation
+from .state import cute_codegen_state
 
 if TYPE_CHECKING:
     from ..inductor_lowering import CodegenState
+    from ..lane_loop_context import LaneLoopContext
 
 KEY = "cute_signed_bitfield_bf16"
 _SIGNED_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
@@ -211,8 +209,7 @@ def mask_implies(output_mask: str | None, input_mask: str | None) -> bool:
 class SignedBytePacket:
     load: Node
     env: object
-    strategy: object
-    block_id: int
+    context: LaneLoopContext
     width: int
     tensor: torch.Tensor
     carrier: str
@@ -255,7 +252,7 @@ def signed_byte_site(state: CodegenState) -> SignedByteSite:
     return SignedByteSite(
         state.codegen.statements_stack[-1],
         _loop_ids(state),
-        bool(state.codegen._cute_branch_path),
+        bool(cute_codegen_state(state.codegen).branch_path),
         all(
             isinstance(loop, DeviceGridState)
             for stack in state.codegen.active_device_loops.values()
@@ -264,29 +261,18 @@ def signed_byte_site(state: CodegenState) -> SignedByteSite:
     )
 
 
-class _TileUnrollStrategy(Protocol):
-    _cute_lane_body_by_block: dict[int, list[ast.AST]]
-    _cute_lane_vloop_by_block: dict[int, ast.For]
-    _cute_lane_axis_pos_by_block: dict[int, int]
-
-
-def _lane_context(
-    strategy: object, block_id: int
-) -> tuple[list[ast.AST], ast.For, int]:
-    # The existing tile_unroll admission supplies this protocol. The common
-    # strategy base also serves scalar/reduction paths without these fields.
-    context = cast("_TileUnrollStrategy", strategy)
-    return (
-        context._cute_lane_body_by_block[block_id],
-        context._cute_lane_vloop_by_block[block_id],
-        context._cute_lane_axis_pos_by_block[block_id],
-    )
+def _lane_context(context: LaneLoopContext) -> tuple[list[ast.AST], ast.For]:
+    """The lane body and V-loop of an admitted packet."""
+    lane_body = context.lane_body
+    vloop = context.vloop
+    assert lane_body is not None
+    assert vloop is not None
+    return lane_body, vloop
 
 
 def record_signed_byte_packet(
     state: CodegenState,
-    strategy: object,
-    block_id: int,
+    context: LaneLoopContext,
     tensor: torch.Tensor,
     width: int,
     index_exprs: list[str],
@@ -294,8 +280,16 @@ def record_signed_byte_packet(
     definition: ast.stmt | None,
     mask: str | None,
     site: SignedByteSite | None = None,
+    *,
+    lane_pos: int,
 ) -> None:
-    """Retain only the already admitted load, in this codegen invocation."""
+    """Retain only the already admitted load, in this codegen invocation.
+
+    ``lane_pos`` is the ``index_exprs`` position of the load's own lane
+    coordinate, as its admission found it.  A grid emits the hoist once its
+    root body is wrapped, when ``LaneLoopContext.lane_axis_pos`` holds the
+    position of whichever access was admitted last.
+    """
     node = state.fx_node
     if site is None:
         site = signed_byte_site(state)
@@ -308,7 +302,7 @@ def record_signed_byte_packet(
         or not site.grid_only
     ):
         return
-    lane_body, vloop, lane_pos = _lane_context(strategy, block_id)
+    lane_body, vloop = _lane_context(context)
     records = state.device_function.cute_state.signed_byte_packets
     if definition is None:
         # Cache reuse retains the original definition object; never recognize
@@ -328,8 +322,7 @@ def record_signed_byte_packet(
     records[node] = SignedBytePacket(
         node,
         state.env,
-        strategy,
-        block_id,
+        context,
         width,
         tensor,
         carrier,
@@ -345,7 +338,7 @@ def record_signed_byte_packet(
 
 def _no_alias_effects(state: CodegenState, graph: torch.fx.Graph) -> bool:
     from ..compile_environment import CompileEnvironment
-    from .memory_ops import runtime_tensors_are_proven_disjoint
+    from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
     if not all(
         _ordinary_operation(node)
@@ -359,10 +352,6 @@ def _no_alias_effects(state: CodegenState, graph: torch.fx.Graph) -> bool:
         for node in graph.nodes
     ):
         return False
-    fresh = {
-        tensor.untyped_storage()._cdata
-        for tensor in _fresh_tensors(HostFunction.current())
-    }
     loads = [node for node in graph.nodes if node.target is memory_ops.load]
     stores = [node for node in graph.nodes if node.target is memory_ops.store]
     env = CompileEnvironment.current()
@@ -374,11 +363,7 @@ def _no_alias_effects(state: CodegenState, graph: torch.fx.Graph) -> bool:
             source = _access_tensor(load)
             if source is None:
                 return False
-            output_storage = output.untyped_storage()._cdata
-            if (
-                output_storage in fresh
-                and output_storage != source.untyped_storage()._cdata
-            ) or runtime_tensors_are_proven_disjoint(env, output, source):
+            if tensors_have_proven_disjoint_storage(env, output, source):
                 continue
             return False
     return True
@@ -391,7 +376,7 @@ class PackedStoreValue:
     The store site inside the constexpr V-loop then computes nothing per
     lane.  It binds the packet ``carrier`` under the flush operand's name, so
     the site depends on the lane loop that loaded the packet and the flush
-    depends on the site: ``lane_loop_distribution`` orders the other
+    depends on the site: ``lane_loops/placement.py`` orders the other
     statements against the flush through that site.
     """
 
@@ -410,15 +395,20 @@ class PackedStoreValue:
 
 def packed_store_value(
     state: CodegenState,
-    strategy: object,
-    block_id: int,
+    context: LaneLoopContext,
     width: int,
     tensor: torch.Tensor,
     index_exprs: list[str],
     mask: str | None,
     site: SignedByteSite | None = None,
+    *,
+    lane_pos: int,
 ) -> PackedStoreValue | None:
-    """Use the packet only at the original vector flush, with identical lanes."""
+    """Use the packet only at the original vector flush, with identical lanes.
+
+    ``lane_pos`` is the ``index_exprs`` position of the store's own lane
+    coordinate (``record_signed_byte_packet``).
+    """
     node = state.fx_node
     if site is None:
         site = signed_byte_site(state)
@@ -436,13 +426,12 @@ def packed_store_value(
         is None
     ):
         return None
-    lane_body, vloop, lane_pos = _lane_context(strategy, block_id)
+    lane_body, vloop = _lane_context(context)
     if (
         packet.env is not state.env
-        or packet.strategy is not strategy
+        or packet.context is not context
         or packet.load.graph is not node.graph
         or not field.nodes.issubset(state.env)
-        or packet.block_id != block_id
         or packet.width != width
         or packet.lane_body is not lane_body
         or packet.vloop is not vloop

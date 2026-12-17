@@ -12,40 +12,26 @@ from __future__ import annotations
 import pytest
 import torch
 
+from test._cute_kernels import softmax_two_pass_kernel
+
 import helion
+from helion._compiler.cute.reduce_routing import use_serial_block_reduce
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.cute_cluster_pair_kernels import softmax_shifted_by_max_of_negated
+from helion._testing.cute_cluster_pair_kernels import (
+    softmax_with_scalar_from_write_sweep,
+)
+from helion._testing.cute_cluster_pair_kernels import (
+    softmax_with_scale_rebound_between_sweeps,
+)
 import helion.language as hl
 
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
-
-
-@helion.kernel(backend="cute")
-def softmax_two_pass_kernel(x: torch.Tensor) -> torch.Tensor:
-    """Mirrors ``examples/softmax.py::softmax_two_pass``."""
-    m, n = x.size()
-    out = torch.empty_like(x)
-    block_size_m = hl.register_block_size(m)
-    block_size_n = hl.register_block_size(n)
-    for tile_m in hl.tile(m, block_size=block_size_m):
-        mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
-        di = hl.zeros([tile_m], dtype=torch.float32)
-        for tile_n in hl.tile(n, block_size=block_size_n):
-            values = x[tile_m, tile_n]
-            local_amax = torch.amax(values, dim=1)
-            mi_next = torch.maximum(mi, local_amax)
-            di = di * torch.exp(mi - mi_next) + torch.exp(
-                values - mi_next[:, None]
-            ).sum(dim=1)
-            mi = mi_next
-        for tile_n in hl.tile(n, block_size=block_size_n):
-            values = x[tile_m, tile_n]
-            out[tile_m, tile_n] = torch.exp(values - mi[:, None]) / di[:, None]
-    return out
 
 
 @helion.kernel(backend="cute", fast_math=True)
@@ -143,6 +129,20 @@ def rowsum_kernel(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def int_rowsum_kernel(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.int64, device=x.device)
+    block_size_m = hl.register_block_size(m)
+    block_size_n = hl.register_block_size(n)
+    for tile_m in hl.tile(m, block_size=block_size_m):
+        acc = hl.zeros([tile_m], dtype=torch.int64)
+        for tile_n in hl.tile(n, block_size=block_size_n):
+            acc = acc + x[tile_m, tile_n].to(torch.int64).sum(dim=1)
+        out[tile_m] = acc
+    return out
+
+
 @onlyBackends(["cute"])
 class TestCuteClusterOnlinePair(TestCase):
     def test_pair_rewrite_fires_bf16_cl2(self) -> None:
@@ -233,8 +233,8 @@ class TestCuteClusterOnlinePair(TestCase):
 
     @skipIfRefEager("checks the generated code")
     def test_default_pair_matches_the_unclustered_formula(self) -> None:
-        """Without fast_math each output is ``exp2((x - max) * C) / sum`` as
-        in the unclustered kernel; only the row sum is reassociated (CTA
+        """Without fast_math each output is ``exp(x - max) / sum`` as in the
+        unclustered kernel; only the row sum is reassociated (CTA
         sums folded with the online rescale).  So per row the ratio to the
         unclustered output is one constant, bf16 outputs are at most one
         ulp apart, and -inf slices, -inf rows, NaN and +inf rows agree."""
@@ -351,23 +351,101 @@ class TestCuteClusterOnlinePair(TestCase):
                     out, expected_out, rtol=1e-5, atol=0, equal_nan=True
                 )
 
+    @skipIfRefEager("checks the generated code")
+    def test_cached_pair_keeps_a_row_scalar_the_write_sweep_binds(self) -> None:
+        """The write sweep's loop binds ``twice = 2 * sum`` and the store
+        behind the loop reads it.  The cached pair forms and the scalar keeps
+        its value (the pair's cleanup of the write sweep must not take the
+        loop's binding for dead: it is read under the variable's other
+        name)."""
+        torch.manual_seed(0)
+        x = (torch.randn(8, 32768, device=DEVICE) * 2).to(torch.bfloat16)
+        code, (out, sums) = code_and_output(
+            softmax_with_scalar_from_write_sweep,
+            (x,),
+            **_row_config(32768, torch.bfloat16),
+            cute_cluster_n=2,
+        )
+        self.assertEqual(code.count("_cute_grouped_reduce_cluster_online_pair("), 1)
+        self.assertIn("_pair_exp_cache_0", code)
+        exponentials = torch.exp(x.float() - x.float().amax(1, keepdim=True))
+        torch.testing.assert_close(sums, 2 * exponentials.sum(1), rtol=1e-3, atol=0)
+        torch.testing.assert_close(
+            out, torch.nn.functional.softmax(x, dim=1), rtol=2e-2, atol=1e-6
+        )
+
+    @skipIfRefEager("checks the generated code")
+    def test_scale_rebound_between_the_sweeps_keeps_two_exchanges(self) -> None:
+        """``sum(exp(x * c - max(x)))`` with ``c`` negated by a branch behind
+        the max sweep: rows whose CTA slices lie far apart overflow in the
+        frame of a CTA's own maximum of ``x``, so the exchanges stay unpaired
+        and every row matches torch."""
+        torch.manual_seed(0)
+        x = torch.randn(8, 32768, device=DEVICE)
+        x[1, :16384] = -50 + 5 * torch.rand(16384, device=DEVICE)
+        x[1, 16384:] = 40 + 4 * torch.rand(16384, device=DEVICE)
+        x[2, :16384] = 40 + 4 * torch.rand(16384, device=DEVICE)
+        x[2, 16384:] = -50 + 5 * torch.rand(16384, device=DEVICE)
+        x = x.to(torch.bfloat16)
+        maximum = x.float().amax(1, keepdim=True)
+        for flag, scale in ((1, -1.0), (0, 1.0)):
+            with self.subTest(flag=flag):
+                code, out = code_and_output(
+                    softmax_with_scale_rebound_between_sweeps,
+                    (x, flag),
+                    **_row_config(32768, torch.bfloat16),
+                    cute_cluster_n=2,
+                )
+                self.assertNotIn("_cute_grouped_reduce_cluster_online_pair(", code)
+                self.assertEqual(code.count("_cute_grouped_reduce_cluster("), 2)
+                exponentials = torch.exp(scale * x.float() - maximum)
+                expected = exponentials / exponentials.sum(1, keepdim=True)
+                torch.testing.assert_close(
+                    out, expected.to(torch.bfloat16), rtol=2e-2, atol=1e-30
+                )
+
+    @skipIfRefEager("checks the generated code")
+    def test_cached_pair_needs_the_frame_to_bound_the_sum(self) -> None:
+        """``sum(exp(x - max(-x)))`` under fast_math: in a row whose CTA
+        slices lie far apart the terms overflow in the frame of a CTA's own
+        maximum of ``-x``, so the exchanges stay unpaired and every row
+        matches torch."""
+        torch.manual_seed(0)
+        x = torch.randn(8, 32768, device=DEVICE)
+        x[1, :16384] = -50 + 5 * torch.rand(16384, device=DEVICE)
+        x[1, 16384:] = 40 + 4 * torch.rand(16384, device=DEVICE)
+        x[2, :16384] = 40 + 4 * torch.rand(16384, device=DEVICE)
+        x[2, 16384:] = -50 + 5 * torch.rand(16384, device=DEVICE)
+        x = x.to(torch.bfloat16)
+        code, out = code_and_output(
+            softmax_shifted_by_max_of_negated,
+            (x,),
+            **_row_config(32768, torch.bfloat16),
+            cute_cluster_n=2,
+        )
+        self.assertNotIn("_cute_grouped_reduce_cluster_online_pair(", code)
+        self.assertEqual(code.count("_cute_grouped_reduce_cluster("), 2)
+        exponentials = torch.exp(x.float() - (-x.float()).amax(1, keepdim=True))
+        expected = exponentials / exponentials.sum(1, keepdim=True)
+        torch.testing.assert_close(
+            out, expected.to(torch.bfloat16), rtol=3e-2, atol=1e-30
+        )
+
     def test_serial_block_reduce_routing(self) -> None:
         """Pin the serial-vs-two-stage dispatch contract: the cheap serial
         cross-warp combine only serves single whole-CTA groups of 2..8
         warps; everything else must keep the two-stage form."""
-        from helion._compiler.cute.reduce_helpers import _use_serial_block_reduce
-
-        self.assertTrue(_use_serial_block_reduce(1, 128, 1))
-        self.assertTrue(_use_serial_block_reduce(1, 256, 1))
+        self.assertTrue(use_serial_block_reduce(1, 128, 1))
+        self.assertTrue(use_serial_block_reduce(1, 256, 1))
         # 16 warps: serial chain outgrows the two-stage shuffle cost.
-        self.assertFalse(_use_serial_block_reduce(1, 512, 1))
+        self.assertFalse(use_serial_block_reduce(1, 512, 1))
         # single warp: the warp path handles it without shared memory.
-        self.assertFalse(_use_serial_block_reduce(1, 32, 1))
+        self.assertFalse(use_serial_block_reduce(1, 32, 1))
         # pre-grouped or multi-group reductions keep the two-stage form.
-        self.assertFalse(_use_serial_block_reduce(2, 128, 1))
-        self.assertFalse(_use_serial_block_reduce(1, 128, 4))
+        self.assertFalse(use_serial_block_reduce(2, 128, 1))
+        self.assertFalse(use_serial_block_reduce(1, 128, 4))
         # non-warp-multiple spans keep the two-stage form.
-        self.assertFalse(_use_serial_block_reduce(1, 48, 1))
+        self.assertFalse(use_serial_block_reduce(1, 48, 1))
 
     def test_single_site_keeps_two_exchange_form(self) -> None:
         """A cluster kernel without the (max, sum-of-exp) pair keeps the
@@ -386,6 +464,27 @@ class TestCuteClusterOnlinePair(TestCase):
         torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-2)
         self.assertIn("_cute_grouped_reduce_cluster(", code)
         self.assertNotIn("_cute_grouped_reduce_cluster_online_pair(", code)
+
+    @skipIfRefEager("checks the generated code")
+    def test_single_site_exchanges_int64_partials(self) -> None:
+        """The lane reduce's cluster exchange carries an int64 accumulator
+        in its own type, eight bytes a partial: the split sum is exact, with
+        values that need more than 32 bits."""
+        x = torch.randint(
+            -(2**31), 2**31 - 1, (64, 32768), device=DEVICE, dtype=torch.int32
+        )
+        code, out = code_and_output(
+            int_rowsum_kernel,
+            (x,),
+            block_sizes=[1, 32768],
+            num_threads=[0, 256],
+            cute_vector_widths=[1, 8],
+            cute_lane_layouts=["blocked", "strided"],
+            cute_cluster_n=2,
+        )
+        self.assertTrue(torch.equal(out, x.to(torch.int64).sum(dim=1)))
+        self.assertIn("strided_reduce_result = _cute_grouped_reduce_cluster(", code)
+        self.assertIn("cute.arch.alloc_smem(cutlass.Int64, 16)", code)
 
 
 if __name__ == "__main__":

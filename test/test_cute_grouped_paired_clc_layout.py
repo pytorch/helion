@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from contextlib import contextmanager
 from itertools import pairwise
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 from typing import Any
 
 import pytest
@@ -13,41 +11,15 @@ import torch
 
 from helion._compiler.cute.grouped_row_union import PAIRED_CLC
 from helion._compiler.cute.grouped_row_union import GroupedRowUnionPlan
-from helion._testing import skipUnlessBackends
+from helion._testing.cute_sdk_module import sdk_module as _sdk
 
-if TYPE_CHECKING:
-    from collections.abc import Iterator
+pytestmark = pytest.mark.cpu_only
 
 
 def _plan(groups: int = 16) -> GroupedRowUnionPlan:
     return GroupedRowUnionPlan(
         groups, 10240, 1024, 1024, 0, 1, 2, "offsets", "union", schedule=PAIRED_CLC
     )
-
-
-@contextmanager
-def _sdk() -> Iterator[SimpleNamespace]:
-    import cutlass
-    from cutlass._mlir import ir
-    from cutlass._mlir import passmanager
-    from cutlass._mlir.dialects import func
-    import cutlass.cute as cute
-    from cutlass.utils.gemm import sm100
-
-    initialized = torch.cuda.is_initialized()
-    with ir.Context(), ir.Location.unknown():
-        module = ir.Module.create()
-        with ir.InsertionPoint(module.body):
-            yield SimpleNamespace(
-                cutlass=cutlass,
-                cute=cute,
-                ir=ir,
-                func=func,
-                passmanager=passmanager,
-                epi=sm100,
-                module=module,
-            )
-    assert torch.cuda.is_initialized() == initialized
 
 
 def _geometry(sdk: SimpleNamespace) -> SimpleNamespace:
@@ -124,7 +96,6 @@ def _partition(
     return partition, planned
 
 
-@skipUnlessBackends(["cute"])
 def test_paired_ab_stage_payload() -> None:
     with _sdk() as sdk:
         c, cute = sdk.cutlass, sdk.cute
@@ -152,7 +123,6 @@ def test_paired_ab_stage_payload() -> None:
         assert str(explicit_b) == str(layouts[1])
 
 
-@skipUnlessBackends(["cute"])
 def test_all_fallback_coordinates_and_membership_projection() -> None:
     emitted = ast.parse(
         _plan().masked_copy(
@@ -213,7 +183,6 @@ def test_all_fallback_coordinates_and_membership_projection() -> None:
         assert len(cells) == 256 * 192 and set(cells.values()) == {1}
 
 
-@skipUnlessBackends(["cute"])
 def test_emitted_scalar_membership_view_roundtrip() -> None:
     with _sdk() as sdk:
         c, cute, ir = sdk.cutlass, sdk.cute, sdk.ir
@@ -309,7 +278,6 @@ def test_emitted_scalar_membership_view_roundtrip() -> None:
         ]
 
 
-@skipUnlessBackends(["cute"])
 def test_two_tma_issuers_and_original_tail_packets() -> None:
     with _sdk() as sdk:
         cute = sdk.cute

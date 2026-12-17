@@ -9,6 +9,7 @@ same eager timing as before.
 from __future__ import annotations
 
 import ast
+from itertools import starmap
 import math
 from typing import TYPE_CHECKING
 
@@ -28,40 +29,58 @@ from ...language.atomic_ops import atomic_min
 from ...language.atomic_ops import atomic_or
 from ...language.atomic_ops import atomic_xchg
 from ...language.atomic_ops import atomic_xor
+from ..ast_extension import _STATEMENT_LIST_FIELDS
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_ATOMIC_THREAD_AXES_ATTR
 from ..ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ..ast_read_writes import HELION_FENCE_BARRIER_ATTR
 from ..ast_read_writes import ReadWrites
 from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
+from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from ..variable_origin import NameOrigin
+from ._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
+from ._ast_pass_utils import own_nodes
+from .atomic_pointer import cute_coord_pointer_expr
+from .atomic_privatization import privatizes
 from .cute_reshape import cute_lane_loops_active
 from .cute_reshape import describe_rebound_block_dims
 from .cute_reshape import subscript_rebound_block_dims
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_buffer_read
+from .dtypes import cute_unsigned_read
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .warp_atomic import warp_atomic_candidate
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Iterator
+    from collections.abc import Sequence
 
+    import sympy
+
+    from ..device_function import DeviceFunction
+    from ..device_ir import GraphInfo
+    from ..host_function import SymbolOrigin
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceLoopOrGridState
 
 # Lane counts of the ``red.global.add.v{N}.f32`` forms (8 and 16 bytes).
 _CUTE_VECTOR_ATOMIC_WIDTHS = (2, 4)
+# A half packet of 2 / 4 / 8 lanes is one ``red.global.add.noftz{,.v2,.v4}.f16x2``
+# (``bf16x2``); the scalar half atomic is a compare-and-swap loop on sm_100.
+_CUTE_VECTOR_HALF_ATOMIC_WIDTHS = (2, 4, 8)
+_CUTE_VECTOR_ATOMIC_HELPERS = {
+    torch.float32: "_cute_red_add_f32_vec",
+    torch.float16: "_cute_red_add_f16_vec",
+    torch.bfloat16: "_cute_red_add_bf16_vec",
+}
 # ``red.global.add.v{2,4}.f32`` is an sm_90+ PTX form.
 _CUTE_VECTOR_ATOMIC_MIN_CAPABILITY = (9, 0)
-
-
-def _cute_coord_pointer_expr(name: str, index_exprs: list[str]) -> str:
-    coord = (
-        f"({index_exprs[0]},)"
-        if len(index_exprs) == 1
-        else f"({', '.join(index_exprs)})"
-    )
-    return f"({name}.iterator + cute.crd2idx({coord}, {name}.layout)).llvm_ptr"
 
 
 def _resolve_cute_atomic_kwargs(cute_func: str, requested: list[str]) -> list[str]:
@@ -108,27 +127,69 @@ _CUTE_FLOAT_ATOMIC_HELPERS: dict[str, str] = {
     "atomic_max": "_cute_atomic_max_float32",
     "atomic_min": "_cute_atomic_min_float32",
 }
+# The warp-aggregated relaxed Int32 fetch-add (``warp_atomic_runtime``).
+_CUTE_WARP_FETCH_ADD_HELPER = "_cute_atomic_warp_fetch_add_int32"
+
+
+_CUTE_BITWISE_ATOMICS = frozenset({"atomic_and", "atomic_or", "atomic_xor"})
+
+
+def cute_atomic_refusal(cute_func: str, dtype: torch.dtype) -> str | None:
+    """Why the backend has no ``cute.arch.<cute_func>`` atomic for elements
+    of ``dtype``, or None when it has one.
+
+    NVVM's atomics take 32- and 64-bit integers, for which every operation
+    exists; of a 16-bit integer the compare-and-swap alone; and of a 16-,
+    32- or 64-bit float the add and the compare-and-swap, the exchange at 32
+    and 64 bits, and no bitwise operation.  Nothing narrower has one: bool,
+    the 8-bit integers, fp8 and packed fp4.  PTX has no float ``atom.max`` /
+    ``atom.min`` either; the backend emulates them with integer atomics, for
+    float32 alone (``_cute_atomic_callee``).
+
+    The CuTe DSL checks none of this.  Handed another combination it ends
+    in its ``INTERNAL: The compiler could not build valid IR``, and the
+    exchange of a 16-bit float aborts the process inside libNVVM (measured
+    for every operation and dtype with DSL 4.7.0 for sm_100a).
+    """
+    bits = dtype.itemsize * 8
+    narrow = "atomics take elements of at least 16 bits"
+    if dtype.is_floating_point:
+        if bits < 16:
+            return narrow
+        if cute_func in _CUTE_BITWISE_ATOMICS:
+            return "a bitwise atomic takes integers"
+        if cute_func in _CUTE_FLOAT_ATOMIC_HELPERS and dtype is not torch.float32:
+            return "a float maximum or minimum is emulated for float32 alone"
+        if cute_func == "atomic_exch" and bits == 16:
+            return "an atomic exchange takes elements of 32 or 64 bits"
+        return None
+    if dtype is torch.bool or bits < 16:
+        return narrow
+    if bits == 16 and cute_func != "atomic_cas":
+        return "of a 16-bit integer only the compare-and-swap is atomic"
+    return None
 
 
 def _cute_atomic_callee(cute_func: str, target_dtype_torch: torch.dtype) -> str:
     """Pick the callee for a CuTe atomic op.
 
     NVVM/PTX has no native ``atom.max``/``atom.min`` for floating point, so
-    float ``atomic_max``/``atomic_min`` are routed through runtime helpers that
-    emulate them with integer atomics (registered in
+    float32 ``atomic_max``/``atomic_min`` are routed through runtime helpers
+    that emulate them with integer atomics (registered in
     ``CuteBackend.library_imports``). All other ops, and integer max/min, use
-    the native ``cute.arch.<func>`` directly.
+    the native ``cute.arch.<func>`` directly.  A combination of operation
+    and dtype that has no atomic is refused here (``cute_atomic_refusal``).
     """
-    helper = _CUTE_FLOAT_ATOMIC_HELPERS.get(cute_func)
-    if helper is None or not target_dtype_torch.is_floating_point:
-        return f"cute.arch.{cute_func}"
-    if target_dtype_torch is not torch.float32:
+    refusal = cute_atomic_refusal(cute_func, target_dtype_torch)
+    if refusal is not None:
         raise exc.BackendUnsupported(
             "cute",
-            f"{cute_func} on floating-point dtype {target_dtype_torch} "
-            "(only float32 is supported)",
+            f"hl.{_CUTE_ATOMIC_NAMES[cute_func]} on a {target_dtype_torch} "
+            f"tensor: {refusal}",
         )
-    return helper
+    if target_dtype_torch.is_floating_point:
+        return _CUTE_FLOAT_ATOMIC_HELPERS.get(cute_func, f"cute.arch.{cute_func}")
+    return f"cute.arch.{cute_func}"
 
 
 def _codegen_common_cute(
@@ -138,6 +199,13 @@ def _codegen_common_cute(
     value_exprs: list[ast.AST],
     keyword_names: list[str],
 ) -> ast.AST:
+    from .memory_ops import _try_codegen_tcgen05_row_scatter
+    from .memory_ops import reject_reads_of_collective_placeholders
+
+    if cute_func == "atomic_add":
+        if (scattered := _try_codegen_tcgen05_row_scatter(state)) is not None:
+            return scattered
+
     # A thread's release / acquire orders only that thread's accesses, while
     # Helion's memory orders act for the whole program, as the Triton backend
     # implements them: a bar.sync before every release (``tl.debug_barrier``
@@ -154,7 +222,12 @@ def _codegen_common_cute(
     # condition can differ between SIMT threads.  Warp-specialized tcgen05
     # bodies, whose roles no CTA barrier may separate, refuse such atomics
     # (``reject_atomics_beside_warp_roles``).
-    from .memory_ops import reject_reads_of_collective_placeholders
+    if cute_func == "atomic_add":
+        from .tcgen05.store_epilogue import codegen_grouped_scatter_add
+
+        emitted = codegen_grouped_scatter_add(state)
+        if emitted is not None:
+            return emitted
 
     sem = state.proxy_arg(len(state.ast_args) - 1)
     reject_reads_of_collective_placeholders(state, "an atomic")
@@ -179,14 +252,28 @@ def _codegen_common_cute(
         statements.insert(start, statements.pop())
     if sem in ("acquire", "acq_rel"):
         if not (isinstance(result, ast.Constant) and result.value is None):
-            result = state.codegen.lift(result, prefix="atomic_old")
+            if state.fx_node is not None and not state.fx_node.users:
+                # Nothing reads the previous value: the atomic is a statement
+                # of its own, which the later-axis guard wraps like any unused
+                # atomic (``guard_atomics_on_later_thread_axes``).
+                assert isinstance(result, ast.expr)
+                state.add_statement(ast.fix_missing_locations(ast.Expr(value=result)))
+                result = ast.Constant(value=None)
+            else:
+                result = state.codegen.lift(result, prefix="atomic_old")
         # A broadcast of the leader's result already ends in a barrier.
         if ast.unparse(statements[-1]) != _CUTE_BLOCK_BARRIER:
             state.add_statement(_cute_fence_barrier("acquire"))
     return result
 
 
-def reject_atomics_beside_warp_roles(*, ctas_per_tile: str | None) -> None:
+def reject_atomics_beside_warp_roles(
+    *,
+    ctas_per_tile: str | None,
+    excluded_nodes: frozenset[torch.fx.Node] = frozenset(),
+    owned_atomics: Collection[torch.fx.Node] = (),
+    graphs: Sequence[GraphInfo] | None = None,
+) -> None:
     """Refuse the kernel's atomics a warp-specialized tcgen05 matmul would misplace.
 
     Its warp roles (TMA producer, MMA issuer, epilogue) each walk the tiles in
@@ -196,13 +283,28 @@ def reject_atomics_beside_warp_roles(*, ctas_per_tile: str | None) -> None:
     on each other through their pipelines: a deadlock.  A relaxed atomic adds
     once per CTA, which is once per tile only when every tile has exactly one
     CTA; ``ctas_per_tile`` says why it has not (CTAs walking several tiles, or
-    a two-CTA pair sharing one), None when it has.
+    a two-CTA pair sharing one), None when it has. Relaxed ``hl.atomic_add``
+    row-scatter sinks (``tcgen05.row_scatter``) and ``excluded_nodes``
+    (relaxed row-reduction sinks from ``tcgen05.row_reduction``) run inside
+    the epilogue warp role and are exempt.
     """
     from ..host_function import HostFunction
+    from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
-    for graph in HostFunction.current().device_ir.graphs:
+    owned_set = set(owned_atomics)
+    target_graphs = (
+        HostFunction.current().device_ir.graphs if graphs is None else graphs
+    )
+    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(target_graphs)
+    for graph in target_graphs:
         for node in graph.graph.nodes:
-            if node.op != "call_function" or node.target not in ATOMIC_OPS:
+            if (
+                node.op != "call_function"
+                or node.target not in ATOMIC_OPS
+                or node in owned_scatter_atomics
+                or node in excluded_nodes
+                or node in owned_set
+            ):
                 continue
             name = node.target.__name__
             sem = node.args[-1]
@@ -235,7 +337,11 @@ def _codegen_cute_atomic_rmw(
     keyword_names: list[str],
 ) -> ast.AST:
     from ..compile_environment import CompileEnvironment
+    from .emitters.memory_access import resolve_tensor_index_args
+    from .handler_ops import scalar_value_dtype
+    from .handler_ops import unsigned_word_numeric_expr
 
+    state = resolve_tensor_index_args(state)
     target = state.proxy_arg(0)
     index = state.proxy_arg(1)
     sem = expr_from_string(repr(state.proxy_arg(len(state.ast_args) - 1)))
@@ -272,17 +378,29 @@ def _codegen_cute_atomic_rmw(
     backend = CompileEnvironment.current().backend
     target_dtype = backend.dtype_str(target.dtype)
     callee = _cute_atomic_callee(cute_func, target.dtype)
-    if state.config.get(
-        "cute_warp_aggregated_atomics", False
-    ) and warp_atomic_candidate(state.fx_node):
-        callee = "_cute_warp_fetch_add_int32"
-    cast_value_exprs = [
-        expr_from_string(
-            backend.ast_to_dtype_expr("{value}", target_dtype),
-            value=value_expr,
+    if (
+        state.config.get("cute_warp_aggregated_atomics", False)
+        and warp_atomic_candidate(state.fx_node)
+        # A privatized target's adds go to a shared-memory copy, which the
+        # rewrite redirects only scalar atomics to (``atomic_privatization``).
+        and not privatizes(state.device_function, target)
+    ):
+        callee = _CUTE_WARP_FETCH_ADD_HELPER
+
+    def cast_operand(position: int, value: ast.AST) -> ast.AST:
+        # Each operand converted to the target's dtype by what it converts
+        # (``dtypes.cute_cast_text``): a signed integer that is narrower than
+        # an unsigned target through the signed type of the target's width,
+        # where the DSL would zero-extend it, and a ``float8_e4m3fn`` value,
+        # which can be the byte of a loaded element here, through its fp32
+        # value.
+        dtype = scalar_value_dtype(state.proxy_arg(position))
+        return expr_from_string(
+            cute_cast_text("{value}", target_dtype, dtype, byte=True),
+            value=unsigned_word_numeric_expr(value, dtype, state.device_function),
         )
-        for value_expr in value_exprs
-    ]
+
+    cast_value_exprs = list(starmap(cast_operand, enumerate(value_exprs, start=2)))
     extra_predicates: list[str] = []
     relaxed = state.proxy_arg(len(state.ast_args) - 1) == "relaxed"
     # The single-tensor-index forms below index their values per element and
@@ -299,11 +417,7 @@ def _codegen_cute_atomic_rmw(
         # the exact zeros (see ``_cute_where_zero_elision`` for the proof).
         predicate, kept = elision
         extra_predicates.append(predicate)
-        cast_value_exprs = [
-            expr_from_string(
-                backend.ast_to_dtype_expr("{value}", target_dtype), value=kept
-            )
-        ]
+        cast_value_exprs = [cast_operand(2, kept)]
     tensor_index_stmt = _codegen_tensor_index_common_cute(
         cute_func,
         state,
@@ -317,9 +431,9 @@ def _codegen_cute_atomic_rmw(
     )
     if tensor_index_stmt is not None:
         return tensor_index_stmt
-    from ...language.memory_ops import _cute_access_regions
-    from ...language.memory_ops import _cute_index_exprs
-    from ...language.memory_ops import _cute_tag_access_regions
+    from .emitters.memory_access import _cute_access_regions
+    from .emitters.memory_access import _cute_index_exprs
+    from .emitters.memory_access import _cute_tag_access_regions
 
     ast_index = state.ast_args[1]
     assert isinstance(ast_index, (list, tuple))
@@ -327,7 +441,7 @@ def _codegen_cute_atomic_rmw(
         state, index, ast_index, tensor=target, for_store=True
     )
     tensor_name = state.device_function.tensor_arg(target).name
-    pointer = _cute_coord_pointer_expr(tensor_name, index_exprs)
+    pointer = cute_coord_pointer_expr(tensor_name, index_exprs)
     resolved_kwargs = _resolve_cute_atomic_kwargs(cute_func, keyword_names)
     values_section = ", ".join(
         f"{actual}={{{intent}}}"
@@ -341,7 +455,7 @@ def _codegen_cute_atomic_rmw(
         **placeholders,
     )
     # The elements the atomic touches, for the barrier analysis
-    # (``lane_loop_distribution``), like a store's.
+    # (``lane_loops/placement.py``), like a store's.
     _cute_tag_access_regions(
         atomic_expr, tensor_name, _cute_access_regions(state, index, target)
     )
@@ -379,7 +493,7 @@ def _cute_atomic_predicates(
     state: CodegenState,
     index: list[object],
     extra_predicates: list[str] | None,
-    atomic_expr: ast.AST | None = None,
+    atomic_expr: ast.AST,
     *,
     indexed_block_ids: set[int] | None,
 ) -> tuple[list[str], set[int]]:
@@ -389,23 +503,37 @@ def _cute_atomic_predicates(
     along on ``atomic_expr`` for the lane-loop placement.
     ``indexed_block_ids`` is the caller's ``_cute_atomic_indexed_blocks(state,
     index)`` (``None`` when the coverage is unknown)."""
-    leader_axes = _cute_unindexed_leader_axes(state, indexed_block_ids)
+    leader_axes = _cute_unindexed_leader_axes(state, indexed_block_ids, atomic_expr)
     if indexed_block_ids is None:
         # Without a known coverage, a tile attribute in the index
         # (``tile.begin``) still names the thread axis of its block as one
         # the atomic does not vary along.
         leader_axes |= _cute_leader_thread_axes(state, index)
-    if atomic_expr is not None:
-        setattr(
-            atomic_expr,
-            HELION_ATOMIC_UNIFORM_LANES_ATTR,
-            _cute_uniform_lane_vars(state, indexed_block_ids),
-        )
+    setattr(
+        atomic_expr,
+        HELION_ATOMIC_UNIFORM_LANES_ATTR,
+        _cute_uniform_lane_vars(state, indexed_block_ids),
+    )
+    from .emitters.memory_access import numeric_index_bound
+
+    scalar_bounds = []
+    expressions = state.ast_args[1]
+    assert isinstance(expressions, (list, tuple))
+    # None inserts an output dim without consuming a source dim.
+    dim = 0
+    for item, expr in zip(index, expressions, strict=True):
+        if item is not None:
+            if isinstance(item, torch.Tensor):
+                bound = numeric_index_bound(state, state.proxy_tensor_arg(0), dim, expr)
+                if bound is not None:
+                    scalar_bounds.append(bound)
+            dim += 1
     return [
         predicate
         for predicate in (
             _cute_active_mask_predicate(state, indexed_block_ids),
             _cute_leader_predicate(leader_axes),
+            *scalar_bounds,
             *(extra_predicates or []),
         )
         if predicate is not None
@@ -492,8 +620,6 @@ def _cute_where_zero_elision(
         if not _cute_literal_positive_zero(on_true):
             return None
     if not isinstance(kept, Node):
-        return None
-    if target.dtype is torch.bool or target.dtype.is_complex:
         return None
     where_value = value_node.meta.get("val")
     kept_value = kept.meta.get("val")
@@ -606,8 +732,9 @@ def _cute_vector_atomic_site(
     atomic_expr: ast.AST,
     predicates: list[str],
 ) -> bool:
-    """Defer a per-lane fp32 ``atomic_add`` along a vectorized tile axis to one
-    ``red.global.add.v{V}.f32`` after the constexpr V-loop.
+    """Defer a per-lane fp32 / half ``atomic_add`` along a vectorized tile axis
+    to one ``red.global.add.v{V}.f32`` (``.noftz{,.v2,.v4}.f16x2`` /
+    ``bf16x2`` for 2 / 4 / 8 half lanes) after the constexpr V-loop.
 
     The site follows the vector store protocol
     (``_cute_register_tile_unroll_vec_store``): the scalar atomic is emitted
@@ -623,12 +750,11 @@ def _cute_vector_atomic_site(
     coordinate and every guard is uniform across the V lanes.  Returns whether
     the site was deferred (the caller then emits nothing else).
     """
-    from ...language.memory_ops import _cute_active_index_var
-    from ...language.memory_ops import _cute_lane_vloop_insert_pos
     from ..compile_environment import CompileEnvironment
+    from ..lane_loop_context import lane_context
     from ..tile_strategy import DeviceGridState
+    from .emitters.memory_access import _cute_active_index_var
     from .memory_ops import _cute_defer_grid_vector_op
-    from .memory_ops import _cute_lane_strategy
     from .memory_ops import _cute_tile_axis_block_id
     from .memory_ops import cute_reduction_vector_layout_aligned
 
@@ -636,7 +762,7 @@ def _cute_vector_atomic_site(
     if (
         fx_node is None
         or len(fx_node.users) != 0
-        or target.dtype is not torch.float32
+        or target.dtype not in _CUTE_VECTOR_ATOMIC_HELPERS
         or len(index) != target.ndim
         or len(index_exprs) != target.ndim
         or "None" in index_exprs
@@ -647,6 +773,10 @@ def _cute_vector_atomic_site(
     env = CompileEnvironment.current()
     capability = env.config_spec.target_device_capability
     if capability is None or capability < _CUTE_VECTOR_ATOMIC_MIN_CAPABILITY:
+        return False
+    # A privatized target's adds go to a shared-memory copy, which the
+    # rewrite redirects only scalar atomics to (``atomic_privatization.py``).
+    if privatizes(state.device_function, target):
         return False
     # An atomic that is uniform along a live lane loop must stay a scalar
     # atomic: the lane-loop placement pass pins that form to the loop's
@@ -669,24 +799,25 @@ def _cute_vector_atomic_site(
     if len(lane_axes) != 1:
         return False
     pos, block_id = lane_axes[0]
-    strategy = _cute_lane_strategy(state, block_id)
-    vec_by_block = getattr(strategy, "_cute_lane_vec_width_by_block", None)
-    if not isinstance(vec_by_block, dict):
+    context = lane_context(state, block_id)
+    if context is None:
         return False
-    vec_width = vec_by_block.get(block_id, 1)
-    if vec_width not in _CUTE_VECTOR_ATOMIC_WIDTHS:
+    vec_width = context.vec_width
+    if vec_width not in (
+        _CUTE_VECTOR_ATOMIC_WIDTHS
+        if target.dtype is torch.float32
+        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
+    ):
         return False
-    base_index_var = getattr(strategy, "_cute_lane_base_index_var_by_block", {}).get(
-        block_id
-    )
-    lane_body = getattr(strategy, "_cute_lane_body_by_block", {}).get(block_id)
-    vec_lane_var = getattr(strategy, "_cute_vec_lane_var_by_block", {}).get(block_id)
-    vloop = getattr(strategy, "_cute_lane_vloop_by_block", {}).get(block_id)
+    base_index_var = context.base_index_var
+    lane_body = context.lane_body
+    vec_lane_var = context.vec_lane_var
+    vloop = context.vloop
     if (
-        not isinstance(base_index_var, str)
-        or not isinstance(lane_body, list)
-        or not isinstance(vec_lane_var, str)
-        or not isinstance(vloop, ast.For)
+        base_index_var is None
+        or lane_body is None
+        or vec_lane_var is None
+        or vloop is None
     ):
         return False
     if index_exprs[pos] != _cute_active_index_var(state, block_id):
@@ -703,7 +834,7 @@ def _cute_vector_atomic_site(
         )
     ):
         return False
-    fact = state.device_function.cute_state.vloop_sink_wrappers.get(vec_lane_var)
+    fact = state.device_function.cute_state.lanes.vloop_sink_wrappers.get(vec_lane_var)
     if fact is None or fact.block_id != block_id or not fact.uniform_vector_mask:
         return False
     env = CompileEnvironment.current()
@@ -723,18 +854,15 @@ def _cute_vector_atomic_site(
     tensor_name = state.device_function.tensor_arg(target).name
     base_exprs = list(index_exprs)
     base_exprs[pos] = base_index_var
-    base_pointer = _cute_coord_pointer_expr(tensor_name, base_exprs)
-    sites_by_block = getattr(strategy, "_cute_lane_vec_stores_by_block", None)
-    if sites_by_block is None:
-        sites_by_block = {}
-        # pyrefly: ignore [missing-attribute]
-        strategy._cute_lane_vec_stores_by_block = sites_by_block
+    base_pointer = cute_coord_pointer_expr(tensor_name, base_exprs)
     guard = " and ".join(predicates)
     body = stack[-1]
 
     def emit() -> ast.AST | None:
-        from ...language.memory_ops import CuteTileVecStoreSite
-        from .lane_loop_distribution import _tensor_mentions
+        from .emitters.lane_packets import CuteTileVecStoreSite
+        from .lane_loops.statements import _tensor_mentions
+
+        assert lane_body is not None
 
         # The flush runs after the whole V-loop: a later statement of the
         # body that touches the target would see the atomic out of order.
@@ -745,27 +873,36 @@ def _cute_vector_atomic_site(
         # the store site record so the memory-effect checks see the append as
         # a write of the target (``_cute_statement_written_tensors``) and the
         # flush is restored to the scalar atomic like a store's would be.
-        sites = sites_by_block.setdefault(block_id, [])
-        site_index = len(sites)
+        site_index = len(context.vec_stores)
         list_var = state.device_function.new_var(
             f"_tile_atomic_vals_{block_id}_{site_index}", dce=False
         )
         init_stmt = statement_from_string(f"{list_var} = []")
-        lane_body.insert(
-            _cute_lane_vloop_insert_pos(strategy, block_id, lane_body), init_stmt
+        lane_body.insert(context.vloop_position(), init_stmt)
+        helper = _CUTE_VECTOR_ATOMIC_HELPERS[target.dtype]
+        flush_call = expr_from_string(f"{helper}({base_pointer}, {list_var})")
+        assert isinstance(flush_call, ast.expr)
+        setattr(
+            flush_call,
+            HELION_ATOMIC_THREAD_AXES_ATTR,
+            getattr(atomic_expr, HELION_ATOMIC_THREAD_AXES_ATTR),
         )
-        flush = f"_cute_red_add_f32_vec({base_pointer}, {list_var})"
+        setattr(
+            flush_call,
+            HELION_ATOMIC_INDEXED_AXES_ATTR,
+            getattr(atomic_expr, HELION_ATOMIC_INDEXED_AXES_ATTR, frozenset()),
+        )
+        flush_stmt: ast.stmt = ast.Expr(value=flush_call)
         if guard:
-            flush = f"if {guard}:\n    {flush}"
-        flush_stmt = statement_from_string(flush)
-        lane_body.insert(
-            _cute_lane_vloop_insert_pos(strategy, block_id, lane_body) + 1 + site_index,
-            flush_stmt,
-        )
+            guard_expr = expr_from_string(guard)
+            assert isinstance(guard_expr, ast.expr)
+            flush_stmt = ast.If(test=guard_expr, body=[flush_stmt], orelse=[])
+        flush_stmt = ast.fix_missing_locations(flush_stmt)
+        lane_body.insert(context.vloop_position() + 1 + site_index, flush_stmt)
         body_stmt = statement_from_string(
             f"{list_var}.append({{value}})", value=value_expr
         )
-        sites.append(
+        context.add_vec_store(
             CuteTileVecStoreSite(
                 list_var, tensor_name, body_stmt, scalar, init_stmt, flush_stmt
             )
@@ -779,7 +916,7 @@ def _cute_vector_atomic_site(
         assert isinstance(guard_expr, ast.expr)
         scalar = ast.If(test=guard_expr, body=[scalar], orelse=[])
     scalar = ast.fix_missing_locations(scalar)
-    if not _cute_defer_grid_vector_op(state, strategy, block_id, scalar, emit):
+    if not _cute_defer_grid_vector_op(state, context, scalar, emit):
         return False
     state.codegen.add_statement(scalar)
     return True
@@ -871,7 +1008,7 @@ def _cute_leader_broadcast_hazard(state: CodegenState) -> str | None:
     The broadcast (``_cute_broadcast_leader_value``) needs block-wide
     barriers next to the atomic.  A branch or while loop may skip them on
     some threads (its condition can differ between SIMT threads), and the
-    lane-loop placement (``cute/lane_loop_distribution.py``) pins a barrier
+    lane-loop placement (``cute/lane_loops/placement.py``) pins a barrier
     inside every lane loop while it moves a lane-invariant atomic out of
     them, which would split the broadcast from its atomic.
     """
@@ -909,7 +1046,7 @@ def _cute_broadcast_leader_value(
         f"{buffer} = cute.make_tensor(cute.arch.alloc_smem({dtype}, {size}), ({size},))",
         f"if {leader}:\n    {buffer}[{slot}] = {value_var}",
         _CUTE_BLOCK_BARRIER,
-        f"{value_var} = {buffer}[{slot}]",
+        f"{value_var} = {cute_unsigned_buffer_read(f'{buffer}[{slot}]', dtype)}",
         _CUTE_BLOCK_BARRIER,
     ):
         state.codegen.add_statement(statement_from_string(statement))
@@ -1000,7 +1137,8 @@ def _cute_uniform_index_value_blocks(
 
     A constant index, or one made of tile attributes (``tile.begin``,
     ``tile.id``), ``hl.grid`` indices (one value per program, as a block of one
-    has no thread axis) and 0-d tensors (a scalar the body loaded or reduced,
+    has no thread axis), host scalars and sizes, arithmetic on these
+    (``tile.begin + 3``) and 0-d tensors (a scalar the body loaded or reduced,
     ``idx[tile.begin]``), addresses one element for the whole tile.  Such an atomic
     varies only along the tile axes of a tensor update value
     (``hl.atomic_add(total, [0], x[tile])``): along those axes every element
@@ -1011,7 +1149,8 @@ def _cute_uniform_index_value_blocks(
     """
     from ..compile_environment import CompileEnvironment
 
-    host_function = HostFunction.current()
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
     for idx in index:
         if idx is None or isinstance(idx, int):
             continue
@@ -1019,21 +1158,22 @@ def _cute_uniform_index_value_blocks(
             continue
         if isinstance(idx, torch.SymInt):
             expr = _symint_expr(idx)
-            origin_info = (
-                host_function.expr_to_origin.get(expr) if expr is not None else None
-            )
-            origin = origin_info.origin if origin_info is not None else None
-            if isinstance(origin, GridOrigin):
+            if expr is not None and _cute_one_number_for_the_tile(
+                expr, origins, env.tunable_symbols
+            ):
                 continue
         return None
     fx_node = state.fx_node
     if fx_node is None:
         return None
-    env = CompileEnvironment.current()
     block_ids: set[int] = set()
     for position in _cute_atomic_value_positions(state):
         value = state.proxy_arg(position)
-        if isinstance(value, (bool, int, float)):
+        # A number, also one that is symbolic (a scalar argument, a tile
+        # attribute): the same for every thread, with no axis of its own.
+        if isinstance(
+            value, (bool, int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
+        ):
             continue
         if not isinstance(value, torch.Tensor):
             return None
@@ -1055,6 +1195,25 @@ def _cute_uniform_index_value_blocks(
     return block_ids
 
 
+def _cute_one_number_for_the_tile(
+    expr: sympy.Expr,
+    origins: dict[sympy.Basic, SymbolOrigin],
+    tunables: set[sympy.Symbol],
+) -> bool:
+    """Whether ``expr``, an integer of an atomic's index, is one number for
+    every thread of the tile.  With an origin of its own it is, whatever the
+    origin (a tile attribute, an ``hl.grid`` index, a host scalar, a size),
+    unless that is a block size: a block size by itself is the tile there
+    and covers its axis.  Without one it is arithmetic (``tile.begin + 3``,
+    ``tile.end - tile.block_size``, ``k // 2``) or a tunable that the loop's
+    body declares, and it is one number when each of its symbols has an
+    origin or is a tunable."""
+    origin_info = origins.get(expr)
+    if origin_info is not None:
+        return not isinstance(origin_info.origin, BlockSizeOrigin)
+    return all(symbol in origins or symbol in tunables for symbol in expr.free_symbols)
+
+
 def _cute_atomic_value_positions(state: CodegenState) -> tuple[int, ...]:
     assert state.fx_node is not None
     return (2, 3) if state.fx_node.target is atomic_cas else (2,)
@@ -1069,14 +1228,14 @@ def _cute_atomic_indexed_blocks(
     A ``BlockSizeOrigin`` index covers its tile axis, a gather index every
     non-broadcast tile axis of its tensor and a slice the axis the pointer
     lowering assigns it.
-    A tile-uniform index (a constant, a tile attribute, a 0-d tensor) covers
+    A tile-uniform index (a constant, a tile attribute, a host scalar,
+    arithmetic on these, a 0-d tensor) covers
     nothing by itself; the atomic then varies along the tile axes of its
     update value (:func:`_cute_uniform_index_value_blocks`).  ``None`` when
     no component has a known coverage: the atomic then runs on every thread,
     as it always has.
     """
     from ..compile_environment import CompileEnvironment
-    from ..variable_origin import BlockSizeOrigin
 
     env = CompileEnvironment.current()
     indexed_block_ids: set[int] = set()
@@ -1120,8 +1279,8 @@ def _cute_atomic_indexed_blocks(
     fx_graph = state.fx_node.graph if state.fx_node is not None else None
 
     if any(isinstance(idx, slice) for idx in index):
-        from ...language.memory_ops import _cute_resolve_active_slice_block_id
         from ..utils import compute_slice_size
+        from .emitters.memory_access import _cute_resolve_active_slice_block_id
 
         target = state.proxy_arg(0)
         assert isinstance(target, torch.Tensor)
@@ -1232,6 +1391,7 @@ def _cute_atomic_value_tile_blocks(state: CodegenState) -> set[int]:
 def _cute_unindexed_leader_axes(
     state: CodegenState,
     indexed_block_ids: set[int] | None,
+    atomic_expr: ast.AST,
 ) -> set[int]:
     """Return the thread axes whose leader alone issues the atomic.
 
@@ -1245,27 +1405,43 @@ def _cute_unindexed_leader_axes(
        atomic with the same value.  This mechanism uses the covered tile axes
        (:func:`_cute_atomic_indexed_blocks`) to decide which currently-active
        thread axes the atomic varies along, and restricts the rest to
-       ``thread_idx[axis] == 0``.
+       ``thread_idx[axis] == 0``.  An axis that is both (a block the atomic
+       indexes and a block it does not, as another root loop's row of
+       another width beside the atomic's own) has no right guard here: the
+       leader's would drop the elements of the row's other threads, and the
+       atomic is refused.
 
     2. **Ghost-axis leaders (any index form):** A CTA-resident thread
-       axis whose owning device loop has exited cannot be referenced by
-       any current expression — including gather (``idxs[tile]``) or
-       offset-constant (``[tile.begin]``) index forms whose index does
-       not flow through a ``BlockSizeOrigin``. Threads on a ghost axis
-       still exist (the CUDA ``blockDim`` is fixed for the kernel) and
-       would re-issue the atomic with whatever value the surviving
-       expression resolved to, multiplying the result by the ghost
-       axis's size. Predicate the ghost axis to leader unconditionally.
+       axis whose owning device loop has exited, or has not been entered
+       yet (a later loop of the body, another root loop of the kernel),
+       cannot be referenced by any current expression — including gather
+       (``idxs[tile]``) or offset-constant (``[tile.begin]``) index forms
+       whose index does not flow through a ``BlockSizeOrigin``.  Threads
+       on a ghost axis still exist (the CUDA ``blockDim`` is fixed for the
+       kernel) and would re-issue the atomic with whatever value the
+       surviving expression resolved to, multiplying the result by the
+       ghost axis's size. Predicate the ghost axis to leader unconditionally.
        The canonical case is ``examples.matmul_split_k`` under
        autotune-picked configs that pack the inner-K loop onto a CTA
        thread axis.
+
+    The ghost axes go by the launch as far as codegen has claimed it here
+    (``GenerateAST.launch_thread_axis_sizes``: every strategy's axes, entered
+    or not, and the free ``hl.arange`` dims' so far).  A free ``hl.arange``
+    dim emitted after the atomic claims its axis later
+    (``synthetic_axes.allocate_arange_coord``): the axes decided here are
+    recorded on ``atomic_expr`` (``HELION_ATOMIC_THREAD_AXES_ATTR``), and
+    ``guard_atomics_on_later_thread_axes`` runs the atomic on the leader of
+    the rest once codegen is done.
     """
     from ..compile_environment import CompileEnvironment
+    from ..reduction_strategy import PersistentReductionStrategy
 
     env = CompileEnvironment.current()
     fx_graph = state.fx_node.graph if state.fx_node is not None else None
     leader_axes: set[int] = set()
     active_thread_axes: set[int] = set()
+    indexed_thread_axes: set[int] = set()
     loop_states = _cute_loop_states(state)
 
     def collect(thread_axes: dict[int, int]) -> None:
@@ -1293,18 +1469,49 @@ def _cute_unindexed_leader_axes(
                 candidate_block_id, state.codegen, fx_graph
             )
             if resolved in indexed_block_ids:
+                indexed_thread_axes.add(thread_axis)
                 continue
             leader_axes.add(thread_axis)
 
     for loop_state in loop_states:
         collect(loop_state.block_thread_axes)
+    # A full slice indexing a sibling's axis
+    # (``CutePersistentReductionEmitter.plan_axis_partner``) spreads its
+    # elements over the threads of it (one per thread, or one per synthetic
+    # lane of each) beside the sibling's own, the two never meeting in a
+    # value: an atomic indexing either block varies along the axis, whatever
+    # it does with the other.
+    for loop_state in loop_states:
+        strategy = loop_state.strategy
+        if (
+            isinstance(strategy, PersistentReductionStrategy)
+            and strategy._cute_axis_partner is not None
+            and loop_state.block_thread_axes.get(strategy.block_index)
+            in indexed_thread_axes
+        ):
+            leader_axes.discard(loop_state.block_thread_axes[strategy.block_index])
+    # An axis that holds a block the atomic indexes and a block it does not
+    # is both: the leader guard would leave the atomic to the first thread of
+    # a row that it varies along, and the elements of the row's other threads
+    # would never be added to.  Another root loop's row of another width is
+    # such a block (root loops share the launch, and ``codegen_grid`` lays
+    # every root's rows out before any body).
+    if leader_axes & indexed_thread_axes:
+        raise exc.BackendUnsupported(
+            "cute",
+            "an atomic along a row whose thread axis the row of another loop "
+            "shares: only the first thread of that axis would issue it, and "
+            "the elements of the row's other threads would be left out. Give "
+            "the two rows one width, or move the loop into a kernel of its own",
+        )
 
     # Ghost-axis leaders: any CTA-resident thread axis (size > 1) that
-    # no active loop currently owns. ``max_thread_block_dims`` tracks the
-    # per-axis CTA size accumulated as device loops are entered and is
-    # never decremented on exit, so it correctly captures axes whose
-    # owning loop has finished but whose threads remain live.
-    for axis, size in enumerate(state.codegen.max_thread_block_dims):
+    # no active loop currently owns: one whose loop has finished, one whose
+    # loop is entered later in the body or belongs to another root loop
+    # sharing the launch, and a free ``hl.arange`` dim's.  An atomic ahead of
+    # a row reduction in its tile body otherwise ran on every thread of the
+    # reduction's axis.
+    for axis, size in state.codegen.launch_thread_axis_sizes().items():
         if size > 1 and axis not in active_thread_axes:
             leader_axes.add(axis)
     # A launch axis sized by a kernel argument has no size here (its block is
@@ -1316,6 +1523,16 @@ def _cute_unindexed_leader_axes(
     for axis in state.device_function.tile_strategy.symbolic_thread_axes():
         if axis not in active_thread_axes:
             leader_axes.add(axis)
+    setattr(
+        atomic_expr,
+        HELION_ATOMIC_THREAD_AXES_ATTR,
+        frozenset(active_thread_axes | leader_axes),
+    )
+    setattr(
+        atomic_expr,
+        HELION_ATOMIC_INDEXED_AXES_ATTR,
+        frozenset(indexed_thread_axes - leader_axes),
+    )
     return leader_axes
 
 
@@ -1360,6 +1577,107 @@ def _cute_leader_predicate(axes: set[int]) -> str | None:
     )
 
 
+_LATER_AXIS_ATOMIC_RESULT = (
+    "an atomic whose result is used, ahead of an hl.arange dim that claims its "
+    "thread axis after it, is not lowered: only the axis's first thread may "
+    "issue the atomic, and its result would not reach the others; move the "
+    "hl.arange ahead of the atomic"
+)
+
+
+def guard_atomics_on_later_thread_axes(
+    body: list[ast.stmt], fn: DeviceFunction
+) -> None:
+    """Issue each atomic on the leader of the launch axes claimed after it.
+
+    ``_cute_unindexed_leader_axes`` decides an atomic's leaders against the
+    launch as far as codegen has claimed it at the atomic, and records the
+    axes it decided on the call (``HELION_ATOMIC_THREAD_AXES_ATTR``).  A free
+    ``hl.arange`` dim claims its thread axis when codegen reaches it
+    (``synthetic_axes.allocate_arange_coord``), so an atomic emitted ahead of
+    one ran on every thread of its axis: ``hl.atomic_add(out, [tile],
+    x[tile])`` before ``res[tile, idx] = y[tile, idx] * 2`` with ``idx =
+    hl.arange(128)`` added each element 128 times.  The atomic does not vary
+    along such an axis: its index and value were generated before the axis
+    existed, and an atomic indexed by an ``hl.arange`` walks the entries on
+    one thread.  With the launch final, each atomic statement runs on the
+    leader of every launch axis it did not decide; an atomic whose result is
+    used declines, as the leader's result would not reach the other threads.
+    """
+    codegen = fn.codegen
+    launch = {
+        axis for axis, size in codegen.launch_thread_axis_sizes().items() if size > 1
+    }
+    for dims in (codegen.referenced_thread_block_dims, codegen.root_thread_block_dims):
+        launch.update(axis for axis, size in enumerate(dims) if size > 1)
+    if launch:
+        _guard_on_later_axes(body, frozenset(launch))
+
+
+def _later_axes(node: ast.AST, launch: frozenset[int]) -> frozenset[int]:
+    """The launch axes claimed after an atomic call, none for other nodes."""
+    decided = getattr(node, HELION_ATOMIC_THREAD_AXES_ATTR, None)
+    return frozenset() if decided is None else launch - decided
+
+
+def _guard_on_later_axes(statements: list[ast.stmt], launch: frozenset[int]) -> None:
+    for index, statement in enumerate(statements):
+        if (
+            isinstance(statement, ast.If)
+            and not statement.orelse
+            and len(statement.body) == 1
+            and isinstance(statement.body[0], ast.Expr)
+            and (later := _later_axes(statement.body[0].value, launch))
+        ):
+            # The atomic's own guard: its leaders join the guard's test.
+            statement.test = ast.BoolOp(
+                op=ast.And(),
+                values=[*_conjuncts(statement.test), *_conjuncts(_leader_test(later))],
+            )
+            ast.fix_missing_locations(statement)
+            continue
+        for nested in _nested_statement_lists(statement):
+            _guard_on_later_axes(nested, launch)
+        if isinstance(statement, ast.Expr) and (
+            later := _later_axes(statement.value, launch)
+        ):
+            statements[index] = ast.fix_missing_locations(
+                ast.copy_location(
+                    ast.If(test=_leader_test(later), body=[statement], orelse=[]),
+                    statement,
+                )
+            )
+            continue
+        if any(_later_axes(node, launch) for node in own_nodes(statement)):
+            raise exc.BackendUnsupported("cute", _LATER_AXIS_ATOMIC_RESULT)
+
+
+def _leader_test(axes: frozenset[int]) -> ast.expr:
+    predicate = _cute_leader_predicate(set(axes))
+    assert predicate is not None
+    test = expr_from_string(predicate)
+    assert isinstance(test, ast.expr)
+    return test
+
+
+def _conjuncts(test: ast.expr) -> list[ast.expr]:
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return list(test.values)
+    return [test]
+
+
+def _nested_statement_lists(statement: ast.stmt) -> Iterator[list[ast.stmt]]:
+    for field in _STATEMENT_LIST_FIELDS:
+        nested = getattr(statement, field, None)
+        if not isinstance(nested, list):
+            continue
+        if field in ("handlers", "cases"):
+            for clause in nested:
+                yield clause.body
+        elif nested:
+            yield nested
+
+
 def _cute_uniform_lane_vars(
     state: CodegenState, indexed_block_ids: set[int] | None
 ) -> frozenset[str]:
@@ -1371,9 +1689,11 @@ def _cute_uniform_lane_vars(
     tensor value's load, or the loop structure nests the atomic's own loop
     inside it.  Recorded on the atomic call for the lane-loop distribution of
     the grid body and the full-nest check of an enclosing device loop's body
-    (``cute/lane_loop_distribution.py``), which pin the atomic to the loop's
+    (``cute/lane_loops/placement.py``), which pin the atomic to the loop's
     first lane, where the thread holds the tile's first element along the
-    axis under every lane layout, instead of repeating it once per iteration.
+    axis under every lane layout (its last one, in or out of range, when a
+    reverse scan runs the loop backwards), instead of repeating it once per
+    iteration.
     Empty when the coverage is unknown: the atomic then runs on every thread
     under every mask, as it always has.
 
@@ -1416,7 +1736,7 @@ def _cute_per_lane_atomic_lane_vars(state: CodegenState) -> set[str]:
     """The K lane loops whose per-lane matmul partials this atomic adds."""
     if state.fx_node is None:
         return set()
-    return state.device_function.cute_state.per_lane_atomic_lane_vars.get(
+    return state.device_function.cute_state.lanes.per_lane_atomic_lane_vars.get(
         state.fx_node, set()
     )
 
@@ -1429,7 +1749,10 @@ def _cute_active_mask_predicate(
     With a known coverage only the covered axes' masks apply: the atomic
     runs on the leader thread of every other axis, whose element is the
     tile's first along that axis and always in range, and a mask of an
-    uncovered lane-looped axis would tie the atomic to that loop.
+    uncovered lane-looped axis would tie the atomic to that loop.  The pin
+    to the first lane of a loop that a reverse scan runs backwards relies
+    on that: the lane is the tile's last, out of range in a partial tile,
+    and the atomic is issued there under the covered axes' masks alone.
     """
     from ..compile_environment import CompileEnvironment
 
@@ -1518,8 +1841,9 @@ def _resolve_tensor_index_iota_node(
 
 _DERIVED_ARANGE_INDEX = (
     "an atomic index computed from hl.arange (arithmetic on it, a gather by "
-    "it, or a second index component beside it) is not lowered: the per-thread "
-    "form would repeat the atomic across the tile; index with the bare "
+    "it, or a second index component beside it) is not lowered unless every "
+    "hl.arange spans an active reduction axis: the per-thread form would "
+    "repeat the atomic across the tile; index with the bare "
     "hl.arange(start, end, step)"
 )
 _USED_ARANGE_ATOMIC_RESULT = (
@@ -1542,37 +1866,48 @@ _IOTA_TARGETS = frozenset(
 )
 
 
-def _index_derives_from_iota(state: CodegenState, node: torch.fx.Node) -> bool:
-    """Whether ``node``'s value is computed from an ``hl.arange`` (an iota).
+def _derived_iota_nodes(
+    state: CodegenState, node: torch.fx.Node
+) -> tuple[list[torch.fx.Node], bool]:
+    """Every ``hl.arange`` (iota) node feeding ``node``, and whether an
+    unresolved non-root placeholder was encountered along the way.
 
     Walks the inputs in this graph and, through a placeholder, the enclosing
     graph's argument, as :func:`_resolve_tensor_index_iota_node` does for the
-    bare chain; bounded, so an unrelated deep expression is not an iota.
+    bare chain.
     """
     from ..device_ir import NodeArgsGraphInfo
+    from ..device_ir import RootGraphInfo
 
     pending = [node]
     seen: set[torch.fx.Node] = set()
-    while pending and len(seen) < 64:
+    iotas: list[torch.fx.Node] = []
+    unresolved_placeholder = False
+    while pending:
         current = pending.pop()
         if current in seen:
             continue
         seen.add(current)
         if current.target in _IOTA_TARGETS:
-            return True
+            iotas.append(current)
+            continue
         if current.op == "placeholder":
             graph_infos = [
                 graph_info
                 for graph_info in state.codegen.codegen_graphs
                 if graph_info.graph is current.graph
             ]
+            if len(graph_infos) == 1 and isinstance(graph_infos[0], RootGraphInfo):
+                continue
             if len(graph_infos) == 1 and isinstance(graph_infos[0], NodeArgsGraphInfo):
                 outer = graph_infos[0].placeholder_to_outer_arg(current)
                 if isinstance(outer, torch.fx.Node):
                     pending.append(outer)
+                continue
+            unresolved_placeholder = True
             continue
         pending.extend(current.all_input_nodes)
-    return False
+    return iotas, unresolved_placeholder
 
 
 def _active_reduction_axis_of_iota(
@@ -1585,8 +1920,8 @@ def _active_reduction_axis_of_iota(
     thread, as the slice it spans does (``hl.arange(0, k)`` is ``[:k]``), and
     the atomic varies along that axis rather than repeating across it.
     """
-    from ...language.memory_ops import _cute_active_index_var
     from ..compile_environment import CompileEnvironment
+    from .emitters.memory_access import _cute_active_index_var
 
     iota_node = _resolve_tensor_index_iota_node(state, node)
     if iota_node is None or state.fx_node is None:
@@ -1606,6 +1941,51 @@ def _active_reduction_axis_of_iota(
     return block_id
 
 
+def _active_reduction_axes_of_derived_iotas(
+    state: CodegenState,
+    iotas: list[torch.fx.Node],
+    unresolved_placeholder: bool,
+    tensor_index: torch.Tensor | None = None,
+) -> set[int] | None:
+    """Resolved active reduction axes of every ``hl.arange`` in ``iotas``.
+
+    Returns ``None`` when ``iotas`` is empty, when an unresolved non-root
+    placeholder was seen, when any reachable iota does not span an active
+    reduction axis (:func:`_active_reduction_axis_of_iota`), or when any
+    spanned reduction axis appears more than once in ``tensor_index.shape``
+    (for example, broadcasting ``hl.arange(rdim)`` onto two dimensions).  When
+    every reachable iota spans an active reduction axis present at most once in
+    the index tensor, each thread already holds its coordinate along those
+    axes, so the per-thread atomic form addresses one element per active lane
+    rather than repeating across an unrelated tile.
+    """
+    from ..compile_environment import CompileEnvironment
+
+    if not iotas or unresolved_placeholder:
+        return None
+    axes: set[int] = set()
+    for iota in iotas:
+        block_id = _active_reduction_axis_of_iota(state, iota)
+        if block_id is None:
+            return None
+        axes.add(block_id)
+    if tensor_index is not None and state.fx_node is not None:
+        env = CompileEnvironment.current()
+        axis_counts: dict[int, int] = {}
+        for size in tensor_index.shape:
+            dim_block_id = env.resolve_block_id(size)
+            if dim_block_id is None:
+                continue
+            dim_block_id = env.resolve_codegen_block_id(
+                dim_block_id, state.codegen, state.fx_node.graph
+            )
+            if dim_block_id in axes:
+                axis_counts[dim_block_id] = axis_counts.get(dim_block_id, 0) + 1
+                if axis_counts[dim_block_id] > 1:
+                    return None
+    return axes
+
+
 def _codegen_tensor_index_common_cute(
     cute_func: str,
     state: CodegenState,
@@ -1618,8 +1998,8 @@ def _codegen_tensor_index_common_cute(
     *,
     extra_predicates: list[str] | None = None,
 ) -> ast.AST | None:
-    from ...language.memory_ops import _cute_active_index_var
     from ..compile_environment import CompileEnvironment
+    from .emitters.memory_access import _cute_active_index_var
 
     fx_node = state.fx_node
     if fx_node is None or len(fx_node.args) < 2:
@@ -1630,18 +2010,25 @@ def _codegen_tensor_index_common_cute(
     if len(index) != 1 or len(fx_index) != 1:
         # A second component beside an arange keeps the generic per-thread
         # form from here, whose iota is the matcher's per-thread fold: not a
-        # lowering of the tile-uniform index, unless each arange spans its
-        # own active reduction axis (``_active_reduction_axis_of_iota``).
-        axis_blocks: list[int] = []
-        for component in fx_index:
-            if not isinstance(component, torch.fx.Node) or not _index_derives_from_iota(
-                state, component
-            ):
+        # lowering of the tile-uniform index, unless every arange feeding a
+        # component spans an active reduction axis disjoint from other
+        # components' axes (``_active_reduction_axes_of_derived_iotas``).
+        axis_blocks: set[int] = set()
+        for component_val, component in zip(index, fx_index, strict=False):
+            if not isinstance(component, torch.fx.Node):
                 continue
-            block_id = _active_reduction_axis_of_iota(state, component)
-            if block_id is None or block_id in axis_blocks:
+            iotas, unresolved = _derived_iota_nodes(state, component)
+            if not iotas:
+                continue
+            component_tensor = (
+                component_val if isinstance(component_val, torch.Tensor) else None
+            )
+            component_blocks = _active_reduction_axes_of_derived_iotas(
+                state, iotas, unresolved, component_tensor
+            )
+            if component_blocks is None or not component_blocks.isdisjoint(axis_blocks):
                 raise exc.BackendUnsupported("cute", _DERIVED_ARANGE_INDEX)
-            axis_blocks.append(block_id)
+            axis_blocks |= component_blocks
         return None
     tensor_index = index[0] if isinstance(index[0], torch.Tensor) else None
     index_node = fx_index[0]
@@ -1649,8 +2036,15 @@ def _codegen_tensor_index_common_cute(
         return None
     iota_node = _resolve_tensor_index_iota_node(state, index_node)
     if iota_node is None:
-        if _index_derives_from_iota(state, index_node):
-            raise exc.BackendUnsupported("cute", _DERIVED_ARANGE_INDEX)
+        iotas, unresolved = _derived_iota_nodes(state, index_node)
+        if iotas:
+            if (
+                _active_reduction_axes_of_derived_iotas(
+                    state, iotas, unresolved, tensor_index
+                )
+                is None
+            ):
+                raise exc.BackendUnsupported("cute", _DERIVED_ARANGE_INDEX)
         return None
     iota_val = iota_node.meta.get("val")
     if isinstance(iota_val, torch.Tensor) and iota_val.ndim == 1:
@@ -1707,13 +2101,11 @@ def _codegen_tensor_index_common_cute(
         for intent, actual in zip(keyword_names, resolved_kwargs, strict=True)
     )
     placeholders = dict(zip(keyword_names, value_exprs, strict=True))
+    pointer = cute_coord_pointer_expr(
+        tensor_name, [f"cutlass.Int32({iota_start}) + {index_var}"]
+    )
     atomic_expr = expr_from_string(
-        callee
-        + "("
-        + f"({tensor_name}.iterator + "
-        + f"cute.crd2idx((cutlass.Int32({iota_start}) + {index_var},), {tensor_name}.layout)).llvm_ptr, "
-        + values_section
-        + ", sem={sem})",
+        f"{callee}({pointer}, {values_section}, sem={{sem}})",
         sem=sem,
         **placeholders,
     )
@@ -1814,13 +2206,18 @@ def _codegen_tensor_index_loop_common_cute(
                     "once when it has one",
                 )
             tensor_arg = state.device_function.tensor_arg(value_proxy)
-            indexed_values.append(
-                expr_from_string(
-                    "{value}[{idx}]",
-                    value=expr_from_string(tensor_arg.name),
-                    idx=expr_from_string(entry),
+            # The element as a value of its dtype (the raw read of an unsigned
+            # tensor is a signed one), then converted to the target's dtype,
+            # as the operand of every other atomic is and as the reference
+            # converts it: the DSL picks the signed or the unsigned
+            # instruction of an atomic maximum or minimum by the operand's
+            # type.
+            read = cute_unsigned_read(f"{tensor_arg.name}[{entry}]", value_proxy.dtype)
+            if value_proxy.dtype != target.dtype:
+                read = cute_cast_text(
+                    read, env.backend.dtype_str(target.dtype), value_proxy.dtype
                 )
-            )
+            indexed_values.append(expr_from_string(read))
             continue
         # A scalar (a Python or symbolic number) or a 0-d tensor is the one
         # value of every entry.
@@ -1851,13 +2248,10 @@ def _codegen_tensor_index_loop_common_cute(
         for intent, actual in zip(keyword_names, resolved_kwargs, strict=True)
     )
     placeholders = dict(zip(keyword_names, indexed_values, strict=True))
+    # ``{index}``, the placeholder below, is the coordinate.
+    pointer = cute_coord_pointer_expr(tensor_name, ["{index}"])
     atomic_expr = expr_from_string(
-        callee
-        + "("
-        + f"({tensor_name}.iterator + "
-        + f"cute.crd2idx(({{index}},), {tensor_name}.layout)).llvm_ptr, "
-        + values_section
-        + ", sem={sem})",
+        f"{callee}({pointer}, {values_section}, sem={{sem}})",
         index=index_expr,
         sem=sem,
         **placeholders,
@@ -1880,7 +2274,7 @@ def _codegen_tensor_index_loop_common_cute(
         for predicate in (
             _cute_active_mask_predicate(state, covered_block_ids),
             _cute_leader_predicate(
-                _cute_unindexed_leader_axes(state, covered_block_ids)
+                _cute_unindexed_leader_axes(state, covered_block_ids, atomic_expr)
             ),
         )
         if predicate is not None
@@ -1908,88 +2302,71 @@ def _codegen_tensor_index_loop_common_cute(
     return ast.Constant(value=None)
 
 
-@_decorators.codegen(atomic_add, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_add",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
+# The read-modify-write ops of ``hl.atomic_*`` on the CuTe backend: the
+# ``cute.arch`` function, the positions of the value operands in the call's
+# AST arguments (``target, index, *values, sem``) and the keyword names
+# ``_resolve_cute_atomic_kwargs`` maps onto the live ``cute.arch`` signature.
+_ATOMIC_RMW_FORMS: tuple[
+    tuple[Callable[..., object], str, tuple[int, ...], tuple[str, ...]], ...
+] = (
+    (atomic_add, "atomic_add", (2,), ("val",)),
+    (atomic_xchg, "atomic_exch", (2,), ("val",)),
+    (atomic_and, "atomic_and", (2,), ("val",)),
+    (atomic_or, "atomic_or", (2,), ("val",)),
+    (atomic_xor, "atomic_xor", (2,), ("val",)),
+    (atomic_max, "atomic_max", (2,), ("val",)),
+    (atomic_min, "atomic_min", (2,), ("val",)),
+    (atomic_cas, "atomic_cas", (2, 3), ("cmp", "val")),
+)
 
 
-@_decorators.codegen(atomic_xchg, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_exch",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
+def _atomic_value(state: CodegenState, position: int) -> object:
+    """The value of an atomic at ``position``.  One rounding of float
+    scalars for a float tensor is the float rounding, with no Int64 in
+    between: a whole float from 2**63 is itself
+    (``DeviceFunction.float_rounding_expr``)."""
+    target = state.proxy_arg(0)
+    if isinstance(target, torch.Tensor) and target.dtype.is_floating_point:
+        text = state.device_function.float_rounding_expr(state.proxy_arg(position))
+        if text is not None:
+            return expr_from_string(text)
+    return state.ast_args[position]
 
 
-@_decorators.codegen(atomic_and, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_and",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
+# The ``hl.atomic_*`` name of each ``cute.arch`` function, for messages.
+_CUTE_ATOMIC_NAMES = {
+    cute_func: operation.__name__ for operation, cute_func, *_ in _ATOMIC_RMW_FORMS
+}
 
 
-@_decorators.codegen(atomic_or, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_or",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
+def _atomic_rmw_codegen(
+    cute_func: str,
+    value_positions: tuple[int, ...],
+    keyword_names: tuple[str, ...],
+) -> Callable[[CodegenState], ast.AST]:
+    def codegen(state: CodegenState) -> ast.AST:
+        if cute_func == "atomic_add":
+            from .memory_ops import _try_codegen_tcgen05_row_reduction
+
+            if (row_reduction := _try_codegen_tcgen05_row_reduction(state)) is not None:
+                return row_reduction
+        return _codegen_common_cute(
+            cute_func,
+            state,
+            value_exprs=_to_ast_values(
+                [_atomic_value(state, position) for position in value_positions]
+            ),
+            keyword_names=list(keyword_names),
+        )
+
+    return codegen
 
 
-@_decorators.codegen(atomic_xor, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_xor",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
+def _register_atomic_rmw_forms() -> None:
+    for op, cute_func, value_positions, keyword_names in _ATOMIC_RMW_FORMS:
+        _decorators.codegen(op, "cute")(
+            _atomic_rmw_codegen(cute_func, value_positions, keyword_names)
+        )
 
 
-@_decorators.codegen(atomic_max, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_max",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
-
-
-@_decorators.codegen(atomic_min, "cute")
-def _(state: CodegenState) -> ast.AST:
-    value_expr = state.ast_args[2]
-    return _codegen_common_cute(
-        "atomic_min",
-        state,
-        value_exprs=_to_ast_values([value_expr]),
-        keyword_names=["val"],
-    )
-
-
-@_decorators.codegen(atomic_cas, "cute")
-def _(state: CodegenState) -> ast.AST:
-    return _codegen_common_cute(
-        "atomic_cas",
-        state,
-        value_exprs=_to_ast_values([state.ast_args[2], state.ast_args[3]]),
-        keyword_names=["cmp", "val"],
-    )
+_register_atomic_rmw_forms()

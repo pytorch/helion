@@ -97,6 +97,23 @@ class ContiguousRangeIndexPattern(IndexingPattern):
     alignment: int
 
 
+def pattern_value_dims(pattern: object) -> int:
+    """How many dims of the loaded value the subscript entry of an
+    ``IndexingPattern`` makes.
+
+    An entry that selects one element (an int, a scalar of a tile such as
+    ``tile.begin``, an ``hl.grid`` index) makes none, an index tensor makes
+    as many as it has, and every other entry (a tile, a slice,
+    ``tile.index + k``, a contiguous range, ``None``) makes one.  The position
+    of an entry in its subscript is therefore not a dim of the value.
+    """
+    if isinstance(pattern, (ArbitraryIndexPattern, TileBeginWithOffsetPattern)):
+        return 0
+    if isinstance(pattern, TensorIndexPattern):
+        return pattern.index_ndim
+    return 1
+
+
 @dataclass
 class DimensionTiling:
     """Tiling decision for a specific dimension of a tensor
@@ -120,7 +137,10 @@ def plan_tiling(
     tile_strategy: TileStrategyDispatch,
 ) -> None:
     graph_lookup = {graph_info.graph_id: graph_info for graph_info in graphs}
-    parent_ids = _collect_control_flow_parent_ids(graphs)
+    # DeviceIR imports the runtime while backend modules are initialized.
+    from ..device_ir import control_flow_parent_ids
+
+    parent_ids = control_flow_parent_ids(graphs)
     for graph_info in graphs:
         local_access_keys = _collect_local_access_keys_with_ancestors(
             graph_info, graph_lookup, parent_ids
@@ -284,34 +304,6 @@ def _collect_local_access_keys(graph: torch.fx.Graph) -> set[str | int]:
             if isinstance(tensor, torch.Tensor):
                 local_access_keys.add(tensor_origin_key(tensor))
     return local_access_keys
-
-
-def control_flow_child_graph_ids(node: torch.fx.Node) -> tuple[object, ...]:
-    """The graph ids ``node`` traces into, or ``()`` if it is not control flow."""
-    from ...language import _tracing_ops
-
-    if _tracing_ops.is_for_loop_target(node.target):
-        # args[0] is the loop body graph_id for both for-loop variants.
-        return node.args[:1]
-    if node.target is _tracing_ops._if:
-        # args[1] and args[2] are if_graph_id and else_graph_id; args[0] is the test.
-        return node.args[1:3]
-    if node.target is _tracing_ops._while_loop:
-        # args[0] and args[1] are cond_graph_id and body_graph_id.
-        return node.args[:2]
-    return ()
-
-
-def _collect_control_flow_parent_ids(graphs: list[GraphInfo]) -> dict[int, int]:
-    parent_ids: dict[int, int] = {}
-    for graph_info in graphs:
-        for node in graph_info.graph.nodes:
-            if node.op != "call_function":
-                continue
-            for child_id in control_flow_child_graph_ids(node):
-                if isinstance(child_id, int):
-                    parent_ids.setdefault(child_id, graph_info.graph_id)
-    return parent_ids
 
 
 def _collect_local_access_keys_with_ancestors(
@@ -661,10 +653,8 @@ def _is_proven_multiple(value: object, alignment: int, config: Config | None) ->
         from ..host_function import HostFunction
 
         expression = _symint_expr(symbolic_value)
-        if expression is not None and all(
-            (origin := HostFunction.current().expr_to_origin.get(symbol)) is not None
-            and origin.origin.is_host()
-            for symbol in expression.free_symbols
+        if expression is not None and HostFunction.current().is_host_scalar_expr(
+            expression
         ):
             return (
                 CompileEnvironment.current().size_hint(symbolic_value) % alignment == 0
@@ -966,7 +956,7 @@ def _update_tiling_decision(
             from ..compile_environment import CompileEnvironment
 
             backend = CompileEnvironment.current().backend
-            from helion._compiler.backend import PallasBackend
+            from helion._compiler.pallas.backend import PallasBackend
 
             assert isinstance(backend, PallasBackend)
 
@@ -1023,9 +1013,28 @@ def minimum_resident_block_elements(
     env = CompileEnvironment.current()
     patterns: list[IndexingPattern] = []
     tensor_dim = 0
+    new_axis_ahead = False
+    float_index_tensor_ahead = False
     for position, index in enumerate(subscript):
         if tensor_dim >= tensor.ndim:
             return None
+        if index is None:
+            if float_index_tensor_ahead:
+                # A dim of the table is still to come.  The gathered value
+                # goes through the one-hot product, which spreads a NaN or
+                # an infinity of the table (KNOWN_GAPS.md,
+                # pallas-one-hot-products-spread-non-finite): the form is
+                # declined rather than added to those that reach it.
+                raise exc.BackendUnsupported(
+                    "pallas",
+                    "a new axis (None) between the index tensor and a later "
+                    "dim of the table in the subscript of a gather from a "
+                    "floating-point table",
+                )
+            # A new axis indexes no dim of the table and holds no elements.
+            new_axis_ahead = True
+            patterns.append(NonePattern())
+            continue
         pattern = _detect_indexing_pattern(
             index,
             tensor,
@@ -1034,9 +1043,28 @@ def minimum_resident_block_elements(
             position,
             env,
         )
+        if (
+            new_axis_ahead
+            and tensor.dtype.is_floating_point
+            and isinstance(pattern, TensorIndexPattern)
+            and pattern.index_ndim > 0
+        ):
+            # The float path of ``gather.emit_gather`` takes the position of
+            # the index tensor in the subscript for the table dim it indexes,
+            # which it is not behind a new axis.
+            raise exc.BackendUnsupported(
+                "pallas",
+                "a new axis (None) ahead of the index tensor in the subscript "
+                "of a gather from a floating-point table",
+            )
+        if (
+            tensor.dtype.is_floating_point
+            and isinstance(pattern, TensorIndexPattern)
+            and pattern.index_ndim > 0
+        ):
+            float_index_tensor_ahead = True
         patterns.append(pattern)
-        if not isinstance(pattern, NonePattern):
-            tensor_dim += 1
+        tensor_dim += 1
     patterns.extend(
         ArbitrarySlicePattern(slice(None)) for _ in range(tensor_dim, tensor.ndim)
     )

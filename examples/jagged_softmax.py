@@ -20,6 +20,7 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import run_example
+from helion.autotuner import PowerOfTwoFragment
 import helion.language as hl
 
 # %%
@@ -67,10 +68,88 @@ def jagged_softmax_kernel(
     Args:
         x_data: 2-D tensor of shape (total_elements, max_M) holding all elements
         x_offsets: (num_rows + 1) tensor. Row i is the slice
-                   x_data[x_offsets[i] : x_offsets[i+1], :]
+                   x_data[x_offsets[i] : x_offsets[i+1], :]; the rows must
+                   cover x_data, from x_offsets[0] = 0 to
+                   x_offsets[-1] = total_elements.
 
     Returns:
         2-D tensor of shape (total_elements, max_M), containing the per-batch softmax scores.
+    """
+    N = x_data.size(0)
+    num_rows, M = x_offsets.size(0) - 1, x_data.size(1)
+    # The rows cover x_data and each (row, feature) tile below stores its
+    # elements, so every element is written and no zero fill is needed.
+    out = torch.empty(N * M, dtype=x_data.dtype, device=x_data.device)
+
+    # flatten
+    x_flat = x_data.view(-1)
+    # The running maximum and sum in float32 for half-precision values.
+    acc_dtype = torch.promote_types(x_data.dtype, torch.float32)
+
+    # Rows per tile, one by default: a tile of several rows runs its sequence
+    # loops to the longest of them, which pays off only for many short rows. A
+    # tunable rather than a block size: the search floors a grid block size by
+    # the batch (ConfigSpec.raise_grid_block_minimums), which would keep
+    # one-row tiles out of it at large batches.
+    rows_per_tile = hl.register_tunable("rows_per_tile", PowerOfTwoFragment(1, 128, 1))
+
+    # Rows and feature tiles both form the launch grid: a batch of a few long
+    # rows still gives the GPU many programs to run.
+    for tile_b, tile_m in hl.tile([num_rows, M], block_size=[rows_per_tile, None]):
+        starts = x_offsets[tile_b]
+        ends = x_offsets[tile_b.index + 1]
+        seqlens = ends - starts
+
+        block_max = hl.full([tile_b, tile_m], float("-inf"), dtype=acc_dtype)
+        block_L = hl.full([tile_b, tile_m], 0.0, dtype=acc_dtype)
+
+        for tile_k in hl.jagged_tile(seqlens):
+            base_indices = starts[:, None] + tile_k.index[None, :]
+            flat_indices = base_indices[:, :, None] * M + tile_m.index[None, None, :]
+            x_slice = hl.load(x_flat, [flat_indices])
+            slice_max = x_slice.amax(dim=1)
+            block_new_max = torch.maximum(block_max, slice_max)
+            # Shift by 0 where every element so far is -inf, whose sum stays
+            # 0, rather than by -inf (-inf - -inf is NaN).
+            shift = torch.where(block_new_max == float("-inf"), 0.0, block_new_max)
+            block_L *= torch.exp(block_max - shift)
+            block_L += torch.exp(x_slice - shift[:, None, :]).sum(dim=1)
+            block_max = block_new_max
+
+        for tile_k in hl.jagged_tile(seqlens):
+            base_indices = starts[:, None] + tile_k.index[None, :]
+            flat_indices = base_indices[:, :, None] * M + tile_m.index[None, None, :]
+            x_slice = hl.load(x_flat, [flat_indices])
+            block_out = torch.exp(x_slice - block_max[:, None, :]) / block_L[:, None, :]
+            hl.store(out, [flat_indices], block_out.to(x_data.dtype))
+
+    return out.reshape(N, M)
+
+
+# The tiled kernel, the module's ``jagged_softmax_kernel`` on the backends
+# other than CuTe (chosen below).
+_jagged_softmax_kernel_tiled = jagged_softmax_kernel
+
+
+# %%
+# The CuTe backend takes the kernel below, as the example first wrote it:
+# only the rows on the launch grid, the features in a device loop inside each
+# program. The tiled kernel above runs its jagged loops to the longest row of
+# a tile of ``rows_per_tile`` rows, a max across threads whose count is a
+# kernel argument, which CuTe does not lower. It has the tiled kernel's name,
+# which names the code CuTe generates for it.
+# fast_math: approximate exp and division.
+@helion.kernel(fast_math=True)
+def jagged_softmax_kernel(
+    x_data: torch.Tensor,
+    x_offsets: torch.Tensor,
+) -> torch.Tensor:
+    """
+    ``jagged_softmax_kernel`` for the CuTe backend, with only the rows on the
+    launch grid: the same arguments and result, but the running maximum and
+    sum stay in the values' dtype, and a feature whose first sequence tile is
+    all -inf comes out NaN (KNOWN_GAPS.md,
+    cute-jagged-example-kernels-statistics).
     """
     N = x_data.size(0)
     num_rows, M = x_offsets.size(0) - 1, x_data.size(1)
@@ -115,6 +194,18 @@ def jagged_softmax_kernel(
     return out.reshape(N, M)
 
 
+_jagged_softmax_kernel_cute = jagged_softmax_kernel
+
+# The backend that HELION_BACKEND selects when this module is imported picks
+# the module's ``jagged_softmax_kernel``. Rebinding the name (not a wrapper
+# function) keeps it a Kernel.
+jagged_softmax_kernel = (
+    _jagged_softmax_kernel_cute
+    if _jagged_softmax_kernel_cute.settings.backend == "cute"
+    else _jagged_softmax_kernel_tiled
+)
+
+
 # %%
 # Benchmark Wrapper
 # -----------------
@@ -138,8 +229,20 @@ def jagged_softmax_tritonbench(
     Returns:
         Callable that returns tensor of shape (N, M), where N = total number of rows in the jagged tensor
     """
+    x_values = x._values
     # pyrefly: ignore [missing-attribute]
-    return lambda: jagged_softmax_kernel(x._values, x._offsets)
+    x_offsets = x._offsets
+    # The kernel reads x._offsets, not the x._lengths of a narrowed view, and
+    # writes only the values that the offsets cover.
+    covered = (
+        x.is_contiguous()
+        and int(x_offsets[0]) == 0
+        # pyrefly: ignore [missing-attribute]
+        and int(x_offsets[-1]) == x_values.size(0)
+    )
+    if not covered:
+        raise ValueError("jagged_softmax_tritonbench needs offsets that cover x")
+    return lambda: jagged_softmax_kernel(x_values, x_offsets)
 
 
 # %%

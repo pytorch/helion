@@ -30,12 +30,7 @@ from ... import exc
 from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _for_loop_step
 from ...language._tracing_ops import _new_var
-from ...language.inline_asm_ops import inline_asm_elementwise
-from ...language.matmul_ops import dot as hl_dot
-from ...language.memory_ops import _cute_resolve_active_slice_block_id
 from ...language.memory_ops import store
-from ...language.reduce_ops import _reduce
-from ...language.scan_ops import _associative_scan
 from ...language.view_ops import join
 from ...language.view_ops import split
 from ..ast_extension import expr_from_string
@@ -46,14 +41,25 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..indexing_strategy import compute_slice_size
+from ..indexing_strategy import is_block_size_index
+from ..rebound_dims import REBOUND_CHECK_TARGETS
+from ..rebound_dims import VIEW_TARGETS
+from ..rebound_dims import block_extent
+from ..rebound_dims import operand_positions
+from ..rebound_dims import rebound_consumer_dims
+from ..rebound_dims import rebound_operands
 from ..tile_strategy import DeviceGridState
 from ..tile_strategy import DeviceLoopState
 from ..tile_strategy import PerThreadFlattenedTileStrategy
 from ..variable_origin import BlockSizeOrigin
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
+from .emitters.memory_access import _cute_resolve_active_slice_block_id
+from .handler_ops import promoted_stack_operands
 from .indexing import CuteShapeChainView
 from .indexing import is_cute_shape_chain_target
+from .literal_dims import check_literal_slot_dims
+from .scalar_lowering import scalar_lowering_context
 from .split_exchange import emitted_definitions
 
 if TYPE_CHECKING:
@@ -810,6 +816,10 @@ def _flat_index_from_coords(
 ) -> str:
     """Convert ND coordinate expressions to a flat row-major index."""
     ndim = len(shape)
+    if ndim == 0:
+        # A 0-d value holds one element: an expand of a scalar load
+        # (``scale[tile.begin].expand(...)``) reads it at index 0.
+        return "cutlass.Int32(0)"
     if ndim == 1:
         return coords[0]
     parts: list[str] = []
@@ -1017,6 +1027,7 @@ def _resolve_shape_chain_expr(
         coords = _coords()
         selector = coords[dim]
         input_exprs: list[ast.AST] = []
+        dtypes: list[torch.dtype] = []
         for tensor in tensors:
             assert isinstance(tensor, Node)
             input_val = tensor.meta.get("val")
@@ -1033,10 +1044,31 @@ def _resolve_shape_chain_expr(
             if input_expr is None:
                 return None
             input_exprs.append(input_expr)
-        return _stack_choice_expr(
+            dtypes.append(input_val.dtype)
+        cg = cast("GenerateAST", ctx.cg)
+        raw_inputs = [cg.type_witness(expr) for expr in input_exprs]
+        promoted = promoted_stack_operands(
             input_exprs,
-            selector=selector,
+            dtypes,
+            value.dtype,
+            df,
+            has_type_witness=any(
+                a is not b for a, b in zip(raw_inputs, input_exprs, strict=True)
+            ),
         )
+        if promoted is None:
+            return _stack_choice_expr(input_exprs, selector=selector)
+        original = _stack_choice_expr(raw_inputs, selector=selector)
+        # Validate the complete original selection at every level. Only
+        # its result type is used, and the value goes through the stack's
+        # declared widening before any further numerical use.
+        result = expr_from_string(
+            "_cute_join_cast({promoted}, {type_source})",
+            promoted=_stack_choice_expr(promoted, selector=selector),
+            type_source=env.backend.cast_ast(original, value.dtype),
+        )
+        cg.record_type_witness(result, original)
+        return result
 
     resolved = ctx.env.get(node)
     if isinstance(resolved, CuteShapeChainView):
@@ -1068,17 +1100,6 @@ def resolve_cute_shape_chain_value(
     )
 
 
-def _lowering_context(state: CodegenState) -> LoweringContext:
-    """The ``LoweringContext`` the shape-chain resolvers read (the codegen
-    object and the fx-node -> argument map) for a memory op's ``state``."""
-    from ..aten_lowering import LoweringContext
-
-    ctx = LoweringContext.__new__(LoweringContext)
-    ctx.cg = state.codegen
-    ctx.env = state.env
-    return ctx
-
-
 def resolve_cute_shape_chain_value_at(
     state: CodegenState,
     node: Node,
@@ -1092,7 +1113,7 @@ def resolve_cute_shape_chain_value_at(
     chain resolver only needs the ``GenerateAST`` codegen object and the
     fx-node -> argument map, both of which ``CodegenState`` already carries.
     """
-    ctx = _lowering_context(state)
+    ctx = scalar_lowering_context(state.codegen, state.env)
     return _resolve_shape_chain_expr(ctx, node, flat_index, leaf_resolver)
 
 
@@ -1314,16 +1335,6 @@ def _reshape_source_thread_coords(
     return source_coords
 
 
-# Reshape targets (``codegen_cute_reshape``).
-_VIEW_TARGETS = frozenset(
-    {
-        torch.ops.aten.reshape.default,
-        torch.ops.aten._unsafe_view.default,
-        torch.ops.aten.view.default,
-    }
-)
-
-
 # The views ``_resolve_shape_chain_expr`` maps a thread's coordinates through.
 _CHAIN_PROOF_VIEW_TARGETS = frozenset(
     {
@@ -1381,7 +1392,7 @@ def _chain_keeps_thread_elements(
         and target in _CHAIN_PROOF_VIEW_TARGETS
     ):
         source_shape = _tile_shape_hint(source_val, env, config)
-        if target in _VIEW_TARGETS:
+        if target in VIEW_TARGETS:
             source_coords = _reshape_source_thread_coords(
                 cg, coords, shape, source_shape
             )
@@ -1502,7 +1513,9 @@ def cute_affine_rows_keep_thread_elements(
         _normalized_coord([(_AFFINE_LANE_BLOCK, 1, factor), m_digit]),
         _normalized_coord([n_digit]),
     ]
-    return _chain_keeps_thread_elements(_lowering_context(state), node, coords)
+    return _chain_keeps_thread_elements(
+        scalar_lowering_context(state.codegen, state.env), node, coords
+    )
 
 
 def _reshape_value_consumer(
@@ -1552,7 +1565,7 @@ def _reshape_value_consumer(
                 return "a store of a value computed from it"
             continue
         if (
-            target in _VIEW_TARGETS
+            target in VIEW_TARGETS
             and relabeled[0] in views
             and _reshape_keeps_thread_elements_through_chain(
                 ctx,
@@ -1624,6 +1637,87 @@ def is_cute_thread_moving_reshape_value(cg: GenerateAST, node: Node) -> bool:
             return False
         node = source
     return not in_place[node]
+
+
+# Shape views that hand a consumer the values of their input, one for one.
+_SPLIT_PASS_THROUGH_TARGETS = frozenset(
+    {
+        torch.ops.aten.permute.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.clone.default,
+        _new_var,
+    }
+)
+
+
+def thread_moving_split(node: Node) -> Node | None:
+    """Find the split of a computed tile whose tiled axis becomes several factors.
+
+    This shape identifies programs served by the grouped worklist epilogue.
+    A static ordinary kernel can also lower it when a checked shared-memory
+    exchange and the compressed output store have a valid lane layout.
+    Keep existing worklist admission independent of the generic config's
+    exchange and shared-memory budget.
+    """
+    source = node.args[0] if node.args else None
+    value = node.meta.get("val")
+    source_value = source.meta.get("val") if isinstance(source, Node) else None
+    if (
+        node.op != "call_function"
+        or node.target not in VIEW_TARGETS
+        or not isinstance(value, torch.Tensor)
+        or not isinstance(source_value, torch.Tensor)
+    ):
+        return None
+    meta = node.meta.get(CUTE_DIM_LOCAL_COORD_META)
+    if meta is not None and not any(
+        isinstance(info, dict) and info.get("split_factors") for info in meta
+    ):
+        return None
+    added = value.ndim - source_value.ndim
+    if added < 2:
+        return None
+    assert isinstance(source, Node)
+    held = source
+    while held.target in (_new_var, torch.ops.aten.clone.default) and isinstance(
+        copied := held.args[0], Node
+    ):
+        held = copied
+    if (
+        held.target in _CHAIN_PROOF_VIEW_TARGETS
+        or held.target is torch.ops.aten.stack.default
+    ):
+        return None
+    env = CompileEnvironment.current()
+    before, after = source_value.shape, value.shape
+    for dim, size in enumerate(before):
+        if (
+            env.get_block_id(size) is not None
+            and all(map(env.known_equal, before[:dim], after[:dim]))
+            and all(map(env.known_equal, before[dim + 1 :], after[dim + 1 + added :]))
+            and sum(
+                isinstance(part, int) and part > 1
+                for part in after[dim : dim + 1 + added]
+            )
+            >= 2
+        ):
+            break
+    else:
+        return None
+    pending = [node]
+    seen = {node}
+    while pending:
+        for user in pending.pop().users:
+            if user.op != "call_function" or user in seen:
+                continue
+            if user.target is split:
+                return user
+            if user.target in _SPLIT_PASS_THROUGH_TARGETS:
+                seen.add(user)
+                pending.append(user)
+    return None
 
 
 def _thread_moving_reshape_error(
@@ -1836,7 +1930,7 @@ def rebound_block_dims(
     consumer_sizes: Sequence[int | torch.SymInt],
     consumer_block_ids: Sequence[int | None],
     *,
-    lower_rank_by_block_id: bool,
+    pointwise_placement: bool,
 ) -> list[tuple[int, int, int]]:
     """Dims of ``value`` that a consumer binds to a different block id.
 
@@ -1846,18 +1940,23 @@ def rebound_block_dims(
     is right-aligned (``PointwiseLowering._check_block_broadcast_compatibility``)
     and a store or atomic value is right-aligned whatever its rank
     (``tl.store`` / ``tl.atomic_*`` receive it unexpanded), so the consumer
-    reads the element at the same *position*.  Only a lower-rank pointwise
-    operand is placed by ``TileDispatch.broadcast_expand_dims``
-    (``lower_rank_by_block_id``): every source dim is matched to a result dim,
-    a tile dim to the one with its canonical block id, a non-tile dim to an
-    unused non-tile dim of equal size or else the last unused dim, and the
-    source dims then occupy the matched positions *in order* (the expansion
-    only inserts ``None``, it never permutes), so ``b[tile1, tile0]`` meets a
+    reads the element at the same *position*.  A pointwise operand of another
+    rank is placed as a PointwiseLowering reads it (``pointwise_placement``).
+    A lower-rank one is placed as ``TileDispatch.broadcast_expand_dims``
+    places it: every source dim is matched to a result dim, a tile dim to the
+    one with its canonical block id, a non-tile dim to an unused non-tile dim
+    of equal size or else the last unused dim, and the source dims then
+    occupy the matched positions *in order* (the expansion only inserts
+    ``None``, it never permutes), so ``b[tile1, tile0]`` meets a
     ``[tile0, tile1, tile2]`` result positionally while ``b[tile1]`` is its
-    middle-dim broadcast.  The SIMT lowering keeps each thread's element by
-    block-id coordinates, so a dim bound to another block id must be
-    exchanged between threads (or the program refused).  Returns
-    ``(value_dim, value_block_id, consumer_block_id)`` for each such dim.
+    middle-dim broadcast.  A higher-rank one is the input of a reduction over
+    extent-1 dims, which inductor lowers element-wise; it meets the result
+    without the reduced dims (``size1_reduction_positions``).
+
+    The SIMT lowering keeps each thread's element by block-id coordinates, so
+    a dim bound to another block id must be exchanged between threads (or the
+    program refused).  Each such dim comes back as
+    ``(value_dim, value_block_id, consumer_block_id)``.
     Dims that are not block ids (static extents; a reduction dim is a block
     id here, cute pads factory tensors so every slice gets one) or that
     broadcast (stride 0, or a block whose extent under ``config`` is 1, on
@@ -1874,7 +1973,7 @@ def rebound_block_dims(
         value,
         consumer_sizes,
         consumer_block_ids,
-        lower_rank_by_block_id=lower_rank_by_block_id,
+        pointwise_placement=pointwise_placement,
     )
     rebound: list[tuple[int, int, int]] = []
     for dim, size in enumerate(value.shape):
@@ -1894,70 +1993,6 @@ def rebound_block_dims(
         if env.canonical_block_id(block_id) != consumer_canonical[position]:
             rebound.append((dim, block_id, consumer_block_id))
     return rebound
-
-
-def operand_positions(
-    env: CompileEnvironment,
-    value: torch.Tensor,
-    consumer_sizes: Sequence[int | torch.SymInt],
-    consumer_block_ids: Sequence[int | None],
-    *,
-    lower_rank_by_block_id: bool,
-) -> list[int]:
-    """The consumer dim each dim of ``value`` meets (see ``rebound_block_dims``).
-
-    Right-aligned, so a negative position is a dim the consumer does not have;
-    a lower-rank pointwise operand is placed as
-    ``TileDispatch.broadcast_expand_dims`` places it.
-    """
-    offset = len(consumer_block_ids) - value.ndim
-    if not (lower_rank_by_block_id and 0 < value.ndim < len(consumer_block_ids)):
-        return [dim + offset for dim in range(value.ndim)]
-    consumer_canonical = [
-        None if block_id is None else env.canonical_block_id(block_id)
-        for block_id in consumer_block_ids
-    ]
-    matched: list[int] = []
-    used: set[int] = set()
-    for size in value.shape:
-        block_id = env.get_block_id(size)
-        canonical = None if block_id is None else env.canonical_block_id(block_id)
-        match = None
-        if canonical is not None:
-            match = next(
-                (
-                    position
-                    for position, candidate in enumerate(consumer_canonical)
-                    if position not in used and candidate == canonical
-                ),
-                None,
-            )
-        else:
-            match = next(
-                (
-                    position
-                    for position, candidate in enumerate(consumer_canonical)
-                    if position not in used
-                    and candidate is None
-                    and env.known_equal(size, consumer_sizes[position])
-                ),
-                None,
-            )
-        if match is None:
-            match = max(
-                position
-                for position in range(len(consumer_block_ids))
-                if position not in used
-            )
-        matched.append(match)
-        used.add(match)
-    return sorted(matched)
-
-
-def block_extent(env: CompileEnvironment, config: Config, block_id: int) -> int | None:
-    """``block_id``'s extent under ``config`` (``None`` while it is symbolic)."""
-    extent = env.block_sizes[env.canonical_block_id(block_id)].from_config(config)
-    return extent if isinstance(extent, int) else None
 
 
 def tensor_dim_block_ids(
@@ -1991,8 +2026,7 @@ def _subscript_slot_dims(
     }
     sizes: list[int | torch.SymInt] = []
     block_ids: list[int | None] = []
-    tensor_indexers = [idx for idx in subscript if isinstance(idx, torch.Tensor)]
-    should_broadcast = env.should_broadcast_tensor_indexers([*subscript])
+    group = env.tensor_indexer_broadcast_group([*subscript])
     tensor_dim = 0
     for position, idx in enumerate(subscript):
         if idx is None:
@@ -2003,7 +2037,11 @@ def _subscript_slot_dims(
             tensor.shape[tensor_dim], 1
         )
         tile_info = _get_tile_with_offset_info(idx, state.fx_node, position)
-        if tile_info is not None and tile_info.block_size is not None:
+        if (
+            (group is None or not isinstance(idx, torch.Tensor))
+            and tile_info is not None
+            and tile_info.block_size is not None
+        ):
             # ``_cute_index_exprs`` takes its unit-dim "0" branch first and
             # does not use the block then.
             if not unit_dim:
@@ -2027,10 +2065,10 @@ def _subscript_slot_dims(
         elif isinstance(idx, int):
             tensor_dim += 1
         elif isinstance(idx, torch.Tensor):
-            if not should_broadcast:
+            if group is None:
                 indexer_sizes = [*env.tensor_indexer_dims(idx)]
-            elif idx is tensor_indexers[0]:
-                indexer_sizes = [*env.tensor_indexer_broadcast_shape(tensor_indexers)]
+            elif position == group[0]:
+                indexer_sizes = [*env.tensor_indexer_broadcast_shape(group[1])]
             else:
                 indexer_sizes = []
             sizes.extend(indexer_sizes)
@@ -2076,9 +2114,6 @@ def subscript_rebound_block_dims(
     value (argument ``value_index`` of the op) is checked against the block
     the subscript addresses it with (``check_literal_slot_dims``).
     """
-    # Local import: literal_dims imports this module.
-    from .literal_dims import check_literal_slot_dims
-
     env = CompileEnvironment.current()
     config = state.device_function.config
     slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
@@ -2098,7 +2133,7 @@ def subscript_rebound_block_dims(
         value,
         [*leading, *slot_sizes],
         block_ids,
-        lower_rank_by_block_id=False,
+        pointwise_placement=False,
     )
 
 
@@ -2107,113 +2142,6 @@ def describe_rebound_block_dims(rebound: Sequence[tuple[int, int, int]]) -> str:
         f"dim {dim} (block id {value_block_id}) bound to block id {consumer_block_id}"
         for dim, value_block_id, consumer_block_id in rebound
     )
-
-
-# Custom lowerings that combine several tile operands per thread and so need
-# ``check_pointwise_rebound_block_ids`` like a PointwiseLowering: where, stack,
-# hl.join, hl.inline_asm_elementwise, the tuple forms of hl.reduce /
-# hl.associative_scan (whose combine function pairs the inputs' elements) and
-# the matmuls with an accumulator, which the SIMT fallback adds per thread.
-REBOUND_CHECK_TARGETS = frozenset(
-    {
-        torch.ops.aten.where.self,
-        torch.ops.aten.stack.default,
-        join,
-        inline_asm_elementwise,
-        _reduce,
-        _associative_scan,
-        torch.ops.aten.addmm.default,
-        torch.ops.aten.baddbmm.default,
-        hl_dot,
-        torch.ops.aten.gather.default,
-    }
-)
-
-_MATMUL_WITH_ACCUMULATOR = frozenset(
-    {torch.ops.aten.addmm.default, torch.ops.aten.baddbmm.default, hl_dot}
-)
-
-
-def _rebound_operands(node: Node) -> list[Node]:
-    """The operands of ``node`` whose elements are combined per thread.
-
-    A matmul's lhs / rhs have their own layout logic; only its accumulator
-    (``addmm(acc, ...)``, ``baddbmm(acc, ...)``, ``hl.dot(..., acc=acc)``) is
-    added element-wise to the product.
-    """
-    if node.target in _MATMUL_WITH_ACCUMULATOR:
-        if node.target is hl_dot:
-            acc = node.args[2] if len(node.args) > 2 else node.kwargs.get("acc")
-        else:
-            acc = node.args[0] if node.args else None
-        return [acc] if isinstance(acc, Node) else []
-    if node.target is torch.ops.aten.gather.default:
-        # The index is read per thread and selects along ``dim`` of the input
-        # the thread addresses by its own block coordinates.
-        index = node.args[2] if len(node.args) > 2 else node.kwargs.get("index")
-        return [index] if isinstance(index, Node) else []
-    return list(node.all_input_nodes)
-
-
-def _rebound_consumer_dims(
-    node: Node,
-) -> tuple[list[int | torch.SymInt], bool] | None:
-    """The dims an operand of ``node`` is compared against, and whether a
-    lower-rank operand is placed by block id.
-
-    Only a PointwiseLowering expands a lower-rank operand by block id
-    (``TileDispatch.broadcast_expand_dims``).  ``tl.where``, the inline asm,
-    ``hl.join``, the combine functions of a tuple reduce / scan and the
-    matmul accumulator receive their operands unexpanded and so right-align
-    them: a stack's or join's operands meet the result without the stacked
-    (last) dim, a tuple reduce or scan's inputs meet each other, a
-    tuple-result inline asm's operands meet its (broadcast) outputs.  A
-    single-input reduce or scan has nothing to re-bind against.
-    """
-    value = node.meta.get("val")
-    target = node.target
-    if target is torch.ops.aten.stack.default or target is join:
-        if not isinstance(value, torch.Tensor):
-            return None
-        sizes: list[int | torch.SymInt] = [*value.shape]
-        if target is join:
-            dim = value.ndim - 1
-        else:
-            dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
-            assert isinstance(dim, int)
-            dim %= value.ndim
-        del sizes[dim]
-        return sizes, False
-    if target is _reduce or target is _associative_scan:
-        is_tuple_input = (
-            node.args[4] if len(node.args) > 4 else node.kwargs.get("is_tuple_input")
-        )
-        if not is_tuple_input:
-            return None
-        first = next(
-            (
-                operand.meta["val"]
-                for operand in node.all_input_nodes
-                if isinstance(operand.meta.get("val"), torch.Tensor)
-            ),
-            None,
-        )
-        return None if first is None else ([*first.shape], False)
-    if target is inline_asm_elementwise:
-        if isinstance(value, (list, tuple)):
-            value = value[0] if value else None
-        return ([*value.shape], False) if isinstance(value, torch.Tensor) else None
-    if target is torch.ops.aten.gather.default:
-        source = node.args[0] if node.args else None
-        source_val = source.meta.get("val") if isinstance(source, Node) else None
-        if not isinstance(source_val, torch.Tensor):
-            return None
-        return [*source_val.shape], False
-    if not isinstance(value, torch.Tensor):
-        return None
-    if target is torch.ops.aten.where.self or target in _MATMUL_WITH_ACCUMULATOR:
-        return [*value.shape], False
-    return [*value.shape], True
 
 
 def _fx_subscript_dims(
@@ -2231,9 +2159,11 @@ def _fx_subscript_dims(
             block_ids.append(None)
             continue
         if isinstance(idx, torch.SymInt):
-            if (block_id := env.get_block_id(idx)) is not None:
+            # A scalar index, of a block or not, is no dim of the value
+            # (``block_scalar_origin``).
+            if is_block_size_index(idx):
                 sizes.append(idx)
-                block_ids.append(block_id)
+                block_ids.append(env.get_block_id(idx))
         elif isinstance(idx, torch.Tensor):
             sizes.extend(idx.shape)
             block_ids.extend(tensor_dim_block_ids(env, idx.shape))
@@ -2244,31 +2174,61 @@ def _fx_subscript_dims(
     return sizes, block_ids
 
 
-def block_size_arange_block_ids(graphs: Sequence[GraphInfo]) -> set[int]:
-    """Block ids whose block size sizes an ``hl.arange`` in ``graphs``.
+def rectangular_tile_block_ids(
+    graphs: Sequence[GraphInfo], *, exchanges: bool
+) -> set[int]:
+    """Block ids whose block size sizes an op in ``graphs`` that counts or
+    arranges the elements of a rectangular tile of the block, which a
+    flattened tile is not, like the tile attributes that disable flattening
+    (``_disable_flatten_get_tile``):
 
-    Such a range counts positions in a rectangular tile of the block
-    (``hl.arange(tile.block_size)``), which a flattened tile is not, like the
-    other tile attributes that disable flattening (``_disable_flatten_get_tile``).
+    * an ``hl.arange(tile.block_size)`` counts positions in the tile;
+    * with ``exchanges``, an ``hl.split``, an ``hl.join`` or a reshape that
+      does more than add or remove unit dims.  The split exchange keys a
+      flattened tile of loaded values by the same coordinates and refuses
+      the layouts it cannot (``split_exchange.verify_split_smem_exchange``),
+      but a tile.index rearranged that way was not part of what it proves:
+      flattened over [4, 16], ``hl.split(tile_d.index.view(bs // 2, 2))``
+      renders ``split_smem = alloc_smem(Int32, 16)`` at ``offsets_0_1 %
+      _BLOCK_SIZE_0_1 % 16``, which four threads would share.  Callers pass
+      it for the choices that tile.index deferred.
     """
     env = CompileEnvironment.current()
     block_ids: set[int] = set()
-    for graph_info in graphs:
-        for node in graph_info.graph.nodes:
-            if node.op != "call_function" or node.target not in (
-                torch.ops.prims.iota.default,
-                torch.ops.aten.arange.default,
-            ):
+
+    def note(value: object) -> None:
+        for tensor in value if isinstance(value, (tuple, list)) else (value,):
+            if not isinstance(tensor, torch.Tensor):
                 continue
-            value = node.meta.get("val")
-            if not isinstance(value, torch.Tensor):
-                continue
-            for size in value.shape:
+            for size in tensor.shape:
                 if not isinstance(size, torch.SymInt):
                     continue
                 for symbol in size.node.expr.free_symbols:
                     if (block_id := env.get_block_id(symbol)) is not None:
                         block_ids.add(env.canonical_block_id(block_id))
+
+    for graph_info in graphs:
+        for node in graph_info.graph.nodes:
+            if node.op != "call_function":
+                continue
+            value = node.meta.get("val")
+            if node.target in (
+                torch.ops.prims.iota.default,
+                torch.ops.aten.arange.default,
+            ) or (exchanges and node.target in (split, join)):
+                note(value)
+            elif (
+                exchanges
+                and node.target in VIEW_TARGETS
+                and isinstance(node.args[0], Node)
+            ):
+                source = node.args[0].meta.get("val")
+                if isinstance(source, torch.Tensor) and isinstance(value, torch.Tensor):
+                    if [size for size in source.shape if size != 1] != [
+                        size for size in value.shape if size != 1
+                    ]:
+                        note(source)
+                        note(value)
     return block_ids
 
 
@@ -2287,7 +2247,7 @@ def kernel_may_rebind_block_ids(graphs: Sequence[GraphInfo]) -> bool:
         value: object,
         sizes: Sequence[int | torch.SymInt],
         block_ids: Sequence[int | None],
-        lower_rank_by_block_id: bool,
+        pointwise_placement: bool,
     ) -> bool:
         return (
             isinstance(value, torch.Tensor)
@@ -2299,7 +2259,7 @@ def kernel_may_rebind_block_ids(graphs: Sequence[GraphInfo]) -> bool:
                     value,
                     sizes,
                     block_ids,
-                    lower_rank_by_block_id=lower_rank_by_block_id,
+                    pointwise_placement=pointwise_placement,
                 )
             )
         )
@@ -2329,20 +2289,18 @@ def kernel_may_rebind_block_ids(graphs: Sequence[GraphInfo]) -> bool:
                 )
             ):
                 continue
-            consumer = _rebound_consumer_dims(node)
+            consumer = rebound_consumer_dims(node)
             if consumer is None or not consumer[0]:
                 continue
-            sizes, lower_rank_by_block_id = consumer
+            sizes, pointwise_placement = consumer
             block_ids = tensor_dim_block_ids(env, sizes)
             if target is torch.ops.aten.gather.default:
                 gather_dim = node.args[1] if len(node.args) > 1 else node.kwargs["dim"]
                 assert isinstance(gather_dim, int)
                 block_ids[gather_dim % len(block_ids)] = None
             if any(
-                rebinds(
-                    operand.meta.get("val"), sizes, block_ids, lower_rank_by_block_id
-                )
-                for operand in _rebound_operands(node)
+                rebinds(operand.meta.get("val"), sizes, block_ids, pointwise_placement)
+                for operand in rebound_operands(node)
             ):
                 return True
     return False
@@ -2354,6 +2312,7 @@ def check_pointwise_rebound_block_ids(
     *,
     defer_tcgen05_epilogues: bool = True,
     operand_env: Mapping[Node, object] | None = None,
+    only_operands: Collection[Node] | None = None,
 ) -> dict[Node, ast.AST]:
     """Handle an element-wise op that binds an operand dim to another block id
     than the dims it is combined with (``t + t.T`` with equal block sizes,
@@ -2375,10 +2334,10 @@ def check_pointwise_rebound_block_ids(
     """
     from ..generate_ast import GenerateAST
 
-    consumer = _rebound_consumer_dims(node)
+    consumer = rebound_consumer_dims(node)
     if consumer is None or not consumer[0]:
         return {}
-    consumer_sizes, lower_rank_by_block_id = consumer
+    consumer_sizes, pointwise_placement = consumer
     df = cg.device_function
     env = CompileEnvironment.current()
     config = df.config
@@ -2398,7 +2357,9 @@ def check_pointwise_rebound_block_ids(
         )
     )
     pending: list[tuple[Node, torch.Tensor, list[tuple[int, int, int]]]] = []
-    for operand in _rebound_operands(node):
+    for operand in rebound_operands(node):
+        if only_operands is not None and operand not in only_operands:
+            continue
         operand_val = operand.meta.get("val")
         if not isinstance(operand_val, torch.Tensor):
             continue
@@ -2408,7 +2369,7 @@ def check_pointwise_rebound_block_ids(
             operand_val,
             consumer_sizes,
             result_block_ids,
-            lower_rank_by_block_id=lower_rank_by_block_id,
+            pointwise_placement=pointwise_placement,
         )
         if not rebound:
             continue
@@ -2416,18 +2377,19 @@ def check_pointwise_rebound_block_ids(
         if (
             defer_tcgen05_epilogues
             and isinstance(cg, GenerateAST)
-            and cute_state.matmul_fx_nodes
+            and cute_state.tcgen05.matmul_fx_nodes
         ):
-            if cute_state.rebound_inner_outputs_index is None:
-                cute_state.rebound_inner_outputs_index = (
+            inner_outputs_index = cute_state.tcgen05.rebound_inner_outputs_index
+            if inner_outputs_index is None:
+                inner_outputs_index = cute_state.tcgen05.rebound_inner_outputs_index = (
                     build_inner_outputs_index_from_graphs(cg.codegen_graphs)
                 )
             if reach_matmul_anchors(
                 node,
-                target_fx_nodes=cute_state.matmul_fx_nodes,
-                inner_outputs_by_graph_id=cute_state.rebound_inner_outputs_index,
+                target_fx_nodes=cute_state.tcgen05.matmul_fx_nodes,
+                inner_outputs_by_graph_id=inner_outputs_index,
             ):
-                cute_state.deferred_rebound_pointwise_nodes.append(node)
+                cute_state.tcgen05.deferred_rebound_pointwise_nodes.append(node)
                 return {}
         for dim, _operand_block_id, result_block_id in rebound:
             operand_extent = _resolve_tile_extent(operand_val.shape[dim], env, config)
@@ -2478,9 +2440,9 @@ def run_deferred_rebound_checks(
     no store consumed.
     """
     cute_state = cg.device_function.cute_state
-    pending = cute_state.deferred_rebound_pointwise_nodes
+    pending = cute_state.tcgen05.deferred_rebound_pointwise_nodes
     selected = [node for node in pending if nodes is None or node in nodes]
-    cute_state.deferred_rebound_pointwise_nodes = [
+    cute_state.tcgen05.deferred_rebound_pointwise_nodes = [
         node for node in pending if node not in selected
     ]
     for node in selected:
@@ -2616,7 +2578,25 @@ def store_rebound_dims(
     if not rebound:
         return []
     value_shape = _get_tile_shape(value_val, env, config)
-    for dim, _value_block_id, slot_block_id in rebound:
+    for dim, value_block_id, slot_block_id in rebound:
+        value_block = env.block_sizes[value_block_id]
+        slot_block = env.block_sizes[slot_block_id]
+        # A full slice uses the reduction's logical size. Two distinct
+        # sizes can round up to the same launch width, such as 3 and 4.
+        # A tile can cover a portion of its input. Its problem size and
+        # the shape of the tile can therefore differ.
+        if (
+            env.dispatch_guards_enforced
+            and value_block.reduction
+            and slot_block.reduction
+            and isinstance(value_block.size, int)
+            and isinstance(slot_block.size, int)
+            and value_block.size not in (1, slot_block.size)
+        ):
+            raise exc.ShapeMismatch(
+                f"stored tile dim {dim} of logical extent {value_block.size}",
+                f"subscript tile of logical extent {slot_block.size}",
+            )
         slot_extent = block_extent(env, config, slot_block_id)
         if value_shape[dim] != slot_extent:
             raise exc.ShapeMismatch(
@@ -2666,7 +2646,26 @@ def codegen_cute_store_rebound_value(
     assert isinstance(value_val, torch.Tensor)
     cg = state.codegen
     assert isinstance(cg, GenerateAST)
-    _slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
+    slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
+    env = CompileEnvironment.current()
+    # A store must reach every destination slot, even a slot filled by
+    # broadcasting a single source element. A zero-stride source axis
+    # can repeat a read; the store's independently resolved slots decide
+    # whether all output coordinates are written.
+    destination_blocks = [
+        env.canonical_block_id(block)
+        for size, block in zip(slot_sizes, slot_block_ids, strict=True)
+        if block is not None
+        and not env.known_equal(size, 1)
+        and block_extent(env, state.device_function.config, block) not in (0, 1)
+    ]
+    if len(set(destination_blocks)) != len(destination_blocks) and not any(
+        env.known_equal(size, 0) for size in slot_sizes
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a store exchange requires independent coordinates for its destination slots",
+        )
     value_node = state.fx_node.args[2] if state.fx_node is not None else None
     return codegen_cute_rebound_exchange(
         cg,
@@ -2758,6 +2757,19 @@ def codegen_cute_rebound_exchange(
                 f"{description} to a block without a thread coordinate",
             )
         read_coords[dim] = coord
+    # Coordinates used twice by a producer fill only a diagonal of shared
+    # memory. A consumer with two independent coordinates would read cells
+    # the exchange never staged. Use the actual slot coordinates chosen by
+    # the access resolver, since equal-size full slices can use distinct lanes.
+    consumers_by_writer: dict[str, str] = {}
+    for extent, writer, reader in zip(
+        value_shape, own_coords, read_coords, strict=True
+    ):
+        if extent > 1 and consumers_by_writer.setdefault(writer, reader) != reader:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{description} requires independent coordinates for the unstaged cells",
+            )
     value_blocks = {
         env.canonical_block_id(block_id)
         for size in value_val.shape

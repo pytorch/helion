@@ -1,6 +1,7 @@
 """Keep CuTe guard preprocessing linear using dominating Boolean type facts.
 
-The SDK duplicates its accumulated left operand when folding a flat ``and``.
+The SDK duplicates its accumulated left operand when folding a flat ``and``
+or ``or`` (four copies per operand, so an N-term chain costs 4^N nodes).
 Reassociate only pure Boolean operands, preserving their values, evaluation
 order and short-circuit boundaries. Definitions supply types, never substituted
 expressions. Run after variable renaming so aliases cannot conceal a write.
@@ -15,10 +16,20 @@ from typing import TypeVar
 from typing import cast
 
 from ..ast_extension import ExtendedAST
+from ..ast_read_writes import binding_targets
 from .affine_vector_io import _pure_boolean_guard
 
 _AST = TypeVar("_AST", bound=ast.AST)
 _ANALYSIS_BUDGET = 32768
+# These leaf nodes carry neither a binding nor control flow.
+_SYNTAX_LEAVES = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
 _OPAQUE_BINDINGS = (
     ast.FunctionDef,
     ast.AsyncFunctionDef,
@@ -59,24 +70,26 @@ def _copy_node(node: _AST) -> _AST:
 def _single_write_bindings(body: list[ast.stmt]) -> frozenset[str] | None:
     writes: Counter[str] = Counter()
     has_flat_conjunction = False
-    for index, node in enumerate(ast.walk(ast.Module(body=body, type_ignores=[]))):
-        if index >= _ANALYSIS_BUDGET or isinstance(node, _OPAQUE_BINDINGS):
+    remaining = _ANALYSIS_BUDGET
+    for visited, node in enumerate(ast.walk(ast.Module(body=body, type_ignores=[]))):
+        # Count all visits here, including the leaves in a large literal tuple.
+        # Its leaves do not consume the budget for expressions and names
+        # that can affect the proof of a single assignment.
+        if visited >= 2 * _ANALYSIS_BUDGET:
             return None
-        has_flat_conjunction |= (
-            isinstance(node, ast.BoolOp)
-            and isinstance(node.op, ast.And)
-            and len(node.values) > 2
-        )
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            writes[node.id] += 1
-        elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(
-            node.ctx, (ast.Store, ast.Del)
-        ):
-            root = node.value
-            while isinstance(root, (ast.Attribute, ast.Subscript)):
-                root = root.value
-            if isinstance(root, ast.Name):
-                writes[root.id] += 1
+        if isinstance(node, _SYNTAX_LEAVES):
+            continue
+        if remaining == 0 or isinstance(node, _OPAQUE_BINDINGS):
+            return None
+        remaining -= 1
+        has_flat_conjunction |= isinstance(node, ast.BoolOp) and len(node.values) > 2
+        # Generated lvalues can carry Load context. A subscript or attribute
+        # write also invalidates facts about the root object.
+        for target in binding_targets(node):
+            while isinstance(target, (ast.Attribute, ast.Subscript)):
+                target = target.value
+            if isinstance(target, ast.Name):
+                writes[target.id] += 1
     if not has_flat_conjunction:
         return None
     return frozenset(name for name, count in writes.items() if count == 1)
@@ -101,7 +114,7 @@ class _Reassociate(ast.NodeTransformer):
     def visit_BoolOp(self, node: ast.BoolOp) -> ast.expr:
         self.generic_visit(node)
         if not (
-            isinstance(node.op, ast.And)
+            isinstance(node.op, (ast.And, ast.Or))
             and len(node.values) > 2
             and all(
                 _pure_boolean_guard(value, boolean_names=self.boolean_names)
@@ -112,7 +125,11 @@ class _Reassociate(ast.NodeTransformer):
         result = node.values[-1]
         for value in reversed(node.values[:-1]):
             result = ast.copy_location(
-                ast.BoolOp(op=ast.And(), values=[value, result]), node
+                ast.BoolOp(
+                    op=ast.And() if isinstance(node.op, ast.And) else ast.Or(),
+                    values=[value, result],
+                ),
+                node,
             )
         return result
 

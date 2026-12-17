@@ -23,11 +23,14 @@ import pytest
 import torch
 
 from helion._compiler.cute import cute_flash
+from helion._compiler.cute import flash_knobs
 from helion._compiler.cute.attention_plan import CAUSAL_MASK_KIND
 from helion._compiler.cute.attention_plan import FLEX_SCORE_KIND
 from helion._compiler.cute.attention_plan import AttentionScorePlan
 from helion._compiler.cute.attention_plan import FlexKvWalk
 from helion._compiler.cute.attention_plan import dense_score_plan
+
+pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from helion._compiler.device_function import DeviceFunction
@@ -229,10 +232,10 @@ def test_resolver_defaults_the_knob_off_and_takes_it_on_list_walks_only() -> Non
 def test_knob_is_an_appended_schema_axis_with_its_fa4_witness() -> None:
     # Appended behind the axes it was introduced after (an inserted axis
     # would reshuffle every later axis's coverage rows).
-    keys = cute_flash.FLASH_AUTOTUNE_CONFIG_KEYS
+    keys = flash_knobs.FLASH_AUTOTUNE_CONFIG_KEYS
     assert keys.count(KEY) == 1
     assert keys.index(KEY) > keys.index(cute_flash.FLASH_EARLY_PROLOGUE_LOADS_KEY)
-    witness = cute_flash.FLASH_AUTOTUNE_VALUE_DEPENDENCIES[(KEY, True)]
+    witness = flash_knobs.FLASH_AUTOTUNE_VALUE_DEPENDENCIES[(KEY, True)]
     assert witness == {cute_flash.FLASH_PIPELINE_FAMILY_KEY: "fa4"}
     # The witness context is sufficient on the list walk: it resolves to the
     # knob's value, and the projection round-trips both values.
@@ -324,13 +327,29 @@ def test_render_differs_only_in_the_present_masks_and_the_mma_warp(
     for stage in ("0", "1"):
         assert on.count(f"issue=flash_flex_qk_live{stage})") == 2
         assert on.count(f"issue=flash_flex_pv_issue{stage})") == 2
-        assert (
-            on.count(
-                f"flash_flex_pv_issue{stage} = flash_flex_pv_live{stage} | "
-                f"cutlass.Int32(flash_o_zero{stage})"
-            )
-            == 2
+    # The steady loop's PVs and the last PV0 issue on the walk's flags; the
+    # last PV1 on the item's snapshot of its stage-1 flag (the persistent
+    # loop's early next-item head rewrites the walk's flag between the two
+    # last PVs; the one-item body takes the same, inert, snapshot).
+    assert (
+        on.count(
+            "flash_flex_pv_issue0 = flash_flex_pv_live0 | cutlass.Int32(flash_o_zero0)"
         )
+        == 2
+    )
+    assert (
+        on.count(
+            "flash_flex_pv_issue1 = flash_flex_pv_live1 | cutlass.Int32(flash_o_zero1)"
+        )
+        == 1
+    )
+    assert on.count("flash_flex_pv_last1 = flash_flex_pv_live1") == 1
+    assert (
+        on.count(
+            "flash_flex_pv_issue1 = flash_flex_pv_last1 | cutlass.Int32(flash_o_zero1)"
+        )
+        == 1
+    )
     for arrival in (
         "cute_tcgen05_flash.commit(flash_s_full_ptr + 0)",
         "cute_tcgen05_flash.commit(flash_s_full_ptr + 1)",

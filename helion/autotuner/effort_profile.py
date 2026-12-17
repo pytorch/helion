@@ -60,6 +60,53 @@ class RandomSearchConfig:
 
 
 @dataclass(frozen=True)
+class HeuristicSearchConfig:
+    """Budget and step sizes of ``HeuristicSearch``."""
+
+    # Timed configs the search may spend.
+    max_trials: int
+    # Of those, this many on seeds at the start (the user's seed configs are
+    # all timed, whatever this says, and a quarter of the seeds where that
+    # is more, up to half the budget); the other seeds wait for what the
+    # stages leave of the budget.
+    seed_trials: int
+    # Passes of the walk over every knob in a search with a fixed budget.
+    passes: int = 3
+    # Timed configs of one branch to another structure, renewed for as long
+    # as the last lot made the branch faster by ``branch_progress``.
+    branch_trials: int = 12
+    branch_progress: float = 0.1
+    # Most timed configs of the geometry stage (the steps of a loop's size,
+    # threads and lane width together), over the whole search: what it can
+    # take from the stages after it. It never gets more than an eighth of
+    # the budget, which is fewer for a budget below the profile's.
+    geometry_trials: int = 12
+    # Configs timed at a time once the stages have nothing left to try (the
+    # seeds not timed yet, then random configs), and how near the incumbent
+    # one has to read to start a branch.
+    restart_batch: int = 8
+    restart_ratio: float = 1.5
+    # A search that runs until it converges (``autotune_max_generations``
+    # asks for one, and caps its generations) checks its progress every
+    # generation of ``convergence_window`` timed configs (of its seeds
+    # first, then of its stages) and goes on while the last one made the
+    # incumbent faster by ``convergence_progress``.
+    convergence_window: int = 40
+    convergence_progress: float = 0.02
+    # A candidate replaces the incumbent when it reads faster by this
+    # fraction beside it.
+    tolerance: float = 0.01
+    # Candidates whose first reading is within this fraction of the
+    # incumbent's are read again beside it (event-timed searches only), at
+    # most ``contest_width`` of one visit.
+    contest_slack_events: float = 0.06
+    contest_width: int = 3
+    # The fastest configs read again at the end, this often.
+    confirm_top: int = 3
+    confirm_rounds: int = 2
+
+
+@dataclass(frozen=True)
 class LLMSearchConfig:
     model: str = DEFAULT_LLM_MODEL
     configs_per_round: int = DEFAULT_LLM_CONFIGS_PER_ROUND
@@ -98,6 +145,18 @@ RANDOM_SEARCH_DEFAULTS = RandomSearchConfig(
     count=1000,
 )
 
+HEURISTIC_SEARCH_DEFAULTS = HeuristicSearchConfig(
+    max_trials=100,
+    seed_trials=8,
+)
+
+# Ten timed configs: most of them on seeds, the rest on the best single moves.
+QUICK_HEURISTIC_SEARCH_DEFAULTS = HeuristicSearchConfig(
+    max_trials=10,
+    seed_trials=6,
+    geometry_trials=0,
+)
+
 # Full guided-search defaults used by direct LLMGuidedSearch construction.
 LLM_SEARCH_DEFAULTS = LLMSearchConfig()
 
@@ -128,15 +187,31 @@ class FinalSelectionConfig:
     memory allows, so an L2-resident input of one candidate cannot speed up
     its rivals.
 
+    The shortlist is the search's best configs plus every pinned seed,
+    whatever the search read for it; a backend whose heuristics plant many
+    seeds leaves the compiler seeds read beyond a factor of the search's
+    best out of it (``Backend.final_selection_seed_spread``; CuTe: 1.25x).
+
     Under ``HELION_AUTOTUNE_BUDGET_SECONDS`` the search phase keeps
     :meth:`estimated_seconds` back for the phase (at most a quarter of the
     budget, shared with the allowance for the search's generation in
     flight, though the smallest plan stays reserved past that generation
     whenever a quarter of the budget covers it) and the phase is sized to
     whatever is left when it starts
-    (:meth:`fit_to_seconds`): the screen goes first, then rounds (down to
-    two), then survivors (down to two), then the thermal warmup; the phase
-    is skipped when even that plan does not fit.
+    (:meth:`fit_to_seconds`): the screen goes first, then the second
+    regime's column, then the family quota, then rounds (down to two), then
+    survivors (down to two), then the thermal warmup; the phase is skipped
+    when even that plan does not fit.
+
+    When the kernel's config spec names family knobs
+    (``ConfigSpec.final_selection_family_keys``: knobs whose value picks a
+    distinct kernel body, such as the CuTe flash pipeline family), the
+    shortlist and the survivors of the screen keep the best config of up to
+    ``family_finalists`` families the ranking would otherwise drop, each
+    within ``family_spread`` of the best reading, so the steady windows,
+    which measure the sustained (power-capped) clock, see every body that
+    is in contention and not only the one the search's short windows
+    preferred.
     """
 
     # Survivors of the screen: the harness-best config of every validated
@@ -175,6 +250,50 @@ class FinalSelectionConfig:
     # where the search's own first readings still correlated 0.6-0.95).
     screen_warmup_ms: int = 500
     screen_rep_ms: int = 500
+    # Finalists whose median sits within this fraction of the best median
+    # are a tie the ranking regime cannot resolve (settled 500+500 ms windows
+    # of one config read within 0.35% of each other). When that regime is a
+    # warm one (``replay``: one flush, then a burst of back-to-back calls;
+    # ``off``: never flushed) the tied group is timed again for
+    # ``tiebreak_rounds`` rounds of the same windows in the per-call flushed
+    # regime and the cold medians break the tie, the ranking regime's pick
+    # staying put unless a rival is faster cold by more than the tolerance
+    # (a recurrent-step search had ten finalists tied at 3.055 us in replay
+    # that spanned 3.90-5.41 us cold on one numerics-neutral knob, the L2
+    # eviction hint of the state load; the pick among them was arbitrary).
+    # An explicit HELION_AUTOTUNE_TARGET_REGIME times every finalist in the
+    # named regime for ``tiebreak_rounds`` rounds instead and selects by that
+    # column outright (see ``final_selection_second_regime``), except that in
+    # rotating-bank searches (`autotune_benchmark_input_banks > 1`) run with
+    # `l2_flush_mode == "off"` and no second L2 regime (`TARGET_REGIME=0`),
+    # ``tie_tolerance`` and ``tiebreak_rounds`` also govern an alternating
+    # rested burst tie-break over finalists tied at sustained clocks whose
+    # settled search readings diverge by more than ``tie_tolerance``. Two
+    # rounds keep the alternating order (the differences the column resolves
+    # are tens of percent for L2 cold starts and several percent for boost vs
+    # power-capped clocks); 0 disables the second column (including rested
+    # burst tie-breaking). The estimate counts the column for every finalist,
+    # its upper bound; the search sizes the phase without it where neither a
+    # second L2 regime nor rested burst tie-breaking applies
+    # (``PopulationBasedSearch._final_selection_sizing_policy``).
+    tie_tolerance: float = 0.01
+    tiebreak_rounds: int = 2
+    # Family quota. The search ranks its candidates in short windows at
+    # boost clocks; the steady windows run at the sustained clock the power
+    # limiter sets, which depends on the body's energy per call. A
+    # power-efficient body (half the K/V traffic of its rival) that the
+    # search regime ranked 1-6% behind won the sustained windows by 3% on a
+    # power-capped B200, yet never reached them: the shortlist is cut by the
+    # search's readings and the survivors by one screen window. With the
+    # spec's family knobs set (``ConfigSpec.final_selection_family_keys``),
+    # the best shortlisted config of up to ``family_finalists`` families not
+    # represented among the ranked survivors joins them (at the shortlist
+    # cut and at the screen cut), provided it read within ``family_spread``
+    # of the best; ``family_finalists`` 0 disables the quota. The estimate
+    # counts the extra finalists (its upper bound); the search sizes the
+    # phase without them where the spec names no family knob.
+    family_finalists: int = 2
+    family_spread: float = 1.25
 
     # Worker round trip, wrapper load and the timer's estimate pass (measured
     # ~0.15 s per window for CuTe flash kernels on B200).
@@ -193,20 +312,42 @@ class FinalSelectionConfig:
         """
         return self.screen_rep_ms > 0 and shortlist > self.top_k + 1
 
-    def finalists(self, shortlist: int) -> int:
+    def finalists(self, shortlist: int, defending: int = 0, *, twins: int = 0) -> int:
         """Most finalists the rounds can time: the ``top_k`` best ranked plus
-        the best pinned seed plus the search's incumbent.
+        the best pinned seed plus the search's incumbent plus ``twins``
+        releasing twins (a followed kernel's, 0 or 1,
+        ``PopulationBasedSearch._releasing_twins``) plus the
+        ``family_finalists`` family representatives plus ``defending``
+        finalists that run the rounds whatever their rank.
 
-        The seed and the incumbent survive even when they rank outside the
-        ``top_k`` (the incumbent does when a later phase re-timed it above
-        the shortlist's search numbers), so a shortlist of ``top_k + 2`` can
-        reach the rounds whole; the estimate counts that upper bound.
+        The seed, the incumbent and a twin survive even when they rank
+        outside the ``top_k`` (the incumbent does when a later phase re-timed
+        it above the shortlist's search numbers), as do the family
+        representatives and the ``defending`` finalists, so a shortlist of
+        ``top_k + 2 + twins + family_finalists + defending`` can reach the
+        rounds whole; the estimate counts that upper bound. ``defending``
+        counts a promoted default the backend has defend its title
+        (``Backend.default_defends_final_selection``).
         """
-        return min(shortlist, self.top_k + 2)
+        return min(
+            shortlist, self.top_k + 2 + twins + self.family_finalists + defending
+        )
 
-    def estimated_seconds(self, shortlist: int) -> float:
-        """Wall-clock estimate for a shortlist of ``shortlist`` configs.
+    def estimated_seconds(
+        self,
+        shortlist: int,
+        defending: int = 0,
+        *,
+        twins: int = 0,
+        tiebreak_window_s: float | None = None,
+    ) -> float:
+        """Wall-clock estimate for a shortlist of ``shortlist`` configs, of
+        which ``defending`` run the rounds whatever their rank and ``twins``
+        are protected releasing twins (:meth:`finalists`).
 
+        ``tiebreak_window_s`` overrides the per-window duration (including
+        overhead and any idle rest) of the ``tiebreak_rounds`` column when that
+        column uses shorter rested burst windows instead of full steady windows.
         The reserve the search phase keeps for the phase under a budget.
         """
         window_s = (self.warmup_ms + self.rep_ms) / 1000.0 + self.WINDOW_OVERHEAD_S
@@ -214,23 +355,46 @@ class FinalSelectionConfig:
         if self.screens(shortlist):
             screen_window_s = (self.screen_warmup_ms + self.screen_rep_ms) / 1000.0
             screen_s = shortlist * (screen_window_s + self.WINDOW_OVERHEAD_S)
-        rounds_s = self.finalists(shortlist) * self.rounds * window_s
+        finalists = self.finalists(shortlist, defending, twins=twins)
+        rounds_s = finalists * self.rounds * window_s
+        # the second column, when the regimes or burst tie-break call for one,
+        # for every finalist
+        tb_window_s = window_s if tiebreak_window_s is None else tiebreak_window_s
+        tiebreak_s = finalists * self.tiebreak_rounds * tb_window_s
         # 1.25x covers the timer sizing its repetitions from an estimate pass
         # (a window runs up to a quarter longer than requested); the 5 s
         # covers one worker spawn with wrapper and argument loads.
-        return 1.25 * (self.thermal_warmup_ms / 1000.0 + screen_s + rounds_s) + 5.0
+        return (
+            1.25 * (self.thermal_warmup_ms / 1000.0 + screen_s + rounds_s + tiebreak_s)
+            + 5.0
+        )
 
     def fit_to_seconds(
-        self, seconds: float, shortlist: int
+        self,
+        seconds: float,
+        shortlist: int,
+        defending: int = 0,
+        *,
+        twins: int = 0,
+        tiebreak_window_s: float | None = None,
     ) -> FinalSelectionConfig | None:
         """The most complete plan whose estimate fits in ``seconds``.
 
-        Sheds cost in the order: the screen, rounds (two at a time, keeping
-        the count even, down to two), survivors (down to two), then the
-        thermal warmup. Returns None when even the minimum plan does not fit.
+        Sheds cost in the order: the screen, the second column,
+        the family quota, rounds (two at a time, keeping the count even,
+        down to two), survivors (down to two), then the thermal warmup.
+        Returns None when even the minimum plan does not fit.
         """
         for policy in self.budget_ladder():
-            if policy.estimated_seconds(shortlist) <= seconds:
+            if (
+                policy.estimated_seconds(
+                    shortlist,
+                    defending,
+                    twins=twins,
+                    tiebreak_window_s=tiebreak_window_s,
+                )
+                <= seconds
+            ):
                 return policy
         return None
 
@@ -239,6 +403,12 @@ class FinalSelectionConfig:
         ladder: list[FinalSelectionConfig] = [self]
         policy = replace(self, screen_rep_ms=0)
         ladder.append(policy)
+        if policy.tiebreak_rounds > 0:
+            policy = replace(policy, tiebreak_rounds=0)
+            ladder.append(policy)
+        if policy.family_finalists > 0:
+            policy = replace(policy, family_finalists=0)
+            ladder.append(policy)
         while policy.rounds - 2 >= self.MIN_ROUNDS:
             policy = replace(policy, rounds=policy.rounds - 2)
             ladder.append(policy)
@@ -265,6 +435,8 @@ class AutotuneEffortProfile:
     flash_structural_search: FlashStructuralSearchConfig | None = None
     # None keeps the single-pass final verification; lower efforts stay cheap.
     final_selection: FinalSelectionConfig | None = None
+    # (last: the fields before it are also given by position)
+    heuristic_search: HeuristicSearchConfig | None = None
 
 
 _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
@@ -276,7 +448,7 @@ _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
     ),
     "quick": AutotuneEffortProfile(
         # CuTe flash surfaces raise this population to one parent row per
-        # structural leaf (``ConfigGeneration.flash_population_floor``), so a
+        # structural leaf (``ConfigGenerationExtension.population_floor``), so a
         # surface wider than this budget still measures every pipeline
         # family without charging other kernels for it.
         pattern_search=PatternSearchConfig(
@@ -303,6 +475,7 @@ _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
             count=100,
         ),
         llm_search=QUICK_LLM_SEARCH_DEFAULTS,
+        heuristic_search=QUICK_HEURISTIC_SEARCH_DEFAULTS,
         finishing_rounds=0,
         rebenchmark_threshold=0.9,  # <1.0 effectively disables rebenchmarking
     ),
@@ -312,6 +485,7 @@ _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
         differential_evolution=DIFFERENTIAL_EVOLUTION_DEFAULTS,
         random_search=RANDOM_SEARCH_DEFAULTS,
         llm_search=LLM_SEARCH_DEFAULTS,
+        heuristic_search=HEURISTIC_SEARCH_DEFAULTS,
         flash_structural_search=FLASH_STRUCTURAL_SEARCH_DEFAULTS,
         final_selection=FINAL_SELECTION_DEFAULTS,
     ),

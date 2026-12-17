@@ -1,0 +1,202 @@
+"""What Helion kernels support, which helion.inductor asks both while lowering
+(HelionChoices) and while generating code (HelionScheduling)."""
+
+from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING
+
+import torch
+from torch._inductor import config
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.ir import ComputedBuffer
+from torch._inductor.loop_body import MemoryUsageType
+from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.runtime.runtime_utils import last_power_of_2
+from torch._inductor.runtime.runtime_utils import next_power_of_2
+from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.virtualized import V
+from torch.utils._ordered_set import OrderedSet
+
+from ..runtime.kernel import _INT32_INDEX_LIMIT
+from ..runtime.kernel import _tensor_index_class
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Sequence
+
+    import sympy
+    from torch._inductor.scheduler import BaseSchedulerNode
+
+MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+
+
+def python_wrapper() -> bool:
+    return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
+
+
+# Inductor's numerics modes, which Helion kernels do not implement yet.
+# emulate_precision_casts is not one of them: its rounding round trips are in
+# the IR the kernels are generated from, HelionKernel compiles its kernels
+# with Settings.fp_contraction=False, and link_toolkit_libdevice() links the
+# libdevice stock Inductor links under it.
+NUMERICS_MODES = (
+    "strict_reduction",
+    "batch_invariant",
+    "deterministic",
+    "eager_numerics.division_rounding",
+    "eager_numerics.disable_ftz",
+    "eager_numerics.use_pytorch_libdevice",
+)
+
+
+def numerics_modes() -> list[str]:
+    """The NUMERICS_MODES that are on."""
+    return [
+        mode
+        for mode in NUMERICS_MODES
+        if functools.reduce(getattr, mode.split("."), config)
+    ]
+
+
+def link_toolkit_libdevice() -> None:
+    """Link the CUDA toolkit's libdevice into the Triton kernels this process
+    compiles from now on, where Triton links its own copy otherwise: what
+    stock Inductor does while emulate_precision_casts is on
+    (compile_tasks._set_triton_libdevice_path, a process-wide Triton knob and
+    TRITON_LIBDEVICE_PATH, which processes started later inherit). A Helion
+    kernel compiles on its first call, outside the compile that generated it
+    (and the tuner process loads it again), so the kernel's module calls this
+    when it loads (HelionKernel.codegen_kernel()): libdevice.erf,
+    libdevice.tanh and the like then compute what stock's kernels compute
+    under the mode (bit for bit on every op measured on H100). No-op in a
+    PyTorch from before stock's libdevice switch, which has no such
+    function."""
+    from torch._inductor.runtime import compile_tasks
+
+    link = getattr(compile_tasks, "_set_triton_libdevice_path_impl", None)
+    if link is not None:
+        link()
+
+
+def names_rdim(rnumel: sympy.Expr) -> bool:
+    """Whether HelionKernel.rdim_code() can name an rdim of `rnumel` elements,
+    so that its reduction can be persistent: any static rdim. A factory's dim
+    names an rdim of 16 or more, or a power of two (factory_names_rdim());
+    a shorter one is named by an input's full rdim, in0[tile_x, :].size(1)
+    (HelionKernel.codegen_rdim()), and a persistent kernel that reads no input
+    along it keeps a loop over tile_r of one block
+    (HelionScheduling.create_kernel_choices())."""
+    return bool(rnumel.is_Integer)
+
+
+def indexes_with_int32(sizes: Sequence[sympy.Expr | int]) -> bool:
+    """Whether Helion's automatic index width is Int32 for a kernel whose
+    largest tensor has `sizes`: the test it applies to each tensor of a
+    kernel (runtime.kernel._tensor_index_class: Int64 for more than
+    2**31 - 1 elements, or for none with a dim beyond that).  False for
+    symbolic sizes, whose width Helion picks per call."""
+    if not all(isinstance(size, int) or size.is_Integer for size in sizes):
+        return False
+    tensor = torch.empty([int(size) for size in sizes], device="meta")
+    return _tensor_index_class(tensor, _INT32_INDEX_LIMIT) == 0
+
+
+def factory_names_rdim(size: int) -> bool:
+    """Whether a factory beside a tile names an rdim of `size` elements,
+    hl.zeros([tile_x, size]).size(1): not for an rdim of fewer than 16 that is
+    not a power of two, which Helion sizes by its value, so
+    hl.zeros([tile_x, 12]).size(1) is 12 rather than the reduction dim of
+    in0[tile_x, :], and hl.arange(12) beside the slice fails with "The size of
+    tensor a (u1) must match the size of tensor b (12)"."""
+    return size >= 16 or size == next_power_of_2(size)
+
+
+# The feature Inductor's mix-order check reads from PyTorch 2.17 on
+# (https://github.com/pytorch/pytorch/pull/207497); None in the releases
+# whose check asks for the Triton backend by name.
+MIX_ORDER_REDUCTION: BackendFeature | None = getattr(
+    BackendFeature, "MIX_ORDER_REDUCTION", None
+)
+# The features with which CSEProxy propagates the dtypes and shapes of op
+# results, and upcast_compute_type() computes fp16 and bf16 in fp32, for a
+# backend not called "triton" (https://github.com/pytorch/pytorch/pull/207499);
+# None before PyTorch 2.17, which does so for Inductor's own backends by name.
+DTYPE_SHAPE_PROPAGATION: BackendFeature | None = getattr(
+    BackendFeature, "DTYPE_SHAPE_PROPAGATION", None
+)
+UPCAST_TO_FP32: BackendFeature | None = getattr(BackendFeature, "UPCAST_TO_FP32", None)
+# The feature with which Inductor's post-grad pattern passes rewrite softmax to
+# online softmax for a backend not called "triton"
+# (https://github.com/pytorch/pytorch/pull/207498); None before PyTorch 2.17,
+# whose rewrite is Triton's alone (HelionPostGradPass applies a copy).
+ONLINE_SOFTMAX: BackendFeature | None = getattr(BackendFeature, "ONLINE_SOFTMAX", None)
+
+
+def mix_order_split(xnumel: int, device: torch.device) -> int | None:
+    """The x indices of each split of a mix-order reduction over `xnumel` of
+    them (HelionScheduling.codegen_mix_order_reduction()), whose kernel tiles
+    the splits and loops over the x indices of each: a power of two from 16 to
+    128 that divides xnumel, the largest of those that leaves 8 splits per SM
+    if one does, as Inductor's Triton kernel picks; None if no such power
+    divides it. A split that divides xnumel gives the kernel a [splits, split,
+    r] view of each [x, r] tensor, in0[tile_y, tile_x, :]."""
+    splits = DeviceProperties.create(device).multi_processor_count * 8
+    split = min(max(last_power_of_2(xnumel // splits), 16), 128)
+    while split >= 16:
+        if xnumel % split == 0:
+            return split
+        split //= 2
+    return None
+
+
+def reduced_precision_reductions() -> dict[torch.dtype, tuple[bool, bool]]:
+    """torch.backends.cuda.matmul's flag pair for each 16-bit dtype:
+    (allow_bf16_reduced_precision_reduction, its _split_k) for bf16, whether
+    cuBLAS may reduce a split K in that dtype and whether it may split K."""
+    return {
+        torch.bfloat16: torch._C._get_cublas_allow_bf16_reduced_precision_reduction(),
+        torch.float16: torch._C._get_cublas_allow_fp16_reduced_precision_reduction(),
+    }
+
+
+# Helion's Settings.split_k_reduction, from the most to the least permissive.
+SPLIT_K_REDUCTIONS = ("output", "accumulator", "none")
+
+
+def split_k_reduction(dtypes: Iterable[torch.dtype]) -> str:
+    """The Settings.split_k_reduction of a kernel whose dots multiply 16-bit
+    operands of `dtypes`, the strictest over them: (True, True) -> "output",
+    (False, True) -> "accumulator", (False, False) -> "none"."""
+    flags = reduced_precision_reductions()
+    return SPLIT_K_REDUCTIONS[
+        max(
+            (
+                0 if reduced else 1 if split_k else 2
+                for reduced, split_k in map(flags.__getitem__, dtypes)
+            ),
+            default=0,
+        )
+    ]
+
+
+def dot_rows_on_x(node: BaseSchedulerNode) -> OrderedSet[bool]:
+    """For each native matmul in `node`, whether its dot's rows are the x loop
+    var rather than y: the var whose coefficient in the output's store index
+    is the output's row stride (an N-contiguous output, as lowering/mm.py's
+    transposed product writes, puts them on x)."""
+    rows_on_x: OrderedSet[bool] = OrderedSet()
+    for snode in node.get_nodes():
+        if not (
+            isinstance(snode, SchedulerNode)
+            and isinstance(snode.node, ComputedBuffer)
+            and snode.is_native_matmul()
+        ):
+            continue
+        body = snode._body
+        pointwise = list(body.var_ranges)[: len(snode._sizes[0])]
+        (store,) = body.memory_usage[MemoryUsageType.STORE_REDUCTION]
+        index = body.indexing_exprs[store.index_name]
+        row_stride = snode.node.get_layout().stride[-2]
+        rows_on_x.add(len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride)
+    return rows_on_x

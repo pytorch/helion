@@ -6,23 +6,26 @@ multiple of V.  The tensor base and the non-lane strides remain, which
 residues of an input or from a wrapper allocation; an unprovable site stays
 on scalar loads instead of faulting at runtime on a misaligned view.  The
 tile path already needs static extents (``numel % V`` is decided at bind
-time), so every kernel here binds with static shapes.
+time), so every kernel here binds with static shapes. Fragment vector I/O
+also requires each complete packet to stay inside its tile interval.
 """
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import torch
 
-from test._cute_binding import _cpu_bind
-from test._cute_binding import _mock_cuda_unavailable
-
 import helion
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_fragment_simulator import simulate_independent_fragment
+from helion._testing.cute_output_addresses import generated_output_address_coverage
 import helion.language as hl
 
-pytestmark = skipUnlessBackends(["cute"])
-
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 PACKET = "ir.VectorType.get([8], cutlass.Uint16.mlir_type)"
 STORE = "_cute_store_u16_vec("
 
@@ -127,8 +130,8 @@ def _code(dtype: torch.dtype, view: str) -> str:
     config = helion.Config(
         block_sizes=[8, 128], num_threads=[8, 16], cute_vector_widths=[1, 8]
     )
-    with _mock_cuda_unavailable():
-        return _cpu_bind(kernel, (_view(dtype, view),)).to_code(config)
+    with mock_cuda_unavailable():
+        return cpu_bind(kernel, (_view(dtype, view),)).to_code(config)
 
 
 @pytest.mark.parametrize("dtype", [torch.int16, torch.bfloat16], ids=["int16", "bf16"])
@@ -172,8 +175,8 @@ def _column_code(reshape: str, view: str) -> str:
         assert view == "offset_4"
         # Eight bytes into an aligned allocation.
         x = torch.empty(4104, dtype=torch.bfloat16)[4:4100]
-    with _mock_cuda_unavailable():
-        return _cpu_bind(kernel, (x,)).to_code(config)
+    with mock_cuda_unavailable():
+        return cpu_bind(kernel, (x,)).to_code(config)
 
 
 @pytest.mark.parametrize("reshape", ["view", "unsqueeze"])
@@ -204,8 +207,8 @@ def _wrapper_view_code(fn: object, dtype: torch.dtype) -> str:
     config = helion.Config(
         block_sizes=[8, 128], num_threads=[8, 16], cute_vector_widths=[1, 8]
     )
-    with _mock_cuda_unavailable():
-        return _cpu_bind(kernel, (torch.empty((64, 136), dtype=dtype),)).to_code(config)
+    with mock_cuda_unavailable():
+        return cpu_bind(kernel, (torch.empty((64, 136), dtype=dtype),)).to_code(config)
 
 
 def test_a_wrapper_view_at_a_packet_multiple_offset_keeps_its_packet() -> None:
@@ -228,3 +231,245 @@ def test_a_wrapper_view_at_half_a_packet_stays_scalar() -> None:
 def test_a_wrapper_byte_view_at_its_packet_size_is_packed() -> None:
     code = _wrapper_view_code(_int8_to_bf16_from_col_8, torch.int8)
     assert "cutlass.Uint64" in code
+
+
+def _double_bf16_tile_from(x: torch.Tensor, start: hl.constexpr) -> torch.Tensor:
+    k = x.shape[0]
+    out = torch.zeros_like(x)
+    for tk, tn in hl.tile([0, start], [k, start + 128]):
+        out[tk, tn] = x[tk, tn] * 2
+    return out
+
+
+def _double_bf16_loop_from(x: torch.Tensor, start: hl.constexpr) -> torch.Tensor:
+    k = x.shape[0]
+    out = torch.zeros_like(x)
+    for tk in hl.tile(k):
+        for tn in hl.tile(start, start + 128):
+            out[tk, tn] = x[tk, tn] * 2
+    return out
+
+
+def _double_bf16_tile_from_int(x: torch.Tensor, start: int) -> torch.Tensor:
+    k = x.shape[0]
+    out = torch.zeros_like(x)
+    for tk, tn in hl.tile([0, start], [k, start + 128]):
+        out[tk, tn] = x[tk, tn] * 2
+    return out
+
+
+def _double_bf16_loop_from_int(x: torch.Tensor, start: int) -> torch.Tensor:
+    k = x.shape[0]
+    out = torch.zeros_like(x)
+    for tk in hl.tile(k):
+        for tn in hl.tile(start, start + 128):
+            out[tk, tn] = x[tk, tn] * 2
+    return out
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [_double_bf16_tile_from_int, _double_bf16_loop_from_int],
+    ids=["grid", "loop"],
+)
+def test_a_tile_start_from_an_int_argument_stays_scalar(kernel: object) -> None:
+    """An ``int`` argument's start is not known to be a multiple of V, even
+    when the call passes one (8 here), so its tile emits no tile packet."""
+    bound = cpu_bind(
+        helion.kernel(
+            kernel, backend="cute", static_shapes=True, autotune_effort="none"
+        ),  # pyrefly: ignore
+        (torch.empty((64, 144), dtype=torch.bfloat16), 8),
+    )
+    config = helion.Config(
+        block_sizes=[8, 128], num_threads=[8, 16], cute_vector_widths=[1, 8]
+    )
+    with mock_cuda_unavailable():
+        code = bound.to_code(config)
+    assert "_tile_unroll_vec_" not in code
+    assert "_tile_store_vals_" not in code
+
+
+@pytest.mark.parametrize(
+    "kernel", [_double_bf16_tile_from, _double_bf16_loop_from], ids=["grid", "loop"]
+)
+@pytest.mark.parametrize(
+    ("start", "packed"), [(0, True), (1, False), (4, False), (8, True)]
+)
+def test_a_tile_start_off_a_packet_multiple_stays_scalar(
+    kernel: object, start: int, packed: bool
+) -> None:
+    """The lane base is the tile's start plus multiples of V: tiles from
+    column 1 or 4 would read and write every tile packet off its 16-byte
+    alignment, which faults on the GPU.  (A packet whose alignment the
+    kernel checks at run time may still take their place.)"""
+    bound = cpu_bind(
+        helion.kernel(
+            kernel, backend="cute", static_shapes=True, autotune_effort="none"
+        ),  # pyrefly: ignore
+        (torch.empty((64, 144), dtype=torch.bfloat16), start),
+    )
+    config = helion.Config(
+        block_sizes=[8, 128], num_threads=[8, 16], cute_vector_widths=[1, 8]
+    )
+    with mock_cuda_unavailable():
+        code = bound.to_code(config)
+    assert ("_tile_unroll_vec_" in code) is packed
+    assert ("_tile_store_vals_" in code) is packed
+
+
+def _masked_double_tile_from(
+    x: torch.Tensor, mask: torch.Tensor, start: hl.constexpr
+) -> torch.Tensor:
+    k = x.shape[0]
+    out = torch.zeros_like(x)
+    for tk, tn in hl.tile([0, start], [k, start + 128]):
+        out[tk, tn] = torch.where(mask[tk, tn], x[tk, tn] * 2, 0)
+    return out
+
+
+@pytest.mark.parametrize(("start", "packed"), [(0, True), (1, False), (8, True)])
+def test_a_bool_tile_packet_needs_the_same_start(start: int, packed: bool) -> None:
+    """A bool row's tile packet, one ``Uint64`` of eight bytes per lane,
+    needs the tile to start at a multiple of eight as well."""
+    bound = cpu_bind(
+        helion.kernel(
+            _masked_double_tile_from,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+        ),
+        (
+            torch.empty((64, 144), dtype=torch.bfloat16),
+            torch.empty((64, 144), dtype=torch.bool),
+            start,
+        ),
+    )
+    config = helion.Config(
+        block_sizes=[8, 128], num_threads=[8, 16], cute_vector_widths=[1, 8]
+    )
+    with mock_cuda_unavailable():
+        code = bound.to_code(config)
+    mask_packet = re.search(
+        r"_tile_unroll_vec_\w+ = cute\.arch\.load\(mask\.iterator\b.*cutlass\.Uint64\)",
+        code,
+    )
+    assert (mask_packet is not None) is packed
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _nested_fragment_scan(x, out, starts, start: hl.constexpr, stop: hl.constexpr):
+    for row in hl.grid(x.size(0)):
+        if start is None:
+            lo = starts[row]
+        else:
+            lo = start
+        for tile in hl.tile(lo, stop, block_size=4):
+            out[row, tile] = torch.cumsum(x[row, tile] + 1, dim=0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _root_fragment_scan(
+    x, out, begin: hl.constexpr, stop: hl.constexpr, width: hl.constexpr = None
+):
+    for tile in hl.tile(begin, stop, block_size=width):
+        out[tile] = torch.cumsum(x[tile] + 1, dim=0)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("nested", "start", "stop"),
+    [
+        (False, 4, 16),
+        (False, 3, 16),
+        (False, 4, 15),
+        (True, 0, 16),
+        (True, 3, 16),
+        (True, 4, 15),
+        (True, None, 16),
+    ],
+)
+def test_fragment_packets_need_a_whole_lexical_interval(nested, start, stop):
+    x = torch.zeros((2, 16) if nested else (16,))
+    args = (
+        (x, torch.empty_like(x), torch.zeros(2, dtype=torch.int32), start, stop)
+        if nested
+        else (x, torch.empty_like(x), start, stop)
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_nested_fragment_scan if nested else _root_fragment_scan, args)
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[] if nested else [4], cute_fragment_vector_io=True
+            ),
+            output_origin_lines=False,
+        )
+    copies = [
+        line
+        for line in code.splitlines()
+        if "cute.copy(" in line and ".align(16)" in line
+    ]
+    if start in (0, 4) and stop == 16:
+        assert (
+            len(copies) == 2
+            and "x.iterator" in copies[0]
+            and "out.iterator" in copies[1]
+        )
+    else:
+        assert not copies
+        assert any(
+            "x.iterator" in line and ".load()" in line for line in code.splitlines()
+        )
+        assert any(
+            "out.iterator" in line and ".store(" in line for line in code.splitlines()
+        )
+
+
+@pytest.mark.parametrize("vector", [False, True])
+def test_fragment_partial_packet_preserves_shifted_scan_canaries(vector):
+    x = torch.full((12,), 2.0)
+    out = torch.full((12,), -73.0)
+    with mock_cuda_unavailable():
+        config = helion.Config(block_sizes=[4], cute_fragment_vector_io=vector)
+        source = cpu_bind(_root_fragment_scan, (x, out, 4, 9)).to_code(
+            config, output_origin_lines=False
+        )
+    assert not any(
+        "cute.copy(" in line and "out.iterator" in line for line in source.splitlines()
+    )
+    simulate_independent_fragment(source, {"x": x}, {"out": out}, 2)
+    expected = torch.full_like(out, -73.0)
+    expected[4:9] = torch.tensor([3.0, 6.0, 9.0, 12.0, 3.0])
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def test_fixed_root_scan_matches_configured_tiles_at_both_boundaries() -> None:
+    x = torch.arange(16, dtype=torch.int32)
+    out = torch.full_like(x, -97)
+    args = (x, out, 3, 16)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_root_fragment_scan, (*args, 4))
+        fixed = bound.to_code(helion.Config(block_sizes=[]), output_origin_lines=False)
+        tuned = cpu_bind(_root_fragment_scan, (*args, None)).to_code(
+            helion.Config(block_sizes=[4]), output_origin_lines=False
+        )
+
+    expected = torch.cat(
+        [
+            torch.full_like(x[:3], -97),
+            *((tile + 1).cumsum(0, dtype=x.dtype) for tile in x[3:].split(4)),
+        ]
+    )
+    for code in (fixed, tuned):
+        launch = re.search(
+            r"_launcher\(\w+, \((\d+),\), x, out, block=\((\d+), 1, 1\)\)", code
+        )
+        assert launch is not None
+        blocks, threads = map(int, launch.groups())
+        out.fill_(-97)
+        simulate_independent_fragment(code, {"x": x}, {"out": out}, blocks)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert generated_output_address_coverage(
+            code, "out", blocks, threads
+        ) == dict.fromkeys(range(3, 16), 1)

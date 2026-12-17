@@ -2,8 +2,16 @@
 
 The proof uses immutable scalar value snapshots, exact launch dimensions, and
 nonnegative signed-int32 intervals. A loop's induction value is at most end-1;
-when (end-start) is divisible by its step it is at most end-step. No memory
-contents or runtime tensor size hints are proof inputs.
+when (end-start) is divisible by its step it is at most end-step. The proof
+reads no memory contents and no runtime tensor size hints itself; a block grid
+is its caller's fact (``block_grid_dims``: the launch's exact grid, static or,
+from the tail peel, of an XYZ launch over input sizes the cache key fixes).
+
+With ``propagate_truths`` (the tail peel of sunk nests, ``peel_vector_tails``)
+the proof also reads the comparisons a kernel's own index masks lower to
+(``operator.lt(row, rows)``) and follows a predicate it proved through the
+names it is bound to: ``valid = row_ok & tile_ok`` and every ``x if valid else
+0`` that reads it.
 """
 
 from __future__ import annotations
@@ -12,13 +20,18 @@ import ast
 from dataclasses import dataclass
 from dataclasses import field
 import math
+from typing import TYPE_CHECKING
 from typing import cast
 
-from .simplify_proven_bounds import _assigned_names
+from ..ast_read_writes import binding_names
+from ..ast_read_writes import target_names
 from .simplify_proven_bounds import _axis_index
 from .simplify_proven_bounds import _call_path
 from .simplify_proven_bounds import _checked_interval
 from .simplify_proven_bounds import _remove_true_and_operands
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _LIMIT = (1 << 31) - 1
 _MAX_TERMS = 32
@@ -65,19 +78,63 @@ class _Value:
 class _Context:
     values: dict[str, _Value] = field(default_factory=dict)
     upper: dict[int, _Form] = field(default_factory=dict)
+    # Names bound to a predicate the proof replaced by ``True``
+    # (``propagate_truths``).
+    truths: set[str] = field(default_factory=set)
 
     def copy(self) -> _Context:
-        return _Context(dict(self.values), dict(self.upper))
+        return _Context(dict(self.values), dict(self.upper), set(self.truths))
+
+    def forget(self, name: str) -> None:
+        """``name`` is bound again: drop what was proven of its value."""
+        self.values.pop(name, None)
+        self.truths.discard(name)
+
+
+_OPERATOR_COMPARISONS: dict[str, type[ast.cmpop]] = {
+    "lt": ast.Lt,
+    "le": ast.LtE,
+    "gt": ast.Gt,
+    "ge": ast.GtE,
+}
+
+
+def _operator_comparison(node: ast.Call) -> ast.Compare | None:
+    """``a < b`` for ``operator.lt(a, b)`` (``le`` / ``gt`` / ``ge`` likewise)."""
+    path = _call_path(node.func)
+    if (
+        path is None
+        or len(path) != 2
+        or path[0] != "operator"
+        or path[1] not in _OPERATOR_COMPARISONS
+        or len(node.args) != 2
+        or node.keywords
+    ):
+        return None
+    return ast.Compare(
+        left=node.args[0],
+        ops=[_OPERATOR_COMPARISONS[path[1]]()],
+        comparators=[node.args[1]],
+    )
+
+
+def _is_true(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
 
 
 @dataclass
 class _Proof:
-    threads: tuple[int, int, int]
+    threads: tuple[int, int, int] | None
     grid: tuple[int, int, int] | None = None
     symbols: dict[object, int] = field(default_factory=dict)
     intervals: dict[int, tuple[int, int]] = field(default_factory=dict)
     changed: int = 0
     ordinal: int = 0
+    # Also prove ``operator.lt``-style comparisons and replace the reads of
+    # names bound to a proven predicate (``_Context.truths``).
+    propagate_truths: bool = False
+    # These aliases coalesce only after this pass; never infer their value.
+    opaque_names: frozenset[str] = frozenset()
 
     def symbol(self, key: object, low: int, high: int) -> _Form:
         symbol = self.symbols.setdefault(key, len(self.symbols))
@@ -95,9 +152,11 @@ class _Proof:
                 return _Value(node.value, node.value, _Form(node.value))
             return None
         if isinstance(node, ast.Name):
-            return context.values.get(node.id)
+            return None if node.id in self.opaque_names else context.values.get(node.id)
         axis = _axis_index(node, "thread_idx")
         if axis is not None:
+            if self.threads is None:
+                return None
             high = self.threads[axis] - 1
             return _Value(0, high, self.symbol(("thread", axis), 0, high))
         axis = _axis_index(node, "block_idx")
@@ -296,6 +355,40 @@ class _Proof:
                     return node.body
                 return node
 
+            def visit_Name(self, node: ast.Name) -> ast.AST:
+                # ``truths`` is empty without ``propagate_truths``.
+                if (
+                    isinstance(node.ctx, ast.Load)
+                    and node.id not in proof.opaque_names
+                    and node.id in context.truths
+                ):
+                    proof.changed += 1
+                    return ast.copy_location(ast.Constant(value=True), node)
+                return node
+
+            def visit_Call(self, node: ast.Call) -> ast.AST:
+                if (
+                    proof.propagate_truths
+                    and (comparison := _operator_comparison(node)) is not None
+                    and proof.true_comparison(comparison, context)
+                ):
+                    proof.changed += 1
+                    return ast.copy_location(ast.Constant(value=True), node)
+                return self.generic_visit(node)
+
+            def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+                node = cast("ast.BinOp", self.generic_visit(node))
+                if (
+                    proof.propagate_truths
+                    and isinstance(node.op, ast.BitAnd)
+                    and _is_true(node.left)
+                    and _is_true(node.right)
+                ):
+                    # The ``&`` of two masks the proof replaced by ``True``.
+                    proof.changed += 1
+                    return ast.copy_location(ast.Constant(value=True), node)
+                return node
+
         return cast("ast.expr", Rewrite().visit(expression))
 
     def block(self, statements: list[ast.stmt], context: _Context) -> list[ast.stmt]:
@@ -306,28 +399,30 @@ class _Proof:
                 if isinstance(statement.targets[0], ast.Name):
                     target = statement.targets[0].id
                     value = self.value(statement.value, context)
-                    context.values.pop(target, None)
+                    context.forget(target)
                     if value is not None:
                         context.values[target] = value
+                    elif self.propagate_truths and _is_true(statement.value):
+                        context.truths.add(target)
                 else:
                     # Tuple results (for example packed arithmetic) need no
                     # interval inference, but every rebound name must forget
                     # its previous proof before subsequent predicates are read.
-                    for target in _assigned_names(statement.targets[0]):
-                        context.values.pop(target, None)
+                    for target in target_names(statement.targets[0]):
+                        context.forget(target)
             elif isinstance(statement, ast.For):
                 induction = self.loop_value(statement, context)
                 local = context.copy()
-                for name in _assigned_names(statement):
-                    local.values.pop(name, None)
+                for name in binding_names(statement):
+                    local.forget(name)
                 if induction is not None:
                     value, symbol, upper = induction
                     assert isinstance(statement.target, ast.Name)
                     local.values[statement.target.id] = value
                     local.upper[symbol] = upper
                 statement.body = self.block(statement.body, local)
-                for name in _assigned_names(statement):
-                    context.values.pop(name, None)
+                for name in binding_names(statement):
+                    context.forget(name)
                 statement.orelse = self.block(statement.orelse, context.copy())
             elif isinstance(statement, ast.If):
                 statement.test = self.expression(statement.test, context)
@@ -340,24 +435,28 @@ class _Proof:
                     continue
                 statement.body = self.block(statement.body, context.copy())
                 statement.orelse = self.block(statement.orelse, context.copy())
-                for name in _assigned_names(statement):
-                    context.values.pop(name, None)
+                for name in binding_names(statement):
+                    context.forget(name)
             elif isinstance(statement, ast.With):
                 local = context.copy()
                 for item in statement.items:
                     if item.optional_vars is not None:
-                        for name in _assigned_names(item.optional_vars):
-                            local.values.pop(name, None)
+                        for name in target_names(item.optional_vars):
+                            local.forget(name)
                 statement.body = self.block(statement.body, local)
-                for name in _assigned_names(statement):
-                    context.values.pop(name, None)
+                for name in binding_names(statement):
+                    context.forget(name)
             elif isinstance(statement, ast.Expr):
                 statement.value = self.expression(statement.value, context)
             output.append(statement)
         return output
 
 
-def _supported(statements: list[ast.stmt]) -> bool:
+def supported_statements(statements: Sequence[ast.stmt], *, with_blocks: bool) -> bool:
+    """The statement grammar the bounds walkers understand: single-target
+    assignments to a name, subscript or tuple of names, ``if`` / ``for``
+    (plain name target) blocks of the same, expression statements and
+    ``pass``; ``with`` blocks only when ``with_blocks``."""
     for statement in statements:
         if isinstance(statement, ast.Assign):
             if len(statement.targets) != 1:
@@ -376,10 +475,12 @@ def _supported(statements: list[ast.stmt]) -> bool:
                 statement.target, ast.Name
             ):
                 return False
-            if not _supported(statement.body) or not _supported(statement.orelse):
+            if not supported_statements(
+                statement.body, with_blocks=with_blocks
+            ) or not supported_statements(statement.orelse, with_blocks=with_blocks):
                 return False
-        elif isinstance(statement, ast.With):
-            if not _supported(statement.body):
+        elif with_blocks and isinstance(statement, ast.With):
+            if not supported_statements(statement.body, with_blocks=with_blocks):
                 return False
         elif not isinstance(statement, (ast.Expr, ast.Pass)):
             return False
@@ -393,8 +494,17 @@ def simplify_proven_loop_bounds(
     thread_block_dims: tuple[int, int, int] | None,
     constexpr_values: dict[str, int],
     block_grid_dims: tuple[int, int, int] | None = None,
+    propagate_truths: bool = False,
+    opaque_names: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
-    """Keep unknown arithmetic, partial tiles, and all memory-derived bounds."""
+    """Keep unknown arithmetic, partial tiles, and all memory-derived bounds.
+
+    ``block_grid_dims`` is the launch's exact block grid, which the caller
+    vouches for (the architectural limits bound ``block_idx`` without it).
+    ``propagate_truths`` also proves ``operator.lt``-style comparisons and
+    replaces the reads of names bound to a proven predicate.  The loops of
+    ``body`` are rewritten in place: a caller may keep a reference to one
+    and read the result there (``peel_vector_tails``)."""
     if not enabled or thread_block_dims is None or len(thread_block_dims) != 3:
         return body
     if any(type(size) is not int or not 0 < size <= 1024 for size in thread_block_dims):
@@ -415,9 +525,9 @@ def simplify_proven_loop_bounds(
     ):
         return body
     module = ast.Module(body=body, type_ignores=[])
-    if _assigned_names(module) & (set(constexpr_values) | {"cutlass", "cute", "range"}):
+    if binding_names(module) & (set(constexpr_values) | {"cutlass", "cute", "range"}):
         return body
-    if not _supported(body) or any(
+    if not supported_statements(body, with_blocks=True) or any(
         isinstance(
             node,
             (
@@ -435,7 +545,12 @@ def simplify_proven_loop_bounds(
         for node in ast.walk(module)
     ):
         return body
-    proof = _Proof(thread_block_dims, block_grid_dims)
+    proof = _Proof(
+        thread_block_dims,
+        block_grid_dims,
+        propagate_truths=propagate_truths,
+        opaque_names=opaque_names,
+    )
     context = _Context(
         {
             name: _Value(value, value, _Form(value))
@@ -444,24 +559,34 @@ def simplify_proven_loop_bounds(
     )
     output = proof.block(body, context)
     if proof.changed:
-        occupied = {node.id for node in ast.walk(module) if isinstance(node, ast.Name)}
-        ordinal = 0
-        while f"_cute_proven_loop_bounds_{ordinal}_abi_version" in occupied:
-            ordinal += 1
-        output.insert(
-            0,
-            ast.Assign(
-                targets=[
-                    ast.Name(
-                        id=f"_cute_proven_loop_bounds_{ordinal}_abi_version",
-                        ctx=ast.Store(),
-                    )
-                ],
-                value=ast.Constant(value=1),
-            ),
-        )
-        ast.fix_missing_locations(ast.Module(body=output, type_ignores=[]))
+        return with_proof_marker(output)
     return output
+
+
+def with_proof_marker(body: list[ast.stmt]) -> list[ast.stmt]:
+    """``body`` after a ``_cute_proven_loop_bounds_<n>_abi_version = 1``
+    statement, ``<n>`` the first ordinal no name in ``body`` takes, which
+    marks code a bounds proof rewrote."""
+    occupied = {
+        node.id
+        for statement in body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name)
+    }
+    ordinal = 0
+    while f"_cute_proven_loop_bounds_{ordinal}_abi_version" in occupied:
+        ordinal += 1
+    marker = ast.Assign(
+        targets=[
+            ast.Name(
+                id=f"_cute_proven_loop_bounds_{ordinal}_abi_version", ctx=ast.Store()
+            )
+        ],
+        value=ast.Constant(value=1),
+    )
+    return ast.fix_missing_locations(
+        ast.Module(body=[marker, *body], type_ignores=[])
+    ).body
 
 
 def exact_static_grid(

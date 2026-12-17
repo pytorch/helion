@@ -28,6 +28,8 @@ from helion.autotuner.metrics import KernelMetadata
 from helion.runtime.config import Config
 from helion.runtime.settings import Settings
 
+pytestmark = pytest.mark.cpu_only
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -181,10 +183,32 @@ def test_trace_serializes_nonfinite_and_dtype_configs(tmp_path: Path) -> None:
         {"dtype": "torch.float32"},
     ]
     assert len({row["config_id"] for row in trials}) == len(configs)
-    assert (
-        next(row for row in rows if row["event"] == "selected")["config_id"]
-        == trials[0]["config_id"]
-    )
+    selected = next(row for row in rows if row["event"] == "selected")
+    assert selected["config_id"] == trials[0]["config_id"]
+    assert "measured_config_id" not in selected
+
+
+def test_trace_selected_event_names_the_measured_config(tmp_path: Path) -> None:
+    """A search can return a config no trial carried: a simpler config of
+    the kernel it measured.  The event then names the measured config too,
+    the one whose trial rows hold the timings."""
+    base = tmp_path / "simplified"
+    log = AutotuningLogger(Settings(autotune_log=str(base), autotune_log_details=True))
+    measured = Config(block_sizes=[32], load_eviction_policies=["last"])
+    returned = Config(block_sizes=[32], load_eviction_policies=[""])
+    with log.autotune_tracing("LFBOTreeSearch"):
+        config_id = log.register_config(measured)
+        assert config_id is not None
+        log.record_autotune_entry(
+            AutotuneLogEntry(0, "ok", 1.0, None, config_id, measured)
+        )
+        log.record_selected_config(returned, measured_as=measured)
+    rows = _rows(base.with_suffix(".trace.jsonl"))
+    (trial,) = [row for row in rows if row["event"] == "trial"]
+    (selected,) = [row for row in rows if row["event"] == "selected"]
+    assert selected["config_id"] != trial["config_id"]
+    assert selected["measured_config_id"] == trial["config_id"]
+    assert selected["config"] == returned.config
 
 
 @pytest.mark.parametrize("suffix", [".trace.jsonl", ".csv", ".log", ".meta.jsonl"])
@@ -218,7 +242,9 @@ def test_logging_io_failure_does_not_abort_search(
                 raise RuntimeError("actual search failure")
             return winner
 
-    search = SimpleNamespace(log=log, _autotune_with_logging=tune)
+    search = SimpleNamespace(
+        log=log, _autotune_with_logging=tune, _selected_config_measured_as=None
+    )
     with (
         patch.object(path_type, "open", open_file),
         patch("helion.autotuner.logger.logging.FileHandler", file_handler),
@@ -264,7 +290,9 @@ def test_logging_serialization_failure_is_nonfatal(
             log.record_autotune_entry(_entry(log, 1.0))
             return winner
 
-    search = SimpleNamespace(log=log, _autotune_with_logging=tune)
+    search = SimpleNamespace(
+        log=log, _autotune_with_logging=tune, _selected_config_measured_as=None
+    )
     with patch(
         "helion.autotuner.logger.json.dumps",
         side_effect=TypeError("unserializable logging payload"),
@@ -298,15 +326,15 @@ def test_trace_records_backend_and_user_filtered_configs(
     )
     log = AutotuningLogger(settings)
     backend_filter = Mock(side_effect=lambda config: config != configs[1])
-    search = SimpleNamespace(
-        settings=settings,
-        log=log,
-        _autotune_metrics=AutotuneMetrics(),
-        performance_unit="ms",
-        _backend_config_is_viable=backend_filter,
-    )
-    with log.autotune_tracing("LFBOTreeSearch"):
-        passing, indices = BaseSearch._apply_config_filter(search, configs)
+    search = object.__new__(BaseSearch)
+    search.settings = settings
+    search.log = log
+    search._autotune_metrics = AutotuneMetrics()
+    with (
+        patch.object(search, "_backend_config_is_viable", backend_filter),
+        log.autotune_tracing("LFBOTreeSearch"),
+    ):
+        passing, indices = search._apply_config_filter(configs)
     assert indices == ([2] if user_filter else [0, 2])
     assert passing == [configs[index] for index in indices]
     backend_inputs = configs[1:] if user_filter else configs
@@ -347,6 +375,7 @@ def test_provider_traces_measured_failed_and_aliased_configs(
         backend=SimpleNamespace(
             should_deduplicate_generated_sources=lambda spec: deduplicate,
             generated_source_hash=lambda fn: fn.source_hash,
+            classify_autotune_exception=lambda error: None,
         ),
         compiler_seed_timeout_retry_repetitions=None,
     )
@@ -406,8 +435,10 @@ def test_trace_uses_existing_log_details_environment(
     assert rows[-1]["best_perf_ms"] == 1.0
 
 
+@pytest.mark.parametrize("record_trace", [False, True])
 def test_rebenchmark_trace_does_not_report_retained_timing_as_measured(
     tmp_path: Path,
+    record_trace: bool,
 ) -> None:
     base = tmp_path / "rebenchmark"
     path = base.with_suffix(".trace.jsonl")
@@ -435,11 +466,17 @@ def test_rebenchmark_trace_does_not_report_retained_timing_as_measured(
             members,
             [1.5, 1.5, 0.8],
             trace_results=[None, IsolatedBenchmarkFailure("timeout"), 0.8],
+            record_trace=record_trace,
         )
     rows = [row for row in _rows(path) if row["event"] == "rebenchmark"]
-    assert [row["status"] for row in rows] == ["timeout", "ok"]
-    assert [row["perf_ms"] for row in rows] == [None, 0.8]
-    assert members[0].perf == 1.5
+    assert [row["status"] for row in rows] == (
+        ["timeout", "ok"] if record_trace else []
+    )
+    assert [row["perf_ms"] for row in rows] == ([None, 0.8] if record_trace else [])
+    assert members[0].perfs == [1.5]
+    assert members[1].perfs == [1.5]
+    assert members[2].perfs == [1.5, 0.8]
+    assert search.best_perf_so_far == 0.8
 
 
 @pytest.mark.parametrize("relative_to", [None, "baseline"])
@@ -471,6 +508,7 @@ def test_multi_shape_rebenchmark_traces_only_fresh_results(
     metrics = AutotuneMetrics()
     provider = object.__new__(MultiShapeBenchmarkProvider)
     provider.log = log
+    provider.children = []
     provider.args = SimpleNamespace(relative_to=relative_to, aggregation="max")
     provider._autotune_metrics = metrics
     provider.budget_exceeded_fn = Mock(return_value=False)
@@ -613,7 +651,11 @@ def test_trace_records_returned_config_independently_of_historical_best(
         log.record_autotune_entry(_entry(log, 0.5))
         return returned_config
 
-    search = SimpleNamespace(log=log, _autotune_with_logging=autotune_with_logging)
+    search = SimpleNamespace(
+        log=log,
+        _autotune_with_logging=autotune_with_logging,
+        _selected_config_measured_as=None,
+    )
     assert BaseSearch.autotune(search, skip_cache=True) == returned_config
     rows = _rows(path)
     selected = [row for row in rows if row["event"] == "selected"]

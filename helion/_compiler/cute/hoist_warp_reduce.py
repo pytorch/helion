@@ -41,15 +41,38 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+import dataclasses
 import re
+from typing import TYPE_CHECKING
 from typing import cast
 
+from ... import exc
 from ..ast_extension import statement_from_string
-from ._ast_pass_utils import _assignment_lhs_name
-from ._ast_pass_utils import _names_read
+from ..ast_read_writes import HELION_VEC_LANE_OF_ATTR
+from ._ast_pass_utils import _is_proven_relocatable_assignment
+from ._ast_pass_utils import _is_proven_relocatable_call
+from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import constexpr_v_loop
+from ._ast_pass_utils import loop_extent
+from ._ast_pass_utils import names_read
+from ._ast_pass_utils import names_written
+from ._ast_pass_utils import tensor_roots_may_alias
+from .fold_lane_reductions import fold_site_identity
+from .reduce_call import CLUSTER_REDUCES
+from .reduce_call import LANE_FOLD_REDUCES
+from .reduce_call import extremum_carrier
+from .reduce_call import extremum_identity
+from .reduce_call import is_extremum_carrier
+from .unroll_lane_loads import _loop_trips
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
 # Warp-reduction call attribute names recognised by this pass.  Each maps
-# to the identity element used for the per-thread V-fold accumulator.
+# to the identity element used for a floating-point per-thread V-fold
+# accumulator (``_fold_identity`` gives an integer one's).
 _REDUCE_IDENTITY: dict[str, str] = {
     "warp_reduction_sum": "0",
     "warp_reduction_max": "float('-inf')",
@@ -67,20 +90,11 @@ _REDUCE_COMBINE: dict[str, str] = {
 }
 
 
-# Grouped-reduction helper names (multi-warp shared-memory reductions and
-# the interleaved grouped warp reduce).  These take the reduction op as a
-# string literal in args[1] and the identity element in args[2]; the pass
-# hoists them exactly like ``cute.arch.warp_reduction_*``.  Without this a
-# multi-warp config (group_span > 32) runs a full two-barrier block
+# The grouped-reduce helpers (``LANE_FOLD_REDUCES``) take the reduction op
+# as a string literal in args[1] and the identity element in args[2]; the
+# pass hoists them exactly like ``cute.arch.warp_reduction_*``.  Without
+# this a multi-warp config (group_span > 32) runs a full two-barrier block
 # reduction per V-lane per reduce.
-_GROUPED_REDUCE_FUNCS: frozenset[str] = frozenset(
-    {
-        "_cute_grouped_reduce_shared_two_stage",
-        "_cute_grouped_reduce_shared_tree",
-        "_cute_grouped_reduce_warp",
-        "_cute_grouped_reduce_cluster",
-    }
-)
 _GROUPED_OP_TO_KEY: dict[str, str] = {
     "sum": "warp_reduction_sum",
     "max": "warp_reduction_max",
@@ -97,7 +111,7 @@ def _looks_like_warp_reduce_call(node: ast.AST) -> tuple[str, ast.expr] | None:
     if not isinstance(node, ast.Call):
         return None
     func = node.func
-    if isinstance(func, ast.Name) and func.id in _GROUPED_REDUCE_FUNCS:
+    if isinstance(func, ast.Name) and func.id in LANE_FOLD_REDUCES:
         if len(node.args) < 3:
             return None
         op_arg = node.args[1]
@@ -136,29 +150,6 @@ def _find_warp_reduce_in_expr(
         if result is not None:
             return result
     return None
-
-
-def _is_constexpr_v_loop(node: ast.stmt) -> tuple[ast.For, int] | None:
-    """If ``node`` is ``for X in cutlass.range_constexpr(V): ...``, return
-    ``(node, V)``.  Otherwise None.
-    """
-    if not isinstance(node, ast.For):
-        return None
-    iter_node = node.iter
-    if not (
-        isinstance(iter_node, ast.Call)
-        and isinstance(iter_node.func, ast.Attribute)
-        and iter_node.func.attr == "range_constexpr"
-        and isinstance(iter_node.func.value, ast.Name)
-        and iter_node.func.value.id == "cutlass"
-    ):
-        return None
-    if not iter_node.args:
-        return None
-    arg = iter_node.args[0]
-    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, int)):
-        return None
-    return node, arg.value
 
 
 def _names_written(node: ast.stmt) -> set[str]:
@@ -211,12 +202,85 @@ def _compute_dependency_closure(
         i = worklist.pop()
         stmt = body[i]
         defs_before = def_history[i]
-        for name in _names_read(stmt):
+        for name in names_read(stmt):
             j = defs_before.get(name)
             if j is not None and j not in closure:
                 closure.add(j)
                 worklist.append(j)
     return closure
+
+
+def _names_stored_into(stmt: ast.stmt) -> set[str]:
+    """The names whose element or attribute ``stmt`` stores into: the
+    ``scratch`` of ``scratch[0] = m`` and of ``scratch[i].x += m``."""
+    names: set[str] = set()
+    for node in ast.walk(stmt):
+        if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(
+            node.ctx, ast.Store
+        ):
+            base = node.value
+            while isinstance(base, (ast.Subscript, ast.Attribute)):
+                base = base.value
+            if isinstance(base, ast.Name):
+                names.add(base.id)
+    return names
+
+
+def _reduce_reads_a_partial(
+    body: list[ast.stmt],
+    reduce_inputs: Mapping[int, str],
+    rename_groups: Mapping[str, str],
+) -> bool:
+    """Whether a reduce of the lane body ``body`` takes an input computed
+    from a reduce's result (``reduce_inputs``: the name each reduce
+    statement reduces, by the statement's index).  The result is one of the
+    same lane, bound earlier in the body, or one of the lane before, read
+    through a value the body carries: a name it reads ahead of binding it.
+    A carried value is bound under one name and read under another until
+    the final rename merges them, so names are compared as that rename
+    leaves them (``rename_groups``).
+
+    The result is followed through names, which is what the lane body
+    passes values in.  The names that hold a value computed from a reduce's
+    result are found by running the body lane after lane until a lane ends
+    with the names the lane before it ended with: a lane can read what the
+    lane before it left in any name, a reduce's own among them.  A
+    statement that reads such a name passes it on to every name it may
+    bind, whatever its form (``d -= m``, an ``if`` around an assignment),
+    and to every name whose element or attribute it stores into
+    (``scratch[0] = m``: the whole of ``scratch`` then holds it).  A name
+    stops holding such a value only where a plain assignment of the body
+    binds it anew, from other values, in every lane: any other statement
+    leaves it (an augmented assignment, which updates it, a store into one
+    of its elements, and an ``if``, whether or not every path of it binds
+    the name).  The names only grow from lane to lane, so that ends.
+
+    Not followed: a result that leaves the names, through memory (a store
+    to a tensor that a later statement loads) or through a call that
+    changes one of its arguments.  A statement other than an assignment
+    that reads a partial is ``_per_lane_reduce_escape``'s to refuse.
+    """
+
+    def final(names: set[str]) -> set[str]:
+        return {rename_groups.get(name, name) for name in names}
+
+    partials: set[str] = set()
+    carried: set[str] | None = None
+    while carried != partials:
+        carried = set(partials)
+        for index, stmt in enumerate(body):
+            written = final(names_written(stmt))
+            if index in reduce_inputs:
+                if final({reduce_inputs[index]}) & partials:
+                    return True
+                partials |= written
+            elif final(names_read(stmt)) & partials:
+                partials |= written | final(_names_stored_into(stmt))
+            elif isinstance(stmt, ast.Assign) or (
+                isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+            ):
+                partials -= written
+    return False
 
 
 def _name_explicit_fp32_reduce_inputs(
@@ -260,7 +324,7 @@ def _name_explicit_fp32_reduce_inputs(
         name = statement.targets[0].id
         if (
             writes[name] == 1
-            and _names_read(statement) & writes.keys() <= definite.keys()
+            and names_read(statement) & writes.keys() <= definite.keys()
         ):
             definite[name] = index
     result: list[ast.stmt] = []
@@ -308,6 +372,11 @@ def _try_hoist_one_vloop(
     v: int,
     acc_name_counter: list[int],
     running_sums: set[str],
+    input_dtypes: Mapping[str, str | None] | None = None,
+    tensors: KernelTensors | None = None,
+    rename_groups: Mapping[str, str] | None = None,
+    kept_by: list[str] | None = None,
+    unwalked: bool = False,
 ) -> list[ast.stmt] | None:
     """Try to hoist warp reductions out of a single constexpr V-loop.
 
@@ -315,6 +384,21 @@ def _try_hoist_one_vloop(
     the pattern doesn't match safely.  All AST mutations are performed on
     deep-copied nodes, so a failed attempt leaves the original V-loop
     untouched.
+
+    A loop keeps its reduces for a statement of the lane that the hoisted
+    form has no place for: one behind the last reduce, one between two
+    reduces that no reduce reads, one ahead of the first that its fold loop
+    cannot take.  Where nothing else keeps a vector lane loop
+    (``vec_lane_*``) and one of its reduces reads a reduce's result
+    (``_reduce_reads_a_partial``, which compares names as ``rename_groups``
+    merges them), the reason is appended to ``kept_by``: the caller refuses
+    such a loop.
+
+    ``unwalked`` is set for a loop in a statement list the walk does not
+    visit (``_refuse_unchecked_vloops``), which stays as it is written
+    whatever the hoist would make of it: its place keeps its reduces as a
+    statement of the lane would, so it is judged the same way and None is
+    returned for it.
     """
     body = _name_explicit_fp32_reduce_inputs(vloop.body, acc_name_counter, running_sums)
     vec_lane_var: str | None = None
@@ -327,7 +411,7 @@ def _try_hoist_one_vloop(
     reduce_validate: list[tuple[int, str, str]] = []
     for idx, stmt in enumerate(body):
         rhs = _assignment_rhs(stmt)
-        lhs = _assignment_lhs_name(stmt)
+        lhs = assigned_name(stmt)
         if rhs is None or lhs is None:
             continue
         found = _find_warp_reduce_in_expr(rhs)
@@ -354,7 +438,7 @@ def _try_hoist_one_vloop(
     if vec_lane_var is not None:
         v_defined_names: set[str] = set()
         for i, stmt in enumerate(body):
-            reads = _names_read(stmt)
+            reads = names_read(stmt)
             if vec_lane_var in reads or (reads & v_defined_names):
                 v_dependent.add(i)
                 if i not in reduce_stmt_indices:
@@ -377,11 +461,12 @@ def _try_hoist_one_vloop(
         if rhs is None:
             return None
 
-    # Trailing stmts after last reduce: bail if any are V-dependent.
+    # A V-dependent statement behind the last reduce has to run in every
+    # lane: the loop keeps its reduces (see the end).
     last_reduce_idx = reduce_validate[-1][0]
-    for i in range(last_reduce_idx + 1, len(body)):
-        if i in v_dependent:
-            return None
+    keeps_statement = any(
+        i in v_dependent for i in range(last_reduce_idx + 1, len(body))
+    )
 
     # Stmts BEFORE first reduce that are V-dependent but not in any reduce's
     # closure: bail (we'd lose them).  Compute closure for each reduce's
@@ -398,11 +483,65 @@ def _try_hoist_one_vloop(
     all_closures: set[int] = set()
     for c in closures:
         all_closures |= c
-    for i in range(reduce_validate[0][0]):
-        if i in v_dependent and i not in all_closures:
-            return None
+    # The per-element values the V-loop computes for something else than a
+    # reduction ahead of the first one, such as the elements of a store that
+    # follows the loop, run in the first reduction's fold loop, in their
+    # order: a where's result stored and summed,
+    #     v_2 = cutlass.BFloat16(tmp3)
+    #     _tile_store_vals_1_0.append(cutlass.BFloat16(v_2).bitcast(cutlass.Uint16))
+    #     _mask_to = cutlass.Float32(tmp3) if mask_1 else cutlass.Float32(0)
+    #     sum_1 = cutlass.Float32(_cute_grouped_reduce_shared_two_stage(_mask_to, 'sum', ...))
+    # kept its reduction in the V-loop, once per element, and the config
+    # failed in fold_lane_reductions ("reduction in lane_1 is not a plain
+    # assignment of the lane body"). So did a store the vector-loop sink
+    # leaves per element, an r-vectorized copy and sum over r whose output
+    # is not contiguous along r:
+    #     v_1 = cutlass.BFloat16(v_0)
+    #     (out0.iterator + ... + cutlass.Int32(indices_2) * ...).store(cutlass.BFloat16(v_1))
+    #     sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v_0, threads_in_group=32))
+    # which runs in the fold loop too, in its order against the element's
+    # loads, when the loop holds one reduction (element_store()). A later
+    # fold loop would load its elements after every store of the first one,
+    # where a buffer Inductor updates in place reads the stored value: with
+    # two reductions, a store keeps the loop, unless its tensor is proven
+    # apart from every tensor the loop reads (KernelTensors.store_keeps_loads():
+    # a looped Welford's chunk mean and m2 beside the store of a cat's
+    # elements, read from other tensors).
+    single_reduction = len(reduce_validate) == 1
+    side = [
+        i
+        for i in range(reduce_validate[0][0])
+        if i in v_dependent and i not in all_closures
+    ]
+    stores = [i for i in side if element_store(body[i]) is not None]
+    if not all(_is_side_computation(body[i]) or i in stores for i in side) or (
+        stores
+        and not single_reduction
+        and (tensors is None or not tensors.store_keeps_loads(body, stores))
+    ):
+        keeps_statement = True
+    # Between two reductions such a statement would run in no fold loop, and
+    # moving it into the next one would reorder its elements against the
+    # first fold loop's (two appends to one list interleave per element):
+    #     a = cutlass.Float32(_v0[vec_lane_1])
+    #     sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(a, ...))
+    #     _tile_store_vals_1_0.append(cutlass.BFloat16(b).bitcast(cutlass.Uint16))
+    #     sum_2 = cutlass.Float32(cute.arch.warp_reduction_sum(c, ...))
+    # lost the append, and the store after the loop wrote an empty list.  The
+    # loop keeps its per-element reduces.
+    if any(
+        i in v_dependent and i not in all_closures and i not in reduce_stmt_indices
+        for i in range(reduce_validate[0][0] + 1, last_reduce_idx)
+    ):
+        keeps_statement = True
 
     # ---- COMMIT PHASE: build new statements. ----
+    # A loop that a statement keeps (``keeps_statement``) is taken through
+    # it all the same: the end has to know whether its reduces would hoist.
+    # It names its accumulators on a counter of its own, so that the loops
+    # after it are named as they are without it.
+    if keeps_statement:
+        acc_name_counter = [acc_name_counter[0]]
     new_stmts: list[ast.stmt] = []
 
     # Re-find call_nodes and stmts on a re-parsed copy of the body so we
@@ -416,7 +555,7 @@ def _try_hoist_one_vloop(
     reduce_info_copy: list[tuple[int, str, str, str, ast.Call, ast.stmt]] = []
     for idx, stmt in enumerate(body_copy):
         rhs = _assignment_rhs(stmt)
-        lhs = _assignment_lhs_name(stmt)
+        lhs = assigned_name(stmt)
         if rhs is None or lhs is None:
             continue
         found = _find_warp_reduce_in_expr(rhs)
@@ -448,6 +587,17 @@ def _try_hoist_one_vloop(
     for c in closures:
         members = (c & v_dependent) - reduce_stmt_indices_in_body
         v_loop_members.append(members)
+    # The side statements run in the first fold loop with the per-element
+    # values they read, which may belong to a later reduction's closure
+    # only: in
+    #     b = cutlass.Float32(_v1[vec_lane_1])
+    #     _tile_store_vals_1_0.append(cutlass.BFloat16(b).bitcast(cutlass.Uint16))
+    #     sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(a, ...))
+    #     sum_2 = cutlass.Float32(cute.arch.warp_reduction_sum(b, ...))
+    # ``b`` is computed in both fold loops; without it the first one appended
+    # a ``b`` it had not defined yet.
+    side_closure = _compute_dependency_closure(body, set(side)) if side else set()
+    v_loop_members[0] |= (side_closure & v_dependent) - reduce_stmt_indices_in_body
 
     # Compute "scalar emission position" for each scalar stmt: emit after
     # the last reduce idx < stmt_idx (or before all reduces if none).  We
@@ -493,14 +643,15 @@ def _try_hoist_one_vloop(
         input_def_rhs = _assignment_rhs(body_copy[input_def_idx])
         assert input_def_rhs is not None
 
-        identity = _REDUCE_IDENTITY[op]
         combine_template = _REDUCE_COMBINE[op]
-        acc_dtype_probe = _infer_input_dtype(input_def_rhs)
-        if acc_dtype_probe in (
-            "cutlass.Float32",
-            "cutlass.Float16",
-            "cutlass.BFloat16",
-        ):
+        fold_dtype = _fold_dtype(
+            call_node, input_name, input_def_rhs, input_dtypes or {}
+        )
+        # The dtype the accumulator is held in: the fold's, or the float
+        # that carries an integer's extremum (``extremum_carrier`` says
+        # why), which is converted back for the reduce.
+        carrier = None if fold_dtype is None else _fold_carrier(op, fold_dtype)
+        if carrier == "cutlass.Float32":
             # ``cute.math.max(propagate_nan=True)`` lowers to compares and
             # selects; the hardware FMNMX.NaN is one instruction and, like the
             # warp shuffle reduction, propagates NaN as torch.amax does.
@@ -530,31 +681,39 @@ def _try_hoist_one_vloop(
         #      fold each lane in, then ONE warp reduce.  [the original path]
         input_def = body_copy[input_def_idx]
         input_is_running_sum = input_name in running_sums
-        if not input_is_running_sum and input_name in _names_read(input_def):
+        if not input_is_running_sum and input_name in names_read(input_def):
             return None  # case (c): loop-carried but not a known running sum
         input_is_loop_carried = input_is_running_sum
 
         vloop_body: list[ast.stmt] = []
         v_members = sorted(v_loop_members[reduce_pos])
         acc_dtype: str | None = None
+        reduce_input = input_name
         if input_is_loop_carried:
             acc_name = input_name
             for j in v_members:
                 vloop_body.append(body_copy[j])
         else:
+            # The accumulator takes the dtype the reduce combines in.  A
+            # reduce that does not say which keeps its loop: an accumulator
+            # of another dtype would round every lane's value to it.
+            acc_dtype = fold_dtype
+            if acc_dtype is None or carrier is None:
+                return None
+            identity = _fold_identity(op, acc_dtype)
             acc_name = f"_helion_vfold_acc_{acc_name_counter[0]}"
             acc_name_counter[0] += 1
-            acc_dtype = _infer_input_dtype(input_def_rhs)
-            if acc_dtype is None:
-                return None
-            acc_init_expr = f"{acc_dtype}({identity})"
+            acc_init_expr = f"{carrier}({identity})"
             new_stmts.append(statement_from_string(f"{acc_name} = {acc_init_expr}"))
+            reduce_input = (
+                acc_name if carrier == acc_dtype else f"{acc_dtype}({acc_name})"
+            )
 
             # V-loop body: all V-dep stmts in this reduce's closure, in
             # original order.  When we hit input_def_idx, also emit acc
-            # combine after it.  Rewrite the acc combine's input expression's
-            # cast wrapper to use the acc dtype (avoids a double cast on
-            # fp16/bf16 inputs being promoted to fp32 acc).  Keep the
+            # combine after it: the input's definition converted to the acc
+            # dtype, any conversion it holds included (a narrower one rounds
+            # the value the loop reduced).  Keep the
             # original input def stmt — it may be read by later V-loop stmts
             # (the dependency closure can include paths through it), and the
             # CuTe DSL will DCE it if unused.
@@ -564,6 +723,8 @@ def _try_hoist_one_vloop(
                     input_rhs = _assignment_rhs(body_copy[j])
                     assert input_rhs is not None
                     promoted_rhs = _rewrite_cast_wrapper(input_rhs, acc_dtype)
+                    if carrier != acc_dtype:
+                        promoted_rhs = _rewrite_cast_wrapper(promoted_rhs, carrier)
                     rhs_text = ast.unparse(promoted_rhs)
                     combine_expr = combine_template.format(a=acc_name, b=rhs_text)
                     vloop_body.append(
@@ -581,9 +742,9 @@ def _try_hoist_one_vloop(
         ast.fix_missing_locations(new_vloop_template)
         new_stmts.append(new_vloop_template)
 
-        # Emit the reduce stmt with input -> acc.
+        # Emit the reduce stmt with input -> acc, in the reduce's dtype.
         new_reduce_stmt = _replace_reduce_input(
-            reduce_stmt, call_node, acc_name, acc_dtype
+            reduce_stmt, call_node, reduce_input, acc_dtype
         )
         if new_reduce_stmt is None:
             return None
@@ -593,17 +754,159 @@ def _try_hoist_one_vloop(
         for j in sorted(phase_scalars.get(reduce_pos + 1, [])):
             new_stmts.append(body_copy[j])
 
+    if keeps_statement or unwalked:
+        # Every reduce hoists, but a statement of the lane has no place in
+        # the statements built above, or the loop stands where the walk does
+        # not replace it, so the loop stays as it is.  A vector
+        # lane loop then runs each reduce once per lane: partials of the
+        # block's reductions, which only some folds combine into them and
+        # ``_per_lane_reduce_escape`` cannot tell which.  Reduces that read
+        # no reduce's result are left to it (two sums added into one carry,
+        # or a max and a sum folded into theirs, around a store of the tile,
+        # come out as the block's).  A reduce that reads one computes each
+        # element from a lane's partial where the hoisted form has the
+        # block's reduction: ``total + sum(v - amax(v))`` centers each
+        # element on its lane's max, an online softmax step is NaN for a
+        # lane of nothing but ``-inf`` in a block whose max is finite, and
+        # ``sum(v - top)`` ahead of ``top = max(top, amax(v))`` reads a
+        # ``top`` that the lanes before have raised.  The statement alone,
+        # or the loop's place, would make that of a loop whose hoisted form
+        # is right: the caller refuses the config.  Any other constexpr loop
+        # reduces once per iteration by design and stays as it is.
+        if (
+            kept_by is not None
+            and vec_lane_var is not None
+            and vec_lane_var.startswith("vec_lane")
+            and _reduce_reads_a_partial(
+                body,
+                {idx: input_name for idx, _op, input_name in reduce_validate},
+                rename_groups or {},
+            )
+        ):
+            kept_by.append(
+                "a statement of the lane that feeds no reduction keeps the "
+                "reductions in the loop, where one of them reads a lane's "
+                "partial"
+                if keeps_statement
+                else "a while, a try or a match around the loop keeps the "
+                "reductions in it, where one of them reads a lane's partial"
+            )
+        return None
     return new_stmts
 
 
-def _rewrite_cast_wrapper(rhs: ast.expr, new_dtype: str) -> ast.expr:
-    """Rewrite a narrowing dtype wrapper (e.g. ``cutlass.Float16(x)``) to
-    use ``new_dtype`` instead, recursing into IfExp branches and arg lists.
+def _is_side_computation(stmt: ast.stmt) -> bool:
+    """Whether ``stmt`` computes a register value (an assignment of a name)
+    or appends one to a trace-time list (``vals.append(...)``), with no call
+    but those proven free of observable effects
+    (``_is_proven_relocatable_call``: conversions, bitcasts, math, loads)."""
+    if _is_proven_relocatable_assignment(stmt, allow_load=True):
+        return True
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr == "append"
+        and isinstance(stmt.value.func.value, ast.Name)
+        and len(stmt.value.args) == 1
+        and not stmt.value.keywords
+        and all(
+            _is_proven_relocatable_call(node, allow_load=True)
+            for node in ast.walk(stmt.value.args[0])
+            if isinstance(node, ast.Call)
+        )
+    )
 
-    For ``cutlass.Float16(values) if mask else cutlass.Float16(-inf)``,
-    returns ``cutlass.Float32(values) if mask else cutlass.Float32(-inf)``.
-    Falls back to ``new_dtype(<original>)`` if the structure isn't a
-    recognised cast wrapper.
+
+@dataclasses.dataclass(frozen=True)
+class KernelTensors:
+    """The kernel's tensor arguments, and the pairs of them proven not to
+    alias (``DeviceFunction.proven_disjoint_tensor_pairs()``)."""
+
+    names: frozenset[str]
+    disjoint: frozenset[frozenset[str]]
+
+    def store_keeps_loads(self, body: list[ast.stmt], stores: list[int]) -> bool:
+        """Whether each element store ``body[i]`` (``i`` in ``stores``)
+        writes one tensor argument that no other statement of ``body``, nor
+        any store's value or mask, may read: one the rest names neither
+        itself nor through a tensor argument not proven disjoint from it.
+        A fold loop after the first runs its elements' loads again after
+        every store of the first, and reads what the V-loop read then."""
+        written: set[str] = set()
+        read: set[str] = set()
+        for index, stmt in enumerate(body):
+            if index not in stores:
+                read |= names_read(stmt) & self.names
+                continue
+            parts = element_store(stmt)
+            assert parts is not None
+            pointer, rest = parts
+            targets = names_read(pointer) & self.names
+            # An address of two tensor arguments (``out0.iterator +
+            # out1.layout.stride[0] * i``) names no one written tensor.
+            if len(targets) != 1:
+                return False
+            written |= targets
+            for part in rest:
+                read |= names_read(part) & self.names
+        return not tensor_roots_may_alias(
+            frozenset(written), frozenset(read), self.disjoint
+        )
+
+
+def element_store(stmt: ast.stmt) -> tuple[ast.expr, list[ast.expr]] | None:
+    """The pointer, and the value and mask, of ``stmt`` when it stores one
+    value through a pointer, ``ptr.store(value)``, or does so under a mask,
+    ``if mask: ptr.store(value)`` (``else: pass``), with no call in its
+    address, value or mask but those proven free of observable effects
+    (``_is_proven_relocatable_call``); None otherwise."""
+    test: list[ast.expr] = []
+    if isinstance(stmt, ast.If):
+        # ``if m: store`` with an ``else`` or more statements moves no one
+        # element; a mask (``side_effect(m)``) or value that calls what may
+        # have an effect stays in its V-loop too.
+        if len(stmt.body) != 1 or not all(
+            isinstance(other, ast.Pass) for other in stmt.orelse
+        ):
+            return None
+        if not all(
+            _is_proven_relocatable_call(node, allow_load=True)
+            for node in ast.walk(stmt.test)
+            if isinstance(node, ast.Call)
+        ):
+            return None
+        test = [stmt.test]
+        stmt = stmt.body[0]
+    if not (
+        isinstance(stmt, ast.Expr)
+        and isinstance(store := stmt.value, ast.Call)
+        and isinstance(store.func, ast.Attribute)
+        and store.func.attr == "store"
+        and len(store.args) == 1
+        and not store.keywords
+    ):
+        return None
+    if not all(
+        _is_proven_relocatable_call(node, allow_load=True)
+        for node in ast.walk(store)
+        if isinstance(node, ast.Call) and node is not store
+    ):
+        return None
+    return store.func.value, [*store.args, *test]
+
+
+def _rewrite_cast_wrapper(rhs: ast.expr, new_dtype: str) -> ast.expr:
+    """Convert ``rhs`` to ``new_dtype``, recursing into IfExp branches:
+    ``cutlass.Float16(values) if mask else cutlass.Float16(-inf)`` becomes
+    ``cutlass.Float32(cutlass.Float16(values)) if mask else
+    cutlass.Float32(cutlass.Float16(-inf))``.
+
+    A conversion that ``rhs`` holds is kept and converted, never replaced by
+    ``new_dtype``'s: it rounds an operand wider than itself
+    (``x.to(torch.float16)`` of an fp32 ``x``), and the fold has to add the
+    values the loop reduced; where the operand has its dtype already it costs
+    nothing.  A conversion to ``new_dtype`` itself is left as it is.
     """
     if isinstance(rhs, ast.IfExp):
         new_body = _rewrite_cast_wrapper(rhs.body, new_dtype)
@@ -612,60 +915,110 @@ def _rewrite_cast_wrapper(rhs: ast.expr, new_dtype: str) -> ast.expr:
     if (
         isinstance(rhs, ast.Call)
         and isinstance(rhs.func, ast.Attribute)
-        and ast.unparse(rhs.func)
-        in ("cutlass.Float16", "cutlass.BFloat16", "cutlass.Float32")
+        and ast.unparse(rhs.func) == new_dtype
     ):
-        # Rewrite the cast wrapper to use new_dtype.
-        # Parse "<new_dtype>(<args>)" template.
-        args_text = ", ".join(ast.unparse(a) for a in rhs.args)
-        new_call = ast.parse(f"{new_dtype}({args_text})").body[0]
-        assert isinstance(new_call, ast.Expr)
-        return new_call.value
-    # Otherwise wrap with new_dtype.
+        return rhs
     return ast.parse(f"{new_dtype}({ast.unparse(rhs)})").body[0].value  # type: ignore[union-attr]
 
 
-def _infer_input_dtype(rhs: ast.expr) -> str | None:
-    """Detect the dtype wrapper at the outermost level of ``rhs``.
+# The floating-point dtypes narrower than fp32 (the half and fp8 formats
+# ``CuteBackend.dtype_str`` names): a reduction in one of them folds in fp32,
+# which holds each of its values exactly.
+_NARROW_FLOAT_DTYPES = (
+    "cutlass.Float16",
+    "cutlass.BFloat16",
+    "cutlass.Float8E4M3FN",
+    "cutlass.Float8E5M2",
+    "cutlass.Float8E8M0FNU",
+)
+# The other dtypes a V-fold accumulates in: fp32, float64 and the integers,
+# whose identities ``_fold_identity`` writes (not ``cutlass.Boolean``, whose
+# constructor turns an infinity into True).
+_FOLD_DTYPE = re.compile(r"cutlass\.(?:Float(?:32|64)|(?:Int|Uint)\d+)")
 
-    Examples:
-        ``cutlass.Float32(x)`` → "cutlass.Float32"
-        ``cutlass.Float16(x) if cond else cutlass.Float16(-inf)`` → "cutlass.Float16"
-        ``cute.math.exp2(...)`` → None (no explicit wrapper)
+
+def _fold_dtype(
+    call: ast.Call,
+    input_name: str,
+    input_def: ast.expr,
+    input_dtypes: Mapping[str, str | None],
+) -> str | None:
+    """The dtype the V-fold of the reduce ``call`` converts each lane's value
+    to and reduces in, or None when nothing says which dtype the reduce
+    combines in.  (The accumulator has that dtype, or holds it in a carrier:
+    ``_fold_carrier``.)
+
+    A grouped helper names that dtype in its identity argument: the helper
+    types its shared-memory staging and its masked lanes with it, and the
+    emitters convert the input to it.  A direct ``cute.arch.warp_reduction_*``
+    has no such argument: its emitter records the reduction's dtype under the
+    name of the value it reduces (``CuteLaneState.reduce_input_dtypes``), and
+    without a record the dtype is known when that value's definition is a
+    conversion (``cutlass.Float32(x)``), as for an input this pass named
+    (``_name_explicit_fp32_reduce_inputs``).  The text of any other
+    definition (a load, a product, a call) does not show its dtype.
+
+    A reduction in a floating-point dtype narrower than fp32 (half precision,
+    fp8) accumulates in fp32, to which its values convert exactly: the
+    downstream uses convert to fp32 anyway, an fp16 max is no cheaper than an
+    fp32 max on a B200, and a sum keeps more of its addends.  No other dtype
+    is changed.
     """
-    if isinstance(rhs, ast.IfExp):
-        # Assume body and orelse share the same outer wrapper.
-        return _infer_input_dtype(rhs.body)
-    if isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Attribute):
-        func_text = ast.unparse(rhs.func)
-        # Only match a bare dtype constructor (``cutlass.<Dtype>``); a
-        # compound expression like ``cutlass.Uint16(v[i]).bitcast`` is NOT
-        # a dtype wrapper and must fall through to the fp32 default.
-        if re.fullmatch(r"cutlass\.(?:B?Float|U?Int)\d+", func_text):
-            # Promote fp16/bf16 accumulators to fp32 for better perf and
-            # accuracy: the downstream uses convert to fp32 anyway, and
-            # fp16 max is no cheaper than fp32 max on B200.  Sum benefits
-            # from fp32 to avoid losing precision over the V-fold.
-            if func_text in ("cutlass.Float16", "cutlass.BFloat16"):
-                return "cutlass.Float32"
-            return func_text
-    # Conservative default — sufficient for sum/max in fp32 accumulators.
-    return "cutlass.Float32"
+    if isinstance(call.func, ast.Name):
+        dtype = _dtype_constructor(call.args[2])
+    elif input_name in input_dtypes:
+        dtype = input_dtypes[input_name]
+    else:
+        dtype = _dtype_constructor(input_def)
+    if dtype in _NARROW_FLOAT_DTYPES:
+        return "cutlass.Float32"
+    if dtype is None or not _FOLD_DTYPE.fullmatch(dtype):
+        return None
+    return dtype
+
+
+def _dtype_constructor(node: ast.expr) -> str | None:
+    """``cutlass.<Dtype>`` when ``node`` is a conversion
+    ``cutlass.<Dtype>(x)`` (``_strip_dtype_wrap`` peels one), else None."""
+    if isinstance(node, ast.Call) and _strip_dtype_wrap(node) is not node:
+        return ast.unparse(node.func)
+    return None
+
+
+def _fold_identity(op: str, dtype: str) -> str:
+    """The literal the V-fold of a reduction in ``dtype`` starts from: an
+    integer's lowest or highest value for its maximum or minimum
+    (``extremum_identity``), else ``_REDUCE_IDENTITY``."""
+    if op != "warp_reduction_sum":
+        identity = extremum_identity(dtype, op == "warp_reduction_max")
+        if identity is not None:
+            return identity
+    return _REDUCE_IDENTITY[op]
+
+
+def _fold_carrier(op: str, dtype: str) -> str:
+    """The dtype the V-fold of a reduction in ``dtype`` holds its
+    accumulator in: ``dtype``, but a float that holds it for the maximum or
+    minimum of an integer of at most 32 bits (``extremum_carrier``).  A sum
+    keeps its dtype: an integer sum wraps, which no floating-point sum does."""
+    return dtype if op == "warp_reduction_sum" else extremum_carrier(dtype)
 
 
 def _replace_reduce_input(
     reduce_stmt: ast.stmt,
     call_node: ast.Call,
-    acc_name: str,
+    acc_input: str,
     acc_dtype: str | None = None,
 ) -> ast.stmt | None:
     """Return a copy of ``reduce_stmt`` with ``call_node``'s first arg replaced
-    by ``Name(acc_name)``.
+    by the expression ``acc_input``: the accumulator, or its conversion to
+    the reduce's dtype.
 
     For grouped-reduce helper calls, the identity element (args[2]) must
     match the input dtype (the helpers derive their smem dtype from it), so
-    when ``acc_dtype`` is given the identity's dtype wrapper is rewritten to
-    it (e.g. ``cutlass.BFloat16(float('-inf'))`` -> ``cutlass.Float32(...)``).
+    when ``acc_dtype`` is given the identity is converted to it (e.g.
+    ``cutlass.BFloat16(float('-inf'))`` ->
+    ``cutlass.Float32(cutlass.BFloat16(float('-inf')))``).
     """
     if not isinstance(reduce_stmt, ast.Assign):
         return None
@@ -677,11 +1030,11 @@ def _replace_reduce_input(
         def visit_Call(self, node: ast.Call) -> ast.AST:
             if node is call_node and not self.done:
                 self.done = True
-                new_args = [ast.Name(id=acc_name, ctx=ast.Load()), *node.args[1:]]
+                new_args = [ast.parse(acc_input, mode="eval").body, *node.args[1:]]
                 if (
                     acc_dtype is not None
                     and isinstance(node.func, ast.Name)
-                    and node.func.id in _GROUPED_REDUCE_FUNCS
+                    and node.func.id in LANE_FOLD_REDUCES
                     and len(new_args) >= 3
                 ):
                     new_args[2] = _rewrite_cast_wrapper(new_args[2], acc_dtype)
@@ -700,43 +1053,337 @@ def _replace_reduce_input(
     return new_stmt
 
 
+# The name of a device loop's tile end in generated code (``tile_end = ...
+# if ... else end_0``, the end of a partial last tile), from which the
+# element count of the tile, ``tile_r.end - tile_r.begin``, is computed ahead
+# of a V-loop.
+_TILE_EXTENT_ROOT = re.compile(r"tile_end(_\d+)?")
+
+
+def _is_mask(value: ast.expr | None) -> bool:
+    """Whether ``value`` is a comparison or a boolean combination of them,
+    under single-argument casts (``cutlass.Boolean(i < tile_end)``)."""
+    while isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords:
+        value = value.args[0]
+    return isinstance(value, (ast.Compare, ast.BoolOp)) or (
+        isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not)
+    )
+
+
+def _reads_tile_extent(reads: set[str], known: set[str]) -> bool:
+    """Whether ``reads`` names a tile's end or a value in ``known``."""
+    return bool(reads & known) or any(
+        _TILE_EXTENT_ROOT.fullmatch(name) for name in reads
+    )
+
+
+def _note_tile_extent(stmt: ast.stmt, known: set[str]) -> None:
+    """Add to ``known`` the names ``stmt`` computes from a tile's end
+    (``_TILE_EXTENT_ROOT``) or from a name in ``known``: a count and the
+    values derived from it, not a mask (a comparison), which selects
+    elements rather than weighs them."""
+    if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        return
+    if _is_mask(stmt.value):
+        return
+    if _reads_tile_extent(names_read(stmt), known):
+        known |= names_written(stmt)
+
+
+def _per_lane_reduce_escape(
+    vloop: ast.For, extent_names: frozenset[str] = frozenset()
+) -> str | None:
+    """Why a V-loop the hoist leaves in place computes the wrong values, or
+    None.
+
+    Left in a vector lane loop (``vec_lane_*``: the elements of one packet,
+    which the tile strategy walks), each cross-thread reduce combines one V
+    lane of every thread: its result is a partial of the reduction over the
+    loop's block.  (Other constexpr loops, a fixed recurrence's tokens say,
+    reduce once per iteration by design.)
+    A value computed from a partial and the lane's own elements
+    (``v - sum``) is per element; storing it, carrying it across the lanes
+    (``acc = acc + exp(v) + sum``) or keeping it past the loop keeps the
+    partial where the program has the whole reduction.  Partials folded into
+    a later reduce (Welford's centered squares) or into values the same in
+    every lane (a Welford chunk merge over each lane's own count, online
+    softmax's rescaled sums) are let through.  They combine as the hoisted
+    form would only where the fold merges the partials of any split of its
+    block, each lane's elements among them.  That is taken for granted, not
+    proven.  A fold that only adds up what a later reduce makes of a partial
+    (``acc = acc + sum(v - max)``) is let through too, and reads each lane's
+    partial as the block's.  So is a fold that merges only the splits it is
+    defined on: an online softmax step is NaN for a lane that holds nothing
+    but ``-inf`` (its ``exp(v - max)`` is ``exp(-inf - -inf)``) in a block
+    whose max is finite (KNOWN_GAPS.md, vector-lane-reduction-hoist).  (A
+    loop that only a statement of the lane keeps from hoisting is refused
+    for such a reduce by the walk, ``_hoist_in_body()``, on what
+    ``_try_hoist_one_vloop()`` reports, and so is a loop the walk does not
+    reach whose reduces would hoist, by ``_refuse_unchecked_vloops()``.)  A
+    partial combined with the tile's extent (the tile's end,
+    ``extent_names``: the values computed ahead of the loop from it, its
+    count first, and those the loop computes from it without a lane's values
+    or a partial) is read as the tile's reduction and refused: Inductor's
+    looped Welford divides each lane's sum by the tile's count,
+        v_26 = tmp36 / v_25       # v_25 = (tile_end - tile_offset_1) / B
+    and merges it with the tile's weight once per lane, so the mean is the
+    last lane's share of the sum over the whole count: at four V lanes of
+    1024 threads over a block of 4096, the mean of 3136 values of x + 1 came
+    out 0.2. (A chunk loop that also stores a value keeps its two reductions
+    in the V-loop where the store's tensor is not proven apart from the
+    loop's reads, KernelTensors.store_keeps_loads(); see
+    _try_hoist_one_vloop().)
+    """
+    if not (
+        isinstance(vloop.target, ast.Name) and vloop.target.id.startswith("vec_lane")
+    ):
+        return None
+    lane_values = {vloop.target.id}  # names that differ between the V lanes
+    partials: set[str] = set()  # reduce results and names computed from them
+    lane_partials: dict[str, bool] = {}  # lane-varying partial -> read since
+    carried: set[str] = set()  # names the body reads before writing
+    written: set[str] = set()
+    # The extent values in view: those computed ahead of the loop that it
+    # has not redefined, and those it computes from a tile's end itself.  A
+    # count is one value in every lane and reads no reduction: a statement
+    # that reduces or reads a lane's values or a partial computes none.
+    extents_in_loop = set(extent_names)
+    for stmt in vloop.body:
+        reads = names_read(stmt)
+        writes = names_written(stmt)
+        extents = {
+            name
+            for name in reads - partials
+            if name in extents_in_loop or _TILE_EXTENT_ROOT.fullmatch(name)
+        }
+        carried |= reads - written
+        written |= writes
+        for name in reads & lane_partials.keys():
+            lane_partials[name] = True
+        reduces = any(
+            isinstance(node, ast.Assign)
+            and _find_warp_reduce_in_expr(node.value) is not None
+            for node in ast.walk(stmt)
+        )
+        # Judged against the extents before the statement: a count updated
+        # from itself (``weight = weight * 2.0``, ``weight *= 2.0``) stays
+        # one; any other write takes the fact away.
+        noted: set[str] = set()
+        if (
+            isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and not reduces
+            and not reads & (partials | lane_values)
+            and not _is_mask(stmt.value)
+            and _reads_tile_extent(
+                reads | writes if isinstance(stmt, ast.AugAssign) else reads,
+                extents_in_loop,
+            )
+        ):
+            noted = writes
+        extents_in_loop -= writes
+        extents_in_loop |= noted
+        if not reduces and reads & partials and extents:
+            return (
+                "one V lane's partial is combined with the tile's extent "
+                f"({', '.join(sorted(extents))}), as if it were the tile's"
+            )
+        from_partial = reduces or bool(reads & partials)
+        if from_partial:
+            partials |= writes
+        if not reads & lane_values or (reduces and isinstance(stmt, ast.Assign)):
+            continue
+        lane_values |= writes
+        if not from_partial:
+            continue
+        if not isinstance(stmt, ast.Assign):
+            # A store, or a branch or loop around a reduce or a partial.
+            return "a statement other than an assignment reads one V lane's partial"
+        lane_partials.update(dict.fromkeys(writes, False))
+    for name, read in lane_partials.items():
+        if name in carried:
+            return f"{name} carries one V lane's partial into the next"
+        if not read:
+            return f"{name} keeps one V lane's partial past the loop"
+    return None
+
+
+def _keeps_own_block_site(
+    vloop: ast.For, own_block_sites: Mapping[str, set[tuple[str, str]]]
+) -> bool:
+    """Whether ``vloop`` holds a reduction over its own block: a call that is
+    one of the fold sites recorded for its lane variable, the same reduce
+    (``fold_site_identity``: its key and the value it reduces)."""
+    if not isinstance(vloop.target, ast.Name):
+        return False
+    sites = own_block_sites.get(
+        getattr(vloop, HELION_VEC_LANE_OF_ATTR, vloop.target.id), set()
+    )
+    return bool(sites) and any(
+        isinstance(node, ast.Call) and node.args and fold_site_identity(node) in sites
+        for node in ast.walk(vloop)
+    )
+
+
+# The fields holding statement lists (an ``except`` clause's and a ``case``'s
+# lists among them), the statements whose lists ``_hoist_in_body`` walks, and
+# those lists.
+_STATEMENT_LISTS = ("body", "handlers", "orelse", "finalbody", "cases")
+_WALKED_LISTS: dict[type[ast.stmt], tuple[str, ...]] = {
+    ast.For: ("body", "orelse"),
+    ast.If: ("body", "orelse"),
+    ast.With: ("body",),
+    ast.FunctionDef: ("body",),
+}
+
+
+def _refuse_unchecked_vloops(
+    body: Sequence[ast.AST],
+    unfoldable_vec_lanes: set[str],
+    own_block_sites: Mapping[str, set[tuple[str, str]]],
+    kept_reason: Callable[[ast.For, int], str | None],
+    extent_names: frozenset[str] = frozenset(),
+    walked: bool = True,
+) -> None:
+    """Refuse the V-loops of ``body`` that ``_hoist_in_body`` would leave in
+    place unchecked, wherever they stand:
+
+    - a V-loop of ``unfoldable_vec_lanes`` that keeps a reduction over its
+      own block (``_keeps_own_block_site``).  The hoist leaves such a loop
+      in place, which keeps its lanes, so the reduction combines one V lane
+      of every thread, a partial of the reduction the program has; whether
+      the loop reads the partial where the program has the whole reduction
+      is not analyzed.
+    - any other V-loop in a statement list the walk does not visit (under a
+      ``while``, a ``try`` or a ``match``), which the hoist neither rewrites
+      nor checks: refused where ``_per_lane_reduce_escape`` gives a reason,
+      with the extents the statements ahead of it compute
+      (``_note_tile_extent``), as the walk would have judged it.  The walk
+      would also have hoisted its reduces, or refused it where only a
+      statement of the lane kept them and one of them read a reduce's
+      result.  Here the loop stays as written with a statement or without,
+      each reduce once per lane, so it is refused wherever every reduce of
+      it would hoist and one reads a reduce's result (``kept_reason``, the
+      hoist of one loop tried without replacing it); a loop that a reduce
+      keeps from hoisting stays, as it does under the walk.
+
+    ``walked`` says whether ``body`` is a list the walk visits."""
+    known = set(extent_names)
+    for stmt in body:
+        if isinstance(stmt, ast.stmt):
+            _note_tile_extent(stmt, known)
+        if (
+            isinstance(stmt, ast.For)
+            and (match := constexpr_v_loop(stmt)) is not None
+            and isinstance(stmt.target, ast.Name)
+        ):
+            if stmt.target.id in unfoldable_vec_lanes:
+                if _keeps_own_block_site(stmt, own_block_sites):
+                    raise exc.BackendUnsupported(
+                        "cute",
+                        "reduction over a vector lane loop's own block left in "
+                        "the loop, which reduces another block as well and "
+                        "keeps its lanes",
+                    )
+            elif not walked:
+                reason = _per_lane_reduce_escape(stmt, frozenset(known))
+                if reason is None:
+                    reason = kept_reason(*match)
+                if reason is not None:
+                    raise exc.BackendUnsupported(
+                        "cute", f"reduction left in a vector lane loop: {reason}"
+                    )
+        visited = next(
+            (lists for kind, lists in _WALKED_LISTS.items() if isinstance(stmt, kind)),
+            (),
+        )
+        for field in _STATEMENT_LISTS:
+            children = getattr(stmt, field, None)
+            if isinstance(children, list):
+                _refuse_unchecked_vloops(
+                    children,
+                    unfoldable_vec_lanes,
+                    own_block_sites,
+                    kept_reason,
+                    frozenset(known),
+                    walked and field in visited,
+                )
+
+
 def _hoist_in_body(
     body: list[ast.stmt],
     acc_counter: list[int],
     running_sums: set[str],
     unfoldable_vec_lanes: set[str],
+    input_dtypes: Mapping[str, str | None],
+    extent_names: frozenset[str] = frozenset(),
+    tensors: KernelTensors | None = None,
+    rename_groups: Mapping[str, str] | None = None,
 ) -> list[ast.stmt]:
     """Walk ``body`` recursively; for each constexpr V-loop containing warp
     reductions, replace it with the V-fold + hoisted-reduce form.  A V-loop
     named in ``unfoldable_vec_lanes`` iterates another block than its
     reductions reduce (one output element per V lane) and is left alone.
+    ``extent_names`` are the names the statements around ``body`` compute
+    from a tile's extent ahead of it (``_note_tile_extent()``), and
+    ``rename_groups`` maps a name to the one the final rename gives it.
     """
 
-    def walk(stmts: list[ast.stmt]) -> list[ast.stmt]:
-        return _hoist_in_body(stmts, acc_counter, running_sums, unfoldable_vec_lanes)
+    def walk(stmts: list[ast.stmt], extents: frozenset[str]) -> list[ast.stmt]:
+        return _hoist_in_body(
+            stmts,
+            acc_counter,
+            running_sums,
+            unfoldable_vec_lanes,
+            input_dtypes,
+            extents,
+            tensors,
+            rename_groups,
+        )
 
     new_body: list[ast.stmt] = []
+    # The extent names in view: those of the enclosing lists, and those this
+    # list computes before the statement at hand.
+    known = set(extent_names)
     for stmt in body:
+        _note_tile_extent(stmt, known)
         if isinstance(stmt, ast.For):
-            stmt.body = walk(stmt.body)
-            stmt.orelse = walk(stmt.orelse)
-            match = _is_constexpr_v_loop(stmt)
+            before = frozenset(known)
+            stmt.body = walk(stmt.body, before)
+            stmt.orelse = walk(stmt.orelse, before)
+            match = constexpr_v_loop(stmt)
             if match is not None and not (
                 isinstance(stmt.target, ast.Name)
                 and stmt.target.id in unfoldable_vec_lanes
             ):
                 vloop, v = match
-                replacement = _try_hoist_one_vloop(vloop, v, acc_counter, running_sums)
+                kept_by: list[str] = []
+                replacement = _try_hoist_one_vloop(
+                    vloop,
+                    v,
+                    acc_counter,
+                    running_sums,
+                    input_dtypes,
+                    tensors,
+                    rename_groups,
+                    kept_by,
+                )
                 if replacement is not None:
                     new_body.extend(replacement)
                     continue
+                reason = _per_lane_reduce_escape(vloop, before) or next(
+                    iter(kept_by), None
+                )
+                if reason is not None:
+                    raise exc.BackendUnsupported(
+                        "cute", f"reduction left in a vector lane loop: {reason}"
+                    )
             new_body.append(stmt)
         elif isinstance(stmt, ast.If):
-            stmt.body = walk(stmt.body)
-            stmt.orelse = walk(stmt.orelse)
+            stmt.body = walk(stmt.body, frozenset(known))
+            stmt.orelse = walk(stmt.orelse, frozenset(known))
             new_body.append(stmt)
         elif isinstance(stmt, (ast.With, ast.FunctionDef)):
-            stmt.body = walk(stmt.body)
+            stmt.body = walk(stmt.body, frozenset(known))
             new_body.append(stmt)
         else:
             new_body.append(stmt)
@@ -749,6 +1396,9 @@ def hoist_warp_reduce_from_vloop(
     running_sum_accumulators: set[str] | None = None,
     rename_groups: dict[str, str] | None = None,
     unfoldable_vec_lanes: set[str] | None = None,
+    reduce_input_dtypes: Mapping[str, str | None] | None = None,
+    tensors: KernelTensors | None = None,
+    own_block_sites: Mapping[str, set[tuple[str, str]]] | None = None,
 ) -> list[ast.stmt]:
     """Apply the hoist pass to a list of kernel-body statements.
 
@@ -765,7 +1415,34 @@ def hoist_warp_reduce_from_vloop(
 
     ``unfoldable_vec_lanes`` names the V-loops that enclose a reduction over
     another block (recorded by the reduction lowering): their lanes are
-    distinct output elements, which a V-fold would combine.
+    distinct output elements, which a V-fold would combine.  Such a loop that
+    keeps a reduction over its own block (a call that is one of the fold
+    sites ``own_block_sites`` records for its lane variable,
+    ``CuteLaneState.lane_fold_site_identities``) is refused wherever it
+    stands, and so is a V-loop the walk does not reach (under a ``while``, a
+    ``try`` or a ``match``) where the check of a loop left in place gives a
+    reason, or where its reduces would hoist and one of them reads a
+    reduce's result (``_refuse_unchecked_vloops``).
+
+    ``reduce_input_dtypes`` maps the name of a value that a direct
+    ``cute.arch.warp_reduction_*`` reduces to the dtype the reduction
+    combines in (recorded by ``CuteBackend.reduction_expr``; None for a name
+    recorded with two dtypes).  A V-fold's accumulator takes that dtype, or
+    the one a grouped helper's identity argument names (``_fold_dtype``); a
+    reduce whose dtype nothing states keeps its loop.  The maximum or minimum
+    of an integer of at most 32 bits is held in a float that holds it and
+    converted back for the reduce (``_fold_carrier``).
+
+    ``tensors`` names the kernel's tensor arguments and the pairs proven not
+    to alias: a V-loop with two reductions and an element store folds when
+    the store's tensor is apart from every tensor the loop reads
+    (``KernelTensors.store_keeps_loads()``); without it such a loop stays.
+
+    ``rename_groups`` maps a name to the one the final rename gives it: a
+    loop-carried value is bound under one name and read under another until
+    then.  The collapse stage reads through it, and so does the refusal of a
+    vector lane loop that only a statement of the lane keeps from hoisting,
+    or that the walk does not reach (``_reduce_reads_a_partial``).
 
     After the per-V-loop hoist, a second walk collapses the remaining
     per-lane-iteration reduces: a static lane loop that runs ``REDUCE`` +
@@ -774,14 +1451,37 @@ def hoist_warp_reduce_from_vloop(
     ONCE after the loop.  For multi-warp grouped reductions this removes
     ``L-1`` two-barrier shared-memory reductions per sweep.
     """
-    new_body = _hoist_in_body(
-        body, [0], running_sum_accumulators or set(), unfoldable_vec_lanes or set()
-    )
-    import os
 
-    if os.environ.get("HELION_DISABLE_LANE_REDUCE_COLLAPSE") != "1":
-        new_body = _collapse_in_body(new_body, new_body, rename_groups or {})
-    return new_body
+    def kept_reason(vloop: ast.For, v: int) -> str | None:
+        # The hoist of a loop the walk does not reach, for its verdict
+        # alone: on a counter of its own, and nothing replaces the loop.
+        kept_by: list[str] = []
+        _try_hoist_one_vloop(
+            vloop,
+            v,
+            [0],
+            running_sum_accumulators or set(),
+            reduce_input_dtypes or {},
+            tensors,
+            rename_groups,
+            kept_by,
+            unwalked=True,
+        )
+        return next(iter(kept_by), None)
+
+    _refuse_unchecked_vloops(
+        body, unfoldable_vec_lanes or set(), own_block_sites or {}, kept_reason
+    )
+    new_body = _hoist_in_body(
+        body,
+        [0],
+        running_sum_accumulators or set(),
+        unfoldable_vec_lanes or set(),
+        reduce_input_dtypes or {},
+        tensors=tensors,
+        rename_groups=rename_groups,
+    )
+    return _collapse_in_body(new_body, new_body, rename_groups or {})
 
 
 # ---------------------------------------------------------------------------
@@ -792,21 +1492,7 @@ def hoist_warp_reduce_from_vloop(
 def _is_static_range_loop(node: ast.stmt) -> int | None:
     """If ``node`` is ``for X in range(<int>): ...`` (a static lane loop as
     emitted by ``_create_lane_loop``), return the trip count."""
-    if not isinstance(node, ast.For) or node.orelse:
-        return None
-    it = node.iter
-    if not (
-        isinstance(it, ast.Call)
-        and isinstance(it.func, ast.Name)
-        and it.func.id == "range"
-        and len(it.args) == 1
-        and isinstance(it.args[0], ast.Constant)
-        and isinstance(it.args[0].value, int)
-    ):
-        return None
-    if not isinstance(node.target, ast.Name):
-        return None
-    return it.args[0].value
+    return loop_extent(node, kinds=("range",), minimum=None)
 
 
 _COLLAPSE_UPDATE_OPS: dict[str, str] = {
@@ -900,7 +1586,7 @@ def _try_collapse_lane_reduce(
             ACC = <dtype>(<identity>)
             for V in cutlass.range_constexpr(V): ... ACC = combine(ACC, x)
             <reduce-arg scalars (loop-invariant)>
-            R = REDUCE(ACC, ...)
+            R = REDUCE(ACC, ...)    # or REDUCE(<dtype>(ACC), ...): a carrier
             <casts of R>
             COPY = CARRY            # optional
             CARRY = combine(COPY | CARRY, cast(R))
@@ -914,30 +1600,25 @@ def _try_collapse_lane_reduce(
     assert isinstance(loop.target, ast.Name)
     lane_var = loop.target.id
 
-    import os as _os
-
-    _dbg = _os.environ.get("HELION_DEBUG_COLLAPSE") == "1"
-    if _dbg:
-        import sys as _sys
-
-        print("=== collapse attempt ===", file=_sys.stderr)
-        for _i, _s in enumerate(body):
-            print(_i, ast.unparse(_s)[:100].replace("\n", " | "), file=_sys.stderr)
-
-    # Locate reduce statements at the top level of the loop body.
-    reduce_entries: list[tuple[int, str, str, ast.Call, str]] = []
+    # Locate reduce statements at the top level of the loop body.  A reduce
+    # reads its accumulator, or the accumulator converted to the reduce's
+    # dtype (an integer extremum held in a float, ``_fold_carrier``).
+    reduce_entries: list[tuple[int, str, str, ast.Call, str, str | None]] = []
     for i, stmt in enumerate(body):
         rhs = _assignment_rhs(stmt)
-        lhs = _assignment_lhs_name(stmt)
+        lhs = assigned_name(stmt)
         if rhs is None or lhs is None:
             continue
         found = _find_warp_reduce_in_expr(rhs)
         if found is None:
             continue
         op, input_expr, call_node = found
+        reduced = _dtype_constructor(input_expr)
+        if isinstance(input_expr, ast.Call) and reduced is not None:
+            input_expr = input_expr.args[0]
         if not isinstance(input_expr, ast.Name):
             return None
-        reduce_entries.append((i, lhs, op, call_node, input_expr.id))
+        reduce_entries.append((i, lhs, op, call_node, input_expr.id, reduced))
     if not reduce_entries:
         return None
 
@@ -954,7 +1635,7 @@ def _try_collapse_lane_reduce(
     prefix: list[ast.stmt] = []
     tail: list[ast.stmt] = []
 
-    for idx, result_name, op, call_node, acc_name in reduce_entries:
+    for idx, result_name, op, call_node, acc_name, reduced in reduce_entries:
         op_kind = _COLLAPSE_UPDATE_OPS.get(op)
         if op_kind is None:
             return None
@@ -972,18 +1653,36 @@ def _try_collapse_lane_reduce(
         if init_rhs is None:
             return None
         init_text = ast.unparse(_strip_dtype_wrap(init_rhs))
-        expected_identity = _REDUCE_IDENTITY[op]
+        init_dtype = _dtype_constructor(init_rhs)
+        if reduced is None:
+            # The identity of the accumulator's own dtype, as the V-fold
+            # wrote it.
+            expected_identity = (
+                _REDUCE_IDENTITY[op]
+                if init_dtype is None
+                else _fold_identity(op, init_dtype)
+            )
+        elif (
+            op != "warp_reduction_sum"
+            and init_dtype is not None
+            and is_extremum_carrier(init_dtype, reduced)
+        ):
+            # An extremum held in its carrier starts from the identity of the
+            # dtype it is reduced in.
+            expected_identity = _fold_identity(op, reduced)
+        else:
+            return None
         if init_text not in (expected_identity, f"({expected_identity})"):
             return None
         vloop_idx = None
         for j in range(init_idx + 1, idx):
             stmt = body[j]
-            if isinstance(stmt, ast.For) and _is_constexpr_v_loop(stmt) is not None:
+            if isinstance(stmt, ast.For) and constexpr_v_loop(stmt) is not None:
                 if acc_name in _names_written_recursive(stmt):
                     if vloop_idx is not None:
                         return None
                     vloop_idx = j
-            elif acc_name in _names_written(stmt) or acc_name in _names_read(stmt):
+            elif acc_name in _names_written(stmt) or acc_name in names_read(stmt):
                 return None
         if vloop_idx is None:
             return None
@@ -1007,7 +1706,7 @@ def _try_collapse_lane_reduce(
                 update_idx = j
                 carry_name, src_name = matched
                 break
-            lhs = _assignment_lhs_name(stmt)
+            lhs = assigned_name(stmt)
             rhs = _assignment_rhs(stmt)
             if (
                 lhs is not None
@@ -1083,7 +1782,7 @@ def _try_collapse_lane_reduce(
             # The whole closure moves out together, so reads of names other
             # closure members write are fine; only reads of names the loop
             # still writes (or of the lane var) make the move unsafe.
-            reads = _names_read(stmt)
+            reads = names_read(stmt)
             if lane_var in reads or reads & (loop_written - closure_written):
                 return None
             move_out.append(j)
@@ -1153,31 +1852,13 @@ def _static_trip_count(
     loop: ast.For, constexpr_values: dict[str, int] | None
 ) -> int | None:
     """Static trip count of a ``range(...)`` / ``cutlass.range_constexpr``
-    for-loop, or None when unknown."""
-    from .fuse_two_pass_loads import _range_bounds
-    from .fuse_two_pass_loads import _trip_count_for
+    for-loop, or None when unknown (``unroll_lane_loads._loop_trips``).
 
-    it = loop.iter
-    if (
-        isinstance(it, ast.Call)
-        and isinstance(it.func, ast.Attribute)
-        and it.func.attr == "range_constexpr"
-    ):
-        # Unrolled at trace time, but a call statement inside still
-        # references the SAME preamble-allocated mbarrier on every
-        # unrolled iteration — so for once-per-kernel placement purposes
-        # the trip count is the unroll factor, not 1.
-        if (
-            it.args
-            and isinstance(it.args[0], ast.Constant)
-            and isinstance(it.args[0].value, int)
-        ):
-            return it.args[0].value
-        return None
-    bounds = _range_bounds(it)
-    if bounds is None:
-        return None
-    return _trip_count_for(*bounds, constexpr_values or {})
+    A ``range_constexpr`` loop is unrolled at trace time, but a call
+    statement inside still references the SAME preamble-allocated mbarrier
+    on every unrolled iteration — so for once-per-kernel placement purposes
+    the trip count is the unroll factor, not 1."""
+    return _loop_trips(loop, constexpr_values)
 
 
 def validate_cluster_reduce_placement(
@@ -1188,23 +1869,30 @@ def validate_cluster_reduce_placement(
     mbarrier would deadlock on the second execution)."""
     from ... import exc
 
+    if not any(
+        isinstance(node, ast.Name) and node.id in CLUSTER_REDUCES
+        for stmt in body
+        for node in ast.walk(stmt)
+    ):
+        # No cluster reduce site: nothing the nested loop walk could reject.
+        return
+
     def walk(stmts: list[ast.stmt], multi_trip: bool) -> None:
         for stmt in stmts:
             inner_multi = multi_trip
             if isinstance(stmt, ast.For):
                 trips = _static_trip_count(stmt, constexpr_values)
                 inner_multi = multi_trip or trips is None or trips > 1
+            elif isinstance(stmt, ast.While):
+                # A device ``while`` repeats as often as its test says at
+                # run time.
+                inner_multi = True
             if inner_multi:
                 for sub in ast.walk(stmt):
                     if (
                         isinstance(sub, ast.Call)
                         and isinstance(sub.func, ast.Name)
-                        and sub.func.id
-                        in (
-                            "_cute_grouped_reduce_cluster",
-                            "_cute_grouped_reduce_cluster_online_pair",
-                            "_cute_grouped_reduce_cluster_warp_online_pair",
-                        )
+                        and sub.func.id in CLUSTER_REDUCES
                     ):
                         raise exc.BackendUnsupported(
                             "cute",

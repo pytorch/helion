@@ -20,7 +20,6 @@ from typing import cast
 import torch
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.virtualized import V
-from torch.fx.node import map_arg
 
 from ... import exc
 from ...language._tracing_ops import _mask_to
@@ -30,14 +29,15 @@ from ...language.tile_ops import tile_index
 from ...language.view_ops import subscript
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
-from ..aten_lowering import LoweringContext
 from ..compile_environment import CompileEnvironment
 from ..inductor_lowering import PointwiseLowering
+from ..inductor_lowering import lowering_input_nodes
+from .dtypes import cute_cast_text
+from .scalar_lowering import scalar_lowering_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from torch.fx.node import Argument
     from torch.fx.node import Node
 
     from ..generate_ast import GenerateAST
@@ -215,15 +215,7 @@ def _tensor(node: Node) -> torch.Tensor | None:
 
 def row_fragment_tensor_inputs(node: Node) -> list[Node]:
     """Tensor operands in ordinary lowering order, excluding scheduler edges."""
-    inputs: list[Node] = []
-
-    def visit(argument: Node) -> Node:
-        if _tensor(argument) is not None:
-            inputs.append(argument)
-        return argument
-
-    map_arg((node.args, {**node.kwargs, "_extra_deps": None}), visit)
-    return inputs
+    return [value for value in lowering_input_nodes(node) if _tensor(value) is not None]
 
 
 def row_fragment_logical_extent(size: int | torch.SymInt) -> int | None:
@@ -461,10 +453,8 @@ class RowFragmentEmitter:
             inputs = row_fragment_tensor_inputs(node)
             if len(inputs) != len(input_values):
                 raise self._unsupported(node, "unexpected scalar operand")
-            context = LoweringContext.__new__(LoweringContext)
-            context.cg = self.cg
             input_by_node = dict(zip(inputs, input_values, strict=True))
-            context.env = cast("dict[Node, Argument]", input_by_node)
+            context = scalar_lowering_context(self.cg, input_by_node)
             lowering = node.meta.get("lowering")
             if lowering is None:
                 from ..inductor_lowering import FakeGraphLowering
@@ -474,7 +464,7 @@ class RowFragmentEmitter:
                 with V.set_graph_handler(graph_lowering):
                     prepare_node_lowering(graph_lowering, node)
                 lowering = node.meta.get("lowering")
-                # Preparation may remove duplicate/unused tensor operands.
+                # Preparation names only unique, used tensor operands.
                 input_values = [
                     input_by_node[argument]
                     for argument in row_fragment_tensor_inputs(node)
@@ -504,6 +494,15 @@ class RowFragmentEmitter:
                     raise self._unsupported(node, "ordinary lowering is not pointwise")
             if not isinstance(result, ast.AST):
                 raise self._unsupported(node, "pointwise result is not scalar")
+        if node.target in _CAST_TARGETS:
+            # A conversion that depends on what it converts (a float to
+            # uint64, an int8 or int16 to uint32: ``dtypes.cute_cast_text``).
+            source = _tensor(row_fragment_tensor_inputs(node)[0])
+            type_name = backend.dtype_str(output.dtype)
+            if source is not None:
+                text = cute_cast_text("{value}", type_name, source.dtype)
+                if text != cute_cast_text("{value}", type_name):
+                    return expr_from_string(text, value=result)
         return backend.cast_ast(result, output.dtype)
 
     def _emit_pointwise(self, node: Node) -> RowFragment:
@@ -652,8 +651,18 @@ class RowFragmentEmitter:
             accumulation_dtype = torch.float32
         dtype = backend.dtype_str(accumulation_dtype)
         output_dtype = backend.dtype_str(output.dtype)
+        # The reduction converts the source's elements itself: by their dtype,
+        # as ``.to`` does (a signed element that is narrower than an unsigned
+        # result is not zero-extended).  A source of the result's dtype keeps
+        # the direct text.
+        converts = reduction == "sum" and source.dtype != output.dtype
         if source.replicated:
-            self._add(f"{result.name}[0] = {output_dtype}({source.name}[0])")
+            element = f"{source.name}[0]"
+            if converts:
+                element = cute_cast_text(element, output_dtype, source.dtype)
+            else:
+                element = f"{output_dtype}({element})"
+            self._add(f"{result.name}[0] = {element}")
             return result
         fallback_guard = None
         if reduction == "max" and source.order is not None:
@@ -702,19 +711,20 @@ class RowFragmentEmitter:
                 return f"({left} if {condition} else {right})"
 
             input_value = f"{source.name}[{register}]"
-            if (
-                reduction == "sum"
-                and source.dtype != output.dtype
-                and accumulation_dtype != output.dtype
-            ):
+            if converts and accumulation_dtype != output.dtype:
                 # Explicit reduced-precision sums convert each input before
                 # widening it for accumulation, not just the final result.
-                input_value = f"{output_dtype}({input_value})"
+                input_value = cute_cast_text(input_value, output_dtype, source.dtype)
+                input_value = f"{dtype}({input_value})"
+            elif converts:
+                input_value = cute_cast_text(input_value, dtype, source.dtype)
+            else:
+                input_value = f"{dtype}({input_value})"
             self._add(
                 f"{accumulator} = {dtype}({identity})\n"
                 f"for {register} in cutlass.range_constexpr({source.num_registers}):\n"
                 f"    if ({self.valid_row}) and ({source.layout.column(register)} < {source.extent}):\n"
-                f"        {value} = {dtype}({input_value})\n"
+                f"        {value} = {input_value}\n"
                 f"        {accumulator} = {combine(accumulator, value)}"
             )
             for stage in range(source.layout.lanes.bit_length() - 1):

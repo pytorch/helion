@@ -90,6 +90,29 @@ def capture_cuda_graph(
     return graph, output
 
 
+def captured_replay(call: Callable[[], object]) -> Callable[[], None]:
+    """``call`` captured in a CUDA graph (``capture_cuda_graph``), as a closure that replays the graph, for
+    ``run_sweep(pre_captured_cudagraph=True)``.  A graph keeps raw device addresses, not references: the closure
+    holds ``call``, and with it the tensors it reads, and the captured output, so that none of their memory is
+    reused (by the timer's L2-clearing buffer, for one) while the replays are timed."""
+    graph, output = capture_cuda_graph(call)
+
+    def replay(retained: tuple[object, ...] = (call, output)) -> None:
+        graph.replay()
+
+    return replay
+
+
+def balanced_order(sample: int, count: int) -> tuple[int, ...]:
+    """The order of ``count`` implementations in timing round ``sample``: every
+    rotation, then the rotations reversed, so no implementation always sees the
+    hottest GPU clocks."""
+    indices = tuple(range(count))
+    rotation = sample % count
+    order = indices[rotation:] + indices[:rotation]
+    return order[::-1] if (sample // count) % 2 else order
+
+
 def bench_pre_captured_cudagraphs(
     calls: Sequence[Callable[[], object]],
     rep: int = 100,
@@ -108,8 +131,7 @@ def bench_pre_captured_cudagraphs(
     graph, which incorrectly includes host-side graph wrapper work as idle time
     in the CUDA-event interval. The clear keeps the GPU busy while the next
     replay is submitted, so the events measure device execution consistently.
-    Calls rotate through every position, then reverse the rotations, so no
-    implementation always sees the hottest GPU clocks.
+    Calls take turns in ``balanced_order``.
     """
     import triton
 
@@ -128,14 +150,8 @@ def bench_pre_captured_cudagraphs(
     cycle = 2 * len(calls)
     repetitions = rep
 
-    def call_order(sample: int) -> tuple[int, ...]:
-        indices = tuple(range(len(calls)))
-        rotation = sample % len(indices)
-        order = indices[rotation:] + indices[:rotation]
-        return order[::-1] if (sample // len(indices)) % 2 else order
-
     for sample in range(cycle):
-        for index in call_order(sample):
+        for index in balanced_order(sample, len(calls)):
             reset = resets[index]
             if reset is not None:
                 reset()
@@ -151,7 +167,7 @@ def bench_pre_captured_cudagraphs(
         for _ in calls
     ]
     for sample in range(repetitions):
-        for index in call_order(sample):
+        for index in balanced_order(sample, len(calls)):
             reset = resets[index]
             if reset is not None:
                 reset()
@@ -253,6 +269,59 @@ def _bench(
     )
 
 
+def backward_call(
+    forward: Callable[..., torch.Tensor],
+    leaves: Sequence[torch.Tensor],
+    grad_out: torch.Tensor,
+) -> Callable[[], None]:
+    """The backward call that TritonBench times in its ``-bwd`` mode for
+    ``forward(*leaves)``: the function that ``BenchmarkOperator.get_bwd_fn``
+    builds.  The call sets the gradient of every leaf to None and then runs
+    ``backward`` on the output, which keeps its graph, so the clearing is in
+    the timed call and no gradient accumulates over the repetitions.  (The
+    benchmark's layer norm operator also names ``x`` to ``do_bench``, which
+    then drops that one gradient before it starts its clock.)"""
+    output = forward(*leaves)
+
+    def call() -> None:
+        for leaf in leaves:
+            if leaf.grad is not None:
+                leaf.grad = None
+        output.backward(grad_out, retain_graph=True)
+
+    return call
+
+
+def _median_of_rounds(
+    rows: Sequence[
+        tuple[
+            Callable[[], object],
+            list[tuple[str, Callable[[], object]]],
+            str,
+        ]
+    ],
+    use_cudagraph: bool,
+    warmup: int,
+    rep: int,
+    rounds: int,
+) -> list[list[float]]:
+    """Per row of ``run_sweep`` the median reading (ms) of the Helion call and
+    of each baseline call over ``rounds`` passes through the rows."""
+    calls = [
+        [helion_call, *(call for _name, call in baseline_calls)]
+        for helion_call, baseline_calls, _cells in rows
+    ]
+    for row in calls:
+        for call in row:
+            call()  # warmup / compile
+    readings: list[list[list[float]]] = [[[] for _ in row] for row in calls]
+    for sample in range(rounds):
+        for row, timed in zip(calls, readings, strict=True):
+            for index in balanced_order(sample, len(row)):
+                timed[index].append(_bench(row[index], use_cudagraph, warmup, rep))
+    return [[statistics.median(samples) for samples in timed] for timed in readings]
+
+
 def run_sweep(
     shapes: Iterable[ShapeT],
     make_calls: Callable[
@@ -271,6 +340,7 @@ def run_sweep(
     shape_header: str,
     warmup: int = 25,
     rep: int = 100,
+    rounds: int = 1,
     thermal_warmup_ms: int = 0,
     verbose: bool = True,
 ) -> dict:
@@ -281,6 +351,15 @@ def run_sweep(
     and ``shape_cells`` is the preformatted leading column(s) for the table row.
     The metrics dict is always returned; the per-shape table is printed only when
     ``verbose``.
+
+    ``rounds`` above one is for calls whose time is the host's (a few kernels
+    behind Python and the autograd engine, without CUDA graphs).  Such a call
+    reads up to twice its time for seconds at a stretch, with the placement of
+    its threads, so one reading of it says little.  Every call of every shape is
+    then built and run once first (the inputs of all shapes are alive
+    together), the shapes are timed in ``rounds`` passes with the
+    implementations in a balanced order, and each call reports the median of
+    its readings.
     """
     if use_cudagraph and pre_captured_cudagraph:
         raise ValueError(
@@ -288,6 +367,10 @@ def run_sweep(
         )
     if make_resets is not None and not pre_captured_cudagraph:
         raise ValueError("make_resets requires pre_captured_cudagraph=True")
+    if rounds < 1 or (rounds > 1 and pre_captured_cudagraph):
+        raise ValueError(
+            "rounds is a positive count of passes, without pre_captured_cudagraph"
+        )
 
     def _p(*args: object) -> None:
         if verbose:
@@ -300,8 +383,17 @@ def run_sweep(
     helion_wins = 0
     best_speedup = 0.0
     header_printed = False
-    for shape in shapes:
-        helion_call, baseline_calls, shape_cells = make_calls(shape)
+    # With rounds: the calls of every shape, and their median readings.
+    rows = None
+    medians: list[list[float]] = []
+    if rounds > 1:
+        shapes = list(shapes)
+        rows = [make_calls(shape) for shape in shapes]
+        medians = _median_of_rounds(rows, use_cudagraph, warmup, rep, rounds)
+    for row, shape in enumerate(shapes):
+        helion_call, baseline_calls, shape_cells = (
+            make_calls(shape) if rows is None else rows[row]
+        )
         names = [n for n, _ in baseline_calls]
         if not header_printed:
             for n in names:
@@ -329,6 +421,9 @@ def run_sweep(
                     resets=resets,
                 )
             ms_helion, *baseline_timings = timings
+            base_ms = dict(zip(names, baseline_timings, strict=True))
+        elif rows is not None:
+            ms_helion, *baseline_timings = medians[row]
             base_ms = dict(zip(names, baseline_timings, strict=True))
         else:
             helion_call()  # warmup / compile

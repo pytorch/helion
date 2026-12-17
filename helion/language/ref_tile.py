@@ -211,10 +211,20 @@ class RefTile(TileInterface, torch.Tensor):
 
     @property
     def index(self) -> torch.Tensor:  # pyrefly: ignore [bad-override]
-        """Return tensor of indices for .index attribute access in ref mode."""
+        """Return tensor of indices for .index attribute access in ref mode:
+        Int32, or Int64 where a coordinate does not fit Int32 (a tile shifted
+        past 2**31), as compiled code widens such a grid's coordinates, and
+        where the kernel's index dtype is Int64."""
         from .._compiler.compile_environment import CompileEnvironment
 
         env = CompileEnvironment.current()
-        return torch.arange(
-            self._slice.start, self._slice.stop, dtype=torch.int32, device=env.device
-        )
+        start, stop = self._slice.start, self._slice.stop
+        int32 = torch.iinfo(torch.int32)
+        if stop <= start or (int32.min <= start and stop - 1 <= int32.max):
+            # The kernel's index dtype, as in compiled code, when it is int64.
+            # Any other one is int32 here: PyTorch indexes with int32 and int64
+            # tensors only, and the reference implementations index with this one.
+            dtype = torch.int64 if env.index_dtype == torch.int64 else torch.int32
+            return torch.arange(start, stop, dtype=dtype, device=env.device)
+        # Counted from the start: the stop itself may not fit Int64 (2**63).
+        return start + torch.arange(stop - start, dtype=torch.int64, device=env.device)

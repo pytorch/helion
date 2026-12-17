@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_xpu:
+        description: 'Run benchmark on XPU (Intel BMG)'
+        required: false
+        type: boolean
+        default: false
       run_tpu:
         description: 'Run benchmark on TPU v7'
         required: false
@@ -101,8 +106,15 @@ jobs:
     with:
       runner: mt-l-x86iamx-22-225-h100
       python-version: "3.12"
-      image: nvidia/cuda:13.1.0-devel-ubuntu24.04
-      runtime-version: cu130
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+      runtime-version: cu132
+      # torch 2.13's Triton 3.7.1 races pipelined sm90 wgmmas whose LHS sits
+      # in registers (triton-lang/triton#9433) and puts the stages of
+      # sub-128-byte TMA loads at misaligned shared-memory addresses: H100
+      # mamba2_chunk_state returned wrong results, and H100/B200 autotuning
+      # lost configs to "misaligned address". Triton 3.9 (torch 2.15, whose
+      # only CUDA 13 wheels are cu132) fixes both.
+      torch-version: "2.15.*"
       container-options: --gpus all
       alias: h100
       kernels: ${{ matrix.kernels }}
@@ -128,8 +140,10 @@ jobs:
     with:
       runner: linux.dgx.b200
       python-version: "3.12"
-      image: nvidia/cuda:13.1.0-devel-ubuntu24.04
-      runtime-version: cu130
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+      runtime-version: cu132
+      # Triton 3.9 for the sub-128-byte TMA misalignment; see run-h100.
+      torch-version: "2.15.*"
       container-options: --gpus all
       alias: b200
       kernels: ${{ matrix.kernels }}
@@ -183,12 +197,49 @@ jobs:
     with:
       runner: linux.rocm.gpu.ecosystem.mi350.1
       python-version: "3.12"
-      image: rocm/dev-ubuntu-24.04:7.2.4-complete
-      runtime-version: rocm7.2
+      image: rocm/dev-ubuntu-24.04:10.0.0-full
+      runtime-version: rocm10.0
+      # ROCm 7.2's HIP never resets a stream whose capture was invalidated
+      # (fixed by ROCm/rocm-systems#6509, shipped from ROCm 7.14), so one
+      # failed CUDA-graph capture fails every later capture of the process.
+      # ROCm 10.0 matches the 10.x line of the MI350X test job; its first
+      # torch is 2.15.
+      torch-version: "2.15.*"
       # Benchmark workloads can retain many ROCm modules; Welford 8192 has
       # exhausted the container's default limit with 1002 open HSACO files.
       container-options: --device=/dev/kfd --device=/dev/dri --ulimit nofile=65536:65536
       alias: mi350x
+      rocm-gpu: ${{ strategy.job-index }}
+      kernels: ${{ matrix.kernels }}
+      env-vars: ${{ github.event.inputs.env_vars }}
+      custom-args: ${{ github.event.inputs.custom_args }}
+
+  gen-matrix-xpu:
+    uses: ./.github/workflows/compute-benchmark-matrix.yml
+    if: ${{ github.event.inputs.run_xpu == 'true' }}
+    with:
+      max-runners: 1
+      kernels: ${{ github.event.inputs.kernels }}
+
+  run-xpu-b70:
+    needs: gen-matrix-xpu
+    uses: ./.github/workflows/benchmark.yml
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.gen-matrix-xpu.outputs.matrix) }}
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      runner: linux.client.xpu
+      python-version: "3.12"
+      image: intel/omix:0.4.1-devel-ubuntu26.04
+      runtime-version: xpu
+      torch-version: "2.15.*"
+      # -e ZE_AFFINITY_MASK (no value) inherits the runner host's device
+      # affinity so the container targets the GPU the host assigned it.
+      container-options: --device=/dev/dri --group-add video --ipc=host -e ZE_AFFINITY_MASK
+      alias: bmg
       kernels: ${{ matrix.kernels }}
       env-vars: ${{ github.event.inputs.env_vars }}
       custom-args: ${{ github.event.inputs.custom_args }}
@@ -271,7 +322,7 @@ jobs:
 
   trigger-docs-deploy:
     if: always()
-    needs: [run-b200, run-b200-cute, run-h100, run-mi350x, run-tpu, run-b200-linattn, run-h100-linattn, run-tpu-bridge]
+    needs: [run-b200, run-b200-cute, run-h100, run-mi350x, run-xpu-b70, run-tpu, run-b200-linattn, run-h100-linattn, run-tpu-bridge]
     runs-on: ubuntu-latest
     permissions:
       actions: write

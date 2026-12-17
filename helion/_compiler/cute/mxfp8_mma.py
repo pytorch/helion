@@ -4,25 +4,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import starmap
-import math
 from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
 
-from ...language import _tracing_ops
-from ...language import creation_ops
 from ...language import memory_ops
 from ...language.matmul_ops import dot_scaled
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..host_function import HostFunction
-from ..indexing_strategy import subscript_tile_info
+from ..mxfp8 import match_packed_scale
+from .block_scaled_config import mxfp8_epilogue_parameters
+from .block_scaled_config import mxfp8_epilogue_supported
+from .block_scaled_config import mxfp8_shared_memory_bytes
+from .block_scaled_match import covers_output
+from .block_scaled_match import full_k_dot
+from .block_scaled_match import full_k_scale
+from .block_scaled_match import k_contiguous_rows
+from .block_scaled_match import mn_major_scale_words
+from .block_scaled_match import rounding
+from .block_scaled_match import store_only_root_axes
+from .block_scaled_match import store_target
 from .block_scaled_mma import BlockScaledMmaPlan
 from .block_scaled_mma import PreparedOperand
 from .block_scaled_mma import _metadata_resolver
 from .block_scaled_mma import _nonoverlapping_output
 from .block_scaled_provenance import PackedOperand
+from .mxfp8_prepare import scale_byte_offset
 from .promote_output_axis import _fresh_tensors
 
 if TYPE_CHECKING:
@@ -46,60 +55,24 @@ class Mxfp8Match:
     m: int
     n: int
     k: int
+    partition_key: str | None = None
 
 
-def _host_tensor(node: object) -> torch.Tensor | None:
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.target is not _tracing_ops._host_tensor
-    ):
-        return None
-    value = node.meta.get("val")
-    return value if isinstance(value, torch.Tensor) and value.ndim == 2 else None
-
-
-def _tile_load(node: object) -> tuple[torch.Tensor, list[object]] | None:
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.target is not memory_ops.load
-        or len(node.args) != 4
-        or node.args[2:] != (None, None)
-        or node.kwargs
-        or not isinstance(node.args[1], (list, tuple))
-        or len(node.args[1]) != 2
-    ):
-        return None
-    tensor = _host_tensor(node.args[0])
-    return (tensor, list(node.args[1])) if tensor is not None else None
-
-
-def _scale(node: object, row: object) -> torch.Tensor | None:
-    host = _host_tensor(node)
-    if host is not None:
-        return host
-    loaded = _tile_load(node)
-    if loaded is None or loaded[1] != [row, slice(None)]:
-        return None
-    return loaded[0]
-
-
-def _unmask_zero_operand(node: object) -> object:
-    """Native padding reproduces a full contraction's zero-filled tile lanes."""
-    while (
-        isinstance(node, torch.fx.Node)
-        and node.target is _tracing_ops._mask_to
-        and len(node.args) == 2
-        and not node.kwargs
-        and isinstance(node.args[1], (int, float))
-        and node.args[1] == 0
-        and math.copysign(1, node.args[1]) > 0
-    ):
-        node = node.args[0]
-    return node
+def _scale(node: object, row: object, groups: int) -> torch.Tensor | None:
+    scale = full_k_scale(node, row, (torch.uint8, torch.float8_e8m0fnu))
+    if scale is not None:
+        return scale
+    packed = match_packed_scale(node, row, groups)
+    return packed.tensor if packed is not None else None
 
 
 def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None:
     """Accept plain full-K loads, a zero FP32 carry, and a rounding-only store."""
+    from .registered_mxfp8 import match_registered_mxfp8
+
+    registered = match_registered_mxfp8(graphs, ir)
+    if registered is not None:
+        return registered
     env = CompileEnvironment.current()
     if len(ir.root_ids) != 1 or len(ir.phases) != 1:
         return None
@@ -109,95 +82,47 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
     if len(dots) != 1 or len(stores) != 1:
         return None
     dot, store = dots[0], stores[0]
-    if (
-        len(dot.args) != 8
-        or dot.args[2] != "e4m3"
-        or dot.args[5] != "e4m3"
-        or dot.args[7] not in (None, torch.float32)
-        or dot.kwargs
-        or dot.meta["val"].dtype != torch.float32
-    ):
+    operands = full_k_dot(dot, "e4m3")
+    if operands is None:
         return None
-    lhs = _tile_load(_unmask_zero_operand(dot.args[0]))
-    rhs_node = _unmask_zero_operand(dot.args[3])
-    permuted = (
-        isinstance(rhs_node, torch.fx.Node)
-        and rhs_node.target is torch.ops.aten.permute.default
-        and len(rhs_node.args) == 2
-        and rhs_node.args[1] == [1, 0]
-        and not rhs_node.kwargs
-    )
-    if permuted:
-        rhs_node = cast("torch.fx.Node", rhs_node).args[0]
-    rhs = _tile_load(_unmask_zero_operand(rhs_node))
-    if lhs is None or rhs is None or lhs[1][1] != slice(None):
-        return None
+    lhs, rhs, permuted = operands
     rhs_row = rhs[1][0] if permuted else rhs[1][1]
-    if (rhs[1][1] if permuted else rhs[1][0]) != slice(None):
+    extent = env.keyed_hint(lhs[0].shape[1])
+    if extent is None:
         return None
-    sa, sb = _scale(dot.args[1], lhs[1][0]), _scale(dot.args[4], rhs_row)
-    output = _host_tensor(store.args[0])
+    groups = extent // 32
+    sa, sb = (
+        _scale(dot.args[1], lhs[1][0], groups),
+        _scale(dot.args[4], rhs_row, groups),
+    )
+    output = store_target(store, (lhs[1][0], rhs_row))
     if (
         sa is None
         or sb is None
         or output is None
-        or len(store.args) != 4
-        or store.args[3] is not None
-        or store.kwargs
-        or list(store.args[1]) != [lhs[1][0], rhs_row]
         or lhs[0].dtype != torch.float8_e4m3fn
         or rhs[0].dtype != torch.float8_e4m3fn
-        or sa.dtype not in (torch.uint8, torch.float8_e8m0fnu)
-        or sb.dtype not in (torch.uint8, torch.float8_e8m0fnu)
-    ):
-        return None
-    acc = dot.args[6]
-    if acc is not None and (
-        not isinstance(acc, torch.fx.Node)
-        or acc.target is not creation_ops.full
-        or not isinstance(acc.args[1], (int, float))
-        or acc.args[1] != 0
-        or math.copysign(1, acc.args[1]) < 0
-        or acc.meta["val"].dtype != torch.float32
+        or sa.dtype not in (torch.uint8, torch.float8_e8m0fnu, torch.int32)
+        or sb.dtype not in (torch.uint8, torch.float8_e8m0fnu, torch.int32)
     ):
         return None
     value = store.args[2]
     round_dtypes = []
-    while (
-        isinstance(value, torch.fx.Node)
-        and value.target is torch.ops.prims.convert_element_type.default
-        and len(value.args) == 2
-        and not value.kwargs
-        and value.args[1] in (torch.float16, torch.bfloat16, torch.float32)
+    while (found := rounding(value)) is not None and found[1] in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
     ):
-        round_dtypes.append(cast("torch.dtype", value.args[1]))
-        value = value.args[0]
+        value, dtype = found
+        round_dtypes.append(dtype)
     if value is not dot or output.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
     ):
         return None
-    allowed = {store}
-    pending = [store]
-    while pending:
-        for node in pending.pop().all_input_nodes:
-            if node not in allowed:
-                allowed.add(node)
-                pending.append(node)
-    if any(node.op != "output" and node not in allowed for node in root.graph.nodes):
-        return None
-    axes = []
-    for row in (lhs[1][0], rhs_row):
-        tile = subscript_tile_info(env, row)
-        if (
-            tile is None
-            or not env.known_equal(tile.offset, 0)
-            or tile.block_size is not None
-        ):
-            return None
-        axes.append(env.canonical_block_id(tile.block_id))
-    if tuple(ir.grid_block_ids[0]) != tuple(axes):
+    axes = store_only_root_axes(root, store, (lhs[1][0], rhs_row), ir)
+    if axes is None:
         return None
     resolve = _metadata_resolver(env)
     m, k = [resolve(s) for s in lhs[0].shape]
@@ -207,22 +132,21 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
         return None
     if any(x <= 0 or x >= 1 << 31 for x in (m, n, k)) or rk != k or k % 32:
         return None
-    if tuple(resolve(x) for x in output.shape) != (m, n):
-        return None
-    if any(
-        resolve(env.block_sizes[axis].numel) != extent
-        for axis, extent in zip(axes, (m, n), strict=True)
-    ):
+    if not covers_output(output, axes, (m, n), resolve):
         return None
     for tensor, rows in ((sa, m), (sb, n)):
-        if tuple(resolve(x) for x in tensor.shape) != (rows, k // 32):
+        columns = (k + 127) // 128 if tensor.dtype == torch.int32 else k // 32
+        if tuple(resolve(x) for x in tensor.shape) != (rows, columns):
             return None
         if any(value is None or value < 0 for value in map(resolve, tensor.stride())):
             return None
+        if tensor.dtype == torch.int32 and not mn_major_scale_words(
+            tuple(resolve(x) for x in tensor.stride()), rows
+        ):
+            return None
     for tensor, transposed in ((lhs[0], False), (rhs[0], not permuted)):
         strides = tuple(resolve(x) for x in tensor.stride())
-        row_stride, k_stride = strides[::-1] if transposed else strides
-        if k_stride != 1 or row_stride is None or row_stride < k or row_stride % 16:
+        if not k_contiguous_rows(strides[::-1] if transposed else strides, k):
             return None
     if not _nonoverlapping_output(output, resolve):
         return None
@@ -242,6 +166,49 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
     )
 
 
+def _sf_tma_eligible(match: Mxfp8Match) -> bool:
+    """Tensor-map legality for the canonical packed scale operands.
+
+    Unit row coordinates are restored independently of descriptor bounds.
+    The packed word axis remains non-unit; runtime staging preserves strides
+    while aligning replacement allocations.
+    """
+    if match.scale_a.dtype != torch.int32 or match.scale_b.dtype != torch.int32:
+        return False
+    if (match.k + 127) // 128 <= 1:
+        return False
+    resolve = _metadata_resolver(CompileEnvironment.current())
+    for scale in (match.scale_a, match.scale_b):
+        row_stride, column_stride = tuple(resolve(value) for value in scale.stride())
+        if (
+            row_stride != 1
+            or column_stride is None
+            or not 0 < column_stride * 4 < 1 << 40
+            or column_stride % 4
+        ):
+            return False
+    return True
+
+
+def _tma_output_eligible(match: Mxfp8Match) -> bool:
+    """Prove the two coordinate axes and the BF16 row-major tensor map."""
+    output = match.output
+    if output.ndim != 2:
+        return False
+    resolve = _metadata_resolver(CompileEnvironment.current())
+    row_stride, column_stride = map(resolve, output.stride())
+    return (
+        output.dtype == torch.bfloat16
+        and match.scale_a.dtype == match.scale_b.dtype == torch.int32
+        and match.m > 1
+        and match.n > 1
+        and column_stride == 1
+        and row_stride is not None
+        and row_stride >= match.n
+        and row_stride % 8 == 0
+    )
+
+
 def expose_mxfp8(device_ir: DeviceIR) -> bool:
     match = _match_mxfp8(device_ir.graphs, device_ir)
     if match is None:
@@ -249,6 +216,24 @@ def expose_mxfp8(device_ir: DeviceIR) -> bool:
     spec = CompileEnvironment.current().config_spec
     spec.cute_scaled_mma_available = True
     spec.cute_mxfp8_mma_available = True
+    spec.cute_mxfp8_partition_key = match.partition_key
+    spec.cute_mxfp8_fused_scales_available = (
+        match.scale_a.dtype == match.scale_b.dtype == torch.int32
+    )
+    spec.cute_mxfp8_sf_tma_available = _sf_tma_eligible(match)
+    spec.cute_mxfp8_problem_shape = (match.m, match.n, match.k)
+    spec.cute_mxfp8_output_element_size = match.output.element_size()
+    spec.cute_mxfp8_tma_output_available = _tma_output_eligible(match)
+    # Function-local: ``mxfp8_sm120`` imports this module.
+    from .mxfp8_sm120 import generic_lowering_refuses
+    from .mxfp8_sm120 import sm120_mxfp8_operands
+
+    spec.cute_sm120_block_scaled_available = (
+        sm120_mxfp8_operands(match, bound=False) is not None
+    )
+    spec.cute_sm120_block_scaled_native_only = (
+        spec.cute_sm120_block_scaled_available and generic_lowering_refuses(match)
+    )
     return True
 
 
@@ -265,22 +250,60 @@ def plan_mxfp8(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None:
     ):
         return None
     match = _match_mxfp8(graphs, host.device_ir)
-    if (
-        match is None
-        or "input_tensor_metadata" not in env.compiler_fact_specialization_facts
+    if match is None or not env.exact_input_metadata_holds():
+        return None
+    if match.partition_key is not None and (
+        type(df.config.get(match.partition_key)) is not int
+        or df.config.get(match.partition_key) != 1
     ):
         return None
     refs = (match.lhs, match.rhs, match.scale_a, match.scale_b, match.output)
-    fresh = _fresh_tensors(host)
+    if match.partition_key is None:
+        fresh = _fresh_tensors(host)
+    else:
+        from .registered_mxfp8 import registered_host_freshness
+
+        symbol = next(
+            symbol
+            for symbol, expression in env.config_value_expressions.items()
+            if expression.operation == "config"
+            and expression.arguments == (match.partition_key,)
+        )
+        proven = registered_host_freshness(host, symbol)
+        if proven is None:
+            return None
+        fresh = proven[0]
     if any(env.tensor_input_source(t) is None and t not in fresh for t in refs):
         return None
     names = [df.tensor_arg(t).name for t in refs]
-    if any(
+    fresh_registered_output = (
+        match.partition_key is not None
+        and match.output in fresh
+        and all(env.tensor_input_source(tensor) is not None for tensor in refs[:-1])
+    )
+    if not fresh_registered_output and any(
         frozenset((name, names[-1])) not in df.proven_disjoint_tensor_pairs()
         for name in names[:-1]
     ):
         return None
     m, n, k = match.m, match.n, match.k
+    fused_scales = bool(df.config.get("cute_scaled_fused_scales", False))
+    logical_m_per_cta = df.config.get("cute_scaled_tile_m", 128)
+    swap_ab = df.config.get("cute_scaled_swap_ab", False)
+    compact_m = df.config.get("cute_scaled_compact_m", False)
+    sf_tma = df.config.get("cute_scaled_sf_tma", False)
+    sf_inplace = df.config.get("cute_scaled_sf_inplace", False)
+    epilogue_mode = df.config.get("cute_scaled_epilogue_mode", "default")
+    if not isinstance(epilogue_mode, str):
+        return None
+    if fused_scales and not (match.scale_a.dtype == match.scale_b.dtype == torch.int32):
+        return None
+    if type(sf_tma) is not bool or (
+        sf_tma and (not fused_scales or not _sf_tma_eligible(match))
+    ):
+        return None
+    if type(sf_inplace) is not bool or (sf_inplace and not sf_tma):
+        return None
     bn, bk, stages, cluster, persistent = list(
         starmap(
             df.config.get,
@@ -294,33 +317,73 @@ def plan_mxfp8(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None:
         )
     )
     if (
-        bn not in (64, 128, 256)
+        bn not in (8, 16, 32, 64, 128, 224, 256)
         or bk not in (128, 256)
-        or stages not in (2, 3, 4, 5)
+        or stages not in (2, 3, 4, 5, 6, 8, 10, 12)
         or cluster not in (1, 2)
+        or (bn == 8 and cluster != 1)
         or not isinstance(persistent, bool)
+        or logical_m_per_cta not in (32, 64, 128)
+        or not isinstance(swap_ab, bool)
+        or not isinstance(compact_m, bool)
     ):
         return None
-    stage_bytes = (128 + bn // cluster) * bk + (128 + max(bn, 128)) * bk // 32
-    if stage_bytes * stages + 128 * 64 * match.output.element_size() + 8192 > 232448:
+    runtime_m = n if swap_ab else m
+    compact = compact_m and logical_m_per_cta < 128 and runtime_m > 1
+    if not mxfp8_epilogue_supported(
+        epilogue_mode,
+        bn,
+        bk,
+        logical_m_per_cta,
+        swap_ab=swap_ab,
+        fused_scales=fused_scales,
+        tma_output_available=_tma_output_eligible(match),
+    ):
+        return None
+    accumulator_stages, prefetch_output_registers, tma_output = (
+        mxfp8_epilogue_parameters(epilogue_mode)
+    )
+    if (
+        mxfp8_shared_memory_bytes(
+            runtime_m,
+            logical_m_per_cta,
+            bn,
+            bk,
+            stages,
+            cluster,
+            match.output.element_size(),
+            compact_m=compact,
+            sf_tma=sf_tma,
+            sf_inplace=sf_inplace,
+            epilogue_mode=epilogue_mode,
+        )
+        > 232448
+    ):
         return None
     operands = []
     for tensor, scale, axis in (
         (match.lhs, match.scale_a, match.row_axes[0]),
         (match.rhs, match.scale_b, match.row_axes[1]),
     ):
-        ss = tuple(env.size_hint(x) for x in scale.stride())
+        sizes = [env.keyed_hint(size) for size in scale.shape]
+        strides = [env.keyed_hint(stride) for stride in scale.stride()]
+        numel = env.keyed_hint(tensor.numel())
+        if numel is None or None in sizes or None in strides:
+            return None
+        ss = cast("list[int]", strides)
         span = 1 + sum(
-            (env.size_hint(size) - 1) * env.size_hint(stride)
-            for size, stride in zip(scale.shape, scale.stride(), strict=True)
+            (size - 1) * stride
+            for size, stride in zip(cast("list[int]", sizes), ss, strict=True)
         )
         operands.append(
             PreparedOperand(
                 PackedOperand(tensor, scale, (), (), axis),
                 (),
-                f"row * {ss[0]} + group * {ss[1]}",
-                env.size_hint(tensor.numel()),
-                span,
+                scale_byte_offset(
+                    ss[0], ss[1], packed_words=scale.dtype == torch.int32
+                ),
+                numel,
+                span * (4 if scale.dtype == torch.int32 else 1),
                 False,
             )
         )
@@ -342,4 +405,13 @@ def plan_mxfp8(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None:
         env.config_spec.num_sm or 1,
         "mxfp8",
         match.rhs_transposed,
+        fused_scales,
+        logical_m_per_cta,
+        swap_ab,
+        compact_m,
+        sf_tma,
+        sf_inplace,
+        accumulator_stages,
+        prefetch_output_registers,
+        tma_output,
     )

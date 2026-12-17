@@ -29,7 +29,19 @@ if TYPE_CHECKING:
 # ATen sum dispatch plus the headers that define the admitted FP32 tree. This
 # is a library-implementation compatibility gate, independent of workload or
 # GPU shape. Missing sources or a different build retain ordinary Torch calls.
-_ATEN_SUM_GIT = "332a69317e22b105a867838624a87984e05021e2"
+# torch 2.16.0.dev20261026+cu130 (nightly branch; main 6d5f66bd5b). Audited
+# against the previous pin ef46daf1aa (2026-10-14 nightly, main a970aa8b98):
+# of ReduceSumProdKernel.cu, Reduce.cuh, SharedReduceOps.h, ReduceOpsUtils.h,
+# thread_constants.h, block_reduce.cuh, TensorIterator.cpp, ReduceOps.cpp,
+# AccumulateType.h and Copy.cu only ReduceOps.cpp changed, and only its device
+# check (MPS added to the accepted devices); the pinned header hashes below are
+# unchanged. The 2026-10-14 pin had been audited against 332a69317e (2026-08-29
+# nightly, main e2dee2a4b9): the reduction tree and the per-element cast
+# rounding were unchanged there too. A new pin also compares
+# BinaryDivTrueKernel.cu, whose division by a scalar the scaled full sum
+# reproduces (full_sum._reciprocal_factor); it is the same at the three pins
+# named here.
+_ATEN_SUM_GIT = "bb84fa86fa8ba26f77e2cbdc3c8e7820b7c3b18f"
 _ATEN_SUM_HEADERS = {
     "ATen/native/cuda/thread_constants.h": "61e0f733a01a729f96036cd84b78645731d126534f3ecc972a3e91d3c37416d2",
     "ATen/native/cuda/Reduce.cuh": "8f04b32331911bd301938abe566ff6b3a390bd409ec3a98e1222d7ed698de09e",
@@ -210,7 +222,13 @@ def try_paired_sum_cast(
     an unsupported runtime binding. Both successful outputs are fresh, in the
     original left/right order; all producer and partial allocations stay in the
     generated caller. The supplied launcher samples the current stream per call.
+
+    The library build is asked first: it is one cached answer, and on an
+    unaudited build no call is admitted, so the proofs below would only cost
+    the caller their host time on every call.
     """
+    if not _compatible_aten_sum():
+        return None
     if (
         torch._C._is_torch_function_mode_enabled()
         or _get_current_dispatch_mode_stack()
@@ -233,7 +251,7 @@ def try_paired_sum_cast(
             return None
         dtype = dtype_argument
     plan = plan_for_pair(left, right, dtype, layout)
-    if plan is None or not _compatible_aten_sum():
+    if plan is None:
         return None
     # Import CuTe only after the metadata and arithmetic compatibility proof.
     from ..._compiler.cute.paired_sum_runtime import paired_sum_cast_kernel

@@ -3,18 +3,17 @@ from __future__ import annotations
 import dataclasses
 from itertools import starmap
 import logging
-import math
 import operator
 from typing import TYPE_CHECKING
-from typing import Any
 from typing import cast
 
 import sympy
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from .. import exc
 from .. import language as hl
-from ..autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
+from .._compat import shape_env_size_hint
 from ..autotuner.config_spec import AccumulatorFact
 from ..autotuner.config_spec import DotAxes
 from ..autotuner.config_spec import DotAxisKind
@@ -26,38 +25,46 @@ from ..autotuner.config_spec import LoopAxisFact
 from ..autotuner.config_spec import MemoryOpFact
 from ..autotuner.config_spec import PipelinedRegion
 from ..autotuner.config_spec import PointwiseElementwiseFact
+from ..autotuner.config_spec import ReductionOperand
 from ..autotuner.config_spec import ResidentRegion
 from ..autotuner.config_spec import ResolvedMatmulFact
 from ..autotuner.config_spec import RootGridFact
 from ..autotuner.config_spec import SymbolicLoopBound
 from ..language import _tracing_ops
 from ..language._decorators import is_api_func
+from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _has_unbacked
 from .compile_environment import _symint_free_symbols
 from .compile_environment import _symint_sympy_expr
-from .indexing_strategy import _contiguous_integer_tensor_index
+from .compile_environment import _to_sympy
+from .fx_side_effects import is_effectful_void_op
+from .fx_side_effects import is_impure_node
+from .indexing_strategy import is_block_size_index
+from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_index_scale
 from .indexing_strategy import subscript_tile_info
 from .tile_dependency import TILE_ACCESS_META
-from .tile_dependency import _relation_product_is_within_budget
-from .variable_origin import GridOrigin
-from .variable_origin import TileBeginOrigin
+from .utils import compute_slice_size
+from .utils import dim_subscripts
+from .utils import fact_subscripts
+from .utils import indexed_dims
+from .utils import is_full_slice
 from .variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Container
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     from ..autotuner.config_spec import ConfigSpec
-    from .compile_environment import CompileEnvironment
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
     from .host_function import CompilerState
     from .host_function import HostFunction
-    from .tile_dependency import AffineSubscriptRange
-    from .tile_dependency import IntegerExpression
+    from .loop_dependency_checker import MemoryEffect
     from .tile_dependency import TileAccess
 
 
@@ -77,6 +84,221 @@ def matmul_operand_positions() -> dict[object, tuple[int, int]]:
         torch.ops.aten.addmm.default: (1, 2),
         torch.ops.aten.baddbmm.default: (1, 2),
     }
+
+
+def chained_matmul_ranges() -> list[tuple[int, ...]]:
+    """The ``tl.range`` loops of the device loops, each by the blocks it
+    runs, in which Triton may see a matmul whose operand is computed from
+    another matmul (attention's ``qk = q @ k.T`` ... ``acc += p @ v``),
+    under the current config (``_matmul_chains``)."""
+    return _matmul_chains()[0]
+
+
+def persistent_root_chains_matmuls() -> bool:
+    """Whether the kernel is persistent and a root graph chains matmuls as
+    ``chained_matmul_ranges`` reads a loop, with every graph nested in it:
+    the persistent ``tl.range`` around the root runs its body once a trip,
+    as a device loop runs its own, and Triton folds a device loop of one
+    trip into it (``_matmul_chains``)."""
+    from .device_function import DeviceFunction
+
+    pid_type = DeviceFunction.current().config.pid_type
+    return pid_type.startswith("persistent") and _matmul_chains()[1]
+
+
+def persistent_root_range_chains_matmuls(block_id: int) -> bool:
+    """Whether ``block_id`` is a grid block of a persistent kernel whose root
+    chains matmuls (``persistent_root_chains_matmuls``): the persistent
+    ``tl.range`` takes the ``range_num_stages`` option of the root's first
+    grid block."""
+    from .host_function import HostFunction
+
+    grid = HostFunction.current().device_ir.grid_block_ids
+    return any(block_id in ids for ids in grid) and persistent_root_chains_matmuls()
+
+
+def calls_opaque_triton() -> bool:
+    """Whether a graph of the kernel calls ``hl.inline_triton`` or
+    ``hl.triton_kernel``, whose code Helion does not read: a loop in it (the
+    ``tl.range`` of a ``@triton.jit`` helper) runs at the kernel's
+    ``num_stages`` and can chain matmuls."""
+    from ..language.inline_triton_ops import inline_triton
+    from ..language.inline_triton_ops import triton_kernel
+    from .host_function import HostFunction
+
+    return any(
+        node.op == "call_function" and node.target in (inline_triton, triton_kernel)
+        for graph_info in HostFunction.current().device_ir.graphs
+        for node in graph_info.graph.nodes
+    )
+
+
+def _matmul_chains() -> tuple[list[tuple[int, ...]], bool]:
+    """The ``tl.range`` loops of the device loops, each by the blocks it
+    runs, in which Triton may see a matmul whose operand is computed from
+    another matmul, under the current config, and whether it may see one in
+    a root graph (read as a loop that is not unrolled).
+
+    Code generation folds branches and Triton folds, unrolls and flattens
+    nested loops, so a loop counts with every graph nested in it (all sides
+    of its branches, its nested loops, recursively), conservatively: it
+    counts when one of those graphs
+
+    - holds a matmul with an operand computed from another matmul of that
+      graph;
+    - holds a matmul with an operand computed from a value that crosses
+      into the graph (a placeholder, or the result of a branch or loop of
+      the graph) rather than read by a load in it, while the graphs hold
+      two matmuls or more: a chain through the nesting;
+    - is unrolled (the loop itself with a ``range_unroll_factors`` entry of
+      2 or more, or a nested loop) and holds a matmul with such an operand:
+      a chain through the value carried from one trip to the next.
+
+    Code generation emits each axis of a multi-axis device loop as a
+    ``tl.range`` of its own, nested in the loop order
+    (``NDTileStrategy.codegen_device_loop``), so each axis is read on its
+    own: the loop of every axis but the innermost holds the loops of the
+    axes inside it, which count as its nested loops.  A flattened loop is
+    one ``tl.range``, read as a whole.
+
+    ``hl.inline_triton`` and ``hl.triton_kernel`` code is opaque: such a
+    call counts as a chain of matmuls on its own (its code can hold two dots,
+    one reading the other).
+    """
+    from ..language import memory_ops
+    from ..language.inline_triton_ops import inline_triton
+    from ..language.inline_triton_ops import triton_kernel
+    from .device_function import DeviceFunction
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import RootGraphInfo
+    from .device_ir import control_flow_child_graph_ids
+    from .host_function import HostFunction
+    from .tile_strategy import NDTileStrategy
+
+    graphs = HostFunction.current().device_ir.graphs
+    device_function = DeviceFunction.current()
+    config = device_function.config
+    unroll_factors = CompileEnvironment.current().config_spec.range_unroll_factors
+    positions = matmul_operand_positions()
+    opaque = (inline_triton, triton_kernel)
+
+    def operands(node: torch.fx.Node) -> list[torch.fx.Node]:
+        return [
+            arg
+            for index in positions[node.target]
+            if index < len(node.args)
+            and isinstance(arg := node.args[index], torch.fx.Node)
+        ]
+
+    def matmuls(graph: torch.fx.Graph) -> list[torch.fx.Node]:
+        return [
+            node
+            for node in graph.nodes
+            if node.op == "call_function" and node.target in positions
+        ]
+
+    def reaches(value: torch.fx.Node, found: Callable[[torch.fx.Node], bool]) -> bool:
+        """Whether ``value`` is computed from a node ``found`` accepts, not
+        looking past loads."""
+        pending = [value]
+        seen: set[torch.fx.Node] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if found(node):
+                return True
+            if node.target is not memory_ops.load:
+                pending.extend(node.all_input_nodes)
+        return False
+
+    def crosses_in(node: torch.fx.Node) -> bool:
+        return node.op == "placeholder" or (
+            node.target is operator.getitem
+            and isinstance(source := node.args[0], torch.fx.Node)
+            and bool(control_flow_child_graph_ids(source))
+        )
+
+    def nested(graph_id: int) -> list[int]:
+        found = [graph_id]
+        for node in graphs[graph_id].graph.nodes:
+            if node.op == "call_function":
+                for child in control_flow_child_graph_ids(node):
+                    found.extend(nested(child))
+        return found
+
+    def chained(graph_id: int, *, unrolled: bool) -> bool:
+        graph_ids = nested(graph_id)
+        if any(
+            node.op == "call_function" and node.target in opaque
+            for i in graph_ids
+            for node in graphs[i].graph.nodes
+        ):
+            return True
+        # The graphs that run more than once per trip of the body once
+        # Triton unrolls: all of them when the loop is unrolled, else those
+        # of its nested loops.
+        if unrolled:
+            repeated = set(graph_ids)
+        else:
+            repeated = {
+                inner
+                for i in graph_ids[1:]
+                if isinstance(graphs[i], ForLoopGraphInfo)
+                for inner in nested(i)
+            }
+        graph_id_of = {id(graphs[i].graph): i for i in graph_ids}
+        nodes = [node for i in graph_ids for node in matmuls(graphs[i].graph)]
+        for node in nodes:
+            same_graph = set(matmuls(node.graph)) - {node}
+            for operand in operands(node):
+                if reaches(operand, same_graph.__contains__):
+                    return True
+                if trace_back_to_load(operand, memory_ops.load) is not None:
+                    continue
+                if (
+                    len(nodes) >= 2 or graph_id_of[id(node.graph)] in repeated
+                ) and reaches(operand, crosses_in):
+                    return True
+        return False
+
+    def unrolls(block_id: int) -> bool:
+        factor = unroll_factors.config_get(config.range_unroll_factors, block_id, 0)
+        return (factor or 0) >= 2
+
+    ranges: list[tuple[int, ...]] = []
+    for graph_info in graphs:
+        if not isinstance(graph_info, ForLoopGraphInfo):
+            continue
+        block_ids = graph_info.block_ids
+        strategy = device_function.tile_strategy.block_id_to_strategy.get(
+            tuple(block_ids)
+        )
+        if len(block_ids) > 1 and isinstance(strategy, NDTileStrategy):
+            innermost = block_ids[strategy.loop_order[-1]]
+            ranges.extend(
+                (block_id,)
+                for block_id in block_ids
+                if chained(
+                    graph_info.graph_id,
+                    unrolled=block_id != innermost or unrolls(block_id),
+                )
+            )
+        elif chained(graph_info.graph_id, unrolled=any(map(unrolls, block_ids))):
+            ranges.append(tuple(block_ids))
+    roots = any(
+        isinstance(graph_info, RootGraphInfo)
+        and chained(graph_info.graph_id, unrolled=False)
+        for graph_info in graphs
+    )
+    return ranges, roots
+
+
+def loop_holds_chained_matmuls(block_id: int) -> bool:
+    """Whether a device loop's ``tl.range`` over ``block_id`` is one of
+    ``chained_matmul_ranges``."""
+    return any(block_id in blocks for blocks in chained_matmul_ranges())
 
 
 def trace_back_to_load(arg: object, load_op: object) -> torch.fx.Node | None:
@@ -173,11 +395,16 @@ def _immovable_extent(
     spec: ConfigSpec,
     block_id: int,
 ) -> int | None:
-    """Return the per-program extent of an axis the config cannot move."""
+    """Return the per-program extent of an axis the config cannot move: not
+    one an inline host helper over tunables sizes, which each config gives
+    its own value (``FixedBlockSizeSource.varies_with_config``)."""
     if not (0 <= block_id < len(env.block_sizes)):
         return None
     info = env.block_sizes[block_id]
-    if not isinstance(info.block_size_source, FixedBlockSizeSource):
+    if (
+        not isinstance(info.block_size_source, FixedBlockSizeSource)
+        or info.block_size_source.varies_with_config
+    ):
         return None
     try:
         value = info.block_size_source.from_config(
@@ -207,8 +434,8 @@ def _load_needs_eviction_tunable(node: torch.fx.Node) -> bool:
 
 
 # Ops that touch no memory: they route tensors through SSA values and subgraphs,
-# read metadata or only debug.
-_TENSOR_ROUTING_OPS = (
+# read metadata, only debug or only warm a cache (a prefetch orders nothing).
+TENSOR_ROUTING_OPS = (
     _tracing_ops._phi,
     _tracing_ops._new_var,
     _tracing_ops._for_loop,
@@ -220,20 +447,79 @@ _TENSOR_ROUTING_OPS = (
     torch.ops.aten.sym_stride.int,
     hl.device_print,
     hl.breakpoint,
+    hl.prefetch,
+)
+
+# Ops that keep a prefetching root's loads ordered although they touch no
+# memory: any loop (conservatively: its loads may decide the trip count), a
+# print or breakpoint that shows them, or an assertion that checks them.
+_HINT_BREAKING_OPS = (
+    _tracing_ops._for_loop,
+    _tracing_ops._for_loop_step,
+    _tracing_ops._while_loop,
+    hl.device_print,
+    hl.breakpoint,
 )
 
 
 def _may_access_memory_unseen(node: torch.fx.Node, state: CompilerState) -> bool:
     """Whether a side-effecting Helion op or an op on symmetric memory hides accesses."""
-    if node.target in _TENSOR_ROUTING_OPS:
+    if node.target in TENSOR_ROUTING_OPS:
         return False
     # Peer views, and the local copies other ranks reach through theirs.
     symmetric = {*state.peer_views, *(v[0] for v in state.peer_views.values() if v)}
-    return (is_api_func(node.target) and node.is_impure(impure_random=False)) or any(
+    return (
+        is_api_func(node.target) and is_impure_node(node, impure_random=False)
+    ) or any(
         not symmetric.isdisjoint(state.ssa_storages(value))
         for arg in node.all_input_nodes
         if isinstance(value := arg.meta.get("val"), torch.Tensor)
     )
+
+
+def check_pre_wait_loops(
+    device_ir: DeviceIR, env: CompileEnvironment, host: HostFunction
+) -> None:
+    """The contract of the top-level loops ahead of the entry ``hl.pdl_wait()``
+    (the first ``env.pdl_pre_wait_loops`` roots), on every target: they run
+    before the wait, so they read no tensor element (the previous launch may be
+    writing it) and have no effect but L2 prefetches."""
+    if not env.pdl_pre_wait_loops:
+        return
+    from ..language import memory_ops
+    from ..language.reduce_ops import _reduce
+    from ..language.scan_ops import _associative_scan
+    from .loop_dependency_checker import memory_effects
+    from .tile_dependency import owner_roots_by_graph_id
+
+    # A reduction's or scan's combine function runs in the roots calling it.
+    callers = {
+        node.args[0]: info.graph_id
+        for info in device_ir.graphs
+        for node in info.graph.nodes
+        if node.op == "call_function" and node.target in (_reduce, _associative_scan)
+    }
+    owners = owner_roots_by_graph_id(device_ir)
+    for info in device_ir.graphs:
+        graph_id = info.graph_id
+        while graph_id in callers:
+            graph_id = callers[graph_id]
+        if not any(root < env.pdl_pre_wait_loops for root in owners[graph_id]):
+            continue
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node.target is memory_ops.prefetch:
+                continue
+            effects = memory_effects(node)
+            if effects and effects[0].reach != "opaque":
+                read = effects[0].kind == "read"
+                what = "it loads a tensor" if read else "it writes a tensor"
+            elif is_effectful_void_op(node) or _may_access_memory_unseen(
+                node, host.compiler_state
+            ):
+                what = f"it has an effect ({node.target})"
+            else:
+                continue
+            raise exc.PdlPreWaitLoop(what)
 
 
 def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
@@ -244,6 +530,142 @@ def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
         if isinstance(value, torch.Tensor):
             return value
     return None
+
+
+def tile_access_effect(node: torch.fx.Node, access_id: int) -> MemoryEffect:
+    """The one of ``node``'s ``memory_effects`` its tile access ``access_id``
+    is: ``TILE_ACCESS_META`` lists one per owner root of each in turn."""
+    from .loop_dependency_checker import memory_effects
+
+    ids, effects = node.meta[TILE_ACCESS_META], memory_effects(node)
+    return effects[ids.index(access_id) * len(effects) // len(ids)]
+
+
+_CONJUNCTIONS = (
+    torch.ops.aten.bitwise_and.Tensor,
+    torch.ops.aten.logical_and.default,
+    operator.and_,
+)
+
+
+def _launch_uniform_terms(
+    mask: object,
+    uniform_tensor: Callable[[torch.Tensor], object | None],
+) -> tuple[frozenset[object], bool]:
+    """The conjuncts of an extra mask that hold one value for the whole launch
+    (keys equal across roots for the same predicate), and whether every
+    conjunct does.
+
+    A launch-uniform conjunct is one element, reads no tile index or program
+    id and reads some data: it is built from constants, one-element loads at
+    constant indices of tensors the kernel never writes (``uniform_tensor``
+    keys a load's tensor by name and view, None when it may change during the
+    launch), broadcasts and pointwise ops (``torch.Tag.pointwise``) drawing no
+    random numbers. Keys hold only names and numbers, so the rank digest
+    compares them across ranks (a gate built from a rank constant differs
+    there).
+    """
+    from ..language import memory_ops
+    from ..language import view_ops
+
+    def broadcast_only(index: object) -> bool:
+        return isinstance(index, (list, tuple)) and all(
+            item is None or is_full_slice(item) for item in index
+        )
+
+    def constant_index(item: object) -> object | None:
+        if type(item) is int:
+            return item
+        if (
+            isinstance(item, torch.fx.Node)
+            and item.target is torch.ops.prims.iota.default
+            and item.args[:1] == (1,)
+            and item.kwargs.get("start", 0) == 0
+        ):
+            return 0
+        return None
+
+    memo: dict[torch.fx.Node, object | None] = {}
+
+    def single(node: torch.fx.Node) -> bool:
+        """One element: a value the whole launch shares, not one per lane."""
+        fake = node.meta.get("val")
+        return isinstance(fake, torch.Tensor) and fake.numel() == 1
+
+    def key(value: object) -> object | None:
+        if isinstance(value, (bool, int, float)):
+            return ("constant", type(value).__name__, value)
+        if isinstance(value, torch.dtype):
+            return ("dtype", str(value))
+        if (
+            not isinstance(value, torch.fx.Node)
+            or value.op != "call_function"
+            or not single(value)
+        ):
+            return None
+        if value in memo:
+            return memo[value]
+        memo[value] = None
+        target, args = value.target, value.args
+        result: object | None = None
+        if target is view_ops.subscript and len(args) >= 2 and broadcast_only(args[1]):
+            result = key(args[0])
+        elif (
+            isinstance(target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in target.tags
+            and torch.Tag.nondeterministic_seeded not in target.tags
+            and not value.kwargs.keys() - {"dtype"}
+        ):
+            operands = [key(arg) for arg in args]
+            if all(operand is not None for operand in operands):
+                result = (str(target), *operands, value.kwargs.get("dtype"))
+        elif target is memory_ops.load and len(args) >= 2:
+            fake = _accessed_tensor_fake(value)
+            tensor = None if fake is None else uniform_tensor(fake)
+            index = args[1]
+            extra_mask = args[2] if len(args) >= 3 else None
+            if (
+                tensor is not None
+                and extra_mask is None
+                and isinstance(index, (list, tuple))
+            ):
+                items = [constant_index(item) for item in index]
+                if all(item is not None for item in items):
+                    result = ("load", tensor, tuple(items))
+        memo[value] = result
+        return result
+
+    def boolean(value: object) -> bool:
+        fake = value.meta.get("val") if isinstance(value, torch.fx.Node) else None
+        return isinstance(fake, torch.Tensor) and fake.dtype is torch.bool
+
+    def conjuncts(value: object) -> list[object]:
+        if isinstance(value, torch.fx.Node):
+            if (
+                value.target in _CONJUNCTIONS
+                and len(value.args) == 2
+                and all(boolean(arg) for arg in value.args)
+            ):
+                return [*conjuncts(value.args[0]), *conjuncts(value.args[1])]
+            if (
+                value.target is view_ops.subscript
+                and len(value.args) >= 2
+                and broadcast_only(value.args[1])
+                and isinstance(value.args[0], torch.fx.Node)
+                and value.args[0].target in _CONJUNCTIONS
+            ):
+                return conjuncts(value.args[0])
+        return [value]
+
+    def reads_data(term: object) -> bool:
+        return isinstance(term, tuple) and (
+            term[:1] == ("load",) or any(reads_data(part) for part in term)
+        )
+
+    keys = [key(term) for term in conjuncts(mask)]
+    keys = [k if reads_data(k) else None for k in keys]
+    uniform = frozenset(k for k in keys if k is not None)
+    return uniform, bool(keys) and all(k is not None for k in keys)
 
 
 def _subscript_block_id(env: CompileEnvironment, subscript: object) -> int | None:
@@ -258,668 +680,247 @@ _INDEX_CASTS = (
     torch.ops.aten._to_copy.default,
 )
 _INDEX_DTYPES = (torch.int32, torch.int64)
+# Broadcasts of an index tensor (``x[None, :]`` may trace to unsqueeze).
+_BROADCASTS = (torch.ops.aten.unsqueeze.default, torch.ops.aten.expand.default)
 
 
-def _scalar_subscript_affine(
-    env: CompileEnvironment,
-    host: HostFunction,
-    value: int | torch.SymInt,
-) -> tuple[int | None, int, int | None, bool]:
-    """Classify a scalar subscript from its symbolic value, not its FX chain."""
-    expression = (
-        env.shape_env.simplify(_symint_sympy_expr(value))
-        if isinstance(value, torch.SymInt)
-        else sympy.Integer(value)
+def _is_gather_subscript(env: CompileEnvironment, subscript: object) -> bool:
+    """Whether ``subscript`` is an index tensor that no tile axis resolves: the
+    ``ids[tile]`` of ``table[ids[tile], tile_d]``, but not ``2 * tile.index``."""
+    return (
+        isinstance(subscript, torch.fx.Node)
+        and isinstance(subscript.meta.get("val"), torch.Tensor)
+        and subscript_index_scale(env, subscript)[0] is None
     )
-    free_symbols = expression.free_symbols
-    if len(free_symbols) == 1:
-        (symbol,) = free_symbols
-        origin_info = host.expr_to_origin.get(symbol)
-        origin = origin_info.origin if origin_info is not None else None
-        offset = env.shape_env.simplify(expression - symbol)
-        # tile.id + c and a unit-step index + c (grid, tile.begin) are points. One
-        # point per block of size > 1 is not representable: whole dimension.
-        if isinstance(origin, GridOrigin):
-            source = env.block_sizes[origin.block_id].block_size_source
-            if offset.is_Integer and (
-                type(origin) is TileIdOrigin
-                or (
-                    type(origin) in (GridOrigin, TileBeginOrigin)
-                    and isinstance(source, FixedBlockSizeSource)
-                    and env.known_equal(source.value, 1)
-                )
+
+
+def _placeholder_resolver(
+    device_ir: DeviceIR,
+) -> Callable[[torch.fx.Node], torch.fx.Node]:
+    """A function from a node to itself, or for a placeholder of a rolled or
+    nested graph to the value its enclosing graph passes in."""
+    from .device_ir import HelperFunctionGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    graph_info_by_graph = {
+        graph_info.graph: graph_info for graph_info in device_ir.graphs
+    }
+
+    def resolve_placeholder(node: torch.fx.Node) -> torch.fx.Node:
+        seen: set[torch.fx.Node] = set()
+        while node.op == "placeholder" and node not in seen:
+            seen.add(node)
+            graph_info = graph_info_by_graph.get(node.graph)
+            if not isinstance(graph_info, NodeArgsGraphInfo) or isinstance(
+                graph_info, HelperFunctionGraphInfo
             ):
-                return origin.block_id, 1, int(offset), type(origin) is TileIdOrigin
-            return None, 1, None, True
-    # A block-size symbol is the tile slice itself.
-    block_id = env.get_block_id(value)
-    if block_id is not None:
-        return block_id, 1, 0, False
-    if expression.is_Integer:
-        return None, 1, int(expression), True
-    return None, 1, None, True
-
-
-def _subscript_affine(
-    env: CompileEnvironment,
-    host: HostFunction,
-    subscript: object,
-) -> tuple[int | None, int, int | None, bool]:
-    """Return ``(block_id, scale, offset, is_scalar)`` for one subscript.
-
-    Tensor chains step only through integer add/mul and value-preserving nodes;
-    anything else is unknown (no block, offset ``None``), i.e. the whole dimension.
-    """
-    if type(subscript) is int:
-        return None, 1, subscript, True
-    if not isinstance(subscript, torch.fx.Node):
-        return None, 1, None, False
-    value = subscript.meta.get("val")
-    if isinstance(value, (int, torch.SymInt)):
-        return _scalar_subscript_affine(env, host, value)
-    scale = 1
-    offset = 0
-    node: object = subscript
-    while isinstance(node, torch.fx.Node):
-        info = subscript_tile_info(env, node)
-        if info is not None:
-            if isinstance(info.offset, int):
-                return info.block_id, scale, offset + scale * info.offset, False
-            if env.known_equal(info.offset, 0):
-                return info.block_id, scale, offset, False
-            break
-        target = node.target
-        args = node.args
-        if target is torch.ops.prims.iota.default:
-            start = node.kwargs.get("start", 0)
-            if scale == 1 and type(start) is int and node.kwargs.get("step", 1) == 1:
-                return None, 1, offset + start, False
-            break
-        if (
-            target in (torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
-            and len(args) == 2
-            and not node.kwargs
-        ):
-            constant, operand = args[1], args[0]
-            if type(constant) is not int:
-                constant, operand = operand, constant
-            if type(constant) is not int:
                 break
-            if target is torch.ops.aten.add.Tensor:
-                offset += scale * constant
-            elif constant >= 1:
-                scale *= constant
-            else:
+            try:
+                node = graph_info.placeholder_to_outer_arg(node)
+            except KeyError:
                 break
-            node = operand
-        elif (
-            target is hl.tile_index
-            or (target in _INDEX_CASTS and node.meta["val"].dtype in _INDEX_DTYPES)
-            or (
-                target is hl.subscript
-                and len(args) == 2
-                and isinstance(args[1], (list, tuple))
-                and all(
-                    item is None or _subscript_is_full_slice(item) for item in args[1]
-                )
-            )
-        ):
-            node = args[0]
-        else:
-            break
-    return None, 1, None, False
+        return node
+
+    return resolve_placeholder
 
 
-def _subscript_static_extent(subscript: object) -> int | None:
-    """Return the width of a proved contiguous static index vector."""
-    if isinstance(subscript, int):
-        return 1
-    if not isinstance(subscript, torch.fx.Node):
-        return None
-    fake = subscript.meta.get("val")
-    if not isinstance(fake, torch.Tensor):
-        return None
-    info = _contiguous_integer_tensor_index(fake, subscript)
-    return info.extent if info is not None and isinstance(info.extent, int) else None
-
-
-def _subscript_dense_span(
-    env: CompileEnvironment,
-    host: HostFunction,
-    subscript: object,
-) -> tuple[int, int, int] | None:
-    """Prove ``tile.begin * scale + arange(block_size * scale)``.
-
-    This compact fact preserves the logical tile axis for a contiguous vector
-    subscript without materializing its lanes.  It is intentionally narrower
-    than the general affine-index model: one tile-begin symbol, a positive
-    integer scale, and an integer offset.
-    """
-    if not isinstance(subscript, torch.fx.Node):
-        return None
-    fake = subscript.meta.get("val")
-    if not isinstance(fake, torch.Tensor):
-        return None
-    contiguous = _contiguous_integer_tensor_index(fake, subscript)
-    if contiguous is None:
-        return None
-
-    def scalar_expression(value: object) -> sympy.Expr | None:
-        if type(value) is int:
-            return sympy.Integer(value)
-        if isinstance(value, torch.fx.Node):
-            value = value.meta.get("val")
-        if type(value) is int:
-            return sympy.Integer(value)
-        if isinstance(value, torch.SymInt):
-            return env.shape_env.simplify(_symint_sympy_expr(value))
-        return None
-
-    base: sympy.Expr = sympy.Integer(0)
-    for sign, value in contiguous.base_terms:
-        term = scalar_expression(value)
-        if term is None:
-            return None
-        base = env.shape_env.simplify(
-            base + sign * term  # pyrefly: ignore[unsupported-operation]
-        )
-    tile_symbols = tuple(
-        symbol
-        for symbol in base.free_symbols
-        if (origin := host.expr_to_origin.get(symbol)) is not None
-        and isinstance(origin.origin, TileBeginOrigin)
-    )
-    if len(tile_symbols) != 1:
-        return None
-    tile_symbol = tile_symbols[0]
-    origin = host.expr_to_origin[tile_symbol].origin
-    assert isinstance(origin, TileBeginOrigin)
-    coefficient = sympy.expand(base).coeff(tile_symbol)
-    remainder = env.shape_env.simplify(base - coefficient * tile_symbol)
-    if (
-        not isinstance(coefficient, sympy.Integer)
-        or int(coefficient) <= 0
-        or not isinstance(remainder, sympy.Integer)
-    ):
-        return None
-    axis = origin.block_id
-    info = env.block_sizes[env.canonical_block_id(axis)]
-    # A fixed block size keeps a symbolic var, but arange(value * scale) traces
-    # as a constant extent; accept either spelling.
-    block_sizes: list[object] = [info.var]
-    source = info.block_size_source
-    if isinstance(source, FixedBlockSizeSource) and type(source.value) is int:
-        block_sizes.append(source.value)
-    extent = scalar_expression(contiguous.extent)
-    if extent is None or not any(
-        (size := scalar_expression(block_size)) is not None
-        and env.shape_env.simplify(
-            cast("Any", extent) - cast("Any", coefficient) * size
-        )
-        == 0
-        for block_size in block_sizes
-    ):
-        return None
-    return axis, int(coefficient), int(remainder)
-
-
-def _subscript_is_full_slice(subscript: object) -> bool:
-    """Return whether a tensor subscript covers its complete dimension."""
-    return isinstance(subscript, slice) and subscript == slice(None)
-
-
-@dataclasses.dataclass(frozen=True)
-class _AffineIndexScalar:
-    """One scalar index in the bounded quasi-affine access subset.
-
-    Each term is ``(root axis, coefficient, static divisor)``.  Divisor one is
-    the ordinary affine case; larger divisors are admitted only for a direct,
-    unshifted scalar ``tile.id // divisor``.
-    """
-
-    coefficients: tuple[tuple[int, IntegerExpression, int], ...]
-    offset: IntegerExpression
-
-    def scaled(self, factor: IntegerExpression) -> _AffineIndexScalar:
-        return _AffineIndexScalar(
-            tuple(
-                (axis, sympy.simplify(coefficient * factor), divisor)
-                for axis, coefficient, divisor in self.coefficients
-            ),
-            sympy.simplify(self.offset * factor),
-        )
-
-    def plus(self, other: _AffineIndexScalar) -> _AffineIndexScalar:
-        coefficients: dict[tuple[int, int], int | sympy.Expr] = {
-            (axis, divisor): coefficient
-            for axis, coefficient, divisor in self.coefficients
-        }
-        for axis, coefficient, divisor in other.coefficients:
-            key = axis, divisor
-            coefficients[key] = sympy.simplify(coefficients.get(key, 0) + coefficient)
-        return _AffineIndexScalar(
-            tuple(
-                sorted(
-                    (
-                        (axis, value, divisor)
-                        for (axis, divisor), value in coefficients.items()
-                        if value
-                    ),
-                    key=lambda item: (
-                        item[0],
-                        item[2],
-                        sympy.default_sort_key(item[1]),
-                    ),
-                )
-            ),
-            sympy.simplify(self.offset + other.offset),
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class _AffineIndexTensor:
-    """A small, statically shaped tensor of quasi-affine scalar indices."""
-
-    shape: tuple[int, ...]
-    values: tuple[_AffineIndexScalar, ...]
-
-
-def _flat_coordinate(index: int, shape: tuple[int, ...]) -> tuple[int, ...]:
-    coordinates = [0] * len(shape)
-    for dimension in range(len(shape) - 1, -1, -1):
-        coordinates[dimension] = index % shape[dimension]
-        index //= shape[dimension]
-    return tuple(coordinates)
-
-
-def _flat_index(coordinates: tuple[int, ...], shape: tuple[int, ...]) -> int:
-    result = 0
-    for coordinate, size in zip(coordinates, shape, strict=True):
-        result = result * size + coordinate
-    return result
-
-
-def _broadcast_affine_value(
-    value: _AffineIndexTensor,
-    coordinates: tuple[int, ...],
-) -> _AffineIndexScalar | None:
-    if len(value.shape) > len(coordinates):
-        return None
-    padding = len(coordinates) - len(value.shape)
-    projected: list[int] = []
-    for dimension, size in enumerate(value.shape):
-        coordinate = coordinates[padding + dimension]
-        if size == 1:
-            projected.append(0)
-        elif coordinate < size:
-            projected.append(coordinate)
-        else:
-            return None
-    return value.values[_flat_index(tuple(projected), value.shape)]
-
-
-def _broadcast_shape(
-    left: tuple[int, ...],
-    right: tuple[int, ...],
-) -> tuple[int, ...] | None:
-    result: list[int] = []
-    for offset in range(1, max(len(left), len(right)) + 1):
-        left_size = left[-offset] if offset <= len(left) else 1
-        right_size = right[-offset] if offset <= len(right) else 1
-        if left_size != right_size and left_size != 1 and right_size != 1:
-            return None
-        result.append(max(left_size, right_size))
-    shape = tuple(reversed(result))
-    return shape if _relation_product_is_within_budget(math.prod(shape)) else None
-
-
-def _broadcast_only_index_shape(
-    source_shape: tuple[int, ...],
-    index: object,
-) -> tuple[int, ...] | None:
-    """Apply only ``None`` insertion and full slices to a small shape."""
-    if not isinstance(index, (list, tuple)):
-        return None
-    source_dimension = 0
-    result: list[int] = []
-    for item in index:
-        if item is None:
-            result.append(1)
-        elif _subscript_is_full_slice(item) and source_dimension < len(source_shape):
-            result.append(source_shape[source_dimension])
-            source_dimension += 1
-        else:
-            return None
-    if source_dimension != len(source_shape):
-        return None
-    return tuple(result)
-
-
-def _affine_shape_matches_fake(
-    env: CompileEnvironment,
-    modeled_shape: tuple[int, ...],
-    fake: torch.Tensor,
+def _reads_memory(
+    subscript: object, resolve: Callable[[torch.fx.Node], torch.fx.Node]
 ) -> bool:
-    """Prove each modeled logical lane dimension matches its FX dimension.
-
-    A reduction iota is represented here by its full logical extent even when
-    lowering later tiles that extent.  Padded physical lanes are masked by the
-    reduction lowering; the logical extent is the exact accessed index set.
-    """
-    if len(modeled_shape) != fake.ndim:
-        return False
-    for modeled_extent, fake_extent in zip(modeled_shape, fake.shape, strict=True):
-        if env.known_equal(fake_extent, modeled_extent):
+    """Whether the value of ``subscript`` is computed from a load of a tensor in
+    memory: ``ids[tile]`` and anything derived from it. Not a tile, ``hl.arange``
+    or ``tile.index``, however that is subscripted (``tile.index[:, None]`` is a
+    load too, of the index itself), and not a size: the shape of a loaded tensor
+    is not read from memory. ``resolve`` is ``_placeholder_resolver``'s."""
+    pending = [subscript] if isinstance(subscript, torch.fx.Node) else []
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        node = resolve(pending.pop())
+        if node in seen or not isinstance(node.meta.get("val"), torch.Tensor):
             continue
-        block_id = env.resolve_block_id(fake_extent)
-        if block_id is None or not (0 <= block_id < len(env.block_sizes)):
-            return False
-        info = env.block_sizes[block_id]
-        if isinstance(info.size, int | torch.SymInt) and env.known_equal(
-            info.size, modeled_extent
-        ):
+        seen.add(node)
+        if node.target is hl.load:
+            base = node.args[0]
+            if (
+                isinstance(base, torch.fx.Node)
+                and resolve(base).target is _tracing_ops._host_tensor
+            ):
+                return True
+        pending.extend(node.all_input_nodes)
+    return False
+
+
+def _loop_rebinds(graph_info: GraphInfo, outer: torch.fx.Node) -> bool:
+    """Whether the loop of ``graph_info`` binds again the variable it is
+    passed ``outer`` for: it returns a value for it, which a ``_phi`` behind
+    the loop merges with ``outer``."""
+    for phi in outer.users:
+        if phi.target is not _tracing_ops._phi or phi.args[0] is not outer:
             continue
-        fixed_extent = _immovable_extent(env, env.config_spec, block_id)
-        if fixed_extent is None or fixed_extent != modeled_extent:
-            return False
-    return True
+        returned = phi.args[1]
+        if not isinstance(returned, torch.fx.Node):
+            continue
+        if returned.target is not operator.getitem:
+            continue
+        call = returned.args[0]
+        if not isinstance(call, torch.fx.Node):
+            continue
+        if _tracing_ops.is_for_loop_target(call.target):
+            graph_ids = call.args[:1]
+        elif call.target is _tracing_ops._while_loop:
+            graph_ids = (*call.args[:2], *call.args[3:4])
+        else:
+            continue
+        if graph_info.graph_id in graph_ids:
+            return True
+    return False
 
 
-def _affine_subscript_ranges(
-    env: CompileEnvironment,
-    subscript: object,
-) -> tuple[AffineSubscriptRange, ...] | None:
-    """Recover an exact bounded quasi-affine set for a flattened tensor index.
+def enclosing_graph_fixed_value(
+    graphs: Sequence[GraphInfo], node: torch.fx.Node
+) -> torch.fx.Node:
+    """``node``, or the node whose value it carries: what a ``_new_var``
+    copies, and for a placeholder of a rolled or nested graph what the
+    enclosing graph passes in.  ``graphs`` are the graphs a lowering reads
+    (``DeviceFunction.graph_infos``: codegen works on copies).
 
-    This handles the common source idiom ``view(-1)[affine_offsets]`` without
-    changing the emitted memory operation.  Only fixed-width tile indices,
-    direct scalar ``tile.id // constant``, static iotas, broadcasting,
-    host-backed nonnegative integer scaling, and addition are accepted.
-    Unsupported expressions decline to the existing root-barrier fallback.
+    For a fact about the value itself: the walk stops at a placeholder of a
+    loop that binds the variable again.  Such a placeholder holds what the
+    enclosing graph passes in only in the loop's first iteration
+    (``index = tile.index * 1`` ahead of a loop whose body ends in
+    ``index = index + 1``), so what is true of the value passed in is not
+    true of the placeholder."""
+    from .device_ir import HelperFunctionGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    graph_info_by_graph = {graph_info.graph: graph_info for graph_info in graphs}
+    seen: set[torch.fx.Node] = set()
+    while node not in seen:
+        seen.add(node)
+        value = node
+        if node.op == "placeholder":
+            graph_info = graph_info_by_graph.get(node.graph)
+            if isinstance(graph_info, NodeArgsGraphInfo) and not isinstance(
+                graph_info, HelperFunctionGraphInfo
+            ):
+                try:
+                    outer = graph_info.placeholder_to_outer_arg(node)
+                except KeyError:
+                    outer = node
+                if not _loop_rebinds(graph_info, outer):
+                    value = outer
+        elif node.target is _tracing_ops._new_var and isinstance(
+            node.args[0], torch.fx.Node
+        ):
+            value = node.args[0]
+        if value is node:
+            return node
+        node = value
+    return node
+
+
+def _index_dims(subscript: object) -> tuple[int | torch.SymInt, ...]:
+    """The dims of an index tensor subscript that are not of size one (none for
+    a scalar index)."""
+    val = subscript.meta.get("val") if isinstance(subscript, torch.fx.Node) else None
+    if not isinstance(val, torch.Tensor):
+        return ()
+    return tuple(
+        size for size in val.shape if not (isinstance(size, int) and size == 1)
+    )
+
+
+def _indexed_region_sizes(
+    env: CompileEnvironment, tensor: torch.Tensor, index_list: torch.fx.node.Argument
+) -> list[int | torch.SymInt]:
+    """The sizes of the region ``tensor[index_list]`` addresses.
+
+    The dims ``SubscriptIndexing.compute_shape`` gives the subscript, but a
+    slice contributes its own length: the reduction dim that stands for it is
+    allocated when the subscript is typed, not here.
     """
-    from ..language import memory_ops
-    from ..language import view_ops
-    from ..language.tile_ops import tile_index
-
-    memo: dict[torch.fx.Node, _AffineIndexTensor | None] = {}
-
-    def host_scalar_expression(value: object) -> sympy.Expr | None:
-        if type(value) is int:
-            return sympy.Integer(value)
-        if isinstance(value, torch.fx.Node):
-            value = value.meta.get("val")
-        if type(value) is int:
-            return sympy.Integer(value)
-        if not isinstance(value, torch.SymInt):
-            return None
-        expression = env.shape_env.simplify(_symint_sympy_expr(value))
-        if _has_unbacked(expression) or expression.is_integer is not True:
-            return None
-        return expression
-
-    def evaluate(value: object) -> _AffineIndexTensor | None:
-        scalar_expression = host_scalar_expression(value)
-        if scalar_expression is not None:
-            return _AffineIndexTensor(
-                (),
-                (_AffineIndexScalar((), scalar_expression),),
-            )
-        if not isinstance(value, torch.fx.Node):
-            return None
-        if value in memo:
-            return memo[value]
-        memo[value] = None
-        target = value.target
-        args = value.args
-        result: _AffineIndexTensor | None = None
-        if target is torch.ops.prims.iota.default:
-            length = args[0] if args else None
-            start = value.kwargs.get("start", 0)
-            step = value.kwargs.get("step", 1)
-            if (
-                isinstance(length, int)
-                and isinstance(start, int)
-                and isinstance(step, int)
-                and length >= 0
-                and step > 0
-                and _relation_product_is_within_budget(length)
-            ):
-                result = _AffineIndexTensor(
-                    (length,),
-                    tuple(
-                        _AffineIndexScalar((), start + lane * step)
-                        for lane in range(length)
-                    ),
-                )
-        elif target is tile_index and args and isinstance(args[0], torch.fx.Node):
-            info = subscript_tile_info(env, args[0])
-            extent = (
-                None
-                if info is None
-                else _immovable_extent(env, env.config_spec, info.block_id)
-            )
-            if (
-                info is not None
-                and extent is not None
-                and isinstance(info.offset, int)
-                and _relation_product_is_within_budget(extent)
-            ):
-                result = _AffineIndexTensor(
-                    (extent,),
-                    tuple(
-                        _AffineIndexScalar(
-                            ((info.block_id, extent, 1),),
-                            info.offset + lane,
-                        )
-                        for lane in range(extent)
-                    ),
-                )
-        elif target is hl.tile_id and args and isinstance(args[0], torch.fx.Node):
-            info = subscript_tile_info(env, args[0])
-            if info is not None and env.known_equal(info.offset, 0):
-                result = _AffineIndexTensor(
-                    (),
-                    (_AffineIndexScalar(((info.block_id, 1, 1),), 0),),
-                )
-        elif target is view_ops.subscript and args:
-            index = args[1] if len(args) >= 2 else None
-            if isinstance(index, (list, tuple)) and all(
-                item is None or _subscript_is_full_slice(item) for item in index
-            ):
-                base = evaluate(args[0])
-                if base is not None:
-                    indexed_shape = _broadcast_only_index_shape(base.shape, index)
-                    if indexed_shape is not None:
-                        result = _AffineIndexTensor(indexed_shape, base.values)
-        elif target is memory_ops.load and args:
-            index = args[1] if len(args) >= 2 else None
-            extra_mask = args[2] if len(args) >= 3 else value.kwargs.get("extra_mask")
-            if (
-                extra_mask is None
-                and isinstance(index, (list, tuple))
-                and all(
-                    item is None or _subscript_is_full_slice(item) for item in index
-                )
-            ):
-                base = evaluate(args[0])
-                if base is not None:
-                    indexed_shape = _broadcast_only_index_shape(base.shape, index)
-                    if indexed_shape is not None:
-                        result = _AffineIndexTensor(indexed_shape, base.values)
-        elif target in (torch.ops.aten.add.Tensor, operator.add) and len(args) == 2:
-            alpha = value.kwargs.get("alpha", 1)
-            left = evaluate(args[0])
-            right = evaluate(args[1])
-            if alpha == 1 and left is not None and right is not None:
-                shape = _broadcast_shape(left.shape, right.shape)
-                if shape is None:
-                    return None
-                values: list[_AffineIndexScalar] = []
-                for index in range(math.prod(shape)):
-                    coordinates = _flat_coordinate(index, shape)
-                    left_value = _broadcast_affine_value(left, coordinates)
-                    right_value = _broadcast_affine_value(right, coordinates)
-                    if left_value is None or right_value is None:
-                        break
-                    values.append(left_value.plus(right_value))
-                if len(values) == math.prod(shape):
-                    result = _AffineIndexTensor(shape, tuple(values))
-        elif target in (torch.ops.aten.mul.Tensor, operator.mul) and len(args) == 2:
-            left = evaluate(args[0])
-            right = evaluate(args[1])
-
-            def scalar_factor(
-                value: _AffineIndexTensor | None,
-            ) -> IntegerExpression | None:
-                if (
-                    value is None
-                    or value.shape
-                    or len(value.values) != 1
-                    or value.values[0].coefficients
-                ):
-                    return None
-                return sympy.sympify(value.values[0].offset)
-
-            factor = scalar_factor(right)
-            base = left
-            if factor is None:
-                factor = scalar_factor(left)
-                base = right
-            if (
-                factor is not None
-                and factor.is_nonnegative is True
-                and base is not None
-            ):
-                result = _AffineIndexTensor(
-                    base.shape,
-                    tuple(item.scaled(factor) for item in base.values),
-                )
-        elif (
-            target
-            in (
-                operator.floordiv,
-                torch.ops.aten.floor_divide.default,
-                torch.ops.aten.floor_divide.Scalar,
-            )
-            and len(args) == 2
-        ):
-            dividend, divisor = args
-            if (
-                isinstance(dividend, torch.fx.Node)
-                and dividend.target is hl.tile_id
-                and isinstance(divisor, int)
-                and divisor > 0
-            ):
-                base = evaluate(dividend)
-                if (
-                    base is not None
-                    and base.shape == ()
-                    and len(base.values) == 1
-                    and base.values[0].offset == 0
-                    and len(base.values[0].coefficients) == 1
-                ):
-                    axis, coefficient, previous_divisor = base.values[0].coefficients[0]
-                    if coefficient == 1 and previous_divisor == 1:
-                        result = _AffineIndexTensor(
-                            (),
-                            (_AffineIndexScalar(((axis, 1, divisor),), 0),),
-                        )
-        if result is not None:
-            fake = value.meta.get("val")
-            if (
-                (
-                    result.shape
-                    and (
-                        not isinstance(fake, torch.Tensor)
-                        or not _affine_shape_matches_fake(env, result.shape, fake)
-                    )
-                )
-                or (not result.shape and isinstance(fake, torch.Tensor) and fake.ndim)
-                or len(result.values) != math.prod(result.shape)
-            ):
-                result = None
-        memo[value] = result
-        return result
-
-    affine = evaluate(subscript)
-    if affine is None or not affine.values:
-        return None
-    offsets_by_coefficients: dict[
-        tuple[tuple[int, IntegerExpression, int], ...],
-        set[IntegerExpression],
-    ] = {}
-    for value in affine.values:
-        if any(
-            sympy.sympify(coefficient).is_nonnegative is not True or divisor <= 0
-            for _axis, coefficient, divisor in value.coefficients
-        ):
-            return None
-        coefficients = tuple(
-            (axis, env.shape_env.simplify(sympy.sympify(coefficient)), divisor)
-            for axis, coefficient, divisor in value.coefficients
-        )
-        offset = env.shape_env.simplify(sympy.sympify(value.offset))
-        if offset.is_integer is not True:
-            return None
-        offsets_by_coefficients.setdefault(coefficients, set()).add(offset)
-
-    ranges: list[
-        tuple[
-            tuple[tuple[int, int | sympy.Expr, int], ...],
-            int | sympy.Expr,
-            int | sympy.Expr,
-            int,
-        ]
-    ] = []
-    for coefficients, offset_set in sorted(
-        offsets_by_coefficients.items(),
-        key=lambda item: tuple(
-            (axis, sympy.default_sort_key(coefficient), divisor)
-            for axis, coefficient, divisor in item[0]
-        ),
+    index = cast(
+        "list[object]", torch.fx.map_arg(index_list, lambda node: node.meta["val"])
+    )
+    group = env.tensor_indexer_broadcast_group(index)
+    sizes: list[int | torch.SymInt] = []
+    # A new axis of size one addresses no dim of the tensor (``indexed_dims``);
+    # the broadcast group names an index tensor by its position.
+    for position, (dim, k) in enumerate(
+        zip(indexed_dims(tensor.ndim, index), index, strict=True)
     ):
-        offsets_by_symbolic_base: dict[Any, set[int]] = {}
-        for offset in offset_set:
-            constant, symbolic_base = sympy.expand(offset).as_coeff_Add()
-            if not isinstance(constant, sympy.Integer):
-                return None
-            offsets_by_symbolic_base.setdefault(symbolic_base, set()).add(int(constant))
-        for symbolic_base, offset_constants in sorted(
-            offsets_by_symbolic_base.items(),
-            key=lambda item: sympy.default_sort_key(item[0]),
-        ):
-            offsets = sorted(offset_constants)
-            begin = previous = offsets[0]
-            step: int | None = None
-            for offset in offsets[1:]:
-                difference = offset - previous
-                if step is None:
-                    step = difference
-                elif difference != step:
-                    ranges.append(
-                        (
-                            coefficients,
-                            symbolic_base + begin,
-                            symbolic_base + previous + step,
-                            step,
-                        )
-                    )
-                    begin = offset
-                    step = None
-                previous = offset
-            ranges.append(
-                (
-                    coefficients,
-                    symbolic_base + begin,
-                    (
-                        symbolic_base + begin + 1
-                        if step is None
-                        else symbolic_base + previous + step
-                    ),
-                    1 if step is None else step,
-                )
-            )
-    return tuple(ranges)
+        if dim is None:
+            continue
+        size = tensor.shape[dim]
+        if isinstance(k, slice):
+            sizes.append(compute_slice_size(k, size))
+        elif isinstance(k, torch.Tensor):
+            # Adjacent index tensors address one group of dims (the Cartesian
+            # product of 1-D ones, else their broadcast); index tensors that
+            # something else separates each address their own.
+            if group is None:
+                sizes.extend(env.tensor_indexer_dims(k))
+            elif position == group[0]:
+                sizes.extend(env.tensor_indexer_broadcast_shape(group[1]))
+        elif isinstance(k, torch.SymInt) and is_block_size_index(k):
+            sizes.append(k)
+        # Else a scalar (an int, a symbolic value, a grid index): one element
+        # along this dim.
+    return sizes
+
+
+def _block_extents(env: CompileEnvironment) -> dict[sympy.Basic, sympy.Basic]:
+    """Each block's symbol mapped to the extent of the loop it iterates. A block
+    without a single extent has no value here: its symbol stays."""
+    return {
+        info.symbol(): _to_sympy(info.size)
+        for info in env.block_sizes
+        if isinstance(info.size, (int, torch.SymInt))
+    }
+
+
+def _spans_several(
+    env: CompileEnvironment, sizes: Sequence[int | torch.SymInt]
+) -> bool:
+    """Whether a region of ``sizes`` has more than one element with every block at
+    its loop's extent. A size that is not a number then (a dynamic shape, a
+    registered tunable) is taken to."""
+    numel = sympy.Mul(*(_to_sympy(size) for size in sizes))
+    numel = numel.xreplace(_block_extents(env))
+    return not numel.is_number or int(numel) > 1
+
+
+def _numel_at_unit_tiles(
+    env: CompileEnvironment, sizes: Sequence[int | torch.SymInt]
+) -> int | None:
+    """The numel of a region of ``sizes`` for one element of the tunable tiles:
+    every tunable block size set to one, every other block at its loop's extent,
+    a dynamic input size at its hint.
+
+    ``None`` when the region has no such numel:
+
+    * it is not linear in a tunable block size: ``tile // 2`` has no value at a
+      tile of one element, and ``tile * tile`` (two index tensors over one
+      tile) grows with the tile;
+    * it depends on an unbacked value that is not a block size, such as a
+      registered tunable, which has no value before a config picks one.
+    """
+    tunable = {spec.block_id for spec in env.config_spec.block_sizes}
+    unit_tiles: dict[sympy.Basic, sympy.Basic] = {
+        info.symbol(): sympy.Integer(1)
+        for info in env.block_sizes
+        if info.block_id in tunable
+    }
+    numel = sympy.Mul(*(_to_sympy(size) for size in sizes))
+    for tile in numel.free_symbols & unit_tiles.keys():
+        if not numel.is_polynomial(tile) or sympy.degree(numel, tile) > 1:
+            return None
+    # Every other block is as large as the loop it iterates; a region that
+    # needs a block without one extent is not counted.
+    numel = numel.xreplace({**_block_extents(env), **unit_tiles})
+    if _has_unbacked(numel):
+        return None
+    return shape_env_size_hint(env.shape_env, numel)
 
 
 def _store_axis_key(
@@ -932,19 +933,17 @@ def _store_axis_key(
     if fake is None or not isinstance(index_list, (list, tuple)):
         return ()
     key: list[int | None] = []
-    for position, subscript in enumerate(index_list):
-        if isinstance(subscript, int) or position >= fake.ndim:
-            continue
+    for dim, subscript in fact_subscripts(fake.ndim, index_list):
         block_id = _subscript_block_id(env, subscript)
         if block_id is None:
-            block_id = env.resolve_block_id(fake.shape[position])
+            block_id = env.resolve_block_id(fake.shape[dim])
         key.append(block_id)
     return tuple(key)
 
 
 def _classify_load_dataflow(
     load_node: torch.fx.Node,
-    reduction_nodes: set[int],
+    reduction_nodes: Container[int],
     env: CompileEnvironment,
 ) -> tuple[set[int], tuple[tuple[int | None, ...], ...]]:
     """Trace a load forward to reductions and stores without crossing either."""
@@ -1020,6 +1019,223 @@ def _tile_from_tensor(
         kind=kind,
         stageable=stageable,
     )
+
+
+def _sized_host_tensor_apis() -> frozenset[object]:
+    # Host-tensor ops whose accesses are recorded as tiles, or that access none.
+    return frozenset(
+        {hl.load, hl.store, hl.prefetch, _tracing_ops._phi, _tracing_ops._new_var}
+    )
+
+
+def _base_is_aligned(fake: torch.Tensor, env: CompileEnvironment) -> bool:
+    """Whether the tensor a load reads starts 16-byte aligned, from facts the
+    bound kernel is keyed on.
+
+    The binding is keyed on dtype, sizes and strides, not on pointer values or
+    storage offsets, so this reads neither: an input's base is assumed 16-byte
+    aligned, and a view an input owns (``tensor_alignment_owner``) adds its
+    traced byte displacement. A tensor no input owns counts only when it views
+    storage a wrapper factory allocated (``tensor_storage_is_compiler_allocated``),
+    by its backed traced storage offset; anything else is not aligned.
+    """
+    owner = env.tensor_alignment_owner(fake)
+    if owner is not None:
+        return owner[1] % 16 == 0
+    if not env.tensor_storage_is_compiler_allocated(fake):
+        return False
+    offset = fake.storage_offset()
+    if isinstance(offset, torch.SymInt) and free_unbacked_symbols(offset):
+        return False  # its hint is a default
+    return env.size_hint(offset) * fake.element_size() % 16 == 0
+
+
+def _extra_mask_keeps_vectors(mask: object, env: CompileEnvironment) -> bool:
+    """Whether a load's extra mask leaves its last-dimension vectors whole: a
+    mask broadcast along that dimension (0-d, or size 1 there) does, one that
+    varies along it splits them. The size is proven equal to 1 statically:
+    comparing a size symbol would guard on it, or replace it, at bind time."""
+    return isinstance(mask, torch.Tensor) and (
+        mask.dim() == 0 or env.known_equal(mask.shape[-1], 1)
+    )
+
+
+def _load_vector_elements(
+    node: torch.fx.Node,
+    env: CompileEnvironment,
+    noncanonical_block_ids: Collection[int],
+) -> int:
+    """Elements one thread can be shown to read in one 16-byte access along the
+    last dimension of a load's value; 1 when that cannot be shown.
+
+    The tensor's stride-1 dimension must be the value's last, read by a slice
+    with a literal start and unit step or by a plain tile whose loop starts at
+    0 with step 1 (a tile with an offset, an index expression, a symbolic start
+    count as not contiguous; an ``hl.grid`` index is a scalar; a gather reads
+    1). The vector is halved until the base offset, a slice's literal start
+    and every other stride are aligned to it, and capped by the largest power of two
+    dividing the extent the load mask compares against (the tile loop's, or
+    the slice's; a load with an ``extra_mask`` not proven broadcast along the
+    last dimension, size 1 there, reads 1). A stride known for
+    every call is used as is; one read at run time is a unit stride only when
+    its hint is 1 and otherwise credits 16 when its hint is a multiple of 16
+    (what Triton specializes at launch), else 1. A symbolic extent credits 16
+    only as a plain launch-argument symbol whose hint is a multiple of 16; an
+    expression credits 1. Under ``triton_do_not_specialize`` nothing read at
+    run time is credited. Negative or possibly clamped slice bounds give 1.
+    A base not 16-byte aligned (``_base_is_aligned``) gives 1: Triton marks
+    a pointer divisible by 16 or knows nothing of it. A stride with an
+    unbacked symbol gives 1.
+    """
+    fake = _accessed_tensor_fake(node)
+    index_list = node.args[1] if len(node.args) >= 2 else None
+    extra_mask = node.args[2] if len(node.args) >= 3 else node.kwargs.get("extra_mask")
+    if (
+        fake is None
+        or not isinstance(index_list, (list, tuple))
+        or not fake.ndim
+        or (
+            extra_mask is not None
+            and not (
+                isinstance(extra_mask, torch.fx.Node)
+                and _extra_mask_keeps_vectors(extra_mask.meta.get("val"), env)
+            )
+        )
+    ):
+        return 1
+    no_specialize = env.settings.triton_do_not_specialize
+
+    def alignment(value: int | torch.SymInt) -> int:
+        """What Triton can prove ``value`` divisible by: an int as is; a plain
+        launch-argument symbol 16 when its hint is a multiple of 16 (Triton
+        specializes that at launch, unless told not to); anything else 1."""
+        if isinstance(value, int):
+            return value
+        expr = value.node.expr
+        if (
+            no_specialize
+            or not isinstance(expr, sympy.Symbol)
+            or free_unbacked_symbols(value)
+        ):
+            return 1
+        return 16 if env.size_hint(value) % 16 == 0 else 1
+
+    strides: list[int] = []
+    unit: list[bool] = []
+    for dim in range(fake.ndim):
+        # known_stride evaluates a specialized symbolic stride with int(), which
+        # guards and replaces the size symbols the stride is a product of: only
+        # ask it about a stride that is already a plain int, and read any other
+        # by its hint below, as a stride read at run time.
+        known = (
+            env.known_stride(fake, dim) if isinstance(fake.stride(dim), int) else None
+        )
+        if known is not None:
+            strides.append(known)
+            unit.append(known == 1)
+            continue
+        # Read at run time: Triton specializes a 1 to a constant and a
+        # multiple of 16 to its divisibility, nothing else.
+        stride = fake.stride(dim)
+        if no_specialize or (
+            isinstance(stride, torch.SymInt) and free_unbacked_symbols(stride)
+        ):
+            return 1  # Triton never learns it, or its hint is a default
+        hint = env.size_hint(stride)
+        strides.append(1 if hint == 1 else (16 if hint % 16 == 0 else 1))
+        unit.append(hint == 1)
+    itemsize = fake.element_size()
+    if not _base_is_aligned(fake, env):
+        # Triton marks a pointer 16-byte divisible or knows nothing of it.
+        return 1
+    offset = 0
+    dim = 0
+    # (tensor dim, read contiguously, extent the load mask compares against)
+    last: tuple[int, bool, int | torch.SymInt] | None = None
+    for subscript in index_list:
+        if subscript is None:
+            last = None
+            continue
+        if dim >= fake.ndim:
+            return 1
+        if isinstance(subscript, slice):
+            start, stop = subscript.start, subscript.stop
+            if not (
+                (start is None or (isinstance(start, int) and start >= 0))
+                and (stop is None or (isinstance(stop, int) and stop >= 0))
+                and subscript.step in (None, 1)
+            ):
+                return 1
+            begin = start or 0
+            size = fake.shape[dim]
+            if stop is not None and not (isinstance(size, int) and stop <= size):
+                return 1  # a bound that may be clamped
+            offset += begin * strides[dim] * itemsize
+            last = (dim, True, (size if stop is None else stop) - begin)
+        elif isinstance(subscript, torch.fx.Node):
+            value = subscript.meta.get("val")
+            info = subscript_tile_info(env, subscript)
+            if isinstance(value, (int, torch.SymInt)) and not is_block_size_index(
+                value
+            ):
+                dim += 1  # a scalar index (an hl.grid index): one element
+                continue
+            if info is None:
+                # A gather: Triton cannot prove the alignment of the gathered
+                # rows (a 256-byte fp16 row gather reads 8 bytes a lane).
+                return 1
+            plain_tile = (
+                isinstance(info.offset, int)
+                and info.offset == 0
+                and isinstance(value, torch.SymInt)
+                and info.block_id not in noncanonical_block_ids
+            )
+            # The mask compares against the tile loop's extent.
+            loop_extent = env.block_sizes[info.block_id].size
+            if not isinstance(loop_extent, (int, torch.SymInt)):
+                return 1
+            last = (dim, plain_tile, loop_extent)
+        elif isinstance(subscript, int):
+            # It moves the base by a multiple of this dim's stride, which the
+            # stride check below holds to the vector (a size-1 dim takes only 0).
+            dim += 1
+            continue
+        else:
+            return 1
+        dim += 1
+    if dim < fake.ndim:
+        last = (fake.ndim - 1, True, fake.shape[-1])  # trailing dims read whole
+    if last is None or not last[1] or not unit[last[0]]:
+        return 1
+    vector = max(1, 16 // itemsize)
+    extent = alignment(last[2])
+    others = [
+        strides[other] * itemsize
+        for other in range(fake.ndim)
+        if other != last[0] and env.size_hint(fake.shape[other]) > 1
+    ]
+    while vector > 1 and (
+        extent % vector
+        or any(value % (vector * itemsize) for value in (offset, *others))
+    ):
+        vector //= 2
+    return vector
+
+
+def _extents_are_exact(value: torch.Tensor, env: CompileEnvironment) -> bool:
+    """Whether every dimension of ``value`` is a block or a constant extent.
+
+    A dimension such as ``B1 * B2`` resolves to no block and has only a generic
+    size hint, which would stand in for its extent under every candidate.
+    """
+    for size in value.shape:
+        if env.resolve_block_id(size) is not None or isinstance(size, int):
+            continue
+        # A backed symbol's hint is the bound extent; an unbacked one (a block
+        # size, a product of them) has only the generic hint.
+        if not (isinstance(size, torch.SymInt) and not free_unbacked_symbols(size)):
+            return False
+    return True
 
 
 def _index_depends_on_loop(
@@ -1120,6 +1336,19 @@ class GraphAnalysis:
     dot_nodes: tuple[torch.fx.Node, ...]
     reduction_occurrences: tuple[int, ...]
     reduction_axis_by_node_id: dict[int, int]
+    # (reduction axis, input tile, output tile) per reduction node; the output
+    # tile is None for a reduction to a scalar.
+    reduction_operands: tuple[tuple[int, LiveTile, LiveTile | None], ...]
+    # Whether a value has a dimension that is neither a block nor a known
+    # extent, or the graph has inline asm or an API other than load, store and
+    # prefetch that may take a host tensor: either way no tile records the
+    # per-program size of a value or of a global memory access.
+    has_unsized_value_or_access: bool
+    # Each load's value tile, the elements a thread reads in one 16-byte access
+    # along its last dimension (``_load_vector_elements``), and the positions in
+    # ``reduction_operands`` of the reductions its value reaches without
+    # crossing another reduction.
+    load_vectors: tuple[tuple[LiveTile, int, frozenset[int]], ...]
     memory_tiles: tuple[tuple[torch.fx.Node, LiveTile], ...]
     _memory_tiles_by_loop_axes: dict[frozenset[int], tuple[LiveTile, ...]] = (
         dataclasses.field(
@@ -1137,6 +1366,7 @@ class GraphAnalysis:
         is_reduction_loop: bool,
         dot_targets: frozenset[object],
         resolve_placeholder: Callable[[torch.fx.Node], torch.fx.Node],
+        noncanonical_block_ids: Collection[int],
     ) -> GraphAnalysis:
         from ..language import memory_ops
         from .inductor_lowering import ReductionLowering
@@ -1151,6 +1381,12 @@ class GraphAnalysis:
         reduction_occurrences: list[int] = []
         seen_reductions: set[int] = set()
         reduction_axis_by_node_id: dict[int, int] = {}
+        reduction_operands: list[tuple[int, LiveTile, LiveTile | None]] = []
+        has_unsized_value_or_access = False
+        load_vectors: list[tuple[LiveTile, int, frozenset[int]]] = []
+        vector_loads: list[tuple[torch.fx.Node, LiveTile, int]] = []
+        operand_index_by_node_id: dict[int, int] = {}
+        sized_apis = _sized_host_tensor_apis()
         memory_tiles: list[tuple[torch.fx.Node, LiveTile]] = []
         operand_positions = matmul_operand_positions()
         promoted_lhs_nodes: set[torch.fx.Node] = set()
@@ -1195,19 +1431,68 @@ class GraphAnalysis:
             if isinstance(lowering, ReductionLowering):
                 block_id = getattr(lowering, "block_index", None)
                 if isinstance(block_id, int):
+                    # Codegen gives an untiled registered extent its own
+                    # reduction alias. Facts retain the registered owner: its
+                    # extent is still unknown until a configuration is chosen.
+                    if (owner := env.registered_extent_owner(block_id)) is not None:
+                        block_id = owner
                     reduction_axis_by_node_id[id(node)] = block_id
+                    # A reduction that compiles reads exactly one tensor.
+                    inputs = [
+                        value
+                        for value in lowering.input_fake_tensors(node)
+                        if value.shape
+                    ]
+                    reduced = inputs[0] if len(inputs) == 1 else None
+                    output = node.meta.get("val")
+                    if (
+                        reduced is not None
+                        and isinstance(output, torch.Tensor)
+                        and _extents_are_exact(reduced, env)
+                        and _extents_are_exact(output, env)
+                    ):
+                        input_tile = _tile_from_tensor(reduced, env, kind="other")
+                        assert input_tile is not None
+                        operand_index_by_node_id[id(node)] = len(reduction_operands)
+                        reduction_operands.append(
+                            (
+                                block_id,
+                                input_tile,
+                                _tile_from_tensor(output, env, kind="other"),
+                            )
+                        )
                     if block_id not in seen_reductions:
                         seen_reductions.add(block_id)
                         reduction_occurrences.append(block_id)
 
             if node.op != "call_function":
                 continue
+            if node.target is hl.inline_asm_elementwise or (
+                is_api_func(node.target)
+                and node.target._allow_host_tensor
+                and node.target not in sized_apis
+            ):
+                # Inline asm, or an API that may take a host tensor other than
+                # load, store and prefetch (a packed fp4 load, an atomic, inline
+                # Triton): it may access global memory, through any alias or
+                # computed address, without a recorded tile.
+                has_unsized_value_or_access = True
+            value = node.meta.get("val")
+            if isinstance(value, torch.Tensor) and not _extents_are_exact(value, env):
+                # Packing would grow a value no live tile records.
+                has_unsized_value_or_access = True
             if node.target is memory_ops.load:
-                memory_tile = _tile_from_tensor(
-                    node.meta.get("val"),
-                    env,
-                    kind="load",
-                )
+                memory_tile = _tile_from_tensor(value, env, kind="load")
+                # Only the original graphs' loads are read (rolled copies are
+                # not), so only they pay for the analysis.
+                if memory_tile is not None and not is_reduction_loop:
+                    vector_loads.append(
+                        (
+                            node,
+                            memory_tile,
+                            _load_vector_elements(node, env, noncanonical_block_ids),
+                        )
+                    )
             elif node.target is memory_ops.store:
                 stored_value = None
                 for arg in node.args:
@@ -1221,6 +1506,21 @@ class GraphAnalysis:
             if memory_tile is not None:
                 memory_tiles.append((node, memory_tile))
 
+        for load_node, load_tile, vector in vector_loads:
+            fed, _stores = _classify_load_dataflow(
+                load_node, reduction_axis_by_node_id.keys(), env
+            )
+            load_vectors.append(
+                (
+                    load_tile,
+                    vector,
+                    frozenset(
+                        operand_index_by_node_id[node_id]
+                        for node_id in fed
+                        if node_id in operand_index_by_node_id
+                    ),
+                )
+            )
         live_tile_steps: list[tuple[LiveTile, ...]] = []
         seen_steps: set[frozenset[int]] = set()
         for live in _live_node_steps(nodes, tile_details, last_use):
@@ -1272,6 +1572,9 @@ class GraphAnalysis:
             dot_nodes=tuple(dot_nodes),
             reduction_occurrences=tuple(reduction_occurrences),
             reduction_axis_by_node_id=reduction_axis_by_node_id,
+            reduction_operands=tuple(reduction_operands),
+            has_unsized_value_or_access=has_unsized_value_or_access,
+            load_vectors=tuple(load_vectors),
             memory_tiles=tuple(memory_tiles),
         )
 
@@ -1337,29 +1640,11 @@ class DeviceIRAnalysis:
         env: CompileEnvironment,
     ) -> DeviceIRAnalysis:
         from .device_ir import ForLoopGraphInfo
-        from .device_ir import HelperFunctionGraphInfo
-        from .device_ir import NodeArgsGraphInfo
         from .device_ir import ReductionLoopGraphInfo
+        from .device_ir import control_flow_parent_ids
 
         dot_targets = frozenset(matmul_operand_positions())
-        graph_info_by_graph = {
-            graph_info.graph: graph_info for graph_info in device_ir.graphs
-        }
-
-        def resolve_placeholder(node: torch.fx.Node) -> torch.fx.Node:
-            seen: set[torch.fx.Node] = set()
-            while node.op == "placeholder" and node not in seen:
-                seen.add(node)
-                graph_info = graph_info_by_graph.get(node.graph)
-                if not isinstance(graph_info, NodeArgsGraphInfo) or isinstance(
-                    graph_info, HelperFunctionGraphInfo
-                ):
-                    break
-                try:
-                    node = graph_info.placeholder_to_outer_arg(node)
-                except KeyError:
-                    break
-            return node
+        resolve_placeholder = _placeholder_resolver(device_ir)
 
         graphs = tuple(
             GraphAnalysis.build(
@@ -1371,13 +1656,16 @@ class DeviceIRAnalysis:
                 ),
                 dot_targets=dot_targets,
                 resolve_placeholder=resolve_placeholder,
+                noncanonical_block_ids=frozenset(
+                    device_ir.noncanonical_task_origin_block_ids
+                ),
             )
             for graph_info in device_ir.graphs
         )
         by_id = {graph.graph_id: graph for graph in graphs}
         child_loops: dict[int, tuple[tuple[int, frozenset[int]], ...]] = {}
         loop_calls: dict[int, list[torch.fx.Node]] = {}
-        graph_parent_of: dict[int, int] = {}
+        graph_parent_of = control_flow_parent_ids(device_ir.graphs)
         for graph in graphs:
             if graph.is_reduction_loop:
                 continue
@@ -1393,8 +1681,6 @@ class DeviceIRAnalysis:
                 body_id = node.args[0]
                 loop_calls.setdefault(body_id, []).append(node)
                 body = by_id.get(body_id)
-                if body is not None:
-                    graph_parent_of[body_id] = graph.graph_id
                 if body is not None and not body.is_reduction_loop:
                     edges.append((body_id, body.block_ids))
             if edges:
@@ -1413,10 +1699,16 @@ class DeviceIRAnalysis:
             if not graph.is_reduction_loop
             for node in graph.dot_nodes
         )
+        # A rolled reduction's lane-loop graph (``ReductionLoopGraphInfo``)
+        # is the compiler's: its node args are the body's live-ins (a
+        # broadcast factor read by every lane), never a loop-carried
+        # accumulator, so they must not pull a pure pointwise kernel out of
+        # the pointwise family.
         accumulator_inputs = tuple(
             node
             for graph_info in device_ir.graphs
             if isinstance(graph_info, ForLoopGraphInfo)
+            and not isinstance(graph_info, ReductionLoopGraphInfo)
             for node in graph_info.node_args
         )
         roots = tuple(
@@ -1478,6 +1770,35 @@ class DeviceIRAnalysis:
             for step in graph.live_tile_steps
         )
 
+    def kernel_has_unsized_value_or_access(self) -> bool:
+        """Whether an original graph has a value or a global memory access of
+        no known per-program size (see
+        ``GraphAnalysis.has_unsized_value_or_access``)."""
+        return any(
+            graph.has_unsized_value_or_access for graph in self.non_reduction_graphs
+        )
+
+    def kernel_load_vectors(
+        self,
+    ) -> tuple[tuple[int, LiveTile, int, frozenset[int]], ...]:
+        """Every load of the original graphs: its graph, value tile, vector
+        width and the reductions (``ReductionOperand.index``) its value feeds."""
+        return tuple(
+            (graph.graph_id, tile, vector, fed)
+            for graph in self.non_reduction_graphs
+            for tile, vector, fed in graph.load_vectors
+        )
+
+    def kernel_reduction_operands(self) -> tuple[ReductionOperand, ...]:
+        """Each reduction node of the original graphs with its input and output."""
+        return tuple(
+            ReductionOperand(graph.graph_id, block_id, input_tile, output_tile, index)
+            for graph in self.non_reduction_graphs
+            for index, (block_id, input_tile, output_tile) in enumerate(
+                graph.reduction_operands
+            )
+        )
+
     def _kernel_peak_role_tiles(self, field: str) -> tuple[LiveTile, ...]:
         """Peak role-specific tile set after adding ancestor loop graphs."""
         tiles_of = {
@@ -1526,7 +1847,9 @@ class DeviceIRAnalysis:
             matches = [
                 info.block_id
                 for info in env.block_sizes
-                if info.reduction and next_power_of_2(info.size_hint()) == extent
+                if info.reduction
+                and env.registered_extent_owner(info.block_id) is None
+                and next_power_of_2(info.size_hint()) == extent
             ]
             if len(matches) == 1:
                 return matches[0]
@@ -1569,146 +1892,236 @@ class DeviceIRAnalysis:
 
     def memory_op_facts(
         self,
+        device_ir: DeviceIR,
         env: CompileEnvironment,
         host: HostFunction,
     ) -> list[MemoryOpFact]:
-        """Record one fact for every load/store in indexing-slot order."""
+        """Record one fact for every load/store, in the order code generation
+        lowers them.
+
+        Code generation numbers the ``indexing`` and ``load_eviction_policies``
+        slots in the order it lowers the loads and stores
+        (``codegen_node_order``): a root's loads ahead of a nested loop take
+        their slots before the loop's.  This is the order of the configs that
+        roll no reduction; ``DeviceIR.config_memory_op_facts`` gives the
+        order of any config.  Codegen lowers a ``while`` condition ahead of the
+        loop and again at the end of its body: a load there has a fact for
+        each, unless the backend's loads keep their slots when lowered again
+        (``Backend.relowered_memory_ops_take_new_slots``).  A load of a
+        ``tile.index`` value or of a stack tensor takes no ``indexing`` slot
+        (``takes_indexing_slot``): its fact keeps its place and its
+        ``load_eviction_policies`` slot (the Pallas lowering gives it none,
+        but reads neither list), and has one of the ``indexing`` slots after
+        the others, which code generation never reads.  Each node keeps its
+        facts in ``MEMORY_OP_FACT_META``, which the copies a config's codegen
+        graphs make of it carry.
+
+        Where a config's block sizes decide an ``if``'s condition, the CuTe
+        lowering emits only the live branch: the loads of the other branch
+        take no ``load_eviction_policies`` slots in its code, and the loads
+        after them take earlier ones than here.
+        """
         from ..language import memory_ops
+        from .device_ir import MEMORY_OP_FACT_META
+        from .device_ir import memory_op_slots
 
         load_op = memory_ops.load
         store_op = memory_ops.store
+        resolve = _placeholder_resolver(device_ir)
         operand_positions = matmul_operand_positions()
         operands: dict[torch.fx.Node, str] = {}
         records: list[tuple[torch.fx.Node, MemoryOpFact]] = []
-        memory_op_index = 0
         eviction_index = 0
 
         for graph_analysis in self.graphs:
-            reduction_axis_by_id = graph_analysis.reduction_axis_by_node_id
-            reduction_nodes = set(reduction_axis_by_id)
             for node in graph_analysis.nodes:
-                if node.op != "call_function":
-                    continue
-
-                positions = operand_positions.get(node.target)
-                if positions is not None:
-                    for arg_index, operand in (
-                        (positions[0], "lhs"),
-                        (positions[1], "rhs"),
-                    ):
-                        if arg_index < len(node.args):
-                            load = trace_back_to_load(node.args[arg_index], load_op)
-                            if load is not None:
-                                operands.setdefault(load, operand)
-                    continue
-
-                is_load = node.target is load_op
-                if not (is_load or node.target is store_op):
-                    continue
-
-                this_eviction_index: int | None = None
-                if is_load and _load_needs_eviction_tunable(node):
-                    this_eviction_index = eviction_index
-                    eviction_index += 1
-
-                fake = _accessed_tensor_fake(node)
-                origin = host.tensor_to_origin.get(fake) if fake is not None else None
-
-                reductions_fed: tuple[tuple[int, int], ...] = ()
-                stores_fed: tuple[tuple[int | None, ...], ...] = ()
-                if is_load:
-                    feeds, stores_fed = _classify_load_dataflow(
-                        node,
-                        reduction_nodes,
-                        env,
-                    )
-                    per_axis: dict[int, int] = {}
-                    for fed_id in feeds:
-                        axis = reduction_axis_by_id[fed_id]
-                        per_axis[axis] = per_axis.get(axis, 0) + 1
-                    reductions_fed = tuple(sorted(per_axis.items()))
-
-                indexed_block_ids: tuple[int | None, ...] = ()
-                subscript_block_ids: tuple[int | None, ...] = ()
-                subscript_strides: tuple[int, ...] = ()
-                subscript_index_scales: tuple[int, ...] = ()
-                subscript_affine_block_ids: tuple[int | None, ...] = ()
-                subscript_extents: tuple[int, ...] = ()
-                inner_extent: int | None = None
-                accessed_numel = 0
-                if fake is not None:
-                    accessed_numel = 1
-                    fake_strides = fake.stride()
-                    for dim_index, dim_size in enumerate(fake.shape):
-                        if fake_strides[dim_index] != 0:
-                            accessed_numel *= env.size_hint(dim_size)
-                    index_list = node.args[1] if len(node.args) >= 2 else None
-                    if isinstance(index_list, (list, tuple)):
-                        indexed_positions = [
-                            position
-                            for position, subscript in enumerate(index_list)
-                            if not isinstance(subscript, int) and position < fake.ndim
-                        ]
-                        indexed_block_ids = tuple(
-                            env.resolve_block_id(fake.shape[position])
-                            for position in indexed_positions
-                        )
-                        subscript_block_ids = tuple(
-                            _subscript_block_id(env, index_list[position])
-                            for position in indexed_positions
-                        )
-                        subscript_strides = tuple(
-                            env.size_hint(fake_strides[position])
-                            for position in indexed_positions
-                        )
-                        affine = [
-                            subscript_index_scale(env, index_list[position])
-                            for position in indexed_positions
-                        ]
-                        subscript_affine_block_ids = tuple(
-                            block_id for block_id, _scale in affine
-                        )
-                        subscript_index_scales = tuple(
-                            scale for _block_id, scale in affine
-                        )
-                        subscript_extents = tuple(
-                            env.size_hint(fake.shape[position])
-                            for position in indexed_positions
-                        )
-                    if fake.ndim >= 2:
-                        inner_extent = env.size_hint(fake.shape[-1])
-
-                records.append(
-                    (
-                        node,
-                        MemoryOpFact(
-                            indexing_index=memory_op_index,
-                            kind="load" if is_load else "store",
-                            eviction_index=this_eviction_index,
-                            tensor_name=origin.root_rw_name() if origin else None,
-                            dtype=fake.dtype if fake is not None else None,
-                            ndim=fake.ndim if fake is not None else 0,
-                            num_reuses=len(node.users) if is_load else 0,
-                            matmul_operand=None,
-                            graph_id=graph_analysis.graph_id,
-                            reductions_fed=reductions_fed,
-                            stores_fed=stores_fed,
-                            indexed_block_ids=indexed_block_ids,
-                            inner_extent=inner_extent,
-                            subscript_block_ids=subscript_block_ids,
-                            subscript_strides=subscript_strides,
-                            subscript_index_scales=subscript_index_scales,
-                            subscript_affine_block_ids=subscript_affine_block_ids,
-                            subscript_extents=subscript_extents,
-                            accessed_numel=accessed_numel,
-                        ),
-                    )
+                positions = (
+                    operand_positions.get(node.target)
+                    if node.op == "call_function"
+                    else None
                 )
-                memory_op_index += 1
+                if positions is None:
+                    continue
+                for arg_index, operand in (
+                    (positions[0], "lhs"),
+                    (positions[1], "rhs"),
+                ):
+                    if arg_index < len(node.args):
+                        load = trace_back_to_load(node.args[arg_index], load_op)
+                        if load is not None:
+                            operands.setdefault(load, operand)
 
-        return [
-            fact._replace(matmul_operand=operands.get(node)) for node, fact in records
-        ]
+        for graph_id, node, memory_op_index in memory_op_slots(
+            device_ir.graphs, device_ir.root_ids
+        ):
+            is_load = node.target is load_op
+            if not (is_load or node.target is store_op):
+                continue
+            graph_analysis = self.by_id[graph_id]
+            reduction_axis_by_id = graph_analysis.reduction_axis_by_node_id
+            this_eviction_index: int | None = None
+            if is_load and _load_needs_eviction_tunable(node):
+                this_eviction_index = eviction_index
+                eviction_index += 1
+
+            fake = _accessed_tensor_fake(node)
+            origin = host.tensor_to_origin.get(fake) if fake is not None else None
+
+            reductions_fed: tuple[tuple[int, int], ...] = ()
+            stores_fed: tuple[tuple[int | None, ...], ...] = ()
+            if is_load:
+                feeds, stores_fed = _classify_load_dataflow(
+                    node,
+                    reduction_axis_by_id.keys(),
+                    env,
+                )
+                per_axis: dict[int, int] = {}
+                for fed_id in feeds:
+                    axis = reduction_axis_by_id[fed_id]
+                    per_axis[axis] = per_axis.get(axis, 0) + 1
+                reductions_fed = tuple(sorted(per_axis.items()))
+
+            indexed_block_ids: tuple[int | None, ...] = ()
+            subscript_block_ids: tuple[int | None, ...] = ()
+            subscript_strides: tuple[int, ...] = ()
+            subscript_index_scales: tuple[int, ...] = ()
+            subscript_affine_block_ids: tuple[int | None, ...] = ()
+            subscript_extents: tuple[int, ...] = ()
+            gather_numel: int | None = None
+            row_gather: bool | None = None
+            loaded_index_block_ids: tuple[int | None, ...] = ()
+            subscript_is_scalar: tuple[bool, ...] = ()
+            inner_extent: int | None = None
+            accessed_numel = 0
+            new_axes = 0
+            if fake is not None:
+                accessed_numel = 1
+                fake_strides = fake.stride()
+                for dim_index, dim_size in enumerate(fake.shape):
+                    if fake_strides[dim_index] != 0:
+                        accessed_numel *= env.size_hint(dim_size)
+                index_list = node.args[1] if len(node.args) >= 2 else None
+                if isinstance(index_list, (list, tuple)):
+                    indexed = fact_subscripts(fake.ndim, index_list)
+                    new_axes = sum(subscript is None for subscript in index_list)
+                    indexed_block_ids = tuple(
+                        env.resolve_block_id(fake.shape[dim]) for dim, _ in indexed
+                    )
+                    subscript_block_ids = tuple(
+                        _subscript_block_id(env, subscript) for _, subscript in indexed
+                    )
+                    subscript_strides = tuple(
+                        env.size_hint(fake_strides[dim]) for dim, _ in indexed
+                    )
+                    affine = [
+                        subscript_index_scale(env, subscript)
+                        for _, subscript in indexed
+                    ]
+                    subscript_affine_block_ids = tuple(
+                        block_id for block_id, _scale in affine
+                    )
+                    subscript_index_scales = tuple(scale for _block_id, scale in affine)
+                    subscript_extents = tuple(
+                        env.size_hint(fake.shape[dim]) for dim, _ in indexed
+                    )
+                    subscript_is_scalar = tuple(
+                        is_scalar_subscript(subscript) for _, subscript in indexed
+                    )
+                    # Every subscript with the dim it addresses: ``None`` adds
+                    # an axis and addresses no dim of the tensor
+                    # (``dim_subscripts``).  In a rolled or nested graph a
+                    # subscript computed outside it is a placeholder: read
+                    # what it stands for.
+                    addressed = [
+                        (
+                            dim,
+                            resolve(k)
+                            if isinstance(k, torch.fx.Node)
+                            else cast("torch.fx.node.Argument", k),
+                        )
+                        for dim, k in dim_subscripts(fake.ndim, index_list)
+                    ]
+                    subscripts = [k for _, k in addressed]
+                    if any(_is_gather_subscript(env, k) for k in subscripts):
+                        gather_numel = _numel_at_unit_tiles(
+                            env, _indexed_region_sizes(env, fake, index_list)
+                        )
+                    # An address that waits on another load. It takes rows
+                    # of what the loaded index picks when the other
+                    # subscripts span more than one element and no loaded
+                    # index addresses a stride-1 dim, which scatters the
+                    # elements themselves. Either way it fetches once for
+                    # each element of its loaded indices.
+                    loaded = [_reads_memory(k, resolve) for k in subscripts]
+                    if any(loaded):
+                        row_gather = not any(
+                            is_loaded and env.size_hint(fake_strides[dim]) == 1
+                            for (dim, _), is_loaded in zip(
+                                addressed, loaded, strict=True
+                            )
+                        ) and _spans_several(
+                            env,
+                            _indexed_region_sizes(
+                                env,
+                                fake,
+                                [
+                                    0 if is_loaded else k
+                                    for k, is_loaded in zip(
+                                        subscripts, loaded, strict=True
+                                    )
+                                ],
+                            ),
+                        )
+                        loaded_index_block_ids = tuple(
+                            env.resolve_block_id(size)
+                            for k, is_loaded in zip(subscripts, loaded, strict=True)
+                            if is_loaded
+                            for size in _index_dims(k)
+                        )
+                if fake.ndim >= 2:
+                    inner_extent = env.size_hint(fake.shape[-1])
+
+            records.append(
+                (
+                    node,
+                    MemoryOpFact(
+                        indexing_index=memory_op_index,
+                        kind="load" if is_load else "store",
+                        eviction_index=this_eviction_index,
+                        tensor_name=origin.root_rw_name() if origin else None,
+                        dtype=fake.dtype if fake is not None else None,
+                        ndim=fake.ndim if fake is not None else 0,
+                        num_reuses=len(node.users) if is_load else 0,
+                        matmul_operand=None,
+                        graph_id=graph_analysis.graph_id,
+                        reductions_fed=reductions_fed,
+                        stores_fed=stores_fed,
+                        indexed_block_ids=indexed_block_ids,
+                        inner_extent=inner_extent,
+                        subscript_block_ids=subscript_block_ids,
+                        subscript_strides=subscript_strides,
+                        subscript_index_scales=subscript_index_scales,
+                        subscript_affine_block_ids=subscript_affine_block_ids,
+                        subscript_extents=subscript_extents,
+                        accessed_numel=accessed_numel,
+                        gather_numel=gather_numel,
+                        row_gather=row_gather,
+                        loaded_index_block_ids=loaded_index_block_ids,
+                        new_axes=new_axes,
+                        subscript_is_scalar=subscript_is_scalar,
+                    ),
+                )
+            )
+
+        facts = []
+        node_facts: dict[torch.fx.Node, list[MemoryOpFact]] = {}
+        for node, fact in records:
+            fact = fact._replace(matmul_operand=operands.get(node))
+            node_facts.setdefault(node, []).append(fact)
+            facts.append(fact)
+        for node, lowered in node_facts.items():
+            node.meta[MEMORY_OP_FACT_META] = tuple(lowered)
+        return facts
 
     def tile_accesses(
         self,
@@ -1718,175 +2131,339 @@ class DeviceIRAnalysis:
     ) -> tuple[TileAccess, ...]:
         """Record allocation-coordinate accesses used for cross-root scheduling."""
         from ..language import memory_ops
-        from ..language.atomic_ops import ATOMIC_OPS
+        from ..language.reduce_ops import _reduce
+        from ..language.scan_ops import _associative_scan
+        from .cross_loop_codegen import _launch_writes
+        from .device_ir import codegen_node_order
+        from .device_ir import memory_op_slots
+        from .loop_dependency_checker import flat_offset_loads
+        from .loop_dependency_checker import memory_effects
+        from .loop_dependency_checker import target_tensor
+        from .tile_dependency import Span
         from .tile_dependency import TileAccess
+        from .tile_dependency import kernel_evaluator
+        from .tile_dependency import memory_op_lanes
+        from .tile_dependency import memory_op_spans
         from .tile_dependency import owner_roots_by_graph_id
 
         if len(device_ir.root_ids) <= 1:
             return ()
+        # Loads of the tensor they are passed at flat offsets (a footprint of
+        # the whole tensor), not memory ops of the indexing config.
+        flat_loads = flat_offset_loads()
 
         graph_owners = owner_roots_by_graph_id(device_ir)
-        allocation_ids: dict[torch.UntypedStorage, int] = {}
+
+        def owners_of(graph_id: int) -> tuple[int, ...]:
+            return graph_owners[graph_id] if graph_id < len(graph_owners) else ()
+
+        # A root whose only effects are prefetches warms caches and nothing
+        # else: when its loads only steer prefetch addresses (a newer value
+        # warms another line and changes no result), later writes need not
+        # wait for them (``TileAccess.hint``).  So a root with a loop, a print
+        # or an effect is no such root, nor one where a loaded value reaches a
+        # load's operands (an index, a mask: a stale or newer value could make
+        # it read out of bounds) or a load sits in a branch (its condition may
+        # be such a value).
+        prefetching = {
+            root
+            for graph_analysis in self.graphs
+            if any(
+                node.op == "call_function" and node.target is memory_ops.prefetch
+                for node in graph_analysis.nodes
+            )
+            for root in owners_of(graph_analysis.graph_id)
+        }
+        combine_callers = {
+            node.args[0]: graph_analysis.graph_id
+            for graph_analysis in self.graphs
+            for node in graph_analysis.nodes
+            if node.op == "call_function"
+            and node.target in (_reduce, _associative_scan)
+        }
+
+        def hint_owners_of(graph_id: int) -> tuple[int, ...]:
+            # A reduction's or scan's combine function is a graph no loop
+            # owns: it runs in the roots that call it.
+            while graph_id in combine_callers:
+                graph_id = combine_callers[graph_id]
+            return owners_of(graph_id)
+
+        effectful: set[int] = set()
+        if prefetching:
+            for graph_analysis in self.graphs:
+                owners = hint_owners_of(graph_analysis.graph_id)
+                if not prefetching.intersection(owners):
+                    continue
+                for node in graph_analysis.nodes:
+                    if node.op == "call_function" and (
+                        node.target in _HINT_BREAKING_OPS
+                        or is_effectful_void_op(node)
+                        or _may_access_memory_unseen(node, host.compiler_state)
+                    ):
+                        effectful.update(owners)
+                        break
+
+        def steers_only(root: int) -> bool:
+            top = device_ir.root_ids[root]
+            loaded: set[torch.fx.Node] = set()
+            for graph_analysis in self.graphs:
+                graph_id = graph_analysis.graph_id
+                if root not in hint_owners_of(graph_id):
+                    continue
+                for node in graph_analysis.nodes:
+                    if node.op != "call_function":
+                        continue
+                    reads = node.all_input_nodes
+                    effects = memory_effects(node)
+                    if any(e.reach == "coordinate" for e in effects):
+                        return False  # a loaded coordinate steers its op
+                    if (
+                        effects
+                        and effects[0].kind == "read"
+                        and effects[0].reach != "opaque"
+                    ):
+                        if graph_id != top or not loaded.isdisjoint(reads):
+                            return False
+                        loaded.add(node)
+                    elif graph_id == top and not loaded.isdisjoint(reads):
+                        loaded.add(node)
+            return True
+
+        hint_roots = {root for root in prefetching - effectful if steers_only(root)}
+        # Each memory op's spans, from the footprint evaluator of the IR; the
+        # allocations the launch writes (None: any): a load of this rank's copy
+        # of any other one reads one value for the whole launch.
+        with host.lent_device_ir(device_ir):
+            evaluator = kernel_evaluator(fold=False)
+            written = _launch_writes()
+        allocation_ids: dict[int, int] = {}
         accesses: list[TileAccess] = []
-        memory_op_index = 0
+        # The indexing slot of each load and store: codegen numbers them in
+        # the order it lowers them (one in a ``while`` condition keeps its
+        # first slot here).
+        slots: dict[torch.fx.Node, int] = {}
+        for _graph_id, node, slot in memory_op_slots(
+            device_ir.graphs, device_ir.root_ids
+        ):
+            if node.target in (memory_ops.load, memory_ops.store):
+                slots.setdefault(node, slot)
+        # Each op's position in that order among those with tile accesses,
+        # every kind (program order).
+        positions: dict[torch.fx.Node, int] = {}
+        for _graph_id, node in codegen_node_order(device_ir.graphs, device_ir.root_ids):
+            if memory_effects(node):
+                positions.setdefault(node, len(positions))
+
+        # Tensor arguments that overlap at run time are one allocation
+        # (``CompileEnvironment.input_storage_aliases``, which the binding's
+        # key partitions by), keyed by its first argument's storage.
+        aliases = env.input_storage_aliases
+        overlapping = set(aliases.values())
+
+        def allocation_of(fake: torch.Tensor) -> tuple[int, int | None] | None:
+            """The local allocation a tensor views (``id`` of its storage) and
+            the rank whose copy a peer view reaches (None: this rank's), or
+            None when unknown."""
+            source = host.compiler_state.ssa_source(fake)
+            if source is None:
+                return None
+            storage = source.untyped_storage()
+            peer = host.compiler_state.peer_views.get(storage, (storage, None))
+            if peer is None:
+                return None  # a peer view of no known owner
+            storage, owner_rank = peer
+            return aliases.get(id(storage), id(storage)), owner_rank
+
+        def uniform_tensor(fake: torch.Tensor) -> object | None:
+            allocation = allocation_of(fake)
+            origin = host.tensor_to_origin.get(fake)
+            if (
+                allocation is None
+                or allocation[1] is not None
+                or written is None
+                or allocation[0] in written
+                or origin is None
+                or origin.root_rw_name() is None
+            ):
+                return None
+            # The whole host path (gates[0] and gates[1] differ).
+            return (
+                origin.host_str(),
+                str(fake.dtype),
+                tuple(map(str, fake.shape)),
+                tuple(map(str, fake.stride())),
+                str(fake.storage_offset()),
+            )
 
         for graph_analysis in self.graphs:
             for graph_node_index, node in enumerate(graph_analysis.nodes):
                 if node.op != "call_function":
                     continue
-                is_load = node.target is memory_ops.load
-                is_store = node.target is memory_ops.store
-                is_atomic = node.target in ATOMIC_OPS
-                if not (is_load or is_store or is_atomic):
-                    if env.process_group_name is not None and (
-                        _may_access_memory_unseen(node, host.compiler_state)
-                    ):
-                        raise exc.CrossLoopSchedulingError(
-                            f"because {node.name} may access another rank's "
-                            "memory outside a load or store"
-                        )
-                    continue
-
-                fake = _accessed_tensor_fake(node)
-                if fake is not None:
-                    # An SSA copy stands for its source; an ambiguous join is unknown.
-                    fake = host.compiler_state.ssa_source(fake)
-                origin = host.tensor_to_origin.get(fake) if fake is not None else None
-                allocation_id = -1
-                owner_rank: int | None = None
-                tensor_shape: tuple[sympy.Expr, ...] = ()
-                tensor_strides: tuple[sympy.Expr, ...] = ()
-                storage_offset: sympy.Expr = sympy.Integer(0)
-                subscript_dims: tuple[int, ...] = ()
-                subscript_affine_block_ids: tuple[int | None, ...] = ()
-                subscript_index_scales: tuple[int, ...] = ()
-                subscript_offsets: tuple[int | None, ...] = ()
-                subscript_is_scalar: tuple[bool, ...] = ()
-                subscript_is_full_slice: tuple[bool, ...] = ()
-                subscript_static_extents: tuple[int | None, ...] = ()
-                subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
-                affine_subscript_ranges = None
-                layout_is_symbolically_exact = False
-
-                if fake is not None:
-                    storage = fake.untyped_storage()
-                    # A peer view stands for the local allocation on its owner rank.
-                    allocation = host.compiler_state.peer_views.get(
-                        storage, (storage, None)
-                    )
-                    if allocation is not None:
-                        storage, owner_rank = allocation
-                        allocation_id = allocation_ids.setdefault(
-                            storage, len(allocation_ids)
-                        )
-
-                    def symbolic_layout_value(
-                        value: int | torch.SymInt,
-                    ) -> sympy.Expr:
-                        if type(value) is int:
-                            return sympy.Integer(value)
-                        if not isinstance(value, torch.SymInt):
-                            raise TypeError(
-                                "tensor layout values must be integers or SymInts"
-                            )
-                        return env.shape_env.simplify(_symint_sympy_expr(value))
-
-                    raw_layout = (
-                        *fake.shape,
-                        *fake.stride(),
-                        fake.storage_offset(),
-                    )
-                    symbolic_layout = tuple(
-                        symbolic_layout_value(value) for value in raw_layout
-                    )
-                    layout_is_symbolically_exact = not any(
-                        _has_unbacked(expression) for expression in symbolic_layout
-                    )
-                    rank = fake.ndim
-                    tensor_shape = symbolic_layout[:rank]
-                    tensor_strides = symbolic_layout[rank : 2 * rank]
-                    storage_offset = symbolic_layout[-1]
-                    index_list = node.args[1] if len(node.args) >= 2 else None
-                    if isinstance(index_list, (list, tuple)):
-                        subscript_dims = tuple(range(min(len(index_list), fake.ndim)))
-                        affine = tuple(
-                            _subscript_affine(env, host, index_list[position])
-                            for position in subscript_dims
-                        )
-                        subscript_affine_block_ids = tuple(item[0] for item in affine)
-                        subscript_index_scales = tuple(item[1] for item in affine)
-                        subscript_offsets = tuple(item[2] for item in affine)
-                        subscript_is_scalar = tuple(item[3] for item in affine)
-                        subscript_is_full_slice = tuple(
-                            _subscript_is_full_slice(index_list[position])
-                            for position in subscript_dims
-                        )
-                        subscript_static_extents = tuple(
-                            _subscript_static_extent(index_list[position])
-                            for position in subscript_dims
-                        )
-                        subscript_dense_spans = tuple(
-                            _subscript_dense_span(env, host, index_list[position])
-                            for position in subscript_dims
-                        )
-                        if fake.ndim == 1 and subscript_dims == (0,):
-                            affine_subscript_ranges = _affine_subscript_ranges(
-                                env,
-                                index_list[0],
-                            )
-
-                if allocation_id < 0 and env.process_group_name is not None:
-                    # A barrier cannot order an unknown access against other ranks.
+                is_flat_load = node.target in flat_loads
+                effects = memory_effects(node)
+                if (
+                    (not effects or effects[0].reach == "opaque" or is_flat_load)
+                    and env.process_group_name is not None
+                    and _may_access_memory_unseen(node, host.compiler_state)
+                ):
+                    # A flat load of symmetric memory is no peer load either.
                     raise exc.CrossLoopSchedulingError(
-                        "because a memory operation's allocation identity is "
-                        "unavailable"
+                        f"because {node.name} may access another rank's "
+                        "memory outside a load or store"
                     )
-                has_explicit_mask = (
-                    not is_atomic
-                    and len(node.args) > (2 if is_load else 3)
-                    and node.args[2 if is_load else 3] is not None
-                )
-                owner_roots = (
-                    graph_owners[graph_analysis.graph_id]
-                    if graph_analysis.graph_id < len(graph_owners)
-                    else ()
-                )
-                if owner_roots:
-                    node.meta[TILE_ACCESS_META] = tuple(
-                        range(len(accesses), len(accesses) + len(owner_roots))
+                owner_roots = owners_of(graph_analysis.graph_id)
+                first_access = len(accesses)
+                for target, kind, reach in effects:
+                    is_load, is_atomic = kind == "read", kind == "atomic"
+                    # Only the op's own subscript places an access: an opaque
+                    # op may reach anywhere in an allocation it is given,
+                    # through its pointer, and a coordinate is read whole.
+                    indexed = reach == "indexed"
+                    # The new axes (``None``) of the op's own subscript: axes
+                    # of its value that are no dim of the tensor.
+                    index = node.args[1] if indexed and len(node.args) > 1 else None
+                    new_axes = (
+                        sum(entry is None for entry in index)
+                        if isinstance(index, (list, tuple))
+                        else 0
                     )
-                for owner_root in owner_roots:
-                    accesses.append(
-                        TileAccess(
-                            access_id=len(accesses),
-                            memory_op_index=memory_op_index if not is_atomic else -1,
-                            graph_id=graph_analysis.graph_id,
-                            root=owner_root,
-                            allocation_id=allocation_id,
-                            owner_rank=owner_rank,
-                            dtype=fake.dtype if fake is not None else None,
-                            kind="load" if is_load else "store",
-                            tensor_name=origin.root_rw_name() if origin else None,
-                            tensor_shape=tensor_shape,
-                            tensor_strides=tensor_strides,
-                            storage_offset=storage_offset,
-                            subscript_dims=subscript_dims,
-                            subscript_affine_block_ids=subscript_affine_block_ids,
-                            subscript_index_scales=subscript_index_scales,
-                            subscript_offsets=subscript_offsets,
-                            subscript_is_scalar=subscript_is_scalar,
-                            has_explicit_mask=has_explicit_mask,
-                            subscript_is_full_slice=subscript_is_full_slice,
-                            subscript_static_extents=subscript_static_extents,
-                            subscript_dense_spans=subscript_dense_spans,
-                            is_atomic=is_atomic,
-                            layout_is_symbolically_exact=layout_is_symbolically_exact,
-                            graph_node_index=graph_node_index,
-                            affine_subscript_ranges=affine_subscript_ranges,
+                    fake = target_tensor(target)
+                    if fake is not None:
+                        # An SSA copy stands for its source; an ambiguous join is unknown.
+                        fake = host.compiler_state.ssa_source(fake)
+                    origin = (
+                        host.tensor_to_origin.get(fake) if fake is not None else None
+                    )
+                    allocation_id = -1
+                    owner_rank: int | None = None
+                    tensor_shape: tuple[sympy.Expr, ...] = ()
+                    tensor_strides: tuple[sympy.Expr, ...] = ()
+                    storage_offset: sympy.Expr = sympy.Integer(0)
+                    spans: tuple[Span | None, ...] = ()
+                    data_dims: frozenset[int] = frozenset()
+                    lane_axes: tuple[int | None, ...] = ()
+                    point_dims: frozenset[int] = frozenset()
+                    layout_is_symbolically_exact = False
+                    layout_is_injective = False
+
+                    if fake is not None:
+                        # A peer view stands for the local allocation on its owner
+                        # rank; an unmapped peer view has none (allocation_id
+                        # stays -1 and the check below rejects the kernel).
+                        allocation = allocation_of(fake)
+                        placed = True
+                        if allocation is not None:
+                            storage, owner_rank = allocation
+                            allocation_id = allocation_ids.setdefault(
+                                storage, len(allocation_ids)
+                            )
+                            # Each of the overlapping arguments sits where the call
+                            # puts it: the binding fixes its layout, not its offset
+                            # from the others.
+                            placed = storage not in overlapping
+
+                        def symbolic_layout_value(
+                            value: int | torch.SymInt,
+                        ) -> sympy.Expr:
+                            if type(value) is int:
+                                return sympy.Integer(value)
+                            if not isinstance(value, torch.SymInt):
+                                raise TypeError(
+                                    "tensor layout values must be integers or SymInts"
+                                )
+                            return env.shape_env.simplify(_symint_sympy_expr(value))
+
+                        raw_layout = (
+                            *fake.shape,
+                            *fake.stride(),
+                            fake.storage_offset(),
                         )
+                        symbolic_layout = tuple(
+                            symbolic_layout_value(value) for value in raw_layout
+                        )
+                        layout_is_symbolically_exact = (
+                            indexed
+                            and placed
+                            and not any(map(_has_unbacked, symbolic_layout))
+                        )
+                        # A summary: reading a specialized stride's value here
+                        # must not specialize the symbols it shares for codegen.
+                        with env.shape_env.suppress_guards():
+                            layout_is_injective = env.layout_is_non_overlapping(fake)
+                        rank = fake.ndim
+                        tensor_shape = symbolic_layout[:rank]
+                        tensor_strides = symbolic_layout[rank : 2 * rank]
+                        storage_offset = symbolic_layout[-1]
+                        # Local views of a symmetric allocation are placed from its
+                        # base, as its peer views are.
+                        base = host.compiler_state.symmetric_bases.get(
+                            fake.untyped_storage()
+                        )
+                        if base is not None:
+                            storage_offset = env.shape_env.simplify(
+                                storage_offset - sympy.sympify(base)
+                            )
+                        if reach != "coordinate":
+                            with host.lent_device_ir(device_ir):
+                                spans, data_dims = memory_op_spans(
+                                    evaluator, node, [*map(_to_sympy, fake.size())]
+                                )
+                            lane_axes, point_dims = memory_op_lanes(node, fake.ndim)
+
+                    if allocation_id < 0 and env.process_group_name is not None:
+                        # A barrier cannot order an unknown access against other ranks.
+                        raise exc.CrossLoopSchedulingError(
+                            "because a memory operation's allocation identity is "
+                            "unavailable"
+                        )
+                    has_explicit_mask = (
+                        indexed
+                        and not is_atomic
+                        and len(node.args) > (2 if is_load else 3)
+                        and node.args[2 if is_load else 3] is not None
                     )
-                if not is_atomic:
-                    memory_op_index += 1
+                    mask_uniform_terms: frozenset[object] = frozenset()
+                    mask_is_uniform = False
+                    if has_explicit_mask and not is_flat_load:
+                        mask_uniform_terms, mask_is_uniform = _launch_uniform_terms(
+                            node.args[2 if is_load else 3], uniform_tensor
+                        )
+                    for owner_root in owner_roots:
+                        accesses.append(
+                            TileAccess(
+                                access_id=len(accesses),
+                                memory_op_index=slots.get(node, -1) if indexed else -1,
+                                program_index=positions.get(node, -1),
+                                graph_id=graph_analysis.graph_id,
+                                root=owner_root,
+                                allocation_id=allocation_id,
+                                owner_rank=owner_rank,
+                                dtype=fake.dtype if fake is not None else None,
+                                # An atomic as a write: it orders every hazard
+                                # its read would, and commuting ones too.
+                                kind="load" if is_load else "store",
+                                tensor_name=origin.root_rw_name() if origin else None,
+                                tensor_shape=tensor_shape,
+                                tensor_strides=tensor_strides,
+                                storage_offset=storage_offset,
+                                has_explicit_mask=has_explicit_mask,
+                                mask_uniform_terms=mask_uniform_terms,
+                                mask_is_uniform=mask_is_uniform,
+                                spans=spans,
+                                data_dims=data_dims,
+                                lane_axes=lane_axes,
+                                point_dims=point_dims,
+                                is_atomic=is_atomic,
+                                layout_is_symbolically_exact=layout_is_symbolically_exact,
+                                layout_is_injective=layout_is_injective,
+                                graph_node_index=graph_node_index,
+                                hint=is_load and owner_root in hint_roots,
+                                new_axes=new_axes,
+                            )
+                        )
+                if ids := tuple(range(first_access, len(accesses))):
+                    node.meta[TILE_ACCESS_META] = ids
 
         return tuple(accesses)
 
@@ -1894,7 +2471,12 @@ class DeviceIRAnalysis:
         self,
         spec: ConfigSpec,
     ) -> PointwiseElementwiseFact | None:
-        """Build the fact for a pure, tile-independent elementwise kernel."""
+        """Build the fact for a pure, tile-independent elementwise kernel.
+
+        Any reduction rules it out, including the ones the reduction seeds do
+        not size (``SIZED_REDUCTION_CATEGORIES``): a partial one along a grid
+        tile (``tile.amax(0)``) depends on the tile.
+        """
         from ..language import memory_ops
         from ..language.atomic_ops import ATOMIC_OPS
         from ..language.inline_asm_ops import inline_asm_elementwise
@@ -1904,11 +2486,11 @@ class DeviceIRAnalysis:
         from ..language.scan_ops import _associative_scan
 
         reduction_fact = spec.reduction_kernel_fact
-        has_sized_reduction = reduction_fact is not None and any(
-            descriptor.category in SIZED_REDUCTION_CATEGORIES
-            for descriptor in reduction_fact.reductions
-        )
-        if has_sized_reduction or spec.matmul_facts or spec.accumulator_facts:
+        if (
+            (reduction_fact is not None and reduction_fact.reductions)
+            or spec.matmul_facts
+            or spec.accumulator_facts
+        ):
             return None
         if not spec.memory_op_facts or not spec.block_sizes:
             return None
@@ -2001,18 +2583,7 @@ class DeviceIRAnalysis:
                         compute_itemsize = max(compute_itemsize, itemsize)
                 if node.op == "call_function":
                     if node.target in unsafe_pointwise_ops:
-                        if (
-                            spec.backend_name != "cute"
-                            or node.target is not inline_asm_elementwise
-                            or len(node.args) != 6
-                            or node.args[5] != 1
-                        ):
-                            return None
-                        from .cute.pure_lane_packets import is_pure_scalar_assembly
-
-                        if not is_pure_scalar_assembly(
-                            node.args[0], node.args[1], node.args[4]
-                        ):
+                        if not spec.backend.pointwise_op_is_pure_scalar(node):
                             return None
                     base = getattr(node.target, "__name__", str(node.target)).split(
                         "."
@@ -2028,19 +2599,53 @@ class DeviceIRAnalysis:
         max_op_slab_numel = 1
         storage_itemsize = 1
         gather_stride = 1
+        # The loads behind a loaded index: along which blocks do the row loads
+        # pick their rows, and along which do the element gathers fetch.
+        # Whatever the slab rules below make of such a load, it is one: a
+        # table smaller than the output included.
+        row_load = False
+        row_block_ids: set[int | None] = set()
+        element_block_ids: list[int | None] = []
+        # The rolled alternative of a full slice's loop lists every op a second
+        # time, and a config runs one of the two. The copy reads a subscript
+        # computed outside the loop as a placeholder (KNOWN_GAPS.md,
+        # rolled-graph-subscripts-unresolved), so the widest op is the widest of
+        # the ops outside it.
+        rolled_graph_ids = {
+            graph.graph_id for graph in self.graphs if graph.is_reduction_loop
+        }
         for memory_fact in spec.memory_op_facts:
+            if memory_fact.kind == "load" and memory_fact.row_gather is not None:
+                if memory_fact.row_gather:
+                    row_load = True
+                    row_block_ids.update(memory_fact.loaded_index_block_ids)
+                else:
+                    element_block_ids.extend(memory_fact.loaded_index_block_ids)
+            # A broadcast operand is amortized. This stays ahead of the gather
+            # accounting: an op that touches less than the problem is not
+            # counted, however it is indexed.
             if memory_fact.dtype is None or memory_fact.accessed_numel < total_numel:
                 continue
-            slab_numel += memory_fact.accessed_numel // total_numel
-            op_slab = 1
-            for block_id, extent in zip(
-                memory_fact.subscript_affine_block_ids,
-                memory_fact.subscript_extents,
-                strict=True,
-            ):
-                if block_id is None or block_id not in tiled_ids:
-                    op_slab *= max(1, extent)
-            max_op_slab_numel = max(max_op_slab_numel, op_slab)
+            if memory_fact.gather_numel is not None:
+                # A gathered op is addressed once per index element, however
+                # long the gathered axis is. The tensor-size ratio would
+                # charge it the table's rows per index element (vocab /
+                # tokens for an embedding lookup), and the extents below the
+                # whole gathered axis.
+                op_slab = memory_fact.gather_numel
+                slab_numel += op_slab
+            else:
+                slab_numel += memory_fact.accessed_numel // total_numel
+                op_slab = 1
+                for block_id, extent in zip(
+                    memory_fact.subscript_affine_block_ids,
+                    memory_fact.subscript_extents,
+                    strict=True,
+                ):
+                    if block_id is None or block_id not in tiled_ids:
+                        op_slab *= max(1, extent)
+            if memory_fact.graph_id not in rolled_graph_ids:
+                max_op_slab_numel = max(max_op_slab_numel, op_slab)
             storage_itemsize = max(storage_itemsize, memory_fact.dtype.itemsize)
             for block_id, stride in zip(
                 memory_fact.subscript_block_ids,
@@ -2067,6 +2672,15 @@ class DeviceIRAnalysis:
             sfu_ops=sfu_op_count,
             gather_stride=gather_stride,
             max_op_slab_numel=max_op_slab_numel,
+            # An element gather beside the rows fetches once per element of
+            # its index. Along the blocks the rows are picked along
+            # (``scales[ids[tile]]``, one per row) that is nothing next to the
+            # rows; along any other axis it may be as much as they move.
+            row_gather=row_load
+            and all(
+                block_id is not None and block_id in row_block_ids
+                for block_id in element_block_ids
+            ),
         )
 
     def kernel_matmul_fact(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 from contextlib import ExitStack
 from contextlib import contextmanager
 import dataclasses
@@ -10,48 +9,34 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
-from typing import TYPE_CHECKING
 from typing import Any
+from typing import Callable
 from typing import Iterator
 from typing import cast
 from unittest.mock import MagicMock
+from unittest.mock import call
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from test._cute_binding import _mock_cuda_unavailable
+from test._cute_kernels import cute_matmul_bias
+from test._cute_kernels import cute_matmul_bias_residual_gelu
+from test._cute_kernels import cute_matmul_mma
+from test._cute_kernels import fresh
 
 import helion
+from helion import exc
 from helion._argument_device import _ArgumentDeviceResolver as _DeviceResolver
+from helion._compiler.autotuner_heuristics import HEURISTICS_BY_BACKEND
+from helion._compiler.autotuner_heuristics import _registered_backend
 from helion._compiler.autotuner_heuristics import compiler_promotion_specialization_key
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.autotuner_heuristics import compiler_seed_specialization_facts
-from helion._compiler.autotuner_heuristics.cute import (
-    _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES,
-)
-from helion._compiler.autotuner_heuristics.cute import (
-    _TCGEN05_GROUPED_WORKLIST_AUTOMATIC_SEED_LIMIT,
-)
-from helion._compiler.autotuner_heuristics.cute import CuteFlashAttentionHeuristic
-from helion._compiler.autotuner_heuristics.cute import CuteFp8GemmSkinnyMHeuristic
-from helion._compiler.autotuner_heuristics.cute import CuteTcgen05ClusterM2Heuristic
-from helion._compiler.autotuner_heuristics.cute import (
-    CuteTcgen05GroupedWorklistHeuristic,
-)
-from helion._compiler.autotuner_heuristics.cute import (
-    _bounded_grouped_worklist_seed_families,
-)
-from helion._compiler.autotuner_heuristics.cute import (
-    _filter_reachable_block_size_configs,
-)
-from helion._compiler.autotuner_heuristics.cute import _tcgen05_grouped_fact
-from helion._compiler.autotuner_heuristics.cute import _tcgen05_grouped_worklist_fact
-from helion._compiler.autotuner_heuristics.cute import (
-    _tcgen05_grouped_worklist_seed_family,
-)
+from helion._compiler.autotuner_heuristics import get_heuristics
 from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
 from helion._compiler.autotuner_heuristics.registry import (
     CompilerHeuristicSpecializationFact,
@@ -65,11 +50,96 @@ from helion._compiler.autotuner_heuristics.triton import TritonPointwiseSeedHeur
 from helion._compiler.autotuner_heuristics.triton import TritonReductionHeuristic
 from helion._compiler.autotuner_heuristics.triton import TritonSkinnyGemmHeuristic
 from helion._compiler.autotuner_heuristics.triton import _h100_matmul_tile
-from helion._compiler.backend import CuteBackend
-from helion._compiler.backend import TritonBackend
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.compile_environment import _symint_free_symbols
 from helion._compiler.cute import cute_flash
-from helion._compiler.cute.cute_flash import FLASH_AUTOTUNE_CONFIG_KEYS
+from helion._compiler.cute import target_facts
+from helion._compiler.cute.autotune.flash_surface import (
+    _legalize_cute_flash_compiler_seeds,
+)
+from helion._compiler.cute.autotune.flash_surface import _resolve_cute_flash_config
+from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
+from helion._compiler.cute.autotune.heuristics import CUTE_HEURISTICS
+from helion._compiler.cute.autotune.heuristics import CUTE_SEED_FACT_HEURISTICS
+from helion._compiler.cute.autotune.heuristics.cute import (
+    _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES,
+)
+from helion._compiler.cute.autotune.heuristics.cute import (
+    _TCGEN05_GROUPED_WORKLIST_AUTOMATIC_SEED_LIMIT,
+)
+from helion._compiler.cute.autotune.heuristics.cute import CuteFlashAttentionHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteFp8GemmSkinnyMHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CutePointwiseVecHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteResidentMultiRowHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteResidentRowHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteResidentRowWideClusterHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import CuteStridedReductionHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteTcgen05ClusterM2Heuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteTcgen05GroupedWorklistHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import CuteTileVecHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteTileVecWarpPerRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteTileVecWarpReduceHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import (
+    _bounded_grouped_worklist_seed_families,
+)
+from helion._compiler.cute.autotune.heuristics.cute import (
+    _filter_reachable_block_size_configs,
+)
+from helion._compiler.cute.autotune.heuristics.cute import _tcgen05_grouped_fact
+from helion._compiler.cute.autotune.heuristics.cute import (
+    _tcgen05_grouped_worklist_fact,
+)
+from helion._compiler.cute.autotune.heuristics.cute import (
+    _tcgen05_grouped_worklist_seed_family,
+)
+from helion._compiler.cute.autotune.heuristics.cute_column_per_sm import (
+    CuteColumnPerSmHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
+    CuteFallbackTileHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
+    CuteFullChunkRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
+    CuteLaneCarryOneWaveHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_launch_bounds import (
+    CutePointwiseMinBlocksHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_low_grid_cluster import (
+    CuteLowGridClusterHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
+    CuteRolledClusterPacketHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteFlooredPacketRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteLaneSplitCtaRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_strided_launch_bound import (
+    CuteStridedLaunchBoundHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_tile_vec_stored import (
+    CuteTileVecStoredHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_tile_vec_unmasked import (
+    CuteTileVecUnmaskedHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_transposed_slab_reduction import (
+    CuteTransposedSlabReductionHeuristic,
+)
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_KV_ORDER_KEY
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_LOOP_SPLIT_KEY
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_LPT_L2_SHIFT_KEY
@@ -98,7 +168,6 @@ from helion._compiler.cute.cute_flash import FLASH_EXP2_PACKET_KEY
 from helion._compiler.cute.cute_flash import FLASH_FIRST_LOAD_ORDER_KEY
 from helion._compiler.cute.cute_flash import FLASH_KV_ORDER_KEY
 from helion._compiler.cute.cute_flash import FLASH_KV_STAGE_KEY
-from helion._compiler.cute.cute_flash import FLASH_LEGACY_CONFIG_KEYS
 from helion._compiler.cute.cute_flash import FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS
 from helion._compiler.cute.cute_flash import FLASH_LOCAL_TMA_PARTITION_KEY
 from helion._compiler.cute.cute_flash import FLASH_MASKED_E2E_SCHEDULE_KEY
@@ -109,7 +178,6 @@ from helion._compiler.cute.cute_flash import FLASH_PACKED_REDUCE_KEY
 from helion._compiler.cute.cute_flash import FLASH_PERSISTENT_CTAS_PER_SM_KEY
 from helion._compiler.cute.cute_flash import FLASH_PERSISTENT_KEY
 from helion._compiler.cute.cute_flash import FLASH_PERSISTENT_LOOP_KEY
-from helion._compiler.cute.cute_flash import FLASH_PIPELINE_FAMILIES
 from helion._compiler.cute.cute_flash import FLASH_PIPELINE_FAMILY_KEY
 from helion._compiler.cute.cute_flash import FLASH_PRECOMPUTE_QK_DESC_KEY
 from helion._compiler.cute.cute_flash import FLASH_Q_TILE_COUNT_KEY
@@ -136,6 +204,9 @@ from helion._compiler.cute.cute_flash import flash_autotune_fragments
 from helion._compiler.cute.cute_flash import flash_effective_config_values
 from helion._compiler.cute.cute_flash import flash_exp2_packet_is_compound
 from helion._compiler.cute.cute_flash import resolve_flash_config
+from helion._compiler.cute.flash_knobs import FLASH_AUTOTUNE_CONFIG_KEYS
+from helion._compiler.cute.flash_knobs import FLASH_LEGACY_CONFIG_KEYS
+from helion._compiler.cute.flash_knobs import FLASH_PIPELINE_FAMILIES
 from helion._compiler.cute.flash_policy import get_flash_target_policy
 from helion._compiler.cute.flash_tuning import FlashCausalTuningPolicy
 from helion._compiler.cute.flash_tuning import FlashDenseTuningPolicy
@@ -155,7 +226,9 @@ from helion._compiler.cute.grouped_worklist_policy import (
 from helion._compiler.cute.memory_ops import (
     _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
 )
+from helion._compiler.cute.pipeline_smem import TCGEN05_PAIRED_MAX_AB_STAGES
 from helion._compiler.cute.pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
+from helion._compiler.cute.pipeline_smem import paired_pipeline_max_ab_stages
 from helion._compiler.cute.pipeline_smem import pipeline_smem_bytes
 from helion._compiler.cute.strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
@@ -172,6 +245,11 @@ from helion._compiler.cute.strategies import Tcgen05Strategy
 from helion._compiler.cute.tcgen05_config import CuteTcgen05Config
 from helion._compiler.cute.tcgen05_config import Tcgen05ClusterM2SearchConstraints
 from helion._compiler.cute.tcgen05_config import Tcgen05GroupedWorklistSmemFacts
+from helion._compiler.cute.tcgen05_config import facts
+from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import seeds
+from helion._compiler.cute.tcgen05_config import smem
+from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP,
 )
@@ -184,11 +262,15 @@ from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
 )
 from helion._compiler.cute.tcgen05_constants import (
+    TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT,
+)
+from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY,
 )
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_C_ACQUIRE_PLACEMENT_FIRST_IN_LOOP,
 )
+from helion._compiler.cute.tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
 from helion._compiler.cute.tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY,
@@ -269,31 +351,45 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from helion._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from helion._compiler.cute.tcgen05_constants import tcgen05_default_epilogue_tile_size
+from helion._compiler.device_ir_analysis import _extra_mask_keeps_vectors
+from helion._compiler.metal.backend import MetalBackend
+from helion._compiler.pallas.backend import PallasBackend
+from helion._compiler.triton.backend import TileIRBackend
+from helion._compiler.triton.backend import TritonBackend
 from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import TestCase
 from helion._testing import default_cute_mma_support
+from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_flash import memoized_flash_fragments
 from helion.autotuner import IntegerFragment
+from helion.autotuner import PowerOfTwoFragment
 from helion.autotuner.base_cache import BoundKernelInMemoryCacheKey
 from helion.autotuner.base_cache import LooseAutotuneCacheKey
 from helion.autotuner.base_cache import StrictAutotuneCacheKey
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
-from helion.autotuner.config_fragment import ConfigSpecFragment
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
+from helion.autotuner.config_spec import CuteVectorWidthSpec
 from helion.autotuner.config_spec import DotAxes
 from helion.autotuner.config_spec import DotAxisKind
 from helion.autotuner.config_spec import DotSite
 from helion.autotuner.config_spec import KernelMatmulFact
 from helion.autotuner.config_spec import LiveTile
 from helion.autotuner.config_spec import MatmulFact
+from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import ReductionCategory
 from helion.autotuner.config_spec import ReductionDescriptor
 from helion.autotuner.config_spec import ReductionKernelFact
@@ -309,9 +405,6 @@ from helion.runtime.kernel import _find_device as runtime_find_device
 from helion.runtime.kernel import _input_tensor_metadata
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 HOPPER_HARDWARE = HardwareInfo(
     device_kind="cuda",
@@ -342,6 +435,18 @@ A100_HARDWARE = HardwareInfo(
     hardware_name="NVIDIA A100",
     runtime_version="12.8",
     compute_capability="sm80",
+)
+A10G_HARDWARE = HardwareInfo(
+    device_kind="cuda",
+    hardware_name="NVIDIA A10G",
+    runtime_version="12.8",
+    compute_capability="sm86",
+)
+RTX5080_HARDWARE = HardwareInfo(
+    device_kind="cuda",
+    hardware_name="NVIDIA GeForce RTX 5080",
+    runtime_version="13.0",
+    compute_capability="sm120",
 )
 
 
@@ -546,7 +651,7 @@ def _grouped_worklist_bind_patches(
         if runtime_n_ptx is not None:
             stack.enter_context(
                 patch(
-                    "helion._compiler.autotuner_heuristics.cute."
+                    "helion._compiler.cute.autotune.heuristics.cute."
                     "tcgen05_runtime_n_ptx_compatible",
                     return_value=runtime_n_ptx,
                 )
@@ -558,40 +663,6 @@ def _grouped_worklist_bind_patches(
                     return_value=True,
                 )
             )
-        yield
-
-
-@contextlib.contextmanager
-def _memoized_flash_fragments() -> Iterator[None]:
-    """Memoize ``flash_autotune_fragments`` for the duration of one test.
-
-    The structural coverage design calls it thousands of times per
-    ``ConfigGeneration`` with only a handful of distinct argument tuples (one
-    per pipeline-family override), and it is deterministic for fixed arguments
-    and environment. The first repeat of each key is re-verified against the
-    real function so a nondeterministic surface would still fail. Do not use
-    under a patched flash target policy or HELION_CUTE_FLASH_* environment.
-    """
-    real = cast(
-        "Callable[..., dict[str, ConfigSpecFragment]]",
-        cute_flash.flash_autotune_fragments,
-    )
-    surfaces: dict[tuple[object, ...], dict[str, ConfigSpecFragment]] = {}
-    verified: set[tuple[object, ...]] = set()
-
-    def wrapper(
-        head_dim: int, num_kv: int, **kwargs: object
-    ) -> dict[str, ConfigSpecFragment]:
-        key = (head_dim, num_kv, tuple(sorted(kwargs.items())))
-        cached = surfaces.get(key)
-        if cached is None:
-            cached = surfaces[key] = real(head_dim, num_kv, **kwargs)
-        elif key not in verified:
-            verified.add(key)
-            assert real(head_dim, num_kv, **kwargs) == cached
-        return dict(cached)
-
-    with patch.object(cute_flash, "flash_autotune_fragments", wrapper):
         yield
 
 
@@ -607,7 +678,8 @@ def _dense_fp16_hd64_bh64_flash_generation() -> ConfigGeneration:
     spec = ConfigSpec(backend=CuteBackend())
     for block_id, target in enumerate((1, 128, 128)):
         spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-    spec.enable_cute_flash_search(
+    enable_cute_flash_search(
+        spec,
         head_dim=64,
         num_kv=48,
         num_bh=64,
@@ -759,6 +831,7 @@ class TestAutotunerHeuristic(TestCase):
 
         env = MagicMock()
         env.backend_name = "triton"
+        env.backend = TritonBackend()
         env.config_spec = MagicMock()
         env.settings = Settings()
         heuristics = (
@@ -799,8 +872,10 @@ class TestAutotunerHeuristic(TestCase):
 
         env = MagicMock()
         env.backend_name = "triton"
+        env.backend = TritonBackend()
         env.config_spec = MagicMock()
         env.config_spec.autotuner_heuristics = ["stale"]
+        env.config_spec.autotuner_lead_seeds = [helion.Config(block_sizes=[64])]
         env.config_spec.compiler_seed_timeout_retry_repetitions = 3
         env.settings = Settings(disable_autotuner_heuristics=True)
 
@@ -812,6 +887,7 @@ class TestAutotunerHeuristic(TestCase):
 
         self.assertEqual(configs, [])
         self.assertEqual(env.config_spec.autotuner_heuristics, [])
+        self.assertEqual(env.config_spec.autotuner_lead_seeds, [])
         self.assertIsNone(env.config_spec.compiler_seed_timeout_retry_repetitions)
 
     def test_compiler_fact_hook_runs_once_before_disabled_return(self) -> None:
@@ -842,6 +918,8 @@ class TestAutotunerHeuristic(TestCase):
 
         env = MagicMock()
         env.backend_name = "synthetic"
+        # Hook-free backend; the synthetic registry is planted below.
+        env.backend = TritonBackend()
         env.config_spec = MagicMock()
         env.settings = Settings(disable_autotuner_heuristics=True)
         device_ir = MagicMock()
@@ -875,6 +953,8 @@ class TestAutotunerHeuristic(TestCase):
 
         env = MagicMock()
         env.backend_name = "synthetic"
+        # Hook-free backend; the synthetic registry is planted below.
+        env.backend = TritonBackend()
         env.config_spec = MagicMock()
         env.settings = Settings(disable_autotuner_heuristics=True)
 
@@ -890,50 +970,15 @@ class TestAutotunerHeuristic(TestCase):
         ):
             compiler_seed_configs(env, MagicMock())
 
-    def test_cute_flash_disable_heuristics_keeps_structural_coverage(self) -> None:
-        spec = ConfigSpec(backend=CuteBackend())
-        self.assertIsNone(spec.compiler_seed_timeout_retry_repetitions)
-        for block_id, size_hint in enumerate((1, 128, 128)):
-            spec.block_sizes.append(
-                BlockSizeSpec(block_id=block_id, size_hint=size_hint)
-            )
-        spec.enable_cute_flash_search(
-            head_dim=64,
-            num_kv=64,
-            block_size_targets={0: 1, 1: 128, 2: 128},
-            is_causal=True,
-        )
-        self.assertIsNone(spec.compiler_seed_timeout_retry_repetitions)
-        env = MagicMock()
-        env.backend_name = "cute"
-        env.config_spec = spec
-        env.settings = Settings(disable_autotuner_heuristics=True)
-
-        self.assertEqual(compiler_seed_configs(env, MagicMock()), [])
-        self.assertIsNone(spec.compiler_seed_timeout_retry_repetitions)
-        self.assertEqual(spec.compiler_seed_configs, [])
-        self.assertEqual(spec.autotuner_heuristics, [])
-
-        config_gen = spec.create_config_generation()
-        self.assertEqual(config_gen.seed_flat_config_pairs(), [])
-        self.assertFalse(
-            set(FLASH_AUTOTUNE_CONFIG_KEYS) & set(config_gen._config_value_priors)
-        )
-        coverage = config_gen.flash_deterministic_population_configs()
-        self.assertTrue(coverage)
-        population = config_gen.random_population(100)
-
-        self.assertGreaterEqual(len(population), 100)
-        self.assertLessEqual(set(coverage), set(population))
-
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_heuristic_returns_all_legal_seeds(self) -> None:
         spec = ConfigSpec(backend=CuteBackend())
         for block_id, size_hint in enumerate((1, 128, 128)):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
             )
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=64,
             block_size_targets={0: 1, 1: 128, 2: 128},
@@ -945,8 +990,8 @@ class TestAutotunerHeuristic(TestCase):
 
         assert seeds is not None
         self.assertEqual(spec.compiler_seed_timeout_retry_repetitions, 3)
-        candidates = spec._legalize_cute_flash_compiler_seeds(
-            flash_attention_seed_configs(64, 64)
+        candidates = _legalize_cute_flash_compiler_seeds(
+            spec, flash_attention_seed_configs(64, 64)
         )
         self.assertGreater(len(seeds), 2)
         self.assertEqual(seeds, candidates)
@@ -971,7 +1016,8 @@ class TestAutotunerHeuristic(TestCase):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
             )
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=64,
             block_size_targets={0: 1, 1: 128, 2: 128},
@@ -980,12 +1026,99 @@ class TestAutotunerHeuristic(TestCase):
         env = MagicMock(config_spec=spec)
 
         seeds = CuteFlashAttentionHeuristic.get_seed_configs(env, MagicMock())
-        expected = spec._legalize_cute_flash_compiler_seeds(
-            flash_attention_seed_configs(64, 64, supports_tensor_4d_tma=False)
+        expected = _legalize_cute_flash_compiler_seeds(
+            spec, flash_attention_seed_configs(64, 64, supports_tensor_4d_tma=False)
         )
 
         self.assertEqual(seeds, expected)
         self.assertEqual(spec.compiler_seed_timeout_retry_repetitions, 3)
+
+    def test_cute_flash_heuristic_seeds_equal_spec_seeds_on_gqa_mla_flex(
+        self,
+    ) -> None:
+        # The heuristic and the spec once built their flash seed lists from
+        # different fact subsets (the spec dropped ``kv_group``; the heuristic
+        # dropped ``head_dim_v``, ``q_seq`` and the flex hook facts), so GQA,
+        # MLA and flex surfaces merged two different lists at bind. Both now
+        # come from ``flash_surface.cute_flash_seed_configs``; these three
+        # surfaces are the ones that exposed the divergence.
+        def attention_spec(
+            head_dim: int, *, head_dim_v: int | None = None, kv_group: int = 1
+        ) -> ConfigSpec:
+            spec = ConfigSpec(
+                backend=CuteBackend(), target_device_capability=(10, 0), num_sm=148
+            )
+            for block_id, target in enumerate((1, 128, 128)):
+                spec.block_sizes.append(
+                    BlockSizeSpec(block_id=block_id, size_hint=target)
+                )
+            enable_cute_flash_search(
+                spec,
+                head_dim=head_dim,
+                head_dim_v=head_dim_v,
+                num_kv=32,
+                num_bh=64,
+                dtype=torch.bfloat16,
+                block_size_targets={0: 1, 1: 128, 2: 128},
+                is_causal=True,
+                standard_causal_output=True,
+                causal_resident_compatible=True,
+                device_sm_count=148,
+                kv_group=kv_group,
+                fast_math=True,
+            )
+            return spec
+
+        def flex_spec() -> ConfigSpec:
+            spec = ConfigSpec(
+                backend=CuteBackend(), target_device_capability=(10, 0), num_sm=148
+            )
+            for block_id in (0, 1):
+                spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=128))
+            # A list walk whose pair grid cannot fill the device (seeds the
+            # split-KV knob from ``q_seq``) with a hook large enough to roll
+            # and staging candidates that fit (the fact-based flex defaults).
+            enable_cute_flash_search(
+                spec,
+                head_dim=128,
+                num_kv=8,
+                num_bh=4,
+                tensor_4d_heads=4,
+                dtype=torch.bfloat16,
+                block_size_targets={0: 128, 1: 128},
+                tmem_rowmax_compatible=False,
+                supports_tensor_4d_tma=False,
+                plain_row_body=False,
+                has_score_modifiers=True,
+                score_modifier_kinds=("flex",),
+                device_sm_count=148,
+                fast_math=True,
+                has_list_walk=True,
+                flex_has_score_region=True,
+                flex_has_mask_region=True,
+                q_seq=1024,
+                kv_seq=1024,
+                flex_aux_smem_candidates=(16384, 32768),
+                flex_prefetch_regs=(1, 2),
+                flex_coalesce_steps=(1, 2),
+                flex_hook_ops=16,
+            )
+            return spec
+
+        surfaces = (
+            ("mla_192_128_causal", attention_spec(192, head_dim_v=128)),
+            ("gqa4_causal_hd128", attention_spec(128, kv_group=4)),
+            ("flex_score_walk", flex_spec()),
+        )
+        for label, spec in surfaces:
+            with self.subTest(label):
+                env = MagicMock(config_spec=spec)
+                heuristic_seeds = CuteFlashAttentionHeuristic.get_seed_configs(
+                    env, MagicMock()
+                )
+                self.assertTrue(heuristic_seeds)
+                self.assertEqual(heuristic_seeds, spec.autotune_seed_configs())
+                self.assertEqual(spec.compiler_seed_timeout_retry_repetitions, 3)
 
     def test_cute_flash_normalization_uses_structural_schedule_defaults(self) -> None:
         cases = (
@@ -1002,7 +1135,8 @@ class TestAutotunerHeuristic(TestCase):
                     spec.block_sizes.append(
                         BlockSizeSpec(block_id=block_id, size_hint=target)
                     )
-                spec.enable_cute_flash_search(
+                enable_cute_flash_search(
+                    spec,
                     head_dim=head_dim,
                     num_kv=num_kv,
                     block_size_targets={0: 1, 1: 128, 2: 128},
@@ -1041,6 +1175,49 @@ class TestAutotunerHeuristic(TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("Failed to transfer compiler seed config 1", messages[0])
 
+    @pytest.mark.cpu_only
+    def test_compiler_and_user_seeds_share_one_transfer(self) -> None:
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
+        good = helion.Config(block_sizes=[64])
+        # A value normalization rejects, and the structure of another layout
+        # with more per-block values than can fit the live layout.
+        bad = [
+            helion.Config(block_sizes=["invalid"]),
+            helion.Config(block_sizes=[8, 8]),
+        ]
+        spec.compiler_seed_configs = [*bad, good]
+        config_gen = spec.create_config_generation()
+        for seed in bad:
+            self.assertIsNone(config_gen.transfer_seed(seed))
+        messages: list[str] = []
+        pairs = config_gen.seed_flat_config_pairs(messages.append)
+        self.assertEqual(pairs, [config_gen.transfer_seed(good)])
+        self.assertEqual(
+            [message.split(":")[0] for message in messages],
+            [f"Failed to transfer compiler seed config {i}" for i in (1, 2)],
+        )
+        # A user's seeds take the same transfer.
+        messages.clear()
+        user_pairs = config_gen.user_seed_flat_config_pairs(
+            [*bad, good], messages.append
+        )
+        self.assertEqual(user_pairs, pairs)
+        self.assertEqual(
+            [message.split(":")[0] for message in messages],
+            [f"Failed to transfer autotune seed config {i}" for i in (1, 2)],
+        )
+        # Whatever else the transfer raises for a seed skips that seed too,
+        # as both lists always did.
+        for error in (KeyError("slot"), TypeError("slot"), ValueError("slot")):
+            messages.clear()
+            with patch.object(config_gen, "flatten", side_effect=error):
+                self.assertEqual(config_gen.seed_flat_config_pairs(messages.append), [])
+                self.assertEqual(
+                    config_gen.user_seed_flat_config_pairs([good], messages.append), []
+                )
+            self.assertEqual(len(messages), 4)
+
     def test_execution_default_is_separate_from_autotune_reference(self) -> None:
         spec = ConfigSpec(backend=TritonBackend())
         spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
@@ -1063,14 +1240,18 @@ class TestAutotunerHeuristic(TestCase):
         # The autotuning reference produces the baseline only while it is what
         # the kernel runs by default; a promoted execution default (whose
         # arithmetic the fast candidates share) takes over as soon as it
-        # differs from the reference.
+        # differs from the reference -- which then runs as well, to agree
+        # with it (``_compute_reference_baseline``).
         reference = helion.Config(block_sizes=[32])
         execution_default = helion.Config(block_sizes=[128])
         for default in (reference, execution_default):
             with self.subTest(default=default):
                 provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
                 provider.args = ()
-                provider.settings = MagicMock(autotune_baseline_fn=None)
+                # No precompile pool: the baseline compiles in-process only.
+                provider.settings = MagicMock(
+                    autotune_baseline_fn=None, autotune_precompile=None
+                )
                 provider.config_spec = MagicMock()
                 provider.config_spec.autotune_reference_config.return_value = reference
                 provider.config_spec.default_config.return_value = default
@@ -1084,9 +1265,74 @@ class TestAutotunerHeuristic(TestCase):
                 self.assertEqual(output, "baseline")
                 self.assertEqual(mutated, [])
                 self.assertEqual(post_args, ())
-                provider.kernel.compile_config.assert_called_once_with(
-                    default, allow_print=False
+                compiled = [default] if default is reference else [default, reference]
+                self.assertEqual(
+                    provider.kernel.compile_config.call_args_list,
+                    [call(config, allow_print=False) for config in compiled],
                 )
+
+    @staticmethod
+    def _add_refusing_promoted_default(
+        error: Exception,
+    ) -> tuple[Any, tuple[torch.Tensor, torch.Tensor], helion.Config]:
+        """An untuned ``add`` whose promoted default fails to compile with
+        ``error``; returns the bound kernel, its arguments and the autotuning
+        reference config."""
+
+        @helion.kernel(autotune_effort="none")
+        def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(a)
+            for tile in hl.tile(out.size()):
+                out[tile] = a[tile] + b[tile]
+            return out
+
+        args = (torch.randn([1024], device=DEVICE), torch.randn([1024], device=DEVICE))
+        bound = add.bind(args)
+        reference = bound.config_spec.autotune_reference_config()
+        block = reference.block_sizes[0]
+        bound.config_spec.compiler_default_config = helion.Config(
+            block_sizes=[block * 2 if block < 512 else 64]
+        )
+        promoted = bound._unsearched_default_config()
+        assert promoted.block_sizes != reference.block_sizes
+        compile_config = bound.compile_config
+
+        def refuse_promoted(config: helion.Config, **kwargs: object) -> object:
+            if config.block_sizes == promoted.block_sizes:
+                raise error
+            return compile_config(config, **kwargs)  # pyrefly: ignore[bad-argument-type]
+
+        bound.compile_config = refuse_promoted  # pyrefly: ignore[bad-assignment]
+        return bound, args, reference
+
+    @skipIfRefEager("Ref eager mode compiles no config")
+    def test_refused_promoted_default_falls_back_to_reference(self) -> None:
+        bound, args, reference = self._add_refusing_promoted_default(
+            exc.BackendUnsupported("test", "layout")
+        )
+        backend = type(bound.env.backend)
+        with patch.object(backend, "falls_back_from_refused_default", True):
+            torch.testing.assert_close(bound(*args), args[0] + args[1])
+        self.assertEqual(bound._config.block_sizes, reference.block_sizes)
+
+    @skipIfRefEager("Ref eager mode compiles no config")
+    def test_promoted_default_errors_raise_without_fallback(self) -> None:
+        bound, args, _ = self._add_refusing_promoted_default(
+            exc.BackendUnsupported("test", "layout")
+        )
+        backend = type(bound.env.backend)
+        with (
+            patch.object(backend, "falls_back_from_refused_default", False),
+            self.assertRaises(exc.BackendUnsupported),
+        ):
+            bound(*args)
+        # An error other than a refusal raises on an opted-in backend too.
+        bound, args, _ = self._add_refusing_promoted_default(RuntimeError("bug"))
+        with (
+            patch.object(backend, "falls_back_from_refused_default", True),
+            self.assertRaisesRegex(RuntimeError, "bug"),
+        ):
+            bound(*args)
 
     def test_should_promote_gate(self) -> None:
         # should_promote() gates a seed's PROMOTION (becoming the autotune-off
@@ -1318,6 +1564,7 @@ class TestAutotunerHeuristic(TestCase):
             frozenset({"config_num_sm", "input_tensor_metadata"}),
         )
         for heuristic in (
+            CuteStridedReductionHeuristic,
             CuteTcgen05ClusterM2Heuristic,
             TritonH100FormulaMatmulHeuristic,
             TritonH100MultiMatmulHeuristic,
@@ -1795,7 +2042,7 @@ class TestAutotunerHeuristic(TestCase):
 
     def test_grouped_worklist_seeds_are_packing_compatible_and_ranked(self) -> None:
         spec = ConfigSpec(backend=CuteBackend())
-        spec.cute_tcgen05_search_enabled = True
+        spec.tcgen05.search_enabled = True
         for block_id, size_hint in enumerate((256, 4096, 4096)):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
@@ -2542,7 +2789,7 @@ class TestAutotunerHeuristic(TestCase):
                 return_value=(fact, analysis),
             ),
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "_tcgen05_grouped_worklist_source_analysis",
                 return_value=((256,), reviewed_rows),
             ),
@@ -2551,7 +2798,7 @@ class TestAutotunerHeuristic(TestCase):
                 return_value=GB300_HARDWARE,
             ) as hardware_info,
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "get_grouped_worklist_target_policy",
                 wraps=get_grouped_worklist_target_policy,
             ) as policy_lookup,
@@ -2575,7 +2822,7 @@ class TestAutotunerHeuristic(TestCase):
                 return_value=(fact, analysis),
             ),
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "_tcgen05_grouped_worklist_source_analysis",
                 return_value=((256,), None),
             ),
@@ -2617,7 +2864,7 @@ class TestAutotunerHeuristic(TestCase):
                 return_value=(fact, device_split_analysis),
             ),
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "_tcgen05_grouped_worklist_source_analysis",
                 return_value=((224, 256), None),
             ),
@@ -2626,7 +2873,7 @@ class TestAutotunerHeuristic(TestCase):
                 return_value=GB300_HARDWARE,
             ) as device_split_hardware_info,
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "get_grouped_worklist_target_policy",
                 wraps=get_grouped_worklist_target_policy,
             ) as device_split_policy_lookup,
@@ -2711,7 +2958,7 @@ class TestAutotunerHeuristic(TestCase):
             backend=CuteBackend(),
             target_device_capability=(10, 0),
         )
-        bk128_only.cute_tcgen05_search_enabled = True
+        bk128_only.tcgen05.search_enabled = True
         for block_id, value in enumerate((256, 128, 128)):
             bk128_only.block_sizes.append(
                 BlockSizeSpec(
@@ -2743,7 +2990,7 @@ class TestAutotunerHeuristic(TestCase):
         analysis.seed_facts.k_hint = 128
         with (
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "tcgen05_runtime_n_ptx_compatible",
                 return_value=True,
             ),
@@ -2780,7 +3027,7 @@ class TestAutotunerHeuristic(TestCase):
 
     def test_grouped_worklist_seed_only_controls_survive_flattening(self) -> None:
         spec = ConfigSpec(backend=CuteBackend())
-        spec.cute_tcgen05_search_enabled = True
+        spec.tcgen05.search_enabled = True
         spec.allowed_pid_types = ("flat",)
         families = self._grouped_worklist_seed_families()
         spec.compiler_seed_configs = [
@@ -2788,7 +3035,7 @@ class TestAutotunerHeuristic(TestCase):
             *families["source256_n"],
             *families["source256_k"],
         ]
-        fields = spec._cute_tcgen05_config.flat_fields()
+        fields = surface.flat_fields(spec._cute_tcgen05_config)
 
         def enum(key: str) -> EnumFragment:
             fragment = fields[key]
@@ -2852,7 +3099,7 @@ class TestAutotunerHeuristic(TestCase):
         self,
     ) -> None:
         spec = ConfigSpec(backend=CuteBackend())
-        spec.cute_tcgen05_search_enabled = True
+        spec.tcgen05.search_enabled = True
         for block_id, size_hint in enumerate((256, 256, 128)):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
@@ -2875,7 +3122,7 @@ class TestAutotunerHeuristic(TestCase):
             with (
                 self.subTest(compute_capability=hardware.compute_capability),
                 patch(
-                    "helion._compiler.autotuner_heuristics.cute."
+                    "helion._compiler.cute.autotune.heuristics.cute."
                     "tcgen05_runtime_n_ptx_compatible",
                     return_value=True,
                 ),
@@ -2994,7 +3241,7 @@ class TestAutotunerHeuristic(TestCase):
         with (
             patch_cute_mma_support(),
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "tcgen05_runtime_n_ptx_compatible",
                 return_value=True,
             ),
@@ -3003,7 +3250,7 @@ class TestAutotunerHeuristic(TestCase):
             ),
             patch("helion._hardware.get_hardware_info", return_value=GB300_HARDWARE),
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "get_grouped_worklist_target_policy",
                 return_value=policy,
             ),
@@ -3052,7 +3299,7 @@ class TestAutotunerHeuristic(TestCase):
             target_device_capability=(10, 0),
             num_sm=148,
         )
-        spec.cute_tcgen05_search_enabled = True
+        spec.tcgen05.search_enabled = True
         for block_id, size_hint in enumerate((256, 256, 128)):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
@@ -3075,6 +3322,9 @@ class TestAutotunerHeuristic(TestCase):
         device_ir = MagicMock()
         grouped_fact = spec.matmul_facts[0]
         worklist_analysis = MagicMock()
+        # This fixture represents the external worklist, whose N is opaque.
+        # Device split-size layouts have their own validated static-N path.
+        worklist_analysis.seed_facts.device_split_sizes = False
         worklist_analysis.seed_facts.groups_hint = 1
         worklist_analysis.seed_facts.packed_m_hint = 256
         worklist_analysis.seed_facts.n_hint = 256
@@ -3082,12 +3332,12 @@ class TestAutotunerHeuristic(TestCase):
 
         with (
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "tcgen05_runtime_n_ptx_compatible",
                 return_value=False,
             ),
             patch(
-                "helion._compiler.autotuner_heuristics.cute."
+                "helion._compiler.cute.autotune.heuristics.cute."
                 "warn_tcgen05_runtime_n_ptx_fallback"
             ) as warn_fallback,
             patch(
@@ -3127,7 +3377,9 @@ class TestAutotunerHeuristic(TestCase):
 
     @onlyBackends(["cute"])
     def test_grouped_worklist_dynamic_hints_do_not_narrow_search(self) -> None:
-        from helion.language.matmul_ops import _plan_cute_tcgen05_search_candidate
+        from helion._compiler.cute.tcgen05.search_plan import (
+            _plan_cute_tcgen05_search_candidate,
+        )
 
         kernel = helion.kernel(
             _grouped_worklist_kernel_body,
@@ -3152,7 +3404,7 @@ class TestAutotunerHeuristic(TestCase):
         with (
             _grouped_worklist_bind_patches(),
             patch(
-                "helion.language.matmul_ops._plan_cute_tcgen05_search_candidate",
+                "helion._compiler.cute.tcgen05.search_plan._plan_cute_tcgen05_search_candidate",
                 side_effect=capture_plan,
             ),
         ):
@@ -3206,14 +3458,14 @@ class TestAutotunerHeuristic(TestCase):
                 (256, None, None),
             )
         self.assertEqual(first.config_spec.allowed_pid_types, ("flat",))
-        self.assertEqual(first.config_spec._tcgen05_cluster_m_search_choices, (1,))
-        self.assertIsNone(first.config_spec._tcgen05_cluster_m2_search_constraints)
+        self.assertEqual(first.config_spec.tcgen05.cluster_m_search_choices, (1,))
+        self.assertIsNone(first.config_spec.tcgen05.cluster_m2_search_constraints)
         self.assertIsNone(first.config_spec.compiler_default_config)
         # The worklist's group/start/extent loads feed scheduling, indices, and
         # masks rather than the matmul's store value. They must not be mistaken
         # for per-subtile epilogue aux loads, which would expose a
         # ``pre_acc_wait`` search point that every identity-store config rejects.
-        self.assertFalse(first.config_spec.cute_tcgen05_aux_kernel_detected)
+        self.assertFalse(first.config_spec.tcgen05.aux_kernel_detected)
         self.assertNotIn(
             TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
             first.config_spec._flat_fields(),
@@ -3247,7 +3499,7 @@ class TestAutotunerHeuristic(TestCase):
             small = kernel.bind(small_args)
             large = kernel.bind(large_args)
 
-        self.assertFalse(small.config_spec.cute_tcgen05_search_enabled)
+        self.assertFalse(small.config_spec.tcgen05.search_enabled)
         small_fact = small.config_spec.matmul_facts[0]
         assert small_fact.m_block_id is not None
         small_m = small.env.block_sizes[small_fact.m_block_id].size
@@ -3257,7 +3509,7 @@ class TestAutotunerHeuristic(TestCase):
             _symint_free_symbols(small_m),
             small.env.specialized_vars,
         )
-        self.assertTrue(large.config_spec.cute_tcgen05_search_enabled)
+        self.assertTrue(large.config_spec.tcgen05.search_enabled)
         self.assertIsNot(large, small)
 
     @onlyBackends(["cute"])
@@ -3776,7 +4028,7 @@ class TestAutotunerHeuristic(TestCase):
             compile_default: bool = False,
         ) -> tuple[ConfigSpec, list[helion.Config], helion.Config, helion.Config]:
             spec = bound.config_spec
-            self.assertTrue(spec.cute_tcgen05_search_enabled)
+            self.assertTrue(spec.tcgen05.search_enabled)
             grouped = [
                 config
                 for config in spec.compiler_seed_configs
@@ -4110,9 +4362,9 @@ class TestAutotunerHeuristic(TestCase):
     @skipIfRefEager("Compiler pointwise facts are not collected in ref eager mode")
     def test_pointwise_seed_promotes_only_on_target_arch(self) -> None:
         # The pointwise seed fires arch-agnostically but its PROMOTION to the
-        # autotune-off default is gated to PROMOTE_TARGETS (sm90/sm100). On a
-        # target arch the promoted seed replaces the base default; off-target it
-        # is still offered as a search candidate but the base default is kept.
+        # autotune-off default is gated to PROMOTE_TARGETS. On a target arch the
+        # promoted seed replaces the base default; off-target it is still
+        # offered as a search candidate but the base default is kept.
         def make_add() -> object:
             @helion.kernel(backend="triton")
             def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -4126,15 +4378,15 @@ class TestAutotunerHeuristic(TestCase):
         x = torch.empty([1024, 1024], device=DEVICE, dtype=torch.float32)
         y = torch.empty([1024, 1024], device=DEVICE, dtype=torch.float32)
 
-        self.assertIn(("cuda", "sm90"), TritonPointwiseSeedHeuristic.PROMOTE_TARGETS)
-        self.assertIn(("cuda", "sm100"), TritonPointwiseSeedHeuristic.PROMOTE_TARGETS)
-
         # A fresh kernel object per arch: bind() caches by args, so reusing one
         # kernel would return the first arch's config on the second bind.
         for name, hardware, promotes in (
             ("sm90", HOPPER_HARDWARE, True),
             ("sm100", BLACKWELL_HARDWARE, True),
+            ("sm120", RTX5080_HARDWARE, True),
+            ("sm103", GB300_HARDWARE, False),
             ("sm80", A100_HARDWARE, False),
+            ("gfx950", MI350_HARDWARE, False),
         ):
             with (
                 self.subTest(arch=name),
@@ -4148,14 +4400,288 @@ class TestAutotunerHeuristic(TestCase):
                 seed = spec.compiler_seed_configs[0]
                 if promotes:
                     self.assertEqual(spec.compiler_default_config, seed)
+                    self.assertEqual(
+                        spec.default_config().config["block_sizes"],
+                        seed.config["block_sizes"],
+                    )
                 else:
                     self.assertIsNone(spec.compiler_default_config)
+                    self.assertNotEqual(
+                        spec.default_config().config["block_sizes"],
+                        seed.config["block_sizes"],
+                    )
 
 
 # Matmul and pointwise facts come from backend-independent device IR analysis:
 # collect them with CuTe under HELION_BACKEND=cute and with Triton otherwise
 # (incl. tileir).
 _FACTS_BACKEND = "cute" if _get_backend() == "cute" else "triton"
+
+
+# The ranked cute registry as of the move into the cute package. Order is
+# part of every cute seed list's identity (prefix contracts, promoted defaults,
+# the autotune cache fingerprint), so a change here is a deliberate decision.
+_CUTE_HEURISTIC_ORDER = (
+    "cute_dot_row_reduction",
+    "cute_async_state_load",
+    "cute_fp8_gemm_skinny_m",
+    "cute_chunk_recurrence",
+    "cute_gdn_recurrence",
+    "cute_mma_dag",
+    "cute_register_subblocks",
+    "cute_chunk_prepare",
+    "cute_affine_scan",
+    "cute_topk",
+    "cute_flash_attention",
+    "cute_flash_gated_attention",
+    "cute_packed_single_token_rank1",
+    "cute_fixed_token_rank1",
+    "cute_split_k_workspace",
+    "cute_collective_matmul",
+    "cute_simt_mma",
+    "cute_grouped_rna",
+    "cute_block_scaled_mma",
+    "cute_materialized_mma",
+    "cute_materialized_operand",
+    "cute_tcgen05_cluster_m2_ffi",
+    "cute_tcgen05_dense_schedules",
+    "cute_tcgen05_cluster_m2",
+    "cute_tcgen05_default_tile",
+    "cute_tcgen05_grouped_worklist",
+    "cute_tcgen05_grouped_static_common_k",
+    "cute_tcgen05_grouped_dynamic_bk64",
+    "cute_tcgen05_thread_local_epilogue",
+    "cute_reduction_tile",
+    "cute_register_tile",
+    "cute_reduction_wide_chunk",
+    "cute_resident_reduction",
+    "cute_resident_sequence",
+    "cute_persistent_subwarp_rows",
+    "cute_async_persistent_subwarp_rows",
+    "cute_rolled_row_ladder",
+    "cute_rolled_cluster_ladder",
+    "cute_masked_rolled_cluster",
+    "cute_scan_tile",
+    "cute_tile_vec",
+    "cute_tile_vec_warp_reduce",
+    "cute_tile_vec_warp_per_row",
+    "cute_tile_pack_warp_per_row",
+    "cute_gemv_fragment_mma",
+    "cute_gemv_ring_mma",
+    "cute_column_reduction",
+    "cute_sibling_row",
+    "cute_nested_row",
+    "cute_resident_row",
+    "cute_resident_row_wide_cluster",
+    "cute_resident_multi_row",
+    "cute_pointwise_vec",
+    "cute_warp_atomic",
+    "cute_register_chain",
+    "cute_bounded_loop_cache",
+    "cute_host_paired_sum",
+    "cute_tcgen05_grouped_source64",
+    "cute_split_k_cluster",
+    "cute_fragment_scan",
+    "cute_fragment_reduction",
+    "cute_fp32_dot",
+    "cute_fragment_threads",
+    "cute_fragment_private_scalar_loops",
+    "cute_fragment_register_loads",
+    "cute_fragment_warp_results",
+    "cute_fragment_producer_cache",
+    "cute_fragment_warp_scan",
+    "cute_fragment_topk_network",
+    "cute_fragment_atomic_aggregation",
+    "cute_fragment_local_atomic_registers",
+    "cute_fragment_register_snapshots",
+    "cute_fragment_published_scalars",
+    "cute_fragment_skip_zero_atomics",
+    "cute_fragment_atomic_consumer_fusion",
+    "cute_integer_loop_reduction",
+    "cute_fragment_integer_atomic_epochs",
+    "cute_fragment_packet_loads",
+    "cute_fragment_padded_rows",
+    "cute_fragment_unrolled_loops",
+    "cute_fragment_vector_io",
+    "cute_fragment_batched_loads",
+    "cute_fragment_split_k",
+    "cute_fragment_mma_rows",
+    "cute_fragment_slab_loads",
+    "cute_fragment_register_producers",
+    "cute_fragment_scan_exports",
+    "cute_fragment_warp_producer_regions",
+    "cute_fragment_bounded_gather",
+    "cute_fragment_pure_producer_regions",
+    "cute_radix_selection",
+    "cute_fragment_half_mma",
+    "cute_strided_reduction",
+    "cute_privatize_atomics",
+    "cute_rolled_row_loads_first",
+    "cute_persistent_lane_unroll",
+    "cute_persistent_unpadded_rows",
+    "cute_grid_lane_jam",
+    "cute_transposed_store_seeds",
+    "cute_split_column_reduction",
+    "cute_reduction_lane_jam",
+    "cute_reduction_lane_jam_forwarding",
+    "cute_delinearized_row_reduction",
+    "cute_lane_carry_row",
+    "cute_gathered_bf16_mma",
+    "cute_fragment_row_carry",
+    "cute_transposed_column_reduction",
+    "cute_gathered_split_column",
+    "cute_segment_root_rows",
+    "cute_row_runs",
+    "cute_jammed_column_store",
+    "cute_nvfp4_attention_sm120",
+    "cute_ragged_k_gemm",
+    "cute_companion_pipeline",
+    "cute_coalesced_transpose_copy",
+)
+
+
+class TestHeuristicRegistry(TestCase):
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
+    def test_cute_registry_order_and_priorities_are_pinned(self) -> None:
+        names = [heuristic.name for heuristic in get_heuristics("cute")]
+        self.assertEqual(names, list(_CUTE_HEURISTIC_ORDER))
+        self.assertEqual(
+            [heuristic.priority for heuristic in CUTE_HEURISTICS],
+            list(range(len(_CUTE_HEURISTIC_ORDER))),
+        )
+        # Every entry declares its own priority (none inherits a parent's).
+        for heuristic in CUTE_HEURISTICS:
+            self.assertIn("priority", vars(heuristic), heuristic.name)
+        self.assertEqual(HEURISTICS_BY_BACKEND["cute"], CUTE_HEURISTICS)
+        self.assertEqual(CuteBackend().autotuner_heuristics(), CUTE_HEURISTICS)
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
+    def test_cute_appended_families_stay_outside_the_ranked_tuple(self) -> None:
+        # They are planted after every post-processing step, never ranked.
+        self.assertNotIn(CuteFullChunkRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteRolledClusterPacketHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CutePointwiseMinBlocksHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLaneSplitCtaRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteColumnPerSmHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteFlooredPacketRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTileVecUnmaskedHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLowGridClusterHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTileVecStoredHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTransposedSlabReductionHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLaneCarryOneWaveHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteStridedLaunchBoundHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteFallbackTileHeuristic, CUTE_HEURISTICS)
+        self.assertEqual(
+            CUTE_SEED_FACT_HEURISTICS,
+            (
+                CuteRolledClusterPacketHeuristic,
+                CutePointwiseMinBlocksHeuristic,
+                CuteLaneSplitCtaRowHeuristic,
+                CuteColumnPerSmHeuristic,
+                CuteFlooredPacketRowHeuristic,
+                CuteTileVecUnmaskedHeuristic,
+                CuteLowGridClusterHeuristic,
+                CuteTileVecStoredHeuristic,
+                CuteTransposedSlabReductionHeuristic,
+                CuteLaneCarryOneWaveHeuristic,
+                CuteStridedLaunchBoundHeuristic,
+            ),
+        )
+        self.assertEqual(
+            CuteBackend().seed_fact_heuristics(), CUTE_SEED_FACT_HEURISTICS
+        )
+        for heuristic in CUTE_SEED_FACT_HEURISTICS:
+            self.assertEqual(
+                compiler_seed_specialization_facts("cute", (heuristic.name,)),
+                heuristic.CACHE_SPECIALIZATION_FACTS,
+            )
+
+    def test_other_backend_registries_are_pinned(self) -> None:
+        expected = {
+            "triton": (
+                "triton_h100_formula_matmul",
+                "triton_h100_multi_matmul",
+                "triton_skinny_gemm",
+                "triton_amd_cdna_matmul",
+                "triton_b200_packed_mxfp8",
+                "triton_b200_formula_matmul",
+                "triton_b200_multi_matmul",
+                "triton_matmul_reduction_epilogue",
+                "triton_reduction",
+                "triton_reduction_narrow",
+                "triton_reduction_split",
+                "triton_pointwise",
+            ),
+            "tileir": (
+                "tileir_matmul",
+                "tileir_row_reduction",
+                "tileir_small_reduction",
+                "tileir_chunk_reduction",
+            ),
+            "pallas": (
+                "pallas_matmul_no_tiling_seed",
+                "pallas_matmul_f32_no_tiling_seed",
+            ),
+            "metal": (
+                "metal_pointwise",
+                "metal_nd_pointwise",
+                "metal_strided_reduction",
+                "metal_strict_row_scan",
+                "metal_output_row_stream",
+                "metal_grid_row_reduction",
+                "metal_row_reduction",
+                "metal_reread_row",
+                "metal_counted_row_scan",
+                "metal_streaming_reduction",
+                "metal_mpp_stage_nibbles",
+                "metal_staged_matmul",
+                "metal_fragment_matmul",
+                "metal_nax_matmul",
+                "metal_share_matmul",
+                "metal_mpp_matmul",
+                "metal_mpp_chain",
+                "metal_split_reduction",
+                "metal_slice_epilogue",
+                "metal_threaded_partial_reduction",
+                "metal_row_carry",
+                "metal_merge_rows",
+            ),
+        }
+        for backend, names in expected.items():
+            with self.subTest(backend):
+                self.assertEqual(
+                    tuple(heuristic.name for heuristic in get_heuristics(backend)),
+                    names,
+                )
+        for backend in (
+            TritonBackend(),
+            TileIRBackend(),
+            PallasBackend(),
+            MetalBackend(),
+        ):
+            self.assertEqual(
+                backend.autotuner_heuristics(), HEURISTICS_BY_BACKEND[backend.name]
+            )
+        self.assertEqual(get_heuristics("synthetic"), ())
+
+    def test_backend_hook_defaults_are_no_ops(self) -> None:
+        env = MagicMock()
+        device_ir = MagicMock()
+        configs = [MagicMock()]
+        for backend in (MetalBackend(), TritonBackend()):
+            with self.subTest(backend.name):
+                self.assertEqual(backend.seed_fact_heuristics(), ())
+                self.assertEqual(
+                    backend.register_seed_facts(env, device_ir), frozenset()
+                )
+                self.assertIs(
+                    backend.postprocess_seed_configs(env, device_ir, configs), configs
+                )
+                self.assertIsNone(backend.register_coverage_groups(env, device_ir))
+        self.assertIsNone(_registered_backend("synthetic"))
+        self.assertIsInstance(_registered_backend("cute"), CuteBackend)
 
 
 class TestMatmulFacts(TestCase):
@@ -4437,9 +4963,19 @@ class TestMatmulFacts(TestCase):
             {axis.block_id for axis in region.loop_axes}
             for region in fact.pipelined_regions
         ]
-        self.assertTrue(
-            any({query_block_id, key_block_id}.issubset(axes) for axes in nested_axes)
-        )
+        # ``out[batch, :, tile_q, :]`` partitions the fresh output by the
+        # query tile, so the CuTe backend promotes that tile into the launch
+        # grid (promote_partitioned_output_axis); the key loop then nests
+        # directly under the grid.  Triton keeps both as nested loop axes.
+        if query_block_id in spec.grid_block_ids:
+            self.assertTrue(any(key_block_id in axes for axes in nested_axes))
+        else:
+            self.assertTrue(
+                any(
+                    {query_block_id, key_block_id}.issubset(axes)
+                    for axes in nested_axes
+                )
+            )
 
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("Compiler matmul facts are not collected in ref eager mode")
@@ -4517,6 +5053,7 @@ class TestTritonSkinnyGemmHeuristic(TestCase):
         spec.block_sizes.append(BlockSizeSpec(block_id=2, size_hint=k_max))
         env = MagicMock()
         env.backend_name = "triton"
+        env.backend = TritonBackend()
         env.config_spec = spec
         env.device = DEVICE
         env.settings = Settings()
@@ -4573,9 +5110,9 @@ class TestTritonSkinnyGemmHeuristic(TestCase):
                 None,
             ),
         )
-        for name, hardware, facts, expected_skinny in cases:
+        for name, hardware, case_facts, expected_skinny in cases:
             env = self._make_triton_env_with_block_sizes()
-            env.config_spec.matmul_facts.extend(facts)
+            env.config_spec.matmul_facts.extend(case_facts)
             with (
                 self.subTest(name=name),
                 patch(
@@ -4612,6 +5149,54 @@ class TestTritonSkinnyGemmHeuristic(TestCase):
 
         assert config is not None
         self.assertEqual(config.config["block_sizes"], [16, 64, 128])
+
+    def test_triton_skinny_gemm_seed_follows_the_block_slots(self) -> None:
+        # An [n, m] tile loop: block id 0 (the helper's first slot) is N, of
+        # 8192, and block id 1 is M, of 16.
+        env = self._make_triton_env_with_block_sizes(m_max=8192, n_max=16, k_max=128)
+        env.config_spec.matmul_facts.append(
+            self._matmul_fact(
+                static_m=16,
+                static_n=8192,
+                static_k=128,
+                m_block_id=1,
+                n_block_id=0,
+            )
+        )
+
+        with patch("helion._hardware.get_hardware_info", return_value=MI350_HARDWARE):
+            self.assertTrue(TritonSkinnyGemmHeuristic.is_eligible(env, MagicMock()))
+        config = TritonSkinnyGemmHeuristic.get_seed_config(env, MagicMock())
+
+        assert config is not None
+        self.assertEqual(config.config["block_sizes"], [64, 16, 128])
+        # A config of the spec: the search takes it as it is.
+        env.config_spec.compiler_seed_configs = [config]
+        generation = env.config_spec.create_config_generation()
+        ((_, transferred),) = generation.seed_flat_config_pairs()
+        self.assertEqual(transferred.config["block_sizes"], [64, 16, 128])
+
+    def test_triton_skinny_gemm_seed_declines_other_slots(self) -> None:
+        # A fourth tunable axis, which the seed would not size, and M and K
+        # in one slot (of the two the spec has), which would take one of
+        # their sizes only.
+        extra = self._make_triton_env_with_block_sizes()
+        extra.config_spec.block_sizes.append(BlockSizeSpec(block_id=3, size_hint=64))
+        extra.config_spec.matmul_facts.append(self._matmul_fact())
+        shared = self._make_triton_env_with_block_sizes()
+        shared.config_spec.block_sizes.disable_block_id(2)
+        shared.config_spec.matmul_facts.append(self._matmul_fact(k_block_id=0))
+        for name, env in {"fourth axis": extra, "M and K shared": shared}.items():
+            with (
+                self.subTest(name=name),
+                patch(
+                    "helion._hardware.get_hardware_info",
+                    return_value=MI350_HARDWARE,
+                ),
+            ):
+                self.assertFalse(
+                    TritonSkinnyGemmHeuristic.is_eligible(env, MagicMock())
+                )
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler seed configs are not generated in ref eager mode")
@@ -4757,6 +5342,7 @@ class TestTritonH100MatmulHeuristic(TestCase):
             spec.block_sizes.append(BlockSizeSpec(block_id=bid, size_hint=8192))
         env = MagicMock()
         env.backend_name = "triton"
+        env.backend = TritonBackend()
         env.config_spec = spec
         env.device = DEVICE
         env.settings = Settings()
@@ -4849,12 +5435,12 @@ class TestTritonH100MatmulHeuristic(TestCase):
                 False,
             ),
         )
-        for name, hardware, facts, eligible in cases:
+        for name, hardware, case_facts, eligible in cases:
             env = self._make_env()
-            if len(facts) == 1:
-                self._attach_matmul(env, facts[0])
+            if len(case_facts) == 1:
+                self._attach_matmul(env, case_facts[0])
             else:
-                env.config_spec.matmul_facts.extend(facts)
+                env.config_spec.matmul_facts.extend(case_facts)
             with (
                 self.subTest(name=name),
                 patch("helion._hardware.get_hardware_info", return_value=hardware),
@@ -4902,7 +5488,7 @@ class TestTritonH100MatmulHeuristic(TestCase):
         # the seed pins every batch/outer axis to 1 (one CTA per batch — a no-reuse parallel axis)
         # while sizing only the dot's M/N/K by the budget. fp32 inputs keep this torch-version
         # independent (16-bit baddbmm needs torch>=2.8); the levers tested here are dtype-agnostic.
-        from examples.bmm import bmm
+        bmm = import_example("bmm").bmm
 
         a = torch.randn(16, 512, 512, device=DEVICE, dtype=torch.float32)
         b = torch.randn(16, 512, 512, device=DEVICE, dtype=torch.float32)
@@ -5124,6 +5710,1481 @@ class TestPointwiseComputeItemsize(TestCase):
         self.assertEqual(fact.compute_itemsize, 8)
 
 
+# Kernels of TestPointwiseGatheredSlab. Each indexes a tensor through an index
+# tensor: a gather, or in ``_scatter_rows`` a scatter. Bound, never compiled.
+@helion.kernel(backend="triton")
+def _lookup(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_scaled(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    scale = math.sqrt(table.size(1))
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d] * scale
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_2d_ids(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    batch, seq = ids.size()
+    out = table.new_empty([batch, seq, table.size(1)])
+    for tile_b, tile_s, tile_d in hl.tile([batch, seq, table.size(1)]):
+        out[tile_b, tile_s, tile_d] = table[ids[tile_b, tile_s], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_plus_pos(
+    ids: torch.Tensor, table: torch.Tensor, pos: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d] + pos[tile_t, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_to_fp32(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(
+        [ids.size(0), table.size(1)], dtype=torch.float32, device=table.device
+    )
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d].to(torch.float32)
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_feature_first(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_d, tile_t in hl.tile([table.size(1), ids.size(0)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_two_tables(
+    ids: torch.Tensor, table: torch.Tensor, other: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    out_other = other.new_empty([ids.size(0), other.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d]
+        out_other[tile_t, tile_d] = other[ids[tile_t], tile_d]
+    return out, out_other
+
+
+@helion.kernel(backend="triton")
+def _lookup_padded(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        token = ids[tile_t]
+        row = table[token, tile_d]
+        out[tile_t, tile_d] = torch.where(
+            (token == 0)[:, None], torch.zeros_like(row), row
+        )
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_computed_ids(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t] // 2 + 1, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scatter_rows(
+    ids: torch.Tensor, src: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_t, tile_d in hl.tile([ids.size(0), src.size(1)]):
+        out[ids[tile_t], tile_d] = src[tile_t, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_flattened_ids(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    batch, seq = ids.size()
+    out = table.new_empty([batch * seq, table.size(1)])
+    for tile_b, tile_s, tile_d in hl.tile([batch, seq, table.size(1)]):
+        flat = ids[tile_b, tile_s].reshape(-1)
+        rows = (tile_b.index[:, None] * seq + tile_s.index[None, :]).reshape(-1)
+        out[rows, tile_d] = table[flat, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_two_ids_per_token(
+    ids: torch.Tensor, more: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    tokens = ids.size(0)
+    out = table.new_empty([2 * tokens, table.size(1)])
+    for tile_t, tile_d in hl.tile([tokens, table.size(1)]):
+        both = torch.stack([ids[tile_t], more[tile_t]], dim=1).reshape(-1)
+        rows = torch.stack([tile_t.index, tile_t.index + tokens], dim=1).reshape(-1)
+        out[rows, tile_d] = table[both, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_new_axis(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[None, ids[tile_t], tile_d].squeeze(0)
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_row_col_pairs(
+    rows: torch.Tensor, cols: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    tokens, k = rows.size()
+    out = x.new_empty([tokens, k])
+    for tile_t in hl.tile(tokens):
+        out[tile_t, :] = x[rows[tile_t, :], cols[tile_t, :]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_cartesian(
+    rows: torch.Tensor, cols: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    out = x.new_empty([x.size(0), rows.size(0), cols.size(0)])
+    for tile_t in hl.tile(x.size(0)):
+        out[tile_t, :, :] = x[tile_t, rows[:], cols[:]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_bounded_slice(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), 1, table.size(2)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(2)]):
+        out[tile_t, :, tile_d] = table[ids[tile_t], :1, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_scalar_position(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([table.size(1), ids.size(0), table.size(2)])
+    for k in hl.grid(table.size(1)):
+        for tile_t, tile_d in hl.tile([ids.size(0), table.size(2)]):
+            out[k, tile_t, tile_d] = table[ids[tile_t], k, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_fixed_feature_block(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_d in hl.tile(table.size(1), block_size=4):
+        for tile_t in hl.tile(ids.size(0)):
+            out[tile_t, tile_d] = table[ids[tile_t], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton", static_shapes=False)
+def _middle_column(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0)])
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m] = x[tile_m, x.size(1) // 2]
+    return out
+
+
+@helion.kernel(backend="triton", static_shapes=False)
+def _lookup_dynamic(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton", static_shapes=False)
+def _lookup_whole_rows_dynamic(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t], :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_tunable_window(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    width = hl.register_tunable("width", PowerOfTwoFragment(1, 64, 8))
+    out = torch.zeros_like(table[: ids.size(0)])
+    for tile_t in hl.tile(ids.size(0)):
+        cols = hl.arange(width)
+        out[tile_t.index[:, None], cols[None, :]] = table[
+            ids[tile_t][:, None], cols[None, :]
+        ]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_columns(x: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0), cols.size(0)])
+    for tile_m, tile_n in hl.tile([x.size(0), cols.size(0)]):
+        out[tile_m, tile_n] = x[tile_m, cols[tile_n]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_one_position(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d, 3]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_every_other_column(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1) // 2])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1) // 2]):
+        out[tile_t, tile_d] = table[ids[tile_t], 2 * tile_d.index]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_stepped_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1) // 2])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t], ::2]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_shifted_columns(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1) - 1])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1) - 1]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d.index + 1]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_trailing_new_axis(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d, None].squeeze(2)
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_row_prefixes(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1) // 2])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t], : table.size(1) // 2]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_window(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), 512])
+    for tile_t in hl.tile(ids.size(0)):
+        cols = hl.arange(512)
+        out[tile_t.index[:, None], cols[None, :]] = table[
+            ids[tile_t][:, None], cols[None, :]
+        ]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_remapped(
+    ids: torch.Tensor, remap: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[remap[ids[tile_t]], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_scaled_rows(
+    ids: torch.Tensor, scales: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        rows = ids[tile_t]
+        out[tile_t, tile_d] = table[rows, tile_d] * scales[rows[:, None]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_rows_and_tunable_elements(
+    ids: torch.Tensor, table: torch.Tensor, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    width = hl.register_tunable("width", PowerOfTwoFragment(1, 64, 8))
+    out = table.new_empty([ids.size(0), table.size(1)])
+    picked = x.new_zeros([ids.size(0), ids.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t, 0], :]
+        picked[tile_t, :width] = x[ids[tile_t, :width]]
+    return out, picked
+
+
+@helion.kernel(backend="triton")
+def _lookup_weighted_columns(
+    ids: torch.Tensor, cols: torch.Tensor, w: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d] * w[cols[tile_d]][None, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_new_axis_weighted_columns(
+    ids: torch.Tensor, cols: torch.Tensor, w: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        rows = table[None, ids[tile_t], tile_d].squeeze(0)
+        out[tile_t, tile_d] = rows * w[cols[tile_d]][None, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_by_index_weighted_columns(
+    ids: torch.Tensor, cols: torch.Tensor, w: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        rows = table[ids[tile_t][:, None], tile_d.index[None, :]]
+        out[tile_t, tile_d] = rows * w[cols[tile_d]][None, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_weighted_columns_grid(
+    ids: torch.Tensor, cols: torch.Tensor, w: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for i in hl.grid(ids.size(0)):
+        for tile_d in hl.tile(table.size(1)):
+            out[i, tile_d] = table[ids[i], tile_d] * w[cols[tile_d]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_by_tile_index(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_b, tile_s, tile_d in hl.tile(x.size()):
+        out[tile_b, tile_s, tile_d] = x[
+            tile_b.index[:, None], tile_s.index[None, :], tile_d
+        ]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_weighted_by_tile_index(
+    ids: torch.Tensor, w: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = table[ids[tile_t], tile_d] * w[tile_d.index[None, :]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_every_other_row(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0) // 2, x.size(1)])
+    for tile_m in hl.tile(x.size(0) // 2):
+        out[tile_m, :] = x[2 * tile_m.index, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_plus_every_other_row(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = x[2 * tile_t.index, :] + table[ids[tile_t], :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_whole_rows_remapped(
+    ids: torch.Tensor, remap: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[remap[ids[tile_t]], :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_whole_rows_scaled(
+    ids: torch.Tensor, scales: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        rows = ids[tile_t]
+        out[tile_t, :] = table[rows, :] * scales[rows][:, None]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scale_rows_in_nested_loops(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_t in hl.tile(x.size(0)):
+        s = scale[tile_t]
+        for tile_d in hl.tile(x.size(1)):
+            out[tile_t, tile_d] = x[tile_t, tile_d] * s[:, None]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_transcendental(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+        out[tile_t, tile_d] = torch.sigmoid(
+            torch.exp(torch.tanh(table[ids[tile_t], tile_d]))
+        )
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_weighted_by_ids(
+    x: torch.Tensor, ids: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile(x.size()):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * w[ids[tile_n]][None, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_scaled_by_position(
+    x: torch.Tensor, ids: torch.Tensor, t: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile(x.size()):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * t[ids[tile_m], 3][:, None]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_row_band(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([8, x.size(1)])
+    for tile_d in hl.tile(x.size(1)):
+        rows = hl.arange(8)
+        out[:, tile_d] = x[rows, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_rows_without_a_slice(
+    ids: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_grid_position(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([table.size(2), ids.size(0), table.size(1)])
+    for k in hl.grid(table.size(2)):
+        for tile_t, tile_d in hl.tile([ids.size(0), table.size(1)]):
+            out[k, tile_t, tile_d] = table[ids[tile_t], tile_d, k]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_rows_and_columns(
+    rows: torch.Tensor, cols: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    out = x.new_empty([rows.size(0), cols.size(0)])
+    for tile_m, tile_n in hl.tile([rows.size(0), cols.size(0)]):
+        out[tile_m, tile_n] = x[rows[tile_m], cols[tile_n]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_rows_plus_columns(
+    rows: torch.Tensor, cols: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    out = x.new_empty([rows.size(0), cols.size(0)])
+    for tile_m, tile_n in hl.tile([rows.size(0), cols.size(0)]):
+        out[tile_m, tile_n] = x[rows[tile_m], tile_n] + x[tile_m, cols[tile_n]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_rows_and_paired_elements(
+    ids: torch.Tensor, table: torch.Tensor, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    picked = x.new_empty([ids.size(0)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t], :]
+        picked[tile_t] = x[ids[tile_t].reshape(-1, 2)].reshape(-1)
+    return out, picked
+
+
+@helion.kernel(backend="triton")
+def _copy_separated_indexers(
+    plane: torch.Tensor,
+    rows: torch.Tensor,
+    cols: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    for tile_t in hl.tile(rows.size(0)):
+        out[plane[0], rows[tile_t], 0, cols[:]] = x[plane[0], rows[tile_t], 0, cols[:]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_same_tile_product(
+    rows: torch.Tensor, cols: torch.Tensor, x: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_t in hl.tile(rows.size(0)):
+        out[rows[tile_t], cols[tile_t]] = x[rows[tile_t], cols[tile_t]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_halved_block(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    block = hl.register_block_size(2, 16)
+    for tile_t in hl.tile(ids.size(0), block_size=block):
+        pairs = ids[tile_t].reshape(-1, block // 2)
+        out[tile_t, :] = table[pairs].reshape(-1, table.size(1))
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_paired_ids(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        pairs = ids[tile_t].reshape(-1, 2)
+        out[tile_t, :] = table[pairs].reshape(-1, table.size(1))
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_tunable_slice(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    width = hl.register_tunable("width", PowerOfTwoFragment(1, 64, 8))
+    out = table.new_zeros([ids.size(0), ids.size(1), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :width, :] = table[ids[tile_t, :width]]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scatter_row_prefixes(
+    ids: torch.Tensor, src: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_t in hl.tile(ids.size(0)):
+        out[ids[tile_t], :128] = src[tile_t, :128]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scatter_row_col_pairs(
+    rows: torch.Tensor, cols: torch.Tensor, vals: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_t in hl.tile(rows.size(0)):
+        out[rows[tile_t, :], cols[tile_t, :]] = vals[tile_t, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scatter_new_axis(
+    ids: torch.Tensor, src: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_t, tile_d in hl.tile([ids.size(0), src.size(1)]):
+        out[None, ids[tile_t], tile_d] = src[tile_t, tile_d][None, :, :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scatter_fixed_feature_block(
+    ids: torch.Tensor, src: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_d in hl.tile(src.size(1), block_size=4):
+        for tile_t in hl.tile(ids.size(0)):
+            out[ids[tile_t], tile_d] = src[tile_t, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _scatter_scalar_position(
+    ids: torch.Tensor, src: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for k in hl.grid(out.size(1)):
+        for tile_t, tile_d in hl.tile([ids.size(0), src.size(1)]):
+            out[ids[tile_t], k, tile_d] = src[tile_t, tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_k_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    tokens, k = ids.size()
+    out = table.new_empty([tokens, k, table.size(1)])
+    for tile_t, tile_d in hl.tile([tokens, table.size(1)]):
+        out[tile_t, :, tile_d] = table[ids[tile_t, :], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_whole_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0)):
+        out[tile_t, :] = table[ids[tile_t], :]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_fixed_token_block(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for tile_t in hl.tile(ids.size(0), block_size=4):
+        for tile_d in hl.tile(table.size(1)):
+            out[tile_t, tile_d] = table[ids[tile_t], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _lookup_grid(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    out = table.new_empty([ids.size(0), table.size(1)])
+    for i in hl.grid(ids.size(0)):
+        for tile_d in hl.tile(table.size(1)):
+            out[i, tile_d] = table[ids[i], tile_d]
+    return out
+
+
+@helion.kernel(backend="triton")
+def _copy_registered_blocks(x: torch.Tensor) -> torch.Tensor:
+    n = x.size(0)
+    block = hl.register_block_size(4, 16)
+    out = torch.zeros_like(x)
+    for tile_id in hl.grid((n + block - 1) // block):
+        idx = tile_id * block + hl.arange(block)
+        mask = idx < n
+        hl.store(out, [idx], hl.load(x, [idx], extra_mask=mask), extra_mask=mask)
+    return out
+
+
+@helion.kernel(backend="triton")
+def _strided_columns(x: torch.Tensor) -> torch.Tensor:
+    rows, cols = x.size()
+    out = x.new_empty([rows, cols // 2])
+    for tile_m, tile_n in hl.tile([rows, cols // 2]):
+        out[tile_m, tile_n] = x[tile_m, 2 * tile_n.index]
+    return out
+
+
+@functools.cache
+def _gather_case_tensors(
+    tokens: int, features: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ids = torch.zeros([tokens], device=DEVICE, dtype=torch.int32)
+    table = torch.empty([2 * tokens, features], device=DEVICE, dtype=torch.bfloat16)
+    return ids, table
+
+
+@functools.cache
+def _gather_case(name: str) -> BoundKernel:
+    """One bound kernel per case, shared by the tests of TestPointwiseGatheredSlab.
+
+    The arguments only carry shapes, dtypes and strides: 4096 tokens of an
+    8192x1024 table, with views of that table standing in for further operands.
+    """
+    tokens, features = 4096, 1024
+    ids, table = _gather_case_tensors(tokens, features)
+    cases: dict[str, tuple[helion.Kernel, tuple[torch.Tensor, ...]]] = {
+        "lookup": (_lookup, (ids, table)),
+        "scaled": (_lookup_scaled, (ids, table)),
+        "2-D ids": (_lookup_2d_ids, (ids.view(4, tokens // 4), table)),
+        "flattened 2-D ids": (_lookup_flattened_ids, (ids.view(64, 64), table)),
+        "new-axis subscript": (_lookup_new_axis, (ids, table)),
+        "plus positions": (_lookup_plus_pos, (ids, table, table[:tokens])),
+        "cast to fp32": (_lookup_to_fp32, (ids, table)),
+        "feature-first tiles": (_lookup_feature_first, (ids, table)),
+        "two tables": (_lookup_two_tables, (ids, table, table)),
+        "padding mask": (_lookup_padded, (ids, table)),
+        "computed ids": (_lookup_computed_ids, (ids, table)),
+        "scatter": (_scatter_rows, (ids, table[:tokens], table)),
+        "int16 ids": (_lookup, (ids.to(torch.int16), table)),
+        "strided ids": (_lookup, (ids.repeat(2)[::2], table)),
+        "column-sliced table": (_lookup, (ids, table[:, : features // 2])),
+        "row-strided table": (_lookup, (ids, table[::2])),
+    }
+    kernel, args = cases[name]
+    return kernel.bind(args)
+
+
+def _pointwise_seed(
+    bound: BoundKernel, hardware: HardwareInfo, num_sm: int
+) -> tuple[list[int], int | None]:
+    """The Triton pointwise seed's ``(block_sizes, num_warps)`` on ``hardware``."""
+    heuristic = TritonPointwiseSeedHeuristic
+    assert bound.host_function is not None
+    with (
+        bound.env,
+        patch("helion._hardware.get_hardware_info", return_value=hardware),
+        patch("helion.runtime.get_num_sm", return_value=num_sm),
+        patch.object(heuristic, "warp_slots_per_sm", return_value=64),
+    ):
+        seed = heuristic.get_seed_config(bound.env, bound.host_function.device_ir)
+    return list(seed.block_sizes), seed.config.get("num_warps")
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("Compiler pointwise facts are not collected in ref eager mode")
+class TestPointwiseGatheredSlab(TestCase):
+    """A gathered op is charged the elements one tiled element reaches through the
+    index tensor, not the gathered tensor's size.
+
+    ``table[ids[tile], tile_d]`` reads one row per id however many rows the table
+    has. Charging it ``rows / tokens`` elements per output element (2374 for 64
+    tokens of a 151936-row table) collapsed the seed tile to ``[1, 8]`` or less.
+    """
+
+    # (slab_numel, max_op_slab_numel) and the B200 seed per kernel (a num_warps of
+    # None is the default 4: only the scatter, which loads no rows through an
+    # index tensor, is given 8 for its 4096-element tile). One case per
+    # way a kernel can differ from the plain lookup without changing what a
+    # gathered row costs: the dataflow around the gather (scaled, cast, masked,
+    # computed ids), further operands (positions, a second table), the tile order
+    # and rank, ids flattened from two tiles, a new-axis subscript before the
+    # ids, a scatter instead of a gather, and the id and table layouts.
+    CASES: tuple[tuple[str, tuple[int, int], tuple[list[int], int | None]], ...] = (
+        ("lookup", (2, 1), ([4, 1024], None)),
+        ("scaled", (2, 1), ([4, 1024], None)),
+        ("2-D ids", (2, 1), ([1, 4, 1024], None)),
+        ("flattened 2-D ids", (2, 1), ([1, 4, 1024], None)),
+        ("new-axis subscript", (2, 1), ([4, 1024], None)),
+        ("plus positions", (3, 1), ([2, 1024], None)),
+        ("cast to fp32", (2, 1), ([2, 1024], None)),
+        ("feature-first tiles", (2, 1), ([1024, 4], None)),
+        ("two tables", (4, 1), ([2, 1024], None)),
+        ("padding mask", (2, 1), ([4, 1024], None)),
+        ("computed ids", (2, 1), ([4, 1024], None)),
+        ("scatter", (2, 1), ([4, 1024], 8)),
+        ("int16 ids", (2, 1), ([4, 1024], None)),
+        ("strided ids", (2, 1), ([4, 1024], None)),
+        ("column-sliced table", (2, 1), ([4, 512], None)),
+        ("row-strided table", (2, 1), ([4, 1024], None)),
+    )
+
+    def test_gathered_op_counts_index_elements(self) -> None:
+        for name, slabs, _seed in self.CASES:
+            with self.subTest(case=name):
+                (fact,) = _gather_case(name).config_spec.pointwise_facts
+                self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), slabs)
+
+    def test_seed_is_not_collapsed(self) -> None:
+        for name, _slabs, seed in self.CASES:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    _pointwise_seed(_gather_case(name), BLACKWELL_HARDWARE, 148), seed
+                )
+
+    def test_lookup_seed_by_shape_dtype_and_device(self) -> None:
+        h100 = (HOPPER_HARDWARE, 132)
+        b200 = (BLACKWELL_HARDWARE, 148)
+        rtx5080 = (RTX5080_HARDWARE, 84)
+        # Decode, a short and a long prompt, a large batch, then PyTorch's default
+        # embedding dtype and a narrow one; each on the three promoted targets.
+        for tokens, rows, features, dtype, expected in (
+            (
+                1,
+                50257,
+                768,
+                torch.bfloat16,
+                {
+                    h100: ([1, 256], None),
+                    b200: ([1, 256], None),
+                    rtx5080: ([1, 256], None),
+                },
+            ),
+            (
+                64,
+                50257,
+                768,
+                torch.bfloat16,
+                {
+                    h100: ([1, 256], None),
+                    b200: ([1, 256], None),
+                    rtx5080: ([1, 256], None),
+                },
+            ),
+            (
+                4096,
+                50257,
+                768,
+                torch.bfloat16,
+                {
+                    h100: ([2, 1024], None),
+                    b200: ([4, 1024], 8),
+                    rtx5080: ([2, 1024], None),
+                },
+            ),
+            (
+                8192,
+                32000,
+                512,
+                torch.bfloat16,
+                {
+                    h100: ([4, 512], None),
+                    b200: ([8, 512], None),
+                    rtx5080: ([4, 512], None),
+                },
+            ),
+            (
+                4096,
+                50257,
+                768,
+                torch.float32,
+                {
+                    h100: ([1, 1024], None),
+                    b200: ([2, 1024], None),
+                    rtx5080: ([1, 1024], None),
+                },
+            ),
+            (
+                4096,
+                50257,
+                768,
+                torch.int8,
+                {
+                    h100: ([2, 1024], None),
+                    b200: ([4, 1024], 8),
+                    rtx5080: ([4, 1024], None),
+                },
+            ),
+        ):
+            ids = torch.zeros([tokens], device=DEVICE, dtype=torch.int32)
+            table = torch.empty([rows, features], device=DEVICE, dtype=dtype)
+            bound = _lookup.bind((ids, table))
+            for (hardware, num_sm), seed in expected.items():
+                with self.subTest(
+                    tokens=tokens,
+                    rows=rows,
+                    features=features,
+                    dtype=dtype,
+                    hardware=hardware.compute_capability,
+                ):
+                    self.assertEqual(_pointwise_seed(bound, hardware, num_sm), seed)
+
+    def test_rows_behind_a_loaded_index_get_no_lane_warps_on_b200(self) -> None:
+        # The address of ``table[ids[tile], ...]`` waits on the ids load, and
+        # every warp of the program waits with it: on sm100 such a kernel gets
+        # no warps beyond the default 4 from its tile's lanes. A grid too small
+        # to fill the device still gets its residency warps (512 ids leave most
+        # cases below at 8 or 16); "saturated grid" and "few tokens" show both
+        # sides.
+        def bf16(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16)
+
+        ids = torch.zeros([512], device=DEVICE, dtype=torch.int32)
+        many_ids = torch.zeros([4096], device=DEVICE, dtype=torch.int32)
+        x = bf16(4096, 4096)
+        cases = [
+            # Rows of what the loaded index picks, however the row is written:
+            # a tile, ``:`` (written or not, also before a new axis), a bounded
+            # or stepped slice, ``hl.arange``, a shifted or scaled tile index,
+            # one position of it (an int, a grid index).
+            ("tile", _lookup, (ids, bf16(4096, 1536)), True, ([1, 1024], 8)),
+            (
+                "whole rows",
+                _lookup_whole_rows,
+                (ids, bf16(4096, 512)),
+                True,
+                ([8], 16),
+            ),
+            (
+                "rows without a slice",
+                _lookup_rows_without_a_slice,
+                (ids, bf16(4096, 512)),
+                True,
+                ([8], 16),
+            ),
+            (
+                "trailing new axis",
+                _lookup_trailing_new_axis,
+                (ids, bf16(4096, 1536)),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "bounded slice",
+                _lookup_row_prefixes,
+                (ids, bf16(4096, 1024)),
+                True,
+                ([8], 16),
+            ),
+            (
+                "stepped slice",
+                _lookup_stepped_rows,
+                (ids, bf16(4096, 1024)),
+                True,
+                ([8], 16),
+            ),
+            (
+                "arange window",
+                _lookup_window,
+                (ids, bf16(4096, 512)),
+                True,
+                ([16], 16),
+            ),
+            (
+                "shifted tile index",
+                _lookup_shifted_columns,
+                (ids, bf16(4096, 1537)),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "scaled tile index",
+                _lookup_every_other_column,
+                (ids, bf16(4096, 3072)),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "int on the last dim",
+                _lookup_one_position,
+                (ids, bf16(4096, 1536, 4)),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "grid index on the last dim",
+                _lookup_grid_position,
+                (ids, bf16(4096, 1536, 4)),
+                True,
+                ([1, 1024], 8),
+            ),
+            # Both sides of the cap. On a grid that fills the device the lanes of
+            # a [1, 4096] tile ask for 8 warps, which a row lookup does not get
+            # (the column gather below keeps them); 16 tokens of whole rows are
+            # 2 programs, and the residency warps hide the ids load.
+            ("saturated grid", _lookup, (many_ids, x), True, ([1, 4096], None)),
+            (
+                "few tokens",
+                _lookup_whole_rows,
+                (ids[:16], bf16(4096, 768)),
+                True,
+                ([8], 16),
+            ),
+            # The cap is on the warps a tile's lanes add: three transcendentals
+            # still get their 8.
+            (
+                "transcendental rows",
+                _lookup_transcendental,
+                (many_ids, bf16(8192, 1024)),
+                True,
+                ([4, 1024], 8),
+            ),
+            # The layout decides, not the subscript's position: a row-strided or
+            # column-strided table still gives up rows, while the rows of a
+            # transposed one (or of a single column) are scattered elements.
+            (
+                "row-strided table",
+                _lookup,
+                (ids, bf16(8192, 1536)[::2]),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "column-strided table",
+                _lookup,
+                (ids, bf16(4096, 3072)[:, ::2]),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "transposed table",
+                _lookup,
+                (ids, bf16(1536, 4096).T),
+                False,
+                ([1, 1024], 8),
+            ),
+            ("one-column table", _lookup, (ids, bf16(4096, 1)), False, ([64, 1], 1)),
+            # One element per id is no row either, whatever the layout: one
+            # column of a wider table, a position of each picked row, a strided
+            # 1-D view. The last two keep the 8 warps of the plain stream they
+            # scale, like the same kernel over a contiguous 1-D tensor.
+            (
+                "one column of a wider table",
+                _lookup,
+                (ids, bf16(4096, 512)[:, :1]),
+                False,
+                ([64, 1], 1),
+            ),
+            (
+                "one position per picked row",
+                _copy_scaled_by_position,
+                (x, many_ids, bf16(8192, 8)),
+                False,
+                ([1, 4096], 8),
+            ),
+            (
+                "one weight per column, strided weights",
+                _copy_weighted_by_ids,
+                (x, many_ids, bf16(8192, 8)[:, 0]),
+                False,
+                ([1, 4096], 8),
+            ),
+            (
+                "one weight per column, contiguous weights",
+                _copy_weighted_by_ids,
+                (x, many_ids, bf16(8192)),
+                False,
+                ([1, 4096], 8),
+            ),
+            # A loaded index on the contiguous dim fetches element by element
+            # and keeps its warps: alone, beside a row index in the same
+            # subscript, or in a second load (whose byte budget stops at 2048
+            # elements, which ask for 4 warps anyway).
+            ("columns", _lookup_columns, (x, many_ids), False, ([1, 4096], 8)),
+            (
+                "rows and columns",
+                _lookup_rows_and_columns,
+                (many_ids, many_ids, x),
+                False,
+                ([1, 4096], 8),
+            ),
+            (
+                "rows plus columns",
+                _lookup_rows_plus_columns,
+                (many_ids, many_ids, x),
+                False,
+                ([1, 2048], None),
+            ),
+            # Rows stay rows beside an element gather that fetches once per row
+            # (along the tile the rows are picked along): an id remapped per
+            # row, one scale per row, under a 2-D tile or one tile over the
+            # tokens. Rows of a tunable width are rows too.
+            (
+                "remapped ids",
+                _lookup_remapped,
+                (ids, torch.zeros_like(many_ids), bf16(4096, 1536)),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "one scale per row",
+                _lookup_scaled_rows,
+                (ids, bf16(4096), bf16(4096, 1536)),
+                True,
+                ([1, 1024], 8),
+            ),
+            (
+                "whole rows, remapped ids",
+                _lookup_whole_rows_remapped,
+                (ids, torch.zeros_like(many_ids), bf16(4096, 512)),
+                True,
+                ([8], 16),
+            ),
+            (
+                "whole rows, one scale per row",
+                _lookup_whole_rows_scaled,
+                (ids, bf16(4096), bf16(4096, 512)),
+                True,
+                ([8], 16),
+            ),
+            (
+                "rows of a tunable width",
+                _lookup_tunable_window,
+                (torch.zeros([64], device=DEVICE, dtype=torch.int32), bf16(8192, 64)),
+                True,
+                ([2], 16),
+            ),
+            # An element gather that fetches along any other axis may fetch as
+            # much as the rows move, and keeps the warps: one weight per column,
+            # however the rows or the token loop are written; a tunable count;
+            # ids paired over a 1-D tensor (which gather_numel cannot count).
+            (
+                "one weight per column",
+                _lookup_weighted_columns,
+                (
+                    ids,
+                    torch.zeros([1536], device=DEVICE, dtype=torch.int32),
+                    bf16(4096),
+                    bf16(4096, 1536),
+                ),
+                False,
+                ([1, 1024], 8),
+            ),
+            (
+                "one weight per column, rows after a new axis",
+                _lookup_new_axis_weighted_columns,
+                (
+                    ids,
+                    torch.zeros([1536], device=DEVICE, dtype=torch.int32),
+                    bf16(4096),
+                    bf16(4096, 1536),
+                ),
+                False,
+                ([1, 1024], 8),
+            ),
+            (
+                "one weight per column, rows by tile index",
+                _lookup_by_index_weighted_columns,
+                (
+                    ids,
+                    torch.zeros([1536], device=DEVICE, dtype=torch.int32),
+                    bf16(4096),
+                    bf16(4096, 1536),
+                ),
+                False,
+                ([1, 1024], 8),
+            ),
+            (
+                "one weight per column under hl.grid",
+                _lookup_weighted_columns_grid,
+                (
+                    ids,
+                    torch.zeros([1536], device=DEVICE, dtype=torch.int32),
+                    bf16(4096),
+                    bf16(4096, 1536),
+                ),
+                False,
+                ([32], 16),
+            ),
+            (
+                "rows and elements of a tunable count",
+                _lookup_rows_and_tunable_elements,
+                (
+                    torch.zeros([512, 64], device=DEVICE, dtype=torch.int32),
+                    bf16(4096, 512),
+                    bf16(1 << 20),
+                ),
+                False,
+                None,
+            ),
+            (
+                "rows and an uncounted gather",
+                _lookup_rows_and_paired_elements,
+                (ids, bf16(4096, 512), bf16(1 << 20)),
+                False,
+                ([4], 16),
+            ),
+            # No index is loaded: a computed one (hl.arange, 2 * tile.index, a
+            # subscripted tile.index, which is a load of the index and not of
+            # memory) delays nothing, and beside the rows it changes nothing.
+            ("arange rows", _copy_row_band, (bf16(64, 1 << 18),), False, None),
+            (
+                "scaled tile index alone",
+                _strided_columns,
+                (bf16(2048, 2048),),
+                False,
+                None,
+            ),
+            (
+                "subscripted tile index alone",
+                _copy_by_tile_index,
+                (bf16(64, 64, 2048),),
+                False,
+                ([1, 2, 2048], 8),
+            ),
+            (
+                "rows times a weight read by tile index",
+                _lookup_weighted_by_tile_index,
+                (ids, bf16(1536), bf16(4096, 1536)),
+                True,
+                ([1, 1024], 8),
+            ),
+        ]
+        for name, kernel, args, rows, seed in cases:
+            with self.subTest(case=name):
+                bound = kernel.bind(args)
+                (fact,) = bound.config_spec.pointwise_facts
+                self.assertEqual(fact.row_gather, rows)
+                if seed is not None:
+                    self.assertEqual(
+                        _pointwise_seed(bound, BLACKWELL_HARDWARE, 148), seed
+                    )
+        bound = _lookup_rows_and_paired_elements.bind(
+            (ids, bf16(4096, 512), bf16(1 << 20))
+        )
+        self.assertIn(
+            (None, False),
+            [
+                (op.gather_numel, op.row_gather)
+                for op in bound.config_spec.memory_op_facts
+            ],
+        )
+        # A scatter loads nothing through an index.
+        (fact,) = _gather_case("scatter").config_spec.pointwise_facts
+        self.assertFalse(fact.row_gather)
+
+    def test_size_of_a_loaded_tensor_is_not_a_loaded_index(self) -> None:
+        # In the inner loop the outer tile arrives as the size of a value the
+        # outer loop loaded: a shape, not something read from memory.
+        x = torch.empty([512, 1536], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.empty([512], device=DEVICE, dtype=torch.bfloat16)
+        spec = _scale_rows_in_nested_loops.bind((x, scale)).config_spec
+        self.assertEqual(
+            [(op.gather_numel, op.row_gather) for op in spec.memory_op_facts],
+            [(None, None)] * 3,
+        )
+
+    def test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph(self) -> None:
+        # A kernel with a full slice lists each load and store twice, once in
+        # the rolled graph of the slice's loop, where a subscript computed
+        # outside it is a placeholder. The copy is what the op is: a row
+        # lookup both times...
+        ids = torch.zeros([512], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([4096, 512], device=DEVICE, dtype=torch.bfloat16)
+        spec = _lookup_whole_rows.bind((ids, table)).config_spec
+        self.assertEqual(
+            [
+                (op.gather_numel, op.row_gather)
+                for op in spec.memory_op_facts
+                if op.row_gather is not None
+            ],
+            [(512, True), (512, True)],
+        )
+        # ... and no gather both times for ``x[2 * tile.index, :]``. Its rolled
+        # copy still reads the placeholder (KNOWN_GAPS.md,
+        # rolled-graph-subscripts-unresolved), so the widest op is taken from
+        # the ops outside the rolled graph: one 96-element row, not the whole
+        # tensor the copy would charge.
+        x = torch.empty([8192, 96], device=DEVICE, dtype=torch.bfloat16)
+        bound = _copy_every_other_row.bind((x,))
+        spec = bound.config_spec
+        self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
+        (fact,) = spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (576, 96))
+        self.assertEqual(_pointwise_seed(bound, BLACKWELL_HARDWARE, 148), ([32], 16))
+        # The copy itself still reads the placeholder (KNOWN_GAPS.md,
+        # rolled-graph-subscripts-unresolved): no tiled row axis.
+        self.assertEqual(
+            [
+                op.subscript_affine_block_ids
+                for op in spec.memory_op_facts
+                if op.kind == "load"
+            ],
+            [(0, None), (None, None)],
+        )
+        # Narrow rows: the copy would have charged the whole tensor (16384), and
+        # lifted the starvation cap to 16 warps; two elements a row give 8.
+        bound = _copy_every_other_row.bind(
+            (torch.empty([8192, 2], device=DEVICE, dtype=torch.bfloat16),)
+        )
+        self.assertEqual(_pointwise_seed(bound, BLACKWELL_HARDWARE, 148), ([256], 8))
+        # Beside a row lookup the copy would set the warps: two-element rows
+        # give a [256] tile 8 warps, not the 16 its whole tensor would allow.
+        ids = torch.zeros([1024], device=DEVICE, dtype=torch.int32)
+        x = torch.empty([2048, 2], device=DEVICE, dtype=torch.bfloat16)
+        table = torch.empty([1 << 22, 2], device=DEVICE, dtype=torch.bfloat16)
+        bound = _lookup_plus_every_other_row.bind((ids, x, table))
+        (fact,) = bound.config_spec.pointwise_facts
+        self.assertEqual(fact.max_op_slab_numel, 2)
+        self.assertEqual(_pointwise_seed(bound, BLACKWELL_HARDWARE, 148), ([256], 8))
+
+    def test_slab_does_not_scale_with_table_rows(self) -> None:
+        ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        for rows in (16, 8192, 65536):
+            with self.subTest(rows=rows):
+                table = torch.empty([rows, 256], device=DEVICE, dtype=torch.bfloat16)
+                spec = _lookup.bind((ids, table)).config_spec
+                # The ids load, the table load and the store.
+                self.assertEqual(
+                    [op.gather_numel for op in spec.memory_op_facts], [None, 1, None]
+                )
+                (fact,) = spec.pointwise_facts
+                self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (2, 1))
+
+    def test_table_smaller_than_the_output_is_not_counted(self) -> None:
+        # The broadcast-operand rule comes first, as before the gather accounting:
+        # a tensor with fewer elements than the output is not counted, gathered
+        # or not, so only the store counts.
+        ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([8, 256], device=DEVICE, dtype=torch.bfloat16)
+        (fact,) = _lookup.bind((ids, table)).config_spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (1, 1))
+        # It is a row lookup all the same: the B200 seed keeps the tile from
+        # before the gather accounting, but not its 16 warps.
+        ids = torch.zeros([8192], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16)
+        bound = _lookup.bind((ids, table))
+        (fact,) = bound.config_spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.row_gather), (1, True))
+        self.assertEqual(
+            _pointwise_seed(bound, BLACKWELL_HARDWARE, 148), ([2, 4096], None)
+        )
+
+    def test_region_beyond_the_tiles_fans_out(self) -> None:
+        table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
+        ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        ids_k = ids.view(4, 4).repeat(4, 1)
+        four = torch.zeros([4], device=DEVICE, dtype=torch.int32)
+
+        def table_numel(kernel: helion.Kernel, *args: object) -> int | None:
+            spec = kernel.bind(args).config_spec
+            (numel,) = {op.gather_numel for op in spec.memory_op_facts} - {None}
+            (fact,) = spec.pointwise_facts
+            # The gather is the kernel's widest op. (``slab_numel`` is not pinned
+            # for these kernels: the rolled alternative of a full slice's loop
+            # lists every op twice, which doubles it.)
+            self.assertEqual(fact.max_op_slab_numel, numel)
+            return numel
+
+        # Four ids per token: four rows per tiled element.
+        self.assertEqual(table_numel(_lookup_k_rows, ids_k, table), 4)
+        # Row and column ids of one shape broadcast together: four elements per
+        # token, not four rows times four columns.
+        self.assertEqual(table_numel(_lookup_row_col_pairs, ids_k, ids_k, table), 4)
+        # Two 1-D indexers form a Cartesian product: four rows times four columns.
+        x = torch.empty([16, 32, 32], device=DEVICE, dtype=torch.bfloat16)
+        self.assertEqual(table_numel(_lookup_cartesian, four, four, x), 16)
+        # A full slice beside the gather: one whole 256-wide row per id.
+        self.assertEqual(table_numel(_lookup_whole_rows, ids, table), 256)
+
+        # Two id tensors stacked and flattened to ``2 * tile``: two rows per
+        # token for the gather, and for the store through the same shape.
+        spec = _lookup_two_ids_per_token.bind((ids, ids, table)).config_spec
+        self.assertEqual([op.gather_numel for op in spec.memory_op_facts[-2:]], [2, 2])
+        (fact,) = spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (4, 2))
+
+        # An axis the autotuner does not tune counts whole, for the gather as
+        # for the store beside it: 16 token rows each, not the table's 8192; or
+        # 256 features each (plus the ids, as large as the one tuned axis).
+        for kernel, numel, slab in (
+            (_lookup_fixed_token_block, 16, 32),
+            (_lookup_fixed_feature_block, 256, 513),
+        ):
+            with self.subTest(kernel=kernel.name):
+                spec = kernel.bind((ids, table)).config_spec
+                self.assertEqual(
+                    {op.gather_numel for op in spec.memory_op_facts}, {None, numel}
+                )
+                (fact,) = spec.pointwise_facts
+                self.assertEqual(
+                    (fact.slab_numel, fact.max_op_slab_numel), (slab, numel)
+                )
+
+    def test_separated_index_tensors_address_their_own_dims(self) -> None:
+        # A scalar between them keeps index tensors from being grouped: a row per
+        # token times 32 column ids, for the load and for the store.
+        rows = torch.zeros([64], device=DEVICE, dtype=torch.int32)
+        x = torch.empty([4, 128, 3, 256], device=DEVICE, dtype=torch.bfloat16)
+        args = (rows[:2], rows, rows[:32], x, x)
+        spec = _copy_separated_indexers.bind(args).config_spec
+        self.assertEqual(
+            {(op.kind, op.gather_numel) for op in spec.memory_op_facts if op.ndim == 4},
+            {("load", 32), ("store", 32)},
+        )
+
+    def test_region_that_grows_with_the_tile_is_not_counted(self) -> None:
+        # Row and column ids over one tile form a tile-by-tile product: it has
+        # no numel per tile element, so both ops keep the size ratio.
+        rows = torch.zeros([64], device=DEVICE, dtype=torch.int32)
+        x = torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16)
+        spec = _copy_same_tile_product.bind((rows, rows, x, x)).config_spec
+        self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
+
+    def test_scatter_counts_the_region_of_its_index_list(self) -> None:
+        ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        ids_k = ids.view(4, 4).repeat(4, 1)
+        src = torch.empty([16, 256], device=DEVICE, dtype=torch.bfloat16)
+        out = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
+        # A bounded slice (128 of 256 columns per id); row and column ids that
+        # broadcast (four per token); a new axis before the ids; a feature axis
+        # with a fixed block size (whole: 256); a scalar position (one element).
+        for kernel, args, numel in (
+            (_scatter_row_prefixes, (ids, src, out), 128),
+            (_scatter_row_col_pairs, (ids_k, ids_k, src[:, :4], out), 4),
+            (_scatter_new_axis, (ids, src, out), 1),
+            (_scatter_fixed_feature_block, (ids, src, out), 256),
+            (_scatter_scalar_position, (ids, src, out.view(128, 64, 256)), 1),
+        ):
+            with self.subTest(kernel=kernel.name):
+                (store,) = {
+                    op.gather_numel
+                    for op in kernel.bind(args).config_spec.memory_op_facts
+                    if op.kind == "store"
+                }
+                self.assertEqual(store, numel)
+
+    def test_size_that_is_not_polynomial_in_a_tile_is_not_counted(self) -> None:
+        # ``tile // 2`` has no value at a tile of one element: the gather through
+        # ``ids[tile].reshape(-1, 2)`` or ``.reshape(-1, block // 2)`` binds and
+        # keeps the size ratio.
+        ids = torch.zeros([64], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
+        for kernel in (_lookup_paired_ids, _lookup_halved_block):
+            with self.subTest(kernel=kernel.name):
+                spec = kernel.bind((ids, table)).config_spec
+                self.assertEqual(
+                    {op.gather_numel for op in spec.memory_op_facts}, {None}
+                )
+
+    def test_slice_and_scalar_beside_a_gather_count_what_they_select(self) -> None:
+        # ``table[ids[t], :1, d]`` and ``table[ids[t], k, d]`` read one element
+        # per output element of a [8, 512, 256] table, not its 512-wide axis.
+        ids = torch.zeros([4096], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([8, 512, 256], device=DEVICE, dtype=torch.bfloat16)
+        (fact,) = _lookup_bounded_slice.bind((ids, table)).config_spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (2, 1))
+        # ``k`` runs over ``hl.grid``, an axis the autotuner does not tune: the
+        # store's 512 rows of it are the kernel's widest op, not the gather.
+        spec = _lookup_scalar_position.bind((ids, table)).config_spec
+        self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None, 1})
+
+    def test_scalar_index_tensor_is_one_element(self) -> None:
+        # ``ids[i]`` under ``hl.grid`` is a 0-d index tensor: one row per element,
+        # beside the store's 16 untuned grid rows.
+        ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
+        spec = _lookup_grid.bind((ids, table)).config_spec
+        self.assertEqual(spec.memory_op_facts[1].gather_numel, 1)
+        (fact,) = spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (17, 16))
+
+    def test_dynamic_shapes(self) -> None:
+        ids = torch.zeros([4096], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
+        (fact,) = _lookup_dynamic.bind((ids, table)).config_spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (2, 1))
+        # A full slice of a dynamic dim counts that dim's hint.
+        spec = _lookup_whole_rows_dynamic.bind((ids, table)).config_spec
+        (fact,) = spec.pointwise_facts
+        self.assertEqual(fact.max_op_slab_numel, 256)
+
+    def test_region_sized_by_a_tunable_keeps_the_size_ratio(self) -> None:
+        # ``hl.arange(width)`` of a registered tunable has no size to count before
+        # a config picks one, so the gather through it is not accounted.
+        ids = torch.zeros([64], device=DEVICE, dtype=torch.int32)
+        table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
+        spec = _lookup_tunable_window.bind((ids, table)).config_spec
+        self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
+        (fact,) = spec.pointwise_facts
+        self.assertEqual(fact.max_op_slab_numel, 8192 * 256)
+        # Nor has ``ids[tile, :width]``, whose reduction dim is sized by it.
+        spec = _lookup_tunable_slice.bind((ids.repeat(64, 1), table)).config_spec
+        self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
+
+    def test_block_without_a_loop_extent(self) -> None:
+        # A registered block size no ``hl.tile`` iterates has no axis extent; the
+        # gather through ``hl.arange(block)`` still reads one element per element.
+        x = torch.empty([37], device=DEVICE, dtype=torch.float32)
+        spec = _copy_registered_blocks.bind((x,)).config_spec
+        self.assertEqual([op.gather_numel for op in spec.memory_op_facts], [1, 1])
+
+    def test_tile_subscripts_are_not_gathers(self) -> None:
+        # ``2 * tile.index`` is an integer tensor too, but a tile axis resolves it:
+        # the op keeps the tensor-size ratio (x is twice the output).
+        x = torch.empty([64, 512], device=DEVICE, dtype=torch.bfloat16)
+        spec = _strided_columns.bind((x,)).config_spec
+        self.assertEqual([op.gather_numel for op in spec.memory_op_facts], [None, None])
+        (fact,) = spec.pointwise_facts
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (3, 1))
+        # Nor is a symbolic scalar: no index tensor, no gather.
+        spec = _middle_column.bind((x,)).config_spec
+        self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
+
+
 class TestPointwiseGatherStride(TestCase):
     """``gather_stride`` is the address-expression scale, not the layout stride.
 
@@ -5221,8 +7282,6 @@ class TestPointwiseArchConstants(TestCase):
 
     @onlyBackends(["triton"])
     def test_tile_bytes_and_waves_are_arch_keyed(self) -> None:
-        from helion._compiler.compile_environment import CompileEnvironment
-
         env = MagicMock(spec=CompileEnvironment)
         env.device = torch.device(DEVICE)
         with patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE):
@@ -5271,6 +7330,1398 @@ class TestPointwiseArchConstants(TestCase):
                     TritonPointwiseSeedHeuristic.min_waves_for(env),
                     TritonPointwiseSeedHeuristic.MIN_WAVES,
                 )
+
+
+def _reduction_seed(
+    bound: BoundKernel, hardware: HardwareInfo, num_sm: int, *, pack: bool = True
+) -> tuple[list[int], int | None]:
+    """The Triton reduction seed's ``(block_sizes, num_warps)`` on ``hardware``,
+    with or without packing small-M reduction segments into one warp."""
+    heuristic = TritonReductionHeuristic
+    assert bound.host_function is not None
+    with ExitStack() as stack:
+        stack.enter_context(bound.env)
+        stack.enter_context(
+            patch("helion._hardware.get_hardware_info", return_value=hardware)
+        )
+        stack.enter_context(patch("helion.runtime.get_num_sm", return_value=num_sm))
+        if not pack:
+            stack.enter_context(
+                patch.object(
+                    heuristic,
+                    "_pack_segments_into_warps",
+                    classmethod(lambda cls, env, candidate, *args, **kwargs: candidate),
+                )
+            )
+        seed = heuristic.get_seed_config(bound.env, bound.host_function.device_ir)
+    assert seed is not None
+    return list(seed.block_sizes), seed.config.get("num_warps")
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("Compiler seeds are not used in ref eager mode")
+class TestSmallMReductionGrid(TestCase):
+    """A reduction segment a small tile spreads over several warps pays a
+    shared-memory round trip and a barrier per segment: the seed grows the grid
+    tile until a segment fits in one warp, while each load that grows reads at
+    most 32 bytes a thread.
+
+    Sized for parallelism alone, a short row gets a one-row tile: ``rms_norm``
+    over 96 columns spreads each row over 128 threads.
+    """
+
+    TARGETS = ((HOPPER_HARDWARE, 132), (BLACKWELL_HARDWARE, 148))
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Binding raises grid floors from the live device's SM count; pin it so
+        # the unpacked seeds below do not depend on the GPU running the test.
+        patcher = patch(
+            "helion.autotuner.config_spec.num_compute_units", return_value=132
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _bind(body: Callable[..., torch.Tensor], *args: object) -> BoundKernel:
+        return helion.kernel(body, backend="triton", static_shapes=True).bind(args)
+
+    @staticmethod
+    def _rms_norm(rows: int, cols: int, *, static_shapes: bool = True) -> BoundKernel:
+        rms_norm_fwd = import_example("rms_norm").rms_norm_fwd
+        kernel = helion.kernel(
+            rms_norm_fwd.fn, backend="triton", static_shapes=static_shapes
+        )
+        x = torch.randn(rows, cols, device=DEVICE, dtype=torch.float16)
+        w = torch.randn(cols, device=DEVICE, dtype=torch.float16)
+        return kernel.bind((x, w, 1e-5))
+
+    def assertPacks(self, bound: BoundKernel, packed: list[int]) -> None:
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(_reduction_seed(bound, hardware, num_sm), (packed, 4))
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                    ([1] * len(packed), 4),
+                )
+
+    def assertUnchanged(self, bound: BoundKernel) -> None:
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm),
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                )
+
+    def test_short_rows_get_several_rows_per_program(self) -> None:
+        sum_kernel = import_example("sum").sum_kernel
+        sum_bound = helion.kernel(sum_kernel.fn, backend="triton").bind(
+            (torch.randn(1024, 128, device=DEVICE, dtype=torch.float16),)
+        )
+        # 96 to 256 fp16 columns: four rows put a row in one warp (a 256-wide
+        # row at eight elements, one 16-byte load, a thread; rms_norm's fp32
+        # upcast lives in registers); without packing each program gets one row.
+        for name, bound in (
+            ("rms_norm 2048x96", self._rms_norm(2048, 96)),
+            ("rms_norm 1024x128", self._rms_norm(1024, 128)),
+            ("rms_norm 1024x256", self._rms_norm(1024, 256)),
+            ("sum 1024x128", sum_bound),
+        ):
+            with self.subTest(case=name):
+                self.assertPacks(bound, [4])
+
+    def test_rows_that_cannot_fit_a_warp_keep_their_tile(self) -> None:
+        # A 512-wide row spans two warps even at one vector per thread, and two
+        # 128-wide rows are all there is: growing either tile keeps the
+        # cross-warp reduction and costs parallelism, so the seed is unchanged.
+        # A 4096-wide row over eight warps already has 16 elements a thread.
+        for name, bound in (
+            ("512 columns", self._rms_norm(1024, 512)),
+            ("two rows", self._rms_norm(2, 128)),
+            ("wide rows", self._rms_norm(8, 4096)),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+
+    def test_rows_pack_only_past_one_element_a_lane(self) -> None:
+        # 32 columns already fit one warp's lanes: no cross-warp reduction to
+        # remove, so the grid keeps its programs. 64 columns, past one element
+        # a lane, pack: the rule's lower edge from both sides.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(row_sum, torch.randn(1024, 32, device=DEVICE, dtype=HALF_DTYPE))
+        )
+        self.assertPacks(
+            self._bind(row_sum, torch.randn(1024, 64, device=DEVICE, dtype=HALF_DTYPE)),
+            [4],
+        )
+
+    @staticmethod
+    def _group_amax(tokens: int, hidden: int) -> BoundKernel:
+        # vLLM's per_token_group_fp8_quant shape: the segment is one 128-element
+        # group, and the tunable grid tile counts groups.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def group_amax(x: torch.Tensor, group: int) -> torch.Tensor:
+            m, n = x.shape
+            hl.specialize(n)
+            hl.specialize(group)
+            x = x.view(m, -1, group)
+            out = torch.empty([m, x.size(1)], device=x.device, dtype=torch.float32)
+            for tile_m, tile_g, tile_n in hl.tile(
+                [m, x.size(1), group], block_size=[1, None, group]
+            ):
+                out[tile_m, tile_g] = torch.amax(
+                    torch.abs(x[tile_m, tile_g, tile_n]).to(torch.float32), dim=-1
+                )
+            return out
+
+        x = torch.randn(tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+        return group_amax.bind((x, 128))
+
+    def test_quant_groups_fit_one_warp(self) -> None:
+        # At 16 tokens, without packing, a program gets one group over 4 warps;
+        # four groups put a group in one warp.
+        self.assertPacks(self._group_amax(16, 5120), [4])
+
+    def test_masks_constant_along_a_group_keep_packing(self) -> None:
+        # vLLM's silu_and_mul_per_block_quant reads its second half with an
+        # extra_mask over the group axis, broadcast along each 128-element
+        # group: it does not split a group's vectors, so the seed packs four
+        # groups as without the mask (sm89 TTGIR: warps [1, 4, 1]).
+        @helion.kernel(backend="triton", static_shapes=True)
+        def gated_group_amax(x: torch.Tensor, group: int) -> torch.Tensor:
+            m, n = x.shape
+            hl.specialize(n)
+            hl.specialize(group)
+            groups = n // (2 * group)
+            hl.specialize(groups)
+            x = x.view(m, -1, group)
+            out = torch.empty([m, groups], device=x.device, dtype=torch.float32)
+            for tile_m, tile_g, tile_n in hl.tile(
+                [m, groups, group], block_size=[1, None, group]
+            ):
+                a = x[tile_m, tile_g, tile_n].to(torch.float32)
+                b = hl.load(
+                    x,
+                    [tile_m, tile_g.index + groups, tile_n],
+                    extra_mask=(tile_g.index + groups < 2 * groups)[None, :, None],
+                ).to(torch.float32)
+                out[tile_m, tile_g] = torch.amax(torch.abs(a * b), dim=-1)
+            return out
+
+        x = torch.randn(16, 10240, device=DEVICE, dtype=torch.bfloat16)
+        self.assertPacks(gated_group_amax.bind((x, 128)), [4])
+
+    def test_mask_check_leaves_the_shape_env_alone(self) -> None:
+        # A mask's last extent hinted at 1 but not proven 1 (an unbacked size)
+        # does not count as broadcast, and checking it adds no guard and
+        # replaces nothing; a literal 1 does count.
+        env = CompileEnvironment(torch.device("cpu"), helion.Settings(backend="triton"))
+        with env:
+            size = env.create_unbacked_symint(hint=1)
+            symbolic = torch.empty([4, size], dtype=torch.bool)
+            literal = torch.empty([4, 1], dtype=torch.bool)
+            guards = len(env.shape_env.guards)
+            replacements = dict(env.shape_env.replacements)
+            self.assertFalse(_extra_mask_keeps_vectors(symbolic, env))
+            self.assertTrue(_extra_mask_keeps_vectors(literal, env))
+            self.assertEqual(len(env.shape_env.guards), guards)
+            self.assertEqual(dict(env.shape_env.replacements), replacements)
+
+    def test_fixed_rows_count_toward_the_warps(self) -> None:
+        # A fixed 4-token block already holds four groups for four warps.
+        def group_amax_4(x: torch.Tensor, group: int) -> torch.Tensor:
+            m, n = x.shape
+            hl.specialize(n)
+            hl.specialize(group)
+            x = x.view(m, -1, group)
+            out = torch.empty([m, x.size(1)], device=x.device, dtype=torch.float32)
+            for tile_m, tile_g, tile_n in hl.tile(
+                [m, x.size(1), group], block_size=[4, None, group]
+            ):
+                out[tile_m, tile_g] = torch.amax(
+                    torch.abs(x[tile_m, tile_g, tile_n]).to(torch.float32), dim=-1
+                )
+            return out
+
+        x = torch.randn(16, 5120, device=DEVICE, dtype=torch.bfloat16)
+        self.assertUnchanged(self._bind(group_amax_4, x, 128))
+
+    def test_other_arches_keep_their_seed(self) -> None:
+        # The user-tiled track also seeds older arches (A100 here); packing is
+        # measured on sm90 and sm100 only.
+        def tiled_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n):
+                    acc = acc + x[tile_m, tile_n].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        bound = self._bind(
+            tiled_sum, torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        )
+        assert bound.host_function is not None
+        with (
+            bound.env,
+            patch("helion._hardware.get_hardware_info", return_value=A100_HARDWARE),
+            patch("helion.runtime.get_num_sm", return_value=108),
+        ):
+            self.assertTrue(
+                TritonReductionHeuristic.is_eligible(
+                    bound.env, bound.host_function.device_ir
+                )
+            )
+        unpacked = _reduction_seed(bound, A100_HARDWARE, 108, pack=False)
+        self.assertEqual(unpacked[0][0], 1)
+        self.assertEqual(_reduction_seed(bound, A100_HARDWARE, 108), unpacked)
+
+    def test_block_size_maximum_caps_growth(self) -> None:
+        # hl.register_block_size(1, 2) caps the row tile below the four rows
+        # that would put a row in one warp: the seed keeps its tile.
+        def capped_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            block_m = hl.register_block_size(1, 2)
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m, block_size=block_m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(
+                capped_sum, torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+            )
+        )
+
+    def test_each_reduction_counts_its_own_graph(self) -> None:
+        # The second root copies rows as wide as the first root's reduction, in
+        # a row tile capped at two. Its full-row slice shares the reduction's
+        # block id but is not reduced: it neither counts as a segment nor holds
+        # the reduction back, so the reducing root packs four rows and the
+        # copy keeps two.
+        def sum_and_copy(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            block_k = hl.register_block_size(1, 2)
+            sums = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=block_k):
+                y[tile_k, :] = y[tile_k, :] * 2
+            return sums
+
+        bound = self._bind(
+            sum_and_copy,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                    ([2, 2], 4),
+                )
+                self.assertEqual(_reduction_seed(bound, hardware, num_sm), ([2, 4], 4))
+
+    def test_each_reduction_reaches_the_warps_on_its_own(self) -> None:
+        # Two reducing roots: the second's row tile is capped at two, below the
+        # four rows that put a row in one warp. Rows are counted per reduction,
+        # never multiplied across roots (2 x 2 would look like four), and the
+        # capped root does not hold the other back: it packs four rows.
+        def two_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            block_k = hl.register_block_size(1, 2)
+            out = torch.empty([2, m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[0, tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(m, block_size=block_k):
+                out[1, tile_k] = y[tile_k, :].sum(-1)
+            return out
+
+        x = torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        # The capped root's rows may also be read strided: that load never
+        # grows, so it does not veto the other root either.
+        strided = torch.randn(1024, 1024, device=DEVICE, dtype=HALF_DTYPE)[:, ::8]
+        for name, y in (("contiguous", x), ("strided", strided)):
+            bound = self._bind(two_sums, x, y)
+            for hardware, num_sm in self.TARGETS:
+                with self.subTest(y=name, hardware=hardware.compute_capability):
+                    self.assertEqual(
+                        _reduction_seed(bound, hardware, num_sm, pack=False),
+                        ([2, 2], 4),
+                    )
+                    self.assertEqual(
+                        _reduction_seed(bound, hardware, num_sm), ([2, 4], 4)
+                    )
+
+    def test_segment_is_what_the_reduction_reads(self) -> None:
+        # x[tile_m, :, :] of a 16 x 16 row reduces 16 elements at a time, 16
+        # segments a row: each fits one warp, whatever block id the two equal
+        # dimensions resolve to.
+        def square_rows(x: torch.Tensor) -> torch.Tensor:
+            m, _, _ = x.shape
+            out = torch.empty([m, 16], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = x[tile_m, :, :].sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(
+                square_rows, torch.randn(1024, 16, 16, device=DEVICE, dtype=HALF_DTYPE)
+            )
+        )
+
+    def test_merged_dimensions_are_not_guessed(self) -> None:
+        # reshape(tile0, -1) merges two block dimensions into one whose extent
+        # resolves to no block: the reduction is not recorded rather than read
+        # at a generic size hint, and the seed is unchanged.
+        def reshape_sum(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0)])
+            for tile0 in hl.tile(x.size(0)):
+                acc = hl.zeros([tile0], dtype=x.dtype)
+                for tile1, tile2 in hl.tile([x.size(1), x.size(2)]):
+                    acc += x[tile0, tile1, tile2].reshape(tile0, -1).sum(-1)
+                out[tile0] = acc
+            return out
+
+        bound = self._bind(
+            reshape_sum, torch.randn(1024, 4, 4, device=DEVICE, dtype=HALF_DTYPE)
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertEqual(kf.reduction_operands, ())
+        self.assertUnchanged(bound)
+
+    def test_loads_of_unknown_size_keep_their_tile(self) -> None:
+        # A flat gather of 512 elements a row loads a tile whose extent
+        # (512 * block) resolves to no block: the byte bound cannot size it,
+        # so the row sum beside it keeps its tile.
+        def sum_and_gather(
+            x: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+                idx = (tile_m.index[:, None] * 512 + hl.arange(512)[None, :]).reshape(
+                    -1
+                )
+                dst[idx] = src[idx]
+            return out
+
+        bound = self._bind(
+            sum_and_gather,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024 * 512, device=DEVICE, dtype=HALF_DTYPE),
+            torch.empty(1024 * 512, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_quantized_loads_keep_their_tile(self) -> None:
+        # hl.load_float4_e2m1fn_x16_to_float16 reads 8 bytes per group offset,
+        # an access no tile records: the byte bound cannot size it, so the
+        # row sum beside it keeps its tile.
+        def fp4_and_sum(x: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            groups = packed.size(1) // 8
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                offsets = tile_m.index[:, None] * groups + hl.arange(groups)[None, :]
+                lanes = hl.load_float4_e2m1fn_x16_to_float16(packed, offsets)
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1) + lanes[0].to(
+                    torch.float32
+                ).sum(-1)
+            return out
+
+        bound = self._bind(
+            fp4_and_sum,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randint(0, 256, (1024, 256), dtype=torch.uint8, device=DEVICE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_rows_pack_only_where_lanes_cover_a_segment(self) -> None:
+        # Triton hands lanes, then warps, to the contiguous last dimension:
+        # four rows get a warp each only when 32 lanes of one vector each cover
+        # a row. Compiled on sm89 with four rows and four warps, a contiguous
+        # 256 row reads [1, 8] a thread with warps [4, 1], and a 100 row (8-byte
+        # aligned) [1, 4] with warps [4, 1]; x[:, ::8] passed in or written in
+        # the kernel, and a transposed x, read [1, 1] with warps [1, 4], every
+        # warp still on each row. Those keep their tile.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        def stepped_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, ::8].sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        for name, bound in (
+            ("contiguous 256", self._bind(row_sum, half(1024, 256))),
+            ("aligned 100", self._bind(row_sum, half(1024, 100))),
+        ):
+            with self.subTest(case=name):
+                self.assertPacks(bound, [4])
+        for name, bound in (
+            ("strided view", self._bind(row_sum, half(1024, 2048)[:, ::8])),
+            ("stepped slice", self._bind(stepped_sum, half(1024, 2048))),
+            ("transposed", self._bind(row_sum, half(256, 1024).t())),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+                self.assertEqual(
+                    _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)[0],
+                    [1],
+                )
+
+    def test_unprovable_vectors_keep_their_tile(self) -> None:
+        # Packing needs a load's vector width proven at bind time. Each case
+        # below is a one-row seed without packing and keeps it: an index
+        # expression, a loop starting at column 1, an hl.grid index on the
+        # stride-1 axis, a symbolic slice start, a 132-column slice or tile
+        # loop (mask constancy 4), an extra_mask, a wrapper view displaced 8
+        # bytes from its input, a loop extent that is an expression of a
+        # launch argument, a runtime stride of 8 (not contiguous), runtime
+        # strides of 264 and 200
+        # (no divisibility by 16 for Triton),
+        # strides Triton is told not to specialize, two reduced axes in one
+        # load, and a row gather (Triton reads a 256-byte-aligned fp16 row
+        # gather 8 bytes a lane). A runtime stride of 256 packs.
+        def shifted_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n - 8):
+                    acc = acc + x[tile_m, tile_n.index + 1].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def from_column_one(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(1, 257, block_size=256):
+                    acc = acc + x[tile_m, tile_c].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def grid_sum(x: torch.Tensor) -> torch.Tensor:
+            b, _, k = x.shape
+            out = torch.empty([b, k], device=x.device, dtype=x.dtype)
+            for tile_b in hl.tile(b):
+                for col in hl.grid(k):
+                    out[tile_b, col] = x[tile_b, :, col].sum(-1)
+            return out
+
+        def window_sum(x: torch.Tensor, start: int) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, start : start + 128].sum(-1)
+            return out
+
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :132].sum(-1)
+            return out
+
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        def two_axis_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :, :].to(torch.float32).sum(1).square().sum(-1)
+            return out
+
+        def gathered_sum(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            m = ids.size(0)
+            out = torch.empty([m], device=table.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = table[ids[tile_m], :].to(torch.float32).sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        def dynamic(x: torch.Tensor, **settings: object) -> BoundKernel:
+            return helion.kernel(
+                row_sum, backend="triton", static_shapes=False, **settings
+            ).bind((x,))
+
+        def partial_tile_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(0, 132, block_size=256):
+                    acc = acc + x[tile_m, tile_c].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def masked_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(n, block_size=256):
+                    v = hl.load(
+                        x, [tile_m, tile_c], extra_mask=(tile_c.index % 2 == 0)[None, :]
+                    )
+                    acc = acc + v.to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def valid_sum(x: torch.Tensor, valid: int) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(valid - 4, block_size=256):
+                    acc = acc + x[tile_m, tile_c].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def wrapper_view_sum(x: torch.Tensor) -> torch.Tensor:
+            head = x[:, :128]
+            m = head.size(0)
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = head[tile_m, :].sum(-1)
+            return out
+
+        def as_strided_sum(x: torch.Tensor) -> torch.Tensor:
+            head = torch.as_strided(x, (1024, 128), (x.stride(0), 1), 4)
+            out = torch.empty([1024], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(1024):
+                out[tile_m] = head[tile_m, :].sum(-1)
+            return out
+
+        rows_of_264 = torch.empty_strided(
+            (1024, 256), (264, 1), device=DEVICE, dtype=HALF_DTYPE
+        )
+        ids = torch.randint(0, 5000, (1024,), device=DEVICE)
+        for name, bound in (
+            ("index expression", self._bind(shifted_sum, half(1024, 256))),
+            ("loop from column one", self._bind(from_column_one, half(1024, 264))),
+            ("grid index", self._bind(grid_sum, half(1024, 128, 8))),
+            ("symbolic start", self._bind(window_sum, half(1024, 512), 8)),
+            ("132-column slice", self._bind(head_sum, half(1024, 256))),
+            (
+                "tile loop over 132 of 256",
+                self._bind(partial_tile_sum, half(1024, 256)),
+            ),
+            ("extra mask", self._bind(masked_sum, half(1024, 256))),
+            ("loop extent expression", self._bind(valid_sum, half(1024, 256), 260)),
+            (
+                "absolute as_strided offset",
+                self._bind(as_strided_sum, half(1024, 144)[:, 4:140]),
+            ),
+            ("runtime stride 8", dynamic(half(1024, 2048)[:, ::8])),
+            ("runtime stride 264", dynamic(rows_of_264)),
+            ("runtime rows of 200", dynamic(half(1024, 200))),
+            (
+                "unspecialized strides",
+                dynamic(half(1024, 256), triton_do_not_specialize=True),
+            ),
+            ("two reduced axes", self._bind(two_axis_sum, half(1024, 128, 2))),
+            ("row gather", self._bind(gathered_sum, half(5000, 128), ids)),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+                self.assertEqual(
+                    _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)[0][0],
+                    1,
+                )
+        with self.subTest(case="runtime stride 256"):
+            self.assertPacks(dynamic(half(1024, 256)), [4])
+        with self.subTest(case="input views, whatever their pointers"):
+            # The binding is keyed on sizes and strides, not pointers, so the
+            # seed assumes an aligned input base and reads no pointer: views
+            # 16 and 2 bytes into their rows pack alike.
+            for view in (half(1024, 264)[:, 8:264], half(1024, 264)[:, 1:257]):
+                self.assertPacks(self._bind(row_sum, view), [4])
+        with self.subTest(case="wrapper view of an input at its storage start"):
+            self.assertPacks(self._bind(wrapper_view_sum, half(1024, 256)), [4])
+
+    def test_reductions_need_a_load_reading_their_segments(self) -> None:
+        # sin(x[tile_m][:, None] + w[None, :]).sum(-1) reads its 256-wide axis
+        # only from w, broadcast across the rows: no load feeding the sum reads
+        # its segments across the packed rows, so nothing shows each row would
+        # get its own warp and the seed keeps its tile. A row copy beside it
+        # reads 256-wide rows across the packed rows, but does not feed the
+        # sum, so it is no evidence either; nor is a load feeding another sum
+        # over the same axis, or one spanning a grid axis that did not grow.
+        def broadcast_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                v = x[tile_m].to(torch.float32)[:, None] + w[None, :].to(torch.float32)
+                out[tile_m] = torch.sin(v).sum(-1)
+            return out
+
+        def sum_beside_copy(
+            x: torch.Tensor, w: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                v = x[tile_m].to(torch.float32)[:, None] + w[None, :].to(torch.float32)
+                out[tile_m] = torch.sin(v).sum(-1)
+                dst[tile_m, :] = src[tile_m, :]
+            return out
+
+        def beside_another_sum(
+            x: torch.Tensor, w: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                v = x[tile_m].to(torch.float32)[:, None] + w[None, :].to(torch.float32)
+                out[tile_m] = torch.sin(v).sum(-1)
+                dst[tile_m] = src[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        def two_axis_broadcast(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            a, b = x.size(0), w.size(0)
+            out = torch.empty([a, b], device=x.device, dtype=torch.float32)
+            for tile_a, tile_b in hl.tile([a, b]):
+                v = (
+                    x[tile_a].to(torch.float32)[:, None, None]
+                    + w[tile_b, :].to(torch.float32)[None, :, :]
+                )
+                out[tile_a, tile_b] = torch.sin(v).sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        for name, bound in (
+            ("broadcast only", self._bind(broadcast_sum, half(1024), half(256))),
+            (
+                # src feeds the other sum over the same axis, not this one.
+                "beside another sum",
+                self._bind(
+                    beside_another_sum,
+                    half(1024),
+                    half(256),
+                    half(1024, 256),
+                    torch.empty(1024, device=DEVICE),
+                ),
+            ),
+            (
+                # w[tile_b, :] feeds the sum but spans only tile_b, while the
+                # rows packing adds are tile_a's.
+                "reader beside the grown axis",
+                self._bind(two_axis_broadcast, half(32), half(32, 256)),
+            ),
+            (
+                "beside a row copy",
+                self._bind(
+                    sum_beside_copy,
+                    half(1024),
+                    half(256),
+                    half(1024, 256),
+                    half(1024, 256),
+                ),
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+                unpacked, _ = _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)
+                self.assertEqual(set(unpacked), {1})
+
+    def test_unowned_views_need_a_fresh_allocation(self) -> None:
+        # With dynamic shapes a wrapper view of an input can have no owning
+        # input; its traced storage offset says nothing of the input's own
+        # storage, so it counts as unaligned (a fresh allocation would count).
+        # A row view keeps a plain last extent, so only this rule decides: its
+        # 8-row offset is 16-byte aligned and reads 8 without the rule.
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            head = x[8:]
+            m = head.size(0)
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = head[tile_m, :].sum(-1)
+            return out
+
+        bound = helion.kernel(head_sum, backend="triton", static_shapes=False).bind(
+            (torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE),)
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertEqual(
+            [vector for _graph, _tile, vector, _fed in kf.load_vectors], [1]
+        )
+
+    def test_loads_beside_the_reduced_tile_do_not_block_packing(self) -> None:
+        # rms_norm's fp32 weight[:] reads 4 elements a lane, too few for its
+        # 256 columns, but spans no grid axis: packing does not grow it, and
+        # the row load that does grow reads 8.
+        rms_norm_fwd = import_example("rms_norm").rms_norm_fwd
+        bound = helion.kernel(
+            rms_norm_fwd.fn, backend="triton", static_shapes=True
+        ).bind(
+            (
+                torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE),
+                torch.randn(256, device=DEVICE),
+                1e-5,
+            )
+        )
+        self.assertPacks(bound, [4])
+
+    def test_values_of_unknown_size_keep_their_tile(self) -> None:
+        # hl.arange(16384 * block) grows with the row tile but resolves to no
+        # block, so no live tile records it: the row sum beside it keeps its
+        # tile rather than grow a value the live budget cannot see.
+        def sum_and_fill(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+                i = hl.arange(16384 * tile_m.block_size)
+                dst[tile_m.begin * 16384 + i] = torch.sin(i.to(torch.float32))
+            return out
+
+        bound = self._bind(
+            sum_and_fill,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.empty(1024 * 16384, device=DEVICE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_packing_stays_within_the_live_budget(self) -> None:
+        # The grown tile's live bytes must stay within the larger of the normal
+        # budget and the unpacked tile's: rms_norm 1024x128, which packs to
+        # [4], keeps [1] once the grown tile's estimate reads above both.
+        heuristic = TritonReductionHeuristic
+        bound = self._rms_norm(1024, 128)
+        pack = heuristic._pack_segments_into_warps.__func__
+        live_bytes = heuristic._reduction_peak_live_bytes.__func__
+        packing = [False]
+        calls = []
+
+        def packing_seed(cls: type, *args: object, **kwargs: object) -> object:
+            packing[0] = True
+            try:
+                return pack(cls, *args, **kwargs)
+            finally:
+                packing[0] = False
+
+        def over_budget_when_grown(cls: type, env: object, candidate: object) -> int:
+            value = live_bytes(cls, env, candidate)
+            # Only the live check itself, not the estimates the spill check
+            # makes through _reduction_resources.
+            caller = sys._getframe(1).f_code.co_name
+            if packing[0] and caller == "_pack_segments_into_warps":
+                calls.append(value)
+                if len(calls) == 1:  # the grown candidate's estimate
+                    return heuristic.NORMAL_LIVE_BUDGET + 1
+            return value
+
+        self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([4], 4))
+        with (
+            patch.object(
+                heuristic, "_pack_segments_into_warps", classmethod(packing_seed)
+            ),
+            patch.object(
+                heuristic,
+                "_reduction_peak_live_bytes",
+                classmethod(over_budget_when_grown),
+            ),
+        ):
+            self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([1], 4))
+        # The live check read the grown tile, then the unpacked one, whose own
+        # estimate is under the budget.
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1], heuristic.NORMAL_LIVE_BUDGET)
+
+    def test_packing_does_not_spill_at_the_chosen_warps(self) -> None:
+        # num_warps is chosen for the unpacked tile's registers. When the
+        # spill estimate of the grown tile at that count passes the limit,
+        # packing is declined: rms_norm 1024x128, which packs to [4], keeps [1]
+        # once that one estimate reads above it.
+        heuristic = TritonReductionHeuristic
+        bound = self._rms_norm(1024, 128)
+        pack = heuristic._pack_segments_into_warps.__func__
+        spill_pressure = heuristic._reduction_spill_pressure.__func__
+        estimates: list[Any] = []
+        packing = [False]
+
+        def packing_seed(cls: type, *args: object, **kwargs: object) -> object:
+            packing[0] = True
+            try:
+                return pack(cls, *args, **kwargs)
+            finally:
+                packing[0] = False
+
+        def spilling_when_grown(cls: type, resources: object) -> float:
+            value = spill_pressure(cls, resources)
+            if packing[0]:
+                estimates.append(resources)
+                if len(estimates) == 1:  # the grown candidate's estimate
+                    return heuristic.SPILL_PRESSURE_THRESHOLD * 2
+            return value
+
+        self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([4], 4))
+        with (
+            patch.object(
+                heuristic, "_pack_segments_into_warps", classmethod(packing_seed)
+            ),
+            patch.object(
+                heuristic, "_reduction_spill_pressure", classmethod(spilling_when_grown)
+            ),
+        ):
+            self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([1], 4))
+        # Both estimates are at the chosen four warps, the grown tile's first.
+        grown, unpacked = estimates
+        self.assertEqual((grown.num_warps, unpacked.num_warps), (4, 4))
+        self.assertGreater(grown.peak_live_bytes, unpacked.peak_live_bytes)
+
+    def test_aliased_atomic_keeps_its_tile(self) -> None:
+        # An atomic through a device-side alias of its tensor accesses global
+        # memory no tile records: the row sum beside it keeps its tile.
+        def sum_and_accumulate(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+                alias = counts
+                hl.atomic_add(alias, [tile_m], x[tile_m, 0].to(torch.float32))
+            return out
+
+        bound = self._bind(
+            sum_and_accumulate,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.zeros(1024, device=DEVICE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_inline_asm_keeps_its_tile(self) -> None:
+        # Inline asm may read global memory through addresses it computes,
+        # which no tile records: the row sum it feeds keeps its tile.
+        def asm_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                bits = x[tile_m, :].view(torch.int32)
+                moved = hl.inline_asm_elementwise(
+                    "mov.b32 $0, $1;",
+                    "=r,r",
+                    [bits],
+                    dtype=torch.int32,
+                    is_pure=False,
+                    pack=1,
+                )
+                out[tile_m] = moved.view(torch.float32).sum(-1)
+            return out
+
+        bound = self._bind(asm_sum, torch.randn(1024, 128, device=DEVICE))
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_only_reduced_axes_grow(self) -> None:
+        # s = x[b, :].sum(-1) is broadcast against y[a, :]: only b gives the
+        # reduction its segments, so a keeps its tile.
+        def broadcast_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            a, b = y.size(0), x.size(0)
+            z = torch.empty([a, b, 128], device=x.device, dtype=x.dtype)
+            for tile_a, tile_b in hl.tile([a, b]):
+                s = x[tile_b, :].sum(-1)
+                z[tile_a, tile_b, :] = y[tile_a, :][:, None, :] + s[None, :, None]
+            return z
+
+        x = torch.randn(64, 128, device=DEVICE, dtype=HALF_DTYPE)
+        bound = self._bind(broadcast_sum, x, x)
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                unpacked, _ = _reduction_seed(bound, hardware, num_sm, pack=False)
+                packed, _ = _reduction_seed(bound, hardware, num_sm)
+                self.assertLess(unpacked[0], 4)
+                self.assertEqual(packed[0], unpacked[0])
+                self.assertEqual(packed[1], 4)
+
+    def test_each_reduced_axis_is_its_own_segment(self) -> None:
+        # Two reductions over 16 and then 8 elements: each segment fits one
+        # warp, so the 128 elements they cover together do not ask for packing.
+        def nested_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :, :].to(torch.float32).sum(-1).square().sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(
+                nested_sum, torch.randn(1024, 8, 16, device=DEVICE, dtype=HALF_DTYPE)
+            )
+        )
+
+    def test_shared_axis_grows_in_any_load_order(self) -> None:
+        # x[a, b, :] and y[b, :] both reduce 128 columns: growing b alone puts
+        # four segments of each in a program, whichever load comes first.
+        def x_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            a, b, _ = x.shape
+            out = torch.empty([a, b], device=x.device, dtype=torch.float32)
+            for tile_a, tile_b in hl.tile([a, b]):
+                xs = x[tile_a, tile_b, :].to(torch.float32).sum(-1)
+                ys = y[tile_b, :].to(torch.float32).sum(-1)
+                out[tile_a, tile_b] = xs + ys[None, :]
+            return out
+
+        def y_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            a, b, _ = x.shape
+            out = torch.empty([a, b], device=x.device, dtype=torch.float32)
+            for tile_a, tile_b in hl.tile([a, b]):
+                ys = y[tile_b, :].to(torch.float32).sum(-1)
+                xs = x[tile_a, tile_b, :].to(torch.float32).sum(-1)
+                out[tile_a, tile_b] = xs + ys[None, :]
+            return out
+
+        x = torch.randn(32, 32, 128, device=DEVICE, dtype=HALF_DTYPE)
+        y = torch.randn(32, 128, device=DEVICE, dtype=HALF_DTYPE)
+        for body in (x_first, y_first):
+            with self.subTest(order=body.__name__):
+                self.assertPacks(self._bind(body, x, y), [1, 4])
+
+    def test_bounded_slice_counts_the_slice(self) -> None:
+        # x[tile_m, :128] of a 256-wide tensor reduces 128 elements a row, not
+        # the tensor's 256: four rows put a row in one warp.
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :128].sum(-1)
+            return out
+
+        self.assertPacks(
+            self._bind(
+                head_sum, torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE)
+            ),
+            [4],
+        )
+
+    def test_widest_load_bounds_growth_in_any_load_order(self) -> None:
+        # 32 lanes of one 4-element fp32 vector cover 128 columns: a 256-wide
+        # row keeps warps on each segment, so the seed is unchanged whichever
+        # load comes first. At 128 columns both orders pack four rows.
+        def fp16_first(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, _ = a.shape
+            out = torch.empty([m], device=a.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                x = a[tile_m, :].to(torch.float32)
+                y = b[tile_m, :]
+                out[tile_m] = (x * y).sum(-1)
+            return out
+
+        def fp32_first(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, _ = a.shape
+            out = torch.empty([m], device=a.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                y = b[tile_m, :]
+                x = a[tile_m, :].to(torch.float32)
+                out[tile_m] = (x * y).sum(-1)
+            return out
+
+        for cols, packed in ((256, False), (128, True)):
+            a = torch.randn(1024, cols, device=DEVICE, dtype=torch.float16)
+            b = torch.randn(1024, cols, device=DEVICE, dtype=torch.float32)
+            for body in (fp16_first, fp32_first):
+                with self.subTest(cols=cols, order=body.__name__):
+                    bound = self._bind(body, a, b)
+                    if packed:
+                        self.assertPacks(bound, [4])
+                    else:
+                        self.assertUnchanged(bound)
+                        self.assertEqual(
+                            _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False),
+                            ([1], 4),
+                        )
+
+    def test_growing_loads_stay_within_the_byte_bound(self) -> None:
+        # y[tile_m, :] grows with the rows and reads no reduced axis, so only the
+        # byte bound holds it: four rows of a 512-wide fp16 y read 32 bytes a
+        # thread and pack; of a 1024-wide one, 64 bytes, and keep one row.
+        def scale_by_row_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty_like(y)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = y[tile_m, :] * x[tile_m, :].sum(-1)[:, None]
+            return out
+
+        x = torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        self.assertPacks(
+            self._bind(
+                scale_by_row_sum,
+                x,
+                torch.randn(1024, 512, device=DEVICE, dtype=HALF_DTYPE),
+            ),
+            [4],
+        )
+        wide = self._bind(
+            scale_by_row_sum,
+            x,
+            torch.randn(1024, 1024, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        self.assertUnchanged(wide)
+        self.assertEqual(
+            _reduction_seed(wide, HOPPER_HARDWARE, 132, pack=False), ([1], 4)
+        )
+
+    def test_each_vector_rule_decides_its_own_pair(self) -> None:
+        # Each pair differs in the one property its rule reads; the first keeps
+        # its one-row tile, the second packs.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        def slice4_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 4:260].to(torch.float32).sum(-1)
+            return out
+
+        def slice8_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 8:264].to(torch.float32).sum(-1)
+            return out
+
+        def unit_dim_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 0, :].to(torch.float32).sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        def dynamic(x: torch.Tensor) -> BoundKernel:
+            return helion.kernel(row_sum, backend="triton", static_shapes=False).bind(
+                (x,)
+            )
+
+        for name, keeps, packs in (
+            # A slice start moves the base: 8 bytes in, a vector of 4 covers 128
+            # of the 256 columns; 16 bytes in, a vector of 8 covers them all.
+            (
+                "slice start",
+                self._bind(slice4_sum, half(1024, 264)),
+                self._bind(slice8_sum, half(1024, 264)),
+            ),
+            # A symbolic extent counts when its hint is a multiple of 16: 200
+            # and 192 columns over rows 256 apart.
+            (
+                "symbolic extent",
+                dynamic(half(1024, 256)[:, :200]),
+                dynamic(half(1024, 256)[:, :192]),
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(keeps)
+                self.assertEqual(
+                    _reduction_seed(keeps, HOPPER_HARDWARE, 132, pack=False), ([1], 4)
+                )
+                self.assertPacks(packs, [4])
+        with self.subTest(case="size-1 dim"):
+            # A size-1 dim's stride is never stepped: an odd one does not count.
+            odd = torch.empty_strided(
+                (1024, 1, 256), (256, 3, 1), device=DEVICE, dtype=HALF_DTYPE
+            )
+            self.assertPacks(self._bind(unit_dim_sum, odd), [4])
+
+    def test_vector_width_is_one_16_byte_access(self) -> None:
+        # A lane reads one 16-byte vector: 8 fp16 or 4 fp32 elements.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        for dtype, vector in ((torch.float16, 8), (torch.float32, 4)):
+            with self.subTest(dtype=dtype):
+                kf = self._bind(
+                    row_sum, torch.randn(1024, 128, device=DEVICE, dtype=dtype)
+                ).config_spec.reduction_kernel_fact
+                assert kf is not None
+                self.assertEqual(
+                    [width for _graph, _tile, width, _fed in kf.load_vectors],
+                    [vector],
+                )
+
+    def test_a_view_of_a_fresh_allocation_counts_its_offset(self) -> None:
+        # A wrapper-allocated buffer read through a view 8 bytes into each row
+        # is not 16-byte aligned (a vector of 1); 16 bytes in, it is (8).
+        def view_sum_at_4(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            buf = torch.empty([m, n + 8], device=x.device, dtype=x.dtype)
+            view = buf[:, 4 : 4 + n]
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                view[tile_m, :] = x[tile_m, :]
+            hl.barrier()
+            for tile_m in hl.tile(m):
+                out[tile_m] = view[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        def view_sum_at_8(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            buf = torch.empty([m, n + 8], device=x.device, dtype=x.dtype)
+            view = buf[:, 8 : 8 + n]
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                view[tile_m, :] = x[tile_m, :]
+            hl.barrier()
+            for tile_m in hl.tile(m):
+                out[tile_m] = view[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        x = torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        for body, vector in ((view_sum_at_4, 1), (view_sum_at_8, 8)):
+            with self.subTest(view=body.__name__):
+                kf = self._bind(body, x).config_spec.reduction_kernel_fact
+                assert kf is not None
+                self.assertEqual(
+                    [width for _graph, _tile, width, _fed in kf.load_vectors],
+                    [8, vector],
+                )
+
+    def test_a_0d_extra_mask_keeps_vectors(self) -> None:
+        # A 0-d mask is the same for the whole row: the load keeps its vector.
+        def flag_masked_sum(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                on = flags[0] > 0
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n, block_size=128):
+                    v = hl.load(x, [tile_m, tile_n], extra_mask=on)
+                    acc = acc + v.to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        self.assertPacks(
+            self._bind(
+                flag_masked_sum,
+                torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE),
+                torch.ones(4, device=DEVICE, dtype=torch.int32),
+            ),
+            [4],
+        )
+
+    def test_readers_come_from_the_reductions_own_graph(self) -> None:
+        # The root's sum reads only broadcasts (x by row, w by column), so it has
+        # no load that reads its segments; the sum in the inner loop has one,
+        # but in another graph. The seed keeps one row.
+        def broadcast_and_inner_sum(
+            x: torch.Tensor, w: torch.Tensor, y: torch.Tensor
+        ) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = (x[tile_m][:, None] + w[None, :]).to(torch.float32).sum(-1)
+                for _tile_k in hl.tile(4, block_size=1):
+                    acc = acc + y[tile_m, :].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        bound = self._bind(
+            broadcast_and_inner_sum,
+            torch.randn(1024, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        self.assertUnchanged(bound)
+        self.assertEqual(
+            _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False), ([1], 4)
+        )
+
+    def test_an_axis_bounding_an_inner_tile_does_not_grow(self) -> None:
+        # tile_m bounds the inner hl.tile(tile_m.begin, tile_m.end): growing it
+        # would also grow that tile, which the bounds cannot see, so the row
+        # sum keeps its one-row tile.
+        def bounded_rows_sum(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            out2 = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1)
+                for tile_i in hl.tile(tile_m.begin, tile_m.end):
+                    out2[tile_i] = y[tile_i].to(torch.float32) * 2
+            return out, out2
+
+        bound = self._bind(
+            bounded_rows_sum,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(_reduction_seed(bound, hardware, num_sm), ([1, 1], 4))
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                    ([1, 1], 4),
+                )
+
+    def test_symbolic_slice_bounds_keep_their_tile(self) -> None:
+        # A dynamic row read from column 8 has the extent n - 8, an expression
+        # Triton does not specialize (its hint, 256, is a multiple of 16; the
+        # rows are 272 apart). A slice stop that is a launch argument (:k) may
+        # be clamped. Both read 1 element a lane and keep their tile.
+        def from_column_8(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 8:].to(torch.float32).sum(-1)
+            return out
+
+        def up_to_k(x: torch.Tensor, k: int) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :k].to(torch.float32).sum(-1)
+            return out
+
+        half = functools.partial(torch.randn, device=DEVICE, dtype=HALF_DTYPE)
+        for name, bound in (
+            (
+                "expression extent",
+                helion.kernel(
+                    from_column_8, backend="triton", static_shapes=False
+                ).bind((half(1024, 272)[:, :264],)),
+            ),
+            ("symbolic stop", self._bind(up_to_k, half(1024, 256), 128)),
+        ):
+            with self.subTest(case=name):
+                kf = bound.config_spec.reduction_kernel_fact
+                assert kf is not None
+                self.assertEqual(
+                    [width for _graph, _tile, width, _fed in kf.load_vectors], [1]
+                )
+                self.assertUnchanged(bound)
+
+    def test_dynamic_shapes_count_the_full_row(self) -> None:
+        # With dynamic shapes the row is still a 96-element (128 padded)
+        # segment: four rows, as with static shapes.
+        self.assertPacks(self._rms_norm(2048, 96, static_shapes=False), [4])
+
+    def test_stride_read_leaves_the_shape_env_alone(self) -> None:
+        # A dynamic-shape kernel that specializes its strides: x.stride(0) is a
+        # product of size symbols, and evaluating it to an int at bind would add
+        # a guard and replace those symbols. The vector analysis reads such a
+        # stride by its hint, so bind leaves the shape env as it does without it.
+        def row_sums(x: torch.Tensor) -> torch.Tensor:
+            hl.specialize(x.stride())
+            m, n, _ = x.shape
+            out = torch.empty([m, n], device=x.device, dtype=torch.float32)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = x[tile_m, tile_n, :].to(torch.float32).sum(-1)
+            return out
+
+        x = torch.randn(64, 8, 128, device=DEVICE, dtype=HALF_DTYPE)
+        states = []
+        for analyzed in (True, False):
+            with ExitStack() as stack:
+                if not analyzed:
+                    stack.enter_context(
+                        patch(
+                            "helion._compiler.device_ir_analysis._load_vector_elements",
+                            return_value=1,
+                        )
+                    )
+                bound = helion.kernel(
+                    row_sums, backend="triton", static_shapes=False
+                ).bind((x,))
+            shape_env = bound.env.shape_env
+            states.append((len(shape_env.guards), dict(shape_env.replacements)))
+        self.assertEqual(states[0], states[1])
+
+    @skipIfNotCUDA()
+    def test_packed_rows_get_a_warp_each_in_ttgir(self) -> None:
+        # The packing rule rests on Triton's layout: with the reduced axis
+        # contiguous and covered by 32 lanes of one vector, four rows over four
+        # warps give each row its own warp. Compile the packed seed and the
+        # one-row seed and read the reduction operand's warpsPerCTA, so a
+        # Triton release that hands out warps another way fails here.
+        # Imported here: the module also runs where Triton is not installed.
+        from triton.runtime.jit import JITFunction
+
+        sum_kernel = import_example("sum").sum_kernel
+        x = torch.randn(1024, 128, device=DEVICE, dtype=torch.float16)
+        warps = {}
+        for pack in (True, False):
+            bound = helion.kernel(sum_kernel.fn, backend="triton").bind((x,))
+            block_sizes, num_warps = _reduction_seed(
+                bound, HOPPER_HARDWARE, 132, pack=pack
+            )
+            fn = bound.compile_config(
+                helion.Config(block_sizes=block_sizes, num_warps=num_warps)
+            )
+            torch.testing.assert_close(fn(x), x.sum(-1), rtol=1e-2, atol=1e-1)
+            jit = next(v for v in fn.__globals__.values() if isinstance(v, JITFunction))
+            (compiled,) = jit.device_caches[x.device.index][0].values()
+            ttgir = compiled.asm["ttgir"]
+            layouts = dict(
+                re.findall(
+                    r"^(#\w+) = #ttg\.blocked<\{.*?warpsPerCTA = \[([^\]]*)\]",
+                    ttgir,
+                    re.MULTILINE,
+                )
+            )
+            (operand,) = re.findall(
+                r'"tt\.reduce"\(.*?\}\) : \(tensor<[^>]*?, (#\w+)>\)', ttgir, re.DOTALL
+            )
+            warps[pack] = (block_sizes, layouts[operand])
+        self.assertEqual(warps[True], ([4], "4, 1"))
+        self.assertEqual(warps[False], ([1], "1, 4"))
 
 
 class TestTritonReductionHeuristicUnit(TestCase):
@@ -5547,19 +8998,17 @@ class TestTritonReductionHeuristicUnit(TestCase):
 
     def test_not_eligible_without_single_reduction_tile(self) -> None:
         env = MagicMock()
-        # Pin the sm90 target so this exercises the STRUCTURAL gate, not the hardware gate
-        # (is_eligible now checks hardware first).
-        with patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE):
-            # No reduction loop -> not a reduction.
-            spec = ConfigSpec(backend=TritonBackend())
-            spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
-            env.config_spec = spec
-            self.assertFalse(TritonReductionHeuristic.is_eligible(env, MagicMock()))
-            # A matmul fact disqualifies even a 1-tile/1-reduction shape.
-            spec_mm = self._reduction_spec(reduction_size_hint=1024)
-            spec_mm.matmul_facts = [MagicMock()]
-            env.config_spec = spec_mm
-            self.assertFalse(TritonReductionHeuristic.is_eligible(env, MagicMock()))
+        # The structural gate runs before the hardware gate, so no hardware mock is needed.
+        # No reduction loop -> not a reduction.
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
+        env.config_spec = spec
+        self.assertFalse(TritonReductionHeuristic.is_eligible(env, MagicMock()))
+        # A matmul fact disqualifies even a 1-tile/1-reduction shape.
+        spec_mm = self._reduction_spec(reduction_size_hint=1024)
+        spec_mm.matmul_facts = [MagicMock()]
+        env.config_spec = spec_mm
+        self.assertFalse(TritonReductionHeuristic.is_eligible(env, MagicMock()))
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler heuristics are not collected in ref eager mode")
@@ -5640,15 +9089,8 @@ class TestTritonReductionHeuristicUnit(TestCase):
         cases = [
             (HOPPER_HARDWARE, TritonReductionHeuristic),
             (BLACKWELL_HARDWARE, TritonReductionHeuristic),
-            (
-                HardwareInfo(
-                    device_kind="cuda",
-                    hardware_name="NVIDIA A10G",
-                    runtime_version="12.8",
-                    compute_capability="sm86",
-                ),
-                TritonNarrowReductionHeuristic,
-            ),
+            (A10G_HARDWARE, TritonNarrowReductionHeuristic),
+            (RTX5080_HARDWARE, TritonNarrowReductionHeuristic),
         ]
         tracks = [
             TritonReductionHeuristic,
@@ -5670,6 +9112,94 @@ class TestTritonReductionHeuristicUnit(TestCase):
                 self.assertIsNotNone(seed)
                 self.assertEqual(len(seed.config["block_sizes"]), 1)
                 self.assertGreaterEqual(seed.config["block_sizes"][0], 1)
+                # Only the tuned track becomes the autotune-off default. The
+                # narrow fallback is never promoted, on any arch.
+                self.assertIs(
+                    expected.should_promote(env),
+                    expected is TritonReductionHeuristic,
+                )
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler heuristics are not collected in ref eager mode")
+    def test_user_tiled_reduction_seeds_off_target_without_promotion(self) -> None:
+        # The narrow fallback claims only standard reductions, so the tuned class also seeds
+        # a user-tiled reduction on other CUDA arches. It promotes only on its tuned targets.
+        def two_pass_softmax(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            block_m = hl.register_block_size(m)
+            block_n = hl.register_block_size(n)
+            for tile_m in hl.tile(m, block_size=block_m):
+                mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+                di = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n, block_size=block_n):
+                    values = x[tile_m, tile_n]
+                    mi_next = torch.maximum(mi, torch.amax(values, dim=1))
+                    di = di * torch.exp(mi - mi_next) + torch.exp(
+                        values - mi_next[:, None]
+                    ).sum(dim=1)
+                    mi = mi_next
+                for tile_n in hl.tile(n, block_size=block_n):
+                    values = x[tile_m, tile_n]
+                    out[tile_m, tile_n] = torch.exp(values - mi[:, None]) / di[:, None]
+            return out
+
+        x = torch.randn(256, 8192, device=DEVICE, dtype=HALF_DTYPE)
+        # (hardware, the seed becomes the autotune-off default).
+        cases = [
+            (HOPPER_HARDWARE, True),
+            (RTX5080_HARDWARE, False),
+            (A100_HARDWARE, False),
+        ]
+        for hardware, promoted in cases:
+            with (
+                self.subTest(arch=hardware.compute_capability),
+                patch("helion._hardware.get_hardware_info", return_value=hardware),
+                patch("helion.runtime.get_num_sm", return_value=132),
+            ):
+                bound = helion.kernel(two_pass_softmax, backend="triton").bind((x,))
+                env, device_ir = bound.env, bound.host_function.device_ir
+                spec = bound.config_spec
+                self.assertFalse(
+                    TritonNarrowReductionHeuristic.is_eligible(env, device_ir)
+                )
+                self.assertEqual(spec.autotuner_heuristics, ["triton_reduction"])
+                self.assertEqual(len(spec.compiler_seed_configs), 1)
+                seed = spec.compiler_seed_configs[0]
+                # One row per program; the column tile covers the whole row.
+                self.assertEqual(seed.config["block_sizes"], [1, 8192])
+                self.assertEqual(seed.config["num_warps"], 16)
+                self.assertIs(TritonReductionHeuristic.should_promote(env), promoted)
+                self.assertIs(
+                    spec.default_config() != spec.autotune_reference_config(),
+                    promoted,
+                )
+        # ROCm gets no seed: the occupancy model counts 32-lane warps against CUDA limits.
+        with patch("helion._hardware.get_hardware_info", return_value=MI350_HARDWARE):
+            spec = (
+                helion.kernel(two_pass_softmax, backend="triton").bind((x,)).config_spec
+            )
+            self.assertNotIn("triton_reduction", spec.autotuner_heuristics)
+            self.assertEqual(spec.compiler_seed_configs, [])
+
+    def test_occupancy_limits_follow_compute_capability(self) -> None:
+        # Consumer arches hold fewer resident threads and CTAs per SM than sm90/sm100.
+        env = MagicMock()
+        env.device = "cuda"
+        for hardware, limits in (
+            (HOPPER_HARDWARE, (2048, 32)),
+            (BLACKWELL_HARDWARE, (2048, 32)),
+            (A100_HARDWARE, (2048, 32)),
+            (A10G_HARDWARE, (1536, 16)),
+            (RTX5080_HARDWARE, (1536, 24)),
+        ):
+            with (
+                self.subTest(arch=hardware.compute_capability),
+                patch("helion._hardware.get_hardware_info", return_value=hardware),
+            ):
+                self.assertEqual(
+                    TritonReductionHeuristic.occupancy_limits_for(env), limits
+                )
 
 
 _FP8_SKINNY_M_SEED_BLOCK_SIZES = [1, 256]
@@ -5677,6 +9207,7 @@ _FP8_SKINNY_M_SEED_NUM_THREADS = [0, 32]
 _FP8_SKINNY_M_SEED_VECTOR_WIDTHS = [4, 8]
 
 
+@onlyBackends(["cute"])
 class TestCuteFp8GemmSkinnyMHeuristic(TestCase):
     """Skinny-M FP8 GEMM heuristic: fires only for a single FP8 matmul with
     static M <= 16 and seeds the [1, 256] / nt=[0, 32] / vec=[4, 8] config that
@@ -5685,8 +9216,15 @@ class TestCuteFp8GemmSkinnyMHeuristic(TestCase):
 
     def _make_cute_env(self) -> MagicMock:
         spec = ConfigSpec(backend=CuteBackend())
+        for block_id in (0, 1):
+            spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=4096))
+            spec.num_threads.append(NumThreadsSpec(block_id=block_id, size_hint=4096))
+            spec.cute_vector_widths.append(
+                CuteVectorWidthSpec(block_id=block_id, size_hint=4096)
+            )
         env = MagicMock()
         env.backend_name = "cute"
+        env.backend = CuteBackend()
         env.config_spec = spec
         env.device = DEVICE
         env.settings = Settings()
@@ -5704,9 +9242,9 @@ class TestCuteFp8GemmSkinnyMHeuristic(TestCase):
         return MatmulFact(
             lhs_ndim=2,
             rhs_ndim=2,
-            m_block_id=0,
-            n_block_id=1,
-            k_block_id=2,
+            m_block_id=None,
+            n_block_id=0,
+            k_block_id=1,
             static_m=static_m,
             static_n=static_n,
             static_k=static_k,
@@ -5732,9 +9270,9 @@ class TestCuteFp8GemmSkinnyMHeuristic(TestCase):
             ("no_matmul", [], False),
             ("two_matmuls", [self._matmul_fact(), self._matmul_fact()], False),
         )
-        for name, facts, expected in cases:
+        for name, case_facts, expected in cases:
             env = self._make_cute_env()
-            env.config_spec.matmul_facts.extend(facts)
+            env.config_spec.matmul_facts.extend(case_facts)
             with self.subTest(name=name):
                 self.assertEqual(
                     CuteFp8GemmSkinnyMHeuristic.is_eligible(env, MagicMock()),
@@ -5752,33 +9290,38 @@ class TestCuteFp8GemmSkinnyMHeuristic(TestCase):
             seed.config["cute_vector_widths"], _FP8_SKINNY_M_SEED_VECTOR_WIDTHS
         )
 
-    def test_compiler_seed_configs_records_heuristic(self) -> None:
-        # The heuristic must be wired into the cute backend registry so the
-        # generic compiler_seed_configs() path emits its seed and records it.
-        env = self._make_cute_env()
-        env.config_spec.matmul_facts.append(self._matmul_fact(static_m=1))
-        configs = compiler_seed_configs(env, MagicMock())
-        self.assertIn(
-            _FP8_SKINNY_M_SEED_BLOCK_SIZES,
-            [config.config["block_sizes"] for config in configs],
-        )
-        self.assertIn(
-            CuteFp8GemmSkinnyMHeuristic.name,
-            env.config_spec.autotuner_heuristics,
-        )
+    def test_seed_follows_axis_ids_in_each_config_sequence(self) -> None:
+        fact = self._matmul_fact()
+        for layout in (fact, fact._replace(m_block_id=0, n_block_id=1, k_block_id=2)):
+            with self.subTest(fact=layout):
+                env = self._make_cute_env()
+                spec = env.config_spec
+                spec.matmul_facts.append(layout)
+                spec.block_sizes.reverse()
+                spec.cute_vector_widths.reverse()
+                seed = CuteFp8GemmSkinnyMHeuristic.get_seed_config(env, MagicMock())
+                assert seed is not None
+                self.assertEqual(seed.block_sizes, [256, 1])
+                self.assertEqual(seed.config["num_threads"], [0, 32])
+                self.assertEqual(seed.config["cute_vector_widths"], [8, 4])
 
-    def test_compiler_seed_configs_skips_large_m(self) -> None:
-        env = self._make_cute_env()
-        env.config_spec.matmul_facts.append(self._matmul_fact(static_m=1024))
-        configs = compiler_seed_configs(env, MagicMock())
-        self.assertNotIn(
-            CuteFp8GemmSkinnyMHeuristic.name,
-            env.config_spec.autotuner_heuristics,
-        )
-        self.assertNotIn(
-            _FP8_SKINNY_M_SEED_BLOCK_SIZES,
-            [config.config["block_sizes"] for config in configs],
-        )
+    def test_seed_skips_unsupported_axis_layouts(self) -> None:
+        fact = self._matmul_fact()
+        for unsupported in (
+            fact._replace(n_block_id=None),
+            fact._replace(k_block_id=None),
+            fact._replace(k_block_id=0),
+            fact._replace(k_block_id=2),
+        ):
+            with self.subTest(fact=unsupported):
+                env = self._make_cute_env()
+                env.config_spec.matmul_facts.append(unsupported)
+                self.assertFalse(
+                    CuteFp8GemmSkinnyMHeuristic.is_eligible(env, MagicMock())
+                )
+                self.assertIsNone(
+                    CuteFp8GemmSkinnyMHeuristic.get_seed_config(env, MagicMock())
+                )
 
     @onlyBackends(["cute"])
     @skipIfRefEager("Compiler seed configs are not generated in ref eager mode")
@@ -5789,49 +9332,75 @@ class TestCuteFp8GemmSkinnyMHeuristic(TestCase):
             y: torch.Tensor,
             scale_a: torch.Tensor,
             scale_b: torch.Tensor,
+            reverse: hl.constexpr,
         ) -> torch.Tensor:
             m, k = x.size()
             _, n = y.size()
+            if reverse:
+                block_k = hl.register_block_size(k)
+                block_n = hl.register_block_size(n)
+            else:
+                block_n = hl.register_block_size(n)
+                block_k = hl.register_block_size(k)
             out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
-            for tile_n in hl.tile(n):
+            for tile_n in hl.tile(n, block_size=block_n):
                 acc = hl.zeros([m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
+                for tile_k in hl.tile(k, block_size=block_k):
                     acc = hl.dot(x[:, tile_k], y[tile_k, tile_n], acc=acc)
                 acc = acc * scale_a[:, tile_n] * scale_b[tile_n]
                 out[:, tile_n] = acc.to(torch.bfloat16)
             return out
 
-        m, k, n = 1, 4096, 4096
-        x = torch.randn([m, k], device=DEVICE, dtype=torch.float32).to(
-            torch.float8_e4m3fn
-        )
+        k, n = 4096, 4096
         y = torch.randn([k, n], device=DEVICE, dtype=torch.float32).to(
             torch.float8_e4m3fn
         )
-        scale_a = torch.ones([m, n], device=DEVICE)
         scale_b = torch.ones([n], device=DEVICE)
 
-        with patch_cute_mma_support():
-            bound = fp8_gemm_skinny_m.bind((x, y, scale_a, scale_b))
+        for m, reverse in itertools.product((1, 16), (False, True)):
+            x = torch.randn([m, k], device=DEVICE, dtype=torch.float32).to(
+                torch.float8_e4m3fn
+            )
+            scale_a = torch.ones([m, n], device=DEVICE)
+            with self.subTest(m=m, reverse=reverse), patch_cute_mma_support():
+                bound = fp8_gemm_skinny_m.bind((x, y, scale_a, scale_b, reverse))
+                device_ir = bound.host_function.device_ir
+                self.assertTrue(
+                    CuteFp8GemmSkinnyMHeuristic.is_eligible(bound.env, device_ir)
+                )
+                self.assertIn(
+                    CuteFp8GemmSkinnyMHeuristic.name,
+                    bound.config_spec.autotuner_heuristics,
+                )
+                seed = CuteFp8GemmSkinnyMHeuristic.get_seed_config(bound.env, device_ir)
+                assert seed is not None
+                expected = [256, 1] if reverse else _FP8_SKINNY_M_SEED_BLOCK_SIZES
+                self.assertEqual(seed.block_sizes, expected)
+                self.assertIn(
+                    expected,
+                    [
+                        config.block_sizes
+                        for config in bound.config_spec.compiler_seed_configs
+                    ],
+                )
+                n_id, k_id = (1, 0) if reverse else (0, 1)
+                spec = bound.config_spec
+                self.assertEqual(len(seed.num_threads), len(spec.num_threads))
+                self.assertEqual(
+                    len(seed.config["cute_vector_widths"]), len(spec.cute_vector_widths)
+                )
+                self.assertEqual(
+                    spec.num_threads.config_get(seed.num_threads, k_id), 32
+                )
+                self.assertEqual(
+                    spec.cute_vector_widths.config_get(
+                        seed.config["cute_vector_widths"], n_id
+                    ),
+                    4,
+                )
 
-        device_ir = bound.host_function.device_ir
-        self.assertTrue(CuteFp8GemmSkinnyMHeuristic.is_eligible(bound.env, device_ir))
-        self.assertIn(
-            CuteFp8GemmSkinnyMHeuristic.name,
-            bound.config_spec.autotuner_heuristics,
-        )
-        seed = CuteFp8GemmSkinnyMHeuristic.get_seed_config(bound.env, device_ir)
-        assert seed is not None
-        self.assertEqual(seed.config["block_sizes"], _FP8_SKINNY_M_SEED_BLOCK_SIZES)
-        self.assertIn(
-            _FP8_SKINNY_M_SEED_BLOCK_SIZES,
-            [
-                config.config["block_sizes"]
-                for config in bound.config_spec.compiler_seed_configs
-            ],
-        )
 
-
+@onlyBackends(["cute"])
 class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     # Structural-coverage enumeration keeps a few of these tests above the
     # suite's default 60s per-test timeout on slower CI runners, which kills
@@ -5855,15 +9424,28 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # Callers decide whether both are expected in the supplied population;
         # every automatic cluster_m=2 seed must match a legacy validated tile
         # envelopes: the canonical 256x256 tile, the M-paired block_m=512 tile
-        # (two 256-row subtiles sharing B; baseline ab=2 only), or the
-        # deep-staged short-K variant (bk=64 with the ab=6 pipeline). At least
-        # one canonical-envelope seed must be present. Explicit paired-CTA
-        # seeds have independent geometry and allocation checks below.
+        # (two 256-row subtiles sharing B; baseline ab=2 at the expected K
+        # step, or its 64-wide deep ring: ab=3 next to a four-deep C ring),
+        # or the deep-staged bk=64 ab=6 pipeline, which the direct-entry seed
+        # runs where K takes 64-deep tiles (it then counts as canonical, and
+        # can be the first canonical seed returned). At least one
+        # canonical-envelope seed must be present. Explicit paired-CTA seeds
+        # have independent geometry and allocation checks below.
         self.assertGreaterEqual(len(seeded), 1)
         canonical: list[dict[str, object]] = []
         for seed in seeded:
             block_sizes = seed["block_sizes"][:3]
             if block_sizes[0] == 2 * TCGEN05_TWO_CTA_BLOCK_M:
+                if block_sizes[2] == 64 and expected_block_k != 64:
+                    self.assertEqual(
+                        block_sizes,
+                        [2 * TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64],
+                    )
+                    self.assertIn(
+                        (seed["tcgen05_ab_stages"], seed["tcgen05_c_stages"]),
+                        {(3, 4), (4, 2)},
+                    )
+                    continue
                 self.assertEqual(
                     block_sizes,
                     [
@@ -5878,6 +9460,11 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     block_sizes,
                     [TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64],
                 )
+                if seed.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is True:
+                    # The direct-entry seed's deep pipeline (bk=64, ab=6) is
+                    # its canonical envelope wherever K takes 64-deep tiles.
+                    self.assertEqual(seed["tcgen05_c_stages"], 2)
+                    canonical.append(seed)
             else:
                 self.assertEqual(
                     block_sizes,
@@ -5968,24 +9555,14 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_cluster_m2_seed_heuristic(self) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_mma(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = acc.to(x.dtype)
-            return out
+        kernel = fresh(cute_matmul_mma)
 
         args = (
             torch.empty([4096, 4096], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([4096, 4096], device=DEVICE, dtype=HALF_DTYPE),
         )
         with patch_cute_mma_support():
-            bound = cute_matmul_mma.bind(args)
+            bound = kernel.bind(args)
 
             heuristic = CuteTcgen05ClusterM2Heuristic
             self.assertIn(
@@ -6013,7 +9590,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 torch.empty([2048, 2048], device=DEVICE, dtype=HALF_DTYPE),
                 torch.empty([2048, 2048], device=DEVICE, dtype=HALF_DTYPE),
             )
-            unsupported_bound = cute_matmul_mma.bind(unsupported_args)
+            unsupported_bound = kernel.bind(unsupported_args)
             self.assertFalse(
                 heuristic.is_eligible(
                     unsupported_bound.env,
@@ -6028,7 +9605,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     def test_cute_flash_accepts_extra_knobs(self) -> None:
         self.assertIn(FLASH_PIPELINE_FAMILY_KEY, FLASH_AUTOTUNE_CONFIG_KEYS)
         self.assertIn(FLASH_PIPELINE_FAMILY_KEY, FLASH_CONFIG_KEYS)
-        self.assertEqual(len(FLASH_PIPELINE_FAMILIES), 17)
+        # 18 with the single-tile cooperative pair (``ws_2cta``: two 128-row
+        # query tiles of one batch head on a 2-CTA tcgen05 MMA, legal at the
+        # head dims above 128 and on request on the flex list walk).
+        self.assertEqual(len(FLASH_PIPELINE_FAMILIES), 18)
         self.assertEqual(
             set(FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS),
             {
@@ -6251,7 +9831,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     spec.block_sizes.append(
                         BlockSizeSpec(block_id=block_id, size_hint=target)
                     )
-                spec.enable_cute_flash_search(
+                enable_cute_flash_search(
+                    spec,
                     head_dim=head_dim,
                     num_kv=num_kv,
                     block_size_targets={0: 1, 1: 128, 2: 128},
@@ -6269,7 +9850,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     self.assertEqual(canonical, seed)
                     self.assertEqual(config_gen.unflatten(canonical_flat), seed)
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_full_population_covers_compound_schedule_dependencies(
         self,
     ) -> None:
@@ -6336,16 +9917,16 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             },
         )
         self.assertEqual(
-            config_gen.flash_structural_coverage_uncovered_interactions(),
+            config_gen.extension.flash_structural_coverage_uncovered_interactions(),
             [],
         )
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_full_population_reserves_random_exploration(self) -> None:
         config_gen = _dense_fp16_hd64_bh64_flash_generation()
         spec = config_gen.config_spec
         spec.compiler_seed_configs = []
-        coverage = config_gen.flash_deterministic_population_configs()
+        coverage = config_gen.extension.deterministic_population_configs()
 
         random_state = random.getstate()
         try:
@@ -6360,7 +9941,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             random.setstate(random_state)
 
         self.assertEqual(len(population), 100)
-        coverage_budget = config_gen.flash_structural_population_budget(100)
+        coverage_budget = config_gen.extension.structural_population_budget(100)
         injected_design = coverage[:coverage_budget]
         self.assertEqual(len(injected_design), len(coverage))
         self.assertLessEqual(set(injected_design), set(population))
@@ -6369,16 +9950,20 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             100 - len(injected_design),
         )
         self.assertGreater(len(set(population) - set(injected_design)), 0)
-        for key, value in config_gen.flash_structural_coverage_active_values():
+        for (
+            key,
+            value,
+        ) in config_gen.extension.flash_structural_coverage_active_values():
             self.assertTrue(
                 any(config.config.get(key) == value for config in injected_design),
                 (key, value),
             )
         self.assertLessEqual(
-            config_gen.flash_structural_qualification_prefix_count(), coverage_budget
+            config_gen.extension.structural_qualification_prefix_count(),
+            coverage_budget,
         )
         self.assertEqual(
-            config_gen.flash_structural_coverage_underqualified_values(), []
+            config_gen.extension.flash_structural_coverage_underqualified_values(), []
         )
         fields = spec._flat_fields()
         family_fragment = fields[FLASH_PIPELINE_FAMILY_KEY]
@@ -6467,7 +10052,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         self.assertLessEqual(set(seeded_population), eligible_configs)
         self.assertLessEqual({*biased_users, compiler_seed}, set(seeded_population))
         self.assertLessEqual(
-            set(coverage[: config_gen.flash_structural_qualification_prefix_count()]),
+            set(
+                coverage[: config_gen.extension.structural_qualification_prefix_count()]
+            ),
             set(seeded_population),
         )
 
@@ -6495,7 +10082,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         self.assertLessEqual(biased_users, set(best_available_population))
         self.assertLessEqual(
-            set(coverage[: config_gen.flash_structural_qualification_prefix_count()]),
+            set(
+                coverage[: config_gen.extension.structural_qualification_prefix_count()]
+            ),
             set(best_available_population),
         )
         assert_qualified(best_available_population)
@@ -6509,12 +10098,14 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             for flat in search._generate_initial_population_flat()
         ]
         expected_quick = {
-            *coverage[: config_gen.flash_structural_population_budget(quick_size)],
+            *coverage[: config_gen.extension.structural_population_budget(quick_size)],
             compiler_seed,
             default_config,
         }
         self.assertEqual(set(quick_population), expected_quick)
-        parent_prefix_count = config_gen.flash_structural_parent_coverage_prefix_count()
+        parent_prefix_count = (
+            config_gen.extension.flash_structural_parent_coverage_prefix_count()
+        )
         self.assertLessEqual(parent_prefix_count, len(quick_population))
         for key, values in (
             (FLASH_PIPELINE_FAMILY_KEY, families),
@@ -6563,14 +10154,15 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             set(coverage[: search.initial_population]), partial_population
         )
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_large_bh_population_covers_structural_axes_and_random(
         self,
     ) -> None:
         spec = ConfigSpec(backend=CuteBackend())
         for block_id, target in enumerate((1, 128, 128)):
             spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=48,
             num_bh=2520,
@@ -6580,16 +10172,17 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         spec.compiler_seed_configs = []
         config_gen = ConfigGeneration(spec)
-        coverage = config_gen.flash_deterministic_population_configs()
+        coverage = config_gen.extension.deterministic_population_configs()
         coverage_set = set(coverage)
-        coverage_budget = config_gen.flash_structural_population_budget(100)
+        coverage_budget = config_gen.extension.structural_population_budget(100)
         self.assertEqual(len(coverage_set), coverage_budget)
         self.assertLess(coverage_budget, 100)
         self.assertLessEqual(
-            config_gen.flash_structural_qualification_prefix_count(), coverage_budget
+            config_gen.extension.structural_qualification_prefix_count(),
+            coverage_budget,
         )
         self.assertEqual(
-            config_gen.flash_structural_coverage_underqualified_values(), []
+            config_gen.extension.flash_structural_coverage_underqualified_values(), []
         )
 
         random_state = random.getstate()
@@ -6778,6 +10371,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         sum(
                             candidate.config.get(FLASH_EXP2_PACKET_KEY) == "deg2_16x6"
                             and candidate.config.get(FLASH_KV_STAGE_KEY) == 2
+                            # (one item per CTA: the persistent pair's seed
+                            # repeats the body under its loop form)
+                            and not candidate.config.get(FLASH_PERSISTENT_KEY)
                             for candidate in ranked
                         ),
                         1,
@@ -6794,7 +10390,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     spec.block_sizes.append(
                         BlockSizeSpec(block_id=block_id, size_hint=target)
                     )
-                spec.enable_cute_flash_search(
+                enable_cute_flash_search(
+                    spec,
                     head_dim=64,
                     num_kv=num_kv,
                     block_size_targets={0: 1, 1: 128, 2: 128},
@@ -6802,6 +10399,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 )
                 env = MagicMock()
                 env.backend_name = "cute"
+                env.backend = CuteBackend()
                 env.config_spec = spec
                 env.settings = Settings()
                 with patch(
@@ -6823,6 +10421,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     roundtrip.config,
                     {
                         **seed.config,
+                        "cute_compiler_pipeline": "default",
                         cute_flash.FLASH_SOFTMAX_LOWERING_KEY: "auto",
                         cute_flash.FLASH_ROW_SUM_SCHEDULE_KEY: "post_acquire",
                     },
@@ -6843,7 +10442,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 spec.block_sizes.append(
                     BlockSizeSpec(block_id=block_id, size_hint=size_hint)
                 )
-            spec.enable_cute_flash_search(
+            enable_cute_flash_search(
+                spec,
                 head_dim=64,
                 num_kv=1024,
                 block_size_targets={0: 1, 1: 128, 2: 128},
@@ -7341,12 +10941,23 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     standard_causal_output=True,
                     fast_math=True,
                 )
+                # The one-item body; the persistent pair's seed repeats it
+                # under its loop form.
                 resident = [
                     seed
                     for seed in seeds
                     if seed.config.get(FLASH_EXP2_PACKET_KEY) == packet
+                    and not seed.config.get(FLASH_PERSISTENT_KEY)
                 ]
                 self.assertEqual(len(resident), 1)
+                self.assertEqual(
+                    sum(
+                        seed.config.get(FLASH_EXP2_PACKET_KEY) == packet
+                        and seed.config.get(FLASH_PERSISTENT_KEY) is True
+                        for seed in seeds
+                    ),
+                    1,
+                )
                 fragments = flash_autotune_fragments(
                     128,
                     num_kv,
@@ -7377,7 +10988,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     )
                 )
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_compound_families_reachable_without_compiler_seeds(
         self,
     ) -> None:
@@ -7480,7 +11091,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     spec.block_sizes.append(
                         BlockSizeSpec(block_id=block_id, size_hint=size_hint)
                     )
-                spec.enable_cute_flash_search(
+                enable_cute_flash_search(
+                    spec,
                     head_dim=head_dim,
                     num_kv=384,
                     num_bh=64,
@@ -7492,11 +11104,11 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 self.assertEqual(generation.seed_flat_config_pairs(), [])
                 matching = []
                 structural_candidates = [
-                    *generation.flash_deterministic_population_configs(),
-                    *generation.flash_low_confound_schedule_anchor_configs(),
+                    *generation.extension.deterministic_population_configs(),
+                    *generation.extension.flash_low_confound_schedule_anchor_configs(),
                 ]
                 for candidate in structural_candidates:
-                    resolved = spec._resolve_cute_flash_config(candidate.config)
+                    resolved = _resolve_cute_flash_config(spec, candidate.config)
                     if (
                         resolved.pipeline_family == family
                         and resolved.exp2_packet == packet
@@ -7506,7 +11118,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 population = generation.random_population(100)
                 measured_structural_candidates = [
                     *population,
-                    *generation.flash_low_confound_schedule_anchor_configs(),
+                    *generation.extension.flash_low_confound_schedule_anchor_configs(),
                 ]
                 self.assertTrue(
                     any(
@@ -7541,7 +11153,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         "descending",
                     )
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_clc_head_search_uses_work_grid_divisors(self) -> None:
         fragments = flash_autotune_fragments(64, 1024, num_bh=6)
         heads = fragments[FLASH_CLC_HEADS_PER_BATCH_KEY]
@@ -7555,7 +11167,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
             )
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=1024,
             num_bh=6,
@@ -7586,13 +11199,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             config.config[FLASH_CLC_HEADS_PER_BATCH_KEY]
             for config in (
                 config_gen.unflatten(flat)
-                for flat in config_gen._flash_deterministic_coverage_flats()
+                for flat in config_gen.extension._flash_deterministic_coverage_flats()
             )
             if str(config.config[FLASH_PIPELINE_FAMILY_KEY]).startswith("fa4_clc")
         }
         self.assertEqual(structural_groups, {1, 2, 3, 6})
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_clc_head_search_preserves_tensor_head_geometry(
         self,
     ) -> None:
@@ -7646,7 +11259,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             spec.block_sizes.append(
                 BlockSizeSpec(block_id=block_id, size_hint=size_hint)
             )
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=1024,
             num_bh=120,
@@ -7667,7 +11281,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             config.config[FLASH_CLC_HEADS_PER_BATCH_KEY]
             for config in (
                 generation.unflatten(flat)
-                for flat in generation._flash_deterministic_coverage_flats()
+                for flat in generation.extension._flash_deterministic_coverage_flats()
             )
             if str(config.config[FLASH_PIPELINE_FAMILY_KEY]).startswith("fa4_clc")
         }
@@ -7836,6 +11450,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             FLASH_DISC_PIPE_KEY: 1,
             FLASH_RESCALE_CHUNK_COLS_KEY: 16,
             FLASH_WAIT_HINT_KEY: 0,
+            # The first loads go out ahead of the setup sync.
+            FLASH_EARLY_PROLOGUE_LOADS_KEY: True,
         }
         # Threshold 16 where the dtype's largest pinned probability allows it.
         thresholds = {torch.bfloat16: 16.0, torch.float16: 12.0}
@@ -7871,6 +11487,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         self.assertEqual(resolved.pipeline_family, "fa4_local_tma")
                         self.assertEqual(resolved.exp2_packet, packet)
                         self.assertTrue(resolved.persistent)
+                        self.assertTrue(resolved.early_prologue_loads)
                         # The seed resolves as written (no knob is coerced).
                         effective = flash_effective_config_values(resolved)
                         for key, value in measured.items():
@@ -7925,12 +11542,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             configs.append(anchors[0].config)
         self.assertTrue(all(config == configs[0] for config in configs[1:]))
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_bf16_hd64_2cta_seed_transfers_to_2048(self) -> None:
         spec = ConfigSpec(backend=CuteBackend())
         for block_id, target in enumerate((1, 128, 128)):
             spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=2048,
             block_size_targets={0: 1, 1: 128, 2: 128},
@@ -7979,7 +11597,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         spec = ConfigSpec(backend=CuteBackend(), target_device_capability=(10, 3))
         for block_id, target in enumerate((1, 128, 128)):
             spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=2048,
             block_size_targets={0: 1, 1: 128, 2: 128},
@@ -7998,7 +11617,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             target_device_capability=spec.target_device_capability,
         )
         raw_snapshots = [dict(seed.config) for seed in raw_seeds]
-        expected = spec._legalize_cute_flash_compiler_seeds(raw_seeds)
+        expected = _legalize_cute_flash_compiler_seeds(spec, raw_seeds)
         env = MagicMock(config_spec=spec)
         heuristic_seeds = CuteFlashAttentionHeuristic.get_seed_configs(
             env,
@@ -8012,7 +11631,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         compiler_seeds = [*heuristic_seeds, *autotune_seeds]
         self.assertTrue(compiler_seeds)
         for seed in compiler_seeds:
-            resolved = spec._resolve_cute_flash_config(seed.config)
+            resolved = _resolve_cute_flash_config(spec, seed.config)
             self.assertEqual(resolved.pipeline_family, "fa4")
             self.assertTrue(resolved.epi_tma)
             self.assertFalse(resolved.epi_stg)
@@ -8039,10 +11658,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 standard_causal_output=True,
                 fast_math=True,
             )
+            # (One item per CTA: the persistent pair's seeds repeat both
+            # bodies under its loop form.)
             hybrid = [
                 seed
                 for seed in seeds
                 if seed.config[FLASH_EXP2_PACKET_KEY] == "hybrid_deg1_16x8"
+                and not seed.config.get(FLASH_PERSISTENT_KEY)
             ]
             # The packet-loop seed and the measured s4096 body (8-column
             # rescale chunks at threshold 8, TMA epilogue, K-then-V-then-Q
@@ -8265,7 +11887,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     1,
                 )
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_dense_degree2_seed_is_in_full_initial_population(
         self,
     ) -> None:
@@ -8277,7 +11899,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     spec.block_sizes.append(
                         BlockSizeSpec(block_id=block_id, size_hint=target)
                     )
-                spec.enable_cute_flash_search(
+                enable_cute_flash_search(
+                    spec,
                     head_dim=64,
                     num_kv=num_kv,
                     block_size_targets={0: 1, 1: 128, 2: 128},
@@ -8362,7 +11985,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         spec = ConfigSpec(backend=CuteBackend())
         for block_id, target in enumerate((1, 128, 128)):
             spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=8192,
             block_size_targets={0: 1, 1: 128, 2: 128},
@@ -8407,10 +12031,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     standard_causal_output=True,
                     fast_math=True,
                 )
+                # (One item per CTA: the persistent pair's seed repeats the
+                # body under its loop form.)
                 degree2 = [
                     seed
                     for seed in seeds
                     if seed.config[FLASH_EXP2_PACKET_KEY] == "deg2_16x6"
+                    and not seed.config.get(FLASH_PERSISTENT_KEY)
                 ]
                 self.assertEqual(len(degree2), 1)
                 config = degree2[0].config
@@ -8527,7 +12154,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         self.assertIn("deg2_16x6", packet.search_choices or ())
 
-    @_memoized_flash_fragments()
+    @memoized_flash_fragments()
     def test_cute_flash_causal_degree2_seed_is_in_full_initial_population(
         self,
     ) -> None:
@@ -8539,7 +12166,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     spec.block_sizes.append(
                         BlockSizeSpec(block_id=block_id, size_hint=target)
                     )
-                spec.enable_cute_flash_search(
+                enable_cute_flash_search(
+                    spec,
                     head_dim=64,
                     num_kv=num_kv,
                     block_size_targets={0: 1, 1: 128, 2: 128},
@@ -8564,6 +12192,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     config
                     for _flat, config in seed_pairs
                     if config.config[FLASH_EXP2_PACKET_KEY] == "deg2_16x6"
+                    and not config.config.get(FLASH_PERSISTENT_KEY)
                 ]
                 self.assertEqual(len(degree2), 1)
                 expected = degree2[0]
@@ -8886,7 +12515,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             assert large_ranked
             assert_all_legal_seeds(spec, large_ranked)
             for seed in large_ranked:
-                resolved = spec._resolve_cute_flash_config(seed.config)
+                resolved = _resolve_cute_flash_config(spec, seed.config)
                 self.assertIn(resolved.pipeline_family, ("fa4", "fa4_2cta"))
                 self.assertTrue(resolved.epi_tma)
                 self.assertFalse(resolved.epi_stg)
@@ -8948,17 +12577,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # part of ``autotune_seed_configs()`` (that chain is now only the
         # c-input family). This asserts the eligibility gate + the generalized
         # seed envelope plus the surviving search projection behavior.
-        @helion.kernel(backend="cute")
-        def cute_matmul_mma(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = acc.to(x.dtype)
-            return out
+        kernel = fresh(cute_matmul_mma)
 
         args = (
             torch.empty([1024, 1024], device=DEVICE, dtype=torch.bfloat16),
@@ -8966,15 +12585,18 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
+            ),
             patch.object(
-                CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
+                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
             ),
         ):
-            bound = cute_matmul_mma.bind(args)
+            bound = kernel.bind(args)
         spec = bound.config_spec
-        self.assertTrue(spec._tcgen05_full_tile_direct_entry_seed_eligible())
-        seed_config = spec._tcgen05_full_tile_direct_entry_seed_config()
+        self.assertTrue(seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05))
+        seed_config = seeds.full_tile_direct_entry_seed_config(spec.tcgen05)
         self.assertIsNotNone(seed_config)
         seed = seed_config.config
         self.assertIs(seed[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY], True)
@@ -8982,13 +12604,15 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             seed[TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY],
             Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value,
         )
-        bk = spec._tcgen05_full_tile_direct_entry_seed_bk()
-        self.assertIsNotNone(bk)
+        bk = seeds.full_tile_direct_entry_seed_bk(spec.tcgen05)
+        self.assertEqual(bk, 128)
+        # K=1024 also takes 64-deep tiles: the seed runs the same AB bytes as
+        # six 64-deep stages (nvjet's 64x6 staging).
         self.assertEqual(
             seed["block_sizes"],
-            [TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, bk],
+            [TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64],
         )
-        self.assertEqual(seed["tcgen05_ab_stages"], 3)
+        self.assertEqual(seed["tcgen05_ab_stages"], 6)
         self.assertEqual(seed["tcgen05_cluster_m"], 2)
         self.assertEqual(seed["tcgen05_cluster_n"], 1)
         self.assertEqual(seed["tcgen05_c_stages"], 2)
@@ -9048,9 +12672,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             requested_ffi_config.config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY], True
         )
         self.assertEqual(
-            requested_ffi_config.config["block_sizes"],
-            [TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, bk],
+            requested_ffi_config.config["block_sizes"], seed["block_sizes"]
         )
+        self.assertEqual(requested_ffi_config.config["tcgen05_ab_stages"], 6)
 
         # With the automatic CTA group, ab > 3 still requires the FFI stage
         # envelope. The explicit paired family must not relax these defaults:
@@ -9116,15 +12740,20 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         ):
             bound.config_spec.normalize(ffi_direct_entry_ab6_bk128)
 
-        search_ab_stages_fragment = bound.config_spec._tcgen05_optional_fragments(
-            for_search=True
+        search_ab_stages_fragment = surface.optional_fragments(
+            bound.config_spec.tcgen05, for_search=True
         )["tcgen05_ab_stages"]
         self.assertIsInstance(search_ab_stages_fragment, IntegerFragment)
         # The global fragment also represents explicit paired-CTA pipelines.
         # Automatic and FFI configs still obey the rejection checks above.
-        self.assertTrue(spec._cute_tcgen05_config.paired_pipeline_search_enabled())
+        self.assertTrue(
+            surface.paired_pipeline_search_enabled(spec._cute_tcgen05_config)
+        )
         self.assertEqual(
-            search_ab_stages_fragment.high, TCGEN05_SMEM_AWARE_MAX_AB_STAGES
+            search_ab_stages_fragment.high,
+            paired_pipeline_max_ab_stages(
+                spec._cute_tcgen05_config.pipeline_smem_facts
+            ),
         )
 
         @helion.kernel(backend="cute")
@@ -9143,12 +12772,15 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
 
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
-            patch.object(
-                CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
             ),
             patch.object(
-                CuteTcgen05Config,
+                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
+            ),
+            patch.object(
+                target_facts,
                 "per_cta_ab_smem_budget_bytes",
                 return_value=0,
             ),
@@ -9158,19 +12790,24 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # separate paired-CTA proof still has a known raw capacity here, so its
         # deeper choices remain represented by the shared search fragment.
         self.assertFalse(
-            no_ab3_budget_bound.config_spec._tcgen05_full_tile_direct_entry_seed_eligible()
+            seeds.full_tile_direct_entry_seed_eligible(
+                no_ab3_budget_bound.config_spec.tcgen05
+            )
         )
-        no_budget_ab_stages_fragment = (
-            no_ab3_budget_bound.config_spec._tcgen05_optional_fragments(
-                for_search=True
-            )["tcgen05_ab_stages"]
-        )
+        no_budget_ab_stages_fragment = surface.optional_fragments(
+            no_ab3_budget_bound.config_spec.tcgen05, for_search=True
+        )["tcgen05_ab_stages"]
         self.assertIsInstance(no_budget_ab_stages_fragment, IntegerFragment)
         self.assertTrue(
-            no_ab3_budget_bound.config_spec._cute_tcgen05_config.paired_pipeline_search_enabled()
+            surface.paired_pipeline_search_enabled(
+                no_ab3_budget_bound.config_spec._cute_tcgen05_config
+            )
         )
         self.assertEqual(
-            no_budget_ab_stages_fragment.high, TCGEN05_SMEM_AWARE_MAX_AB_STAGES
+            no_budget_ab_stages_fragment.high,
+            paired_pipeline_max_ab_stages(
+                no_ab3_budget_bound.config_spec._cute_tcgen05_config.pipeline_smem_facts
+            ),
         )
 
         # An fp16 matmul IS eligible for the FFI seed: the direct-entry TMA
@@ -9183,17 +12820,20 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
+            ),
             patch.object(
-                CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
+                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
             ),
         ):
-            fp16_bound = cute_matmul_mma.bind(fp16_args)
+            fp16_bound = kernel.bind(fp16_args)
         self.assertTrue(
-            fp16_bound.config_spec._tcgen05_full_tile_direct_entry_seed_eligible()
+            seeds.full_tile_direct_entry_seed_eligible(fp16_bound.config_spec.tcgen05)
         )
         self.assertIsNotNone(
-            fp16_bound.config_spec._tcgen05_full_tile_direct_entry_seed_config()
+            seeds.full_tile_direct_entry_seed_config(fp16_bound.config_spec.tcgen05)
         )
 
     @onlyBackends(["cute"])
@@ -9201,23 +12841,12 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         self,
     ) -> None:
         # The structural shape guard for the generalized FFI seed lives entirely
-        # in ``_tcgen05_full_tile_direct_entry_seed_eligible`` (the per-shape
-        # TargetN codegen gate and the runtime direct-entry validator were
-        # removed). A shape whose N is not a multiple of the 256 CtaGroup.TWO
-        # CTA tile is not a full-tile matmul, so the seed must be ineligible and
-        # emit no config even though the dtype is a supported 16-bit type.
-        @helion.kernel(backend="cute")
-        def cute_matmul_mma(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = acc.to(x.dtype)
-            return out
-
+        # in ``tcgen05_config.seeds.full_tile_direct_entry_seed_eligible`` (the
+        # per-shape TargetN codegen gate and the runtime direct-entry validator
+        # were removed). A shape whose N is not a multiple of the 256
+        # CtaGroup.TWO CTA tile is not a full-tile matmul, so the seed must be
+        # ineligible and emit no config even though the dtype is a supported
+        # 16-bit type.
         # N = 4080 is not divisible by the 256 CTA tile -> edge tile, not a
         # full-tile CtaGroup.TWO matmul.
         invalid_args = (
@@ -9226,12 +12855,15 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
+            ),
         ):
-            invalid_bound = cute_matmul_mma.bind(invalid_args)
+            invalid_bound = fresh(cute_matmul_mma).bind(invalid_args)
         spec = invalid_bound.config_spec
-        self.assertFalse(spec._tcgen05_full_tile_direct_entry_seed_eligible())
-        self.assertIsNone(spec._tcgen05_full_tile_direct_entry_seed_config())
+        self.assertFalse(seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05))
+        self.assertIsNone(seeds.full_tile_direct_entry_seed_config(spec.tcgen05))
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_cluster_m2_edge_k_tail_bk_requires_tail(self) -> None:
@@ -9241,13 +12873,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             allow_edge_k_tail_family=True,
         )
         self.assertTrue(
-            CuteTcgen05Config.cluster_m2_bk_is_valid(
+            repair.cluster_m2_bk_is_valid(
                 TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
                 valid_tail,
             )
         )
         self.assertTrue(
-            CuteTcgen05Config.cluster_m2_bk_is_valid(
+            repair.cluster_m2_bk_is_valid(
                 TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_K,
                 valid_tail,
             )
@@ -9260,7 +12892,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     allow_edge_k_tail_family=True,
                 )
                 self.assertFalse(
-                    CuteTcgen05Config.cluster_m2_bk_is_valid(
+                    repair.cluster_m2_bk_is_valid(
                         TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
                         constraints,
                     )
@@ -9269,48 +12901,29 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         k_fragment = MagicMock()
         k_fragment.low = 16
         k_fragment.high = TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K
-        spec = MagicMock()
-        spec._tcgen05_matmul_block_fragments.return_value = (
-            MagicMock(),
-            MagicMock(),
-            k_fragment,
-        )
-        spec._tcgen05_cluster_m2_bk_is_valid.side_effect = (
-            CuteTcgen05Config.cluster_m2_bk_is_valid
-        )
-        spec._tcgen05_cluster_m2_search_constraints = Tcgen05ClusterM2SearchConstraints(
+        state = CuteTcgen05Config(MagicMock())
+        state.cluster_m2_search_constraints = Tcgen05ClusterM2SearchConstraints(
             static_k=128,
             max_k_tiles=TCGEN05_TWO_CTA_MAX_K_TILES,
             allow_edge_k_tail_family=True,
         )
         env = MagicMock()
-        env.config_spec = spec
-        self.assertIsNone(CuteTcgen05ClusterM2Heuristic._select_bk(env))
+        env.config_spec._cute_tcgen05_config = state
+        with (
+            patch.object(
+                facts,
+                "_matmul_block_fragments",
+                return_value=(MagicMock(), MagicMock(), k_fragment),
+            ),
+            patch.object(facts, "_matmul_block_indices", return_value=(0, 1, 2)),
+        ):
+            self.assertEqual(seeds.cluster_m2_seed_bk_choices(state), ())
+            self.assertIsNone(CuteTcgen05ClusterM2Heuristic._select_bk(env))
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_cluster_m2_seed_heuristic_for_edge_k_tail_family(
         self,
     ) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias_residual_gelu(
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bias: torch.Tensor,
-            residual: torch.Tensor,
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = torch.nn.functional.gelu(
-                    1.25 * acc + 0.5 * residual[tile_m, tile_n] + bias[tile_n],
-                    approximate="tanh",
-                ).to(x.dtype)
-            return out
-
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
@@ -9331,7 +12944,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             patch("helion.language.loops._supports_warp_specialize", return_value=True),
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
         ):
-            bound = cute_matmul_bias_residual_gelu.bind(args)
+            bound = fresh(cute_matmul_bias_residual_gelu).bind(args)
 
         spec = bound.config_spec
         (
@@ -9340,8 +12953,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             expected_clc_aux_tma_range_warp_specializes,
         ) = self._expected_clc_aux_tma_range_knobs(spec)
         self.assertIn(CuteTcgen05ClusterM2Heuristic.name, spec.autotuner_heuristics)
-        self.assertTrue(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
-        constraints = spec._tcgen05_cluster_m2_search_constraints
+        self.assertTrue(spec.tcgen05.exact_shape_aux_kernel_detected)
+        constraints = spec.tcgen05.cluster_m2_search_constraints
         assert constraints is not None
         self.assertTrue(constraints.allow_edge_k_tail_family)
         self.assertIn("persistent_interleaved", spec.allowed_pid_types)
@@ -9582,7 +13195,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             "range_warp_specializes",
         ):
             projected_wide_clc_aux_tma_config.pop(key, None)
-        spec._cute_tcgen05_config.fix_search_config(projected_wide_clc_aux_tma_config)
+        repair.fix_search_config(
+            spec._cute_tcgen05_config, projected_wide_clc_aux_tma_config
+        )
         self.assertEqual(
             projected_wide_clc_aux_tma_config["block_sizes"][:3],
             [
@@ -9859,25 +13474,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     def test_cute_tcgen05_clc_search_normalizes_valid_and_invalid_cases(
         self,
     ) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias_residual_gelu(
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bias: torch.Tensor,
-            residual: torch.Tensor,
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = torch.nn.functional.gelu(
-                    1.25 * acc + 0.5 * residual[tile_m, tile_n] + bias[tile_n],
-                    approximate="tanh",
-                ).to(x.dtype)
-            return out
+        kernel = fresh(cute_matmul_bias_residual_gelu)
 
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
@@ -9899,7 +13496,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             patch("helion.language.loops._supports_warp_specialize", return_value=True),
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
         ):
-            bound = cute_matmul_bias_residual_gelu.bind(args)
+            bound = kernel.bind(args)
         with (
             patch_cute_mma_support(),
             patch(
@@ -9917,7 +13514,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             ),
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
         ):
-            sm90_bound = cute_matmul_bias_residual_gelu.bind(args)
+            sm90_bound = kernel.bind(args)
         self.assertIsNot(sm90_bound, bound)
         (
             expected_clc_aux_tma_range_flattens,
@@ -9998,7 +13595,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             make_minimal_preprojection_clc_aux_tma_config()
         )
         with patch.object(
-            bound.config_spec._cute_tcgen05_config,
+            seeds,
             "_clc_aux_tma_matmul_k_range_index",
             return_value=None,
         ):
@@ -10046,7 +13643,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         reset_config = dict(valid_config)
         reset_config["pid_type"] = "flat"
-        bound.config_spec._cute_tcgen05_config.normalize_strategy(
+        repair.normalize_strategy(
+            bound.config_spec._cute_tcgen05_config,
             reset_config,
             fix_invalid=True,
         )
@@ -10082,26 +13680,6 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_narrow_n_seed_requires_n_edge_at_128(self) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias_residual_gelu(
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bias: torch.Tensor,
-            residual: torch.Tensor,
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = torch.nn.functional.gelu(
-                    1.25 * acc + 0.5 * residual[tile_m, tile_n] + bias[tile_n],
-                    approximate="tanh",
-                ).to(x.dtype)
-            return out
-
         # N=4224 is an edge for block_n=256 but a full tile for block_n=128.
         # Keep the narrow-N seed out of this family so aux-TMA never turns the
         # validated double-output-edge + K-tail split into M-edge + K-tail.
@@ -10125,10 +13703,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             patch("helion.language.loops._supports_warp_specialize", return_value=True),
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
         ):
-            bound = cute_matmul_bias_residual_gelu.bind(args)
+            bound = fresh(cute_matmul_bias_residual_gelu).bind(args)
 
         spec = bound.config_spec
-        self.assertTrue(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
+        self.assertTrue(spec.tcgen05.exact_shape_aux_kernel_detected)
         seed_block_sizes = [
             config.config.get("block_sizes") for config in spec.autotune_seed_configs()
         ]
@@ -10253,33 +13831,17 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_aux_tma_seed_requires_exact_shape_aux(self) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias(
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bias: torch.Tensor,
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = (acc + bias[tile_n]).to(x.dtype)
-            return out
-
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([5000], device=DEVICE, dtype=HALF_DTYPE),
         )
         with patch_cute_mma_support():
-            bound = cute_matmul_bias.bind(args)
+            bound = fresh(cute_matmul_bias).bind(args)
 
         spec = bound.config_spec
-        self.assertTrue(spec.cute_tcgen05_aux_kernel_detected)
-        self.assertFalse(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
+        self.assertTrue(spec.tcgen05.aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.exact_shape_aux_kernel_detected)
         flat_keys = {key for key, _count, _is_sequence in spec.flat_key_layout()}
         self.assertNotIn(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, flat_keys)
         self.assertNotIn(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, flat_keys)
@@ -10299,7 +13861,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
 
     @onlyBackends(["cute"])
-    def test_cute_tcgen05_aux_tma_seed_rejects_mixed_exact_aux_dtype(self) -> None:
+    def test_cute_tcgen05_aux_tma_seed_admits_mixed_exact_aux_dtype(self) -> None:
+        """Each staged operand keeps its own dtype in its ring: a bf16 and an
+        FP32 residual of a 16-bit output both take the aux-TMA seeds."""
+
         @helion.kernel(backend="cute")
         def cute_matmul_two_residuals(
             x: torch.Tensor,
@@ -10329,9 +13894,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             bound = cute_matmul_two_residuals.bind(args)
 
         spec = bound.config_spec
-        self.assertTrue(spec.cute_tcgen05_aux_kernel_detected)
-        self.assertFalse(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
-        self.assertFalse(
+        self.assertTrue(spec.tcgen05.aux_kernel_detected)
+        self.assertTrue(spec.tcgen05.exact_shape_aux_kernel_detected)
+        self.assertTrue(
             any(
                 config.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
                 == TCGEN05_AUX_LOAD_MODE_TMA
@@ -10340,7 +13905,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
 
     @onlyBackends(["cute"])
-    def test_cute_tcgen05_aux_tma_seed_rejects_unrelated_exact_aux_store(
+    def test_cute_tcgen05_aux_tma_seed_skips_an_adopted_aux_only_store(
         self,
     ) -> None:
         @helion.kernel(backend="cute")
@@ -10370,13 +13935,20 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             bound = cute_matmul_and_elementwise_store.bind(args)
 
         spec = bound.config_spec
-        # The residual load belongs to a separate elementwise store, not the
-        # matmul epilogue, so no aux-only matmul search axis is productive.
-        self.assertFalse(spec.cute_tcgen05_aux_kernel_detected)
-        self.assertFalse(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
-        self.assertNotIn(
-            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
-            {key for key, _count, _is_sequence in spec.flat_key_layout()},
+        # The matmul's epilogue adopts the store of the residual alone, so the
+        # epilogue reads an aux operand (``aux_kernel_detected``); but the
+        # residual reaches no accumulator chain, so no aux TMA seed stages it,
+        # and no seed hoists aux loads ahead of the accumulator wait (``out``
+        # has none to hoist).
+        self.assertTrue(spec.tcgen05.aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.exact_shape_aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.aux_loads_on_every_store)
+        self.assertFalse(
+            any(
+                config.config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+                == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                for config in spec.compiler_seed_configs
+            )
         )
         self.assertFalse(
             any(
@@ -10415,8 +13987,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         spec = bound.config_spec
         # The partial rank-2 load is outside the accepted per-subtile epilogue
         # contract, so codegen cannot use the C-input or placement controls.
-        self.assertFalse(spec.cute_tcgen05_aux_kernel_detected)
-        self.assertFalse(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.exact_shape_aux_kernel_detected)
         self.assertNotIn(
             TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
             {key for key, _count, _is_sequence in spec.flat_key_layout()},
@@ -10460,8 +14032,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         spec = bound.config_spec
         # Reordered tile indices are rejected by the same chain analyzer used
         # at codegen, so they must not widen the aux search surface at bind.
-        self.assertFalse(spec.cute_tcgen05_aux_kernel_detected)
-        self.assertFalse(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.exact_shape_aux_kernel_detected)
         self.assertNotIn(
             TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
             {key for key, _count, _is_sequence in spec.flat_key_layout()},
@@ -10505,8 +14077,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             bound = cute_matmul_residual_fanout.bind(args)
 
         spec = bound.config_spec
-        self.assertTrue(spec.cute_tcgen05_aux_kernel_detected)
-        self.assertFalse(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
+        self.assertTrue(spec.tcgen05.aux_kernel_detected)
+        self.assertFalse(spec.tcgen05.exact_shape_aux_kernel_detected)
         self.assertFalse(
             any(
                 config.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
@@ -10551,17 +14123,22 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         b200_budget = 232448 - 28 * 1024
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
+            ),
             patch.object(
-                CuteTcgen05Config,
+                target_facts,
                 "per_cta_ab_smem_budget_bytes",
                 return_value=b200_budget,
             ),
         ):
             bound = cute_matmul_residual_add.bind(args)
         spec = bound.config_spec
-        self.assertTrue(spec.cute_tcgen05_exact_shape_aux_kernel_detected)
-        self.assertTrue(spec._cute_tcgen05_config._aux_tma_full_tile_search_enabled())
+        self.assertTrue(spec.tcgen05.exact_shape_aux_kernel_detected)
+        self.assertTrue(
+            surface._aux_tma_full_tile_search_enabled(spec._cute_tcgen05_config)
+        )
         # The aux-TMA seed is present in the compiler seed pool.
         self.assertTrue(
             any(
@@ -10633,8 +14210,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # fits (the foundation depth); ab=3 + c=4 overflows (matching the
         # cycle-90 probe where a directly sampled 256x256 ab=3 + c=4 hit a raw
         # ``ptxas: too much shared`` error). Uses a plain (no-epilogue) matmul so
-        # the residual aux-TMA projection (which forces ab=2) does not claim the
-        # sampled candidate — the admission gate is the only thing acting on c=4.
+        # the residual aux-TMA projection (which sets the producer's ring) does
+        # not claim the sampled candidate — the admission gate is the only
+        # thing acting on c=4.
         # The SMEM budget is MOCKED to the B200 value so the gate is exercised
         # deterministically on any cute host (``@onlyBackends`` does not imply
         # B200).
@@ -10670,9 +14248,12 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
+            ),
             patch.object(
-                CuteTcgen05Config,
+                target_facts,
                 "per_cta_ab_smem_budget_bytes",
                 return_value=b200_budget,
             ),
@@ -10697,7 +14278,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # With source-C (residual family, 16 KB/stage): ab=2 + c=4 = 192 KB fits;
         # ab=3 + c=4 = 256 KB overflows.
         self.assertTrue(
-            tcfg.c_stages_fits(
+            smem.c_stages_fits(
+                tcfg,
                 bm=256,
                 bn=256,
                 bk=128,
@@ -10708,7 +14290,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             )
         )
         self.assertFalse(
-            tcfg.c_stages_fits(
+            smem.c_stages_fits(
+                tcfg,
                 bm=256,
                 bn=256,
                 bk=128,
@@ -10722,7 +14305,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # overflows the conservative budget (the cycle-90 probe confirmed the
         # plain 256x256 ab=3 + c=4 hits raw ptxas ``too much shared``).
         self.assertFalse(
-            tcfg.c_stages_fits(
+            smem.c_stages_fits(
+                tcfg,
                 bm=256,
                 bn=256,
                 bk=128,
@@ -10761,7 +14345,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         # The budget is already recorded in the constraints from bind (mocked to
         # B200 above), so the gate is deterministic here.
-        tcfg._fix_c_stages_search_config(ab3_c4.config)
+        repair._fix_c_stages_search_config(tcfg, ab3_c4.config)
         self.assertEqual(ab3_c4.config["tcgen05_ab_stages"], 3)
         self.assertEqual(ab3_c4.config["tcgen05_c_stages"], 2)
         # ab=2 + c=4 (fits) is preserved by the gate.
@@ -10777,7 +14361,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             tcgen05_strategy=Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
             tcgen05_persistence_model="static_persistent",
         )
-        tcfg._fix_c_stages_search_config(ab2_c4.config)
+        repair._fix_c_stages_search_config(tcfg, ab2_c4.config)
         self.assertEqual(ab2_c4.config["tcgen05_c_stages"], 4)
         # Fail CLOSED: with no recorded SMEM budget (non-B200 / CPU host, where
         # ``ab_stages_three_search_constraints`` is None) a sampled c=4 cannot be
@@ -10795,7 +14379,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             tcgen05_strategy=Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
             tcgen05_persistence_model="static_persistent",
         )
-        tcfg._fix_c_stages_search_config(ab2_c4_no_budget.config)
+        repair._fix_c_stages_search_config(tcfg, ab2_c4_no_budget.config)
         self.assertEqual(ab2_c4_no_budget.config["tcgen05_c_stages"], 2)
 
     @onlyBackends(["cute"])
@@ -10828,19 +14412,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 out[tile_m, tile_n] = acc.to(x.dtype)
             return out
 
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias(
-            x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = (acc + bias[tile_n]).to(x.dtype)
-            return out
+        kernel = fresh(cute_matmul_bias)
 
         @helion.kernel(backend="cute")
         def cute_matmul_residual_add(
@@ -10881,19 +14453,22 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         )
         with (
             patch_cute_mma_support(),
-            patch("helion.language.matmul_ops._cuda_num_sms_or_zero", return_value=132),
-            patch.object(
-                CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
+            patch(
+                "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+                return_value=132,
             ),
             patch.object(
-                CuteTcgen05Config,
+                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
+            ),
+            patch.object(
+                target_facts,
                 "per_cta_ab_smem_budget_bytes",
                 return_value=b200_budget,
             ),
         ):
             plain_bound = cute_matmul_plain.bind(plain_args)
-            bias_bound = cute_matmul_bias.bind(bias_args)
-            bias_t16_bound = cute_matmul_bias.bind(bias_t16_args)
+            bias_bound = kernel.bind(bias_args)
+            bias_t16_bound = kernel.bind(bias_t16_args)
             residual_bound = cute_matmul_residual_add.bind(residual_args)
 
         plain_tcfg = plain_bound.config_spec._cute_tcgen05_config
@@ -10910,22 +14485,39 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         self.assertTrue(residual_tcfg.exact_shape_aux_kernel_detected)
 
         # The plain output has an exact allocation proof for deeper paired-CTA
-        # pipelines. Auxiliary loads keep the legacy fragment, whose high is
-        # the operand dtype's deep-ring cap (12 for 16-bit operands: the
-        # one-wave 256x64x64 ring runs 9 stages, the one-CTA 128x64x64 ring
-        # 8); the separate AB/source-C budget checks below decide what fits.
-        self.assertTrue(plain_tcfg.paired_pipeline_search_enabled())
+        # pipelines, and so do the bias and residual epilogues below; the
+        # separate AB/source-C budget checks below decide what fits.
+        self.assertTrue(surface.paired_pipeline_search_enabled(plain_tcfg))
+        # (the plain 16-bit pair's ring may take a 17th stage; the bias and
+        # residual epilogues keep 16)
         self.assertEqual(
-            plain_tcfg.optional_fragments(for_search=True)["tcgen05_ab_stages"].high,
+            surface.optional_fragments(plain_tcfg, for_search=True)[
+                "tcgen05_ab_stages"
+            ].high,
+            TCGEN05_PAIRED_MAX_AB_STAGES,
+        )
+        # The broadcast (rowvec) bias records its row in the allocation proof
+        # (a ``pre_acc_wait`` row stage the model charges) and takes the
+        # budget-aware ring. An exact-shape 16-bit auxiliary load is a
+        # register-resident SIMT load that takes no shared memory, so the
+        # residual kernel keeps the complete allocation proof (facts that record
+        # the auxiliary loads) and the same budget-aware ring as the plain GEMM.
+        self.assertIsNotNone(bias_tcfg.pipeline_smem_facts)
+        self.assertEqual(len(bias_tcfg.pipeline_smem_facts.rows), 1)
+        self.assertEqual(
+            surface.optional_fragments(bias_tcfg, for_search=True)[
+                "tcgen05_ab_stages"
+            ].high,
             TCGEN05_SMEM_AWARE_MAX_AB_STAGES,
         )
-        for tcfg in (bias_tcfg, residual_tcfg):
-            self.assertIsNone(tcfg.pipeline_smem_facts)
-            ab_fragment = tcfg.optional_fragments(for_search=True)["tcgen05_ab_stages"]
-            self.assertEqual(
-                ab_fragment.high, CuteTcgen05Config._get_dtype_ab_stages_hard_cap(2)
-            )
-            self.assertEqual(ab_fragment.high, 12)
+        self.assertIsNotNone(residual_tcfg.pipeline_smem_facts)
+        self.assertTrue(residual_tcfg.pipeline_smem_facts.has_auxiliary_loads)
+        self.assertEqual(
+            surface.optional_fragments(residual_tcfg, for_search=True)[
+                "tcgen05_ab_stages"
+            ].high,
+            TCGEN05_SMEM_AWARE_MAX_AB_STAGES,
+        )
 
         def _ab3_config(cluster_m: int = 2) -> helion.Config:
             return helion.Config(
@@ -10949,7 +14541,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # the 199 KiB budget and the small no-source-C epilogue D ring rides the
         # non-AB reservation — the ab=3 winner is PRESERVED.
         plain_ab3 = _ab3_config()
-        plain_tcfg.fix_search_config(plain_ab3.config)
+        repair.fix_search_config(plain_tcfg, plain_ab3.config)
         self.assertEqual(plain_ab3.config["tcgen05_ab_stages"], 3)
 
         # BIAS (broad-aux True, source-C False): the rowvec bias has NO source-C
@@ -10962,7 +14554,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # can reproject a bias candidate to cluster_m=1 for K-cap reasons unrelated
         # to this gate; the gate itself must KEEP the bias cluster_m=2 ab=3.
         bias_ab3 = _ab3_config()
-        bias_tcfg._fix_ab_stages_search_config(bias_ab3.config)
+        repair._fix_ab_stages_search_config(bias_tcfg, bias_ab3.config)
         self.assertEqual(bias_ab3.config["tcgen05_ab_stages"], 3)
 
         # BIAS END-TO-END (the P2 guard): on a bias shape where cluster_m=2 search
@@ -10977,7 +14569,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         self.assertFalse(bias_t16_tcfg.exact_shape_aux_kernel_detected)
         self.assertIsNotNone(bias_t16_tcfg.cluster_m2_search_constraints)
         bias_t16_ab3 = _ab3_config()
-        bias_t16_tcfg.fix_search_config(bias_t16_ab3.config)
+        repair.fix_search_config(bias_t16_tcfg, bias_t16_ab3.config)
         self.assertEqual(bias_t16_ab3.config["tcgen05_ab_stages"], 3)
         self.assertEqual(bias_t16_ab3.config["tcgen05_cluster_m"], 2)
         self.assertEqual(bias_t16_ab3.config["block_sizes"][:3], [256, 256, 128])
@@ -10988,32 +14580,32 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         # residual candidate (which no projection claims): AB(ab=3) + (128, 64) C
         # ring overflows even at cluster_m=1, so it DEMOTES to 2.
         residual_cm1_ab3 = _ab3_config(cluster_m=1)
-        residual_tcfg._fix_ab_stages_search_config(residual_cm1_ab3.config)
+        repair._fix_ab_stages_search_config(residual_tcfg, residual_cm1_ab3.config)
         self.assertEqual(residual_cm1_ab3.config["tcgen05_ab_stages"], 2)
 
         # And the same residual source-C branch demotes a cluster_m=2 candidate too
         # (independent of the aux-TMA projection): call the gate in isolation.
         residual_cm2_ab3 = _ab3_config(cluster_m=2)
-        residual_tcfg._fix_ab_stages_search_config(residual_cm2_ab3.config)
+        repair._fix_ab_stages_search_config(residual_tcfg, residual_cm2_ab3.config)
         self.assertEqual(residual_cm2_ab3.config["tcgen05_ab_stages"], 2)
 
         # Full chain on the cluster_m=2 residual: the aux-TMA projection forces ab=2
         # first, and the gate is consistent (still 2).
         residual_full = _ab3_config(cluster_m=2)
-        residual_tcfg.fix_search_config(residual_full.config)
+        repair.fix_search_config(residual_tcfg, residual_full.config)
         self.assertEqual(residual_full.config["tcgen05_ab_stages"], 2)
 
         # cluster_m=1 256x256 plain ab=3 overflows bare-AB (384 KiB > budget) and is
         # demoted even without a source-C.
         plain_cm1_ab3 = _ab3_config(cluster_m=1)
-        plain_tcfg.fix_search_config(plain_cm1_ab3.config)
+        repair.fix_search_config(plain_tcfg, plain_cm1_ab3.config)
         self.assertEqual(plain_cm1_ab3.config["tcgen05_ab_stages"], 2)
 
         # Fail CLOSED: with no recorded SMEM budget the sampled plain ab=3 cannot be
         # proven to fit, so it is demoted to 2 rather than left to overflow.
         plain_tcfg.ab_stages_three_search_constraints = None
         plain_ab3_no_budget = _ab3_config()
-        plain_tcfg.fix_search_config(plain_ab3_no_budget.config)
+        repair.fix_search_config(plain_tcfg, plain_ab3_no_budget.config)
         self.assertEqual(plain_ab3_no_budget.config["tcgen05_ab_stages"], 2)
 
     @onlyBackends(["cute"])
@@ -11047,7 +14639,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         with patch_cute_mma_support():
             bound = cute_matmul_bias_residual_gelu.bind(args)
 
-        self.assertTrue(bound.config_spec.cute_tcgen05_aux_kernel_detected)
+        self.assertTrue(bound.config_spec.tcgen05.aux_kernel_detected)
         self.assertEqual(bound.config_spec.compiler_seed_configs, [])
         self.assertEqual(bound.config_spec.autotuner_heuristics, [])
 
@@ -11055,26 +14647,6 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     def test_cute_tcgen05_cluster_m2_edge_ab2_seed_ignores_ab3_budget(
         self,
     ) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias_residual_gelu(
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bias: torch.Tensor,
-            residual: torch.Tensor,
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = torch.nn.functional.gelu(
-                    1.25 * acc + 0.5 * residual[tile_m, tile_n] + bias[tile_n],
-                    approximate="tanh",
-                ).to(x.dtype)
-            return out
-
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
@@ -11082,11 +14654,11 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
         )
         with patch_cute_mma_support():
-            bound = cute_matmul_bias_residual_gelu.bind(args)
+            bound = fresh(cute_matmul_bias_residual_gelu).bind(args)
 
         spec = bound.config_spec
-        self.assertTrue(spec.cute_tcgen05_search_enabled)
-        self.assertTrue(spec.cute_tcgen05_aux_kernel_detected)
+        self.assertTrue(spec.tcgen05.search_enabled)
+        self.assertTrue(spec.tcgen05.aux_kernel_detected)
         config_dict: dict[str, object] = {
             "block_sizes": [128, 128, 64],
             "indexing": ["tensor_descriptor"] * spec.indexing.length,
@@ -11097,12 +14669,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             "tcgen05_acc_stages": TCGEN05_TWO_CTA_EDGE_K_TAIL_ACC_STAGES,
             "tcgen05_c_stages": TCGEN05_TWO_CTA_EDGE_K_TAIL_C_STAGES,
         }
-        with patch.object(
-            spec._cute_tcgen05_config,
-            "ab_stages_three_fits",
-            return_value=False,
-        ):
-            spec._cute_tcgen05_config.fix_search_config(config_dict)
+        with patch.object(smem, "ab_stages_three_fits", return_value=False):
+            repair.fix_search_config(spec._cute_tcgen05_config, config_dict)
 
         self.assertEqual(config_dict["tcgen05_cluster_m"], 2)
         self.assertEqual(config_dict["pid_type"], "persistent_interleaved")
@@ -11122,18 +14690,6 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_two_cta_seeded_in_initial_populations(self) -> None:
-        @helion.kernel(backend="cute")
-        def cute_matmul_mma(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = acc.to(x.dtype)
-            return out
-
         args = (
             torch.empty([4096, 4096], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([4096, 4096], device=DEVICE, dtype=HALF_DTYPE),
@@ -11141,10 +14697,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         with (
             patch_cute_mma_support(),
             patch.object(
-                CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
+                target_facts, "per_cta_smem_capacity_bytes", return_value=232448
             ),
         ):
-            bound = cute_matmul_mma.bind(args)
+            bound = fresh(cute_matmul_mma).bind(args)
         self.assertIn(
             CuteTcgen05ClusterM2Heuristic.name,
             bound.config_spec.autotuner_heuristics,
@@ -11240,22 +14796,123 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         }
         self.assertTrue(expected_seed_modes.issubset(best_available_modes))
 
+        # The dense aligned-N family's search seed (the clipped width the
+        # wave model ranks first, ``dense_aligned_n_search_seed_configs``:
+        # 192-column pairs here) is a CTA pair of its own family, persistent
+        # interleaved; the cluster-m2 heuristic's pairs are the rest.
+        aligned_n_configs = [
+            config
+            for config in configs
+            if config.get("tcgen05_cta_group") == "two"
+            and config.get("tcgen05_tile_n", 0)
+        ]
+        for config in aligned_n_configs:
+            self.assertEqual(config["pid_type"], "persistent_interleaved")
         paired_configs = [
-            config for config in configs if config.get("tcgen05_cta_group") == "two"
+            config
+            for config in configs
+            if config.get("tcgen05_cta_group") == "two"
+            and not config.get("tcgen05_tile_n", 0)
         ]
         self.assertTrue(paired_configs)
         facts = bound.config_spec._cute_tcgen05_config.pipeline_smem_facts
         self.assertIsNotNone(facts)
         assert facts is not None
+        # The paired seeds are CTA pairs (cluster_n=1); the deepest bk=64
+        # SIMT ring of every 256-row pair tile with whole N-tile pairs also
+        # carries 2x2 multicast-cluster twins (cluster_n=2) that differ from
+        # their pair in nothing else but the raster (one ungrouped, one on
+        # the grouped raster), and on moderate grids the canonical 256x256
+        # tile also carries two static-persistent fallback-cluster twins
+        # (``tcgen05_fallback_cluster=True``, default ``sm_pairs`` cap).
+        paired_by_tile: dict[tuple[int, ...], list[helion.Config]] = {}
+        for config in paired_configs:
+            paired_by_tile.setdefault(tuple(config.block_sizes), []).append(config)
+        non_fallback_c2 = [
+            config
+            for config in paired_configs
+            if config["tcgen05_cluster_n"] == 2
+            and not config.config.get("tcgen05_fallback_cluster")
+        ]
+        fallback_c2 = [
+            config
+            for config in paired_configs
+            if config["tcgen05_cluster_n"] == 2
+            and config.config.get("tcgen05_fallback_cluster") is True
+        ]
+        self.assertEqual(
+            sorted(
+                (tuple(config.block_sizes), config.get("l2_groupings", [1])[0])
+                for config in non_fallback_c2
+            ),
+            [
+                ((TCGEN05_TWO_CTA_BLOCK_M, bn, 64), grouping)
+                for bn in (64, 128, 256)
+                for grouping in (1, TCGEN05_CLUSTER_N2_SEED_L2_GROUPING)
+            ],
+        )
+        self.assertEqual(
+            sorted(
+                (tuple(config.block_sizes), config.get("l2_groupings", [1])[0])
+                for config in fallback_c2
+            ),
+            [
+                ((TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64), grouping)
+                for grouping in (1, TCGEN05_CLUSTER_N2_SEED_L2_GROUPING)
+            ],
+        )
         for config in paired_configs:
             with self.subTest(paired_config=config):
                 self.assertEqual(config["tcgen05_cluster_m"], 2)
-                self.assertEqual(config["tcgen05_cluster_n"], 1)
+                self.assertIn(config["tcgen05_cluster_n"], (1, 2))
                 self.assertEqual(config["pid_type"], "persistent_blocked")
                 self.assertEqual(config["tcgen05_c_stages"], 2)
                 self.assertEqual(config["tcgen05_acc_stages"], 2)
                 self.assertFalse(config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY])
                 bm, bn, bk = config.block_sizes
+                siblings = paired_by_tile[(bm, bn, bk)]
+                deepest = max(
+                    cast("int", sibling["tcgen05_ab_stages"]) for sibling in siblings
+                )
+                if config["tcgen05_cluster_n"] == 2:
+                    # The twin sits on the 256-row pair tile at bk=64, at
+                    # the tile's deepest ring, beside exactly one pair seed
+                    # it matches in every other knob.
+                    self.assertEqual(bm, TCGEN05_TWO_CTA_BLOCK_M)
+                    self.assertEqual(bk, 64)
+                    self.assertEqual(config["tcgen05_ab_stages"], deepest)
+                    pairs = [
+                        sibling
+                        for sibling in siblings
+                        if sibling["tcgen05_cluster_n"] == 1
+                        and sibling["tcgen05_ab_stages"] == deepest
+                    ]
+                    self.assertEqual(len(pairs), 1)
+                    # The non-fallback twin keeps its CTAs persistent over
+                    # co-resident clusters; the moderate-grid fallback twin
+                    # keeps the default cap (grid cap is inert under fallback).
+                    is_fallback = config.config.get("tcgen05_fallback_cluster") is True
+                    self.assertEqual(
+                        config["tcgen05_persistent_grid_cap"],
+                        "sm_pairs" if is_fallback else "resident_clusters",
+                    )
+                    base_view = {
+                        **config.config,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_persistent_grid_cap": "sm_pairs",
+                        "l2_groupings": pairs[0].config.get("l2_groupings", [1]),
+                    }
+                    if is_fallback:
+                        base_view["tcgen05_fallback_cluster"] = pairs[0].config.get(
+                            "tcgen05_fallback_cluster", False
+                        )
+                    self.assertEqual(
+                        base_view,
+                        {
+                            **pairs[0].config,
+                            "l2_groupings": pairs[0].config.get("l2_groupings", [1]),
+                        },
+                    )
                 self.assertLessEqual(
                     pipeline_smem_bytes(
                         facts,
@@ -11327,7 +14984,7 @@ class TestTritonReductionHeuristic(TestCase):
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_rms_norm_wide_seeds_persistent_with_warps(self) -> None:
-        from examples.rms_norm import rms_norm_fwd
+        rms_norm_fwd = import_example("rms_norm").rms_norm_fwd
 
         m, n = 2048, 16384
         args = (
@@ -11377,11 +15034,13 @@ class TestTritonReductionHeuristic(TestCase):
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_kl_div_wide_seeds_liveness_r_block_cap(self) -> None:
-        from examples.kl_div import kl_div_forward
+        kl_div_forward = import_example("kl_div").kl_div_forward
 
         m, n = 4096, 131072
-        log_q = torch.log_softmax(torch.randn([m, n], device=DEVICE), dim=-1)
-        p = torch.softmax(torch.randn([m, n], device=DEVICE), dim=-1)
+        # Binding only inspects tensor metadata. Keep the wide, contiguous shape
+        # without allocating several GiB of inputs or computing their values.
+        log_q = torch.empty([m, n], device="meta")  # @ignore-device-lint
+        p = torch.empty_like(log_q)
         args = (log_q, p)
         heuristic = TritonReductionHeuristic
 
@@ -11391,9 +15050,15 @@ class TestTritonReductionHeuristic(TestCase):
         # assertIn below fails. Pinning keeps backend_name "triton" on every lane.
         kernel = helion.kernel(kl_div_forward.fn, backend="triton")
 
-        # Force a tuned target so the liveness allocator is exercised on any runner.
+        # Pin the Hopper target and SM count: meta inputs have no physical device.
         # The narrow fallback on other hardware covers only standard reductions.
-        with patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE):
+        # Binding raises the grid floor from the live device's SM count, which a
+        # small GPU would lift to two rows.
+        with (
+            patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE),
+            patch("helion.runtime.get_num_sm", return_value=132),
+            patch("helion.autotuner.config_spec.num_compute_units", return_value=132),
+        ):
             bound = kernel.bind(args)
 
             # The complete timeline captures the carried [M, R] state directly.
@@ -11434,6 +15099,71 @@ class TestTritonReductionHeuristic(TestCase):
         self.assertEqual(seed["num_stages"], 1)
         # User-tiled reductions emit through block_sizes, never reduction_loops.
         self.assertNotIn("reduction_loops", seed)
+
+    def _meta_seed(self, body: object, *shapes: tuple[int, ...]) -> dict[str, object]:
+        """The Hopper reduction seed of ``body`` bound to meta fp32 tensors."""
+        args = tuple(
+            torch.empty(shape, device="meta")  # @ignore-device-lint
+            for shape in shapes
+        )
+        with (
+            patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE),
+            patch("helion.runtime.get_num_sm", return_value=132),
+            patch("helion.autotuner.config_spec.num_compute_units", return_value=132),
+        ):
+            bound = helion.kernel(body, backend="triton", static_shapes=True).bind(args)
+            assert bound.host_function is not None
+            with bound.env:
+                seed = TritonReductionHeuristic.get_seed_config(
+                    bound.env, bound.host_function.device_ir
+                )
+        assert seed is not None
+        return seed.config
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_copied_full_slice_keeps_the_seed(self) -> None:
+        # The second root only copies 2**21-wide rows: its rollable axis is read
+        # by no reduction, so the allocator chooses no chunk for it. The seed
+        # is still produced, and the copy keeps the default chunk the
+        # allocator budgeted rather than a persistent 8 MiB row.
+        def sum_and_copy(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            sums = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0)):
+                y[tile_k, :] = y[tile_k, :] * 2
+            return sums
+
+        seed = self._meta_seed(sum_and_copy, (1024, 128), (2, 2**21))
+        reduction_loops = cast("list[int | None]", seed["reduction_loops"])
+        self.assertEqual(reduction_loops[0], None)
+        self.assertIsNotNone(reduction_loops[1])
+        assert reduction_loops[1] is not None
+        self.assertLessEqual(reduction_loops[1], 4096)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_rolled_reduction_beside_a_fixed_tile_keeps_its_chunk(self) -> None:
+        # A 262144-wide sum tiled by a fixed 128 is the primary; the 131072-wide
+        # full-row sum beside it is rolled, and keeps the chunk the allocator
+        # chose instead of becoming a persistent 512 KiB row.
+        def two_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(x.size(1), block_size=128):
+                    acc = acc + x[tile_m, tile_n].sum(-1)
+                out[tile_m] = acc + y[tile_m, :].sum(-1)
+            return out
+
+        seed = self._meta_seed(two_sums, (64, 262144), (64, 131072))
+        (chunk,) = cast("list[int | None]", seed["reduction_loops"])
+        self.assertIsNotNone(chunk)
+        assert chunk is not None
+        self.assertLess(chunk, 131072)
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
@@ -11670,6 +15400,119 @@ class TestTritonReductionHeuristic(TestCase):
             self.assertEqual(seed["num_warps"], 8)
 
 
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "width,strided",
+    [
+        (1, False),
+        (3, False),
+        (4, False),
+        (8, False),
+        (64, False),
+        (128, False),
+        (256, False),
+        (512, False),
+        (4, True),
+    ],
+)
+def test_cute_narrow_pointwise_seeds_with_safe_loads(
+    dtype: torch.dtype, width: int, strided: bool
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for rows, columns in hl.tile(x.shape):
+            out[rows, columns] = x[rows, columns] + y[rows, columns]
+        return out
+
+    def thread_count(config: helion.Config) -> int:
+        return math.prod(max(1, n) for n in config.num_threads)
+
+    x = torch.empty(16384, width * (2 if strided else 1), dtype=dtype)
+    args = (x[:, ::2] if strided else x,) * 2
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(add, args)
+        spec = bound.config_spec
+        assert "cute_pointwise_vec" in spec.autotuner_heuristics
+        if width <= 8:
+            assert "cute_resident_row" not in spec.autotuner_heuristics
+        failures: list[str] = []
+        candidates = [
+            config
+            for _, config in ConfigGeneration(spec).seed_flat_config_pairs(
+                failures.append
+            )
+            if any(config.config.get("flatten_loops", [])) == (width > 1)
+            and math.prod(config.block_sizes) >= 512
+            and thread_count(config) >= 128
+        ]
+        assert not failures
+        assert candidates
+        assert thread_count(candidates[0]) == 256
+        assert any(thread_count(config) == 512 for config in candidates)
+        vector = 16 // x.element_size()
+        for threads in (128, 256):
+            for packet_width in (4, 8):
+                if packet_width > vector:
+                    continue
+                assert any(
+                    math.prod(config.block_sizes) == threads * packet_width
+                    and thread_count(config) == threads
+                    and max(config["cute_vector_widths"]) == packet_width
+                    for config in candidates
+                )
+        assert all(max(config["cute_vector_widths"]) <= vector for config in candidates)
+        assert any(config.get("cute_packet_prefetch") == 2 for config in candidates)
+        for config in candidates:
+            code = bound.to_code(config)
+            assert ("ir.VectorType.get([" in code) == (not strided)
+        if not strided:
+            assert f"ir.VectorType.get([{vector}]," in bound.to_code(candidates[0])
+        assert bound.host_function is not None
+        seeds = CutePointwiseVecHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+        lists = [
+            id(value)
+            for seed in seeds
+            for value in seed.config.values()
+            if isinstance(value, list)
+        ]
+        assert len(lists) == len(set(lists))
+
+
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize("width", [4095, 4096])
+def test_cute_pointwise_transposed_axis_does_not_flatten(width: int) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def add(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for rows, columns in hl.tile(x.shape):
+            out[rows, columns] = x[rows, columns] + 1
+        return out
+
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(add, (torch.empty(8, width, dtype=torch.bfloat16).T,))
+        assert bound.host_function is not None
+        seeds = CutePointwiseVecHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+        if width % 2:
+            assert seeds == []
+        else:
+            assert seeds
+            assert all(not any(seed.get("flatten_loops", [])) for seed in seeds)
+            assert seeds[0]["cute_vector_widths"] == [8, 1]
+            assert "ir.VectorType.get([8]," in bound.to_code(seeds[0])
+        failures: list[str] = []
+        assert ConfigGeneration(bound.config_spec).seed_flat_config_pairs(
+            failures.append
+        )
+        assert not failures
+        bound.to_code(bound.config_spec.default_config())
+
+
 def _cute_matmul_for_heuristics(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.shape
     _, n = b.shape
@@ -11687,7 +15530,7 @@ def _bind_cute_matmul_without_cutlass() -> None:
     assert sys.modules.get("cutlass", 0) is None
     with (
         _grouped_worklist_bind_patches(),
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         # This checks planning imports only; no CuTe source generation runs.
         patch("helion._compiler.cute.backend.CuteBackend.validate_environment"),
     ):
@@ -11703,12 +15546,19 @@ def _bind_cute_matmul_without_cutlass() -> None:
     assert bound.host_function is not None
 
 
+@skipUnlessBackends(["cute"])
 def test_cute_heuristics_register_facts_without_cutlass() -> None:
     # Most CI runners lack the CuTe DSL, yet CPU binds still run every cute
     # heuristic's register_facts. Their planning imports must stay importable
     # without cutlass; only device helper modules may import it at module top.
     root = Path(__file__).resolve().parents[1]
-    environment = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(root))
+    # The child needs the parent's import path too: a packaged test binary has
+    # no site-packages for it to fall back on.
+    environment = dict(
+        os.environ,
+        CUDA_VISIBLE_DEVICES="",
+        PYTHONPATH=os.pathsep.join([str(root), *sys.path]),
+    )
     environment.pop("HELION_BACKEND", None)
     environment.pop("HELION_AUTOTUNE_EFFORT", None)
     # Ref eager binding builds no device IR; the child always binds normally.
@@ -11735,3 +15585,103 @@ def test_cute_heuristics_register_facts_without_cutlass() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+_CUTE_ROW_HEURISTICS = (
+    CuteTileVecHeuristic,
+    CuteTileVecWarpReduceHeuristic,
+    CuteTileVecWarpPerRowHeuristic,
+    CuteResidentRowHeuristic,
+    CuteResidentRowWideClusterHeuristic,
+    CuteResidentMultiRowHeuristic,
+)
+
+
+@skipUnlessBackends(["cute"])
+@skipIfNotCUDA()
+@pytest.mark.parametrize("reversed_registration", [False, True])
+def test_cute_row_hints_follow_loop_axes_not_registration_order(
+    reversed_registration: bool,
+) -> None:
+    pytest.importorskip("cutlass.cute")
+
+    def rowsum(x: torch.Tensor, reverse: hl.constexpr) -> torch.Tensor:
+        if reverse:
+            columns = hl.register_block_size(x.size(1))
+            rows = hl.register_block_size(x.size(0))
+        else:
+            rows = hl.register_block_size(x.size(0))
+            columns = hl.register_block_size(x.size(1))
+        out = torch.empty(x.size(0), device=x.device, dtype=x.dtype)
+        for r in hl.tile(x.size(0), block_size=rows):
+            acc = hl.zeros([r], dtype=torch.float32)
+            for c in hl.tile(x.size(1), block_size=columns):
+                acc += x[r, c].sum(dim=1)
+            out[r] = acc
+        return out
+
+    args = (torch.randn(16, 2048, device=DEVICE), reversed_registration)
+    bound = helion.kernel(rowsum, backend="cute", static_shapes=True).bind(args)
+    outer, inner = (1, 0) if reversed_registration else (0, 1)
+    spec = bound.config_spec
+    for heuristic in _CUTE_ROW_HEURISTICS:
+        with bound.env, bound.host_function:
+            assert heuristic.is_eligible(bound.env, bound.host_function.device_ir)
+            seed = heuristic.get_seed_config(bound.env, bound.host_function.device_ir)
+        assert seed is not None, heuristic.name
+        assert spec.block_sizes.config_get(seed.block_sizes, inner) > 1
+        assert spec.block_sizes.config_get(seed.block_sizes, outer) <= 4
+        assert (
+            spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], inner)
+            > 1
+        )
+        assert (
+            spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], outer)
+            == 1
+        )
+        if heuristic is CuteTileVecHeuristic:
+            fn = bound.compile_config(seed, allow_print=False)
+            torch.testing.assert_close(
+                fn(*args), args[0].sum(dim=1), atol=1e-3, rtol=1e-3
+            )
+
+
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize("reversed_registration", [False, True])
+def test_cute_row_hints_preserve_fixed_leading_axis(
+    reversed_registration: bool,
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def copy(x: torch.Tensor, reverse: hl.constexpr) -> torch.Tensor:
+        if reverse:
+            columns = hl.register_block_size(x.size(2))
+            rows = hl.register_block_size(x.size(1))
+        else:
+            rows = hl.register_block_size(x.size(1))
+            columns = hl.register_block_size(x.size(2))
+        out = torch.empty_like(x)
+        for batch, row, col in hl.tile(x.shape, block_size=[1, rows, columns]):
+            out[batch, row, col] = x[batch, row, col]
+        return out
+
+    with mock_cuda_unavailable(), patch_cute_mma_support():
+        bound = cpu_bind(copy, (torch.empty(2, 16, 2048), reversed_registration))
+    row, col = (1, 0) if reversed_registration else (0, 1)
+    spec = bound.config_spec
+    assert len(spec.block_sizes) == 2
+    assert len(bound.host_function.device_ir.grid_block_ids[0]) == 3
+    for heuristic in _CUTE_ROW_HEURISTICS:
+        with bound.env, bound.host_function:
+            assert heuristic.is_eligible(bound.env, bound.host_function.device_ir)
+            seed = heuristic.get_seed_config(bound.env, bound.host_function.device_ir)
+        assert seed is not None, heuristic.name
+        assert spec.block_sizes.config_get(seed.block_sizes, row) <= 4
+        assert spec.block_sizes.config_get(seed.block_sizes, col) > 1
+        assert (
+            spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], col)
+            > 1
+        )
+        assert (
+            spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], row)
+            == 1
+        )

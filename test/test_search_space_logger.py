@@ -6,10 +6,21 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import tempfile
+from typing import TYPE_CHECKING
 import unittest
+from unittest.mock import Mock
 
+import pytest
+
+from helion import exc
+from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.config_spec import SearchDimensionInfo
+from helion.autotuner.handoff import _HandoffStop
+from helion.autotuner.logger import AutotuningLogger
+from helion.autotuner.logger import _ElapsedFormatter
+from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.search_space_logger import DimensionStats
 from helion.autotuner.search_space_logger import SearchSpaceReport
 from helion.autotuner.search_space_logger import SearchSpaceTracker
@@ -17,6 +28,42 @@ from helion.autotuner.search_space_logger import _dimension_from_info
 from helion.autotuner.search_space_logger import analyze_search_space
 from helion.autotuner.search_space_logger import canonical_config_id
 from helion.runtime.config import Config
+from helion.runtime.settings import Settings
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+pytestmark = pytest.mark.cpu_only
+
+
+def test_elapsed_formatter_preserves_plain_messages() -> None:
+    record = logging.makeLogRecord({"msg": "compiled %s", "args": ("candidate",)})
+    assert _ElapsedFormatter(lambda: 7).format(record) == "[7s] compiled candidate"
+
+
+@pytest.mark.parametrize("with_exception", [False, True])
+def test_elapsed_formatter_preserves_diagnostics(with_exception: bool) -> None:
+    stack = "Stack (most recent call last):\n  caller requesting compilation"
+    try:
+        raise ValueError("candidate exceeds shared memory")
+    except ValueError:
+        record = logging.makeLogRecord(
+            {
+                "msg": "skipping %s",
+                "args": ("candidate",),
+                "exc_info": sys.exc_info() if with_exception else None,
+                "stack_info": stack,
+            }
+        )
+    output = _ElapsedFormatter(lambda: 11).format(record)
+    assert output.startswith("[11s] skipping candidate\n")
+    assert output.endswith(stack)
+    if with_exception:
+        assert "Traceback (most recent call last):" in output
+        assert "test_elapsed_formatter_preserves_diagnostics" in output
+        assert "ValueError: candidate exceeds shared memory\n" in output
+    else:
+        assert "ValueError" not in output
 
 
 def test_canonical_config_id_preserves_existing_ids() -> None:
@@ -159,6 +206,33 @@ class TestSearchSpaceTracker(unittest.TestCase):
         report = tracker.finish("LFBOTreeSearch", 1.0)
         self.assertEqual(report.avg_feature_coverage, 100.0)
         self.assertEqual(report.min_feature_coverage, 100.0)
+
+    def test_keys_without_a_config_attribute_are_observed(self) -> None:
+        """A backend's own keys live only in the config's dict."""
+        dims = [_dim("backend_knob", 4, [1, 2, 4, 8]), _dim("backend_sizes", 3)]
+        tracker = SearchSpaceTracker(_report(dimensions=dims))
+        for knob, sizes in ((1, [16]), (2, [16]), (4, [32])):
+            config = Config(block_sizes=[32], backend_knob=knob, backend_sizes=sizes)
+            self.assertFalse(hasattr(config, "backend_knob"))
+            tracker.record_config(config)
+        report = tracker.finish("LFBOTreeSearch", 1.0)
+        by_name = {d.name: d for d in report.dimensions}
+        self.assertEqual(by_name["backend_knob"].observed_count, 3)
+        self.assertEqual(by_name["backend_sizes"].observed_count, 2)
+
+    def test_none_counts_where_it_is_a_choice(self) -> None:
+        """maxnreg's default, no limit, is one of its five choices."""
+        choices = [None, 32, 64, 128, 256]
+        dims = [_dim("maxnreg", 5, choices), _dim("backend_knob", 4, [1, 2, 4, 8])]
+        tracker = SearchSpaceTracker(_report(dimensions=dims))
+        for maxnreg in choices:
+            tracker.record_config(Config(block_sizes=[32], maxnreg=maxnreg))
+        report = tracker.finish("LFBOTreeSearch", 1.0)
+        by_name = {d.name: d for d in report.dimensions}
+        self.assertEqual(by_name["maxnreg"].observed_count, 5)
+        # A key the configs do not have, without None among its choices:
+        # not applicable.
+        self.assertEqual(by_name["backend_knob"].observed_count, 0)
 
     def test_distinct_configs_counted_by_canonical_id(self) -> None:
         """Re-attempting an identical config counts once (canonical id set)."""
@@ -330,7 +404,7 @@ class TestDimensionFromInfo(unittest.TestCase):
 
 class TestDisallowPidTypeReasons(unittest.TestCase):
     def _spec(self) -> object:
-        from helion._compiler.backend import TritonBackend
+        from helion._compiler.triton.backend import TritonBackend
         from helion.autotuner.config_spec import ConfigSpec
 
         return ConfigSpec(backend=TritonBackend())
@@ -394,7 +468,7 @@ class TestTotalSearchSpaceSize(unittest.TestCase):
     when a dimension's cardinality can't be determined."""
 
     def _spec(self) -> object:
-        from helion._compiler.backend import TritonBackend
+        from helion._compiler.triton.backend import TritonBackend
         from helion.autotuner.config_spec import ConfigSpec
 
         return ConfigSpec(backend=TritonBackend())
@@ -439,9 +513,26 @@ class TestTotalSearchSpaceSize(unittest.TestCase):
         self.assertEqual(report.to_dict()["total_search_space_size"], "unknown")
 
 
+class TestReductionLoopCardinality(unittest.TestCase):
+    def test_reduction_loop_reports_cardinality(self) -> None:
+        """A reduction loop must not make the whole report unavailable."""
+        from helion._compiler.triton.backend import TritonBackend
+        from helion.autotuner.config_spec import ConfigSpec
+        from helion.autotuner.config_spec import ReductionLoopSpec
+
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.reduction_loops.append(ReductionLoopSpec(block_id=0, size_hint=4096))
+        # Regression: both of these raised NotImplementedError.
+        self.assertEqual(spec.reduction_loops.cardinality(spec), 10)
+        report = analyze_search_space(spec, kernel_name="k")
+        self.assertIsNotNone(report.total_search_space_size)
+        dim = next(d for d in report.dimensions if d.name == "reduction_loops")
+        self.assertEqual(dim.cardinality, 10)
+
+
 class TestRestrictionReasons(unittest.TestCase):
     def _spec(self) -> object:
-        from helion._compiler.backend import TritonBackend
+        from helion._compiler.triton.backend import TritonBackend
         from helion.autotuner.config_spec import ConfigSpec
 
         return ConfigSpec(backend=TritonBackend())
@@ -463,7 +554,7 @@ class TestRestrictionReasons(unittest.TestCase):
         self.assertEqual(store, [("tcgen05 narrowed", "matmul cute backend")])
 
     def test_disallow_pid_type_logs_live_when_verbose(self) -> None:
-        from helion._compiler.backend import TritonBackend
+        from helion._compiler.triton.backend import TritonBackend
         from helion.autotuner import config_spec as cs
         from helion.autotuner.config_spec import ConfigSpec
 
@@ -473,7 +564,7 @@ class TestRestrictionReasons(unittest.TestCase):
         self.assertTrue(any("xyz" in line for line in captured.output))
 
     def test_no_live_log_when_flag_off(self) -> None:
-        from helion._compiler.backend import TritonBackend
+        from helion._compiler.triton.backend import TritonBackend
         from helion.autotuner import config_spec as cs
         from helion.autotuner.config_spec import ConfigSpec
 
@@ -560,7 +651,7 @@ class TestConfigOverridesAndACF(unittest.TestCase):
     outside _flat_fields) is added as its own enum dimension."""
 
     def _spec(self) -> object:
-        from helion._compiler.backend import TritonBackend
+        from helion._compiler.triton.backend import TritonBackend
         from helion.autotuner.config_spec import ConfigSpec
 
         return ConfigSpec(backend=TritonBackend())
@@ -629,6 +720,141 @@ class TestConfigOverridesAndACF(unittest.TestCase):
         acf = next(d for d in report.dimensions if d.name == "advanced_controls_file")
         self.assertEqual(acf.cardinality, 1)
         self.assertEqual(acf.possible_values, ["a.acf"])
+
+
+def _no_config() -> Config:
+    raise exc.NoConfigFound
+
+
+def _fake_search(settings: Settings, autotune: Callable[[], Config]) -> BaseSearch:
+    """object.__new__(BaseSearch) with only the attributes the logging path reads."""
+    search = object.__new__(BaseSearch)
+    search.settings = settings
+    search.log = AutotuningLogger(settings)
+    search.args = ()
+    search.kernel = Mock()
+    search.kernel.format_kernel_decorator.return_value = "@helion.kernel(...)"
+    search.kernel.get_cached_path.return_value = None
+    search.kernel.is_cacheable.return_value = False
+    search.benchmark_provider = Mock()
+    search.benchmark_provider.compile_deadline_cascade.return_value = None
+    search.benchmark_provider.prelude_failure_cascade.return_value = None
+    search._prepare = Mock()
+    search._search_space_tracker = SearchSpaceTracker(
+        _report(dimensions=[_dim("num_warps", 6, [1, 2, 4, 8, 16, 32])])
+    )
+    search._autotune_metrics = AutotuneMetrics()
+    search._finalize_autotune_metrics = Mock()
+    search._autotune = autotune
+    return search
+
+
+class TestReportOnSearchFailure(unittest.TestCase):
+    """The end-of-run report must also be emitted when the search raises."""
+
+    def test_failed_search_still_logs_report(self) -> None:
+        search = _fake_search(Settings(autotune_log_search_space=True), _no_config)
+        with (
+            self.assertLogs(search.log._logger, level="INFO") as captured,
+            self.assertRaises(exc.NoConfigFound),
+        ):
+            search.autotune()
+        joined = "\n".join(captured.output)
+        self.assertIn("Autotune Search Space Analysis", joined)
+        self.assertIn("Outcome: failed (NoConfigFound)", joined)
+
+    def test_handoff_stop_logs_report_with_handoff_outcome(self) -> None:
+        def handoff_stop() -> Config:
+            raise _HandoffStop
+
+        search = _fake_search(Settings(autotune_log_search_space=True), handoff_stop)
+        with (
+            self.assertLogs(search.log._logger, level="INFO") as captured,
+            self.assertRaises(_HandoffStop),
+        ):
+            search.autotune()
+        joined = "\n".join(captured.output)
+        self.assertIn("Autotune Search Space Analysis", joined)
+        self.assertIn("Outcome: handoff", joined)
+
+    def test_successful_search_logs_report_once(self) -> None:
+        config = Config(block_sizes=[32], num_warps=4)
+        search = _fake_search(Settings(autotune_log_search_space=True), lambda: config)
+        search._search_space_tracker.record_config(
+            _FakeConfig(block_sizes=[32], loop_orders=[0], num_warps=4)
+        )
+        with self.assertLogs(search.log._logger, level="INFO") as captured:
+            self.assertIs(search.autotune(), config)
+        joined = "\n".join(captured.output)
+        self.assertEqual(joined.count("Autotune Search Space Analysis"), 1)
+        self.assertIn("Autotuning complete", joined)
+        self.assertNotIn("Outcome:", joined)
+
+    def test_successful_search_names_the_jobs_that_raised_in_the_worker(self) -> None:
+        config = Config(block_sizes=[32], num_warps=4)
+        search = _fake_search(Settings(), lambda: config)
+        with self.assertLogs(search.log._logger, level="INFO") as captured:
+            search.autotune()
+        self.assertNotIn("raised an exception", "\n".join(captured.output))
+
+        search = _fake_search(Settings(), lambda: config)
+        search._autotune_metrics.num_worker_job_exceptions = 3
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            search.autotune()
+        self.assertIn(
+            "3 benchmark jobs raised an exception past their candidate's "
+            "compile and first call. The warnings above quote each different "
+            "error of a re-timing and, up to a limit, of a candidate; the "
+            "debug log has every job's.",
+            "\n".join(captured.output),
+        )
+
+        search = _fake_search(Settings(), lambda: config)
+        search._autotune_metrics.num_worker_job_exceptions = 12
+        search._autotune_metrics.num_isolated_rebenchmark_exceptions = 11
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            search.autotune()
+        self.assertIn(
+            "12 benchmark jobs raised an exception past their candidate's "
+            "compile and first call, 11 of them re-timings, which gave no "
+            "reading. The warnings above quote",
+            "\n".join(captured.output),
+        )
+
+        # ``autotune_ignore_errors`` silences the jobs' warnings, not the
+        # count, which is logged either way like the other failure counts;
+        # the line then points at no warnings.
+        search = _fake_search(Settings(autotune_ignore_errors=True), lambda: config)
+        search._autotune_metrics.num_worker_job_exceptions = 12
+        search._autotune_metrics.num_isolated_rebenchmark_exceptions = 11
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            search.autotune()
+        joined = "\n".join(captured.output)
+        self.assertIn(
+            "12 benchmark jobs raised an exception past their candidate's "
+            "compile and first call, 11 of them re-timings, which gave no "
+            "reading. autotune_ignore_errors silenced their warnings; the "
+            "debug log has every job's error.",
+            joined,
+        )
+        self.assertNotIn("The warnings above", joined)
+
+    def test_failed_search_saves_report_with_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            search = _fake_search(
+                Settings(
+                    autotune_log_search_space=True,
+                    autotune_log_search_space_path=os.path.join(d, "out.json"),
+                ),
+                _no_config,
+            )
+            with self.assertRaises(exc.NoConfigFound):
+                search.autotune()
+            data = json.loads(
+                Path(os.path.join(d, "out.kernel_under_test.json")).read_text()
+            )
+        self.assertEqual(data["outcome"], "failed")
+        self.assertEqual(data["error_type"], "NoConfigFound")
 
 
 if __name__ == "__main__":

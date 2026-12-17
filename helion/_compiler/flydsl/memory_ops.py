@@ -19,6 +19,7 @@ from ...language.memory_ops import load
 from ...language.memory_ops import store
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..utils import indexed_dims
 
 if TYPE_CHECKING:
     import ast
@@ -26,6 +27,17 @@ if TYPE_CHECKING:
     from ..compile_environment import CompileEnvironment
     from ..inductor_lowering import CodegenState
     from .backend import FlyDSLBackend
+
+
+def _flydsl_loop_is_rolled(state: CodegenState, block_id: int) -> bool:
+    """Whether the config rolls the reduction dim of ``block_id`` into a
+    runtime loop (a ``LoopedReductionStrategy``), which gives a column on it
+    an offset, a vec width and a tail guard (``_flydsl_buffer_setup``).  A
+    dim that is not rolled gives a column its lane alone."""
+    from ..reduction_strategy import LoopedReductionStrategy
+
+    strategy = state.device_function.tile_strategy.block_id_to_strategy.get((block_id,))
+    return isinstance(strategy, LoopedReductionStrategy)
 
 
 def _flydsl_rolled_col_block(
@@ -50,13 +62,51 @@ def _flydsl_rolled_col_block(
     if not loop_blocks:
         return None
 
-    for ax, idx in enumerate(subscript):
-        if isinstance(idx, slice) and idx == slice(None):
-            ax_hint = env.size_hint(tensor.size(ax))
+    # Each whole ``:`` with its position in the subscript and the dim it runs
+    # over. A new axis (None) takes a position and no dim, so behind one the
+    # two differ.
+    whole = [
+        (position, dim)
+        for position, (idx, dim) in enumerate(
+            zip(subscript, indexed_dims(tensor.ndim, subscript), strict=True)
+        )
+        if dim is not None and isinstance(idx, slice) and idx == slice(None)
+    ]
+
+    def rolled(dims: list[int]) -> int | None:
+        for dim in dims:
+            ax_hint = env.size_hint(tensor.size(dim))
             for bid in loop_blocks:
                 if env.block_sizes[bid].size_hint() == ax_hint:
                     return bid
-    return None
+        return None
+
+    block = rolled([dim for _, dim in whole])
+    # The size used to be read at the position: behind a new axis the next
+    # dim's, or none past the rank. Such an access compiled with another
+    # loop's offset and tail guard, or with none, or stopped in an internal
+    # error. An access is taken where the positions find the loop that the
+    # dims find, and where they find another one and the config rolls
+    # neither (``_flydsl_loop_is_rolled``): a column on a dim that is not
+    # rolled is indexed by its lane alone, one expression for both dims, so
+    # such an access compiled to the code it has without the new axis but
+    # for the lane's name. The other forms have never run on this backend.
+    positions = [position for position, _ in whole]
+    in_rank = [position for position in positions if position < tensor.ndim]
+    by_position = rolled(in_rank)
+    same_code = by_position == block or (
+        block is not None
+        and by_position is not None
+        and not _flydsl_loop_is_rolled(state, block)
+        and not _flydsl_loop_is_rolled(state, by_position)
+    )
+    if not same_code or (block is None and in_rank != positions):
+        raise exc.BackendUnsupported(
+            "flydsl",
+            "a whole ':' slice behind a new axis (None) in a tensor access is "
+            "unsupported for these sizes; put the None behind the ':'",
+        )
+    return block
 
 
 _FLYDSL_COPY_CLS = {
@@ -93,6 +143,79 @@ def _flydsl_col_tail_pred(
     return f"(({col_base}) + {iota}) < ({n_expr})"
 
 
+ROWS_ONLY_HINT = (
+    "tile only the rows with the top-level hl.tile and access whole rows "
+    "(x[tile, :]) or tile columns in an inner hl.tile loop"
+)
+
+
+def _reject_unsupported_subscript(
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+    subscript: list[object] | tuple[object, ...],
+) -> None:
+    """The access code only understands tile indices, whole ``:`` slices and
+    None, and skips anything else. Grid tiles map to rows (one warp per row) and
+    the first tiled index is taken as the row. Any other index or placement
+    would silently read/write the wrong elements."""
+    from ..host_function import HostFunction
+
+    for idx in subscript:
+        if idx is None or (isinstance(idx, slice) and idx == slice(None)):
+            continue
+        if isinstance(idx, torch.SymInt) and env.get_block_id(idx) is not None:
+            continue
+        if isinstance(idx, torch.Tensor):
+            what = "a tensor index (e.g. tile.index + 1)"
+        elif isinstance(idx, slice):
+            what = "a partial slice"
+        elif isinstance(idx, int):
+            what = f"the constant index {idx}"
+        else:
+            what = f"the index {idx!r}"
+        raise exc.BackendUnsupported(
+            "flydsl",
+            f"{what} in a tensor access is unsupported; index only with hl.tile "
+            "tiles, whole ':' slices or None",
+        )
+
+    grid_ids = {
+        b for ids in HostFunction.current().device_ir.grid_block_ids for b in ids
+    }
+    dims = [idx for idx in subscript if idx is not None]  # None adds no dim
+    grid_dims = [
+        pos
+        for pos, idx in enumerate(dims)
+        if isinstance(idx, torch.SymInt) and env.get_block_id(idx) in grid_ids
+    ]
+    if tensor.ndim == 1 and grid_dims:
+        raise exc.BackendUnsupported(
+            "flydsl",
+            f"indexing a 1-D tensor with the top-level hl.tile is unsupported; "
+            f"{ROWS_ONLY_HINT}",
+        )
+    if any(pos > 0 for pos in grid_dims):
+        raise exc.BackendUnsupported(
+            "flydsl",
+            "the column dimension of a tensor access is tiled by the top-level "
+            f"hl.tile; {ROWS_ONLY_HINT}",
+        )
+    if tensor.ndim > 1 and grid_dims != [0]:
+        raise exc.BackendUnsupported(
+            "flydsl",
+            "the row dimension of a tensor access must be indexed by the "
+            f"top-level hl.tile; {ROWS_ONLY_HINT}",
+        )
+
+
+def _reject_extra_mask(extra_mask: object) -> None:
+    # The access code applies only its own bounds masks.
+    if extra_mask is not None:
+        raise exc.BackendUnsupported(
+            "flydsl", "extra_mask on hl.load/hl.store is unsupported"
+        )
+
+
 def _flydsl_buffer_setup(
     env: CompileEnvironment,
     state: CodegenState,
@@ -107,6 +230,7 @@ def _flydsl_buffer_setup(
     predicate, then build the buffer/logical_divide/copy_atom trio (memoized per
     ``(tensor, is_vec, is_rolled_col)``). Only tail handling differs by caller.
     """
+    _reject_unsupported_subscript(env, tensor, subscript)
     row_block_id = 0
     col_block_id = None
     seen_row = False
@@ -183,7 +307,12 @@ def _flydsl_buffer_setup(
 
     device_fn = state.device_function
     setup_key = (tensor_name, is_vec, is_rolled_col)
-    setup = device_fn._flydsl_setup.get(setup_key)
+    # (tensor, is_vec, is_rolled_col) -> loop-invariant buffer/div/copy-atom
+    # setup, memoized so load and store reuse the same lifted AST vars.
+    setups: dict[tuple[object, ...], dict[str, int | str]] = (
+        device_fn.backend_codegen_state.setdefault("flydsl", {})
+    )
+    setup = setups.get(setup_key)
     if setup is None:
         _hoist = None
         # A rolled ``:`` column that fits in one wavefront (N <= 64) has a loop
@@ -258,7 +387,7 @@ def _flydsl_buffer_setup(
             )
 
         setup = {"div": div.id, "atom": atom.id, "vec": vec_width, "row": row.id}
-        device_fn._flydsl_setup[setup_key] = setup
+        setups[setup_key] = setup
 
     return {
         "setup": setup,
@@ -283,6 +412,7 @@ def _(state: CodegenState) -> None:
     value = state.ast_arg(2)
     assert isinstance(tensor, torch.Tensor)
     assert isinstance(subscript, (list, tuple))
+    _reject_extra_mask(state.proxy_arg(3))
 
     env = CompileEnvironment.current()
     backend = cast("FlyDSLBackend", env.backend)
@@ -448,6 +578,7 @@ def _(state: CodegenState) -> ast.AST:
     subscript = state.proxy_arg(1)
     assert isinstance(tensor, torch.Tensor)
     assert isinstance(subscript, (list, tuple))
+    _reject_extra_mask(state.proxy_arg(2))
 
     env = CompileEnvironment.current()
     backend = cast("FlyDSLBackend", env.backend)

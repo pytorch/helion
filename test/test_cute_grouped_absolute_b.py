@@ -2,26 +2,30 @@ from __future__ import annotations
 
 import ast
 import inspect
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-from examples.grouped_gemm import grouped_gemm_jagged
 import pytest
 import torch
 from torch._inductor.codecache import PyCodeCache
 
-from test._cute_binding import _mock_cuda_unavailable
-from test.test_cute_grouped_gemm_split_sizes import _device_offsets_kernel
-from test.test_cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
-from test.test_cute_grouped_gemm_split_sizes import _selected_config
+from test._cute_grouped_gemm_split_sizes import _device_offsets_kernel
+from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
+from test._cute_grouped_gemm_split_sizes import _selected_config
 from test.test_cute_shared_rhs_grouped import _bind
 from test.test_cute_shared_rhs_grouped import _plans
 from test.test_cute_shared_rhs_grouped import _target
 
 from helion._compiler.cute.cute_mma import _tcgen05_full_allocation_b_index_domain
-from helion._testing import skipUnlessBackends
+from helion._testing import cpu_render_target
+from helion._testing import import_example
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
+
+pytestmark = pytest.mark.cpu_only
+
+grouped_gemm_jagged = import_example("grouped_gemm").grouped_gemm_jagged
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -33,10 +37,7 @@ if TYPE_CHECKING:
 def _cpu_only() -> Generator[None, None, None]:
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
-    with (
-        _mock_cuda_unavailable(),
-        patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
-    ):
+    with cpu_render_target():
         yield
     torch.set_num_threads(previous)
 
@@ -71,7 +72,8 @@ def _check_absolute_b(source: str, *, shared_rhs: bool) -> None:
     assert grouped["dynamic_ab_tensormaps"] is True
     assert grouped["device_split_sizes"] is True
     assert grouped["scheduler_mode"] == "device_group_search"
-    calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)]
+    tree = ast.parse(source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
     copies = [node for node in calls if ast.unparse(node.func) == "cute.copy"]
     b_copies = [node for node in copies if ast.unparse(node.args[0]) == "tma_atom_b"]
     assert b_copies
@@ -81,10 +83,70 @@ def _check_absolute_b(source: str, *, shared_rhs: bool) -> None:
     assert "init_tensormap_from_atom(tma_atom_b" not in source
     assert "tcgen05_grouped_tensormap_real_b =" not in source
     assert "fence_tensormap_update(tcgen05_grouped_tensormap_b_ptr)" not in source
-    assert (
-        "cute.local_tile(cute.domain_offset((tcgen05_grouped_global_m_start, "
-        "cutlass.Int32(0)), tma_tensor_b), (32, "
-    ) in source
+    b_tiles = [
+        node
+        for node in calls
+        if ast.unparse(node.func) == "cute.local_tile"
+        and any(
+            isinstance(value, ast.Name) and value.id == "tma_tensor_b"
+            for value in ast.walk(node.args[0])
+        )
+    ]
+    assert b_tiles
+    constants = {
+        target.id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is int
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    for tile in b_tiles:
+        offset = tile.args[0]
+        assert isinstance(offset, ast.Call)
+        assert ast.unparse(offset.func) == "cute.domain_offset"
+        assert ast.unparse(offset.args[1]) == "tma_tensor_b"
+        assert isinstance(offset.args[0], ast.Tuple)
+        assert [ast.unparse(value) for value in offset.args[0].elts] == [
+            "tcgen05_grouped_global_m_start",
+            "cutlass.Int32(0)",
+        ]
+        # The physical packed-row tile is a proved plan property. Discovery
+        # includes source128 as well as the original source32 profile.
+        shape = eval(
+            compile(ast.Expression(tile.args[1]), "<native B tile shape>", "eval"),
+            constants,
+        )
+        assert shape == (grouped["source_m_tile"], grouped["bk"])
+        assert isinstance(tile.args[2], ast.Tuple)
+        assert [ast.unparse(value) for value in tile.args[2].elts] == [
+            "tcgen05_grouped_cta_tile_idx_m",
+            "None",
+        ]
+        # Execute the emitted view/tile composition in row coordinates. The
+        # contiguous packed input's K stride scales this into element addresses.
+        # Its row origin must remain absolute for every live start.
+        for start in (0, 1, 193, 256):
+            for row_tile in (0, 1, 2):
+                namespace = {
+                    **constants,
+                    "cutlass": SimpleNamespace(Int32=int),
+                    "tma_tensor_b": 0,
+                    "tcgen05_grouped_global_m_start": start,
+                    "tcgen05_grouped_cta_tile_idx_m": row_tile,
+                    "cute": SimpleNamespace(
+                        domain_offset=lambda coords, tensor: tensor + coords[0],
+                        local_tile=lambda tensor, shape, coords: (
+                            tensor + shape[0] * coords[0]
+                        ),
+                    ),
+                }
+                actual_row = eval(
+                    compile(ast.Expression(tile), "<native absolute B view>", "eval"),
+                    namespace,
+                )
+                assert actual_row == start + row_tile * grouped["source_m_tile"]
     assert "tcgen05_grouped_d_tensormap_manager.update_tensormap" in source
     assert "tcgen05_grouped_d_tensormap_manager.fence_tensormap_update" in source
     if shared_rhs:
@@ -98,7 +160,6 @@ def _check_absolute_b(source: str, *, shared_rhs: bool) -> None:
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("column_major", [False, True])
 @pytest.mark.parametrize("k,stages", [(64, 2), (64, 5), (128, 3)])
-@skipUnlessBackends(["cute"])
 def test_one_shared_rhs_uses_immutable_packed_b(
     dtype: torch.dtype, column_major: bool, k: int, stages: int
 ) -> None:
@@ -113,7 +174,6 @@ def test_one_shared_rhs_uses_immutable_packed_b(
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("layout", ["offsets", "split_sizes"])
-@skipUnlessBackends(["cute"])
 def test_one_grouped_rhs_preserves_its_dynamic_a_descriptor(
     dtype: torch.dtype, layout: str
 ) -> None:
@@ -133,7 +193,6 @@ def test_one_grouped_rhs_preserves_its_dynamic_a_descriptor(
 
 
 @pytest.mark.parametrize("offset_dtype", [torch.int32, torch.int64])
-@skipUnlessBackends(["cute"])
 def test_offset_values_and_stride_do_not_specialize_absolute_b(
     offset_dtype: torch.dtype,
 ) -> None:
@@ -155,7 +214,6 @@ def test_offset_values_and_stride_do_not_specialize_absolute_b(
 
 
 @pytest.mark.parametrize("bad", ["a_gap", "a_offset", "b_gap", "b_offset"])
-@skipUnlessBackends(["cute"])
 def test_one_declines_unproved_input_layout_or_alignment(bad: str) -> None:
     a, b, offsets = _shared_inputs(torch.bfloat16)
     if bad == "a_gap":
@@ -172,7 +230,6 @@ def test_one_declines_unproved_input_layout_or_alignment(bad: str) -> None:
             bound.to_code(_one_config())
 
 
-@skipUnlessBackends(["cute"])
 def test_one_grouped_rhs_declines_input_output_alias() -> None:
     source = inspect.getsource(_device_offsets_kernel.fn)
     source = source[source.index("def _device_offsets_kernel(") :]
@@ -197,12 +254,11 @@ def test_one_grouped_rhs_declines_input_output_alias() -> None:
     offsets = _grouped_inputs(a.dtype)[2]
     with _target():
         bound = _bind(module._device_offsets_kernel, (a, b, offsets))
-        assert not bound.config_spec.cute_tcgen05_search_enabled
+        assert not bound.config_spec.tcgen05.search_enabled
         with pytest.raises(InvalidConfig, match="tcgen05-enabled"):
             bound.to_code(_one_config())
 
 
-@skipUnlessBackends(["cute"])
 def test_one_grouped_rhs_declines_unproved_effect_order() -> None:
     args = _grouped_inputs(torch.bfloat16)
     with _target():
@@ -239,7 +295,6 @@ def test_absolute_b_signed_index_domain(
     assert _tcgen05_full_allocation_b_index_domain(m, k, tile) is expected
 
 
-@skipUnlessBackends(["cute"])
 def test_existing_two_cta_shared_rhs_keeps_dynamic_b() -> None:
     args = _shared_inputs(torch.bfloat16)
     with _target():
@@ -250,7 +305,6 @@ def test_existing_two_cta_shared_rhs_keeps_dynamic_b() -> None:
     assert "cute.domain_offset((tcgen05_grouped_global_m_start" not in source
 
 
-@skipUnlessBackends(["cute"])
 def test_one_config_roundtrip_and_discoverable_seed() -> None:
     import helion
 

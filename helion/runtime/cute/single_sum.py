@@ -70,7 +70,12 @@ def try_single_sum_cast(
     remain in the original generated caller. Unsupported dispatch, gradients,
     layouts and implementation identities retain its exact sum and cast calls.
     The supplied production launcher resolves the current stream on every call.
+
+    The library build is asked first, as in ``try_paired_sum_cast``: on an
+    unaudited build the proofs below would only cost host time on every call.
     """
+    if not _compatible_aten_sum():
+        return None
     if (
         torch._C._is_torch_function_mode_enabled()
         or _get_current_dispatch_mode_stack()
@@ -91,7 +96,7 @@ def try_single_sum_cast(
             return None
         dtype = dtype_argument
     plan = plan_for_single(tensor, dtype, layout)
-    if plan is None or not _compatible_aten_sum():
+    if plan is None:
         return None
     if dtype == torch.float16 and not _compatible_aten_half_cast():
         return None

@@ -6,6 +6,7 @@ import torch
 
 import helion
 from helion._compat import supports_tensor_descriptor
+from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -14,7 +15,9 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfXPU
 from helion._testing import skipUnlessTensorDescriptor
+from helion._testing.triton_codegen import descriptor_coordinates
 from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import PowerOfTwoFragment
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -278,6 +281,22 @@ def matmul_strided_out(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel
+def matmul_minus_sums(
+    x: torch.Tensor, y: torch.Tensor, dim: hl.constexpr
+) -> torch.Tensor:
+    """Each tile of the product minus its sums along ``dim``, kept."""
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.sum(dim, keepdim=True) - acc
+    return out
+
+
+@helion.kernel
 def matmul_atomic_add_shifted(
     x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
@@ -306,6 +325,42 @@ def store_with_tile_indexer(
             [tensor_idx[tile_m], tile_m.index, hl.arange(k, dtype=torch.int32)],
             val_3d,
         )
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def scale_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile_m, tile_n in hl.tile(x.size()):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def scale_into_tunable_tile(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    block_size = hl.register_tunable("foo", PowerOfTwoFragment(1, 64))
+    for tile_n in hl.tile([n], block_size=[block_size * 2]):
+        out[tile_n] = x[tile_n] * 2.0
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def scale_into_tunable_block(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    block_size = hl.register_tunable("bar", PowerOfTwoFragment(1, 64))
+    for tile_n in hl.tile([n], block_size=[block_size]):
+        out[tile_n] = x[tile_n] * 2.0
+    return out
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def scale_into_dynamic_tile(
+    x: torch.Tensor, out: torch.Tensor, width: torch.Tensor, multiple: hl.constexpr
+) -> torch.Tensor:
+    """The tile is ``multiple`` times ``width``'s dynamic size wide."""
+    (n,) = x.size()
+    for tile_n in hl.tile([n], block_size=[width.size(0) * multiple]):
+        out[tile_n] = x[tile_n] * 2.0
     return out
 
 
@@ -419,6 +474,61 @@ class TestEpilogueSubtiling(TestCase):
         expected = out.clone()
         expected[:, :90] = a[:, :90] + 1.0
         torch.testing.assert_close(add_one(a, n, out), expected)
+
+    @skipIfRefEager("test checks generated backend code")
+    def test_no_split_for_tile_narrower_than_factor(self):
+        """A store is not split along a tile whose configured block size the
+        factor does not divide: the pieces of a 1-wide tile were zero lanes
+        wide, so CuTe dropped every store and Triton failed to compile.  The
+        store stays whole rather than splitting the next tile dim, which
+        would slice every value of its chain along that dim."""
+        x = torch.randn([16, 8], device=DEVICE)
+        # Counted stores, not ``_assert_split_codegen``: CuTe splits this
+        # direct store by reloading each half, without ``split_smem``.
+        store_call = ".store(" if _get_backend() == "cute" else "tl.store("
+        for block_sizes, store_count in (([1, 1], 1), ([8, 1], 1), ([8, 2], 2)):
+            with self.subTest(block_sizes=block_sizes):
+                out = torch.full_like(x, -1.0)
+                code, output = code_and_output(
+                    scale_into, (x, out), block_sizes=block_sizes, epilogue_subtile=2
+                )
+                torch.testing.assert_close(output, x * 2.0, atol=0, rtol=0)
+                self.assertEqual(code.count(store_call), store_count)
+
+    @skipIfRefEager("test checks generated backend code")
+    def test_no_split_for_symbolic_tile_the_factor_may_not_divide(self):
+        """A symbolic block size splits only where the factor divides the
+        extent the config gives it.  A tunable at its configured value
+        (``block_size=bar`` at ``bar=1``, ``block_size=foo * 2`` at ``foo=1``
+        under ``epilogue_subtile=4``) would split into zero-width pieces, and
+        a dynamic size never splits, doubled or not: its pieces would index
+        with a runtime size.  Each store stays whole."""
+        x = torch.randn([128], device=DEVICE)
+        store_call = ".store(" if _get_backend() == "cute" else "tl.store("
+        width = torch.empty([8], device=DEVICE)
+        for kernel, args, config in (
+            (scale_into_tunable_block, (), {"bar": 1, "epilogue_subtile": 2}),
+            (scale_into_tunable_tile, (), {"foo": 1, "epilogue_subtile": 4}),
+            (scale_into_dynamic_tile, (width, 1), {"epilogue_subtile": 2}),
+            (scale_into_dynamic_tile, (width, 2), {"epilogue_subtile": 2}),
+        ):
+            with self.subTest(kernel=kernel.fn.__name__, args=args[1:], **config):
+                out = torch.full_like(x, -1.0)
+                code, output = code_and_output(kernel, (x, out, *args), **config)
+                torch.testing.assert_close(output, x * 2.0, atol=0, rtol=0)
+                self.assertEqual(code.count(store_call), 1)
+
+    @skipIfRefEager("test checks generated backend code")
+    @skipIfCute("CuTe raises BackendUnsupported for a store split over a symbolic tile")
+    def test_tunable_backed_tile_still_splits(self):
+        """``block_size=foo * 2`` at ``foo=16`` splits its 32-wide tile."""
+        x = torch.randn([128], device=DEVICE)
+        out = torch.full_like(x, -1.0)
+        code, output = code_and_output(
+            scale_into_tunable_tile, (x, out), foo=16, epilogue_subtile=2
+        )
+        torch.testing.assert_close(output, x * 2.0, atol=0, rtol=0)
+        self.assertEqual(code.count("tl.store("), 2)
 
     @skipIfRefEager("test checks generated backend code")
     def test_codegen_s4(self):
@@ -535,7 +645,8 @@ class TestEpilogueSubtiling(TestCase):
         )
         torch.testing.assert_close(output, args[0] * 2.0)
         _assert_descriptor_atomic_codegen(self, code, 4)
-        self.assertIn("_desc.atomic_add([offset_0, 32]", code)
+        coords = descriptor_coordinates(code, "atomic_add")
+        self.assertIn(("offset_0", "32"), coords)
 
     @skipIfCute(_DESCRIPTOR_SPLIT_REASON)
     @skipIfRefEager("test checks generated backend code")
@@ -557,8 +668,12 @@ class TestEpilogueSubtiling(TestCase):
             output, args[0] @ args[1] + args[2], atol=1e-1, rtol=1e-2
         )
         _assert_descriptor_store_codegen(self, code, 2)
-        self.assertIn("_desc.store([offset_0, offset_1 + 0]", code)
-        self.assertIn("_desc.store([offset_0, offset_1 + _BLOCK_SIZE_1 // 2]", code)
+        coords = descriptor_coordinates(code, "store")
+        self.assertIn(("offset_0", "offset_1 + 0"), coords)
+        self.assertIn(
+            ("offset_0", "offset_1 + _BLOCK_SIZE_1 // 2"),
+            coords,
+        )
 
     @skipIfCute(_DESCRIPTOR_SPLIT_REASON)
     @skipIfRefEager("test checks generated backend code")
@@ -575,9 +690,13 @@ class TestEpilogueSubtiling(TestCase):
         torch.testing.assert_close(output[0], args[0] * 2.0)
         torch.testing.assert_close(output[1], args[0] * 3.0 + 1.0)
         _assert_descriptor_store_codegen(self, code, 4)
-        self.assertIn("_desc.store([offset_0, 0]", code)
-        self.assertIn("_desc.store([offset_0, 64]", code)
-        self.assertNotIn("_desc.store([offset_0 + _BLOCK_SIZE_0 // 2, 0]", code)
+        coords = descriptor_coordinates(code, "store")
+        self.assertIn(("offset_0", "0"), coords)
+        self.assertIn(("offset_0", "64"), coords)
+        self.assertNotIn(
+            ("offset_0 + _BLOCK_SIZE_0 // 2", "0"),
+            coords,
+        )
 
     @skipIfCute(_DESCRIPTOR_SPLIT_REASON)
     @skipIfRefEager("test checks generated backend code")
@@ -596,10 +715,14 @@ class TestEpilogueSubtiling(TestCase):
         _assert_descriptor_store_codegen(
             self, code, descriptor_store_count=2, pointer_store_count=2
         )
-        self.assertIn("_desc.store([offset_0, 0]", code)
-        self.assertIn("_desc.store([offset_0, 64]", code)
+        coords = descriptor_coordinates(code, "store")
+        self.assertIn(("offset_0", "0"), coords)
+        self.assertIn(("offset_0", "64"), coords)
         self.assertIn("tl.store(out_pointer + ((offset_0 +", code)
-        self.assertNotIn("_desc.store([offset_0 + _BLOCK_SIZE_0 // 2, 0]", code)
+        self.assertNotIn(
+            ("offset_0 + _BLOCK_SIZE_0 // 2", "0"),
+            coords,
+        )
 
     @skipIfRefEager("test checks generated backend code")
     def test_atomic_add_with_return_value_is_not_epilogue_subtiled(self):
@@ -661,8 +784,12 @@ class TestEpilogueSubtiling(TestCase):
             output, args[2].T * (args[0] @ args[1]), atol=1e-1, rtol=1e-2
         )
         _assert_descriptor_store_codegen(self, code, 2)
-        self.assertIn("_desc.store([offset_0, offset_1 + 0]", code)
-        self.assertIn("_desc.store([offset_0, offset_1 + _BLOCK_SIZE_1 // 2]", code)
+        coords = descriptor_coordinates(code, "store")
+        self.assertIn(("offset_0", "offset_1 + 0"), coords)
+        self.assertIn(
+            ("offset_0", "offset_1 + _BLOCK_SIZE_1 // 2"),
+            coords,
+        )
 
     @onlyBackends("triton")
     @skipIfRefEager("test checks generated backend code")
@@ -701,8 +828,12 @@ class TestEpilogueSubtiling(TestCase):
         )
         torch.testing.assert_close(output, (args[0] @ args[1]).T, atol=1e-1, rtol=1e-2)
         _assert_descriptor_store_codegen(self, code, 2)
-        self.assertIn("_desc.store([offset_1 + 0, offset_0]", code)
-        self.assertIn("_desc.store([offset_1 + _BLOCK_SIZE_1 // 2, offset_0]", code)
+        coords = descriptor_coordinates(code, "store")
+        self.assertIn(("offset_1 + 0", "offset_0"), coords)
+        self.assertIn(
+            ("offset_1 + _BLOCK_SIZE_1 // 2", "offset_0"),
+            coords,
+        )
 
     @onlyBackends("triton")
     @skipIfRefEager("test checks generated backend code")
@@ -788,6 +919,62 @@ class TestEpilogueSubtiling(TestCase):
         torch.testing.assert_close(output, expected, atol=1e-1, rtol=1e-2)
         _assert_no_split_codegen(self, code)
 
+    @skipIfRefEager("test checks generated backend code")
+    def test_no_split_through_a_reduction_of_the_split_tile(self):
+        """Split along the column tile, each half would be subtracted from
+        the sum of that half."""
+        args = (
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+        )
+        if _get_backend() == "cute":
+            if not get_cute_mma_support().tcgen05_tf32:
+                self.skipTest(
+                    "without the tf32 MMA atom CuTe lowers this product as a dot "
+                    "over lanes, which was not run"
+                )
+            # With the atom the product is an MMA, and the sum over the
+            # tile's lanes would split the lane loop behind it: refused by
+            # name, with the option and without it.
+            with self.assertRaisesRegex(
+                helion.exc.BackendUnsupported,
+                "'acc_frag' is the accumulator fragment of a matrix product",
+            ):
+                code_and_output(
+                    matmul_minus_sums,
+                    (*args, 1),
+                    block_sizes=[64, 64, 32],
+                    epilogue_subtile=2,
+                )
+            return
+        product = args[0] @ args[1]
+        # One tile along the summed dim, so that eager's sum is the tile's.
+        code, output = code_and_output(
+            matmul_minus_sums, (*args, 1), block_sizes=[64, 64, 32], epilogue_subtile=2
+        )
+        torch.testing.assert_close(
+            output, product.sum(1, keepdim=True) - product, atol=1e-1, rtol=1e-2
+        )
+        _assert_no_split_codegen(self, code)
+
+    @skipIfCute("CuTe refuses a reduction of the product's row tile")
+    @skipIfRefEager("test checks generated backend code")
+    def test_split_through_a_reduction_of_another_tile(self):
+        """The sums along the row tile are the same for both halves of the
+        column tile: that store keeps its pieces."""
+        args = (
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+            torch.randn([64, 64], device=DEVICE, dtype=torch.float32),
+        )
+        product = args[0] @ args[1]
+        code, output = code_and_output(
+            matmul_minus_sums, (*args, 0), block_sizes=[64, 32, 32], epilogue_subtile=2
+        )
+        torch.testing.assert_close(
+            output, product.sum(0, keepdim=True) - product, atol=1e-1, rtol=1e-2
+        )
+        _assert_split_codegen(self, code, 2)
+
     @onlyBackends("triton")
     @skipIfRefEager("test checks generated backend code")
     def test_no_split_when_tile_also_feeds_tensor_indexer(self):
@@ -805,6 +992,7 @@ class TestEpilogueSubtiling(TestCase):
         _assert_no_split_codegen(self, code)
 
     @skipIfXPU("epilogue_subtile_autotune check uses CUDA device properties")
+    @skipIfRefEager("ref eager mode builds no device IR to add epilogue_subtile")
     def test_autotune_field_enabled_for_large_k(self):
         args = (
             torch.randn([128, 1024], device=DEVICE, dtype=torch.float32),
@@ -830,6 +1018,7 @@ class TestEpilogueSubtiling(TestCase):
         self.assertNotIn("epilogue_subtile", fields)
 
     @skipIfXPU("uses torch.cuda.get_device_capability() - Blackwell is CUDA-specific")
+    @skipIfRefEager("ref eager mode builds no device IR to add epilogue_subtile")
     def test_autotune_field_large_k_allows_s4_on_blackwell(self):
         args = (
             torch.randn([128, 16384], device=DEVICE, dtype=torch.float32),
@@ -844,10 +1033,8 @@ class TestEpilogueSubtiling(TestCase):
         self.assertIn("epilogue_subtile", fields)
         fragment = fields["epilogue_subtile"]
         assert isinstance(fragment, EnumFragment)
-        expected_choices = (
-            (None, 2, 4) if torch.cuda.get_device_capability() >= (10, 0) else (None, 2)
-        )
-        self.assertEqual(fragment.choices, expected_choices)
+        # The early return leaves Blackwell (capability 10.0 or later).
+        self.assertEqual(fragment.choices, (None, 2, 4))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,102 @@ python benchmarks/run.py --metrics speedup --kernel <kernel_name>
 
 CUDA graph benchmarking reduces kernel launch overhead and provides timing that better represents deployment scenarios where cuda graph is used.
 
+### Backward benchmarks
+
+`-bwd` kernels (`python benchmarks/run.py --op softmax-bwd --cudagraph`) time
+only the backward. TritonBench records each implementation's autograd graph
+on the default stream and captures the backward on a side stream, which
+PyTorch 2.13 and later refuse unless
+`torch.autograd.graph.set_override_stale_capture_stream(True)` is set; the
+script sets it for these runs. Before any autotuning it captures a small
+backward the same way, and if that fails it times the kernel without CUDA
+graphs and prints why. A backward runs only through its `-bwd` kernel, whose
+entry holds the flags it needs: the script refuses TritonBench's `--bwd`,
+`--fwd-bwd` and a `--mode` with `bwd` or `fwd_bwd`.
+
+### Timing without CUDA graphs
+
+Without CUDA graphs the timer charges host time, which dominates for small
+kernels, and that host time depends on where the scheduler places the
+process's threads: a backward hands its work to autograd's device thread, and
+on CPUs with several L3 domains (AMD EPYC) a call whose two threads sit in
+different domains takes about 1.6x as long. Right after an autotune or a
+compile they are often apart. So when a backward (`-bwd` kernels) is timed
+without graphs, after each implementation's first call (the one in which
+Helion autotunes) the script keeps all threads in one L3 domain
+(`--no-pin-threads` turns this off) and calls the implementation untimed for
+`--settle-seconds` (default 1) before TritonBench times it. An implementation
+whose first two of these calls each take a millisecond or more gets no more
+of them: its host time matters little, and a second of device work can change
+its timing. Forward timings are left as they are.
+
+### Dist-MoE routing on CuTe
+
+[The Helion kernel](cute/dist_moe/layout_kernel.py) builds the expert layout
+for eight experts and two ranks, with each of 1,024 tokens per rank routed to
+two experts. It has a fixed configuration. The benchmark compares checking
+peer readiness, total receive capacity, and per-expert row capacity inside
+the kernel with returning the status and dispatching `torch._assert_async`
+separately. Both variants run as CUDA graphs.
+
+Run from the root of the checkout you want to measure:
+
+```bash
+PYTHONPATH=. python benchmarks/cute/dist_moe/bench.py --check-only
+PYTHONPATH=. python benchmarks/cute/dist_moe/bench.py
+```
+
+Select one GPU with `CUDA_VISIBLE_DEVICES`. The driver runs each logical rank
+on that GPU and checks all six outputs against a CPU reference. It reports
+microseconds per replay for balanced and concentrated routing: CUDA events
+bracket a batch of graph launches issued from Python, so gaps between launches
+count toward this measurement. It measures the layout and its check, without
+the projections or distributed forward. The original measurements used a
+GB300 (SM103a) and CuTe DSL 4.8.1.
+
+The [W13 and W2 projection workloads](cute/dist_moe/nvfp4_projections.md)
+include the Helion sources and the configurations selected by the separate
+GB300 projection searches. The notes distinguish the original experimental
+compiler from the schedules this checkout supports.
+
+[`epilogue_fusion.py`](cute/dist_moe/epilogue_fusion.py) times the BF16 W13
+gate (scale, round to BF16, pair interleaved groups of eight columns, SwiGLU)
+computed in the epilogue of a batched tcgen05 GEMM against the same GEMM with
+an identity store followed by a separate gate kernel, and against Dist-MoE's
+grouped-worklist GEMM, at `K = 3584`, `N = 6144` with 1 or 4 experts of 128 or
+512 rows. Each arm is one CUDA graph and the arms replay in alternating order;
+`--sweep` adds the dense tile width, accumulator stages and output store, and
+`--json` records every cell. Every cell first compares what one replay of each
+arm stores with torch; `--check-only` does that with every configuration the
+separate gate kernel may be timed at, and times nothing. `--form dist` times
+the fused arm in the form of Dist-MoE's epilogue instead (the expert as a
+scalar, the caller's output, a store bounded by `--live R` rows per expert),
+which needs the register-direct store:
+
+```bash
+PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --check-only
+PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --sweep --json out.json
+PYTHONPATH=. python benchmarks/cute/dist_moe/epilogue_fusion.py --form dist --live 96
+```
+
+[the Dist-MoE kernel directory](../pretuned_kernels/dist_moe/kernels/README.md) holds the Helion kernels that
+Dist-MoE's benchmark cells ran, copied from its kernel modules; its README
+says what they are, where their measurement is described and how the test
+binds them.
+
+### TPU / Pallas Benchmarking
+
+`benchmarks/run_tpu.py` runs registered Helion examples on TPU with the Pallas
+backend (`--list-kernels` lists supported kernels). Pass `--device-time` to
+report the on-device time per call in µs (without host synchronization
+overhead), and `--config` to pin a `helion.Config` JSON object or a per-shape
+config map instead of autotuning:
+
+```bash
+HELION_BACKEND=pallas python benchmarks/run_tpu.py --kernel gemm --device-time \
+  --config '{"block_sizes": [256, 256, 256]}'
+```
+
 ### Comparing the example catalogue
 
 `benchmarks/cute/compare_example_backends.py` compares the non-distributed
@@ -46,6 +142,12 @@ python benchmarks/cute/compare_example_backends.py report \
 
 Omit `--modules` for the complete catalogue. `--shapes 0,1,2` is the default;
 each module has small, medium and large presets appropriate to its operation.
+`--cases 01_backward,...` restricts a run to the named cases of each module;
+`--providers cute,triton,baselines` and `--impls helion,aten,...` restrict it to
+the named providers and implementation names (all recorded in `results.json`).
+An `--impls` list that leaves a requested provider without an implementation
+makes every variant `incomplete` in the report unless `--providers` is
+narrowed too.
 The run refuses an existing output directory and checks for other GPU processes
 before each worker. Use a GPU you have reserved; the prelaunch check is not a
 scheduler or protection against another user starting work during a measurement.

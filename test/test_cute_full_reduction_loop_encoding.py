@@ -10,12 +10,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test._cute_binding import _forbid_native_compile
 from test.test_cute_bounded_cache_codegen import _cpu_target
 
 import helion
-from helion._compiler.backend import TritonBackend
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.triton.backend import TritonBackend
+from helion._testing.cute_codegen import forbid_native_compile
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
@@ -23,6 +23,8 @@ from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.exc import InvalidConfig
 import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -33,7 +35,7 @@ def cpu_only(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # These tests inspect compiler IR, which eager interpretation does not build.
     monkeypatch.setenv("HELION_INTERPRET", "0")
     initialized = torch.cuda.is_initialized()
-    with _cpu_target(), _forbid_native_compile() as calls:
+    with _cpu_target(), forbid_native_compile() as calls:
         yield
         assert all(call.call_count == 0 for call in calls)
     assert torch.cuda.is_initialized() == initialized
@@ -145,7 +147,7 @@ def test_backend_chunk_and_indexed_reduction_caps_still_apply() -> None:
     config = spec.default_config()
     config.config["reduction_loops"] = [4096]
     spec.normalize(config.config)
-    assert config.config["reduction_loops"] == [1024]
+    assert config.config["reduction_loops"] == [2048]
     indexed = make_spec(64, full=True)
     indexed.cute_indexed_reduction_block_ids.add(1)
     config = indexed.default_config()
@@ -349,6 +351,63 @@ def test_full_loop_codegen_keeps_packet_cache_and_two_reduction_path(
     )
 
 
+class _DropThreadBarriers(ast.NodeTransformer):
+    def visit_Expr(self, node: ast.Expr) -> ast.Expr | None:
+        return None if ast.unparse(node) == "cute.arch.sync_threads()" else node
+
+
+@pytest.mark.parametrize(
+    ("width", "chunk", "static", "mask"),
+    [
+        # One trip: the 256 threads past the row are masked.
+        (768, 768, True, "rindex_1 < 768"),
+        # Two trips of 1024 threads, the second one partial.
+        (1536, 768, True, "rindex_1 < 1536"),
+        # Three whole trips of 512 threads: nothing to mask.
+        (1536, 384, True, None),
+        # A dynamic extent: the last trip is masked whatever their number.
+        (768, 768, False, "rindex_1 < n"),
+    ],
+)
+def test_exact_chunk_on_automatic_threads_rolls_by_its_threads(
+    width: int, chunk: int, static: bool, mask: str | None
+) -> None:
+    # An exact chunk that is not a power of two launches the next power of
+    # two of threads when its thread count is left automatic (768 elements on
+    # 1024 threads), one element each.  Rolled by the chunk, the threads past
+    # it would run past the row, or take the next trip's elements a second
+    # time.  The roll steps by the threads instead: the code of the chunk of
+    # that many elements, apart from the thread barrier the nest check adds
+    # between trips, which reads the configured chunk.
+    threads = 1 << (chunk - 1).bit_length()
+    kernel = helion.kernel(rms_norm, backend="cute", static_shapes=static)
+    bound = kernel._bind_isolated((torch.empty(4, width), torch.empty(width), 1e-6))
+    spec = bound.config_spec
+    with bound.env:
+        exact, padded = (
+            ConfigGeneration(spec).strict_config_pair(
+                helion.Config(block_sizes=[1], reduction_loops=[size])
+            )[1]
+            for size in (chunk, threads)
+        )
+    assert exact.config["reduction_loops"] == [chunk]
+    assert padded.config["reduction_loops"] == [threads]
+    source = bound.to_code(exact)
+    assert f"block=({threads}, 1, 1)" in source
+    assert f"_REDUCTION_BLOCK_1 = {threads}" in source
+    tree = ast.parse(source)
+    masks = [
+        ast.unparse(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "mask_1"
+    ]
+    # The reduce sweep and the consume sweep.
+    assert masks == ([] if mask is None else [mask, mask]), source
+    assert ast.unparse(_DropThreadBarriers().visit(tree)) == ast.unparse(
+        _DropThreadBarriers().visit(ast.parse(bound.to_code(padded)))
+    )
+
+
 @pytest.mark.parametrize("width", [9, 129, 4097, 7168])
 def test_padded_full_chunk_is_reachable_from_persistent_search_neighbor(
     width: int,
@@ -385,7 +444,8 @@ def test_padded_chunk_does_not_bypass_live_backend_caps(
         config.config["reduction_loops"] = [requested]
         generation = ConfigGeneration(new)
         flat, effective = generation.strict_config_pair(config)
-        assert effective.config["reduction_loops"] == [threshold]
+        expected = threshold if requested is None else max_loop
+        assert effective.config["reduction_loops"] == [expected]
         assert generation.strict_unflatten(deepcopy(flat)) == effective
 
 

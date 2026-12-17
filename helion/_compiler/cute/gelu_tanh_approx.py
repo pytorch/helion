@@ -55,11 +55,60 @@ def _render(state: CodegenState, template: str, prefix: str) -> ast.AST:
     return result
 
 
+def gelu_tanh_cute_template() -> str:
+    """The tanh-approx GELU template, approximate tanh under ``fast_math``."""
+    return epilogue_unary_step_template(
+        fastmath=CompileEnvironment.current().settings.fast_math
+    )
+
+
 @_decorators.codegen(_gelu_tanh_approx, "cute")
 def _(state: CodegenState) -> ast.AST:
-    return _render(state, epilogue_unary_step_template(), "gelu_tanh_approx_in")
+    return _render(state, gelu_tanh_cute_template(), "gelu_tanh_approx_in")
+
+
+# Unary math steps whose DSL form takes ``fastmath=True``: the pointwise
+# lowering (``HelionCuteDSLOpOverrides._unary_math``) passes it under the
+# ``fast_math`` setting, and the fused epilogue forms of the same ops follow
+# it so a kernel's fused and unfused forms compute the same thing, except
+# ``erf``: fused epilogue/prologue/side-K ``erf`` lowers through
+# ``_cute_erf_exact_f32x2(..., fastmath=True)`` (a 1-MUFU ``tanh.approx.f32``
+# minimax), whereas pointwise ``erf`` keeps ``cute.math.erf(x, fastmath=True)``.
+FAST_MATH_UNARY_OPS = frozenset(
+    {
+        "tanh",
+        "exp",
+        "log",
+        "log1p",
+        "sqrt",
+        "rsqrt",
+        "erf",
+        "gelu_erf",
+        "gelu_tanh_approx",
+    }
+)
+_FAST_MATH_SUFFIX = "({inner}, fastmath=True)"
+
+
+def fast_math_unary_template(template: str) -> str:
+    """``template`` with the DSL's ``fastmath=True`` flag on its single call.
+
+    The accepted templates end in ``({inner})`` (``cute.math.erf({inner})``,
+    ``_cute_gelu_erf_exact_f32x2({inner})``); anything else is returned as is.
+    """
+    if template.endswith("({inner})"):
+        return template[: -len("({inner})")] + _FAST_MATH_SUFFIX
+    return template
+
+
+def gelu_erf_cute_template() -> str:
+    """The exact-GELU template, clamped ``tanh.approx.f32`` minimax under ``fast_math``."""
+    template = gelu_erf_epilogue_unary_step_template()
+    if CompileEnvironment.current().settings.fast_math:
+        return fast_math_unary_template(template)
+    return template
 
 
 @_decorators.codegen(_gelu_erf, "cute")
 def _(state: CodegenState) -> ast.AST:
-    return _render(state, gelu_erf_epilogue_unary_step_template(), "gelu_erf_in")
+    return _render(state, gelu_erf_cute_template(), "gelu_erf_in")

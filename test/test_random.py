@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import unittest
 
 import pytest
@@ -15,13 +14,11 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfMTIA
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
-from helion._testing import skipIfTileIR
-from helion._testing import skipIfXPU
 import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
@@ -36,7 +33,10 @@ except ModuleNotFoundError:
 
 
 def _assert_uses_philox(testcase: TestCase, code: str) -> None:
-    if os.environ.get("HELION_INTERPRET") == "1":
+    if in_ref_eager_mode():
+        return
+    if "tl.randint4x(" in code:
+        # Triton's own Philox4x32-10 (``TritonBackend.lowers_philox_words``).
         return
     testcase.assertTrue(
         ("3528531795" in code and "3449720151" in code)
@@ -298,7 +298,6 @@ def _hl_randint_outer_loop_expected(
 
 
 @onlyBackends(["triton", "pallas", "cute"])
-@skipIfXPU("hl.rand/hl.randint tests crash XPU workers")
 class TestRandom(RefEagerTestBase, TestCase):
     def test_hl_rand_randint_1d(self):
         """Test hl.rand and hl.randint with 1D output using a single kernel."""
@@ -504,7 +503,6 @@ class TestRandom(RefEagerTestBase, TestCase):
     # The TileIR B200 job loses its xdist worker in this test with no
     # traceback, as in test_hl_rand_rolled_reductions below; the same test
     # takes ~5s on Triton.
-    @skipIfTileIR("TileIR job loses its xdist worker on rand with a specialized dim")
     def test_hl_rand_non_tiled_dimensions(self):
         @helion.kernel(static_shapes=False)
         def rand_kernel_partial_tile(x: torch.Tensor, seed: int) -> torch.Tensor:
@@ -573,8 +571,6 @@ class TestRandom(RefEagerTestBase, TestCase):
     # with no traceback, the signature of pytest-timeout's thread method killing
     # a test past 60s; the two cold TileIR compiles here are the likely cause.
     @pytest.mark.timeout(300)
-    @skipIfRocm("ROCm Triton worker crashes on rand with rolled reductions")
-    @skipIfTileIR("TileIR job loses its xdist worker on rand with rolled reductions")
     def test_hl_rand_rolled_reductions(self):
         @helion.kernel(static_shapes=False)
         def rand_kernel_with_reduction(x: torch.Tensor, seed: int) -> torch.Tensor:
@@ -663,8 +659,11 @@ class TestRandom(RefEagerTestBase, TestCase):
 
         ref_offsets_a = torch.arange(x.numel(), device=DEVICE, dtype=torch.int64) * 3
         ref_offsets_b = ref_offsets_a + 1
-        expected_a = _triton_rand_reference(seed, ref_offsets_a).reshape_as(x)
-        expected_b = _triton_rand_reference(seed, ref_offsets_b).reshape_as(x)
+        rand_reference = (
+            philox_rand_ref if x.device.type == "cpu" else _triton_rand_reference
+        )
+        expected_a = rand_reference(seed, ref_offsets_a).reshape_as(x)
+        expected_b = rand_reference(seed, ref_offsets_b).reshape_as(x)
         _assert_bitwise_equal_float(self, a, expected_a)
         _assert_bitwise_equal_float(self, b, expected_b)
         _assert_uses_philox(self, code)
@@ -699,7 +698,10 @@ class TestRandom(RefEagerTestBase, TestCase):
         out = compiled(x, seed)
 
         ref_offsets = torch.arange(x.numel(), device=DEVICE, dtype=torch.int64)
-        r0, r1, r2, _ = _triton_rand4x_reference(seed, ref_offsets)
+        rand4x_reference = (
+            philox_rand4x_ref if x.device.type == "cpu" else _triton_rand4x_reference
+        )
+        r0, r1, r2, _ = rand4x_reference(seed, ref_offsets)
         expected_0 = ((r0 > 0.1).to(x.dtype) * x).reshape(x.shape)
         expected_1 = ((r1 > 0.2).to(x.dtype) * x).reshape(x.shape)
         expected_2 = ((r2 > 0.3).to(x.dtype) * x).reshape(x.shape)
@@ -762,6 +764,37 @@ class TestRandom(RefEagerTestBase, TestCase):
         torch.testing.assert_close(
             out_i2, out_i, msg="Same seed should produce identical outputs"
         )
+
+    @onlyBackends(["triton", "cute"])
+    def test_sort_of_rand_samples(self):
+        """``torch.sort`` of ``hl.rand`` samples, values that no load produced:
+        a random permutation per column, with the sorted dim leading and the
+        tile last, is eager's stable order of the samples the kernel drew."""
+
+        @helion.kernel(static_shapes=True)
+        def random_order(
+            x: torch.Tensor, seed: int
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            samples = torch.zeros_like(x)
+            order = torch.zeros(x.shape, dtype=torch.int16, device=x.device)
+            count, columns = x.shape
+            for tile in hl.tile(columns):
+                sample = hl.rand([count, tile], seed=seed)
+                _, index = torch.sort(sample.permute(1, 0), dim=-1)
+                samples[:, tile] = sample
+                order[:, tile] = index.permute(1, 0).to(order.dtype)
+            return samples, order
+
+        x = torch.ones(8, 37, device=DEVICE)
+        code, (samples, order) = code_and_output(
+            random_order, (x, 1337), block_sizes=[4]
+        )
+        _assert_uses_philox(self, code)
+        self.assertTrue(torch.all(samples >= 0.0))
+        self.assertTrue(torch.all(samples < 1.0))
+        self.assertGreater(samples.unique().numel(), samples.numel() // 2)
+        expected = torch.sort(samples.permute(1, 0), dim=-1, stable=True).indices
+        self.assertTrue(torch.equal(order.to(torch.int64), expected.permute(1, 0)))
 
 
 @onlyBackends(["triton", "cute"])
@@ -1010,6 +1043,41 @@ class TestRandomPhiloxParity(TestCase):
         # Ref eager mode should match the compiled kernel bit-for-bit
         ref_out = rand4x_kernel_ref(x, seed)
         _assert_bitwise_equal_float(self, out, ref_out)
+
+    def test_hl_rand_rand4x_wide_offsets_and_seeds_match_reference(self):
+        """Offsets and seeds whose high 32 bits are set (the counter's and the
+        key's second words) give the bits of the int64 reference."""
+
+        @helion.kernel(
+            static_shapes=False, autotune_effort="none", cute_rng_stream="word0"
+        )
+        def rand_from_offsets(offsets: torch.Tensor, seed: int) -> torch.Tensor:
+            (n,) = offsets.shape
+            out = torch.empty((5, n), device=offsets.device, dtype=torch.float32)
+            for tile in hl.tile(n):
+                o = offsets[tile]
+                out[0, tile] = hl.rand([], seed=seed, offsets=o)
+                r0, r1, r2, r3 = hl.rand4x(seed, o)
+                out[1, tile] = r0
+                out[2, tile] = r1
+                out[3, tile] = r2
+                out[4, tile] = r3
+            return out
+
+        edges = [0, 1, 2**31 - 1, 2**31, 2**32 - 1, 2**32, 2**32 + 1, 3 << 40]
+        edges += [2**62 + 12345, 2**63 - 1, -1, -(2**31), -(2**32) - 7, -(2**63)]
+        generator = torch.Generator().manual_seed(0)
+        wide = torch.randint(-(2**63), 2**63 - 1, (50,), generator=generator)
+        offsets = torch.cat([torch.tensor(edges, dtype=torch.int64), wide]).to(DEVICE)
+        bound = rand_from_offsets.bind((offsets, 1337))
+        compiled = bound.compile_config(Config(block_sizes=[32]))
+        for seed in (1337, -(2**40) - 3):
+            out = compiled(offsets, seed)
+            _assert_bitwise_equal_float(self, out[0], philox_rand_ref(seed, offsets))
+            for actual, expected in zip(
+                out[1:], philox_rand4x_ref(seed, offsets), strict=True
+            ):
+                _assert_bitwise_equal_float(self, actual, expected)
 
     def test_hl_rand4x_ref_matches_triton(self):
         seed = 54321

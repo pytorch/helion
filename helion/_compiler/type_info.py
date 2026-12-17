@@ -1,31 +1,60 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import contextlib
+import copy
 import dataclasses
 import functools
+from inspect import getattr_static
+from itertools import starmap
+import math
 import re
 import types
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import NoReturn
 from typing import TypeVar
 from typing import cast
 from unittest.mock import patch
 
 import sympy
 import torch
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental import proxy_tensor
+from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
+from torch.fx.experimental.symbolic_shapes import free_symbols
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
+from torch.utils._sympy.functions import FloatTrueDiv
 from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import IntTrueDiv
+from torch.utils._sympy.functions import ToFloat
+
+try:
+    from torch._higher_order_ops.effects import _get_effect
+except ImportError:  # older torch has no effect query: torch.ops calls stay opaque
+    _get_effect = None
 
 from .. import exc
+from .._utils import cdiv
+from .._utils import next_power_of_2
+from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
+from ..autotuner.config_fragment import _FRAGMENT_CHANGED_MESSAGE
 from ..autotuner.config_fragment import ConfigSpecFragment
+from ..autotuner.config_fragment import _plain_builtin_fragment_key
+from ..autotuner.config_fragment import _same_scalar
 from ..autotuner.config_spec import BlockSizeSpec
 from ..autotuner.config_spec import NumThreadsSpec
 from ..language._decorators import _TENSOR_METHOD_REPLACEMENTS
+from ..language._decorators import bind_compiler_api_call
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
+from ..language.constexpr import ConstExpr
 from ..language.stack_tensor import StackTensor
 from ..language.tile_proxy import Tile
 from ..language.tile_proxy import _CheckForIndexCalls
@@ -36,16 +65,30 @@ from .compile_environment import ConfigValueExpression
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import LoopSpecBlockSizeSource
 from .compile_environment import RuntimeInputSpecialization
+from .compile_environment import _ContainerIdentity
 from .compile_environment import _symint_expr
+from .compile_environment import _symint_free_symbols
+from .compile_environment import compute_symbolic_min_max
 from .compile_environment import warning
+from .container_identity import record_opaque_container_result
+from .device_assertion import device_assertion_context
 from .device_function import contains_only_block_size_symbols
+from .fragment_call import guard_fragment_call_input
 from .host_function import HostFunction
+from .host_function import NoCurrentFunction
 from .host_function import SymbolOrigin
+from .symbolic_method_checks import checked_first
+from .tensor_utils import host_dispatch_mode
+from .tensor_utils import host_modes_trusted
 from .utils import compute_slice_size
+from .utils import host_subscript_geometry
+from .utils import is_basic_host_subscript
+from .utils import refuse_bool_index_entry
 from .variable_origin import AttributeOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
+from .variable_origin import ScalarArithmeticOrigin
 from .variable_origin import TensorSizeOrigin
 from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileBeginOrigin
@@ -53,11 +96,13 @@ from .variable_origin import TileEndOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
     from typing_extensions import Self
 
     from torch._ops import OpOverload
+    from torch._ops import OpOverloadPacket
 
     _T = TypeVar("_T")
 
@@ -67,6 +112,758 @@ regexp_allowed_host_ops: re.Pattern[str] = re.compile(
     r"like|new|broadcast|promote|view|reshape|expand|permute|strided|"
     r"transpose|contiguous|unsqueeze|squeeze|zero|rand|full|fill"
 )
+
+
+def _is_known_host_value(value: object) -> bool:
+    """Whether Python protocols can only reach builtin or compiler proxy code.
+
+    Do not flatten arbitrary pytrees or inspect user attributes here: those
+    operations can themselves call Python that changes tensor storage.
+    """
+    active: set[int] = set()
+
+    def known(item: object) -> bool:
+        kind = type(item)
+        if CompileEnvironment.has_current():
+            original = CompileEnvironment.current().container_identity(item)
+            if type(original) is not kind and not any(
+                type(original) is container
+                for container in (tuple, list, dict, set, frozenset, torch.Size, slice)
+            ):
+                # Declared-field records are represented by plain dictionaries
+                # during tracing. Their runtime protocols are not dict's.
+                return False
+        if (
+            any(
+                kind is safe
+                for safe in (
+                    type(None),
+                    bool,
+                    int,
+                    float,
+                    complex,
+                    str,
+                    bytes,
+                    range,
+                    torch.SymInt,
+                    torch.SymFloat,
+                    torch.SymBool,
+                    torch.dtype,
+                    torch.device,
+                    torch.layout,
+                    torch.memory_format,
+                    FakeTensor,
+                )
+            )
+            or item is Ellipsis
+        ):
+            return True
+        if not any(
+            kind is container
+            for container in (tuple, list, dict, set, frozenset, torch.Size, slice)
+        ):
+            return False
+        identity = id(item)
+        if identity in active:
+            return False
+        active.add(identity)
+        try:
+            if kind is dict:
+                return all(
+                    known(key) and known(value)
+                    for key, value in cast("dict[object, object]", item).items()
+                )
+            if kind is slice:
+                item = cast("slice", item)
+                return all(known(part) for part in (item.start, item.stop, item.step))
+            return all(known(part) for part in cast("Iterable[object]", item))
+        finally:
+            active.remove(identity)
+
+    return known(value)
+
+
+# Capture Python-library identities before user code can replace module attrs.
+_NATIVE_TENSOR_CLASS = torch.Tensor
+_NATIVE_OP_OVERLOAD = torch._ops.OpOverload
+_NATIVE_OP_PACKET = torch._ops.OpOverloadPacket
+_RESOLVE_PACKET = torch._C._jit_resolve_packet
+_OPERATOR_HOOKS = (
+    "__new__",
+    "__init__",
+    "__getattribute__",
+    "__getattr__",
+    "__setattr__",
+    "__call__",
+    "__eq__",
+)
+# ``torch.ops``, its namespaces and packets: an attribute lookup on one
+# resolves the next (an overload's attributes are plain).
+_TORCH_OPS_LOOKUP_TYPES = (torch._ops._Ops, torch._ops._OpNamespace, _NATIVE_OP_PACKET)
+# The values such lookups yield. Their lookups, calls and equality run no user
+# protocol while _registry_unpatched holds.
+_TORCH_OPS_VALUE_TYPES = (*_TORCH_OPS_LOOKUP_TYPES, _NATIVE_OP_OVERLOAD)
+# Each of them with the Python hooks it had at import (None where it has none).
+_NATIVE_OPERATOR_HOOKS = tuple(
+    (kind, tuple(getattr_static(kind, hook, None) for hook in _OPERATOR_HOOKS))
+    for kind in _TORCH_OPS_VALUE_TYPES
+)
+# The pybind11 function record type native operator entries (like every
+# pybind11 builtin) are bound to, and the dispatcher record torch.library
+# operators dispatch through (torch 2.14+).
+_PYBIND_RECORD = type(cast("Any", torch.ops.aten.clone.default._op).__self__)
+_PYOBJ_DISPATCHER = getattr(torch._ops, "_PyObjectDispatcher", None)
+_HEAP_TYPE_FLAG = 1 << 9  # Py_TPFLAGS_HEAPTYPE: every class Python code defines
+_NO_ATTRIBUTE = object()
+_KNOWN_HOST_CONSTRUCTORS = (
+    abs,
+    all,
+    any,
+    bool,
+    complex,
+    dict,
+    divmod,
+    float,
+    frozenset,
+    len,
+    list,
+    min,
+    max,
+    int,
+    pow,
+    range,
+    repr,
+    round,
+    set,
+    sorted,
+    str,
+    sum,
+    tuple,
+    torch.device,
+    torch.finfo,
+    torch.iinfo,
+    ConstExpr,
+    *_BUILTIN_TUNABLE_FRAGMENTS,
+)
+# torch's assertion helpers only raise or record a runtime assert on sizes.
+_KNOWN_HOST_ASSERTIONS = (torch._check, torch._check_is_size)
+_KNOWN_HOST_SPLITS = (torch.split, torch.Tensor.split)
+_KNOWN_HOST_INT_METHODS = (int.bit_length, int.bit_count)
+try:
+    import triton as _host_triton
+except ImportError:
+    _KNOWN_HOST_SIZE_HELPERS = (cdiv, next_power_of_2)
+else:
+    _KNOWN_HOST_SIZE_HELPERS = (
+        cdiv,
+        next_power_of_2,
+        _host_triton.cdiv,
+        _host_triton.next_power_of_2,
+    )
+
+
+def _is_known_host_call(
+    fn: object, args: Sequence[object], kwargs: dict[str, object]
+) -> bool:
+    """Recognize pure Python builtins and native effects the tracker can see."""
+    if (
+        any(fn is builtin for builtin in (len, bool, list, tuple))
+        and len(args) == 1
+        and not kwargs
+    ):
+        value = args[0]
+        containers = (list, tuple, dict, set, frozenset, range, torch.Size)
+        original = (
+            CompileEnvironment.current().container_identity(value)
+            if CompileEnvironment.has_current()
+            else value
+        )
+        if any(type(value) is kind for kind in containers) and any(
+            type(original) is kind for kind in containers
+        ):
+            # Native outer iteration/length/truth cannot invoke the elements'
+            # protocols. A list containing a record is still a native list.
+            return True
+    if not _is_known_host_value((args, kwargs)):
+        return False
+    if any(fn is builtin for builtin in _KNOWN_HOST_CONSTRUCTORS):
+        return True
+    from .. import runtime
+
+    if fn is runtime.get_num_sm or any(
+        fn is helper for helper in (*_KNOWN_HOST_SIZE_HELPERS, *_KNOWN_HOST_ASSERTIONS)
+    ):
+        # Size arithmetic, assertions and the device's SM count reach no tensor.
+        return True
+    if any(fn is split for split in _KNOWN_HOST_SPLITS):
+        return bool(args) and type(args[0]) is FakeTensor
+    if type(fn) is _NATIVE_OP_PACKET or type(fn) is _NATIVE_OP_OVERLOAD:
+        # An operator reaches only its arguments, whose sizes, strides, offsets
+        # and storages the tracker compares before and after the call, as for
+        # a native Tensor method; a registered effect reaches beyond them. The
+        # kernels registered for it (Python ones from torch.library too) are
+        # trusted to honor its schema, as functionalization and torch.compile
+        # trust them.
+        # A module attribute can hold an operator, so the registry hooks are
+        # checked here too, not only on torch.ops lookups.
+        if (
+            _get_effect is None
+            or not _registry_unpatched(fn)
+            or not _dispatches_natively(fn)
+        ):
+            return False
+        # A torch mode's Python runs inside the call and may restride tensors
+        # it does not take (or answer a call no schema matches). Modes change
+        # between calls with the same arguments, so the binding's cache key
+        # records this answer.
+        if CompileEnvironment.has_current():
+            CompileEnvironment.current().torch_mode_sensitive = True
+        if not host_modes_trusted():
+            return False
+        if type(fn) is _NATIVE_OP_OVERLOAD:
+            # The effect key from the schema (torch's C++ object), and the
+            # instance's name must agree with it.
+            overload = cast("OpOverload", fn)
+            schema = overload._schema
+            key = _effect_key(schema.name, schema.overload_name)
+            return overload._name == key and _get_effect(key) is None
+        # A packet's dispatcher entry picks the overload by the same schema
+        # matching; effects are registered by overload name.
+        name = cast("OpOverloadPacket", fn)._qualified_op_name
+        resolved = _RESOLVE_PACKET(name, *args, **kwargs)
+        return _get_effect(_effect_key(name, resolved)) is None
+    if type(fn) is types.MethodType:
+        return fn.__func__ is _KNOWN_HOST_SPLITS[1] and type(fn.__self__) is FakeTensor
+    if type(fn) is types.MethodDescriptorType:
+        if any(fn is method for method in _KNOWN_HOST_INT_METHODS):
+            return bool(args) and type(args[0]) is int
+        return (
+            bool(args)
+            and type(args[0]) is FakeTensor
+            and getattr(torch.Tensor, fn.__name__, None) is fn
+        )
+    if type(fn) is not types.BuiltinFunctionType:
+        return False
+    receiver = fn.__self__
+    if type(receiver) is int:
+        # Both sides are native builtin methods: equality cannot invoke a
+        # user protocol, unlike comparing an arbitrary callable by name.
+        return any(fn == method.__get__(receiver) for method in _KNOWN_HOST_INT_METHODS)
+    if type(receiver) is FakeTensor:
+        return (
+            type(getattr(torch.Tensor, fn.__name__, None)) is types.MethodDescriptorType
+        )
+    if fn.__module__ == "math" and getattr(math, fn.__name__, None) is fn:
+        return True
+    if receiver is not None and receiver is not torch._C:
+        return False
+    return (
+        getattr(torch._C._VariableFunctions, fn.__name__, None) is fn
+        or getattr(torch._C, fn.__name__, None) is fn
+    )
+
+
+def _registry_unpatched(value: object) -> bool:
+    """Whether every ``torch.ops`` class keeps the Python hooks it had at import
+    and ``value`` has no instance ``__getattr__``.
+
+    A lookup on one registry class constructs the next (namespace, packet,
+    overload), so all of them count. This guards the objects host code holds;
+    torch's registry code behind those hooks is trusted like any other torch
+    call.
+    """
+    return "__getattr__" not in vars(value) and all(
+        getattr_static(kind, hook, None) is original
+        for kind, hooks in _NATIVE_OPERATOR_HOOKS
+        for hook, original in zip(_OPERATOR_HOOKS, hooks, strict=True)
+    )
+
+
+def _dispatches_natively(op: OpOverload | OpOverloadPacket) -> bool:
+    """Whether calling a packet or overload enters torch's dispatcher for that
+    operator, by the links torch keeps: a packet's entry is a pybind11 builtin
+    named after the operator, with its namespace's module; an overload's is its
+    own C++ dispatch handle (a pybind11 builtin, kept apart from the entry
+    since torch 2.14; before, nothing links an overload to its entry, so its
+    calls stay opaque), or, for a torch.library operator, the callable of its
+    PyObject dispatcher record, an instance of a static (not heap) torch._C
+    type, which no Python class can be. Swapping in another operator's native
+    entries everywhere torch links them is not detected."""
+    target = op._op
+    if type(op) is _NATIVE_OP_PACKET:
+        namespace, _, name = cast("OpOverloadPacket", op)._qualified_op_name.partition(
+            "::"
+        )
+        return (
+            _is_pybind_builtin(target)
+            and target.__name__ == name
+            and target.__module__ == f"torch._ops.{namespace}"
+        )
+    # Before torch 2.14 nothing links an overload to its entry: opaque there.
+    handle = getattr(op, "_cpp_dispatch_handle", None)
+    if not _is_pybind_builtin(handle):
+        return False
+    if target is handle:
+        return True
+    dispatcher = op._pyobj_dispatcher
+    kind = type(target)
+    return (
+        dispatcher is not None
+        and type(dispatcher) is _PYOBJ_DISPATCHER
+        and target is dispatcher.dispatch
+        and f"{kind.__module__}.{kind.__qualname__}" == "torch._C._PyObjectDispatchFunc"
+        and not kind.__flags__ & _HEAP_TYPE_FLAG
+    )
+
+
+def _effect_key(qualified_name: str, overload_name: str) -> str:
+    """The name torch registers an overload's effect under."""
+    if overload_name in ("", "default"):
+        return qualified_name
+    return f"{qualified_name}.{overload_name}"
+
+
+def _is_pybind_builtin(value: object) -> bool:
+    return (
+        type(value) is types.BuiltinFunctionType
+        and type(cast("Any", value).__self__) is _PYBIND_RECORD
+    )
+
+
+def _is_native_operator_lookup(value: object, attr: str) -> bool:
+    """Whether ``value.attr`` is a stock ``torch.ops`` registry lookup: it
+    resolves (and caches) a registered operator and runs none of its kernels."""
+    # Without a class attribute of that name (descriptors come before the
+    # instance dict), the lookup reads the cached entry or runs the class's
+    # import-time __getattr__.
+    kind = type(value)
+    return (
+        any(kind is native for native in _TORCH_OPS_LOOKUP_TYPES)
+        and _registry_unpatched(value)
+        and getattr_static(kind, attr, _NO_ATTRIBUTE) is _NO_ATTRIBUTE
+    )
+
+
+@contextlib.contextmanager
+def _track_host_storage_effects(inputs: object, origin: Origin) -> Iterator[None]:
+    """Guard existing storage proofs around host protocols and operators."""
+    if CompileEnvironment.has_current() and origin.is_host():
+        with CompileEnvironment.current().track_runtime_layout_mutations(
+            inputs, opaque=not _is_known_host_value(inputs)
+        ):
+            yield
+    else:
+        yield
+
+
+def _is_known_host_format_value(value: TypeInfo) -> bool:
+    """Prove formatting cannot invoke user-defined conversion protocols."""
+    if type(value) is StringType:
+        return True
+    if isinstance(value, (LiteralType, NumericType, TensorType)):
+        return _is_known_host_value(value.proxy())
+    if type(value) not in (SequenceType, DictType, SliceType):
+        # ClassType's proxy is a dictionary of fields, but the runtime object
+        # can have its own __format__, __str__ or __repr__ implementation.
+        return False
+    assert isinstance(value, CollectionType)
+    if not value.contents_exact:
+        return False
+    if value._original_identity is not None and not _is_known_host_value(
+        value._original_identity.value
+    ):
+        return False
+    elements = value.element_types
+    if isinstance(elements, dict):
+        children = elements.values()
+    elif isinstance(elements, slice):
+        children = (elements.start, elements.stop, elements.step)
+    else:
+        children = elements
+    return all(_is_known_host_format_value(child) for child in children)
+
+
+def _has_untraced_host_protocol(value: TypeInfo, *, nested: bool = True) -> bool:
+    """A structural proxy cannot stand in for a record's Python methods."""
+    if not isinstance(value, CollectionType):
+        return False
+    if type(value) not in (SequenceType, DictType, SliceType):
+        return True
+    identity = value._original_identity
+    if (
+        identity is not None
+        and identity.value is not None
+        and not any(
+            type(identity.value) is kind
+            for kind in (list, tuple, dict, slice, torch.Size)
+        )
+    ):
+        return True
+    # An uncertain builtin collection is not a known structural record. Its
+    # existing projection checks decide whether it can be read on the device;
+    # preserve their error contract instead of classifying it as a custom hook.
+    if not nested:
+        return False
+    elements = value.element_types
+    if isinstance(elements, dict):
+        children = elements.values()
+    elif isinstance(elements, slice):
+        children = (elements.start, elements.stop, elements.step)
+    else:
+        children = elements
+    return any(_has_untraced_host_protocol(child) for child in children)
+
+
+def _reject_untraced_host_protocol(operation: str | None = None) -> NoReturn:
+    context = f" ({operation})" if operation is not None else ""
+    raise exc.TypeInferenceError(
+        f"Host operations with custom record or container protocols are unsupported{context} "
+        "because tracing their structural proxies cannot track tensor mutations; "
+        "pass declared fields explicitly"
+    )
+
+
+def _native_record_length(value: TypeInfo, *, truth: bool) -> int | None:
+    """Preserve the native tuple protocols of ordinary namedtuple records."""
+    if type(value) is not ClassType or value._original_identity is None:
+        return None
+    original = value._original_identity.value
+    if (
+        isinstance(original, tuple)
+        and getattr_static(type(original), "__len__", None) is tuple.__len__
+        and (not truth or getattr_static(type(original), "__bool__", None) is None)
+    ):
+        return tuple.__len__(original)
+    return None
+
+
+def _native_record_call(
+    fn: object, args: tuple[TypeInfo, ...], kwargs: dict[str, TypeInfo], origin: Origin
+) -> TypeInfo | None:
+    if not args or kwargs or type(args[0]) is not ClassType:
+        return None
+    value = args[0]
+    if value._original_identity is None:
+        return None
+    original = value._original_identity.value
+    kind = type(original)
+    if fn is type and len(args) == 1:
+        return CallableType(origin, kind)
+    if any(fn is constructor for constructor in (tuple, list)) and len(args) == 1:
+        if (
+            _native_record_length(value, truth=False) is not None
+            and getattr_static(kind, "__iter__", None) is tuple.__iter__
+            and value.contents_exact
+        ):
+            assert isinstance(original, tuple)
+            items = tuple(tuple.__iter__(original))
+            return TypeInfo.from_example(items if fn is tuple else list(items), origin)
+        return None
+    # Ordinary attribute lookup is needed even for isinstance: Python can
+    # consult an object's custom __class__ when the concrete type differs.
+    if (
+        getattr_static(kind, "__getattribute__", None) is not object.__getattribute__
+        or getattr_static(kind, "__getattr__", None) is not None
+        or getattr_static(kind, "__class__", None) is not object.__dict__["__class__"]
+    ):
+        return None
+    if fn is isinstance and len(args) == 2 and isinstance(args[1], LiteralType):
+        classes = args[1].value
+        if type(classes) is type:
+            return LiteralType(origin, isinstance(original, classes))
+    if (
+        fn is hasattr
+        and len(args) == 2
+        and isinstance(args[1], LiteralType)
+        and type(args[1].value) is str
+        and args[1].value in value.element_types
+    ):
+        descriptor = getattr_static(kind, args[1].value, None)
+        missing_descriptor = object()
+        if (
+            descriptor is None
+            or type(descriptor) is types.MemberDescriptorType
+            or getattr_static(type(descriptor), "__get__", missing_descriptor)
+            is missing_descriptor
+        ):
+            # Declared fields were already read to construct this structural
+            # proxy. Arbitrary missing attributes have no such dispatch guard.
+            # Ordinary class defaults are values, not attribute lookup hooks.
+            return LiteralType(origin, True)
+    return None
+
+
+def _guard_host_membership_protocol(left: TypeInfo, right: TypeInfo) -> None:
+    """Membership may invoke container hooks or equality on its elements."""
+    native_tuple_length = None
+    if _has_untraced_host_protocol(right, nested=False):
+        native_tuple_length = _native_record_length(right, truth=False)
+        if native_tuple_length is None:
+            _reject_untraced_host_protocol()
+        assert isinstance(right, ClassType) and right._original_identity is not None
+        original = right._original_identity.value
+        assert isinstance(original, tuple)
+        if (
+            getattr_static(type(original), "__contains__", None)
+            is not tuple.__contains__
+            or not right.contents_exact
+            or not all(_is_known_host_value(item) for item in tuple.__iter__(original))
+        ):
+            _reject_untraced_host_protocol()
+    # Empty native sequences do not compare the query. Dictionary membership
+    # still hashes it, even when empty; dictionary values are never compared.
+    if native_tuple_length == 0 or (
+        type(right) is SequenceType and right.contents_exact and not right.element_types
+    ):
+        return
+    if _has_untraced_host_protocol(left) or (
+        isinstance(right, SequenceType) and _has_untraced_host_protocol(right)
+    ):
+        _reject_untraced_host_protocol()
+
+
+def _register_host_operator_allocation(inputs: object, result: object) -> None:
+    """Native operators require exact arguments, without user flatten hooks."""
+    if not _is_known_host_value(inputs):
+        return
+    tensors: list[FakeTensor] = []
+
+    def collect(value: object) -> None:
+        if type(value) is FakeTensor:
+            tensors.append(value)
+        elif type(value) is dict:
+            for key, item in value.items():
+                collect(key)
+                collect(item)
+        elif type(value) in (tuple, list, set, frozenset, torch.Size):
+            for item in cast("Iterable[object]", value):
+                collect(item)
+        elif type(value) is slice:
+            collect((value.start, value.stop, value.step))
+
+    collect(inputs)
+    CompileEnvironment.current().register_host_tensor_allocation(tensors, result)
+
+
+@functools.cache
+def _native_schema_allocates(name: str) -> bool:
+    # Exclude conditional-copy/view schemas even when their traced result copied.
+    schemas = [
+        schema
+        for schema in torch._C._jit_get_schemas_for_operator(f"aten::{name}")
+        if not any(argument.is_out for argument in schema.arguments)
+    ]
+    return bool(schemas) and all(
+        result.alias_info is None for schema in schemas for result in schema.returns
+    )
+
+
+def _held_symbols(
+    value: object,
+    holders: tuple[type, ...] = (torch.Tensor, *proxy_tensor.py_sym_types),
+) -> set[sympy.Symbol]:
+    """The symbols of the tensors and the symbolic numbers that ``value``
+    holds (of the ``holders`` among them): itself, in a container that
+    ``tree_leaves`` opens (a ``torch.Size`` is one) or in a dataclass, which
+    it leaves closed and which a value of a kernel can be."""
+    held: set[sympy.Symbol] = set()
+    for leaf in tree_leaves(value):
+        if isinstance(leaf, holders):
+            held |= free_symbols(leaf)
+        elif dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+            fields = dataclasses.fields(leaf)
+            held |= _held_symbols(
+                [getattr(leaf, field.name) for field in fields], holders
+            )
+    return held
+
+
+class _TensorsReadAsNumbers(TorchDispatchMode):
+    """Notes the tensors that PyTorch reads as numbers (``Tensor.item()``)
+    while a call runs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tensors: list[torch.Tensor] = []
+
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> object:
+        if func is torch.ops.aten._local_scalar_dense.default:
+            self.tensors.append(args[0])
+        return func(*args, **(kwargs or {}))
+
+
+def _host_tensors(
+    args: Sequence[TypeInfo], kwargs: dict[str, TypeInfo]
+) -> list[torch.Tensor]:
+    """The host tensors among a call's operands."""
+    found: list[torch.Tensor] = []
+
+    def note(operand: TypeInfo) -> None:
+        if isinstance(operand, TensorType) and operand.origin.is_host():
+            found.append(operand.fake_value)
+
+    for operand in (*args, *kwargs.values()):
+        operand.tree_map(note)
+    return found
+
+
+def _called_on_proxies(
+    fn: Callable[..., object],
+    proxy_args: Sequence[object],
+    proxy_kwargs: dict[str, object],
+    origin: Origin,
+    name: Callable[[], str],
+    host_tensors: Sequence[torch.Tensor] = (),
+) -> object:
+    """The result of ``fn`` on the proxies of a call's operands; ``name``
+    gives the call's name for a refusal, and ``host_tensors`` are the host
+    tensors among the operands of a device call.
+
+    PyTorch reads a tensor that is passed where an operation takes a number
+    with ``Tensor.item()``: the value of ``torch.full_like(x, y[0])``.  On a
+    fake tensor that read makes a fresh unbacked symbol, which the operation
+    consumes and no result holds.  PyTorch keeps it pending for the next
+    traced graph to bind, and the first device loop that is traced
+    afterwards fails for it (``PendingUnbackedSymbolNotFound``), whichever
+    statement the read is in.  So the symbol is dropped here.  A host
+    statement runs as it is written.  Device code has no such read, as it
+    has no ``Tensor.item()``, and the call is refused at its statement.
+
+    PyTorch also keeps the symbol on the tensor that it read
+    (``FakeTensor.item_memo``), and hands it to the next call that reads
+    the same tensor, which then makes no fresh symbol.  The fake mode's
+    epoch ends every such memo, as PyTorch ends them where it discards the
+    symbols of a trace, so a later read by a host statement is a fresh one.
+
+    A device call is not judged by its symbols alone.  A host tensor that
+    it reads as a number is refused whatever PyTorch kept or knows of that
+    tensor: the memo of an earlier read, or the value of a tensor that it
+    made from a number (``torch.tensor(2.5)``), which it reads without a
+    symbol.  The read itself is seen (``_TensorsReadAsNumbers``).
+
+    A fresh symbol that the result holds (``_held_symbols``) is a value
+    that depends on a tensor's data: the size of ``torch.nonzero(y)`` or of
+    ``torch.arange(y[2])``, or a number read otherwise than by
+    ``Tensor.item()`` (``y[0].tolist()``).  No later graph binds it either,
+    wherever its statement stands: the first node that is traced holds no
+    symbol.  A host statement is refused by name (by the size of a tensor
+    that it returns, where that holds the symbol), and so is a device call
+    that returns such a number.  A device call that returns such a tensor
+    is left to the refusal of its allocation
+    (``ShapeSpecializingAllocation``).
+
+    Left as it was: a device call that reads a tensor of its own statement
+    whose value PyTorch knows
+    (``torch.full_like(x[tile], torch.tensor(2.5))``)."""
+    env = CompileEnvironment.current()
+    pending = env.shape_env.pending_fresh_unbacked_symbols
+    before = len(pending)
+    reads = _TensorsReadAsNumbers() if host_tensors else None
+    with reads or contextlib.nullcontext():
+        result = _CheckForIndexCalls.retry_call(fn, proxy_args, proxy_kwargs)
+    read = set(pending[before:])
+    held = read & _held_symbols(result) if read else set()
+    if held and origin.is_host():
+        tensors = [t for t in tree_leaves(result) if isinstance(t, torch.Tensor)]
+        if read & _held_symbols([tensor.size() for tensor in tensors]):
+            raise exc.DataDependentOutputShapeNotSupported(op_desc=f"{name()}()")
+        raise exc.TypeInferenceError(
+            f"{name()}() returns a value that depends on a tensor's data, which "
+            "is not supported (Tensor.item() reads a tensor's element as a "
+            "number)"
+        )
+    if held and not read & _held_symbols(result, (torch.Tensor,)):
+        raise exc.NotAllowedOnDevice(f"{name()}()")
+    dropped = bool(read) and not held
+    if dropped:
+        del pending[before:]
+        env.fake_mode.epoch += 1
+    if origin.is_device() and (
+        dropped
+        or (
+            reads is not None
+            and any(tensor is host for tensor in reads.tensors for host in host_tensors)
+        )
+    ):
+        raise exc.NotAllowedOnDevice(
+            f"{name()}() with a tensor where it takes a number (PyTorch reads "
+            "the tensor with Tensor.item(); hl.full fills with a tensor's "
+            "element)"
+        )
+    return result
+
+
+def _register_native_host_allocation(
+    fn: object, args: list[object], kwargs: dict[str, object], result: object
+) -> None:
+    receiver = None
+    if type(fn) is types.MethodDescriptorType:
+        if getattr(torch.Tensor, fn.__name__, None) is not fn:
+            return
+        # Unbound Tensor methods receive their receiver as the first argument.
+        receiver = args[0] if args else None
+    elif type(fn) is types.BuiltinFunctionType:
+        owner = fn.__self__
+        if type(owner) is FakeTensor:
+            descriptor = getattr(torch.Tensor, fn.__name__, None)
+            if type(descriptor) is not types.MethodDescriptorType:
+                return
+            receiver = owner
+        elif getattr(torch._C._VariableFunctions, fn.__name__, None) is not fn:
+            return
+    else:
+        return
+    if receiver is not None and type(receiver) is not FakeTensor:
+        return
+    if not _native_schema_allocates(fn.__name__):
+        # These native casts can alias for an unchanged dtype. A changed dtype
+        # necessarily allocates; it supplies no exact-layout or zero-fill fact.
+        if not (
+            type(receiver) is FakeTensor
+            and type(result) is FakeTensor
+            and receiver.dtype != result.dtype
+            and fn.__name__
+            in {
+                "float",
+                "double",
+                "half",
+                "bfloat16",
+                "bool",
+                "byte",
+                "char",
+                "short",
+                "int",
+                "long",
+                "cfloat",
+                "cdouble",
+                "to",
+                "type_as",
+            }
+        ):
+            return
+    _register_host_operator_allocation((receiver, args, kwargs), result)
+
+
+def _is_symbolic_numeric(value: object) -> bool:
+    return isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)) and bool(
+        value._sympy_().free_symbols
+    )
+
+
+def _is_discarded_host_result(origin: Origin) -> bool:
+    nodes = ExtendedAST.current()
+    return (
+        origin.is_host()
+        and len(nodes) > 1
+        and isinstance(nodes[-2], ast.Expr)
+        and nodes[-2].value is nodes[-1]
+    )
 
 
 def tile_spanned_by_slice(lower: object, upper: object) -> torch.SymInt | None:
@@ -102,8 +899,6 @@ class TypeInfo:
 
     @classmethod
     def from_example(cls, value: object, origin: Origin) -> TypeInfo:
-        from ..language.constexpr import ConstExpr
-
         if isinstance(value, ConstExpr):
             # hl.constexpr(...) used inside a kernel body marks its argument as a
             # compile-time constant.  It is transparent to control flow and
@@ -140,12 +935,17 @@ class TypeInfo:
             return CallableType(origin, value)
         if type(value) is list:
             # TODO(jansel): track specializations
-            return SequenceType(origin, cls._unpack_example(enumerate(value), origin))
+            return SequenceType(
+                origin,
+                cls._unpack_example(enumerate(value), origin),
+                original_value=value,
+            )
         if type(value) is tuple:
             # TODO(jansel): track specializations
             return SequenceType(
                 origin,
                 tuple(cls._unpack_example(enumerate(value), origin)),
+                original_value=value,
             )
         if type(value) is torch.Size:
             return cls.from_example(tuple(value), origin)
@@ -161,6 +961,7 @@ class TypeInfo:
                 dict(
                     zip(value.keys(), cls._unpack_example(items, origin), strict=False)
                 ),
+                original_value=value,
             )
         if isinstance(value, tuple) and hasattr(type(value), "__match_args__"):
             # namedtuple or torch.return_types structseq (e.g., sort, topk)
@@ -177,15 +978,17 @@ class TypeInfo:
                         cls._unpack_example(
                             [(name, getattr(value, name)) for name in field_names],
                             origin,
+                            attributes=True,
                         ),
                         strict=False,
                     )
                 ),
+                original_value=value,
             )
         if isinstance(value, ConfigSpecFragment):
             return ConfigFragmentType(origin, value)
         if dataclasses.is_dataclass(value):
-            keys = value.__dataclass_fields__.keys()
+            keys = [field.name for field in dataclasses.fields(value)]
             return ClassType(
                 origin,
                 dict(
@@ -194,10 +997,12 @@ class TypeInfo:
                         cls._unpack_example(
                             tuple((k, getattr(value, k)) for k in keys),
                             origin,
+                            attributes=True,
                         ),
                         strict=False,
                     )
                 ),
+                original_value=value,
             )
         if isinstance(value, zip):
             # Handle zip objects by converting to tuple of tuples
@@ -234,11 +1039,18 @@ class TypeInfo:
     def _unpack_example(
         values: Sequence[tuple[int | str, object]] | enumerate[object],
         origin: Origin,
+        *,
+        attributes: bool = False,
     ) -> list[TypeInfo]:
-        return [
-            TypeInfo.from_example(value, GetItemOrigin(origin, key))
-            for key, value in values
-        ]
+        result = []
+        for key, value in values:
+            if attributes:
+                assert isinstance(key, str)
+                item_origin = AttributeOrigin(origin, key)
+            else:
+                item_origin = GetItemOrigin(origin, key)
+            result.append(TypeInfo.from_example(value, item_origin))
+        return result
 
     def __str__(self) -> str:
         return type(self).__name__
@@ -288,6 +1100,19 @@ class TypeInfo:
         except NotImplementedError:
             pass
         else:
+            if not values:
+                # The body of a loop is typed with the type of an element.
+                # A sequence whose contents only the run knows may have
+                # some, of a type that is not known here.
+                known = not isinstance(self, CollectionType) or self.contents_exact
+                reason = (
+                    "it has no elements"
+                    if known
+                    else "the type of its elements is not known"
+                )
+                raise exc.TypeInferenceError(
+                    f"Iteration over {self!s} is not supported: {reason}"
+                )
             return functools.reduce(lambda x, y: x.merge(y), values)
         raise exc.TypeInferenceError(f"Iteration over {self!s} is not supported")
 
@@ -363,6 +1188,14 @@ class TensorType(TypeInfo):
 
     def __init__(self, origin: Origin, fake_value: torch.Tensor) -> None:
         super().__init__(origin)
+        if origin.is_host() and CompileEnvironment.has_current():
+            env = CompileEnvironment.current()
+            # The host code holds the tensor it was given and, in its place
+            # from here on, the one of the runtime layout.
+            env.register_host_tensor(fake_value)
+            if env.tensor_has_runtime_layout(fake_value):
+                fake_value = env.runtime_layout_tensor(fake_value)
+                env.register_host_tensor(fake_value)
         self.fake_value = fake_value
         if origin.is_device():
             CompileEnvironment.current().add_kernel_tensor_size(
@@ -394,7 +1227,14 @@ class TensorType(TypeInfo):
                 )
             return SymBoolType.new_unbacked(origin)
         try:
-            return TypeInfo.from_example(_eval_unary(op, self.fake_value), origin)
+            with _track_host_storage_effects(self.fake_value, origin):
+                result = _eval_unary(op, self.fake_value)
+            if origin.is_host():
+                CompileEnvironment.current().propagate_runtime_tensor_layout(
+                    self.fake_value, result
+                )
+                _register_host_operator_allocation(self.fake_value, result)
+            return TypeInfo.from_example(result, origin)
         except exc.Base:
             raise
         except Exception as e:
@@ -414,9 +1254,16 @@ class TensorType(TypeInfo):
         inputs_consumed = 0
         output_sizes: list[int | torch.SymInt] = []
         env = CompileEnvironment.current()
-        tensor_indexers = [k.fake_value for k in keys if isinstance(k, TensorType)]
-        should_broadcast = env.should_broadcast_tensor_indexers(keys)
-        for k in keys:
+        group = env.tensor_indexer_broadcast_group(keys)
+        env.refuse_repeated_first_indexer_beside_a_zero_dim_index(keys)
+        env.refuse_repeated_first_indexer_beside_one_tile_at_two_dims(keys)
+        for position, k in enumerate(keys):
+            # A bool is an int to isinstance and a mask is a tensor, but
+            # neither is an index.
+            if isinstance(k, (LiteralType, SymBoolType)):
+                refuse_bool_index_entry(k.value)
+            elif isinstance(k, TensorType):
+                refuse_bool_index_entry(k.fake_value)
             if isinstance(k, LiteralType):
                 if isinstance(k.value, (int, torch.SymInt)):
                     inputs_consumed += 1
@@ -471,13 +1318,18 @@ class TensorType(TypeInfo):
                     # buffers (e.g. host-allocated accumulators via hl.zeros).
                     # Allocating a reduction-dim block here would introduce a
                     # fresh unbacked symbol that does not unify with the int
-                    # even when the hint matches.
-                    if not env.backend.pad_factory_tensors_to_power_of_2:
+                    # even when the hint matches.  A tunable extent has no
+                    # int to unify with and needs a reduction dim like below.
+                    if (
+                        not env.backend.pad_factory_tensors_to_power_of_2
+                        and not env.is_tunable_extent(output_size)
+                    ):
                         output_sizes.append(env.try_concretize_symint(output_size))
                         continue
                     rdim = CompileEnvironment.current().allocate_reduction_dimension(
                         output_size
                     )
+                    env.record_full_slice_dim(rdim.block_id)
                     output_sizes.append(rdim.var)
                 else:
                     output_sizes.append(1)
@@ -485,17 +1337,17 @@ class TensorType(TypeInfo):
                 inputs_consumed += 1
                 output_sizes.append(env.block_sizes[k.block_id].var)
             elif isinstance(k, TensorType) and k.fake_value.dtype == torch.bool:
+                # A zero-dimensional bool tensor, which the check above
+                # leaves to its reader: a subscript's is a mask too.
                 raise exc.DataDependentOutputShapeNotSupported(
                     op_desc="Boolean mask indexing (tensor[boolean_mask])"
                 )
             elif isinstance(k, TensorType):
                 inputs_consumed += 1
-                if not should_broadcast:
+                if group is None:
                     output_sizes.extend(env.tensor_indexer_dims(k.fake_value))
-                elif k.fake_value is tensor_indexers[0]:
-                    output_sizes.extend(
-                        env.tensor_indexer_broadcast_shape(tensor_indexers)
-                    )
+                elif position == group[0]:
+                    output_sizes.extend(env.tensor_indexer_broadcast_shape(group[1]))
             elif k.contains_type(TileIndexType):
                 # Unwrap single-element containers so hl.tile([m]) works
                 # with multi-dim indexing (e.g. x[tile, :]).
@@ -550,21 +1402,136 @@ class TensorType(TypeInfo):
                 raise exc.RequiresTensorInAssignment(value)
         return self
 
-    def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
+    def propagate_getitem(
+        self, key: TypeInfo, origin: Origin, *, sample_integer_row: bool = False
+    ) -> TypeInfo:
         if origin.is_host():
             try:
                 # Suppress shape guards to prevent symbolic variables from
                 # being specialized to concrete values during type inference.
-                with CompileEnvironment.current().shape_env.suppress_guards():
-                    # pyrefly: ignore [bad-index]
-                    return TypeInfo.from_example(self.fake_value[key.proxy()], origin)
+                env = CompileEnvironment.current()
+                with env.shape_env.suppress_guards():
+                    index = key.proxy()
+                    with _track_host_storage_effects((self.fake_value, index), origin):
+                        if (
+                            isinstance(index, (tuple, list))
+                            and sum(item is Ellipsis for item in index) > 1
+                        ):
+                            raise exc.TypeInferenceError(
+                                "Host tensor indexing supports at most one ellipsis"
+                            )
+
+                        def example_index(item: object) -> object:
+                            if sample_integer_row and isinstance(item, torch.SymInt):
+                                # A proven native integer selects one row. Zero
+                                # is in bounds on any nonempty leading axis;
+                                # the actual offset is derived from index below.
+                                return 0
+                            if isinstance(item, slice) and isinstance(
+                                item.step, torch.SymInt
+                            ):
+                                # aten.slice takes a concrete step. Passing the
+                                # original SymInt would specialize it through
+                                # __index__; only its example execution needs a hint.
+                                return slice(
+                                    item.start, item.stop, env.size_hint(item.step)
+                                )
+                            return item
+
+                        example = index
+                        if is_basic_host_subscript(index):
+                            example = (
+                                tuple(map(example_index, index))
+                                if isinstance(index, tuple)
+                                else example_index(index)
+                            )
+
+                        def unknown() -> exc.TypeInferenceError:
+                            return exc.TypeInferenceError(
+                                f"Subscript not supported on {self!s} with "
+                                f"key={key!s}: its result depends on a value "
+                                "that is not known when the kernel is compiled"
+                            )
+
+                        def refused(error: Exception) -> exc.TypeInferenceError:
+                            return exc.TypeInferenceError(
+                                f"{error} (subscript of {self!s} with key={key!s})"
+                            )
+
+                        pending = env.shape_env.pending_fresh_unbacked_symbols
+                        before = len(pending)
+                        try:
+                            # pyrefly: ignore [bad-index]
+                            result = self.fake_value[example]
+                        except IndexError as e:
+                            # What PyTorch refuses in a subscript is the
+                            # kernel's error, as where type propagation
+                            # writes out an `...` and counts the entries
+                            # itself: too many entries, an index outside
+                            # the tensor, a mask of another shape.
+                            # A number that ``Tensor.item()`` read (``x[v]``)
+                            # is another case: it has no value that PyTorch
+                            # could place in the tensor, which reports the
+                            # index as out of bounds.
+                            numbers = [
+                                entry
+                                for entry in tree_leaves(index)
+                                if isinstance(entry, proxy_tensor.py_sym_types)
+                            ]
+                            counted = "too many indices" in str(e)
+                            if not counted and free_unbacked_symbols(numbers):
+                                raise unknown() from None
+                            raise refused(e) from None
+                        except GuardOnDataDependentSymNode:
+                            # A slice bound that is a tensor's element
+                            # (``x[: n[2]]``) or a 0-dim mask: PyTorch reads
+                            # the number and cannot go on without its value.
+                            raise unknown() from None
+                        except RuntimeError as e:
+                            # PyTorch refuses some subscripts with this
+                            # class itself: a slice of a 0-dim tensor, and
+                            # in some of its versions a float tensor as the
+                            # index.  A class derived from it is another
+                            # matter (a limit of PyTorch's fake tensors, an
+                            # error of Helion's own) and passes as it did.
+                            if type(e) is not RuntimeError:
+                                raise
+                            raise refused(e) from None
+                        fresh = set(pending[before:])
+                        if fresh & free_symbols(result.size()):
+                            # A mask selects as many elements as it holds
+                            # true ones: a size that depends on data, which
+                            # no later graph binds (``_called_on_proxies``).
+                            # Device code refuses the same subscript.
+                            raise exc.DataDependentOutputShapeNotSupported(
+                                op_desc="Boolean mask indexing (tensor[boolean_mask])"
+                            )
+                        if fresh:
+                            # An index that is a tensor's element
+                            # (``x[n[2]]``): PyTorch reads it as a number,
+                            # and the result stands where that number says.
+                            # (Older PyTorch raises
+                            # ``GuardOnDataDependentSymNode`` for it, above.)
+                            raise unknown()
+                        geometry = host_subscript_geometry(self.fake_value, index)
+                        if geometry is not None:
+                            with torch.no_grad():
+                                result = torch.as_strided(result, *geometry)
+                        # Advanced indexing can allocate instead of sharing the
+                        # source storage, so its result needs the same provenance.
+                        env.propagate_runtime_tensor_layout(
+                            (self.fake_value, index), result
+                        )
+                        return TypeInfo.from_example(result, origin)
             except NotImplementedError:
                 raise exc.TypeInferenceError(
                     f"Subscript not supported on {self!s} with key={key!s}"
                 ) from None
         new_sizes = self._device_indexing_size(key)
         env = CompileEnvironment.current()
-        new_fake = env.new_index_result(self.fake_value, new_sizes)
+        new_fake = env.new_index_result(
+            self.fake_value, new_sizes, keep_static_extents=self.origin.is_device()
+        )
 
         return TensorType(origin, new_fake)
 
@@ -587,12 +1554,14 @@ class TensorType(TypeInfo):
                     var=var_name,
                     details=f"rank {self.fake_value.dim()} != {other.fake_value.dim()}",
                 )
-            if self.fake_value.size() != other.fake_value.size():
+            shape = self.fake_value.size()
+            same_shape = shape == other.fake_value.size()
+            if not same_shape:
                 # A static size and the reduction dimension allocated for it
                 # later (e.g. by a ``:`` slice) name the same dim; compare the
                 # shapes in their block-variable form.
                 env = CompileEnvironment.current()
-                shape = env._normalize_shape_to_block_vars([*self.fake_value.size()])
+                shape = env._normalize_shape_to_block_vars([*shape])
                 if shape != env._normalize_shape_to_block_vars(
                     [*other.fake_value.size()]
                 ):
@@ -600,10 +1569,48 @@ class TensorType(TypeInfo):
                         var=var_name,
                         details=f"size {self.fake_value.size()} != {other.fake_value.size()}",
                     )
-                return TensorType(other.origin, self.fake_value.new_empty(shape))
-            # TODO(jansel): handle symbolic shapes
-            # TODO(jansel): stride check?
-            return TensorType(other.origin, torch.empty_like(self.fake_value))
+            host = other.origin.is_host()
+            env = CompileEnvironment.current()
+            common_strides = False
+            if host:
+                common_strides = all(
+                    starmap(
+                        env.known_equal,
+                        zip(
+                            self.fake_value.stride(),
+                            other.fake_value.stride(),
+                            strict=True,
+                        ),
+                    )
+                )
+            if common_strides:
+                # empty_like compacts non-dense layouts. Preserve a proven
+                # common stride tuple on synthetic fake storage, without
+                # selecting either branch's alias or origin as the join.
+                merged = torch.empty_strided(
+                    shape,
+                    self.fake_value.stride(),
+                    dtype=self.fake_value.dtype,
+                    device=self.fake_value.device,
+                )
+            elif same_shape:
+                merged = torch.empty_like(self.fake_value)
+            else:
+                merged = self.fake_value.new_empty(shape)
+            if host:
+                env.register_tensor_storage_join(
+                    merged,
+                    (self.fake_value, other.fake_value),
+                    same_origin=self.origin == other.origin,
+                )
+                if not common_strides:
+                    # A host branch may select different layouts even when
+                    # both inputs have statically known shapes and strides.
+                    env.mark_runtime_tensor_layout(merged)
+                env.propagate_runtime_tensor_layout(
+                    (self.fake_value, other.fake_value), merged
+                )
+            return TensorType(other.origin, merged)
         return super().merge(other, var_name=var_name)
 
     def populate_symbol_origins(self, origin: Origin) -> None:
@@ -619,6 +1626,17 @@ class TensorType(TypeInfo):
             if isinstance(size, torch.SymInt):
                 expr = shape_env.simplify(size._sympy_())
                 sub_origin = TensorSizeOrigin(origin, i)
+                if (
+                    expr not in expr_to_origin
+                    or sub_origin.depth() < expr_to_origin[expr].depth()
+                ):
+                    expr_to_origin[expr] = SymbolOrigin(
+                        sub_origin, fake_value=self.fake_value
+                    )
+        for i, stride in enumerate(self.fake_value.stride()):
+            if isinstance(stride, torch.SymInt):
+                expr = shape_env.simplify(stride._sympy_())
+                sub_origin = TensorStrideOrigin(origin, i)
                 if (
                     expr not in expr_to_origin
                     or sub_origin.depth() < expr_to_origin[expr].depth()
@@ -676,12 +1694,40 @@ class TensorAttributeType(TypeInfo):
                 literal_kwargs = {
                     key: value.as_literal() for key, value in kwargs.items()
                 }
-                result = fn(*literal_args, **literal_kwargs)
+                with _track_host_storage_effects(
+                    (self.tensor.fake_value, literal_args, literal_kwargs), origin
+                ):
+                    result = fn(*literal_args, **literal_kwargs)
             except NotImplementedError:
                 raise exc.TypeInferenceError(
                     f"Tensor.{attr}() args must be literals"
                 ) from None
             if attr == "stride":
+
+                def stride_type(value: int | torch.SymInt, dim: int) -> TypeInfo:
+                    stride_origin = TensorStrideOrigin(self.tensor.origin, dim)
+                    env = CompileEnvironment.current()
+                    if not env.settings.static_shapes:
+                        known = env.known_stride(self.tensor.fake_value, dim)
+                        if known is not None:
+                            # Every call has this stride (the wrapper
+                            # allocates the layout, or the stride is
+                            # specialized): a literal, as with static shapes.
+                            return TypeInfo.from_example(known, stride_origin)
+                        try:
+                            source = stride_origin.to_source()
+                        except NotImplementedError:
+                            # Host-created layouts can also vary between
+                            # calls. Their stride is replayed by the host,
+                            # rather than extracted from a kernel argument.
+                            value = env.cached_create_unbacked_symint(
+                                ("host_tensor_stride", id(self.tensor.fake_value), dim),
+                                env.size_hint(value),
+                            )
+                        else:
+                            value = env.input_symint(value, source)
+                    return TypeInfo.from_example(value, stride_origin)
+
                 if literal_args or literal_kwargs:
                     dim = cast(
                         "int",
@@ -689,33 +1735,11 @@ class TensorAttributeType(TypeInfo):
                     )
                     if dim < 0:
                         dim += self.tensor.fake_value.ndim
-                    stride_origin = TensorStrideOrigin(self.tensor.origin, dim)
-                    if (
-                        isinstance(result, (int, torch.SymInt))
-                        and not CompileEnvironment.current().settings.static_shapes
-                    ):
-                        result = CompileEnvironment.current().input_symint(
-                            result,
-                            stride_origin.to_source(),
-                        )
-                    return TypeInfo.from_example(
-                        result,
-                        stride_origin,
-                    )
+                    return stride_type(result, dim)
                 return SequenceType(
                     origin,
                     tuple(
-                        TypeInfo.from_example(
-                            CompileEnvironment.current().input_symint(
-                                stride,
-                                TensorStrideOrigin(self.tensor.origin, dim).to_source(),
-                            )
-                            if isinstance(stride, (int, torch.SymInt))
-                            and not CompileEnvironment.current().settings.static_shapes
-                            else stride,
-                            TensorStrideOrigin(self.tensor.origin, dim),
-                        )
-                        for dim, stride in enumerate(cast("tuple[int, ...]", result))
+                        stride_type(stride, dim) for dim, stride in enumerate(result)
                     ),
                 )
             return TypeInfo.from_example(result, origin)
@@ -737,16 +1761,35 @@ class TensorAttributeType(TypeInfo):
         proxy_kwargs = {k: v.tree_map(_to_proxy) for k, v in kwargs.items()}
         try:
             fn = getattr(self.tensor.fake_value, attr)
-            result = _CheckForIndexCalls.retry_call(fn, proxy_args, proxy_kwargs)
+            with (
+                CompileEnvironment.current().track_runtime_layout_mutations(
+                    (self.tensor.fake_value, proxy_args, proxy_kwargs),
+                    opaque=not _is_known_host_call(fn, proxy_args, proxy_kwargs),
+                )
+                if origin.is_host()
+                else contextlib.nullcontext()
+            ):
+                result = _called_on_proxies(
+                    fn,
+                    proxy_args,
+                    proxy_kwargs,
+                    origin,
+                    lambda: f"Tensor.{attr}",
+                    _host_tensors(args, kwargs) if origin.is_device() else (),
+                )
             if origin.is_host():
                 # ``Tensor.new_*`` allocate like the ``torch.*`` factories;
                 # the receiver is the method's first argument.
+                CompileEnvironment.current().propagate_runtime_tensor_layout(
+                    (self.tensor.fake_value, proxy_args, proxy_kwargs), result
+                )
                 CompileEnvironment.current().register_tensor_factory_layout(
                     getattr(torch.Tensor, attr, None),
                     (self.tensor.fake_value, *proxy_args),
                     proxy_kwargs,
                     result,
                 )
+                _register_native_host_allocation(fn, proxy_args, proxy_kwargs, result)
             output_type = TypeInfo.from_example(result, origin)
         except exc.Base:
             raise
@@ -777,47 +1820,133 @@ class LiteralType(TypeInfo):
         return self.value
 
     def propagate_unary(self, op: ast.unaryop, origin: Origin) -> TypeInfo:
-        return TypeInfo.from_example(
-            _eval_unary(op, self.value),
-            origin,
-        )
+        with _track_host_storage_effects(self.value, origin):
+            result = _eval_unary(op, self.value)
+        return TypeInfo.from_example(result, origin)
 
     def propagate_attribute(self, attr: str, origin: AttributeOrigin) -> TypeInfo:
-        return TypeInfo.from_example(getattr(self.value, attr), origin)
+        if type(self.value) is types.ModuleType and attr in vars(self.value):
+            # An existing exact-module entry cannot call module __getattr__.
+            result = vars(self.value)[attr]
+        elif (
+            self.value is _NATIVE_TENSOR_CLASS
+            and type(descriptor := getattr_static(self.value, attr, None))
+            is types.MethodDescriptorType
+        ):
+            # Native Tensor method lookup does not invoke a user descriptor.
+            # Python replacements still go through opaque effect tracking.
+            result = descriptor
+        elif _is_native_operator_lookup(self.value, attr):
+            # ``torch.ops.<namespace>.<op>.<overload>`` resolves a registered
+            # operator: torch's own lookup, which runs no user protocol and
+            # touches no tensor, so the storage proofs survive it.
+            result = getattr(self.value, attr)
+        else:
+            with _track_host_storage_effects(self.value, origin):
+                result = getattr(self.value, attr)
+        return TypeInfo.from_example(result, origin)
 
     def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
         try:
-            # pyrefly: ignore [bad-index]
-            return TypeInfo.from_example(self.value[key.as_literal()], origin)
+            literal_key = key.as_literal()
+            with _track_host_storage_effects((self.value, literal_key), origin):
+                try:
+                    # pyrefly: ignore [bad-index]
+                    result = self.value[literal_key]
+                except (TypeError, IndexError, KeyError) as e:
+                    # A value that has no items (None, a number), or no item
+                    # at this index: Python's error for the subscript.
+                    raise exc.TypeInferenceError(f"{type(e).__name__}: {e}") from None
+            return TypeInfo.from_example(result, origin)
         except NotImplementedError:
             pass
         return super().propagate_getitem(key, origin)
 
     def truth_value(self) -> bool:
-        return bool(self.value)
+        with _track_host_storage_effects(self.value, self.origin):
+            return bool(self.value)
 
     def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
-        if type(other) is type(self) and self.value == other.value:
-            return self
-        if isinstance(other, (LiteralType, NumericType)):
-            if NumericType.known_equal(other.value, self.value):
-                return self
-            if self.python_type == other.python_type and self.python_type in (
-                int,
-                float,
-                bool,
+        compared = other.value if isinstance(other, LiteralType) else None
+        # Native function/module/Tensor-class equality has no user hook, nor
+        # does an unpatched torch.ops registry value's. Keep them forbidden as
+        # call arguments, where they could be callbacks.
+        inputs = tuple(
+            value
+            for value in (self.value, compared)
+            if value is not _NATIVE_TENSOR_CLASS
+            and not any(
+                type(value) is kind
+                for kind in (
+                    types.FunctionType,
+                    types.BuiltinFunctionType,
+                    types.MethodDescriptorType,
+                    types.ModuleType,
+                    type,
+                )
+            )
+            and not (
+                any(type(value) is kind for kind in _TORCH_OPS_VALUE_TYPES)
+                and _registry_unpatched(value)
+            )
+        )
+        with _track_host_storage_effects(inputs, self.origin):
+            if type(other) is type(self) and (
+                self.value is _NATIVE_TENSOR_CLASS
+                and other.value is _NATIVE_TENSOR_CLASS
+                or self.value == other.value
             ):
-                # pyrefly: ignore [bad-argument-type]
-                return NumericType.subtype(self.python_type).new_unbacked(self.origin)
-        return super().merge(other, var_name=var_name)
+                if (
+                    type(self.value) in (bool, int, float)
+                    and type(other.value) in (bool, int, float)
+                    and not _same_scalar(self.value, other.value)
+                ):
+                    # Python equality alone cannot prove a declared domain across
+                    # branches: zero signs and equal int/float/bool values differ.
+                    # Keep the runtime branch valid without certifying either arm.
+                    kind = (
+                        float if float in (self.python_type, other.python_type) else int
+                    )
+                    return NumericType.subtype(kind).new_unbacked(self.origin)
+                return self
+            if isinstance(other, (LiteralType, NumericType)):
+                if NumericType.known_equal(other.value, self.value):
+                    if isinstance(other, NumericType):
+                        captured = CompileEnvironment.current().resolve_fragment_global(
+                            other.value
+                        )
+                        if (
+                            captured is None
+                            and other.python_type is float
+                            or captured is not None
+                            and not _same_scalar(captured, self.value)
+                        ):
+                            # A symbolic float can have rounded differently from
+                            # its simplified expression. Do not let a literal arm
+                            # certify the other runtime branch's domain value.
+                            return NumericType.subtype(other.python_type).new_unbacked(
+                                self.origin
+                            )
+                    return self
+                if self.python_type == other.python_type and self.python_type in (
+                    int,
+                    float,
+                    bool,
+                ):
+                    # pyrefly: ignore [bad-argument-type]
+                    return NumericType.subtype(self.python_type).new_unbacked(
+                        self.origin
+                    )
+            return super().merge(other, var_name=var_name)
 
     def unpack(self) -> list[TypeInfo]:
         try:
-            # pyrefly: ignore [no-matching-overload]
-            it = iter(self.value)
+            with _track_host_storage_effects(self.value, self.origin):
+                # pyrefly: ignore [no-matching-overload]
+                values = list(iter(self.value))
         except TypeError:
             return super().unpack()
-        return [TypeInfo.from_example(x, self.origin) for x in it]
+        return [TypeInfo.from_example(x, self.origin) for x in values]
 
     def as_literal(self) -> object:
         return self.value
@@ -876,6 +2005,57 @@ class ConfigFragmentType(LiteralType):
     def __init__(self, origin: Origin, fragment: ConfigSpecFragment) -> None:
         assert isinstance(fragment, ConfigSpecFragment)
         super().__init__(origin, fragment)
+        self._captured_domain = self._revisit_domain()
+
+    def propagate_attribute(self, attr: str, origin: AttributeOrigin) -> TypeInfo:
+        with _track_host_storage_effects(self.value, origin):
+            value = getattr(self.value, attr)
+        if (
+            self.origin.is_global()
+            and dataclasses.is_dataclass(self.value)
+            and any(field.name == attr for field in dataclasses.fields(self.value))
+        ):
+            # A captured declaration is literal metadata, but ordinary reads of
+            # its dataclass fields retain the original runtime scalar behavior.
+            value = CompileEnvironment.current().to_fake(value, origin)
+        return TypeInfo.from_example(value, origin)
+
+    def _revisit_domain(self) -> tuple[object, ...] | None:
+        # These two built-ins compare by identity, but their complete domain
+        # can be snapshotted immutably. The original fields remain mutable and
+        # are rechecked on merge. Exclude subclasses and opaque search state.
+        value = self.value
+
+        def resolve(field: object) -> object:
+            if isinstance(field, torch.SymInt):
+                # A helper can store a traced literal global before registration
+                # normalizes its snapshot. Use the same exact recorded value for
+                # this private key, without mutating the original or using hints.
+                return CompileEnvironment.current().resolve_fragment_global(field)
+            return field
+
+        key = _plain_builtin_fragment_key(
+            value, resolve=resolve, for_identity_equality=True
+        )
+        return (type(value), key) if key is not None else None
+
+    def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
+        for value in (self, other):
+            if (
+                isinstance(value, ConfigFragmentType)
+                and value._captured_domain is not None
+                and value._captured_domain != value._revisit_domain()
+            ):
+                # An identical object may have changed since the first visit.
+                # LiteralType's identity/equality fallback must not erase that.
+                raise exc.TypeInferenceError(_FRAGMENT_CHANGED_MESSAGE)
+        if (
+            isinstance(other, ConfigFragmentType)
+            and self._captured_domain is not None
+            and self._captured_domain == other._captured_domain
+        ):
+            return self
+        return super().merge(other, var_name=var_name)
 
 
 def _starts_symmetric_allocation(values: Sequence[object]) -> bool:
@@ -895,6 +2075,7 @@ def _offset_expr(tensor: torch.Tensor) -> object:
     return offset if isinstance(offset, int) else _symint_expr(offset)
 
 
+@host_dispatch_mode
 class _PeerViewCapture(TorchDispatchMode):
     """Record get_remote_tensors views, also when a host helper calls it."""
 
@@ -920,7 +2101,11 @@ class _PeerViewCapture(TorchDispatchMode):
                 and _offset_expr(local) in (0, _offset_expr(owners[0]))
                 and local.is_contiguous()
             )
+            HostFunction.current().compiler_state.symmetric_locals.add(storage)
             if mapped:
+                HostFunction.current().compiler_state.symmetric_bases[storage] = (
+                    _offset_expr(owners[0])
+                )
                 env.register_runtime_input_specialization(
                     f"symmetric_allocation_base:{source!r}",
                     RuntimeInputSpecialization(
@@ -931,6 +2116,14 @@ class _PeerViewCapture(TorchDispatchMode):
                             ("data_ptr", "storage_span")
                         ),
                     ),
+                )
+            if all(
+                isinstance(size, int)
+                or isinstance(env.shape_env.replace(size._sympy_()), sympy.Integer)
+                for size in local.shape[1:]
+            ):
+                HostFunction.current().compiler_state.static_peer_layouts.update(
+                    peer.untyped_storage() for peer in result
                 )
             HostFunction.current().compiler_state.peer_views.update(
                 (
@@ -961,7 +2154,20 @@ class CallableType(LiteralType):
             try:
                 return self.value.__name__
             except AttributeError:
-                return str(self.value)
+                # A callable object: name it by its type. ``str()`` can span
+                # lines (an fx.GraphModule prints its code), and the name is
+                # printed into one-line type annotations.
+                return type(self.value).__name__
+
+    def _name_in_torch(self) -> str:
+        """``torch.full_like`` for a function that ``torch`` has under its
+        name, whose own name is that of the class or of the wrapper that
+        holds it (``_VariableFunctionsClass.full_like``,
+        ``boolean_dispatch.<locals>.fn``); the name of any other."""
+        name = getattr(self.value, "__name__", "")
+        if getattr(torch, name, None) is self.value:
+            return f"torch.{name}"
+        return self.name
 
     # pyrefly: ignore [bad-override]
     def propagate_call(
@@ -979,13 +2185,88 @@ class CallableType(LiteralType):
             and origin.is_device()
         ):
             raise exc.UnsupportedSplitOperation(op="torch.tensor_split")
+        if (
+            self.value is torch.Tensor.stride
+            and args
+            and isinstance(args[0], TensorType)
+        ):
+            # ``torch.Tensor.stride(x, 0)`` is ``x.stride(0)``: without static
+            # shapes a symbol of the layout that a call has, or the literal
+            # that every call has, where the fake tensor's stride is that of
+            # the layout the kernel was bound with.
+            tensor = args[0]
+            return tensor.propagate_attribute(
+                "stride", AttributeOrigin(tensor.origin, "stride")
+            ).propagate_call(args[1:], kwargs, origin)
+        if (
+            self.value is getattr
+            and len(args) == 2
+            and not kwargs
+            and isinstance(args[0], TensorType)
+            and isinstance(args[1], LiteralType)
+            and args[1].value == "stride"
+        ):
+            # ``getattr(x, "stride")`` is ``x.stride``.
+            tensor = args[0]
+            return tensor.propagate_attribute(
+                "stride", AttributeOrigin(tensor.origin, "stride")
+            )
         if is_api_func(fn := self.value):
             if fn._is_device_only and origin.is_host():
                 raise exc.DeviceAPIOnHost(fn.__qualname__)
+            if "origin" in kwargs:
+                bind_compiler_api_call(fn, args, kwargs)
             if fn._cache_type and ExtendedAST.current()[-1]._type_info is not None:
                 return ExtendedAST.current()[-1]._type_info
             assert fn._type_function is not None
-            return fn._type_function(*args, **kwargs, origin=origin)
+            try:
+                return fn._type_function(*args, **kwargs, origin=origin)
+            except TypeError:
+                # Preserve the handler's own diagnostic for a correctly bound
+                # call. A Python binding error on the public API is user input.
+                bind_compiler_api_call(fn, args, kwargs)
+                raise
+        if origin.is_host():
+            native_record_result = _native_record_call(self.value, args, kwargs, origin)
+            if native_record_result is not None:
+                return native_record_result
+            if (
+                any(self.value is fn for fn in (len, bool))
+                and len(args) == 1
+                and not kwargs
+            ):
+                length = _native_record_length(args[0], truth=self.value is bool)
+                if length is not None:
+                    return LiteralType(
+                        origin, bool(length) if self.value is bool else length
+                    )
+            if any(self.value is fn for fn in (str, repr, ascii, format)):
+                if any(
+                    not _is_known_host_format_value(arg)
+                    for arg in (*args, *kwargs.values())
+                ):
+                    _reject_untraced_host_protocol(
+                        self.value.__name__
+                        if type(self.value)
+                        in (types.BuiltinFunctionType, types.FunctionType)
+                        else "host call"
+                    )
+            else:
+                # These operations inspect only the outer collection. In
+                # particular, len([record]) need not invoke record.__bool__.
+                # Other calls can invoke arbitrary record protocols, including
+                # str.format or a Python helper that performs the conversion.
+                nested = not any(self.value is fn for fn in (len, bool, list, tuple))
+                if any(
+                    _has_untraced_host_protocol(arg, nested=nested)
+                    for arg in (*args, *kwargs.values())
+                ):
+                    _reject_untraced_host_protocol(
+                        self.value.__name__
+                        if type(self.value)
+                        in (types.BuiltinFunctionType, types.FunctionType)
+                        else "host call"
+                    )
         if self.value is slice:
             if kwargs or not (1 <= len(args) <= 3):
                 raise exc.TypeInferenceError(
@@ -999,6 +2280,25 @@ class CallableType(LiteralType):
             else:
                 elements = slice(args[0], args[1], args[2])
             return SliceType(origin, elements)
+        if (
+            any(self.value is builtin for builtin in (len, bool))
+            and len(args) == 1
+            and not kwargs
+            and isinstance(args[0], CollectionType)
+            and type(args[0]) in (SequenceType, DictType)
+            and args[0].contains_approximate_contents()
+        ):
+            collection = args[0]
+            if not collection.contents_exact:
+                return (
+                    SymIntType.new_unbacked(origin)
+                    if self.value is len
+                    else SymBoolType.new_unbacked(origin)
+                )
+            if collection.length_projection_safe:
+                # Filtered children do not change the length of a proved
+                # outer builtin collection. Do not inspect their proxies.
+                return LiteralType(origin, self.value(collection.element_types))
         # TODO(jansel): add no-tracing mode
 
         def warn_wrong_device(arg: TypeInfo) -> None:
@@ -1008,25 +2308,91 @@ class CallableType(LiteralType):
             ):
                 warning(exc.WrongDevice(self.value, arg.fake_value.device, env.device))
 
+        fragment_constructor = isinstance(self.value, type) and issubclass(
+            self.value, ConfigSpecFragment
+        )
+
         def to_proxy(arg: TypeInfo) -> object:
             if isinstance(arg, TensorType):
                 nonlocal input_contains_tensor
                 input_contains_tensor = True
                 warn_wrong_device(arg)
-            return _to_proxy(arg)
+            value = _to_proxy(arg)
+            if fragment_constructor and isinstance(
+                value, (torch.SymInt, torch.SymFloat, torch.SymBool)
+            ):
+                literal = env.resolve_fragment_global(value)
+                if literal is not None:
+                    return literal
+            return value
 
         input_contains_tensor: bool = False
         env: CompileEnvironment = CompileEnvironment.current()
         proxy_args = [x.tree_map(to_proxy) for x in args]
         proxy_kwargs = {k: v.tree_map(to_proxy) for k, v in kwargs.items()}
+        leaves = tree_leaves((proxy_args, proxy_kwargs))
+        # The function is given a loop symbol, a bool of one or a tile: it can
+        # convert a comparison of the symbol, one it is handed or one it makes.
+        given_loop_symbol = any(
+            _names_loop_symbol(leaf) or isinstance(leaf, Tile) for leaf in leaves
+        )
+        # ... or a symbolic number or bool: it can ask a ``==`` of it that
+        # sympy decides.
+        given_symbol = given_loop_symbol or any(
+            isinstance(leaf, (torch.SymBool, torch.SymInt, torch.SymFloat))
+            for leaf in leaves
+        )
+        if self.value is float and any(map(_compares_loop_symbol, leaves)):
+            # ``float()`` of a SymBool is torch's TypeError; raise the error
+            # of the other conversions.
+            _refuse_conversion_of_loop_symbol_bool("float()")
+        if self.value in (builtins.min, builtins.max) and not proxy_kwargs:
+            values = proxy_args
+            if len(values) == 1 and isinstance(values[0], (list, tuple)):
+                # ``min([a, b])`` compares like ``min(a, b)``.
+                values = [*values[0]]
+            if (
+                len(values) > 1
+                and all(isinstance(value, (int, torch.SymInt)) for value in values)
+                and _config_value_symbol(env, values) is not None
+            ):
+                # Python's min and max would compare a config value at its
+                # hint.  Take what device code computes instead: the argument
+                # every config picks, else the symbolic min or max
+                # (``Min(128, foo)``, beside config values or a dynamic size),
+                # which code generation evaluates under each config.
+                return TypeInfo.from_example(
+                    compute_symbolic_min_max(
+                        cast("tuple[int | torch.SymInt, ...]", tuple(values)),
+                        op=self.value,
+                    ),
+                    origin,
+                )
+
+        if (
+            origin.is_host()
+            and self.value is int
+            and len(proxy_args) == 1
+            and not proxy_kwargs
+            and _is_size_backed_float(proxy_args[0])
+        ):
+            # Python int(SymFloat) guards and specializes its current hint.
+            # Keep truncation symbolic so a reused binding computes its size.
+            return TypeInfo.from_example(
+                torch.sym_int(cast("torch.SymFloat", proxy_args[0])), origin
+            )
+
+        if fragment_constructor and any(
+            _is_symbolic_numeric(value)
+            for value in tree_leaves((proxy_args, proxy_kwargs))
+        ):
+            env.warn_symbolic_fragment_domain()
 
         # special handling for symint arguments
         if any(
-            (isinstance(x, torch.SymInt) and not isinstance(x._sympy_(), sympy.Integer))
-            for x in proxy_args
+            isinstance(x, torch.SymInt) and _is_symbolic_numeric(x) for x in proxy_args
         ):
-            if self.value in self._new_symint_on_host_fns() and origin.is_host():
-                result = SymIntType.new_unbacked(origin)
+            if self.value in self._new_symint_on_host_fns():
                 operation = self._config_value_operation()
                 derived_args: list[int | str | ConfigValueExpression] = []
                 for arg in proxy_args:
@@ -1036,28 +2402,45 @@ class CallableType(LiteralType):
                         expr = _symint_expr(arg)
                         if expr is None:
                             break
-                        expression = env.config_value_expressions.get(expr)
+                        # A recorded config value, or arithmetic over them
+                        # (``next_power_of_2(foo * 2)``).
+                        expression = env.config_value_expression(expr)
                         if expression is None:
                             break
                         derived_args.append(expression)
                     else:
                         break
                 else:
-                    result_expr = _symint_expr(result.value)
                     if (
                         operation is not None
                         and not proxy_kwargs
-                        and result_expr is not None
+                        # ``cdiv`` in device code stays arithmetic (``(foo +
+                        # 1) // 2``), which code generation evaluates under each
+                        # config and a shape compares equal to.
+                        and not (operation == "cdiv" and origin.is_device())
                     ):
-                        env.config_value_expressions[result_expr] = (
-                            ConfigValueExpression(operation, tuple(derived_args))
+                        # The config fixes the value, in device code as on the
+                        # host: tracing the helper there would specialize the
+                        # tunables to their hints instead, whatever the config.
+                        return SymIntType(
+                            origin,
+                            env.config_value_symint(
+                                ConfigValueExpression(operation, tuple(derived_args))
+                            ),
                         )
-                return result
-            if isinstance(self.value, type) and issubclass(
-                self.value, ConfigFragmentType
-            ):
-                raise exc.ConfigSpecFragmentWithSymInt(args)
-
+                if origin.is_host():
+                    result = SymIntType.new_unbacked(origin)
+                    if operation is not None and not proxy_kwargs:
+                        env.record_host_helper_call(result.value, operation, proxy_args)
+                    return result
+                # In device code ``next_power_of_2`` would run on the tunables'
+                # hints (``next_power_of_2(foo + n)`` beside a dynamic ``n``),
+                # or on the hint of a value a helper computes from them;
+                # ``cdiv`` stays symbolic arithmetic.
+                if operation == "next_power_of_2" and (
+                    symbol := _config_value_symbol(env, proxy_args)
+                ):
+                    raise env.tunable_specialized(symbol)
         try:
             with (
                 patch.object(torch.SymInt, "__index__", _raise_shape_specializing),
@@ -1065,17 +2448,103 @@ class CallableType(LiteralType):
                 if env.process_group_name is not None
                 else contextlib.nullcontext(),
             ):
-                result = _CheckForIndexCalls.retry_call(
-                    self.value, proxy_args, proxy_kwargs
-                )
+                # Exit before constructing result provenance: a resized input
+                # must already have its runtime strides if the result aliases it.
+                with (
+                    env.track_runtime_layout_mutations(
+                        (proxy_args, proxy_kwargs),
+                        opaque=not _is_known_host_call(
+                            self.value, proxy_args, proxy_kwargs
+                        ),
+                    )
+                    if origin.is_host()
+                    else device_assertion_context(self.value, proxy_args, proxy_kwargs),
+                    _loop_symbol_bool_conversions_refused(f"{self.name}()")
+                    if given_loop_symbol
+                    else contextlib.nullcontext(),
+                    _decided_bool_comparisons_refused(f"{self.name}()")
+                    if given_symbol
+                    else contextlib.nullcontext(),
+                ):
+                    result = _called_on_proxies(
+                        self.value,
+                        proxy_args,
+                        proxy_kwargs,
+                        origin,
+                        self._name_in_torch,
+                        _host_tensors(args, kwargs) if origin.is_device() else (),
+                    )
                 if origin.is_host():
+                    env.propagate_runtime_tensor_layout(
+                        (proxy_args, proxy_kwargs), result
+                    )
                     env.register_tensor_factory_layout(
                         self.value,
                         proxy_args,
                         proxy_kwargs,
                         result,
                     )
-                output_type = TypeInfo.from_example(result, origin)
+                    _register_native_host_allocation(
+                        self.value, proxy_args, proxy_kwargs, result
+                    )
+                output_origin = origin
+                if (
+                    self.value is tuple
+                    and len(proxy_args) == 1
+                    and not proxy_kwargs
+                    and type(result) is tuple
+                    and result is proxy_args[0]
+                ):
+                    # tuple(exact_tuple) preserves the operand's identity and
+                    # provenance, including a capture aliased by this input.
+                    output_origin = args[0].origin
+                output_type = TypeInfo.from_example(result, output_origin)
+                if any(
+                    isinstance(arg, CollectionType)
+                    and arg.contains_approximate_contents()
+                    for arg in (*args, *kwargs.values())
+                ):
+                    if isinstance(output_type, CollectionType):
+                        # Host calls execute with representative proxy elements;
+                        # their result cannot establish exact collection contents.
+                        output_type.mark_approximate_contents(
+                            length_projection_safe=False
+                        )
+                        output_type.length_projection_safe = any(
+                            self.value is builtin
+                            for builtin in (list, tuple, dict, sorted)
+                        )
+                    else:
+                        numeric_type = (
+                            type(output_type)
+                            if isinstance(output_type, NumericType)
+                            else _numeric_types.get(type(result))
+                        )
+                        if _is_discarded_host_result(origin):
+                            # The original host call still executes. Its unused
+                            # representative result cannot affect device code.
+                            output_type = NoType(origin)
+                        elif not origin.is_host() or numeric_type is None:
+                            raise exc.TracedArgNotSupported(
+                                "a non-numeric result from representative collection contents"
+                            )
+                        # The host computes this scalar from the actual collection.
+                        # A fresh symbol passes that value instead of specializing
+                        # the representative result or its symbolic expression.
+                        else:
+                            output_type = numeric_type.new_unbacked(origin)
+                if not any(self.value is cls for cls in _BUILTIN_TUNABLE_FRAGMENTS):
+                    if not any(self.value is fn for fn in (tuple, list, dict)):
+                        record_opaque_container_result(result)
+                    guard_fragment_call_input(self.origin)
+
+                    def guard_input(arg: TypeInfo) -> TypeInfo:
+                        if isinstance(arg, (ConfigFragmentType, CallableType)):
+                            guard_fragment_call_input(arg.origin)
+                        return arg
+
+                    for arg in (*args, *kwargs.values()):
+                        arg.tree_map(guard_input)
             output_type.tree_map(warn_wrong_device)
             if (
                 origin.is_host()
@@ -1092,7 +2561,13 @@ class CallableType(LiteralType):
                 proxy_args, proxy_kwargs = tree_map_only(
                     torch.SymInt, env.size_hint, (proxy_args, proxy_kwargs)
                 )
-                example = self.value(*proxy_args, **proxy_kwargs)
+                with env.track_runtime_layout_mutations(
+                    (proxy_args, proxy_kwargs),
+                    opaque=not _is_known_host_call(
+                        self.value, proxy_args, proxy_kwargs
+                    ),
+                ):
+                    example = self.value(*proxy_args, **proxy_kwargs)
                 # We can handle many functions like math.sqrt by introducing unbacked values
                 if isinstance(example, bool):
                     return SymBoolType.new_unbacked(origin)
@@ -1104,13 +2579,34 @@ class CallableType(LiteralType):
         except exc.Base:
             raise
         except Exception as e:
+            note = ""
+            for arg in (*args, *kwargs.values()):
+                if (
+                    isinstance(arg, CollectionType)
+                    and not arg.contents_exact
+                    and not arg.element_types
+                ):
+                    # The call ran on a stand-in for contents that only the
+                    # run knows, and the stand-in holds nothing.  The call
+                    # may have failed for that alone, where the kernel's
+                    # values would not fail it: the error says what it ran on.
+                    note = (
+                        f" (the call ran on a stand-in for {arg!s} that holds "
+                        "no elements: the contents of that collection are not "
+                        "known when the kernel is compiled)"
+                    )
+                    break
             # TODO(jansel): point to other tracing modes
-            raise exc.TorchOpTracingError(e) from e
+            raise exc.TorchOpTracingError(e, note) from e
 
     @staticmethod
     @functools.cache
     def _new_symint_on_host_fns() -> dict[object, None]:
-        """Functions that should return a new unbacked symint when called on host with a symint argument."""
+        """The helpers the type pass handles over a symint argument: over
+        config values it records them (``config_value_symint``; ``cdiv`` in
+        device code stays arithmetic), and ``WalkDeviceAST.visit_Call`` reads
+        that symbol instead of calling them again; a host call over another
+        value takes a new unbacked symint."""
         from .._utils import cdiv
         from .._utils import next_power_of_2
 
@@ -1145,6 +2641,23 @@ class CallableType(LiteralType):
 
 def _raise_shape_specializing(*args: object) -> None:
     raise exc.ShapeSpecializingCall
+
+
+def _config_value_symbol(
+    env: CompileEnvironment, values: Sequence[object]
+) -> sympy.Symbol | None:
+    """The first symbol of ``config_value_expressions`` (by name) in the
+    SymInts among ``values``."""
+    for value in values:
+        if not isinstance(value, torch.SymInt):
+            continue
+        for symbol in sorted(value._sympy_().free_symbols, key=str):
+            if (
+                isinstance(symbol, sympy.Symbol)
+                and symbol in env.config_value_expressions
+            ):
+                return symbol
+    return None
 
 
 class PythonModuleType(LiteralType):
@@ -1197,8 +2710,30 @@ class NumericType(TypeInfo):
     def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
         if isinstance(other, (LiteralType, NumericType)):
             if NumericType.known_equal(self.value, other.value):
+                env = CompileEnvironment.current()
+                left = env.resolve_fragment_global(self.value)
+                right = (
+                    env.resolve_fragment_global(other.value)
+                    if isinstance(other, NumericType)
+                    else other.value
+                )
+                if left is not None and not _same_scalar(left, right):
+                    # Equal simplified symbols do not prove equal captured
+                    # values across a runtime branch (notably -0 versus +0).
+                    # Keep the ordinary symbolic type but drop domain proof.
+                    return self.new_unbacked(self.origin)
                 return self
             if self.python_type == other.python_type:
+                if isinstance(self, (BlockSizeType, GridIndexType)):
+                    # Each is the value of one block and is built with its
+                    # block id: a merged value has none.
+                    raise exc.TypeInferenceError(
+                        f"Can't combine types from control flow: {self!s} and "
+                        f"{other!s}. A block size or a grid index is the value "
+                        "of its own block: a loop over several of them, or a "
+                        "name that branches bind to different ones, has no "
+                        "single value when the kernel is compiled."
+                    )
                 return self.new_unbacked(self.origin)
         return super().merge(other, var_name=var_name)
 
@@ -1223,7 +2758,7 @@ class NumericType(TypeInfo):
 
         if isinstance(left, (torch.SymInt | torch.SymBool | torch.SymFloat)):
             vleft = left._sympy_()
-        elif isinstance(right, int | float | bool):
+        elif isinstance(left, int | float | bool):
             vleft = sympy.sympify(left)
         else:
             return False
@@ -1450,6 +2985,7 @@ class TileIndexType(TypeInfo):
                     size_hint=_get_hint(numel),
                     max_size=outer_max,
                     bounded_by_block_id=bounded_by,
+                    data_dependent=numel is None,
                 )
             )
             if env.config_spec.supports_config_key("num_threads"):
@@ -1509,9 +3045,16 @@ class BlockSizeType(SymIntType):
 
     block_id: int
 
-    def __init__(self, origin: Origin, value: torch.SymInt, block_id: int) -> None:
+    def __init__(
+        self,
+        origin: Origin,
+        value: torch.SymInt,
+        block_id: int,
+        registration_key: tuple[tuple[int, int], int | None, int | None],
+    ) -> None:
         super().__init__(origin, value)
         self.block_id = block_id
+        self.registration_key = registration_key
 
     def __str__(self) -> str:
         return f"{type(self).__name__}({self.block_id})"
@@ -1543,7 +3086,9 @@ class GridIndexType(SymIntType):
         from .host_function import SymbolOrigin
 
         env = CompileEnvironment.current()
-        block_id = env.allocate_block_size(numel, source=FixedBlockSizeSource(step))
+        block_id = env.allocate_block_size(
+            numel, source=FixedBlockSizeSource(step, grid_step=True)
+        )
         # assign this a new unbacked symbol since this should be treated like a scalar rather than a tile
         sym = env.create_unbacked_symint()
         HostFunction.current().expr_to_origin[sym._sympy_()] = SymbolOrigin(
@@ -1597,9 +3142,89 @@ class CollectionType(TypeInfo):
         | tuple[TypeInfo, ...]
         | dict[str | int, TypeInfo]
         | slice,
+        *,
+        contents_exact: bool = True,
+        original_value: object = None,
     ) -> None:
         super().__init__(origin)
         self.element_types = element_types
+        self._original_identity = (
+            original_value
+            if isinstance(original_value, _ContainerIdentity)
+            else CompileEnvironment.current().container_identity_witness(original_value)
+            if original_value is not None
+            else None
+        )
+        # An opaque call can return a different collection subclass for the
+        # actual contents. Only proved builtin collections permit a pure
+        # host-length projection into device code.
+        self.length_projection_safe = self._original_identity is None or type(
+            self._original_identity.value
+        ) in (list, tuple, dict)
+        # Comprehension propagation may retain only representative elements.
+        # Those describe element types, not the runtime collection contents.
+        self.contents_exact = contents_exact
+        if not contents_exact:
+            self.mark_approximate_contents()
+
+    def membership_container(self) -> object:
+        """Return literal membership operands only when contents are proved."""
+        raise NotImplementedError
+
+    def _nested_collections(self) -> list[CollectionType]:
+        elements = self.element_types
+        # Slice bounds are scalar; only list/tuple/dict values can contain
+        # another collection.
+        if isinstance(elements, slice):
+            return []
+        children = elements.values() if isinstance(elements, dict) else elements
+        return [child for child in children if isinstance(child, CollectionType)]
+
+    def contains_approximate_contents(self) -> bool:
+        return not self.contents_exact or any(
+            child.contains_approximate_contents()
+            for child in self._nested_collections()
+        )
+
+    def mark_approximate_contents(
+        self, *, length_projection_safe: bool | None = None
+    ) -> None:
+        # Representative contents cannot prove a nested collection's values.
+        self.contents_exact = False
+        if length_projection_safe is not None:
+            self.length_projection_safe = length_projection_safe
+        self.element_types = tree_map_only(
+            CollectionType,
+            lambda child: child.with_approximate_contents(
+                length_projection_safe=length_projection_safe
+            ),
+            self.element_types,
+        )
+
+    def with_approximate_contents(
+        self, *, length_projection_safe: bool | None = None
+    ) -> CollectionType:
+        # Keep origins and subclass metadata while isolating shared children:
+        # extracting an uncertain item must not taint an exact source alias.
+        result = copy.copy(self)
+        result.mark_approximate_contents(length_projection_safe=length_projection_safe)
+        return result
+
+    def _preserve_identity(self, proxy: _T) -> _T:
+        # Output-spec consumers reconstruct proxies after binding has left its
+        # environment. The identity side table is only needed during tracing.
+        if self._original_identity is not None and CompileEnvironment.has_current():
+            CompileEnvironment.current().record_container_proxy(
+                proxy, self._original_identity
+            )
+        return proxy
+
+    def _merged_original(self, other: CollectionType) -> object:
+        return (
+            self._original_identity
+            if self._original_identity is other._original_identity
+            else None
+        )
 
     @property
     def python_type(self) -> type[object]:
@@ -1607,6 +3232,15 @@ class CollectionType(TypeInfo):
 
     def propagate_unary(self, op: ast.unaryop, origin: Origin) -> TypeInfo:
         if isinstance(op, ast.Not):
+            if (
+                origin.is_host()
+                and (length := _native_record_length(self, truth=True)) is not None
+            ):
+                return LiteralType(origin, not length)
+            if origin.is_host() and _has_untraced_host_protocol(self, nested=False):
+                _reject_untraced_host_protocol()
+            if not self.contents_exact:
+                return SymBoolType.new_unbacked(origin)
             return LiteralType(origin, not self.element_types)
         return super().propagate_unary(op, origin)
 
@@ -1621,30 +3255,103 @@ class CollectionType(TypeInfo):
                     # pyrefly: ignore [bad-index, unsupported-operation]
                     elements[k] = elements[k].merge(value)
                 else:
-                    # pyrefly: ignore [unsupported-operation]
-                    elements[k] = value
+                    try:
+                        # pyrefly: ignore [unsupported-operation]
+                        elements[k] = value
+                    except (IndexError, TypeError) as e:
+                        raise self.subscript_error(e) from None
                 return self
         return super().propagate_setitem(key, value, origin)
 
+    def subscript_error(self, error: LookupError | TypeError) -> exc.TypeInferenceError:
+        """The error for a subscript of this list, tuple or dict that fails
+        when the kernel is compiled, with Python's text.  Where this type is
+        a stand-in for contents that only the run knows, the item may be
+        there then, and the text says that the subscript ran on a stand-in.
+        (A container with exact contents can be behind Python's as well:
+        KNOWN_GAPS.md, container-changed-in-place.)"""
+        note = ""
+        if isinstance(error, LookupError) and not self.contents_exact:
+            note = (
+                f" (the subscript ran on a stand-in for {self!s}: the contents "
+                "of that collection are not known when the kernel is compiled)"
+            )
+        return exc.TypeInferenceError(f"{type(error).__name__}: {error}{note}")
+
     def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
         try:
+            # A slice with uncertain provenance still supplies representative
+            # bounds for element types, but cannot prove the result's contents.
             literal_key = key.as_literal()
         except NotImplementedError:
             pass
         else:
+            element_key = (
+                0
+                if not self.contents_exact
+                and isinstance(self, SequenceType)
+                and isinstance(literal_key, int)
+                else literal_key
+            )
             try:
                 # pyrefly: ignore [bad-index]
-                result = self.element_types[literal_key]
-            except (KeyError, IndexError) as e:
-                raise exc.TypeInferenceError(f"{type(e).__name__}: {e}") from None
+                result = self.element_types[element_key]
+            except (KeyError, IndexError, TypeError) as e:
+                raise self.subscript_error(e) from None
             if isinstance(result, TypeInfo):
+                if not self.contents_exact and origin.is_host():
+                    return self._runtime_item(result, origin)
                 return result
             if type(result) is self.python_type:  # sliced!
-                # pyrefly: ignore [bad-argument-type]
-                return type(self)(origin=origin, element_types=result)
+                output = type(self)(
+                    origin=origin,
+                    element_types=result,  # pyrefly: ignore [bad-argument-type]
+                    contents_exact=self.contents_exact
+                    and (not isinstance(key, SliceType) or key.contents_exact),
+                )
+                output.length_projection_safe = self.length_projection_safe
+                return output
         return super().propagate_getitem(key, origin)
 
+    @staticmethod
+    def _runtime_item(item: TypeInfo, origin: Origin) -> TypeInfo:
+        # Each read selects an actual runtime value, not the representative
+        # element's scalar or tensor identity. In particular, positive and
+        # negative indices must not share one unbacked symbol.
+        if isinstance(item, (NumericType, LiteralType)) and item.python_type in (
+            int,
+            float,
+            bool,
+        ):
+            return NumericType.subtype(item.python_type).new_unbacked(origin)
+        if isinstance(item, TensorType):
+            value = item.fake_value
+            env = CompileEnvironment.current()
+            # Keep this selection independent of the representative's storage.
+            # Host allocations derived from it inherit runtime layout metadata.
+            selected = torch.empty_strided(
+                value.size(), value.stride(), dtype=value.dtype, device=value.device
+            )
+            env.mark_runtime_tensor_layout(selected)
+            return TensorType(origin, selected)
+        if isinstance(item, CollectionType):
+            # Nested collections already carry approximate contents. Preserve
+            # their source alias without treating those contents as constants.
+            return item
+        raise exc.TracedArgNotSupported(
+            "a non-numeric result from representative collection contents"
+        )
+
     def truth_value(self) -> bool:
+        if (
+            self.origin.is_host()
+            and (length := _native_record_length(self, truth=True)) is not None
+        ):
+            return bool(length)
+        if self.origin.is_host() and _has_untraced_host_protocol(self, nested=False):
+            _reject_untraced_host_protocol()
+        if not self.contents_exact:
+            raise NotImplementedError
         return bool(self.element_types)
 
     def tree_map(self, fn: Callable[[TypeInfo], object]) -> object:
@@ -1668,10 +3375,21 @@ class SequenceType(CollectionType):
         return x
 
     def proxy(self) -> list[object] | tuple[object, ...]:
-        return self._maybe_tuple([x.proxy() for x in self.element_types])
+        if self.contains_approximate_contents():
+            raise NotImplementedError
+        return self._preserve_identity(
+            self._maybe_tuple([x.proxy() for x in self.element_types])
+        )
+
+    def membership_container(self) -> object:
+        return self.as_literal()
 
     def as_literal(self) -> list[object] | tuple[object, ...]:
-        return self._maybe_tuple([x.as_literal() for x in self.element_types])
+        if not self.contents_exact:
+            raise NotImplementedError
+        return self._preserve_identity(
+            self._maybe_tuple([x.as_literal() for x in self.element_types])
+        )
 
     def unpack(self) -> list[TypeInfo]:
         return [*self.element_types]
@@ -1683,6 +3401,14 @@ class SequenceType(CollectionType):
     def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
         # Tuple/List indexing with non-literal indices (e.g., from hl.static_range)
         if self.python_type in (tuple, list) and isinstance(key, SymIntType):
+            env = CompileEnvironment.current()
+            if _symint_free_symbols(key.value) <= env.specialized_vars:
+                # hl.specialize already guards these symbols. Retain the actual
+                # selected element's value, identity and origin rather than the
+                # representative type used for a genuinely dynamic index.
+                return super().propagate_getitem(
+                    LiteralType(key.origin, int(key.value)), origin
+                )
             if not self.element_types:
                 raise exc.TypeInferenceError("Cannot index empty sequence")
             first_type = self.element_types[0]
@@ -1690,6 +3416,18 @@ class SequenceType(CollectionType):
                 raise exc.TypeInferenceError(
                     "Sequence indexing with non-literal index requires all elements to have the same type"
                 )
+            if origin.is_host():
+                if not self.contents_exact:
+                    return self._runtime_item(first_type, origin)
+                # A runtime index can select any element. Merge their values,
+                # layouts and storage owners just as for a host control-flow
+                # join, instead of borrowing the first element's identity.
+                selected = functools.reduce(
+                    lambda left, right: left.merge(right), self.element_types
+                )
+                selected = copy.copy(selected)
+                selected.origin = origin
+                return selected
             return first_type
 
         return super().propagate_getitem(key, origin)
@@ -1701,7 +3439,14 @@ class SequenceType(CollectionType):
             if not self.element_types:
                 raise exc.TypeInferenceError("Cannot index empty sequence")
             new_elements = [elem.merge(value) for elem in self.element_types]
-            return SequenceType(origin=origin, element_types=new_elements)
+            result = SequenceType(
+                origin=origin,
+                element_types=new_elements,
+                contents_exact=self.contents_exact,
+                original_value=self._original_identity,
+            )
+            result.length_projection_safe = self.length_projection_safe
+            return result
         return super().propagate_setitem(key, value, origin)
 
     def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
@@ -1709,8 +3454,10 @@ class SequenceType(CollectionType):
             self_elements = self.element_types
             other_elements = other.element_types
             if len(self_elements) == len(other_elements):
-                return SequenceType(
+                result = SequenceType(
                     origin=other.origin,
+                    contents_exact=self.contents_exact and other.contents_exact,
+                    original_value=self._merged_original(other),
                     element_types=self._maybe_tuple(
                         [
                             self_elements[i].merge(other_elements[i], var_name=var_name)
@@ -1718,12 +3465,18 @@ class SequenceType(CollectionType):
                         ]
                     ),
                 )
+                result.length_projection_safe = (
+                    self.length_projection_safe and other.length_projection_safe
+                )
+                return result
         return super().merge(other, var_name=var_name)
 
     def tree_map(
         self, fn: Callable[[TypeInfo], object]
     ) -> list[object] | tuple[object, ...]:
-        return self._maybe_tuple([x.tree_map(fn) for x in self.element_types])
+        return self._preserve_identity(
+            self._maybe_tuple([x.tree_map(fn) for x in self.element_types])
+        )
 
 
 class DictType(CollectionType):
@@ -1735,10 +3488,23 @@ class DictType(CollectionType):
         return f"{type(self).__name__}({{{items}}})"
 
     def proxy(self) -> dict[str | int, object]:
-        return {k: v.proxy() for k, v in self.element_types.items()}
+        if self.contains_approximate_contents():
+            raise NotImplementedError
+        return self._preserve_identity(
+            {k: v.proxy() for k, v in self.element_types.items()}
+        )
+
+    def membership_container(self) -> object:
+        if not self.contents_exact:
+            raise NotImplementedError
+        return self.element_types.keys()
 
     def as_literal(self) -> dict[str | int, object]:
-        return {k: v.as_literal() for k, v in self.element_types.items()}
+        if not self.contents_exact:
+            raise NotImplementedError
+        return self._preserve_identity(
+            {k: v.as_literal() for k, v in self.element_types.items()}
+        )
 
     def unpack(self) -> list[TypeInfo]:
         return [TypeInfo.from_example(k, self.origin) for k in self.element_types]
@@ -1753,8 +3519,10 @@ class DictType(CollectionType):
             self_elements = self.element_types
             other_elements = other.element_types
             if set(self_elements.keys()) == set(other_elements.keys()):
-                return type(self)(
+                result = type(self)(
                     origin=other.origin,
+                    contents_exact=self.contents_exact and other.contents_exact,
+                    original_value=self._merged_original(other),
                     element_types={
                         key: self_elements[key].merge(
                             other_elements[key], var_name=var_name
@@ -1762,13 +3530,45 @@ class DictType(CollectionType):
                         for key in self_elements
                     },
                 )
+                result.length_projection_safe = (
+                    self.length_projection_safe and other.length_projection_safe
+                )
+                return result
         return super().merge(other, var_name=var_name)
 
     def tree_map(self, fn: Callable[[TypeInfo], object]) -> dict[str | int, object]:
-        return {k: v.tree_map(fn) for k, v in self.element_types.items()}
+        return self._preserve_identity(
+            {k: v.tree_map(fn) for k, v in self.element_types.items()}
+        )
 
 
 class ClassType(DictType):
+    def membership_container(self) -> object:
+        # Record fields are not membership keys. Only default tuple containment
+        # over the same proved positional values can be evaluated here.
+        identity = self._original_identity
+        original = identity.value if identity is not None else None
+        if (
+            not self.contents_exact
+            or not isinstance(original, tuple)
+            or type(original).__contains__ is not tuple.__contains__
+        ):
+            raise NotImplementedError
+        values = tuple(value.as_literal() for value in self.element_types.values())
+        if len(values) != tuple.__len__(original) or any(
+            value is not item
+            for value, item in zip(values, tuple.__iter__(original), strict=True)
+        ):
+            # Custom field layouts or reconstructed contents do not establish
+            # the tuple's actual positional values or their equality behavior.
+            raise NotImplementedError
+        return values
+
+    def populate_symbol_origins(self, origin: Origin) -> None:
+        for key, subtype in self.element_types.items():
+            assert isinstance(key, str)
+            subtype.populate_symbol_origins(AttributeOrigin(origin, key))
+
     def unpack(self) -> list[TypeInfo]:
         """Unpack a ClassType into its values (not field name strings).
 
@@ -1948,6 +3748,9 @@ class SliceType(CollectionType):
         return slice(self.lower.proxy(), self.upper.proxy(), self.step.proxy())
 
     def as_literal(self) -> slice:
+        # These bounds may be representative. Collection slicing separately
+        # carries contents_exact; literal Python descriptors retain their
+        # existing type-propagation behavior.
         return slice(
             self.lower.as_literal(), self.upper.as_literal(), self.step.as_literal()
         )
@@ -1961,6 +3764,7 @@ class SliceType(CollectionType):
             other_elements = other.element_types
             return SliceType(
                 origin=other.origin,
+                contents_exact=self.contents_exact and other.contents_exact,
                 element_types=slice(
                     self_elements.start.merge(other_elements.start, var_name=var_name),
                     self_elements.stop.merge(other_elements.stop, var_name=var_name),
@@ -1982,7 +3786,99 @@ def tensor_may_have_many_elements(tensor: torch.Tensor) -> bool:
     return not all(env.known_equal(size, 1) for size in tensor.shape)
 
 
+def _is_size_backed_float(value: object) -> bool:
+    """Retain shape expressions without treating runtime float data as a size."""
+    if not isinstance(value, torch.SymFloat) or not CompileEnvironment.has_current():
+        return False
+    expression = value._sympy_()
+    # These nodes preserve Python conversion/division instead of algebraically
+    # simplifying ordered IEEE arithmetic. Add/Sub/Mul must retain their host
+    # value: even size-derived floats can round before cancellation.
+    if not isinstance(expression, (ToFloat, IntTrueDiv, FloatTrueDiv)):
+        return False
+    symbols = expression.free_symbols
+    sources = CompileEnvironment.current().shape_env.var_to_sources
+    return bool(symbols) and all(
+        isinstance(symbol, sympy.Symbol)
+        and any(
+            isinstance(source, TensorPropertySource)
+            and source.prop is TensorProperty.SIZE
+            for source in sources.get(symbol, ())
+        )
+        for symbol in symbols
+    )
+
+
+def _preserve_host_float_operation(
+    result: object, op: ast.AST, operands: tuple[object, ...]
+) -> object:
+    # These operations cannot raise for exact float operands. Integer literals
+    # also need a finite float conversion; symbolic integers have no such proof.
+    # Do not hoist division/powers out of a potentially untaken device branch.
+    operator = next(
+        (
+            kind
+            for kind in (ast.Add, ast.Sub, ast.Mult, ast.UAdd, ast.USub)
+            if isinstance(op, kind)
+        ),
+        None,
+    )
+    if (
+        operator is None
+        or _is_size_backed_float(result)
+        or not any(isinstance(value, torch.SymFloat) for value in operands)
+        or not CompileEnvironment.has_current()
+    ):
+        return result
+    computed = host_float_operation(operator, operands)
+    return result if computed is None else computed
+
+
+def host_float_operation(
+    operator: type[ast.operator | ast.unaryop], operands: tuple[object, ...]
+) -> torch.SymFloat | None:
+    """``operator`` over host floats and numbers as a scalar that the host
+    computes: a fresh symbol whose origin is the operation, a tunable one
+    when its operands are.  None when an operand has no host origin (a
+    value of the device loop) or there is no host function."""
+    try:
+        host = HostFunction.current()
+    except NoCurrentFunction:
+        return None
+    origins: list[Origin | int | float | bool] = []
+    for value in operands:
+        if isinstance(value, torch.SymFloat):
+            info = host.expr_to_origin.get(value._sympy_())
+            if info is None or not info.origin.is_host():
+                return None
+            origins.append(info.origin)
+        elif type(value) in (float, int, bool):
+            if type(value) is int:
+                try:
+                    float(value)
+                except OverflowError:
+                    return None
+            origins.append(cast("int | float | bool", value))
+        else:
+            return None
+    origin = ScalarArithmeticOrigin(operator, tuple(origins))
+    result = SymFloatType.new_unbacked(origin).value
+    CompileEnvironment.current().preserve_tunable_float_provenance(result, operands)
+    host.expr_to_origin[result._sympy_()] = SymbolOrigin(origin)
+    return result
+
+
 def _eval_unary(op: ast.unaryop, value: object) -> object:
+    result = _eval_unary_impl(op, value)
+    result = _preserve_host_float_operation(result, op, (value,))
+    if CompileEnvironment.has_current():
+        return CompileEnvironment.current().record_fragment_global_operation(
+            result, _eval_unary_impl, op, (value,)
+        )
+    return result
+
+
+def _eval_unary_impl(op: ast.unaryop, value: object) -> object:
     if isinstance(op, ast.Not):
         # ``not`` would call bool() and guard a symbolic value on its hint.
         if isinstance(value, torch.SymBool):
@@ -2003,6 +3899,160 @@ def _eval_unary(op: ast.unaryop, value: object) -> object:
 
 
 def _eval_binary(op: ast.operator, left: object, right: object) -> object:
+    result = _eval_binary_impl(op, left, right)
+    result = _preserve_host_float_operation(result, op, (left, right))
+    if CompileEnvironment.has_current():
+        return CompileEnvironment.current().record_fragment_global_operation(
+            result, _eval_binary_impl, op, (left, right)
+        )
+    return result
+
+
+def _symbool_operand_guards(
+    left: object, right: object
+) -> contextlib.AbstractContextManager[None]:
+    """Suppress shape guards for an operation between a SymBool and a tensor.
+
+    The tensor op converts the SymBool with ``bool()``, which guards on its
+    hint (and specializes a tunable it depends on). Neither the traced op,
+    which keeps the symbol, nor the result's dtype and shape depend on that
+    value."""
+    for scalar, other in ((left, right), (right, left)):
+        if isinstance(scalar, torch.SymBool) and isinstance(other, torch.Tensor):
+            return CompileEnvironment.current().shape_env.suppress_guards()
+    return contextlib.nullcontext()
+
+
+def _compares_loop_symbol(value: object) -> bool:
+    """Whether ``value`` is a symbolic bool whose expression names a symbol
+    that a device loop makes: a grid index, or a tile's begin, end, id or
+    count.
+
+    Such a symbol is unbacked, and its hint is a placeholder: no index, no
+    position and no count of any loop.  A Python conversion of the bool
+    evaluates it at that hint while the kernel is traced, and the kernel
+    then computes with the result in every tile: ``int(bool)``, which torch
+    also takes where a SymBool stands in ``+``, ``-`` or ``*``, and
+    ``bool()``, which ``any``, ``all``, ``in`` and an ``if`` in a called
+    function take."""
+    return isinstance(value, torch.SymBool) and _names_loop_symbol(value)
+
+
+def _names_loop_symbol(value: object) -> bool:
+    """Whether ``value`` is a symbolic number or bool of the kernel being
+    compiled whose expression names a loop symbol."""
+    if (
+        not isinstance(value, (torch.SymBool, torch.SymInt, torch.SymFloat))
+        or not CompileEnvironment.has_current()
+    ):
+        return False
+    if (
+        getattr(value.node, "shape_env", None)
+        is not CompileEnvironment.current().shape_env
+    ):
+        # A value of another trace: its symbols may have the names of this
+        # kernel's.  (A node of another kind has no shape environment.)
+        return False
+    try:
+        origins = HostFunction.current().expr_to_origin
+    except NoCurrentFunction:
+        return False
+    return any(
+        (info := origins.get(symbol)) is not None
+        and isinstance(info.origin, GridOrigin)
+        for symbol in value._sympy_().free_symbols
+    )
+
+
+def _refuse_conversion_of_loop_symbol_bool(what: str) -> NoReturn:
+    raise exc.TypeInferenceError(
+        f"{what} not supported on a bool that compares a loop symbol (a grid "
+        "index, or a tile's begin, end, id or count) in device code: Python "
+        "takes the bool as a number or a truth value while the kernel is "
+        "traced, at a placeholder for the symbol and not at each tile's "
+        "value. Select between the two results with an `if` on the "
+        "comparison, or use the comparison beside a tensor of the tile "
+        "(`x[tile] * (tile.begin == 0)`)"
+    )
+
+
+def _refuse_number_of_loop_symbol(what: str) -> NoReturn:
+    raise exc.TypeInferenceError(
+        f"{what} not supported on a number computed from a loop symbol (a "
+        "grid index, or a tile's begin, end, id or count) in device code "
+        "where Python takes its value: that runs while the kernel is traced, "
+        "at a placeholder for the symbol and not at each tile's value. "
+        "Compute with the symbolic number itself (`x[tile] + tile.begin`, "
+        "`x[tile] + tile.begin * 1.5`), which the kernel evaluates in each "
+        "tile"
+    )
+
+
+@contextlib.contextmanager
+def _loop_symbol_bool_conversions_refused(what: str) -> Iterator[None]:
+    """Refuse Python's ``int()`` and ``bool()`` of a bool that compares a
+    loop symbol while a function the kernel calls runs on proxies, or a
+    membership test or a ``==`` of two sequences, whichever way they are
+    reached (``sum``, ``torch.sym_int``, ``operator.add``, ``any``, an ``if``
+    in a helper, also on a comparison the function makes itself from the
+    symbol).  A tensor operation does not convert through these two
+    methods: it is traced and keeps the symbol.  A conversion that torch
+    makes outside Python (a guard inside an operator's implementation) is
+    not seen here.
+
+    The loop symbol itself, and a number computed from it, is refused the
+    same way where Python takes its value: ``int()`` of the symbolic int
+    (``int(tile.begin)``, ``int(tile.end - tile.begin)``), which also
+    answers ``int()`` of a symbolic float (``int(tile.begin * 1.5)``: torch
+    truncates the float and asks the int), and ``float()`` and ``bool()`` of
+    the symbolic float (``float(tile.begin / 2)``, ``math.sqrt`` of one).
+    ``int()`` of a grid index replaces the index by its placeholder in the
+    whole kernel, loads and stores included.  What keeps the number
+    symbolic is not refused (``round()``, ``torch.sym_int``, ``math.floor``,
+    ``math.ceil``, ``math.trunc``, ``min`` and ``max`` with a number).
+
+    The methods of ``torch.SymBool``, ``torch.SymInt`` and ``torch.SymFloat``
+    are replaced for the duration of the call only, and restored when it
+    returns or raises; every other symbolic value goes to torch's own
+    method.  The replacements leave no frame in the provenance of a guard
+    that the method records (``symbolic_method_checks``): a helper's test
+    of a tunable is still read as the kernel's own."""
+
+    def of_bool(value: torch.SymBool) -> None:
+        if _compares_loop_symbol(value):
+            _refuse_conversion_of_loop_symbol_bool(what)
+
+    def of_number(value: torch.SymInt | torch.SymFloat) -> None:
+        if _names_loop_symbol(value):
+            _refuse_number_of_loop_symbol(what)
+
+    bool_int = checked_first(torch.SymBool.__int__, of_bool)
+    bool_bool = checked_first(torch.SymBool.__bool__, of_bool)
+    int_int = checked_first(torch.SymInt.__int__, of_number)
+    float_float = checked_first(torch.SymFloat.__float__, of_number)
+    float_bool = checked_first(torch.SymFloat.__bool__, of_number)
+    with (
+        patch.object(torch.SymBool, "__int__", bool_int),
+        patch.object(torch.SymBool, "__bool__", bool_bool),
+        patch.object(torch.SymInt, "__int__", int_int),
+        patch.object(torch.SymFloat, "__float__", float_float),
+        patch.object(torch.SymFloat, "__bool__", float_bool),
+    ):
+        yield
+
+
+def _eval_binary_impl(op: ast.operator, left: object, right: object) -> object:
+    if isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
+        # torch promotes a SymBool in these three with ``int(bool)``.  Beside
+        # a tensor the op is traced and keeps the symbol.
+        for value, other in ((left, right), (right, left)):
+            if not isinstance(other, torch.Tensor) and _compares_loop_symbol(value):
+                _refuse_conversion_of_loop_symbol_bool(type(op).__name__)
+    with _symbool_operand_guards(left, right):
+        return _eval_binary_op(op, left, right)
+
+
+def _eval_binary_op(op: ast.operator, left: object, right: object) -> object:
     if isinstance(op, ast.Add):
         # pyrefly: ignore [unsupported-operation]
         return left + right
@@ -2045,7 +4095,349 @@ def _eval_binary(op: ast.operator, left: object, right: object) -> object:
     raise AssertionError(f"{type(op).__name__} unknown binary op")
 
 
-def _eval_compare(op: ast.cmpop, left: object, right: object) -> object:
+_PLAIN_VALUES = (int, float, bool, str, type(None))
+
+
+def _item_pairs(left: object, right: object) -> list[tuple[object, object]] | None:
+    """The pairs whose ``==`` Python may ask to decide ``left == right``, or
+    None when the two are unequal whatever a symbol's value.
+
+    Two tuples, or two lists, are compared item by item, nested ones
+    included.  One object equals itself without being asked, and so do two
+    equal plain Python values: such a pair is left out.  Two plain values
+    that differ, a tuple beside a list, two sequences of other lengths and a
+    sequence beside a number are unequal, and the sequences that hold them
+    with them, whichever pair Python reaches first."""
+    if left is right:
+        return []
+    sequences = [isinstance(value, (tuple, list)) for value in (left, right)]
+    if all(sequences):
+        assert isinstance(left, (tuple, list)) and isinstance(right, (tuple, list))
+        if isinstance(left, tuple) is not isinstance(right, tuple) or (
+            len(left) != len(right)
+        ):
+            return None
+        pairs = []
+        for items in zip(left, right, strict=True):
+            inner = _item_pairs(*items)
+            if inner is None:
+                return None
+            pairs += inner
+        return pairs
+    numbers = (*_PLAIN_VALUES, torch.SymInt, torch.SymFloat, torch.SymBool)
+    if any(sequences):
+        other = right if sequences[0] else left
+        return None if isinstance(other, numbers) else [(left, right)]
+    if type(left) in _PLAIN_VALUES and type(right) in _PLAIN_VALUES:
+        return [] if left == right else None
+    return [(left, right)]
+
+
+def _compared_items(left: object, right: object) -> list[tuple[object, object]]:
+    """The pairs of items whose ``==`` Python asks for ``left == right`` of
+    two sequences and whose answer can change the result (``_item_pairs``);
+    none for operands that are no two sequences."""
+    if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
+        return _item_pairs(left, right) or []
+    return []
+
+
+def _sequences_unequal_whatever_a_symbol_is(left: object, right: object) -> bool:
+    """Whether ``left`` and ``right`` are two sequences that a pair of plain
+    values, or their shapes, make unequal (``_item_pairs``).
+
+    Python still asks ``==`` of the pairs ahead of the deciding one and
+    takes ``bool()`` of each answer where the kernel is traced:
+    ``(tile.begin, 2) == (8192, 1)`` asks ``tile.begin == 8192`` at the loop
+    symbol's placeholder, the answer there is true, and the shape
+    environment then takes the symbol for 8192 wherever the kernel names it
+    afterwards.  The comparison's answer needs none of those: the caller
+    returns it without asking."""
+    return (
+        isinstance(left, (tuple, list))
+        and isinstance(right, (tuple, list))
+        and _item_pairs(left, right) is None
+    )
+
+
+def _eval_compare(
+    op: ast.cmpop, left: object, right: object, *, device: bool = False
+) -> object:
+    """Evaluate a comparison on its operands' values.  ``device`` says that
+    the comparison stands in device code, where it becomes generated code:
+    there a comparison of a symbolic bool that sympy would decide is
+    refused (``_device_bool_comparison``)."""
+    result = _eval_compare_impl(op, left, right, device=device)
+    if CompileEnvironment.has_current() and isinstance(
+        op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+    ):
+        return CompileEnvironment.current().record_fragment_global_operation(
+            result, _eval_compare_impl, op, (left, right)
+        )
+    return result
+
+
+def _sympy_decides_bool_comparison(op: ast.cmpop, left: object, right: object) -> bool:
+    """Whether sympy gives ``left == right`` (or ``!=``) one answer for every
+    value of a symbolic bool among the two: its ``Eq`` of a relation and an
+    integer is false.  The other side is the int 0 or 1, or a symbolic int
+    that is an expression; with a plain symbol sympy keeps the comparison,
+    and with any other integer the answer is Python's as well."""
+    operands = (left, right)
+    return (
+        isinstance(op, (ast.Eq, ast.NotEq))
+        and any(isinstance(value, torch.SymBool) for value in operands)
+        and any(
+            (type(value) is int and value in (0, 1))
+            or (isinstance(value, torch.SymInt) and not value._sympy_().is_Symbol)
+            for value in operands
+        )
+    )
+
+
+def _python_bool_beside_symbolic_int(
+    op: ast.cmpop, left: object, right: object
+) -> bool:
+    """Whether a Python bool is compared with a symbolic int
+    (``(x.size(0) > 8) == n - 8`` with static shapes).  sympy's ``Eq`` of the
+    two is false, and it has no order for them."""
+    operands = (left, right)
+    return (
+        isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+        and any(isinstance(value, bool) for value in operands)
+        and any(isinstance(value, torch.SymInt) for value in operands)
+    )
+
+
+def _item_equality_sympy_decides(left: object, right: object) -> bool:
+    """Whether Python's ``left == right`` asks an ``==`` whose answer sympy
+    gives without the values: of a symbolic bool beside 0, 1 or an integer
+    expression (``_sympy_decides_bool_comparison``), or of a Python bool
+    beside a symbolic int (``_python_bool_beside_symbolic_int``).  It is
+    asked of the two themselves, or of the items of two sequences that
+    Python compares item by item (``_item_pairs``: none where another pair
+    makes the sequences unequal anyway)."""
+    equal = ast.Eq()
+    return any(
+        _sympy_decides_bool_comparison(equal, *pair)
+        or _python_bool_beside_symbolic_int(equal, *pair)
+        for pair in _item_pairs(left, right) or ()
+    )
+
+
+@contextlib.contextmanager
+def _decided_bool_comparisons_refused(what: str) -> Iterator[None]:
+    """Refuse, while a function that the kernel calls runs on proxies, the
+    ``==`` and ``!=`` whose answer sympy gives without the values
+    (``_item_equality_sympy_decides``), whoever asks them: ``operator.eq(b,
+    1)``, a helper's ``value == 1`` or its ``if value != 1``, its ``==`` of
+    two tuples.  The comparison of the kernel's own code is refused where it
+    is evaluated (``_device_bool_comparison``); this one is torch's method
+    of the symbolic bool or int.
+
+    A host statement is refused it as well.  Its own comparison is Python's
+    when the kernel is called (``_eval_compare_impl``), but a function that
+    it calls has run in the trace, and a device loop that reads the result
+    would get sympy's answer as a constant.
+
+    The four methods are replaced for the duration of the call only, and
+    restored when it returns or raises.  The replacements leave no frame in
+    the provenance of a guard (``checked_first``)."""
+
+    def decided(left: object, right: object) -> None:
+        if _item_equality_sympy_decides(left, right):
+            raise exc.TypeInferenceError(
+                f"{what} is not supported in a kernel where it asks `==` or "
+                "`!=` of a symbolic bool and 0, 1 or an integer expression, "
+                "or of a bool and a symbolic int: the answer would be taken "
+                "while the kernel is traced, the same for every value of "
+                "the bool. Compare the bool with `True` or `False`, which "
+                "the kernel computes, or make the comparison in a host "
+                "statement of the kernel itself, which Python evaluates when "
+                "the kernel is called"
+            )
+
+    def replaced(
+        symbolic: type, name: str, method: Callable[..., object]
+    ) -> contextlib.AbstractContextManager[object]:
+        return patch.object(symbolic, name, checked_first(method, decided))
+
+    with (
+        replaced(torch.SymBool, "__eq__", torch.SymBool.__eq__),
+        replaced(torch.SymBool, "__ne__", torch.SymBool.__ne__),
+        replaced(torch.SymInt, "__eq__", torch.SymInt.__eq__),
+        replaced(torch.SymInt, "__ne__", torch.SymInt.__ne__),
+    ):
+        yield
+
+
+def _refuse_bool_membership_sympy_decides(
+    op: ast.cmpop, left: object, right: object
+) -> None:
+    """Refuse ``b in (0, 1)`` in device code.  Python's membership test asks
+    ``==`` of the left operand and each member in turn, and for a symbolic
+    bool beside 0, 1 or an integer expression that is the comparison that
+    sympy decides: the test would be ``False`` for every value of the bool.
+
+    A test with a member that is sure to match is not refused: the left
+    operand itself (Python asks identity first), or a plain Python value
+    equal to a plain left operand (``0 in (False, b)``), or a sequence of
+    such items beside a sequence.  Such a member makes the test true
+    whatever the decided comparisons say, as it is in Python.  No symbolic
+    comparison is evaluated to find one.
+
+    Where the operand and a member are sequences, the ``==`` is asked of
+    their items (``(b, 1) in ((1, 1),)``), and a Python bool beside a
+    symbolic int is the same question (``_item_equality_sympy_decides``)."""
+    if not isinstance(op, (ast.In, ast.NotIn)) or not isinstance(right, (tuple, list)):
+        return
+    if any(_item_pairs(left, member) == [] for member in right):
+        return
+    if any(_item_equality_sympy_decides(left, member) for member in right):
+        raise exc.TypeInferenceError(
+            f"`{'in' if isinstance(op, ast.In) else 'not in'}` is not "
+            "supported in device code where it compares a symbolic bool "
+            "with 0, 1 or an integer expression (`b in (0, 1)`), or a bool "
+            "with a symbolic int, also as items of two sequences "
+            "(`(b, 1) in ((1, 1),)`): the answer of that `==` would be taken "
+            "while the kernel is traced, the same for every value of the "
+            "bool. Compare the bool with `True` or `False` by `==` or `!=`, "
+            "which the kernel computes"
+        )
+
+
+def _device_bool_comparison(
+    op: ast.cmpop, left: object, right: object
+) -> tuple[object, object]:
+    """The operands of a comparison in device code, or a refusal of it.
+
+    Python compares a bool with a number as 0 or 1 (``True == 1``), and two
+    bools are one object exactly when they are equal.  The comparison of a
+    symbolic bool goes to sympy, whose ``Eq`` of a relation and an integer is
+    false, and ``is`` compares two Python objects: ``b == 1`` and
+    ``b is True`` are ``False`` whatever ``b`` is, and the generated code
+    would hold that constant.  These are refused:
+
+    - ``==`` and ``!=`` of a symbolic bool with the int 0 or 1, or with a
+      symbolic int that is an expression (``n - 8``);
+    - ``is`` and ``is not`` of a symbolic bool with a bool or with another
+      symbolic bool.  One object compared with itself is itself, for Python
+      and for sympy, and is left alone.
+    - ``==`` and ``!=`` of two sequences where Python asks the first of
+      these, or the ``==`` of a Python bool and a symbolic int, of two of
+      their items (``_item_equality_sympy_decides``).  A function that the
+      kernel calls is refused the same question
+      (``_decided_bool_comparisons_refused``).
+
+    They are not computed from the bool's value instead (``b == 1`` as
+    ``b == True``): where the bool compares a float that value is wrong for
+    a NaN, and no check of the value can tell (KNOWN_GAPS.md,
+    ``symbolic-bool-value-takes-float-comparisons-as-complementary``).  What
+    the errors name is computed as it was: ``==`` and ``!=`` with a bool or
+    with another symbolic bool, and with a plain symbol (an int argument),
+    for which sympy keeps the comparison.
+
+    A Python bool beside a symbolic int (a comparison of a static size)
+    meets the same ``Eq``, and an order of the two raises.  No symbolic bool
+    is in it: the int 0 or 1 takes the bool's place.
+
+    A host statement needs none of this: Python evaluates its comparison
+    when the kernel is called (``_eval_compare_impl``).
+    """
+    if _python_bool_beside_symbolic_int(op, left, right):
+        return (
+            int(left) if isinstance(left, bool) else left,
+            int(right) if isinstance(right, bool) else right,
+        )
+    operands = (left, right)
+    if (
+        isinstance(op, (ast.Eq, ast.NotEq))
+        and all(isinstance(value, (tuple, list)) for value in operands)
+        and _item_equality_sympy_decides(left, right)
+    ):
+        raise exc.TypeInferenceError(
+            f"`{'==' if isinstance(op, ast.Eq) else '!='}` is not supported in "
+            "device code between two sequences where it compares a symbolic "
+            "bool with 0, 1 or an integer expression, or a bool with a "
+            "symbolic int (`(b, 1) == (1, 1)`): Python asks `==` of each "
+            "pair of items, and the answer of that one would be taken while "
+            "the kernel is traced, the same for every value of the bool. "
+            "Compare the items themselves (`b == True`), which the kernel "
+            "computes"
+        )
+    if left is right or not any(isinstance(value, torch.SymBool) for value in operands):
+        return left, right
+    if _sympy_decides_bool_comparison(op, left, right):
+        expression = any(isinstance(value, torch.SymInt) for value in operands)
+        raise exc.TypeInferenceError(
+            f"`{'==' if isinstance(op, ast.Eq) else '!='}` is not supported in "
+            "device code between a symbolic bool and "
+            + ("an integer expression (`n - 8`)" if expression else "0 or 1")
+            + ": its answer would be taken while the kernel is traced, the same "
+            "for every value of the bool. "
+            + (
+                "Compare the bool with an int argument or a size itself (`m`), "
+                "which the kernel computes"
+                if expression
+                else "Compare the bool with `True` or `False` by `==` or `!=`, "
+                "which the kernel computes (for the negation of a float's "
+                "comparison write `(a > 5.0) == False`: `not (a > 5.0)` is "
+                "wrong for a NaN)"
+            )
+        )
+    if isinstance(op, (ast.Is, ast.IsNot)) and all(
+        isinstance(value, (bool, torch.SymBool)) for value in operands
+    ):
+        raise exc.TypeInferenceError(
+            f"`{'is' if isinstance(op, ast.Is) else 'is not'}` is not supported "
+            "in device code between a symbolic bool and a bool: it compares two "
+            "Python objects while the kernel is traced, the same answer for "
+            "every value of the bool. Compare the two with `==` or `!=`, which "
+            "the kernel computes (for the negation of a float's comparison "
+            "write `(a > 5.0) == False`: `not (a > 5.0)` is wrong for a NaN)"
+        )
+    return left, right
+
+
+def _eval_compare_impl(
+    op: ast.cmpop, left: object, right: object, *, device: bool = False
+) -> object:
+    if isinstance(op, (ast.Eq, ast.NotEq)) and _sequences_unequal_whatever_a_symbol_is(
+        left, right
+    ):
+        return isinstance(op, ast.NotEq)
+    if device:
+        _refuse_bool_membership_sympy_decides(op, left, right)
+        left, right = _device_bool_comparison(op, left, right)
+    elif _sympy_decides_bool_comparison(
+        op, left, right
+    ) or _python_bool_beside_symbolic_int(op, left, right):
+        # A host statement: Python evaluates the comparison when the kernel
+        # is called.  It has no value in the trace, so type propagation gives
+        # it a fresh bool, and a device loop that reads it gets the computed
+        # value and not sympy's constant.
+        return NotImplemented
+    if isinstance(op, (ast.In, ast.NotIn)):
+        converted = tree_leaves((left, right))
+    elif isinstance(op, (ast.Eq, ast.NotEq)):
+        # Of two sequences: the items whose ``==`` decides the answer.
+        converted = tree_leaves(_compared_items(left, right))
+    else:
+        converted = []
+    if any(map(_names_loop_symbol, converted)):
+        # Python's membership test takes ``bool()`` of each ``==`` it makes:
+        # of a loop symbol and an element (``tile.begin in (0, 4)``), or of a
+        # bool of one, and so does its ``==`` of two sequences, of each pair
+        # of items (``(tile.begin, 1) == (0, 1)``).  A test that converts
+        # none is not refused (a key of a dict whose value is such a bool).
+        refused = _loop_symbol_bool_conversions_refused(type(op).__name__)
+    else:
+        refused = contextlib.nullcontext()
+    with _symbool_operand_guards(left, right), refused:
+        return _eval_compare_op(op, left, right)
+
+
+def _eval_compare_op(op: ast.cmpop, left: object, right: object) -> object:
     if isinstance(op, ast.Eq):
         return left == right
     if isinstance(op, ast.NotEq):

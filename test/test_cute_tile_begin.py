@@ -13,11 +13,12 @@ from .test_cute_grid_launch_extents import _launch_block
 from .test_cute_grid_launch_extents import _tile_coordinates
 import helion
 from helion import exc
+from helion._compiler.backend_registry import repair_backend_codegen
+from helion._compiler.cute import target_facts
 from helion._compiler.cute import tile_ops
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cute_reshape import _per_thread_nd_tile_offset
 from helion._compiler.cute.memory_ops import _cute_block_tile_begin_expr
-from helion._compiler.cute.tcgen05_config import CuteTcgen05Config
 from helion._compiler.generate_ast import GenerateAST
 from helion._compiler.indexing_strategy import SubscriptIndexing
 from helion._compiler.inductor_lowering import CodegenState
@@ -28,11 +29,9 @@ from helion._compiler.tile_strategy import TileStrategy
 from helion._testing import DEVICE
 from helion._testing import _example_kernel
 from helion._testing import patch_cute_mma_support
-from helion._testing import skipUnlessBackends
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 from helion.language._decorators import is_api_func
-
-pytestmark = skipUnlessBackends(["cute"])
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -122,6 +121,9 @@ def test_begin_selects_innermost_index_owner(broadcast: bool) -> None:
     if broadcast:
         assert _cute_block_tile_begin_expr(state, 7) == "inner_offset"
     else:
+        # A process's first CuTe dispatch reloads the codegen modules, which
+        # would rebind the function patched below.
+        repair_backend_codegen("cute")
         with patch.object(tile_ops, "_disable_flatten_get_tile", return_value=7):
             assert is_api_func(tile_ops.tile_begin)
             result = tile_ops.tile_begin._codegen["cute"](state)
@@ -312,9 +314,7 @@ def test_causal_flash_host_has_no_undefined_block_size(topology: str) -> None:
             return_value=(10, 3),
         ),
         patch("helion.runtime.get_num_sm", return_value=148),
-        patch.object(
-            CuteTcgen05Config, "per_cta_smem_capacity_bytes", return_value=232448
-        ),
+        patch.object(target_facts, "per_cta_smem_capacity_bytes", return_value=232448),
     ):
         cute_causal_biased_attention.reset()
         code = cute_causal_biased_attention.bind(tuple(values)).to_code(
@@ -600,17 +600,14 @@ def _tile_count_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@pytest.mark.cpu_only
 def test_grid_tile_count_counts_the_whole_axis() -> None:
-    # ``tile.count`` of a grid tile is the number of tiles along the axis
-    # (``cdiv(end - begin, block)`` from the iteration space's begin), the
-    # same in every program; the CuTe index renderer counted the tiles left
-    # from the program's own tile offset.
-    x = torch.zeros((8, 256))
-    w = torch.zeros(8)
-    code = _code(_tile_count_weight, (x, w), helion.Config(block_sizes=[4, 256]))
-    (scalar_load,) = [line for line in code.splitlines() if "w.iterator" in line]
-    assert "tile_offset_0" not in scalar_load, scalar_load
-    assert "begin_0" in scalar_load, scalar_load
+    # Both row tiles must read w[2], including the partial tile at row four.
+    x = torch.zeros((7, 8))
+    w = torch.arange(4, dtype=x.dtype)
+    code = _code(_tile_count_weight, (x, w), helion.Config(block_sizes=[4, 8]))
+    out, _ = execute_pointwise_thread_program(code, (x, w))
+    torch.testing.assert_close(out, x + w[2])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

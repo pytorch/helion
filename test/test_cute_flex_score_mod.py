@@ -28,6 +28,7 @@ from helion._compiler.cute.attention_plan import AttentionScorePlan
 from helion._compiler.cute.attention_plan import FlexAuxBuffer
 from helion._compiler.cute.attention_plan import FlexKvWalk
 from helion._compiler.cute.attention_plan import FlexRegion
+from helion._compiler.cute.device_state import CuteDeviceFunctionState
 from helion._compiler.cute.flash_score_mod import FlexHookCode
 from helion._compiler.cute.flash_score_mod import build_flex_region
 from helion._compiler.cute.flash_score_mod import flex_aux_smem_candidates
@@ -49,6 +50,8 @@ from helion._testing import TestCase
 from helion._testing import skipUnlessCuteAvailable
 import helion.language as hl
 
+pytestmark = pytest.mark.cpu_only
+
 if TYPE_CHECKING:
     import ast
     from collections.abc import Iterator
@@ -66,7 +69,8 @@ _BOUNDS = (_BATCH, _HEADS, 4 * 128, 8 * 128)
 
 # ---------------------------------------------------------------------------
 # Codegen context stand-ins (the live GenerateAST / DeviceFunction of a kernel
-# compile; here only the naming and statement-capture surface is needed).
+# compile; here only the naming and statement-capture surface is needed, and
+# the CuTe state in which the extremum handler records its results).
 # ---------------------------------------------------------------------------
 
 
@@ -100,7 +104,9 @@ class _StubDeviceFunction:
         self._counts: dict[str, int] = {}
         self.expr_to_var_info: dict[object, object] = {}
         self._constexpr_args: dict[str, object] = {}
+        self.arguments: list[object] = []
         self.config = helion.Config()
+        self.cute_state = CuteDeviceFunctionState()
         self.tile_strategy = types.SimpleNamespace(
             supports_index_rank_expansion=lambda: False,
             shape_str=lambda shape: str(shape),
@@ -115,6 +121,9 @@ class _StubDeviceFunction:
 
     def user_sympy_expr(self, expr: object) -> str:
         return str(expr)
+
+    def variable_aliases(self, name: str) -> tuple[str, ...]:
+        return (name,)
 
 
 @contextlib.contextmanager
@@ -168,6 +177,8 @@ def _render(
     prefetch_regs: int = 0,
     coalesce: int = 0,
     coop_slots: int = 1,
+    stage_expr: str | None = None,
+    fast_full: bool = False,
 ) -> FlexHookCode:
     return render_flex_hook(
         plan,
@@ -190,6 +201,8 @@ def _render(
         prefetch_regs=prefetch_regs,
         coalesce=coalesce,
         coop_slots=coop_slots,
+        stage_expr=stage_expr,
+        fast_full=fast_full,
     )
 
 
@@ -220,6 +233,10 @@ _BOOL = _Dtype(bool)  # pyrefly: ignore [bad-argument-type]
 
 
 class _Ptr:
+    # The byte alignment of the base the launcher proves (the hooks pass a
+    # table's to its vector loads); the emulated loads ignore it.
+    alignment = 16
+
     def __init__(self, storage: list[object], offset: int) -> None:
         self.storage = storage
         self.offset = offset
@@ -263,13 +280,15 @@ class _Coords:
         raise IndexError(key)
 
 
-def _load_vec(ptr: _Ptr, width: int, dtype: _Dtype) -> list[object]:
+def _load_vec(ptr: _Ptr, width: int, dtype: _Dtype, align: int = 16) -> list[object]:
     if ptr.offset < 0 or ptr.offset + width > len(ptr.storage):
         raise IndexError("vector load out of bounds")
     return [dtype(ptr.storage[ptr.offset + j]) for j in range(width)]
 
 
-def _load_run(ptr: _Ptr, count: int, width: int, dtype: _Dtype) -> list[object]:
+def _load_run(
+    ptr: _Ptr, count: int, width: int, dtype: _Dtype, align: int = 16
+) -> list[object]:
     values: list[object] = []
     for k in range(count):
         values.extend(_load_vec(ptr + width * k, width, dtype))
@@ -277,7 +296,12 @@ def _load_run(ptr: _Ptr, count: int, width: int, dtype: _Dtype) -> list[object]:
 
 
 def _load_window(
-    ptr: _Ptr, last_ptr: _Ptr, count: int, width: int, dtype: _Dtype
+    ptr: _Ptr,
+    last_ptr: _Ptr,
+    count: int,
+    width: int,
+    dtype: _Dtype,
+    align: int = 16,
 ) -> list[object]:
     values: list[object] = []
     for k in range(count - 1):
@@ -299,6 +323,7 @@ def _coop_issue(
     lane: object,
     pitch: int,
     limit: int | None = None,
+    align: int = 16,
 ) -> None:
     """The GPU copies every lane's share of the block into the slot; the
     single-thread emulation writes the owner row's values into the lane's
@@ -469,7 +494,7 @@ def _emulate_tiles(
 
     def stream_fill(ns: dict[str, object], tile: int) -> None:
         """The emitter's stream fill: chunks ``0 .. slots - 1`` of ``tile``."""
-        ns["flash_flex_pkv"] = tile
+        ns["flash_flex_ikv"] = tile
         for slot in range(slots):
             ns["flash_flex_pc"] = slot
             ns["flash_flex_ps"] = slot
@@ -512,6 +537,8 @@ def _emulate_tiles(
             ns["flash_kv_peek"] = next_tile
             exec(prologue, ns)
             if index not in absent:
+                # Bound once ahead of the chunk loop, as the emitter does:
+                # the stream's issues below must not move it.
                 ns["flash_flex_pkv"] = kv_tile
                 result = results[index]
                 for ci in range(chunks):
@@ -522,7 +549,6 @@ def _emulate_tiles(
                         ns["flash_flex_pc"] = (ci + depth) % chunks
                         ns["flash_flex_ps"] = (ci + depth) % (depth + 1)
                         ns["flash_flex_pf_init"] = False
-                        ns["flash_flex_pkv"] = kv_tile
                         exec(prefetch, ns)
                     ns["flash_ci"] = ci
                     if slots:
@@ -532,7 +558,7 @@ def _emulate_tiles(
                         exec(consume, ns)
                         ns["flash_flex_pc"] = (ci + slots) % chunks
                         ns["flash_flex_ps"] = ci % slots
-                        ns["flash_flex_pkv"] = (
+                        ns["flash_flex_ikv"] = (
                             kv_tile if ci + slots < chunks else next_tile
                         )
                         exec(issue, ns)
@@ -1160,6 +1186,8 @@ def _render_case(
     coalesce: int = 0,
     coop_slots: int = 1,
     stage: int = 0,
+    stage_expr: str | None = None,
+    fast_full: bool = False,
 ) -> tuple[FlexHookCode, AttentionScorePlan, list[torch.Tensor], list[object]]:
     tables, scalar_values = _case_inputs(case)
     with _environment(fast_math=case.fast_math):
@@ -1177,6 +1205,8 @@ def _render_case(
             prefetch_regs=prefetch_regs,
             coalesce=coalesce,
             coop_slots=coop_slots,
+            stage_expr=stage_expr,
+            fast_full=fast_full,
         )
     return code, plan, tables, scalar_values
 
@@ -1523,6 +1553,38 @@ class TestCuteFlexScoreMod(TestCase):
                         msg=f"{name} chunk={chunk_cols} coalesce={coalesce} tile#{index}",
                     )
 
+    def test_shared_region_addresses_the_staging_ring_by_the_runtime_stage(
+        self,
+    ) -> None:
+        """The shared softmax region renders the hook once (stage 0's names)
+        with the stage a device expression: the warp's staging ring is
+        ``(flash_stage * 4 + warp) * ring bytes``, not stage 0's; the digit
+        form keeps the per-stage text."""
+        case = next(c for c in _CASES if c.name == "graphormer_edge")
+        code, _plan, _tables, _values = _render_case(
+            case,
+            with_tail=False,
+            bounds=True,
+            coalesce=128,
+            coop_slots=2,
+            stage=0,
+            stage_expr="flash_stage",
+        )
+        self.assertIn(
+            "flash_flex0_coopbuf = _flash_flex_coop_smem + (cutlass.Int32(flash_stage) "
+            "* cutlass.Int32(4) + cutlass.Int32(tLDcS[0][0]) // cutlass.Int32(32)) * "
+            "cutlass.Int32(34816)",
+            code.item_prelude,
+        )
+        self.assertNotIn("cutlass.Int32(0) + cutlass.Int32(tLDcS", code.item_prelude)
+        digit, _plan, _tables, _values = _render_case(
+            case, with_tail=False, bounds=True, coalesce=128, coop_slots=2, stage=0
+        )
+        self.assertIn(
+            "flash_flex0_coopbuf = _flash_flex_coop_smem + (cutlass.Int32(0) + ",
+            digit.item_prelude,
+        )
+
     def test_cooperative_block_render_and_facts(self) -> None:
         """graphormer-edge at 128 and 32 columns with a two-slot ring: the
         lane roots once per item, the warp's ring (two chunk blocks of 544
@@ -1531,7 +1593,7 @@ class TestCuteFlexScoreMod(TestCase):
         each run's copy row base (the owner's leading offsets plus the
         lane's row delta times the row step: 1024 / 3072 elements per query
         row); the issue block copies 1 / 3 pieces of 128 bytes per row of
-        chunk ``flash_flex_pc`` of tile ``flash_flex_pkv`` into slot
+        chunk ``flash_flex_pc`` of tile ``flash_flex_ikv`` into slot
         ``flash_flex_ps`` and commits; the consume block waits for the
         chunk's group, reads the whole-chunk runs from slot ``flash_ci %
         2`` between warp syncs; the element block indexes the chunk run;
@@ -1591,7 +1653,7 @@ class TestCuteFlexScoreMod(TestCase):
         )
         issue = code.chunk_issue
         self.assertIn(
-            "flash_flex1_ikvbase = cutlass.Int32(flash_flex_pkv) * cutlass.Int32(128)",
+            "flash_flex1_ikvbase = cutlass.Int32(flash_flex_ikv) * cutlass.Int32(128)",
             issue,
         )
         self.assertIn(
@@ -1602,14 +1664,15 @@ class TestCuteFlexScoreMod(TestCase):
         self.assertIn(
             "_cute_flex_coop_issue(_flash_aux0.iterator + flash_flex1s_load_cb, "
             "flash_flex1s_load_lo, flash_flex1_coops128, 1024, 128, 1, 4, cutlass.Int32, "
-            "flash_flex1s_load_sp + flash_flex_ps * 4352, flash_flex1_lane, 36)",
+            "flash_flex1s_load_sp + flash_flex_ps * 4352, flash_flex1_lane, 36, "
+            "align=_flash_aux0.iterator.alignment)",
             issue,
         )
         self.assertIn(
             "_cute_flex_coop_issue(_flash_aux1.iterator + flash_flex1s_load_1_cb, "
             "(flash_flex1s_load_1_lo) * cutlass.Int32(3), flash_flex1_coops128, 3072, "
             "128, 3, 4, cutlass.Int32, flash_flex1s_load_1_sp + flash_flex_ps * 4352, "
-            "flash_flex1_lane, 100)",
+            "flash_flex1_lane, 100, align=_flash_aux1.iterator.alignment)",
             issue,
         )
         self.assertTrue(issue.rstrip().endswith("cute.arch.cp_async_commit_group()"))
@@ -1658,12 +1721,14 @@ class TestCuteFlexScoreMod(TestCase):
         )
         self.assertIn(
             "flash_flex0_coops64, 1024, 64, 1, 4, cutlass.Int32, flash_flex0s_load_sp + "
-            "flash_flex_ps * 2304, flash_flex0_lane, 20)",
+            "flash_flex_ps * 2304, flash_flex0_lane, 20, "
+            "align=_flash_aux0.iterator.alignment)",
             narrow.chunk_issue,
         )
         self.assertIn(
             "flash_flex0_coops64, 3072, 64, 3, 4, cutlass.Int32, flash_flex0s_load_1_sp + "
-            "flash_flex_ps * 2304, flash_flex0_lane, 52)",
+            "flash_flex_ps * 2304, flash_flex0_lane, 52, "
+            "align=_flash_aux1.iterator.alignment)",
             narrow.chunk_issue,
         )
         self.assertIn("cute.arch.cp_async_wait_group(0)", narrow.chunk_consume)
@@ -1681,7 +1746,10 @@ class TestCuteFlexScoreMod(TestCase):
             "(flash_flex0s_load_glo < cutlass.Int32(64))",
             guarded.chunk_body,
         )
-        self.assertIn("flash_flex0_lane, 100, 188)", guarded.chunk_issue)
+        self.assertIn(
+            "flash_flex0_lane, 100, 188, align=_flash_aux0.iterator.alignment)",
+            guarded.chunk_issue,
+        )
         self.assertIn(
             "cutlass.select_(flash_flex0s_load_ok, cutlass.Int32("
             "flash_flex0s_load_run[flash_flex_i * 3 + 1])",
@@ -1850,10 +1918,10 @@ class TestCuteFlexScoreMod(TestCase):
         fake_cute = types.SimpleNamespace(
             arch=types.SimpleNamespace(
                 load=fake_load,
-                cp_async_shared_global=fake_copy,
                 sync_warp=lambda: barrier.wait(),
             )
         )
+        fake_prims = types.SimpleNamespace(cp_async_shared_global=fake_copy)
         fake_ir = types.SimpleNamespace(
             VectorType=types.SimpleNamespace(get=lambda shape, t: (shape[0], t))
         )
@@ -1894,6 +1962,7 @@ class TestCuteFlexScoreMod(TestCase):
 
         with (
             patch.object(flex_score_mod_runtime, "cute", fake_cute),
+            patch.object(flex_score_mod_runtime, "prims", fake_prims),
             patch.object(flex_score_mod_runtime, "ir", fake_ir),
             patch.object(flex_score_mod_runtime, "cutlass", fake_cutlass),
         ):
@@ -2145,7 +2214,7 @@ class TestCuteFlexScoreMod(TestCase):
             "flash_flex0s_load_1_run = _cute_flex_load_run(_flash_aux1.iterator + "
             "flash_flex0s_load_1_i0 * cutlass.Int32(3145728) + flash_flex0s_load_1_i1 "
             "* cutlass.Int32(3072) + (flash_flex0s_load_1_lo) * cutlass.Int32(3), 3, 4, "
-            "cutlass.Int32)",
+            "cutlass.Int32, align=_flash_aux1.iterator.alignment)",
             code.chunk_body,
         )
         for n, name in (
@@ -2165,7 +2234,9 @@ class TestCuteFlexScoreMod(TestCase):
         )
         self.assertEqual(code.chunk_body.count(".load()"), 3)
         # ``path_lengths`` keeps the plain four-lane vector of the same group.
-        self.assertIn(", 4, cutlass.Int32)", code.chunk_body)
+        self.assertIn(
+            ", 4, cutlass.Int32, align=_flash_aux0.iterator.alignment)", code.chunk_body
+        )
         self.assertEqual(
             [a.index_class for a in plan.aux_buffers],
             ["column_affine", "row_col", "value"],
@@ -2198,10 +2269,18 @@ class TestCuteFlexScoreMod(TestCase):
             "for flash_flex_g in cutlass.range_constexpr(cute.size(flash_disc_frg) // 8):",
             code.chunk_body,
         )
-        self.assertIn(", 6, 4, cutlass.Int32)", code.chunk_body)
-        self.assertIn(", 3, 8, cutlass.BFloat16)", code.chunk_body)
+        self.assertIn(
+            ", 6, 4, cutlass.Int32, align=_flash_aux0.iterator.alignment)",
+            code.chunk_body,
+        )
+        self.assertIn(
+            ", 3, 8, cutlass.BFloat16, align=_flash_aux1.iterator.alignment)",
+            code.chunk_body,
+        )
         self.assertIn("_cute_flex_load_vec(_flash_aux2.iterator", code.chunk_body)
-        self.assertIn(", 16, cutlass.Int8)", code.chunk_body)
+        self.assertIn(
+            ", 16, cutlass.Int8, align=_flash_aux2.iterator.alignment)", code.chunk_body
+        )
         self.assertIn("[flash_flex_j * 2 + 1]) != cutlass.Int8(0)", code.chunk_body)
 
     def test_staged_gathers_read_shared_memory_through_the_sentinel(self) -> None:
@@ -2277,7 +2356,8 @@ class TestCuteFlexScoreMod(TestCase):
         self.assertIn(
             "flash_flex0s_load_win = _cute_flex_load_window(_flash_aux0.iterator + "
             "flash_flex0s_load_wb, _flash_aux0.iterator + cutlass.min(flash_flex0s_load_wb"
-            " + cutlass.Int32(32), cutlass.Int32(2046)), 17, 2, cutlass.Float32)",
+            " + cutlass.Int32(32), cutlass.Int32(2046)), 17, 2, cutlass.Float32, "
+            "align=_flash_aux0.iterator.alignment)",
             code.chunk_body,
         )
         self.assertIn(
@@ -2359,7 +2439,9 @@ class TestCuteFlexScoreMod(TestCase):
             "for flash_flex_g in cutlass.range_constexpr(cute.size(flash_disc_frg) // 4):",
             code.chunk_body,
         )
-        self.assertIn(", 4, cutlass.Int32)", code.chunk_body)
+        self.assertIn(
+            ", 4, cutlass.Int32, align=_flash_aux0.iterator.alignment)", code.chunk_body
+        )
         self.assertIn("_cute_flex_load_vec(_flash_aux0.iterator", code.chunk_body)
         # The dependent ``bias[h, dist]`` read stays a per-lane gather.
         self.assertIn("(_flash_aux1.iterator", code.chunk_body)
@@ -2370,7 +2452,10 @@ class TestCuteFlexScoreMod(TestCase):
     def test_bf16_table_uses_eight_wide_vectors(self) -> None:
         case = next(c for c in _CASES if c.name == "bf16_table")
         code, _plan_, _tables, _values = _render_case(case, with_tail=False)
-        self.assertIn(", 8, cutlass.BFloat16)", code.chunk_body)
+        self.assertIn(
+            ", 8, cutlass.BFloat16, align=_flash_aux0.iterator.alignment)",
+            code.chunk_body,
+        )
 
     def test_hook_params_follow_plan_order(self) -> None:
         case = next(c for c in _CASES if c.name == "graphormer_spatial")
@@ -2404,7 +2489,11 @@ class TestCuteFlexScoreMod(TestCase):
     def test_sigmoid_and_log_use_backend_overrides(self) -> None:
         case = next(c for c in _CASES if c.name == "sigmoid_act")
         code, _plan_, _tables, _values = _render_case(case, with_tail=False)
-        self.assertIn("cute.math.rcp(1.0 + cute.math.exp2(", code.chunk_body)
+        self.assertIn(" = cute.math.rcp(cute.math.exp2(", code.chunk_body)
+        self.assertIn(
+            "fastmath=True) * 0.25 + 0.25, approx=True, ftz=True) * 0.25\n",
+            code.chunk_body,
+        )
         self.assertIn("cute.math.log(", code.chunk_body)
         self.assertNotIn(
             "cute.math.log(v_", code.chunk_body.replace("cute.math.log(v_", "LOG(", 0)
@@ -2585,6 +2674,44 @@ class TestCuteFlexScoreMod(TestCase):
         self.assertIn("cutlass.Float32(_flash_scale)", code.chunk_body)
         self.assertIn("cutlass.Float32(_flash_hs0)", code.chunk_body)
 
+    def test_host_example_scalars_preserve_result_bindings(self) -> None:
+        def dynamic_result(score, b, h, q_idx, kv_idx, prefix):
+            return torch.nonzero(score > prefix)
+
+        # Stop after the real make_fx trace: nonzero is outside the supported
+        # score-hook operations, but its data-dependent result must still bind
+        # a fresh symbol before region lowering checks that operation.
+        class Traced(Exception):
+            pass
+
+        graphs: list[torch.fx.Graph] = []
+
+        def capture(graph: torch.fx.Graph) -> None:
+            graphs.append(graph)
+            raise Traced
+
+        with (
+            _environment(),
+            patch(
+                "helion._compiler.cute.flash_score_mod._ensure_lowerings",
+                side_effect=capture,
+            ),
+            self.assertRaises(Traced),
+        ):
+            build_flex_region(dynamic_result, host_scalar_specs=(("prefix", int),))
+        self.assertEqual(len(graphs), 1)
+        graph = graphs[0]
+        result = next(
+            node
+            for node in graph.nodes
+            if node.target is torch.ops.aten.nonzero.default
+        )
+        symbol = result.meta["val"].shape[0]._sympy_()
+        self.assertIn(symbol, result.meta["unbacked_bindings"])
+        prefix = list(graph.find_nodes(op="placeholder"))[-1]
+        self.assertIsInstance(prefix.meta["val"], torch.SymInt)
+        self.assertNotIn("unbacked_bindings", prefix.meta)
+
     def test_matcher_copied_load_sources(self) -> None:
         """A region may keep the ``_host_tensor`` source node of a copied load
         (with ``meta["flex_source_name"]``) instead of an aux placeholder."""
@@ -2708,6 +2835,36 @@ class TestCuteFlexScoreMod(TestCase):
         self.assertIn(", 16)", code16.chunk_body)
         self.assertIn("~flash_flex0m_w0 & cutlass.Int32(65535)", code16.chunk_body)
         self.assertIn("* cutlass.Int32(21845)", code16.item_prelude)
+
+    def test_fast_full_hands_back_the_keep_word_chunk_lines(self) -> None:
+        """``fast_full``: a mask-only bitmask hook whose keep word is index
+        math returns the chunk-class lines that build it (every one of them
+        a line of the chunk body, none reading a score) and the word's
+        name; off by default, in the element form, with a score region and
+        when the mask region loads a table."""
+        case = next(c for c in _CASES if c.name == "dilated_sw")
+        plain = _render_case(case, with_tail=False)[0]
+        self.assertEqual((plain.chunk_words, plain.mask_word), ("", ""))
+        code = _render_case(case, with_tail=False, fast_full=True)[0]
+        self.assertEqual(code.chunk_body, plain.chunk_body)
+        self.assertEqual(code.mask_word, "flash_flex0m_w6")
+        words = [line for line in code.chunk_words.splitlines() if line.strip()]
+        self.assertTrue(words)
+        body_lines = [line.strip() for line in plain.chunk_body.splitlines()]
+        for line in words:
+            self.assertIn(line.strip(), body_lines)
+            self.assertNotIn("flash_disc_frg", line)
+            self.assertNotIn("flash_flex_i", line)
+        self.assertTrue(any("_cute_flex_lane_below" in line for line in words))
+        self.assertTrue(any("flash_flex0m_w6 = " in line for line in words))
+        element = _render_case(
+            case, with_tail=False, mask_form="element", fast_full=True
+        )[0]
+        self.assertEqual((element.chunk_words, element.mask_word), ("", ""))
+        for name in ("softcap", "document_table"):
+            other = next(c for c in _CASES if c.name == name)
+            code = _render_case(other, with_tail=False, fast_full=True)[0]
+            self.assertEqual((code.chunk_words, code.mask_word), ("", ""), name)
 
     def test_bitmask_lane_affine_remainder_and_uniform_broadcast(self) -> None:
         """svg-temporal: ``(kv - 128) % 512`` is lane-affine over the tile,

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import collections
 import contextlib
 import contextvars
 import dataclasses
+import itertools
 import logging
 import math
+import os
 import sys
 import threading
+import traceback
 import types
 import typing
 from typing import TYPE_CHECKING
@@ -16,6 +20,8 @@ import warnings
 
 import sympy
 import torch
+from torch import SymInt
+from torch._dynamo.source import AttrSource
 from torch._dynamo.source import EphemeralSource
 from torch._dynamo.source import GetItemSource
 from torch._dynamo.source import LocalSource
@@ -26,25 +32,34 @@ from torch._inductor.codegen.wrapper import (
 )
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._subclasses import FakeTensor
-from torch._subclasses import FakeTensorMode
 import torch.distributed as dist
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.experimental.symbolic_shapes import StatelessSymbolicContext
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils import _pytree as pytree
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import exc
 from .._compat import is_hip
 from .._compat import shape_env_size_hint
 from .._compat import target_device_capability
+from .._compat import tensor_descriptor_supports_dtype
 from .._utils import triton_is_available
+from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
 from .backend import BackendState
-from .backend_registry import get_backend_class
+from .backend_registry import get_backend
+from .backend_registry import warn_backend_recommendations
+from .fake_tensor import create_fake_tensor_mode
 from .source_location import SourceLocation
 from .source_location import current_location
+from .variable_origin import AttributeOrigin
 from .variable_origin import BlockSizeOrigin
+from .variable_origin import GetItemOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorSizeOrigin
@@ -60,9 +75,41 @@ PreparedGuardFactory = typing.Callable[
     ],
     typing.Callable[[typing.Sequence[object]], bool],
 ]
+# (source projections, expected classifier result, another specialization's
+# source projections and expected result) -> predicate over call args
+GivenPreparedGuardFactory = typing.Callable[
+    [
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+    ],
+    typing.Callable[[typing.Sequence[object]], bool],
+]
 # CUDA TMA limits each box dimension to 256 elements. Other descriptor
 # backends have their own legality checks and must not inherit this cap.
 CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE = 256
+# Set while Inductor lowering (``lower_helion_kernel``) binds example inputs
+# whose storage offsets reflect Inductor's coarse unaligned-buffer tracking
+# rather than Dynamo capture's outer FakeTensor offsets.
+_IN_INDUCTOR_LOWERING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_in_inductor_lowering", default=False
+)
+
+
+@dataclasses.dataclass(eq=False)
+class _ContainerIdentity:
+    # Only the frontend owns the original. TypeInfo retains the emptied token.
+    value: object = dataclasses.field(repr=False)
+    opaque_result: bool = False
+
+
+def _supports_container_identity(value: object) -> bool:
+    return (
+        type(value) in (tuple, list, dict)
+        or (dataclasses.is_dataclass(value) and not isinstance(value, type))
+        or (isinstance(value, tuple) and hasattr(type(value), "__match_args__"))
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,7 +140,40 @@ class ConfigValueExpression:
         if self.operation == "next_power_of_2":
             assert len(args) == 1
             return next_power_of_2(args[0])
+        if self.operation == "min":
+            return min(args)
+        if self.operation == "max":
+            return max(args)
+        if self.operation == "add":
+            return sum(args)
+        if self.operation == "mul":
+            return math.prod(args)
+        if self.operation == "floordiv":
+            assert len(args) == 2
+            return args[0] // args[1]
         raise ValueError(f"unknown config expression operation {self.operation!r}")
+
+    def __str__(self) -> str:
+        """The expression as kernel code spells it (``next_power_of_2(foo)``,
+        ``(foo + 1)``)."""
+        args = [str(arg) for arg in self.arguments]
+        if self.operation == "config":
+            return args[0]
+        infix = {"add": " + ", "mul": " * ", "floordiv": " // "}.get(self.operation)
+        if infix is not None:
+            return f"({infix.join(args)})"
+        return f"{self.operation}({', '.join(args)})"
+
+    def config_keys(self) -> list[str]:
+        """The config keys the expression reads, in order: the tunables
+        under a value a helper computes from them."""
+        keys = []
+        for arg in self.arguments:
+            if isinstance(arg, ConfigValueExpression):
+                keys.extend(arg.config_keys())
+            elif isinstance(arg, str):
+                keys.append(arg)
+        return keys
 
 
 @dataclasses.dataclass
@@ -103,13 +183,22 @@ class TensorDescriptorLayoutGuard:
     memory_op_indices: set[int] = dataclasses.field(default_factory=set)
     atomic_op_indices: set[int] = dataclasses.field(default_factory=set)
     has_derived_block_extent: bool = False
+    # The native packed MXFP8 lowering loads the input through a host
+    # descriptor whatever ``indexing`` says, reading only whether each extent
+    # is empty, one or more (``register_native_packed_mxfp8_guard``).
+    native_packed_mxfp8: bool = False
 
 
 @dataclasses.dataclass
 class TensorDescriptorAlignmentGuard:
     memory_op_indices: set[int] = dataclasses.field(default_factory=set)
     atomic_op_indices: set[int] = dataclasses.field(default_factory=set)
-    requires_zero_storage_offset: bool = False
+    # A prefetch's box form (``prefetch_indexing`` "tensor_descriptor") can
+    # read the input: it needs only an aligned base.
+    prefetch: bool = False
+    # The native packed MXFP8 lowering loads the input through a host
+    # descriptor whatever ``indexing`` says.
+    native_packed_mxfp8: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,14 +209,20 @@ class RuntimeInputSpecialization:
     discovery registers the same named projection more than once.
     ``reusable_tensor_properties`` is an optional promise that the classifier's
     result depends only on the named storage properties (plus tensor metadata
-    already covered by eager dispatch guards), never on tensor contents.  It
-    lets code generation consume the result recorded in the bound kernel key.
+    already covered by eager dispatch guards), never on tensor contents; or,
+    for ``int`` argument sources, only on the argument's value (``int_value``).
+    It lets code generation consume the result recorded in the bound kernel key.
+    ``export_metadata_properties`` names metadata that an importable classifier
+    can reread in structural dispatch. Its bind-time result goes into the
+    export snapshot independently of eager cache compatibility.
     ``prepared_guard_factory`` optionally builds, from the source projections
     and an expected classifier result, a cheaper predicate over the raw call
     arguments that holds exactly when the classifier would produce that result
-    again.  The prepared eager call evaluates it only after pinning every
+    again. Fast/prepared dispatch evaluates it only after pinning every
     argument's type, dtype, shape, stride and device, so the predicate needs to
-    read just the facts those pins leave open (pointers and storage spans).
+    read just the facts those pins leave open, such as pointers, storage spans
+    or tensor layout. Factories must also prove that their source paths are
+    covered by those pins; an arbitrary attribute is not covered.
     Runtime cache state is deliberately excluded from descriptor equality.
     """
 
@@ -137,16 +232,63 @@ class RuntimeInputSpecialization:
         dataclasses.field(compare=False, repr=False)
     )
     reusable_tensor_properties: frozenset[
-        typing.Literal["data_ptr", "storage_span"]
+        typing.Literal["data_ptr", "storage_span", "int_value"]
     ] = frozenset()
     prepared_guard_factory: PreparedGuardFactory | None = dataclasses.field(
         default=None, compare=False, repr=False
     )
+    # The key of another specialization of the kernel, and a factory of this
+    # one's prepared guard that may assume that one holds: a prepared call
+    # checks every specialization of its key on each call, so this guard
+    # need only read the facts that one's expected result leaves open.  It
+    # gets that one's source projections and expected result after its own,
+    # and raises ValueError where it does not apply.  Where the call has no
+    # specialization of the key, or that one assumes another in turn (whose
+    # check would then not be whole), ``prepared_guard_factory`` builds the
+    # guard.
+    prepared_guard_given: tuple[str, GivenPreparedGuardFactory] | None = (
+        dataclasses.field(default=None, compare=False, repr=False)
+    )
+    # Captured objects distinguish otherwise identical classifiers between
+    # bindings. Retain them, compare only identity, and never serialize them.
+    binding_anchors: tuple[object, ...] = dataclasses.field(
+        default=(), compare=False, repr=False
+    )
+    # Classifier results may retain explicit input owners. This cache-lifetime
+    # requirement also applies to later traces inheriting the published guard.
+    retains_input_identity: bool = dataclasses.field(default=False, compare=False)
+
+    # Properties a standalone dispatcher can recompute, independently of
+    # whether eagerly compiled code can reuse a snapshot of the result.
+    export_metadata_properties: frozenset[typing.Literal["device"]] = frozenset()
+
+    def same_binding_semantics(self, other: RuntimeInputSpecialization) -> bool:
+        return (
+            self == other
+            and len(self.binding_anchors) == len(other.binding_anchors)
+            and all(
+                left is right
+                for left, right in zip(
+                    self.binding_anchors, other.binding_anchors, strict=True
+                )
+            )
+        )
 
 
 def _is_supported_tensor_input_source(source: Source) -> bool:
     if isinstance(source, LocalSource):
         return True
+    if isinstance(source, AttrSource):
+        # ClosureOrigin records function.__closure__[index].cell_contents.
+        # Captures retain their external specialization policy.
+        if (
+            source.member == "cell_contents"
+            and isinstance(source.base, GetItemSource)
+            and isinstance(source.base.base, AttrSource)
+            and source.base.base.member == "__closure__"
+        ):
+            return False
+        return _is_supported_tensor_input_source(source.base)
     if isinstance(source, GetItemSource):
         return (
             isinstance(source.index, (int, str))
@@ -198,11 +340,21 @@ def _concrete_tensor_base_is_aligned(value: object) -> bool:
     return tensor_descriptor_runtime_alignment_signature(value)[0]
 
 
-def _concrete_tensor_satisfies_alignment_guard(
-    value: object, requires_zero_storage_offset: bool
-) -> bool:
+# The mode of an alignment guard on an input's storage base
+# (``CompileEnvironment.tensor_descriptor_alignment_keys``), beside False (the
+# input's base) and True (its base, at a zero storage offset).
+STORAGE_BASE_ALIGNMENT = "storage_base"
+
+
+def _concrete_tensor_satisfies_alignment_guard(value: object, mode: bool | str) -> bool:
+    if mode == STORAGE_BASE_ALIGNMENT:
+        return (
+            isinstance(value, torch.Tensor)
+            and type(value).__name__ not in ("FakeTensor", "FunctionalTensor")
+            and value.untyped_storage().data_ptr() % 16 == 0
+        )
     aligned, zero_storage_offset = tensor_descriptor_runtime_alignment_signature(value)
-    return aligned and (not requires_zero_storage_offset or zero_storage_offset)
+    return aligned and (not mode or zero_storage_offset)
 
 
 # Wrapper factories whose result is a fresh allocation (new storage starting
@@ -220,6 +372,12 @@ _FRESH_ALLOCATION_FACTORIES: tuple[object, ...] = (
     torch.ones_like,
     torch.full,
     torch.full_like,
+    # Clones allocate storage without proving zero contents or exact layout.
+    torch.clone,
+    torch.Tensor.clone,
+    # Constant padding copies even when every pad is zero or negative.
+    # Its contents are not uniformly zero and its layout is proved separately.
+    torch.constant_pad_nd,
     torch.Tensor.new_empty,
     torch.Tensor.new_empty_strided,
     torch.Tensor.new_zeros,
@@ -267,6 +425,9 @@ def _replay_tensor_input_source(
 ) -> object:
     if isinstance(source, LocalSource):
         return root_values.get(source.local_name)
+    if isinstance(source, AttrSource):
+        base = _replay_tensor_input_source(source.base, root_values)
+        return getattr(base, source.member, None) if base is not None else None
     if isinstance(source, GetItemSource):
         if not isinstance(source.index, (int, str)) or source.index_is_slice:
             return None
@@ -279,8 +440,6 @@ def _replay_tensor_input_source(
             return base[source.index]
         if isinstance(base, dict) and source.index in base:
             return base[source.index]
-        if isinstance(source.index, str) and base is not None:
-            return getattr(base, source.index, None)
     return None
 
 
@@ -291,14 +450,17 @@ def _find_tensor_input_source(
 ) -> Source | None:
     if value is target:
         return source
+    attributes = False
     if isinstance(value, dict):
         items = value.items()
     elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        attributes = True
         items = (
             (field.name, getattr(value, field.name))
             for field in dataclasses.fields(value)
         )
     elif isinstance(value, tuple) and hasattr(value, "_fields"):
+        attributes = True
         items = ((name, getattr(value, name)) for name in value._fields)
     elif isinstance(value, (list, tuple)):
         items = enumerate(value)
@@ -309,11 +471,39 @@ def _find_tensor_input_source(
             result = _find_tensor_input_source(
                 target,
                 item,
-                GetItemSource(source, index),
+                AttrSource(source, typing.cast("str", index))
+                if attributes
+                else GetItemSource(source, index),
             )
             if result is not None:
                 return result
     return None
+
+
+def _search_tensor_input_source(
+    tensor: torch.Tensor, arguments: typing.Mapping[str, object]
+) -> Source | None:
+    """The first source in ``arguments``, the kernel's arguments by parameter
+    name, that replays to ``tensor``."""
+    for name, value in arguments.items():
+        source = _find_tensor_input_source(
+            tensor, value, LocalSource(name, is_input=True)
+        )
+        if source is not None:
+            return source
+    return None
+
+
+def tensor_input_sources(
+    arguments: typing.Mapping[str, object], tensors: typing.Collection[torch.Tensor]
+) -> frozenset[Source]:
+    """The sources ``CompileEnvironment.tensor_input_source`` gives ``tensors``
+    in a binding of ``arguments``, the kernel's arguments by parameter name."""
+    return frozenset(
+        source
+        for tensor in tensors
+        if (source := _search_tensor_input_source(tensor, arguments)) is not None
+    )
 
 
 def tensor_descriptor_layout_signature_from_strides(
@@ -365,19 +555,52 @@ def _make_numel_check(
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
     from types import TracebackType
     from typing_extensions import Self
 
     from torch._guards import Source
+    from torch.fx.experimental.symbolic_shapes import ShapeGuard
+    from torch.fx.experimental.symbolic_shapes import SymbolicContext
 
     from .. import Config
+    from ..autotuner.config_fragment import ConfigSpecFragment
     from ..runtime.settings import Settings
+    from .ast_extension import ExtendedAST
     from .autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from .backend import Backend
-    from .cute.materialized_fission import MaterializedFissionPlan
     from .pallas.compact_worklist import CompactWorklistPlan
     from .pallas.compact_worklist import ResidentCacheDecision
     from .pallas.compact_worklist import ResidentPrepHoist
+
+
+def namedtuple_fields(record: tuple[object, ...]) -> dict[str, object]:
+    """The fields of the namedtuple ``record`` by name, read off the tuple's
+    items.  Refuses a record that iterating does not yield as those items,
+    all of them, in their order.
+
+    A kernel's host records are rebuilt from this mapping
+    (``CompileEnvironment.to_fake``) and keyed by it
+    (``Kernel._specialization_key``, for every binding, also one it reuses).
+    The class's ``_asdict()`` is not asked: it pairs the names with what the
+    record iterates, and a subclass can override it.  The refusal is for the
+    copies that are made by iteration all the same (the autotuner's, and the
+    host's own unpacking): a class whose ``__iter__`` yields anything else
+    than the items would hand the kernel other values than it was typed for.
+    """
+    fields = list(tuple.__iter__(record))
+    items = list(itertools.islice(iter(record), len(fields) + 1))
+    if len(items) != len(fields) or any(
+        a is not b for a, b in zip(items, fields, strict=False)
+    ):
+        raise exc.TypeInferenceError(
+            f"Namedtuple {type(record).__name__} cannot be used in a kernel: "
+            "its class iterates other values than its fields in their order, "
+            "and copies of a kernel's host records are made by iterating "
+            "them. Read its fields by name and pass those instead."
+        )
+    # pyrefly: ignore [missing-attribute]
+    return dict(zip(record._fields, fields, strict=True))
 
 
 class _TLS(threading.local):
@@ -424,6 +647,212 @@ def shape_env_var_hints(shape_env: ShapeEnv) -> dict[sympy.Symbol, sympy.Integer
     return shape_env.var_to_val  # pyrefly: ignore [deprecated]
 
 
+# The configs a test of config values is tried under, one by one, where the
+# ranges of the values do not decide it; past them it counts as failing.
+_CONFIGS_TRIED = 4096
+
+
+def _holds_for_sizes(
+    expr: sympy.Basic, ranges: dict[sympy.Expr, ValueRanges] | None = None
+) -> bool:
+    """Whether ``expr`` holds whenever each of its symbols in ``ranges`` lies
+    in its range and each other one is an integer of at least 2, as Helion
+    takes a symbolic size to be (its hint keeps ``x == 1`` checks false)."""
+    ranges = ranges or {}
+    shifted = expr.xreplace(
+        {
+            symbol: sympy.Add(
+                sympy.Dummy(integer=True, nonnegative=True), sympy.Integer(2)
+            )
+            for symbol in expr.free_symbols
+            if symbol not in ranges
+        }
+    )
+    if shifted is sympy.true:
+        return True
+    try:
+        bound = bound_sympy(
+            typing.cast("sympy.Expr", shifted),
+            {
+                typing.cast("sympy.Symbol", symbol): ranges.get(
+                    typing.cast("sympy.Expr", symbol), ValueRanges(0, int_oo)
+                )
+                for symbol in shifted.free_symbols
+            },
+        )
+    except (KeyError, AttributeError, NotImplementedError):
+        # A function bound_sympy has no rule for proves nothing.
+        return False
+    return bound.is_singleton() and bound.lower is sympy.true
+
+
+# Where torch and Helion live: the guards their code records take a symbolic
+# size to be at least 2, as Helion does throughout.
+_COMPILER_DIRS = tuple(
+    os.path.join(path, "")
+    for path in (
+        *torch.__path__,
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    )
+)
+
+
+def _in_builtin_call(location: object) -> bool:
+    """Whether ``location``, a guard's frame, is where Helion calls a
+    function the kernel's code calls (``_CheckForIndexCalls.retry_call``): a
+    builtin such as ``max`` compares there, in no frame of its own."""
+    return (
+        isinstance(location, traceback.FrameSummary)
+        and location.name == "retry_call"
+        and location.filename.endswith(os.path.join("language", "tile_proxy.py"))
+    )
+
+
+def _recorded_by_compiler(guard: ShapeGuard) -> bool:
+    """Whether torch's shape machinery or Helion's compiler recorded
+    ``guard`` (``Ne(u0, 1)`` when broadcasting a dim, a contiguity test, a
+    tile packing's ``extent != 1``), as opposed to a comparison the kernel's
+    own code makes: that records its frame (a helper defined outside the
+    kernel, say), or Helion's call of a builtin the kernel calls
+    (``max(foo, 2)``)."""
+    location = guard.sloc.framework_loc
+    return (
+        location is not None
+        and not isinstance(location, str)
+        and location.filename.startswith(_COMPILER_DIRS)
+        and not _in_builtin_call(location)
+    )
+
+
+# Legacy ShapeEnv unifier retained for Helion.
+def _constrain_unify(shape_env: ShapeEnv, a: SymInt, b: SymInt) -> None:
+    """
+    Given two SymInts, constrain them so that they must be equal.  NB:
+    this will not work with SymInts that represent nontrivial expressions
+    (yet!)
+    """
+    if not isinstance(a, SymInt):
+        if not isinstance(b, SymInt):
+            if a != b:
+                raise AssertionError(f"Expected {a} == {b}")
+        else:
+            if not isinstance(b.node.expr, sympy.Symbol):
+                raise AssertionError("constraining non-Symbols NYI")
+            if b.node.shape_env is not shape_env:
+                raise AssertionError("b.node.shape_env must be shape_env")
+            shape_env.replacements[b.node.expr] = sympy.Integer(a)
+    else:
+        # NB: We can't actually do "unification" as our operators are not
+        # injective
+        if not isinstance(a.node.expr, sympy.Symbol):
+            raise AssertionError("constraining non-Symbols NYI")
+        if a.node.shape_env is not shape_env:
+            raise AssertionError("a.node.shape_env must be shape_env")
+        if not isinstance(b, SymInt):
+            shape_env.replacements[a.node.expr] = sympy.Integer(b)
+        else:
+            if a.node.shape_env is not b.node.shape_env:
+                raise AssertionError("a.node.shape_env must be b.node.shape_env")
+            if not isinstance(b.node.expr, sympy.Symbol):
+                raise AssertionError("constraining non-Symbols NYI")
+            new_var = shape_env._find(a.node.expr)
+            shape_env.replacements[b.node.expr] = new_var
+
+
+class _GuardAxioms(dict):
+    """The axioms of a ``_GuardedShapeEnv``: an update that adds axioms (a
+    new guard's, in ``ShapeEnv._evaluate_expr``) advances the ShapeEnv's
+    version counter."""
+
+    def __init__(self, shape_env: ShapeEnv) -> None:
+        super().__init__()
+        self._shape_env = shape_env
+
+    def update(self, *args: typing.Any, **kwargs: typing.Any) -> None:  # noqa: ANN401
+        axioms = len(self)
+        super().update(*args, **kwargs)
+        if len(self) != axioms:
+            # TODO(jansel): drop this once PyTorch's ShapeEnv advances the
+            # counter itself: ``_get_key`` leaves out the guards and their
+            # axioms, and ``evaluate_expr`` appends a guard without calling
+            # ``_update_version_counter``.
+            self._shape_env._version_counter += 1
+
+
+class _GuardedShapeEnv(ShapeEnv):
+    """A ShapeEnv whose cached evaluations are decided by every guard added
+    before them.
+
+    ``ShapeEnv`` caches ``_maybe_evaluate_static``, the ``simplify`` it starts
+    from (which decides ``Max(0, a - b)`` from the guards), ``get_axioms`` and
+    its other evaluations keyed on a version counter that a new guard does not
+    advance, although the guard's axioms can decide them: ``Eq(u1, u2)``,
+    cached as undecided, stays undecided after the guards that imply it, and
+    ``get_axioms`` leaves the guard out.  So adding axioms advances the
+    counter (``_GuardAxioms``), which drops every such cache.  It happens in
+    the axioms' update, after torch records the guard: a guard records as its
+    location the first frame outside torch, which is the code that compared,
+    not a frame of this class.
+    """
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:  # noqa: ANN401
+        super().__init__(*args, **kwargs)
+        self.axioms = _GuardAxioms(self)
+
+    def _create_symbolic_sizes_strides_storage_offset(
+        self,
+        ex_size: Sequence[int | SymInt],
+        ex_stride: Sequence[int | SymInt],
+        ex_storage_offset: int | SymInt,
+        is_dim_dynamic: Sequence[bool],
+        source: Source,
+        *,
+        symbolic_context: SymbolicContext | None = None,
+        hint_overrides: dict[int, int] | None = None,
+    ) -> tuple[tuple[int | SymInt, ...], tuple[int | SymInt, ...], int | SymInt]:
+        """A tensor with a dynamic size gets a storage offset symbol at any
+        offset, 0 too, unless zero and one specialize (static shapes).
+        PyTorch's nightlies since 2.17.0.dev20261212 make a zero offset static
+        whatever ``specialize_zero_one`` says (for Inductor's alignment
+        proof).  The bound kernel keys no storage offset, so a trace that took
+        it as 0 would serve a call at another offset with code built for 0:
+        a view the trace placed a constant distance past the input's storage
+        base would lie elsewhere."""
+        sizes, strides, offset = super()._create_symbolic_sizes_strides_storage_offset(
+            ex_size,
+            ex_stride,
+            ex_storage_offset,
+            is_dim_dynamic,
+            source,
+            symbolic_context=symbolic_context,
+            hint_overrides=hint_overrides,
+        )
+        dynamic_sizes = (
+            [DimDynamic.DUCK] * len(ex_size)
+            if symbolic_context is None
+            else getattr(symbolic_context, "dynamic_sizes", ())
+        )
+        if (
+            self.specialize_zero_one
+            or isinstance(offset, SymInt)
+            or offset != 0
+            or all(dim == DimDynamic.STATIC for dim in dynamic_sizes)
+        ):
+            return sizes, strides, offset
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        symbol = self.create_symbol(
+            0,
+            offset_source,
+            dynamic_dim=DimDynamic.DYNAMIC,
+            symbolic_context=symbolic_context,
+        )
+        return (
+            sizes,
+            strides,
+            self.create_symintnode(symbol, hint=0, source=offset_source),
+        )
+
+
 class CompileEnvironment:
     """
     Global state for the duration of a compilation.
@@ -438,7 +867,9 @@ class CompileEnvironment:
         settings: Settings,
         *,
         index_dtype: torch.dtype | None = None,
+        wide_empty_grid: bool = False,
         is_distributed: bool = False,
+        symbolic_storage_offsets: bool = False,
     ) -> None:
         from ..autotuner.config_spec import ConfigSpec
 
@@ -446,19 +877,33 @@ class CompileEnvironment:
         # pyrefly: ignore [read-only]
         self.device = device
         self.settings = settings
-        if settings.cute_rng_stream not in ("auto", "word0", "philox4"):
-            raise ValueError("cute_rng_stream must be auto, word0 or philox4")
-        if settings.cute_rng_stream != "word0" and settings.backend != "cute":
-            raise ValueError(
-                f"cute_rng_stream={settings.cute_rng_stream} requires the CuTe backend"
-            )
+        # Trace each tensor argument that would be traced at a concrete storage
+        # offset (every one with static shapes; with dynamic shapes, one whose
+        # dims are all static, and one that starts its storage on a PyTorch
+        # that keeps a zero offset static) at a symbolic storage offset
+        # instead, its sizes and strides the argument's: a proof then holds at
+        # every offset a call's tensor may start at, which the binding does not
+        # key (``_at_symbolic_storage_offset``).  A probe binding sets it,
+        # never a binding that compiles.
+        self.symbolic_storage_offsets = symbolic_storage_offsets
         self.index_dtype: torch.dtype = (
             index_dtype or settings.index_dtype or torch.int32
         )
+        self.wide_empty_grid = wide_empty_grid
         self._is_distributed = is_distributed
         self.process_group_name = None
-        self._backend = get_backend_class(settings.backend)()
+        self._backend = get_backend(settings.backend)
         self._backend.validate_environment()
+        rng_streams = self._backend.rng_streams()
+        if settings.cute_rng_stream not in rng_streams:
+            raise ValueError(
+                f"cute_rng_stream={settings.cute_rng_stream!r} is not supported by "
+                f"the {settings.backend} backend; expected one of "
+                f"{', '.join(rng_streams)}"
+            )
+        # The backend's per-compile state (``Backend.new_env_state``); read
+        # through the backend's typed accessor, never by name from core.
+        self.backend_state: object | None = self._backend.new_env_state()
         if (
             settings.debug_dtype_asserts
             and not self._backend.supports_debug_dtype_asserts
@@ -468,21 +913,27 @@ class CompileEnvironment:
                 "debug_dtype_asserts=True (it emits Triton tl.cast / "
                 "tl.static_assert checks)",
             )
+        if not settings.fp_contraction and not self._backend.controls_fp_contraction:
+            raise exc.BackendUnsupported(
+                self._backend.name,
+                "fp_contraction=False (no FMA contraction of float multiply-adds)",
+            )
         if self._backend.state is BackendState.EXPERIMENTAL:
             from torch._dynamo.utils import warn_once
 
             warn_once(
                 f"The '{self._backend.name}' backend is experimental and may have limited functionality.",
             )
+        warn_backend_recommendations(self._backend, device)
         # For dynamic kernels, keep 0/1 tensor dimensions symbolic so a kernel
         # first seen with size 0 or 1 can be reused for larger sizes.
-        self.shape_env = ShapeEnv(
+        self.shape_env = _GuardedShapeEnv(
             specialize_zero_one=settings.static_shapes,
             duck_shape=False,
             assume_static_by_default=settings.static_shapes,
         )
         # TODO(jansel): check for guards in the shapeenv
-        self.fake_mode = FakeTensorMode(shape_env=self.shape_env)
+        self.fake_mode = create_fake_tensor_mode(shape_env=self.shape_env)
         self.input_sources: dict[torch.Tensor, Source] = {}
         self._ambiguous_tensor_input_source_ids: set[int] = set()
         # Positive provenance for host allocations whose layout is fixed by the
@@ -496,34 +947,210 @@ class CompileEnvironment:
         # base alignment of any view of it.
         self._fresh_allocation_storages: set[torch.UntypedStorage] = set()
         self._zero_filled_allocation_storages: set[torch.UntypedStorage] = set()
+        # A host control-flow join has synthetic fake storage, not a runtime
+        # allocation. Retain original storage separately from watched Tensor
+        # owners: a view keeps its storage when its former owner calls set_.
+        self._joined_tensor_storage_origins: dict[
+            torch.UntypedStorage, tuple[torch.UntypedStorage, ...]
+        ] = {}
+        self._joined_tensor_storage_owners: dict[
+            torch.UntypedStorage,
+            tuple[tuple[torch.Tensor, torch.UntypedStorage], ...],
+        ] = {}
+        # Metadata belongs to Tensor objects, not their shared storage. A
+        # selected Tensor aliases an owner; a view of it has independent shape
+        # and stride metadata even though its storage origins are identical.
+        self._joined_tensor_metadata_owners: dict[
+            torch.Tensor, tuple[torch.Tensor, ...]
+        ] = {}
+        # Branches and zero-trip loop bodies share representative tensors.
+        # A storage replacement makes both old and new storage ambiguous even
+        # before a join is registered, including for ordinary tensor pairs.
+        self._invalidated_storage_provenance: set[torch.UntypedStorage] = set()
+        # Every tensor that the host code holds: an input, and each tensor
+        # that it makes (``TensorType`` of a host origin). A call of the host
+        # code reaches tensors beyond its arguments: one that an earlier call
+        # kept, or one held by a callable that it is given (a bound method,
+        # ``functools.partial``).
+        self._host_tensors: dict[torch.Tensor, None] = {}
+        # Whether the trace holds a selection: a tensor that is one of
+        # several tensors at a launch (``register_tensor_storage_join``).
+        self._host_selected_tensor = False
+        # Whether the host code pointed a tensor at another storage
+        # (``Tensor.set_``, ``torch.utils.swap_tensors``), or can have where
+        # the trace does not see it. The tensors of the trace then do not say
+        # which storage a tensor has at a launch: a statement that the trace
+        # ran may not run, a view keeps the storage that its tensor had when
+        # it was taken, and a selection is one of the tensors merged into it.
+        # ``track_runtime_layout_mutations`` sets it in two cases. A call
+        # left a tensor of the host code another storage than it had: the
+        # storages are compared at the call's two ends, also where the call
+        # raises. And the host code makes, once the trace holds a selection,
+        # a call that the trace runs as one opaque call: such a call can
+        # change a storage, take a view and put the storage back, which the
+        # comparison does not see, and without a selection the view has in
+        # the trace the storage that it has at a launch. What a call does at
+        # a launch and did not do in the trace sets nothing: a function that
+        # changes a storage by a state of its own, or by the value of a
+        # number that it is given. A schedule that depends on it asks the
+        # launch: the CuTe backend's grouped schedules do, by the alias guard
+        # of an output that is not proved fresh (``grouped_sink_alias_plan``,
+        # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
+        self.host_changed_tensor_storage = False
+        self.host_augmented_tensors: set[torch.Tensor] = set()
+        # Fresh allocations whose layout torch builds itself (every fresh
+        # factory but the ``*_strided`` ones), with their layout at allocation
+        # (``allocation_is_non_overlapping``).
+        self._torch_laid_out_allocations: dict[
+            torch.Tensor,
+            tuple[tuple[int | torch.SymInt, ...], tuple[int | torch.SymInt, ...]],
+        ] = {}
+        # A host-selected tensor can change layout without changing the input
+        # signature. Derived host results must not inherit a representative
+        # layout, even when input shapes and strides are otherwise static.
+        self._runtime_layout_storages: set[torch.UntypedStorage] = set()
+        self._runtime_layout_stride_symbols: dict[
+            torch.UntypedStorage, set[sympy.Symbol]
+        ] = {}
         self._runtime_arg_values_by_name: contextvars.ContextVar[
             dict[str, object] | None
         ] = contextvars.ContextVar(
             f"helion_runtime_arg_values_{id(self)}",
             default=None,
         )
-        self.cute_resolved_wrapper_plans: list[dict[str, object]] = []
-        # Dynamic reduction extents whose CuTe persistent thread layout was
-        # sized from the size hint; the bound kernel keys their power-of-2
-        # bucket once code generation has used one.
-        self.cute_hint_sized_reduction_extents: set[sympy.Expr] = set()
-        self.cute_fission_plan: MaterializedFissionPlan | None = None
-        self.cute_half_atomic_output_promotions: dict[str, torch.dtype] = {}
-        # Internal stage compilers may inherit a proved TensorMap-aligned view
-        # of an owning kernel input. Only the stage builder populates this set;
-        # ordinary input tensors still require their runtime cache-key proof.
-        self.cute_proven_tma_inputs: set[torch.Tensor] = set()
-        # Set by ``generate_ast`` while it regenerates a kernel whose
-        # register-tile lane nesting the split-time lowering rejected
-        # (``cute/register_tile_admission.py``); the persistent reduction
-        # strategy then keeps its rolled lane nesting.
-        self.cute_register_tile_disabled: bool = False
+        self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
+            contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
+        )
+        # Set while ``generate_ast`` regenerates a kernel whose tagged peer
+        # transport failed a late precondition (``TaggedPeerFallback``):
+        # its cross-rank pushes keep keyed peer counters.
+        self.tagged_peer_disabled: bool = False
+        # Set while ``generate_ast`` regenerates a kernel whose gluon ring the
+        # lowering rejected (``RingFallback``): the rejection's reason.
+        self.ring_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel whose ring's operand
+        # fills the lowering rejected (``RingFillFallback``): the reason.
+        self.ring_fills_disabled: str | None = None
+        # The warnings ``warn_dropped`` printed for this kernel.
+        self.dropped_requests: set[str] = set()
+        self._dispatch_guards_enforced: contextvars.ContextVar[bool] = (
+            contextvars.ContextVar(
+                f"helion_dispatch_guards_enforced_{id(self)}",
+                default=True,
+            )
+        )
+        # The storages of the inputs that a graph copies for each call of the
+        # code being generated (``graph_buffer_inputs``); None for the
+        # binding's own launches.
+        self._graph_cloned_inputs: contextvars.ContextVar[
+            frozenset[torch.UntypedStorage] | None
+        ] = contextvars.ContextVar(
+            f"helion_graph_cloned_inputs_{id(self)}",
+            default=None,
+        )
+        # Whether every call that this binding's code serves passed the
+        # binding's guard facts on input sizes (``keyed_size_equalities`` and
+        # the other relations that ``BoundKernel._guarded_input_facts`` keys).
+        # True for a bound kernel's own launches.  An AOT cache turns it off
+        # for good in a dynamic-shape binding that it takes
+        # (``AOTAutotuneCache._hold_to_exported_code``): the dispatcher of
+        # such a binding's export keys none of those facts, so the code is
+        # launched for inputs on either side of each, and the cache times
+        # the code that it exports.  The switch is for a lowering that would
+        # rest on such a fact: it reads the switch and does without.  It
+        # does not undo what the trace made of a fact: a size that a guard
+        # fixed is a constant in every shape computed after it, and the code
+        # keeps what was generated from those (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes).
+        self.guard_facts_enforced: bool = True
+        # Whether an AOT cache has taken this binding
+        # (``AOTAutotuneCache._hold_to_exported_code``): the cache exports
+        # its code into a module that is launched without the binding's
+        # dispatch, and times the code that it exports, so from then on the
+        # binding generates all its code as such a module's
+        # (``per_call_facts_enforced`` is False for good, in every thread
+        # and context that compiles for the binding).
+        self.per_call_facts_released: bool = False
+        self._call_fact_context: contextvars.ContextVar[
+            typing.Literal["bound", "static_aot", "unbound"]
+        ] = contextvars.ContextVar(
+            f"helion_call_fact_context_{id(self)}", default="bound"
+        )
+        self._input_alignment_limit: contextvars.ContextVar[int | None] = (
+            contextvars.ContextVar(
+                f"helion_input_alignment_limit_{id(self)}",
+                default=None,
+            )
+        )
+        self._symbolic_stride_sources: contextvars.ContextVar[frozenset[Source]] = (
+            contextvars.ContextVar(
+                f"helion_symbolic_stride_sources_{id(self)}",
+                default=frozenset(),
+            )
+        )
+        self._storage_facts_enforced: contextvars.ContextVar[bool] = (
+            contextvars.ContextVar(
+                f"helion_storage_facts_enforced_{id(self)}",
+                default=True,
+            )
+        )
+        # Set when an input is an outer trace's FakeTensor (``_to_fake_tensor``):
+        # its hints are the ones that trace chose, recorded here so that code
+        # generation refuses them whether or not the FakeTensor is still alive.
+        self._binds_outer_trace_inputs = False
+        # Set when bound inside Inductor lowering (``inductor_lowering_context``)
+        # so runtime-only pointer-alignment rewrites stay consistent with Dynamo
+        # capture's host semantic fingerprint.
+        self._binds_inductor_lowering = _IN_INDUCTOR_LOWERING.get()
+        # With ``Backend.orders_overlapping_inputs``: the fake storage id of
+        # each tensor argument that overlaps an earlier one at runtime, mapped
+        # to that one's, for the barrier walks (``_storage_ids``) and the tile
+        # dependencies (one allocation, ``DeviceIRAnalysis.tile_accesses``).
+        self.input_storage_aliases: dict[int, int] = {}
         # Host integer helpers such as cdiv/next_power_of_2 deliberately return
         # unbacked SymInts during tracing. Preserve the config expression beside
         # that symbol so a fixed block size derived from a user tunable can still
         # be resolved for each candidate configuration.
         self.config_value_expressions: dict[sympy.Expr, ConfigValueExpression] = {}
+        # The host helper call (``cdiv``, ``next_power_of_2``) behind each
+        # unbacked symbol such a helper returned over other symbols, such as
+        # block sizes, that are no config values: the operation and its
+        # arguments, an integer or a SymInt's expression each
+        # (``record_host_helper_call``).  A backend that must know what an
+        # allocation's extent counts reads it here; the symbol's own origin is
+        # only the tensor size it became.
+        self.host_helper_calls: dict[
+            sympy.Expr, tuple[str, tuple[int | sympy.Expr, ...]]
+        ] = {}
         self.block_sizes: list[BlockSizeInfo] = []
+        # The reduction dims a subscript's static extent allocated
+        # (``new_index_result``) and, for each one a reduction was lowered
+        # over, the number of block sizes when the first such reduction was
+        # (``record_reduction_over``).  Older versions padded such a subscript
+        # to the power of two its extent rounds up to, unless a full slice of
+        # the extent had a dim of its own, so that reduction allocated a
+        # reduction dim of the power of two then, and the configs they saved
+        # have reduction_loops entries for those dims
+        # (``DeviceIR._record_legacy_reduction_loops``).
+        self.subscript_extent_block_ids: set[int] = set()
+        self.subscript_extent_reductions: dict[int, int] = {}
+        # The static extents whose factory tensors device IR types on the dim
+        # of the full slices of that extent
+        # (``renew_factory_pinned_extents``).
+        self.factory_joined_extents: set[int] = set()
+        # The root device loop type propagation is typing
+        # (``TypePropagation.visit_For``); for each subscript extent's dim, the
+        # root loops whose subscripts typed it while its size was literal; the
+        # dims a full slice of their extent joined; and those a full slice
+        # joined in one of those loops.  Typed before a full slice of its
+        # extent in the same loop, such a subscript kept its padded size in
+        # older versions, and so did the reductions over it, also where the
+        # slice is inside a branch or an inner loop
+        # (``DeviceIR._padded_range_dims``).
+        self.typing_root_id: int | None = None
+        self.literal_subscript_roots: dict[int, set[int]] = {}
+        self.subscript_extents_joined_by_slice: set[int] = set()
+        self.subscript_extents_joined_in_loop: set[int] = set()
         self.debug_shape_renames: dict[sympy.Basic, sympy.Basic] = {}
         self._debug_shape_rename_override: contextvars.ContextVar[
             dict[sympy.Basic, sympy.Basic] | None
@@ -531,6 +1158,12 @@ class CompileEnvironment:
             f"helion_debug_shape_renames_{id(self)}",
             default=None,
         )
+        # The symbols of ``config_value_expressions`` no host variable names
+        # (a host helper written inline, ``block_size=[next_power_of_2(foo)]``):
+        # code generation substitutes the value each takes under the config
+        # it compiles (``config_constants``).  Recorded once the type pass has
+        # given host variables their origins (``propagate_types``).
+        self.inline_config_symbols: frozenset[sympy.Symbol] = frozenset()
         try:
             from ..runtime import get_num_sm
 
@@ -543,6 +1176,9 @@ class CompileEnvironment:
             device=device,
             num_sm=_num_sm,
             log_restrictions_verbose=settings.autotune_log_search_space_verbose,
+        )
+        self.config_spec.timed_in_sequence_cycles = (
+            settings.autotune_prelude_regime == "cycle"
         )
         # Correctness facts registered by compiler heuristics can depend on
         # dynamic runtime inputs even when seed generation is disabled or later
@@ -558,30 +1194,83 @@ class CompileEnvironment:
         # TODO(hinriksnaer): tracing state, not env config. move to CompilerState?
         self.kernel_min_element_bits: int = 32  # smallest dtype bits across all tensors
         self.specialized_vars: set[sympy.Symbol] = set()
+        # The specialized_vars that were 1 at this binding. Unlike
+        # hl.specialize, they can differ between bindings of one signature,
+        # whose dispatch schema the first binding publishes; each stays a
+        # guard fact so it keys every bound kernel.
+        self.singleton_vars: set[sympy.Symbol] = set()
         # Input sizes code generation relied on being equal (a block store
-        # bounded by its tensor covering the tile's loop) only at this
-        # binding's values; like a guard, each keys the bound kernel.
+        # bounded by its tensor covering the tile's loop), or on having their
+        # values (a block size it reads as an integer, ``from_config_int``),
+        # only at this binding's values; like a guard, each keys the bound
+        # kernel.
         self.keyed_size_equalities: set[tuple[sympy.Symbol, sympy.Expr]] = set()
         self.specialized_strides: set[TensorPropertySource] = set()
         # Config-backed values created by hl.register_tunable().
         self.tunable_symbols: set[sympy.Symbol] = set()
+        # Revisit a declaration with the same symbol after validating its
+        # snapshot. Separate call contexts need separate host variable origins.
+        self.tunable_values: dict[
+            tuple[str, tuple[ExtendedAST, ...]],
+            torch.SymInt | torch.SymFloat | torch.SymBool,
+        ] = {}
+        # Repeated visits reuse exact built-in domain snapshots. Keep originals
+        # alive so object IDs cannot be recycled; custom fragments stay shared.
+        self.tunable_fragment_snapshots: dict[
+            int, tuple[ConfigSpecFragment, ConfigSpecFragment]
+        ] = {}
+        # Exact primitive globals before normal symbolification. Fragment
+        # constructors may snapshot these values without reading the source
+        # again. Only operations with fully proved scalar operands extend it;
+        # dynamic inputs and untracked helper expressions never enter this map.
+        # Retain scalar occurrences, not SymPy expressions: algebraic
+        # simplification can erase floating rounding, signed zero and inputs.
+        # The strong scalar reference also prevents object-id reuse. These
+        # records never own runtime tensors or enter persistent cache keys.
+        self.fragment_global_literals: dict[
+            int,
+            tuple[torch.SymInt | torch.SymFloat | torch.SymBool, int | float | bool],
+        ] = {}
+        self._symbolic_fragment_domain_warned = False
         self.tensor_descriptor_layout_guards: dict[
             Source, TensorDescriptorLayoutGuard
         ] = {}
+        # By ``tensor_descriptor_alignment_keys``: one guard for an input's own
+        # accesses, one for the views derived from it at a constant traced
+        # storage offset and one for its storage base.
         self.tensor_descriptor_alignment_guards: dict[
-            Source, TensorDescriptorAlignmentGuard
+            tuple[Source, bool | str], TensorDescriptorAlignmentGuard
         ] = {}
-        self.bound_tensor_descriptor_alignments: dict[Source, bool] = {}
+        self.bound_tensor_descriptor_alignments: dict[
+            tuple[Source, bool | str], bool
+        ] = {}
         self.runtime_input_specializations: dict[str, RuntimeInputSpecialization] = {}
+        # Original inputs/proxies are retained only until frontend compilation
+        # completes. Identity witnesses never become serialized cache-key data.
+        self._container_identities: dict[int, tuple[object, _ContainerIdentity]] = {}
+        # Opaque Python container identities cannot be guarded by value metadata.
+        self.requires_fresh_binding = False
+        # A host torch.ops call reached the torch-mode check
+        # (type_info._is_known_host_call): the cache key records its answer.
+        self.torch_mode_sensitive = False
+        # Opaque helper calls can inspect a fragment's Python identity. Their
+        # bindings retain explicit constexpr owners and need a bounded cache.
+        self.has_opaque_fragment_inputs = False
         # Immutable classifier outputs captured from the arguments that created
         # this BoundKernel.  Codegen may run later and obtain those arguments
         # through weak references, after their storage metadata has changed.
         # Runtime-dependent optimizations must match this snapshot before they
         # consume a live alignment or aliasing fact.
         self.bound_runtime_input_specialization_results: dict[str, typing.Hashable] = {}
+        # Relocatable metadata facts are exported without granting the reusable
+        # storage-property/cache promises of the mapping above.
+        self.bound_metadata_specialization_results: dict[str, typing.Hashable] = {}
         self._tensor_input_source_cache: dict[int, Source | None] = {}
         self.jagged_tile_parent_ids: dict[int, list[int]] = {}
         self.jagged_tile_mask_shapes: dict[int, list[torch.SymInt]] = {}
+        # block id -> (begin, step) of every loop over that block, as the
+        # loop's call gave them (``register_loop_start``).
+        self.loop_starts: dict[int, list[tuple[object, object]]] = {}
         # Set by the Pallas backend when worklist grouping is 1 or 2 and
         # detect_compact_worklist_plan succeeds; gates the compact-worklist
         # codegen path (see helion/_compiler/pallas/compact_worklist.py).
@@ -605,12 +1294,21 @@ class CompileEnvironment:
         # (e.g. compact_block != ordered_block); resident caching sizes its window to a
         # multiple of THIS so a single ordered tile read always fits the window.
         self.compact_worklist_ordered_block: int = 1
+        # Sublane tiling of the in-kernel worklist.
+        self.compact_worklist_sublane: int = 1
+        # Row bucket of plans with static inner loops (pallas_worklist_bucket_rows
+        # below the compact block), else 0: each work item runs the compact body
+        # on its live rows rounded up to a multiple of it.
+        self.compact_worklist_bucket_rows: int = 0
         # Offsets-tensor parameter names the generated _build_worklist takes, in
         # order (set when the builder is emitted); used by the launcher to map
         # them to host-call arg positions.
         self.compact_worklist_offset_params: list[str] = []
         self._symint_cache: dict[object, torch.SymInt] = {}
         self._input_symint_cache: dict[Source, torch.SymInt] = {}
+        # Whether type propagation is typing the target of an assignment of
+        # a number (``subscript_that_nothing_compares``).
+        self._uncompared_subscript = False
         self._foreign_symint_cache: dict[
             tuple[int, sympy.Expr], int | torch.SymInt
         ] = {}
@@ -621,17 +1319,44 @@ class CompileEnvironment:
         # signal-pad clamp is symm-mem-specific and left to
         # restrict_pid_types_for_persistent().
         if settings.autotune_force_persistent:
-            self._disallow_nonpersistent_pid_types(
-                reason="autotune_force_persistent is set"
-            )
+            self.require_persistent(reason="autotune_force_persistent is set")
 
         # TODO(hinriksnaer): tracing flag, not env config. move to CompilerState?
         self.has_barrier: bool = False
         # hl.pdl_* ops in source order, run at kernel entry or exit.
         self.pdl_entry: list[str] = []
         self.pdl_exit: list[str] = []
+        # Top-level loops ahead of the entry hl.pdl_wait() (pre-wait loops: the
+        # first roots, prefetch-only), and how many of them run at entry before
+        # the wait (0 where the wait is not emitted: they stay ordinary roots),
+        # at ``pdl_entry[pdl_pre_wait_at]``.
+        self.pdl_pre_wait_loops: int = 0
+        self.pdl_pre_wait_roots: int = 0
+        self.pdl_pre_wait_at: int = 0
+        # The root a trigger between top-level loops precedes (it also stays in
+        # ``pdl_exit``, where a kernel that cannot place it runs it).
+        self.pdl_trigger_root: int | None = None
+        # hl.prefetch_code() calls (on targets whose code it can prefetch), in
+        # source order: None prefetches the kernel's native code into L2 at entry,
+        # a root index where the kernel reaches that top-level loop.
+        self.prefetch_code_sites: list[int | None] = []
 
-    def _disallow_nonpersistent_pid_types(self, reason: str | None = None) -> None:
+    def warn_symbolic_fragment_domain(self) -> None:
+        """Emit at most once per binding, subject to Python's warning filters."""
+        if not self._symbolic_fragment_domain_warned:
+            self._symbolic_fragment_domain_warned = True
+            location = current_location()
+            warnings.warn_explicit(
+                "Symbolic config fragment domains are deprecated. Use hl.constexpr "
+                "for domain values, or hl.specialize for integer shapes and arguments. "
+                "Legacy fixed configs remain supported; symbolic domains are not "
+                "snapshotted and autotuning may fail when it evaluates them.",
+                FutureWarning,
+                filename=location.filename,
+                lineno=location.lineno or 0,
+            )
+
+    def require_persistent(self, reason: str | None = None) -> None:
         """Restrict the search space to persistent kernels. Idempotent."""
         for pid_type in ("flat", "xyz"):
             self.config_spec.disallow_pid_type(pid_type, reason=reason)
@@ -652,7 +1377,7 @@ class CompileEnvironment:
         symm-mem-only constraint, so a barrier-only kernel keeps its full
         ``max_num_sm_multiplier`` range.
         """
-        if not dist.is_initialized():
+        if not dist.is_initialized() or not self.backend.kernels_sync_across_ranks:
             return
 
         # Two independent signals: a barrier forces persistent pid_types, while a
@@ -672,7 +1397,7 @@ class CompileEnvironment:
         if not uses_symm_mem and not self.has_barrier:
             return
 
-        self._disallow_nonpersistent_pid_types(
+        self.require_persistent(
             reason="a distributed process group is initialized (persistent "
             "kernels required)"
         )
@@ -725,6 +1450,263 @@ class CompileEnvironment:
             self._runtime_arg_values_by_name.reset(token)
 
     @property
+    def runtime_args(self) -> tuple[object, ...] | None:
+        """The arguments of the call or the search that code is being
+        generated or compiled for, every one of them in the order of the
+        kernel's parameters, the defaults that a call leaves out included;
+        None outside one.  A late specialization is evaluated on them
+        (``BoundKernel._extend_descriptor_specializations``).
+        ``runtime_arg_values_by_name`` is what code generation reads: the
+        tensors among them, by parameter name
+        (``BoundKernel._compiling_for``)."""
+        return self._runtime_args.get()
+
+    @contextlib.contextmanager
+    def use_runtime_args(self, args: tuple[object, ...]) -> typing.Iterator[None]:
+        token = self._runtime_args.set(args)
+        try:
+            yield
+        finally:
+            self._runtime_args.reset(token)
+
+    @property
+    def dispatch_guards_enforced(self) -> bool:
+        """Whether every call the code being generated serves passed this
+        binding's dispatch guards, so that what its cache key fixes (exact
+        input sizes and strides under ``input_tensor_metadata``, the size and
+        stride residues of a runtime input specialization) holds for each of
+        them.
+
+        True for the bound kernel's own launches: dispatch routes a call to it
+        only when the call matches its key.  False while Inductor renders the
+        kernel into a dynamic-shape graph (``without_dispatch_guards``): it
+        binds the kernel to placeholder inputs (every dynamic size 64, every
+        dynamic stride 1) and runs the code at every size the graph accepts.
+        """
+        return self._dispatch_guards_enforced.get()
+
+    @contextlib.contextmanager
+    def without_dispatch_guards(
+        self, symbolic_strides: typing.Collection[Source] = ()
+    ) -> typing.Iterator[None]:
+        """Generate code that runs without this binding's dispatch guards, for
+        calls whose inputs in ``symbolic_strides`` (``tensor_input_sources``)
+        come at any strides (``traced_strides_hold``)."""
+        token = self._dispatch_guards_enforced.set(False)
+        strides_token = self._symbolic_stride_sources.set(frozenset(symbolic_strides))
+        try:
+            yield
+        finally:
+            self._symbolic_stride_sources.reset(strides_token)
+            self._dispatch_guards_enforced.reset(token)
+
+    @property
+    def per_call_facts_enforced(self) -> bool:
+        """Whether every call the code being generated serves comes through
+        this binding's dispatch, which holds each call to the binding's
+        cache key.
+
+        True for the bound kernel's own launches.  False while code is
+        generated that is launched without this binding's dispatch
+        (``without_per_call_facts``): a dependency-free export and an
+        ahead-of-time standalone module select by the arguments' metadata
+        and hold no cache key, and Inductor launches what it renders of the
+        binding from its graph (``inductor_call_facts``), so nothing that
+        rests on the key, or on what the binding asks of a call that it
+        launches, holds of their calls.
+
+        One of three switches, each for other facts of a call.
+        ``dispatch_guards_enforced`` holds the sizes and strides that the
+        key fixes, and is off while Inductor renders the kernel into a
+        dynamic-shape graph.  ``guard_facts_enforced`` holds the guard
+        facts on input sizes, and an ahead-of-time cache turns it off for
+        good in a binding without static shapes.  This one is off around
+        the generation of such a module, and for good in a binding that an
+        ahead-of-time cache has taken (``per_call_facts_released``): the
+        cache times the code that it exports, so the binding compiles no
+        config for a measurement that its export would refuse.  Any other
+        binding's own launches keep what rests on the key.
+        """
+        return (
+            not self.per_call_facts_released
+            and self._call_fact_context.get() == "bound"
+        )
+
+    @property
+    def can_guard_static_aot_call(self) -> bool:
+        """An AOT cache's own measured call or the exact static export of it.
+        Both enter the generated host function. Inductor and dependency-free
+        code generation may bypass it and cannot use its call guard.
+        """
+        return (
+            self.per_call_facts_released
+            and self.settings.static_shapes
+            and self._call_fact_context.get() != "unbound"
+        )
+
+    @contextlib.contextmanager
+    def without_per_call_facts(
+        self, *, static_aot: bool = False
+    ) -> typing.Iterator[None]:
+        """Generate code for a module that is launched without this
+        binding's dispatch (``per_call_facts_enforced``)."""
+        token = self._call_fact_context.set(
+            "static_aot"
+            if static_aot and self._call_fact_context.get() != "unbound"
+            else "unbound"
+        )
+        try:
+            yield
+        finally:
+            self._call_fact_context.reset(token)
+
+    @contextlib.contextmanager
+    def binding_call_facts(self) -> typing.Iterator[None]:
+        """Generate code for this binding's own launches: its dispatch guards
+        hold, and its inputs keep their traced strides and the base alignment
+        of its key (undoing ``without_dispatch_guards`` and
+        ``limit_input_alignment``)."""
+        tokens = (
+            self._dispatch_guards_enforced.set(True),
+            self._symbolic_stride_sources.set(frozenset()),
+            self._input_alignment_limit.set(None),
+            self._graph_cloned_inputs.set(None),
+        )
+        try:
+            yield
+        finally:
+            self._graph_cloned_inputs.reset(tokens[3])
+            self._input_alignment_limit.reset(tokens[2])
+            self._symbolic_stride_sources.reset(tokens[1])
+            self._dispatch_guards_enforced.reset(tokens[0])
+
+    @property
+    def symbolic_stride_sources(self) -> frozenset[Source]:
+        """The inputs whose strides vary across the calls the code being
+        generated serves (``without_dispatch_guards``); none for the bound
+        kernel's own launches."""
+        return self._symbolic_stride_sources.get()
+
+    @property
+    def storage_facts_enforced(self) -> bool:
+        """Whether every call the code being generated serves was asked
+        which of its tensor arguments share memory: the storage facts that a
+        binding keys (``register_tensor_alias_specializations``) and that a
+        proof of two arguments' disjoint storage rests on
+        (``tensors_have_proven_disjoint_storage``).
+
+        True for the bound kernel's own launches, whose dispatch holds each
+        call to the key, and wherever a module carries the facts as a check
+        of its own on every call: a dependency-free CuTe export validates
+        them in its launcher (``_standalone_validate_aliases``), and the
+        ahead-of-time cache's module under a structural policy exports
+        their guard (``export_runtime_guards``).  False while the
+        ahead-of-time cache generates its standalone module without a
+        structural policy (``without_storage_facts``): its static variants
+        select by the call's key (``_standalone_call_key``), in which two
+        views of one memory are two tensors, its configs by its heuristic,
+        and neither exports a runtime input specialization.
+
+        Inductor's render of a kernel into a ``torch.compile`` graph does
+        not enter it, though no dispatch of the binding holds the graph's
+        calls.  Of the two rules that read the flag, one is asked only of a
+        kernel that stores through a stack tensor by ``hl.store`` under an
+        ``extra_mask``, which a capture refuses, and the other, a grouped
+        worklist's alias plan, judges a graph's code by the graph's own fact
+        (``inputs_are_graph_buffers``).
+        """
+        return self._storage_facts_enforced.get()
+
+    @contextlib.contextmanager
+    def without_storage_facts(self) -> typing.Iterator[None]:
+        """Generate code for a module that asks no call which of its tensor
+        arguments share memory (``storage_facts_enforced``)."""
+        token = self._storage_facts_enforced.set(False)
+        try:
+            yield
+        finally:
+            self._storage_facts_enforced.reset(token)
+
+    @property
+    def input_alignment_limit(self) -> int | None:
+        """The modulus, in bytes, of the input base-pointer residues that hold
+        for every call the code being generated serves, or None for those
+        the binding records.
+
+        None for the bound kernel's own launches: dispatch checks each
+        residue its runtime input specializations record.  Inductor renders
+        the kernel for its graph's inputs and buffers
+        (``limit_input_alignment``), which it aligns only to
+        ``GPU_ALIGN_BYTES``; the placeholder inputs it binds the kernel to
+        reproduce their residues only modulo that, static graphs included.
+        """
+        return self._input_alignment_limit.get()
+
+    def input_residues_hold_modulo(self, alignment: int) -> bool:
+        """Whether the bound base residues hold modulo ``alignment`` bytes for
+        every call the code being generated serves: always, unless an Inductor
+        render's ``input_alignment_limit`` is not a multiple of it."""
+        limit = self.input_alignment_limit
+        return limit is None or limit % alignment == 0
+
+    @contextlib.contextmanager
+    def limit_input_alignment(self, limit: int) -> typing.Iterator[None]:
+        """Generate code for callers that align inputs only to ``limit`` bytes."""
+        token = self._input_alignment_limit.set(limit)
+        try:
+            yield
+        finally:
+            self._input_alignment_limit.reset(token)
+
+    @property
+    def inputs_are_graph_buffers(self) -> bool:
+        """Whether the code being generated runs on the buffers of a graph
+        that calls it (``graph_buffer_inputs``), not on the tensors of the
+        calls that dispatch routes to this binding.
+
+        Inductor binds the kernel to example tensors, each in an allocation
+        of its own, and runs the code on its graph's buffers, which may
+        share memory whatever the examples' storages say
+        (``graph_gives_own_memory``).
+        """
+        return self._graph_cloned_inputs.get() is not None
+
+    def graph_gives_own_memory(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` has memory of its own at every call of the
+        code being generated for a graph (``inputs_are_graph_buffers``):
+        each storage that it may have (``tensor_storage_provenance``) is a
+        fresh allocation of the kernel's or that of an input that the graph
+        copies for the call.  Any other tensor is a buffer of the graph's,
+        or may be one; so is a tensor whose storage facts a host call
+        voided."""
+        cloned = self._graph_cloned_inputs.get()
+        assert cloned is not None, "not generating code for a graph"
+        provenance = self.tensor_storage_provenance(tensor)
+        return provenance is not None and all(
+            fresh or origin in cloned for origin, fresh in provenance
+        )
+
+    @contextlib.contextmanager
+    def graph_buffer_inputs(
+        self, cloned: typing.Iterable[torch.Tensor]
+    ) -> typing.Iterator[None]:
+        """Generate code that a graph runs on its own buffers, where the
+        graph hands the kernel a copy, made for the call, of each of its
+        inputs in ``cloned``.
+
+        What the code reads of this adds a check to a launch and refuses no
+        config, so the caches of tuned configs do not key by it
+        (``BoundKernel.extra_cache_key``).
+        """
+        token = self._graph_cloned_inputs.set(
+            frozenset(tensor.untyped_storage() for tensor in cloned)
+        )
+        try:
+            yield
+        finally:
+            self._graph_cloned_inputs.reset(token)
+
+    @property
     def active_debug_shape_renames(self) -> dict[sympy.Basic, sympy.Basic]:
         return self._debug_shape_rename_override.get() or self.debug_shape_renames
 
@@ -754,6 +1736,39 @@ class CompileEnvironment:
             expr = expr.xreplace(subs)
         return expr
 
+    def static_kernel_tensor_extent(self, size: int | torch.SymInt) -> int | None:
+        """Resolve a logical tensor extent without treating a tile as its full axis."""
+        if isinstance(size, int):
+            return size
+        expr = self.specialize_expr(self.shape_env.simplify(size._sympy_()))
+        block_id = self.resolve_block_id(size)
+        if not isinstance(expr, sympy.Integer) and block_id is not None:
+            block = self.block_sizes[block_id]
+            if block.reduction:
+                # Full-axis loads carry a reduction block symbol even when
+                # the logical extent is constant. Tiled axes do not.
+                expr = self.specialize_expr(self.shape_env.simplify(block.numel))
+        return int(expr) if isinstance(expr, sympy.Integer) else None
+
+    def config_constants(self, expr: sympy.Expr, config: Config) -> sympy.Expr:
+        """``expr`` with each of ``inline_config_symbols`` replaced by the
+        value it takes under ``config`` (``config_value_expressions``)."""
+        if not self.inline_config_symbols:
+            return expr
+        free = expr.free_symbols
+        symbols = [symbol for symbol in self.inline_config_symbols if symbol in free]
+        if not symbols:
+            return expr
+        # pyrefly: ignore [bad-return]
+        return expr.xreplace(
+            {
+                symbol: sympy.Integer(
+                    self.config_value_expressions[symbol].evaluate(config)
+                )
+                for symbol in symbols
+            }
+        )
+
     def register_tensor_descriptor_layout_guard(
         self,
         fake_tensor: torch.Tensor,
@@ -763,27 +1778,32 @@ class CompileEnvironment:
         has_derived_block_extent: bool = False,
     ) -> None:
         """Specialize kernels on replayable tensor-descriptor predicates."""
+        if not tensor_descriptor_supports_dtype(fake_tensor.dtype):
+            # No descriptor takes this tensor (``TensorDescriptorIndexingStrategy``
+            # declines it), so its layout cannot change the code.
+            return
         source = self.tensor_input_source(fake_tensor)
         has_direct_source = source is not None and _is_supported_tensor_input_source(
             source
         )
-        # The 16-byte base-address requirement belongs to CUDA TMA. Other
-        # tensor-descriptor backends retain their existing legality checks and
-        # must not acquire a CUDA-specific runtime specialization.
-        alignment_source = (
-            self.tensor_descriptor_alignment_source(fake_tensor)
-            if self.backend_name == "triton" and self.device.type == "cuda"
-            else None
+        # Triton tensor descriptors need a 16-byte aligned base on CUDA (TMA)
+        # and on XPU, where a descriptor over a misaligned base reads from
+        # the address rounded down.  Other tensor-descriptor backends retain
+        # their existing legality checks and must not acquire this runtime
+        # specialization.
+        alignment_keys = (
+            self.tensor_descriptor_alignment_keys(fake_tensor)
+            if self.backend.uses_triton_compiler and self.device.type in ("cuda", "xpu")
+            else ()
         )
-        if alignment_source is not None:
+        for alignment_key in alignment_keys:
             alignment_guard = self.tensor_descriptor_alignment_guards.setdefault(
-                alignment_source, TensorDescriptorAlignmentGuard()
+                alignment_key, TensorDescriptorAlignmentGuard()
             )
             if memory_op_index is not None:
                 alignment_guard.memory_op_indices.add(memory_op_index)
             if atomic_op_index is not None:
                 alignment_guard.atomic_op_indices.add(atomic_op_index)
-            alignment_guard.requires_zero_storage_offset |= not has_direct_source
 
         if not has_direct_source:
             return
@@ -809,11 +1829,55 @@ class CompileEnvironment:
             and source in self.tensor_descriptor_layout_guards
         )
 
+    def register_prefetch_alignment_guard(self, fake_tensor: torch.Tensor) -> None:
+        """Key the bound kernel on the base alignment of an input a prefetch
+        can read as TMA boxes: its tensor map needs a 16-byte aligned base on
+        every launch, and nothing else (a prefetch of a view derived from the
+        input too keys the input's own guard, and the storage bases its
+        ``tensor_descriptor_alignment_keys`` name)."""
+        for key in self._prefetch_alignment_keys(fake_tensor):
+            self.tensor_descriptor_alignment_guards.setdefault(
+                key, TensorDescriptorAlignmentGuard()
+            ).prefetch = True
+
+    def _prefetch_alignment_keys(
+        self, fake_tensor: torch.Tensor
+    ) -> tuple[tuple[Source, bool | str], ...]:
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+        return ((keys[0][0], False), *keys[1:]) if keys else ()
+
+    def register_native_packed_mxfp8_guard(self, fake_tensor: torch.Tensor) -> None:
+        """Key the bound kernel on what the native packed MXFP8 lowering
+        reads of an input it loads through a host descriptor, whatever
+        ``indexing`` says (``triton/packed_mxfp8.py``): the base alignment,
+        the layout signature and whether each extent is empty, one or more.
+        The input's memory-op guards are registered first."""
+        source = self.tensor_input_source(fake_tensor)
+        if source is not None and source in self.tensor_descriptor_layout_guards:
+            self.tensor_descriptor_layout_guards[source].native_packed_mxfp8 = True
+        for alignment_key in self.tensor_descriptor_alignment_keys(fake_tensor):
+            if alignment_key in self.tensor_descriptor_alignment_guards:
+                self.tensor_descriptor_alignment_guards[
+                    alignment_key
+                ].native_packed_mxfp8 = True
+
+    def prefetch_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool | None:
+        """Whether every launch of the bound kernel gives a prefetch of
+        ``fake_tensor`` a 16-byte aligned base: the bound kernel's snapshot of
+        its owner input, keyed by ``register_prefetch_alignment_guard``; None
+        when no guard keys it (no tensor-form prefetch of it)."""
+        keys = self._prefetch_alignment_keys(fake_tensor)
+        bound = self.bound_tensor_descriptor_alignments
+        if not keys or any(key not in bound for key in keys):
+            return None
+        return all(bound[key] for key in keys)
+
     def tensor_descriptor_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool:
         """Whether a tensor descriptor can prove its runtime base is 16B aligned."""
-        source = self.tensor_descriptor_alignment_source(fake_tensor)
-        if source in self.bound_tensor_descriptor_alignments:
-            return self.bound_tensor_descriptor_alignments[source]
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+        bound = self.bound_tensor_descriptor_alignments
+        if keys and all(key in bound for key in keys):
+            return all(bound[key] for key in keys)
         runtime_value = self.runtime_value_for_tensor(fake_tensor)
         if _concrete_tensor_base_is_aligned(runtime_value):
             return True
@@ -831,20 +1895,25 @@ class CompileEnvironment:
         )
 
     def _tensor_input_storage_owners(
-        self, fake_tensor: torch.Tensor
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[tuple[torch.Tensor, Source], ...]:
         """Trace an exact view to inputs sharing its storage, not disjoint inputs.
 
         This is provenance only. Different fake storages do not establish any
         runtime alias fact. Static/exact layouts retain the traced view/copy
-        decision when a bound kernel is reused.
+        decision when a bound kernel is reused.  ``symbolic_sizes`` admits a
+        symbolically exact view with symbolic sizes (a base-offset proof,
+        which no size enters).
         """
         if (
             not (
                 self.settings.static_shapes
                 or self.tensor_layout_is_symbolically_exact(fake_tensor)
             )
-            or not all(isinstance(value, int) for value in fake_tensor.size())
+            or not (
+                symbolic_sizes
+                or all(isinstance(value, int) for value in fake_tensor.size())
+            )
             or not all(isinstance(value, int) for value in fake_tensor.stride())
         ):
             return ()
@@ -857,9 +1926,11 @@ class CompileEnvironment:
     def tensor_storage_input_source(self, fake_tensor: torch.Tensor) -> Source | None:
         """Find a unique input owner for a whole-storage runtime predicate.
 
-        Unlike pointer alignment, storage-span disjointness also applies to
-        nonzero-offset views. The caller must still establish its registered,
-        cache-key-backed runtime predicate on the returned input Source.
+        Storage-span disjointness applies to a view at any offset (pointer
+        alignment only to one a multiple of 16 bytes past its owner,
+        ``tensor_descriptor_alignment_source``). The caller must still
+        establish its registered, cache-key-backed runtime predicate on the
+        returned input Source.
         """
         source = self.tensor_input_source(fake_tensor)
         if source is not None and _is_supported_tensor_input_source(source):
@@ -876,70 +1947,135 @@ class CompileEnvironment:
         return source
 
     def tensor_alignment_owner(
-        self, fake_tensor: torch.Tensor
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[Source, int] | None:
         """The input whose runtime base ``fake_tensor`` starts a fixed number of bytes past.
 
         A direct input is its own owner at offset zero.  A statically exact
-        view of the storage of exactly one zero-offset input starts
-        ``storage_offset * element_size`` bytes past that input's base, so
-        its base residue follows from the owner's bound residue and the
-        static offset.  Layout legality remains a separate proof.
+        view of the storage of exactly one input starts the difference of
+        their byte storage offsets past that input's base, so its base residue
+        follows from the owner's bound residue whenever that difference is a
+        constant (with dynamic shapes, both offsets may carry the input's
+        symbolic storage offset).  A view of a storage several inputs share
+        has none here: the residue also needs their storage bases
+        (``tensor_descriptor_alignment_keys``).  Layout legality remains a
+        separate proof.  ``symbolic_sizes`` also admits a view with symbolic
+        sizes and static strides (a dynamic kernel's ``x.view(m, ...)``):
+        no size enters the base, which only the register-MMA DAG's
+        callers (``cute_tensor_base_is_aligned``) read this way so far.
         """
+        owner = self._tensor_alignment_owner(fake_tensor, symbolic_sizes=symbolic_sizes)
+        if owner is None or len(owner[2]) > 1:
+            return None
+        return owner[0], owner[1]
+
+    def _tensor_alignment_owner(
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
+    ) -> tuple[Source, int, tuple[Source, ...]] | None:
+        """``tensor_alignment_owner``, with the inputs whose storage
+        ``fake_tensor`` may lie in at run time.  Where several inputs share
+        the storage (views of one tensor, under dynamic shapes) the owner is
+        the one whose storage offset ``fake_tensor``'s is a constant distance
+        past, but a later call may pass those inputs in separate storages
+        (the cache key does not tell disjoint aliases from separate
+        allocations), and the view then lies in any one of them."""
         source = self.tensor_input_source(fake_tensor)
         if source is not None and _is_supported_tensor_input_source(source):
-            return source, 0
-        storage_offset = fake_tensor.storage_offset()
+            return source, 0, (source,)
         if (
-            not isinstance(storage_offset, int)
-            or not (
+            not (
                 self.settings.static_shapes
                 or self.tensor_layout_is_symbolically_exact(fake_tensor)
             )
-            or not all(isinstance(value, int) for value in fake_tensor.size())
+            or not (
+                symbolic_sizes
+                or all(isinstance(value, int) for value in fake_tensor.size())
+            )
             or not all(isinstance(value, int) for value in fake_tensor.stride())
         ):
             return None
 
-        def is_zero_offset(tensor: torch.Tensor) -> bool:
+        def byte_offset(tensor: torch.Tensor) -> sympy.Expr:
             offset = tensor.storage_offset()
-            return isinstance(offset, int) and offset == 0
+            expr = (
+                offset._sympy_()
+                if isinstance(offset, torch.SymInt)
+                else sympy.Integer(offset)
+            )
+            return sympy.Mul(expr, tensor.element_size())
 
-        owners = tuple(
-            (tensor, candidate)
-            for tensor, candidate in self._tensor_input_storage_owners(fake_tensor)
-            if is_zero_offset(tensor)
-            and _is_supported_tensor_input_source(candidate)
-            and id(tensor) not in self._ambiguous_tensor_input_source_ids
+        candidates = self._tensor_input_storage_owners(
+            fake_tensor, symbolic_sizes=symbolic_sizes
         )
-        if len(owners) != 1:
+        owners = [
+            (candidate, delta)
+            for tensor, candidate in candidates
+            if (
+                # pyrefly: ignore [unsupported-operation]
+                delta := sympy.expand(byte_offset(fake_tensor) - byte_offset(tensor))
+            ).is_Integer
+            and id(tensor) not in self._ambiguous_tensor_input_source_ids
+        ]
+        if len(owners) != 1 or not all(
+            _is_supported_tensor_input_source(candidate) for _, candidate in candidates
+        ):
             return None
-        return owners[0][1], storage_offset * fake_tensor.element_size()
+        return (
+            owners[0][0],
+            int(owners[0][1]),
+            tuple(candidate for _, candidate in candidates),
+        )
+
+    def tensor_descriptor_alignment_keys(
+        self, fake_tensor: torch.Tensor
+    ) -> tuple[tuple[Source, bool | str], ...]:
+        """The alignment guards a descriptor of ``fake_tensor`` needs, empty
+        when none proves its base 16-byte aligned.
+
+        First its owner's (``_tensor_alignment_owner``, when ``fake_tensor``
+        starts a multiple of 16 bytes past it): the owner's base, and whether
+        ``fake_tensor`` is a view derived from it at a constant traced storage
+        offset.  Such a view's guard also requires the input at a zero storage
+        offset: there the view's storage offset, which the trace fixes, is its
+        distance past the input.  A view whose offset carries the input's
+        symbolic one (dynamic shapes) is a constant distance past the input's
+        base at any offset.  Where several inputs share the storage, then the
+        storage base of each (``STORAGE_BASE_ALIGNMENT``): the view lies that
+        distance past the owner's offset in one of their storages, so its base
+        residue is the distance's when every storage base is aligned."""
+        owner = self._tensor_alignment_owner(fake_tensor)
+        if owner is None or owner[1] % 16 != 0:
+            return ()
+        source, _, candidates = owner
+        key = (
+            source,
+            source != self.tensor_input_source(fake_tensor)
+            and not _storage_offset_is_symbolic(fake_tensor),
+        )
+        if len(candidates) == 1:
+            return (key,)
+        return (key, *((input_, STORAGE_BASE_ALIGNMENT) for input_ in candidates))
 
     def tensor_descriptor_alignment_source(
         self, fake_tensor: torch.Tensor
     ) -> Source | None:
-        """Find the input whose base-alignment predicate applies to ``fake_tensor``.
-
-        A zero-offset, statically exact view has the same data pointer as its
-        unique input storage owner.  Layout legality remains a separate proof;
-        this only lets the descriptor reuse that owner's runtime alignment guard.
-        """
-        owner = self.tensor_alignment_owner(fake_tensor)
-        if owner is None or owner[1] != 0:
-            return None
-        return owner[0]
+        """The input whose base-alignment guard a descriptor of
+        ``fake_tensor`` reuses (``tensor_descriptor_alignment_keys``): itself,
+        or the input ``_tensor_alignment_owner`` names for a statically exact
+        view starting a constant multiple of 16 bytes past it (e.g. a
+        row-block slice of a weight).  Layout legality remains a separate
+        proof."""
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+        return keys[0][0] if keys else None
 
     def snapshot_tensor_descriptor_alignments(
         self, root_values: typing.Mapping[str, object]
     ) -> None:
         """Capture descriptor base-alignment facts for this bound kernel."""
         self.bound_tensor_descriptor_alignments = {
-            source: _concrete_tensor_satisfies_alignment_guard(
-                value, guard.requires_zero_storage_offset
-            )
-            for source, guard in self.tensor_descriptor_alignment_guards.items()
-            if (value := _replay_tensor_input_source(source, root_values)) is not None
+            key: _concrete_tensor_satisfies_alignment_guard(value, key[1])
+            for key in self.tensor_descriptor_alignment_guards
+            if (value := _replay_tensor_input_source(key[0], root_values)) is not None
         }
 
     def tensor_input_source(self, fake_tensor: torch.Tensor) -> Source | None:
@@ -962,19 +2098,37 @@ class CompileEnvironment:
         ):
             result = source
         else:
-            result = None
-            for local_name, value in root_values.items():
-                candidate = _find_tensor_input_source(
-                    fake_tensor,
-                    value,
-                    LocalSource(local_name, is_input=True),
-                )
-                if candidate is not None:
-                    result = candidate
-                    break
+            result = _search_tensor_input_source(fake_tensor, root_values)
 
         self._tensor_input_source_cache[cache_key] = result
         return result
+
+    def tensor_stride_input_source(self, fake_tensor: torch.Tensor) -> Source | None:
+        """Resolve a runtime stride source, including an aliased input leaf.
+
+        Full, fast and prepared dispatch guard the input tensor alias partition,
+        so any recorded path to this exact receiver supplies its current stride.
+        Keep the unique-owner query conservative for consumers that need storage
+        ownership rather than receiver identity.
+        """
+        source = self.tensor_input_source(fake_tensor)
+        if source is not None:
+            return source
+        if id(fake_tensor) not in self._ambiguous_tensor_input_source_ids:
+            return None
+        source = self.input_sources.get(fake_tensor)
+        from .host_function import HostFunction
+
+        if (
+            source is not None
+            and _is_supported_tensor_input_source(source)
+            and _replay_tensor_input_source(
+                source, HostFunction.current().params.arguments
+            )
+            is fake_tensor
+        ):
+            return source
+        return None
 
     def tensor_layout_is_symbolically_exact(self, tensor: torch.Tensor) -> bool:
         """Whether the wrapper determines this tensor's layout exactly.
@@ -982,33 +2136,262 @@ class CompileEnvironment:
         This is intentionally a positive proof.  Absence from ``input_sources``
         is insufficient: input views and aliases also commonly lack a direct
         source.  Storage identity lets deterministic views of either a proven
-        compiler allocation or one fully stride-specialized, unaliased input
-        share the proof without separately classifying every view operation.
+        compiler allocation or inputs that are all fully stride-specialized
+        (every input owning the storage) share the proof without separately
+        classifying every view operation.
         """
         storage = tensor.untyped_storage()
+        if storage in self._invalidated_storage_provenance:
+            return False
         if storage in self._symbolically_exact_layout_storages:
             return True
 
         # A view does not have its own replayable input source.  Its layout is
-        # nevertheless fixed when the sole input owning its storage has every
-        # stride explicitly specialized.  Refuse shared input storage: another
-        # input alias has independent metadata (including storage offset), so
-        # blessing the storage from only one tensor would not be a proof.
+        # nevertheless fixed when every input owning its storage has every
+        # stride explicitly specialized: a deterministic view of any of them
+        # takes its strides from specialized ones.  Inputs share a storage
+        # when they are views of one tensor (dynamic shapes trace that
+        # aliasing); each has its own metadata, so each must be specialized,
+        # and an input bound twice has no single source.
         input_aliases = tuple(
             (input_tensor, source)
             for input_tensor, source in self.input_sources.items()
             if input_tensor.untyped_storage() == storage
         )
-        if len(input_aliases) != 1:
-            return False
-        input_tensor, source = input_aliases[0]
-        if id(input_tensor) in self._ambiguous_tensor_input_source_ids:
-            return False
-        return all(
-            TensorPropertySource(source, TensorProperty.STRIDE, dim)
-            in self.specialized_strides
-            for dim in range(input_tensor.ndim)
+        return bool(input_aliases) and all(
+            id(input_tensor) not in self._ambiguous_tensor_input_source_ids
+            and all(
+                TensorPropertySource(source, TensorProperty.STRIDE, dim)
+                in self.specialized_strides
+                for dim in range(input_tensor.ndim)
+            )
+            for input_tensor, source in input_aliases
         )
+
+    def known_stride(self, tensor: torch.Tensor, dim: int) -> int | None:
+        """``tensor.stride(dim)`` when every call the kernel serves has it,
+        else None (the stride is read at run time).
+
+        A dynamic-shape kernel's traced stride is only the first call's
+        unless something fixes it: the wrapper allocating the tensor, or an
+        ``hl.specialize`` of the stride. A subsequent host metadata mutation
+        voids that entry-stride specialization.
+        """
+        v = tensor.stride(dim)
+        # Only literalize a dynamic-kernel stride with positive provenance that
+        # the generated wrapper fixes this layout.  A missing input source is
+        # not such a proof: views and aliases of inputs commonly have none.
+        if isinstance(v, int) and self.tensor_layout_is_symbolically_exact(tensor):
+            return v
+        source = self.tensor_input_source(tensor)
+        # An explicitly specialized input stride remains known only while host
+        # metadata mutations have not made its layout a runtime property.
+        if (
+            source is not None
+            and not self.tensor_has_runtime_layout(tensor)
+            and TensorPropertySource(source, TensorProperty.STRIDE, dim)
+            in self.specialized_strides
+        ):
+            return int(v)
+        if isinstance(v, int) and self.settings.static_shapes:
+            return v
+        from .host_function import HostFunction
+
+        # A symmetric tensor's peer views share its static layout.
+        if (
+            isinstance(v, int)
+            and tensor.untyped_storage()
+            in HostFunction.current().compiler_state.static_peer_layouts
+        ):
+            return v
+        return None
+
+    def tensor_storage_provenance(
+        self, tensor: torch.Tensor
+    ) -> tuple[tuple[torch.UntypedStorage, bool], ...] | None:
+        """Possible storage origins and positive allocation facts for each.
+
+        An ordinary fake tensor contributes its storage, not proof of freshness.
+        Only an independently recorded factory allocation or guarded input
+        source can establish disjointness for that origin.
+        """
+        storage = tensor.untyped_storage()
+        origins = self._joined_tensor_storage_origins.get(storage, (storage,))
+        if storage in self._invalidated_storage_provenance or any(
+            origin in self._invalidated_storage_provenance for origin in origins
+        ):
+            return None
+        return tuple(
+            (origin, origin in self._fresh_allocation_storages) for origin in origins
+        )
+
+    def fresh_allocation_is_disjoint_from_input(
+        self, allocation: torch.Tensor, tensor: torch.Tensor
+    ) -> bool:
+        """A surviving allocation fact proves independence from older inputs.
+
+        Opaque effects discard every allocation fact already known at the call.
+        A later fresh allocation is therefore independent of a direct input even
+        when that input's earlier span proof is invalid. A synthetic joined
+        storage is never such an input or a direct allocation.
+        """
+        allocation_storage = allocation.untyped_storage()
+        input_storage = tensor.untyped_storage()
+        return (
+            allocation_storage != input_storage
+            and allocation_storage not in self._joined_tensor_storage_origins
+            and input_storage not in self._joined_tensor_storage_origins
+            and self.tensor_storage_provenance(allocation)
+            == ((allocation_storage, True),)
+            and any(
+                known.untyped_storage() == input_storage for known in self.input_sources
+            )
+        )
+
+    def _invalidate_tensor_storage_provenance(
+        self, storages: typing.Iterable[torch.UntypedStorage]
+    ) -> None:
+        """Discard facts permanently; later input guards cannot restore them."""
+        invalid = self._invalidated_storage_provenance
+        invalid.update(storages)
+        # A join is an alias of one of its owners at runtime. Propagate both
+        # upward from a changed owner and downward from a changed receiver,
+        # including through nested joins and owners' current/original storage.
+        changed = True
+        while changed:
+            changed = False
+            for storage, origins in self._joined_tensor_storage_origins.items():
+                related = {storage, *origins}
+                for owner, original in self._joined_tensor_storage_owners[storage]:
+                    related.update((original, owner.untyped_storage()))
+                if invalid.intersection(related) and not related <= invalid:
+                    invalid.update(related)
+                    changed = True
+        self._fresh_allocation_storages.difference_update(invalid)
+        self._zero_filled_allocation_storages.difference_update(invalid)
+        self._symbolically_exact_layout_storages.difference_update(invalid)
+
+    def host_holds_tensor(self, tensor: torch.Tensor) -> bool:
+        if tensor in self._host_tensors:
+            return True
+        origins = self._joined_tensor_storage_origins.get(tensor.untyped_storage())
+        return bool(origins) and any(
+            held.untyped_storage() in origins for held in self._host_tensors
+        )
+
+    def register_host_tensor(self, tensor: torch.Tensor) -> None:
+        """Record a tensor that the host code holds:
+        ``track_runtime_layout_mutations`` watches the storage of each
+        across every call of the host code."""
+        self._host_tensors.setdefault(tensor)
+
+    def register_tensor_storage_join(
+        self,
+        result: torch.Tensor,
+        branches: typing.Sequence[torch.Tensor],
+        *,
+        same_origin: bool = False,
+    ) -> None:
+        """Flatten host-join alternatives without granting allocation provenance.
+
+        ``same_origin`` says that the branches are the values of one
+        expression: a body that the trace visits twice merges each value with
+        the one of its first visit.
+        """
+        result_storage = result.untyped_storage()
+        origins: dict[torch.UntypedStorage, None] = {}
+        owners: dict[int, tuple[torch.Tensor, torch.UntypedStorage]] = {}
+        metadata_owners: dict[int, torch.Tensor] = {}
+        for branch in branches:
+            branch_storage = branch.untyped_storage()
+            provenance = self.tensor_storage_provenance(branch)
+            if provenance is None:
+                self._invalidated_storage_provenance.add(result_storage)
+            else:
+                origins.update((storage, None) for storage, _fresh in provenance)
+            # Keep the intermediate joined Tensor as well as its leaf owners.
+            # Tensor objects sharing a storage can later change independently.
+            for owner in self._joined_tensor_storage_owners.get(branch_storage, ()):
+                owners.setdefault(id(owner[0]), owner)
+            owners.setdefault(id(branch), (branch, branch_storage))
+            for owner in self._joined_tensor_metadata_owners.get(branch, ()):
+                metadata_owners.setdefault(id(owner), owner)
+            metadata_owners.setdefault(id(branch), branch)
+        self._joined_tensor_storage_origins[result_storage] = tuple(origins)
+        self._joined_tensor_storage_owners[result_storage] = tuple(owners.values())
+        self._joined_tensor_metadata_owners[result] = tuple(metadata_owners.values())
+        if not same_origin or self.typing_root_id is None:
+            # Two tensors merged at a join of the control flow, wherever it
+            # stands, and the tensors that one statement of a host loop makes
+            # over its iterations. Not a value that a device loop merges with
+            # itself on the second visit of its body (a tile's index): the
+            # launch has no tensor of the host code for it.
+            self._host_selected_tensor = True
+
+    def _invalidate_mutated_tensor_storage_joins(self) -> None:
+        """A mutation permanently invalidates the original alias alternatives."""
+        changed = set()
+        for storage, owners in self._joined_tensor_storage_owners.items():
+            for tensor, original_storage in owners:
+                current = tensor.untyped_storage()
+                if current is not original_storage:
+                    # Never substitute the current owner: earlier views retain
+                    # old storage, and a traced sibling may not run at runtime.
+                    changed.update((storage, original_storage, current))
+        if changed:
+            # However the owner came by its storage: a call that raised and
+            # was run again made the change in its first attempt.
+            self.host_changed_tensor_storage = True
+            self._invalidate_tensor_storage_provenance(changed)
+
+    def tensor_layout_alternatives(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Original tensor views that a host selection can return.
+
+        Storage provenance alone cannot recover a view's stride or address
+        offset. An arbitrary view *of* a join has no such direct alternatives.
+        """
+        if tensor.untyped_storage() not in self._joined_tensor_storage_origins:
+            return (tensor,)
+        owners = self._joined_tensor_metadata_owners.get(tensor)
+        if not owners:
+            return None
+        leaves = []
+        for owner in owners:
+            if owner.untyped_storage() not in self._joined_tensor_storage_origins:
+                leaves.append(owner)
+            elif owner not in self._joined_tensor_metadata_owners:
+                return None
+        return tuple(leaves) or None
+
+    def tensor_storage_alternatives(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.UntypedStorage, ...]:
+        """Storages that ``tensor`` can have at a launch of a kernel whose
+        host code points no tensor at another storage
+        (``host_changed_tensor_storage``): its own and, where a host
+        selection merged tensors into it, the storage of each of them,
+        through nested selections.
+
+        A view of a selection shares them, and they stay recorded behind a
+        call of the host code at which ``tensor_storage_provenance`` discards
+        what it knew.
+        """
+        found: dict[torch.UntypedStorage, None] = {}
+        pending = [tensor.untyped_storage()]
+        while pending:
+            storage = pending.pop()
+            if storage in found:
+                continue
+            found[storage] = None
+            pending.extend(
+                original
+                for _owner, original in self._joined_tensor_storage_owners.get(
+                    storage, ()
+                )
+            )
+        return tuple(found)
 
     def tensor_storage_is_compiler_allocated(self, fake_tensor: torch.Tensor) -> bool:
         """Whether ``fake_tensor`` views storage a wrapper factory freshly allocated.
@@ -1019,6 +2402,101 @@ class CompileEnvironment:
         too while inheriting an arbitrary runtime base.
         """
         return fake_tensor.untyped_storage() in self._fresh_allocation_storages
+
+    def register_compiler_allocation_replacement(
+        self, original: torch.Tensor, replacement: torch.Tensor
+    ) -> None:
+        """Retain allocation facts after rewriting a proved host factory.
+
+        The caller must rewrite the runtime allocation as well as its fake
+        value, preserving the factory's initialization. This is not a proof
+        for arbitrary tensor conversions or synthetic control-flow joins.
+        Layout facts remain separate and are not transferred here.
+        """
+        original_storage = original.untyped_storage()
+        replacement_storage = replacement.untyped_storage()
+        if (
+            original_storage not in self._fresh_allocation_storages
+            or replacement_storage == original_storage
+        ):
+            return
+        self._fresh_allocation_storages.add(replacement_storage)
+        if original_storage in self._zero_filled_allocation_storages:
+            self._zero_filled_allocation_storages.add(replacement_storage)
+
+    def tensor_has_canonical_contiguous_strides(self, tensor: torch.Tensor) -> bool:
+        """Prove the canonical dense formula without ordering by size hints."""
+        expected: int | torch.SymInt = 1
+        for size, stride in reversed(
+            tuple(zip(tensor.size(), tensor.stride(), strict=True))
+        ):
+            if not self.known_equal(stride, expected):
+                return False
+            expected = expected * torch.sym_max(1, size)
+        return True
+
+    def _prove_empty_like_layout(
+        self, tensor: torch.Tensor, result: torch.Tensor
+    ) -> bool:
+        from .runtime_tensor_guards import _guard_canonical_layout
+
+        # In rank one, compaction always yields stride one for a nondegenerate
+        # extent. Empty/singleton tensors instead preserve arbitrary strides.
+        if tensor.ndim == 0 or (
+            tensor.ndim == 1 and isinstance(tensor.size(0), int) and tensor.size(0) > 1
+        ):
+            if tensor.ndim:
+                with torch.no_grad():
+                    result.as_strided_(result.size(), (1,), result.storage_offset())
+            return True
+        if (
+            tensor.ndim == 1
+            and isinstance(tensor.size(0), torch.SymInt)
+            and not self.tensor_has_canonical_contiguous_strides(tensor)
+        ):
+            # A noncanonical one-dimensional input still compacts to stride
+            # one when its actual extent exceeds one. Zero/singleton inputs
+            # share the runtime-stride path without changing their metadata.
+            if _guard_canonical_layout(
+                self, tensor, require_input=False, coalesce_degenerate=True
+            ) == (2,):
+                with torch.no_grad():
+                    result.as_strided_(result.size(), (1,), result.storage_offset())
+                return True
+        if self.tensor_has_runtime_layout(tensor):
+            return False
+        trusted = (
+            self.settings.static_shapes
+            or self.tensor_layout_is_symbolically_exact(tensor)
+        )
+        if trusted and all(
+            isinstance(value, int) for value in (*tensor.size(), *tensor.stride())
+        ):
+            return True
+        if not (
+            self.tensor_has_canonical_contiguous_strides(tensor)
+            and self.tensor_has_canonical_contiguous_strides(result)
+        ):
+            return False
+        classes = _guard_canonical_layout(self, tensor, require_input=not trusted)
+        if classes is None:
+            return False
+        # Guarded extent classes make the clamp explicit without asking
+        # ShapeEnv to simplify Max(1, size) using its bind-time ranges.
+        strides: list[int | torch.SymInt] = []
+        expected: int | torch.SymInt = 1
+        for size, extent_class in reversed(
+            tuple(zip(result.size(), classes, strict=True))
+        ):
+            strides.append(expected)
+            expected = expected * (size if extent_class in (None, 2) else 1)
+        shape = tuple(
+            size if extent_class in (None, 2) else extent_class
+            for size, extent_class in zip(result.size(), classes, strict=True)
+        )
+        with torch.no_grad():
+            result.as_strided_(shape, tuple(reversed(strides)), result.storage_offset())
+        return True
 
     def tensor_storage_is_zero_filled_allocation(
         self, fake_tensor: torch.Tensor
@@ -1031,6 +2509,365 @@ class CompileEnvironment:
         to it afterwards is the caller's proof.
         """
         return fake_tensor.untyped_storage() in self._zero_filled_allocation_storages
+
+    def allocation_is_non_overlapping(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` is a fresh wrapper allocation whose layout torch
+        builds itself, unchanged since: distinct elements at distinct addresses
+        in every call, whatever its sizes.  ``torch.empty`` / ``zeros`` /
+        ``ones`` / ``full`` / ``new_*`` lay out contiguously (or in a memory
+        format), the ``*_like`` factories, ``clone`` and ``constant_pad_nd``
+        as a permutation of a dense layout (``torch.empty_permuted``), even
+        for a non-dense input; only the ``*_strided`` factories take the
+        caller's strides.  The tensor itself, not a view of its storage, whose
+        metadata may differ."""
+        entry = self._torch_laid_out_allocations.get(tensor)
+        if entry is None:
+            return False
+        if tensor.untyped_storage() in self._invalidated_storage_provenance:
+            return False
+        sizes, strides = entry
+        if len(sizes) != tensor.dim():
+            return False
+        return all(
+            itertools.starmap(
+                self.known_equal,
+                zip(
+                    (*sizes, *strides), (*tensor.size(), *tensor.stride()), strict=True
+                ),
+            )
+        )
+
+    def layout_is_non_overlapping(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` maps distinct elements to distinct addresses in
+        every call: a fresh allocation torch lays out itself
+        (``allocation_is_non_overlapping``), or each dimension's stride,
+        smallest first, passes the offsets the dimensions with smaller strides
+        reach.  Symbolic strides count when the generated wrapper lays the
+        tensor out from its sizes; the order is taken only where it is
+        provable, never guarded."""
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        if self.allocation_is_non_overlapping(tensor):
+            return True
+        if not self.traced_strides_hold(tensor):
+            return False
+        exact = self.tensor_layout_is_symbolically_exact(tensor)
+        dims: list[tuple[int | torch.SymInt, int | torch.SymInt]] = []
+        for dim, size in enumerate(tensor.size()):
+            if statically_known_true(size == 1):
+                continue
+            # A stride the cache key leaves open, as under dynamic shapes, may
+            # be any in a later call, an expanded view's 0 included; one the
+            # wrapper computes from the sizes (an allocation) is that
+            # expression in every call.
+            stride = self.known_stride(tensor, dim)
+            if stride is None and exact:
+                stride = tensor.stride(dim)
+            if stride is None:
+                return False
+            dims.append((size, stride))
+        reach: int | torch.SymInt = 0
+        while dims:
+            # The provably smallest stride (sorting symbolic strides would guard).
+            smallest = next(
+                (
+                    i
+                    for i, (_, stride) in enumerate(dims)
+                    if all(statically_known_true(stride <= other) for _, other in dims)
+                ),
+                None,
+            )
+            if smallest is None:
+                return False
+            size, stride = dims.pop(smallest)
+            if not statically_known_true(stride > reach):
+                return False
+            reach = reach + (size - 1) * stride
+        return True
+
+    def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
+        return tensor.untyped_storage() in self._runtime_layout_storages
+
+    def mark_runtime_tensor_layout(self, tensor: torch.Tensor) -> None:
+        storage = tensor.untyped_storage()
+        self._runtime_layout_storages.add(storage)
+        self._symbolically_exact_layout_storages.discard(storage)
+
+    def _metadata_permutation_preserves_storage(
+        self, before: tuple[int | torch.SymInt, ...], tensor: torch.Tensor
+    ) -> bool:
+        """Prove an unchanged element-address set, including empty dimensions."""
+        rank = tensor.ndim
+        if len(before) != 2 * rank + 1 or not self.known_equal(
+            before[-1], tensor.storage_offset()
+        ):
+            return False
+        remaining = list(zip(before[:rank], before[rank:-1], strict=True))
+        for size, stride in zip(tensor.size(), tensor.stride(), strict=True):
+            for i, (old_size, old_stride) in enumerate(remaining):
+                if self.known_equal(size, old_size) and self.known_equal(
+                    stride, old_stride
+                ):
+                    remaining.pop(i)
+                    break
+            else:
+                return False
+        return True
+
+    def _refresh_mutated_tensor_metadata(
+        self,
+        tensor: torch.Tensor,
+        changed_dimensions: set[int],
+        mutation_site: tuple[object, ...],
+    ) -> None:
+        """Read post-call metadata from this Tensor, without reusing old origins."""
+        shape = tuple(
+            self.cached_create_unbacked_symint(
+                ("host_mutation_size", tensor, mutation_site, dim), self.size_hint(size)
+            )
+            if dim in changed_dimensions
+            else size
+            for dim, size in enumerate(tensor.size())
+        )
+        strides = tuple(
+            self.cached_create_unbacked_symint(
+                ("host_mutation_stride", tensor, mutation_site, dim),
+                self.size_hint(stride),
+            )
+            for dim, stride in enumerate(tensor.stride())
+        )
+        self.mark_runtime_tensor_layout(tensor)
+        symbols = self._runtime_layout_stride_symbols.setdefault(
+            tensor.untyped_storage(), set()
+        )
+        for stride in strides:
+            symbols.update(_symint_free_symbols(stride))
+        with torch.no_grad():
+            tensor.as_strided_(shape, strides, tensor.storage_offset())
+
+    @contextlib.contextmanager
+    def track_runtime_layout_mutations(
+        self, inputs: object, *, opaque: bool
+    ) -> typing.Iterator[None]:
+        """Retain exact aliases only when the host call preserves their metadata."""
+        from .ast_extension import ExtendedAST
+
+        # A second statement can mutate the same Tensor after an earlier
+        # allocation captured its size. Reusing that statement's symbols would
+        # rewrite the earlier allocation's extent to the final Tensor state.
+        # Repeated inference of the same loop site still needs stable symbols.
+        mutation_site = tuple(ExtendedAST.current())
+        if opaque:
+            # Python can replace .data and restore it without changing the
+            # Tensor version. Its captures/record fields can reach owners not
+            # present in the arguments, even before any join exists. Factories
+            # after this call can still establish independent fresh storage.
+            known = (
+                self._fresh_allocation_storages
+                | self._zero_filled_allocation_storages
+                | self._symbolically_exact_layout_storages
+                | set(self._joined_tensor_storage_origins)
+                | {tensor.untyped_storage() for tensor in self.input_sources}
+            )
+            for origins in self._joined_tensor_storage_origins.values():
+                known.update(origins)
+            for owners in self._joined_tensor_storage_owners.values():
+                for owner, original in owners:
+                    known.update((original, owner.untyped_storage()))
+            self._invalidate_tensor_storage_provenance(known)
+            if self._host_selected_tensor:
+                # The call can point an owner of a selection at another
+                # storage, take a view of the selection and put the storage
+                # back: nothing differs at the call's two ends, and the view
+                # has, at a launch that selects that owner, a storage that the
+                # trace does not know of it.
+                self.host_changed_tensor_storage = True
+        tensors = [
+            value
+            for value in pytree.tree_leaves(inputs)
+            if isinstance(value, torch.Tensor)
+        ]
+        storage_before = [(value, value.untyped_storage()) for value in tensors]
+        # A call can point a tensor that it is not given at another storage
+        # (a callable that it is given holds one, or an earlier call kept
+        # one): the storage of every tensor of the host code is watched
+        # across it, for the answer below alone, until that answer is given.
+        held_before = (
+            []
+            if self.host_changed_tensor_storage
+            else [(value, value.untyped_storage()) for value in self._host_tensors]
+        )
+        before = [
+            (
+                value,
+                value.untyped_storage(),
+                tuple(value.size()),
+                (*value.size(), *value.stride(), value.storage_offset()),
+            )
+            for value in tensors
+        ]
+        try:
+            yield
+        finally:
+            # Also where the call raises: a call that asks for a number of the
+            # trace (``ShapeSpecializingCall``) is run again, and the storages
+            # that its first attempt changed are those the second starts from.
+            changed = set()
+            for value, storage in storage_before:
+                current_storage = value.untyped_storage()
+                if current_storage is not storage:
+                    changed.update((storage, current_storage))
+            if changed or any(
+                value.untyped_storage() is not storage for value, storage in held_before
+            ):
+                self.host_changed_tensor_storage = True
+            if changed:
+                self._invalidate_tensor_storage_provenance(changed)
+            # Native value writes do not change storage. Opaque calls were
+            # already invalidated, so neither version counters nor
+            # inference-mode counters are needed for the remaining storage
+            # watches.
+            self._invalidate_mutated_tensor_storage_joins()
+        for value, storage, original_shape, metadata in before:
+            current = (*value.size(), *value.stride(), value.storage_offset())
+            if (
+                value.untyped_storage() is not storage
+                or len(metadata) != len(current)
+                or any(
+                    not self.known_equal(left, right)
+                    for left, right in zip(metadata, current, strict=True)
+                )
+            ):
+                if not self._metadata_permutation_preserves_storage(metadata, value):
+                    # Entry span/alignment facts do not describe resized or
+                    # restrided views. A pure dimension permutation preserves
+                    # the actual address set, even for zero/singleton sizes.
+                    self._invalidate_tensor_storage_provenance((storage,))
+                # Only the selected Tensor itself shares its owners' metadata;
+                # an actual view merely shares storage. Upward propagation then
+                # refreshes every selection that may name a changed owner,
+                # without resizing that selection's other, untouched owners.
+                affected = dict.fromkeys(
+                    (value, *self._joined_tensor_metadata_owners.get(value, ()))
+                )
+                while True:
+                    dependent = [
+                        joined
+                        for joined, owners in self._joined_tensor_metadata_owners.items()
+                        if joined not in affected
+                        and any(owner in affected for owner in owners)
+                    ]
+                    if not dependent:
+                        break
+                    affected.update(dict.fromkeys(dependent))
+                changed_dimensions = {
+                    dim
+                    for dim, (old_size, new_size) in enumerate(
+                        zip(original_shape, value.size(), strict=False)
+                    )
+                    if not self.known_equal(old_size, new_size)
+                }
+                if len(original_shape) != value.ndim:
+                    if (
+                        len(affected) > 1
+                        or any(
+                            isinstance(
+                                node, (ast.If, ast.IfExp, ast.For, ast.While, ast.Try)
+                            )
+                            # The first Boolean operand and first comparison pair
+                            # run unconditionally. Later operands may short-circuit.
+                            or (
+                                isinstance(node, ast.BoolOp)
+                                and child is not node.values[0]
+                            )
+                            or (
+                                isinstance(node, ast.Compare)
+                                and any(
+                                    child is value for value in node.comparators[1:]
+                                )
+                            )
+                            # Only a comprehension's outer iterable runs eagerly
+                            # once. Its filters and body may run zero or many times.
+                            or (
+                                isinstance(
+                                    node,
+                                    (
+                                        ast.ListComp,
+                                        ast.SetComp,
+                                        ast.DictComp,
+                                        ast.GeneratorExp,
+                                    ),
+                                )
+                                and child is not node.generators[0].iter
+                            )
+                            for node, child in itertools.pairwise(mutation_site)
+                        )
+                    ):
+                        raise exc.TypeInferenceError(
+                            "Host tensor metadata mutation cannot change its rank across control flow"
+                        )
+                    changed_dimensions = set(range(value.ndim))
+                for tensor in affected:
+                    if tensor.ndim != value.ndim:
+                        raise exc.TypeInferenceError(
+                            "Mutation through a host tensor join cannot change its rank"
+                        )
+                    self._refresh_mutated_tensor_metadata(
+                        tensor, changed_dimensions, mutation_site
+                    )
+
+    def propagate_runtime_tensor_layout(self, inputs: object, result: object) -> None:
+        """Carry host-selection layout uncertainty through tensor operations."""
+        input_storages = {
+            value.untyped_storage()
+            for value in pytree.tree_leaves(inputs)
+            if isinstance(value, torch.Tensor)
+        }
+        if input_storages & self._runtime_layout_storages:
+            for value in pytree.tree_leaves(result):
+                if (
+                    isinstance(value, torch.Tensor)
+                    and value.untyped_storage() not in input_storages
+                ):
+                    # Views already share their source's marker. The host-call
+                    # snapshot separately handles mutations of existing inputs.
+                    self.mark_runtime_tensor_layout(value)
+
+    def runtime_layout_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Use actual host strides while preserving the fake storage alias."""
+        storage = tensor.untyped_storage()
+        self.mark_runtime_tensor_layout(tensor)
+        known_symbols = self._runtime_layout_stride_symbols.setdefault(storage, set())
+        strides: list[int | torch.SymInt] = []
+        changed = False
+        for dim, stride in enumerate(tensor.stride()):
+            symbols = (
+                _symint_free_symbols(stride)
+                if isinstance(stride, torch.SymInt)
+                else set()
+            )
+            if symbols and symbols <= known_symbols:
+                # A view of this storage already expresses its runtime layout.
+                # A fresh allocation has its own symbol set and origin.
+                strides.append(stride)
+                continue
+            new_stride = self.cached_create_unbacked_symint(
+                ("runtime_tensor_layout", tensor, dim), self.size_hint(stride)
+            )
+            known_symbols.update(_symint_free_symbols(new_stride))
+            strides.append(new_stride)
+            changed = True
+        if not changed:
+            return tensor
+        result = torch.as_strided(
+            tensor, tensor.size(), strides, tensor.storage_offset()
+        )
+        if tensor in self._joined_tensor_metadata_owners:
+            # This is an internal representation change, not a runtime view.
+            self._joined_tensor_metadata_owners[result] = (
+                self._joined_tensor_metadata_owners[tensor]
+            )
+        return result
 
     def register_tensor_factory_layout(
         self,
@@ -1045,9 +2882,13 @@ class CompileEnvironment:
         ``out=`` nor aliases an argument produces fresh storage, recorded for
         base-alignment proofs; for ``Tensor.new_*`` the receiver is passed as
         the first argument.  Exact layout provenance is narrower:
-        ``torch.empty`` creates a fresh layout determined entirely by its host
-        arguments, and ``torch.empty_like`` defaults to preserving its input's
-        layout, so it is exact only when that input already has this proof.
+        ``torch.empty/empty_strided/zeros/ones/full`` and ``Tensor.new_*``
+        create fresh layouts determined by their shape/stride arguments,
+        not the receiver's strides.
+        ``torch.empty_like`` can compact a non-dense input. Exactness requires
+        a fixed trusted layout or a proved canonical dense layout; ordinary
+        inputs also carry a runtime layout guard. Ambiguous dynamic layouts
+        retain runtime stride reads.
         Other factories conservatively remain runtime-strided until their
         layout contracts are added here.
         """
@@ -1069,19 +2910,60 @@ class CompileEnvironment:
         if result_storage in argument_storages:
             return
         self._fresh_allocation_storages.add(result_storage)
+        if factory not in (torch.empty_strided, torch.Tensor.new_empty_strided):
+            self._torch_laid_out_allocations[result] = (
+                tuple(result.size()),
+                tuple(result.stride()),
+            )
         if _factory_fills_positive_zero(factory, args, kwargs):
             self._zero_filled_allocation_storages.add(result_storage)
         is_exact = False
-        if factory is torch.empty:
+        if factory in (
+            torch.empty,
+            torch.empty_strided,
+            torch.zeros,
+            torch.ones,
+            torch.full,
+            torch.Tensor.new_empty,
+            torch.Tensor.new_empty_strided,
+            torch.Tensor.new_zeros,
+            torch.Tensor.new_ones,
+            torch.Tensor.new_full,
+        ):
             is_exact = True
         elif factory is torch.empty_like:
             like_input = args[0] if args else kwargs.get("input")
-            is_exact = self.settings.static_shapes or (
-                isinstance(like_input, torch.Tensor)
-                and self.tensor_layout_is_symbolically_exact(like_input)
-            )
+            is_exact = isinstance(
+                like_input, torch.Tensor
+            ) and self._prove_empty_like_layout(like_input, result)
+            if not is_exact:
+                # Both sizes and strides affect preserve-versus-compact and
+                # dimension ordering. Bind-time hints cannot fix that choice,
+                # even when empty_strided specifies its input layout exactly.
+                self.mark_runtime_tensor_layout(result)
         if is_exact:
+            # The fresh-storage/alias checks above ensure that this cannot
+            # erase uncertainty belonging to an existing marked input/view.
+            self._runtime_layout_storages.discard(result_storage)
+            self._runtime_layout_stride_symbols.pop(result_storage, None)
             self._symbolically_exact_layout_storages.add(result_storage)
+
+    def register_host_tensor_allocation(
+        self, inputs: list[FakeTensor], result: object
+    ) -> None:
+        """Record a proven native nonaliasing result, without contents/layout facts.
+
+        The caller establishes the native operation and exact argument contract.
+        Distinct fake storage alone is insufficient for conditional-copy methods
+        such as contiguous/reshape, whose runtime result can alias an input.
+        """
+        if type(result) is not FakeTensor or result.layout != torch.strided:
+            return
+        if not inputs or any(
+            result.untyped_storage() == value.untyped_storage() for value in inputs
+        ):
+            return
+        self._fresh_allocation_storages.add(result.untyped_storage())
 
     def runtime_value_for_tensor(self, fake_tensor: torch.Tensor) -> object | None:
         """Replay a traced tensor's input source against the current real arguments."""
@@ -1090,6 +2972,89 @@ class CompileEnvironment:
             return None
         return _replay_tensor_input_source(source, self.runtime_arg_values_by_name)
 
+    def live_example_input(self, source: Source) -> torch.Tensor | None:
+        """The real tensor the input ``source`` replays to in the current call,
+        or None: a direct ``to_code`` no longer finds the example input alive
+        (the bound kernel holds them weakly), or the call replays a FakeTensor
+        (an outer trace's input)."""
+        runtime = _replay_tensor_input_source(source, self.runtime_arg_values_by_name)
+        if isinstance(runtime, torch.Tensor) and not isinstance(runtime, FakeTensor):
+            return runtime
+        return None
+
+    def traced_strides_hold(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor``'s traced strides are its strides in every call
+        the code being generated serves, for a layout proof that reads them.
+
+        Always for the bound kernel's own launches.  Inductor renders a
+        dynamic-shape graph's kernel (``without_dispatch_guards``) from
+        placeholder inputs that give each stride the graph keeps symbolic a
+        stride of 1 (``lower_helion_kernel``), and the bind can trace that as
+        a literal: a graph that saw ``x[:, :64]`` and then ``x[:, ::2]`` keeps
+        the inner stride symbolic, its placeholder reads unit-stride, and the
+        code later runs at a stride of 2 (a binding the lowering reuses from
+        an earlier call traced that call's strides, which need not hold
+        either).  There an input whose graph strides are all static (one not
+        in ``symbolic_stride_sources``) holds, as does a view one such input
+        owns, and a tensor laid out from any other input (an allocation shaped
+        like it, say) holds only when no input of the graph has a symbolic
+        stride.
+        """
+        symbolic = self.symbolic_stride_sources
+        if self.dispatch_guards_enforced or not symbolic:
+            return True
+        owner = self.tensor_alignment_owner(tensor)
+        return owner is not None and owner[0] not in symbolic
+
+    @staticmethod
+    @contextlib.contextmanager
+    def inductor_lowering_context() -> typing.Iterator[None]:
+        token = _IN_INDUCTOR_LOWERING.set(True)
+        try:
+            yield
+        finally:
+            _IN_INDUCTOR_LOWERING.reset(token)
+
+    def exact_input_metadata_holds(self) -> bool:
+        """Whether the binding's exact input sizes and strides hold in every
+        call the code being generated serves, so that their trace hints are
+        proofs: the binding keys them (the ``input_tensor_metadata`` fact), its
+        dispatch guards are enforced, and no input was bound from an outer
+        trace's FakeTensor (the conditions ``keyed_hint`` checks)."""
+        return (
+            "input_tensor_metadata" in self.compiler_fact_specialization_facts
+            and self.dispatch_guards_enforced
+            and not self._binds_outer_trace_inputs
+        )
+
+    def keyed_hint(self, value: int | torch.SymInt | sympy.Expr) -> int | None:
+        """The value ``value``, a traced size or stride (or an expression in
+        them), has in every call this binding serves, for a value its cache
+        key fixes (the caller checks the fact that does), or None.
+
+        The trace hint is that value only while the key's dispatch guards are
+        enforced (``dispatch_guards_enforced``), when no input was bound from
+        an outer trace's FakeTensor (whose hints that trace chose; recorded
+        at binding, so this does not depend on the FakeTensor staying alive)
+        and when ``value`` has no unbacked symbol (whose hint is made up).  A
+        live example input is not consulted: dispatch never routes one whose
+        metadata changed in place after binding to this binding, so the
+        binding decides whether or not the caller still holds it.
+        """
+        if not self.dispatch_guards_enforced or self._binds_outer_trace_inputs:
+            return None
+        if isinstance(value, int):
+            return value
+        expr = value._sympy_() if isinstance(value, torch.SymInt) else value
+        if isinstance(expr, sympy.Integer):
+            return int(expr)
+        if _has_unbacked(expr):
+            return None
+        try:
+            return int(shape_env_size_hint(self.shape_env, expr))
+        except (RuntimeError, TypeError, ValueError):
+            return None
+
     def register_runtime_input_specialization(
         self,
         key: str,
@@ -1097,8 +3062,32 @@ class CompileEnvironment:
     ) -> None:
         """Register an internal projection from runtime inputs to a cache-key fact."""
         previous = self.runtime_input_specializations.setdefault(key, specialization)
-        if previous != specialization:
+        if not previous.same_binding_semantics(specialization):
             raise RuntimeError(f"conflicting runtime input specializations for {key!r}")
+        if (
+            specialization.retains_input_identity
+            and not previous.retains_input_identity
+        ):
+            self.runtime_input_specializations[key] = dataclasses.replace(
+                previous, retains_input_identity=True
+            )
+
+        if (
+            specialization.export_metadata_properties
+            and key not in self.bound_metadata_specialization_results
+            and self.runtime_arg_values_by_name
+            and all(
+                _is_supported_tensor_input_source(source)
+                for source in specialization.sources
+            )
+        ):
+            values = tuple(
+                _replay_tensor_input_source(source, self.runtime_arg_values_by_name)
+                for source in specialization.sources
+            )
+            if all(isinstance(value, torch.Tensor) for value in values):
+                observed = specialization.classifier(values)
+                self.bound_metadata_specialization_results[key] = observed
 
     def snapshot_runtime_input_specialization_results(
         self,
@@ -1188,7 +3177,10 @@ class CompileEnvironment:
         for symbol in expr.free_symbols:
             if not isinstance(symbol, sympy.Symbol):
                 return False
-            if symbol in self.specialized_vars:
+            if (
+                symbol in self.specialized_vars
+                or symbol in self.config_value_expressions
+            ):
                 continue
             origin_info = HostFunction.current().expr_to_origin.get(symbol)
             if origin_info is None:
@@ -1246,11 +3238,19 @@ class CompileEnvironment:
                 block_sym_to_id[bs.symbol()] = bs.block_id
 
         seen_exprs: set[str] = set()
+        seen_persistent: set[tuple[int, str]] = set()
         for shape in self.kernel_tensor_sizes:
             if not shape:
                 continue
             numel_expr = sympy.Mul(*shape) if len(shape) > 1 else shape[0]
             if uses_triton_codegen:
+                self._record_persistent_reduction_numel_constraint(
+                    numel_expr,
+                    block_sym_to_id,
+                    block_sym_to_info,
+                    max_numel,
+                    seen_persistent,
+                )
                 substitutions: dict[sympy.Basic, sympy.Basic] = {}
                 for symbol in numel_expr.free_symbols:
                     if (
@@ -1314,6 +3314,88 @@ class CompileEnvironment:
                     expr_str=expr_str,
                 )
             )
+
+    def _record_persistent_reduction_numel_constraint(
+        self,
+        numel_expr: sympy.Expr,
+        block_sym_to_id: dict[sympy.Symbol, int],
+        block_sym_to_info: dict[sympy.Symbol, BlockSizeInfo],
+        max_numel: int,
+        seen: set[tuple[int, str]],
+    ) -> None:
+        """Record, under each reduction dim it spans, the numel constraint the
+        tile ``numel_expr`` meets when those reductions are persistent and
+        span their whole padded extents
+        (``ConfigSpec.persistent_reduction_numel_constraints``), also where
+        no block size of the config is left in it (fixed tiles)."""
+        from ..autotuner.config_spec import TensorNumelConstraint
+
+        substitutions: dict[sympy.Basic, sympy.Basic] = {}
+        reductions: list[int] = []
+        for symbol in numel_expr.free_symbols:
+            if symbol in block_sym_to_id:
+                continue
+            # pyrefly: ignore[bad-argument-type]
+            info = block_sym_to_info.get(symbol)
+            if info is None:
+                # A runtime size: no tile of a fixed numel.
+                return
+            if isinstance(info.block_size_source, ReductionLoopBlockSizeSource):
+                extent = self._static_rdim_extent(info.size)
+                reductions.append(info.block_id)
+            else:
+                extent = self._search_invariant_extent_for_numel_constraint(info)
+            if extent is None:
+                return
+            substitutions[symbol] = sympy.Integer(extent)
+        if not reductions:
+            return
+        persistent = numel_expr.xreplace(substitutions)
+        cs_block_sizes = self.config_spec.block_sizes
+        try:
+            involved = sorted(
+                persistent.free_symbols,
+                key=lambda s: cs_block_sizes.block_id_to_index(
+                    block_sym_to_id[s]  # pyrefly: ignore[bad-index]
+                ),
+            )
+            indices = tuple(
+                cs_block_sizes.block_id_to_index(
+                    block_sym_to_id[s]  # pyrefly: ignore[bad-index]
+                )
+                for s in involved
+            )
+        except KeyError:
+            # A block removed during dedup.
+            return
+        expr_str = f"{persistent} <= {max_numel}"
+        # pyrefly: ignore[unsupported-operation]
+        constraint_expr = persistent <= max_numel
+        for block_id in reductions:
+            if (block_id, expr_str) in seen:
+                continue
+            seen.add((block_id, expr_str))
+            self.config_spec.persistent_reduction_numel_constraints.setdefault(
+                block_id, []
+            ).append(
+                TensorNumelConstraint(
+                    # pyrefly: ignore[bad-argument-type]
+                    check_fn=_make_numel_check(involved, constraint_expr),
+                    block_indices=indices,
+                    expr_str=expr_str,
+                )
+            )
+
+    def _static_rdim_extent(self, size: object) -> int | None:
+        """The backend-rounded extent of a reduction dim of static ``size``
+        (``Backend.static_rdim_size``), which its persistent tiles span, or
+        None for a size known only at run time."""
+        if not isinstance(size, (int, torch.SymInt)):
+            return None
+        expr = self.specialize_expr(self.shape_env.replace(_to_sympy(size)))
+        if expr.free_symbols or not expr.is_Integer:
+            return None
+        return self.backend.static_rdim_size(int(expr))
 
     def _search_invariant_extent_for_numel_constraint(
         self, block_size: BlockSizeInfo
@@ -1481,7 +3563,7 @@ class CompileEnvironment:
             if isinstance(source.value, torch.SymInt):
                 source_expr = _symint_expr(source.value)
                 if isinstance(source_expr, sympy.Symbol):
-                    self.shape_env._constrain_unify(source.value, info.var)
+                    _constrain_unify(self.shape_env, source.value, info.var)
                     # Match the block var's hint to the size it is now unified
                     # with, so both agree once the shared range is narrowed.
                     shape_env_var_hints(self.shape_env)[info.symbol()] = sympy.Integer(
@@ -1590,6 +3672,20 @@ class CompileEnvironment:
         info.literal_size = not guard
         return info
 
+    def padded_extent_dim(self, size: int) -> int | torch.SymInt:
+        """The dim of a static extent ``size`` whose lanes are padded to a
+        power of two (a tensor factory's, an ``hl.arange``'s).
+
+        A power of two is its own dim.  Any other extent is named by the
+        reduction dim of its size, allocated without a guard
+        (``BlockSizeInfo.literal_size``): a full slice of that size shares
+        it, so a reduction over it masks the padding lanes, while a dynamic
+        full slice that merely has the size at bind time keeps its own dim.
+        """
+        if size <= 0 or size == next_power_of_2(size):
+            return size
+        return self.allocate_reduction_dimension(size, guard=False).var
+
     def create_block_var(self, debug_name: str, hint: int = 64) -> torch.SymInt:
         source = _current_symbol_source()
         with self.shape_env.ignore_fresh_unbacked_symbols():
@@ -1684,76 +3780,372 @@ class CompileEnvironment:
         ]
 
     def should_broadcast_tensor_indexers(self, index: typing.Sequence[object]) -> bool:
-        """Check whether tensor indexers need broadcasting.
+        return self.tensor_indexer_broadcast_group(index) is not None
+
+    def definition_constants(self, expr: sympy.Expr) -> sympy.Expr:
+        """``expr`` with its sourced unbacked symbols no tensor input names at
+        their values: module-global ints and closure captures, constants of
+        the kernel's definition (the bound kernel does not rebind when one
+        changes, and codegen emits their values)."""
+        sources = self.shape_env.var_to_sources
+        hints = shape_env_var_hints(self.shape_env)
+        return expr.xreplace(
+            {
+                symbol: hints[symbol]
+                for symbol in free_unbacked_symbols(expr)
+                if sources.get(symbol)
+                and symbol in hints
+                and not any(
+                    _is_supported_tensor_input_source(source)
+                    for source in sources[symbol]
+                )
+            }
+        )
+
+    def tensor_indexer_broadcast_group(
+        self, index: typing.Sequence[object]
+    ) -> tuple[int, list[torch.Tensor]] | None:
+        """The first subscript position and the adjacent tensor indices sharing
+        output axes. A scalar alone or beside one vector adds no axes."""
+        from .type_info import TensorType
+
+        positions: list[int] = []
+        tensors: list[torch.Tensor] = []
+        for position, k in enumerate(index):
+            if isinstance(k, TensorType):
+                k = k.fake_value
+            if isinstance(k, torch.Tensor):
+                positions.append(position)
+                tensors.append(k)
+
+        if sum(t.ndim for t in tensors) <= 1:
+            return None
+        # 1D tensors with block-size dims don't need broadcasting
+        if all(
+            t.ndim == 1 and self.get_block_id(t.size(0)) is not None for t in tensors
+        ):
+            return None
+        if positions[-1] - positions[0] + 1 != len(positions):
+            return None
+        return positions[0], tensors
+
+    @contextlib.contextmanager
+    def subscript_that_nothing_compares(self) -> typing.Iterator[None]:
+        """While type propagation types the target of an assignment of a
+        number.  Nothing takes that subscript's shape and nothing is
+        compared with it, so the refusal of a repeated first indexer beside
+        a 0-d index tensor does not ask about it, as it does not about the
+        subscript of ``hl.store``: the subscript is each lowering's."""
+        previous = self._uncompared_subscript
+        self._uncompared_subscript = True
+        try:
+            yield
+        finally:
+            self._uncompared_subscript = previous
+
+    def refuse_repeated_first_indexer_beside_a_zero_dim_index(
+        self, index: typing.Sequence[object]
+    ) -> None:
+        """Refuse, for every backend, a subscript that binds into
+        KNOWN_GAPS.md's zero-dim-index-counts-among-index-tensors: tensor
+        indexers that broadcast together, a 0-d one beside two or more 1-D
+        index tensors with the lanes of two sources, where the first index
+        tensor of the subscript stands in it again (``[row, row, r[tile_r],
+        c[tile_c]]``).
 
         Args:
             index: The full index list (may contain torch.Tensor or TensorType)
-        """
+
+        1-D index tensors run along a dim each
+        (``tensor_indexers_are_cartesian``).  The 0-d index tensor among
+        them makes them share one dim, and where their lanes come from two
+        sources (the blocks of two tiles, a tile's block beside a tensor that
+        no tile gives) what a lowering then reaches or stores changes with
+        the block sizes.  Wherever type propagation gives that shape to a
+        result or compares it with a value (a subscript that is loaded or
+        assigned, ``hl.load``, the value an atomic returns), such a
+        subscript is an error, by name, until what it selects is decided.
+
+        That is refused when the kernel is bound only where no config of the
+        kernel has the result of the statement on whole tensors.  A lowering
+        that pairs the lanes (Triton's) has it at a config whose blocks each
+        hold their tile, and refuses the subscript at the other configs
+        itself (``Backend.refuses_paired_index_lanes_per_config``): there
+        this check does nothing, and a kernel binds that some config
+        compiles.  A lowering that runs each 1-D index tensor along a dim of
+        its own has another result at every config.
+
+        Left alone: 1-D index tensors of one lane source
+        (``_index_tensors_have_one_lane_source``), which pair the same
+        elements at every block size; ``hl.store``, ``hl.prefetch`` and an
+        assignment of a number, which have no result and compare nothing,
+        and are each lowering's (``compute_per_dim_indexing`` refuses them
+        config by config); a subscript in which
+        another index tensor than the first stands twice, and one tile's
+        index tensor beside a 0-d index tensor that stands twice.  The first
+        index tensor may be one that the body loads or a host tensor (a
+        kernel argument): both are refused."""
+        if (
+            self.backend.refuses_paired_index_lanes_per_config
+            or self._uncompared_subscript
+        ):
+            return
+        if self._first_indexer_stands_again_beside_a_zero_dim_index(
+            index
+        ) and not self._index_tensors_have_one_lane_source(index):
+            raise exc.BackendUnsupported(
+                self.backend_name,
+                "a 0-d index tensor beside two or more 1-D index tensors, in "
+                "a subscript whose first index tensor stands twice: whether "
+                "the 1-D index tensors then pair up or index a dim each is "
+                "not decided",
+            )
+
+    def refuse_repeated_first_indexer_beside_one_tile_at_two_dims(
+        self, index: typing.Sequence[object]
+    ) -> None:
+        """Refuse, for every backend, 1-D tensor indexers that broadcast
+        together, none of them 0-d, where the first of them stands in the
+        subscript again and two of them are index tensors of one tile
+        (``out[c, a, c]`` and ``out[c, c, a]`` with ``c = r[tile]`` and a
+        range ``a``).
+
+        Args:
+            index: The full index list (may contain torch.Tensor or TensorType)
+
+        1-D index tensors run along a dim each
+        (``tensor_indexers_are_cartesian``), so the tile's block indexes
+        against itself, block after block.  The elements that reaches change
+        with the block size, and are those of the statement on whole tensors
+        only where one block holds the tile.  Wherever type propagation
+        gives the broadcast's shape to a result or compares it with a value
+        (as for ``refuse_repeated_first_indexer_beside_a_zero_dim_index``),
+        the subscript of a tile that some config can split is an error, by
+        name, at every block size.
+
+        Index tensors broadcast together only where one of them is no
+        tile's block (a range, a host tensor): with a number, a slice or
+        another tile's index tensor beside the two, the subscript is left
+        alone.  So is one whose first index tensor stands once
+        (``out[a, c, c]``, ``tile.index`` written at each place), and a call
+        of ``hl.prefetch``, which reaches no element's value.  The first
+        index tensor may be a range or a host tensor: both are refused.  A
+        call of ``hl.store`` is asked too, though it has no result: the
+        elements it would reach change with the block size as well.
+
+        A tile that no config can split is left alone: its extent is known
+        when the kernel is bound (a static shape, a literal, a specialized
+        size), and it loops over ONE element or the kernel fixes a block
+        size of that extent or more (``hl.tile(n, block_size=8)`` for six
+        elements).  One block holds the tile at every config, so its index
+        tensor is the whole tile at both dims (one element is what an
+        integer in its place is: ``out[c, a, c]`` is ``out[r[0], :, r[0]]``)
+        and the subscript reaches the elements of the statement on whole
+        tensors.  What it reaches is the lowering's: index tensors of
+        several elements run along a dim each.  A block size fixed below
+        the extent, a block size that the config gives and an extent that
+        is a symbol when the kernel is bound stay refused: some block is
+        smaller than the tile there, or the kernel bound for one extent
+        serves longer tensors."""
         # Import here to avoid circular import
         from .type_info import TensorType
 
-        positions = [
-            i for i, k in enumerate(index) if isinstance(k, (torch.Tensor, TensorType))
-        ]
         tensors = [
             k.fake_value if isinstance(k, TensorType) else k
             for k in index
             if isinstance(k, (torch.Tensor, TensorType))
         ]
-
-        if not tensors:
-            return False
-        # 1D tensors with block-size dims don't need broadcasting
-        if all(
-            t.ndim == 1 and self.get_block_id(t.size(0)) is not None for t in tensors
+        if not (
+            self.tensor_indexers_are_cartesian(tensors)
+            and sum(t is tensors[0] for t in tensors) > 1
+            and self.should_broadcast_tensor_indexers(index)
         ):
-            return False
-        # Single scalar or 1D tensor doesn't need broadcast handling
-        if len(tensors) == 1 and tensors[0].ndim <= 1:
-            return False
-        # Non-consecutive tensor indexers don't broadcast together
-        return len(positions) <= 1 or positions == list(
-            range(positions[0], positions[-1] + 1)
+            return
+
+        def tile_of(tensor: torch.Tensor) -> int | None:
+            block_id = self.get_block_id(tensor.size(0))
+            if block_id is None:
+                return None
+            info = self.block_sizes[block_id]
+            if info.reduction or not isinstance(
+                info.block_size_source,
+                (FixedBlockSizeSource, LoopSpecBlockSizeSource),
+            ):
+                return None
+            return block_id
+
+        def held_whole(block_id: int) -> bool:
+            info = self.block_sizes[block_id]
+            # A tile over a data-dependent bound, and a registered block
+            # that loops of other extents share, have no size.
+            if not isinstance(info.size, (int, torch.SymInt)):
+                return False
+            numel = info.numel
+            if not isinstance(numel, sympy.Integer):
+                return False
+            if numel == 1:
+                return True
+            source = info.block_size_source
+            if not isinstance(source, FixedBlockSizeSource):
+                return False
+            fixed = _to_sympy(source.value)
+            return isinstance(fixed, sympy.Integer) and bool(fixed >= numel)
+
+        tiles = [tile for t in tensors if (tile := tile_of(t)) is not None]
+        if len(set(tiles)) < len(tiles):
+            # A tile that no config can split has no smaller block to index
+            # against itself: one element, or an extent that a block size
+            # fixed by the kernel holds.  Its index tensor is the whole tile
+            # at every config, whatever else stands in the subscript.  That
+            # needs the extent when the kernel is bound (a static shape, a
+            # literal, a specialized size).
+            if all(held_whole(tile) for tile in tiles if tiles.count(tile) > 1):
+                return
+            raise exc.BackendUnsupported(
+                self.backend_name,
+                "two 1-D index tensors of one tile beside a 1-D index tensor "
+                "that no tile gives (a range), in a subscript whose first "
+                "index tensor stands twice: each runs along a dim of its "
+                "own, and the tile's block would index against itself, block "
+                "after block; for the whole tile at each dim, fix a block "
+                "size that holds it (`hl.tile(n, block_size=...)` with `n` "
+                "known when the kernel is bound)",
+            )
+
+    def _index_tensors_have_one_lane_source(
+        self, index: typing.Sequence[object]
+    ) -> bool:
+        """Whether the index tensors of ``index`` that have dims get their
+        lanes from one source: the block of one tile (the tile's own index,
+        index tensors gathered through it, one of them standing twice), or
+        dims of one length that no tile gives (a range, a host tensor).
+        Such lanes pair element by element at every block size, which is the
+        statement on whole tensors.  A tile's block beside a dim that no
+        tile gives, and the blocks of two tiles, pair within a block: which
+        elements meet changes with the block size."""
+        # Import here to avoid circular import
+        from .type_info import TensorType
+
+        lengths = [
+            tensor.size(0)
+            for k in index
+            if isinstance(k, (torch.Tensor, TensorType))
+            and (tensor := k.fake_value if isinstance(k, TensorType) else k).ndim > 0
+        ]
+        sources = {self.get_block_id(length) for length in lengths}
+        return len(sources) == 1 and (
+            None not in sources
+            or all(self.known_equal(length, lengths[0]) for length in lengths)
+        )
+
+    def _first_indexer_stands_again_beside_a_zero_dim_index(
+        self, index: typing.Sequence[object]
+    ) -> bool:
+        # Import here to avoid circular import
+        from .type_info import TensorType
+
+        tensors = [
+            k.fake_value if isinstance(k, TensorType) else k
+            for k in index
+            if isinstance(k, (torch.Tensor, TensorType))
+        ]
+        placed = [t for t in tensors if t.ndim > 0]
+        return (
+            len(placed) < len(tensors)
+            and self.tensor_indexers_are_cartesian(placed)
+            and sum(t is tensors[0] for t in tensors) > 1
+            and self.should_broadcast_tensor_indexers(index)
         )
 
     def tensor_indexer_broadcast_shape(
         self, tensors: typing.Sequence[torch.Tensor]
     ) -> list[int | torch.SymInt]:
         """Compute broadcast shape for tensor indexers."""
-        shapes = [list(t.size()) for t in tensors]
-        if all(len(s) == 1 for s in shapes) and len(shapes) > 1:  # Cartesian
-            # Normalize each dimension to block size variable
-            return self._normalize_shape_to_block_vars([s[0] for s in shapes])
-        max_ndim = max(len(s) for s in shapes)
-        padded = [([1] * (max_ndim - len(s)) + s) for s in shapes]
-        result = [
-            next((d for d in dims if self.size_hint(d) != 1), 1)
-            for dims in zip(*padded, strict=True)
+        result: list[int | torch.SymInt] = [
+            tensors[sources[0][0]].size(sources[0][1]) if sources else 1
+            for sources in self.tensor_indexer_broadcast_sources(tensors)
         ]
         # Normalize the result to use canonical block size variables
         return self._normalize_shape_to_block_vars(result)
+
+    @staticmethod
+    def tensor_indexers_are_cartesian(tensors: typing.Sequence[torch.Tensor]) -> bool:
+        """Whether tensor indexers that broadcast together each run along a
+        dim of their own: several of them, all 1-D.  Any other set aligns its
+        dims from the trailing end, as PyTorch does.  The shape of the value
+        and the layout of the index expressions both follow this one rule."""
+        return len(tensors) > 1 and all(t.ndim == 1 for t in tensors)
+
+    def tensor_indexer_broadcast_sources(
+        self, tensors: typing.Sequence[torch.Tensor]
+    ) -> list[list[tuple[int, int]]]:
+        """For each dim of ``tensor_indexer_broadcast_shape``, the
+        ``(tensor, dim)`` positions of the indexer dims it runs along, the
+        one that sizes it first: one dim per tensor for several 1-D indexers
+        (the Cartesian case), else the dims of the tensors that align with it
+        from the trailing end, leaving out those of size 1."""
+        shapes = [list(t.size()) for t in tensors]
+        if self.tensor_indexers_are_cartesian(tensors):
+            return [[(i, 0)] for i in range(len(shapes))]
+        max_ndim = max(len(s) for s in shapes)
+        return [
+            [
+                (i, dim - max_ndim + len(s))
+                for i, s in enumerate(shapes)
+                if dim - max_ndim + len(s) >= 0
+                and self.size_hint(s[dim - max_ndim + len(s)]) != 1
+            ]
+            for dim in range(max_ndim)
+        ]
 
     def tensor_indexer_dims(
         self, indexer_tensor: torch.Tensor
     ) -> list[int | torch.SymInt]:
         """Return dims contributed by a tensor indexer (non-broadcast case)."""
+        return [size for size, _ in self._tensor_indexer_dims(indexer_tensor)]
+
+    def tensor_indexer_dim_sources(
+        self, indexer_tensor: torch.Tensor
+    ) -> list[int | None]:
+        """The dim of ``indexer_tensor`` each of its ``tensor_indexer_dims``
+        runs along, or None where no one dim does (a block's variable
+        standing for several, or the 1 of an indexer of size-1 dims)."""
+        return [dim for _, dim in self._tensor_indexer_dims(indexer_tensor)]
+
+    def _tensor_indexer_dims(
+        self, indexer_tensor: torch.Tensor
+    ) -> list[tuple[int | torch.SymInt, int | None]]:
+        """``tensor_indexer_dims`` with ``tensor_indexer_dim_sources``."""
         if indexer_tensor.ndim == 0:
             # Scalar tensor eliminates a dimension, contributes no output dims
             return []
-        non_trivial = [d for d in indexer_tensor.size() if self.size_hint(d) != 1]
+        non_trivial = [
+            (dim, size)
+            for dim, size in enumerate(indexer_tensor.size())
+            if self.size_hint(size) != 1
+        ]
         # Use size-based approach to find block_id
-        bid = self.resolve_block_id(non_trivial[0]) if non_trivial else None
+        bid = self.resolve_block_id(non_trivial[0][1]) if non_trivial else None
         if bid is not None:
-            return [self.block_sizes[self.canonical_block_id(bid)].var]
-        return non_trivial or [1]  # type: ignore[return-value]
+            var = self.block_sizes[self.canonical_block_id(bid)].var
+            return [(var, non_trivial[0][0] if len(non_trivial) == 1 else None)]
+        return [(size, dim) for dim, size in non_trivial] or [(1, None)]
 
     def new_index_result(
-        self, tensor: torch.Tensor, output_shape: typing.Sequence[int | torch.SymInt]
+        self,
+        tensor: torch.Tensor,
+        output_shape: typing.Sequence[int | torch.SymInt],
+        *,
+        keep_static_extents: bool = False,
     ) -> torch.Tensor:
         """Create tensor for indexing ops with normalized shapes.
 
         Uses size-based approach to normalize all dimensions that correspond
-        to block sizes to their canonical variables.
+        to block sizes to their canonical variables.  ``keep_static_extents``
+        keeps each static extent of a shape of only static dims, as a
+        subscript or view of a device tensor (``t[None, :]``, a gather of
+        one) has its tensor's extents, rather than padding it to a power of
+        two.
         """
         specialized_shape: list[int | torch.SymInt] = []
         for dim in output_shape:
@@ -1766,18 +4158,251 @@ class CompileEnvironment:
             specialized_shape.append(dim)
         # Normalize all dimensions to canonical block size variables
         shape = self._normalize_shape_to_block_vars(specialized_shape)
+        static = [dim for dim in shape if isinstance(dim, int)]
+        if (
+            keep_static_extents
+            and self.backend.pad_factory_tensors_to_power_of_2
+            and len(static) == len(shape)
+        ):
+            # ``new_empty`` pads every dim of a shape of only static dims to a
+            # power of two, but a view keeps its tensor's extents.  Name each
+            # static non-power-of-2 dim (a padded ``hl.arange``'s) as
+            # ``tensor_utils`` names the padded dim of a factory beside a tile,
+            # by the reduction dim of its size.  Small dims too, unlike there:
+            # ``hl.arange(5)`` is emitted over 8 lanes just as ``hl.arange(200)``
+            # is over 256, and a reduction over it must mask them.
+            count = len(self.block_sizes)
+            shape = [self.padded_extent_dim(dim) for dim in static]
+            self.subscript_extent_block_ids.update(range(count, len(self.block_sizes)))
+            if self.typing_root_id is not None:
+                for dim in shape:
+                    block_id = self.get_block_id(dim)
+                    if (
+                        block_id is not None
+                        and block_id in self.subscript_extent_block_ids
+                        and self.block_sizes[block_id].literal_size
+                    ):
+                        self.literal_subscript_roots.setdefault(block_id, set()).add(
+                            self.typing_root_id
+                        )
         return tensor.new_empty(shape)
 
+    def resolve_fragment_global(
+        self, value: torch.SymInt | torch.SymFloat | torch.SymBool
+    ) -> int | float | bool | None:
+        """Resolve only a captured scalar or an occurrence evaluated by Python."""
+        record = self.fragment_global_literals.get(id(value))
+        if record is not None:
+            assert record[0] is value
+            return record[1]
+        return None
+
+    def record_fragment_global_operation(
+        self,
+        result: object,
+        evaluate: typing.Callable[..., object],
+        op: ast.AST,
+        operands: tuple[object, ...],
+    ) -> object:
+        """Keep original scalar operations separate from their simplified symbols."""
+        if not self.fragment_global_literals:
+            return result
+        values: list[int | float | bool] = []
+        captured = False
+        for operand in operands:
+            if isinstance(operand, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+                value = self.resolve_fragment_global(operand)
+                if value is None:
+                    return result
+                captured = True
+                values.append(value)
+            elif type(operand) in (int, float, bool):
+                values.append(typing.cast("int | float | bool", operand))
+            else:
+                return result
+        if not captured:
+            return result
+        # This is optional provenance, including for untaken branches. Bound
+        # Python integer work before evaluating it; checking the result after
+        # pow/left-shift would be too late to prevent a large allocation.
+        limit = 4096
+        bits = [value.bit_length() for value in values if type(value) is int]
+        if any(width > limit for width in bits):
+            return result
+        if len(values) == 2 and all(type(value) in (int, bool) for value in values):
+            left, right = (int(value) for value in values)
+            if isinstance(op, ast.Pow) and abs(left) > 1 and right >= 0:
+                if right > limit // left.bit_length():
+                    return result
+            elif isinstance(op, ast.LShift) and right >= 0:
+                if right > limit - left.bit_length():
+                    return result
+            elif isinstance(op, ast.Mult):
+                if left.bit_length() + right.bit_length() > limit:
+                    return result
+        try:
+            value = evaluate(op, *values)
+        except (ArithmeticError, ValueError):
+            # Symbolic tracing also visits untaken branches. This optional
+            # provenance must not evaluate an operation that its guard excludes.
+            return result
+        if type(value) not in (int, float, bool):
+            return result
+        if isinstance(result, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+            # Even an operator returning an existing wrapper/node must get its
+            # own occurrence; e.g. x + 0 and x may have different zero signs.
+            result = type(result)(result.node)
+            self.fragment_global_literals[id(result)] = (
+                result,
+                typing.cast("int | float | bool", value),
+            )
+            return result
+        # Some Torch versions fold a symbolic operation to a Python scalar.
+        # All operands were proved above; keep the authored Python value.
+        return value if type(result) in (int, float, bool) else result
+
+    def container_identity(self, value: object) -> object:
+        """Recover a container or declared-field holder during frontend tracing."""
+        entry = self._container_identities.get(id(value))
+        return entry[1].value if entry is not None else value
+
+    def container_identity_witness(self, value: object) -> _ContainerIdentity | None:
+        if not _supports_container_identity(value):
+            return None
+        entry = self._container_identities.get(id(value))
+        if entry is not None:
+            return entry[1]
+        witness = _ContainerIdentity(value)
+        self._container_identities[id(value)] = (value, witness)
+        return witness
+
+    def record_container_proxy(
+        self, proxy: object, witness: _ContainerIdentity
+    ) -> None:
+        if witness.value is not None and _supports_container_identity(proxy):
+            self._container_identities[id(proxy)] = (proxy, witness)
+
+    def record_container_identity(self, proxy: object, original: object) -> None:
+        witness = self.container_identity_witness(original)
+        if witness is not None:
+            self.record_container_proxy(proxy, witness)
+
+    def clear_container_identities(self) -> None:
+        # In particular, do not let a cached BoundKernel retain real input
+        # tensors reachable through their tuple/list/dict arguments.
+        for _, witness in self._container_identities.values():
+            witness.value = None
+        self._container_identities.clear()
+
+    def renew_pinned_subscript_extents(self) -> None:
+        """Replace each subscript extent's dim that a guard pinned to its
+        padded size with a fresh dim of the same extent.
+
+        Type propagation types a load over a range, ``hl.load(x, [i, cols])``
+        in a grid kernel, with the padded power of two when no dim of the
+        range's extent exists yet.  A subscript of the range typed after it,
+        ``cols[None, :]``, then allocates that dim, and an op between the two
+        pins the dim's var to the power of two.  Device IR tracing types the
+        load again after the dim exists, so the load shares it, as when the
+        subscript comes first; a fresh dim lets it do so instead of reading
+        the pinned power of two.  No join record moves to the fresh dim
+        (``subscript_extents_joined_in_loop``): a full slice joining the dim
+        during type propagation clears its literal size, which renewal needs.
+        """
+        for block_id in sorted(self.subscript_extent_block_ids):
+            info = self.block_sizes[block_id]
+            size = info.size
+            if (
+                info.reduction
+                and info.literal_size
+                and isinstance(size, int)
+                and info.var._sympy_() == next_power_of_2(size)
+            ):
+                info.retire_reduction()
+                count = len(self.block_sizes)
+                self.padded_extent_dim(size)
+                self.subscript_extent_block_ids.update(
+                    range(count, len(self.block_sizes))
+                )
+
+    def renew_factory_pinned_extents(self) -> None:
+        """Replace each full slice's dim that a padded factory tensor pinned
+        to its power of two with a fresh dim of the same extent, for a
+        backend that asks (``Backend.joins_factory_extents``).
+
+        Type propagation pads ``weight.new_zeros(n)`` to the next power of
+        two of a static ``n`` (``tensor_utils._PadTensorFactoryMode``).  An
+        op between that tensor and ``x[tile, :]`` over ``n`` columns pins
+        the slice's dim to the power of two; the values of the axis then
+        carry the literal, and the reductions over them take a dim of that
+        size beside the slice's.  Device IR tracing types the slices again on
+        the fresh dim, and the factory tensors of an extent recorded here
+        with them (``factory_joined_extents``), so the axis has one dim and
+        nothing pins it, as when ``n`` is a power of two.
+        """
+        for info in list(self.block_sizes):
+            size = info.size
+            if (
+                info.reduction
+                and not info.literal_size
+                and isinstance(size, int)
+                and size != next_power_of_2(size)
+                and info.var._sympy_() == next_power_of_2(size)
+            ):
+                info.retire_reduction()
+                self.factory_joined_extents.add(size)
+                self.padded_extent_dim(size)
+
+    def record_full_slice_dim(self, block_id: int) -> None:
+        """Note that a full slice's dim is the reduction dim ``block_id``.
+
+        Only a subscript extent's dim (``subscript_extent_block_ids``) is
+        recorded, in ``subscript_extents_joined_by_slice``, and in
+        ``subscript_extents_joined_in_loop`` when the slice is in a root loop
+        whose subscripts typed the dim while its size was literal.  A
+        reduction over the extent joins the dim too, but older versions gave
+        the range's reads the slice's dim only.
+        """
+        if block_id not in self.subscript_extent_block_ids:
+            return
+        self.subscript_extents_joined_by_slice.add(block_id)
+        if self.typing_root_id in self.literal_subscript_roots.get(block_id, ()):
+            self.subscript_extents_joined_in_loop.add(block_id)
+
+    def record_reduction_over(self, block_id: int) -> None:
+        """Note a reduction over the reduction dim ``block_id``.
+
+        Only a subscript extent's dim (``subscript_extent_block_ids``) is
+        recorded: older versions could reduce over a dim of its next power
+        of two instead, allocated here unless one of that size existed.
+        """
+        if block_id in self.subscript_extent_block_ids:
+            self.subscript_extent_reductions.setdefault(block_id, len(self.block_sizes))
+
     def to_fake(self, obj: object, origin: Origin) -> object:
+        # Importing autotuner at module scope cycles back to CompileEnvironment.
+        from ..autotuner.config_fragment import ConfigSpecFragment
+
         if obj is None:
             return None
+        if isinstance(obj, ConfigSpecFragment) and not (
+            origin.is_argument() and dataclasses.is_dataclass(obj)
+        ):
+            if origin.is_argument():
+                raise TypeError(
+                    f"unsupported config fragment argument ({origin}); "
+                    "construct the fragment directly inside the kernel"
+                )
+            # Fragments describe compile-time choices, not runtime scalars.
+            # register_tunable snapshots their metadata for the bound kernel.
+            return obj
         if isinstance(obj, torch.Tensor):
             return self._to_fake_tensor(obj, origin.to_source())
         if isinstance(obj, (bool, int, float)):
             if isinstance(obj, bool):
                 with self.shape_env.ignore_fresh_unbacked_symbols():
-                    return self.shape_env.create_unbacked_symbool()
-            if isinstance(obj, int):
+                    numeric = self.shape_env.create_unbacked_symbool()
+            elif isinstance(obj, int):
                 # Preserve the concrete value as the initial hint so that
                 # subsequent hl.specialize() calls can recover the real value
                 # rather than falling back to the generic size hint.
@@ -1788,10 +4413,13 @@ class CompileEnvironment:
                     pass
                 else:
                     self.shape_env.var_to_sources[_symint_sympy_symbol(sym)] = [source]
-                return sym
-            if isinstance(obj, float):
+                numeric = sym
+            else:
                 with self.shape_env.ignore_fresh_unbacked_symbols():
-                    return self.shape_env.create_unbacked_symfloat()
+                    numeric = self.shape_env.create_unbacked_symfloat()
+            if origin.is_global() and type(obj) in (int, float, bool):
+                self.fragment_global_literals[id(numeric)] = (numeric, obj)
+            return numeric
         if isinstance(
             obj,
             (
@@ -1808,6 +4436,14 @@ class CompileEnvironment:
 
             if isinstance(obj, JITFunction):
                 return user_defined_triton_kernel_transitive_closure_source_code(obj)
+        if is_api_func_itself(obj):
+            # An API function is the object the compiler knows: the device
+            # graph's nodes name it, and its side effect is registered for
+            # it.  A lifted copy is another function, and it has no closure
+            # of the user's to lift.  A user's wrapper that carries an API
+            # function's attributes (``functools.wraps``) has one: it is a
+            # helper, lifted below.
+            return obj
         # Handle functions and Kernel objects
         from ..runtime.kernel import Kernel
 
@@ -1831,27 +4467,51 @@ class CompileEnvironment:
         if isinstance(obj, str):
             return obj
         if isinstance(obj, list):
-            return [self.to_fake(e, origin) for e in obj]
+            result = [
+                self.to_fake(e, GetItemOrigin(origin, i)) for i, e in enumerate(obj)
+            ]
+            if type(obj) is list:
+                self.record_container_identity(result, obj)
+            return result
         if isinstance(obj, tuple) and hasattr(obj, "_fields"):
-            return type(obj)(
+            result = type(obj)(
                 **{
-                    k: self.to_fake(e, origin)
-                    # pyrefly: ignore [missing-attribute]
-                    for k, e in obj._asdict().items()
+                    k: self.to_fake(e, AttributeOrigin(origin, k))
+                    for k, e in namedtuple_fields(obj).items()
                 }
             )
+            self.record_container_identity(result, obj)
+            return result
         if isinstance(obj, tuple):
-            return tuple(self.to_fake(e, origin) for e in obj)
-        if isinstance(obj, dict):
-            return {k: self.to_fake(e, origin) for k, e in obj.items()}
-        if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-            return dataclasses.replace(
-                obj,
-                **{
-                    k: self.to_fake(getattr(obj, k), origin)
-                    for k in obj.__dataclass_fields__
-                },
+            result = tuple(
+                self.to_fake(e, GetItemOrigin(origin, i)) for i, e in enumerate(obj)
             )
+            if type(obj) is tuple:
+                self.record_container_identity(result, obj)
+            return result
+        if isinstance(obj, dict):
+            result = {
+                k: self.to_fake(e, GetItemOrigin(origin, k)) for k, e in obj.items()
+            }
+            if type(obj) is dict:
+                self.record_container_identity(result, obj)
+            return result
+        if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+            # Preserve stored fields, including init=False, without rerunning
+            # initialization (InitVar inputs need not be stored on the object).
+            # Only the declared fields participate in typing; allocate that
+            # representation without invoking a user-defined copy hook either.
+            result = object.__new__(type(obj))
+            for field in dataclasses.fields(obj):
+                object.__setattr__(
+                    result,
+                    field.name,
+                    self.to_fake(
+                        getattr(obj, field.name), AttributeOrigin(origin, field.name)
+                    ),
+                )
+            self.record_container_identity(result, obj)
+            return result
 
         raise TypeError(f"unsupported argument type {type(obj)} ({origin})")
 
@@ -1907,6 +4567,7 @@ class CompileEnvironment:
         assert CompileEnvironment.current() is self
         assert not self.fake_mode.is_our_fake(tensor)
         if isinstance(tensor, FakeTensor):
+            self._binds_outer_trace_inputs = True
             # FakeTensor from an outer tracing context (e.g. make_fx, Dynamo).
             # Create fresh symbols in our own ShapeEnv to avoid leaking
             # foreign symbols whose var_to_range entries are missing,
@@ -1939,6 +4600,8 @@ class CompileEnvironment:
                 dtype=tensor.dtype,
                 device=tensor.device,
             )
+            if self.symbolic_storage_offsets:
+                result = self._at_symbolic_storage_offset(result, source)
         else:
             result = self.fake_mode.fake_tensor_converter.from_real_tensor(
                 self.fake_mode,
@@ -1947,6 +4610,13 @@ class CompileEnvironment:
                 source=source,
                 symbolic_context=_static_dims_symbolic_context(tensor),
             )
+            # a concrete offset: the tensor's dims are all static (or it has
+            # none), or it starts its storage on a PyTorch that keeps a zero
+            # offset static with dynamic sizes (pytorch/pytorch#208616)
+            if self.symbolic_storage_offsets and not isinstance(
+                result.storage_offset(), torch.SymInt
+            ):
+                result = self._at_symbolic_storage_offset(result, source)
         result = self.backend.normalize_input_fake_tensor(result)
         previous_source = self.input_sources.get(result)
         if previous_source is not None and previous_source != source:
@@ -1964,6 +4634,40 @@ class CompileEnvironment:
                     )
         return result
 
+    def _at_symbolic_storage_offset(
+        self, tensor: torch.Tensor, source: Source
+    ) -> torch.Tensor:
+        """``tensor``'s sizes and strides at a storage offset that is a symbol
+        of its own (``symbolic_storage_offsets``): a view of a fresh storage
+        that holds it past that many elements.  The symbol's hint is 16 bytes
+        in, an aligned offset other than 0, which guards on it evaluate at;
+        the symbol admits 0 (it is not declared positive)."""
+        hint = max(1, 16 // tensor.element_size())
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        offset = self.shape_env.create_symintnode(
+            self.shape_env.create_symbol(
+                hint,
+                offset_source,
+                dynamic_dim=DimDynamic.DYNAMIC,
+                # not positive: offset 0 is one of the offsets, so a comparison
+                # with it records a guard rather than folding to False
+                positive=None,
+                do_not_specialize_zero_one=True,
+            ),
+            hint=hint,
+            source=offset_source,
+        )
+        extent = (
+            1
+            + sum(
+                (n - 1) * s for n, s in zip(tensor.size(), tensor.stride(), strict=True)
+            )
+            if tensor.numel()
+            else 0
+        )
+        storage = torch.empty(offset + extent, dtype=tensor.dtype, device=tensor.device)
+        return storage.as_strided(tensor.size(), tensor.stride(), offset)
+
     def try_concretize_symint(self, size: int | torch.SymInt) -> int | torch.SymInt:
         """Convert a SymInt to a plain int when the value is provably concrete.
 
@@ -1977,6 +4681,462 @@ class CompileEnvironment:
             return size
         return self.size_hint(size)
 
+    def is_tunable_expr(self, expr: sympy.Basic) -> bool:
+        """Whether ``expr`` has free symbols and all of them are tunables."""
+        return bool(expr.free_symbols) and expr.free_symbols <= self.tunable_symbols
+
+    def is_tunable_extent(self, size: int | torch.SymInt) -> bool:
+        """Whether a tensor dim is sized by ``hl.register_tunable`` values alone.
+
+        Such an extent is fixed per config but is not a block size, so a full
+        slice over it needs a reduction dim for reductions, masks and loops.
+        """
+        return (
+            isinstance(size, torch.SymInt)
+            and self.is_tunable_expr(size._sympy_())
+            and self.resolve_block_id(size) is None
+        )
+
+    def preserve_tunable_float_provenance(
+        self, result: torch.SymFloat, operands: tuple[object, ...]
+    ) -> None:
+        """Keep fresh ordered-float symbols constant only for tunable-only inputs."""
+        symbols: set[sympy.Basic] = set()
+        for value in operands:
+            if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+                symbols.update(value._sympy_().free_symbols)
+            elif type(value) not in (int, float, bool):
+                return
+        if symbols and symbols <= self.tunable_symbols:
+            symbol = result._sympy_()
+            assert isinstance(symbol, sympy.Symbol)
+            self.tunable_symbols.add(symbol)
+
+    def tunable_default_hint(self, expr: sympy.Basic) -> int | None:
+        """``expr`` evaluated with every ``hl.register_tunable`` symbol at its default.
+
+        A tunable-sized extent (a split-K factor sizing a workspace's
+        reduction dim) is not an unknown runtime size: the kernel declared
+        its range and default, and seeds size their loops over it from that
+        default rather than from the generic unbacked hint of 8192. Only
+        expressions whose free symbols are all integer tunables qualify; the
+        result stays above one, clear of singleton special cases.
+        """
+        if not self.is_tunable_expr(expr):
+            return None
+        symbols = {
+            symbol for symbol in expr.free_symbols if isinstance(symbol, sympy.Symbol)
+        }
+        substitutions: dict[sympy.Symbol, sympy.Integer] = {}
+        for symbol in symbols:
+            value = self.config_value_expressions.get(symbol)
+            if (
+                value is None
+                or value.operation != "config"
+                or len(value.arguments) != 1
+            ):
+                return None
+            name = value.arguments[0]
+            fragment = (
+                self.config_spec.user_defined_tunables.get(name)
+                if isinstance(name, str)
+                else None
+            )
+            if fragment is None:
+                return None
+            default = fragment.default()
+            if type(default) is not int:
+                return None
+            substitutions[symbol] = sympy.Integer(max(default, 2))
+        hinted = sympy.sympify(expr.xreplace(substitutions))
+        if not isinstance(hinted, sympy.Integer):
+            return None
+        return max(int(hinted), 2)
+
+    def record_host_helper_call(
+        self, result: torch.SymInt, operation: str, args: Sequence[object]
+    ) -> None:
+        """Record ``result``, the unbacked symbol the host helper
+        ``operation`` returned for ``args``, in ``host_helper_calls``; an
+        argument other than an integer or a SymInt records nothing."""
+        operands: list[int | sympy.Expr] = []
+        for arg in args:
+            if (
+                isinstance(arg, torch.SymInt)
+                and (expr := _symint_expr(arg)) is not None
+            ):
+                operands.append(expr)
+            elif type(arg) is int:
+                operands.append(arg)
+            else:
+                return
+        expr = _symint_expr(result)
+        assert expr is not None
+        self.host_helper_calls[expr] = (operation, tuple(operands))
+
+    def config_value_symint(self, expression: ConfigValueExpression) -> torch.SymInt:
+        """The unbacked symbol of the value ``expression`` computes from the
+        config, recorded in ``config_value_expressions``: one per distinct
+        expression, so a helper the type pass visits again (a loop body is
+        visited until its types settle) or calls twice keeps one symbol."""
+        symint = self.cached_create_unbacked_symint(("config_value", expression))
+        expr = _symint_expr(symint)
+        assert expr is not None
+        self.config_value_expressions[expr] = expression
+        return symint
+
+    def check_config_values_unspecialized(self) -> None:
+        """Raise TunableSpecialized when tracing has evaluated a value the
+        config sets (a tunable, or a helper over tunables) at its hint, which
+        every config would then compute with: when it replaced the value's
+        symbol by an integer, or guarded on it with a test some configs fail,
+        as a comparison in a function defined outside the kernel or in a
+        builtin the kernel calls does (``min(foo, 128)``).  This catches what
+        the type pass does not
+        record, such as a helper called with keyword arguments or through a
+        wrapper.  A replacement by another symbol (``assert n == foo`` on the
+        host) still computes with the config's value."""
+        for symbol, value in self.shape_env.replacements.items():
+            if symbol in self.config_value_expressions and isinstance(
+                value, sympy.Integer
+            ):
+                raise self.tunable_specialized(
+                    symbol, f", where tracing set {self._spelled(symbol)} to {value}"
+                )
+        for guard in self.shape_env.guards:
+            symbols = {
+                symbol
+                for symbol in self.config_value_expressions
+                if symbol in guard.expr.free_symbols
+            }
+            if symbols and not self._holds_for_every_config(guard, symbols):
+                where = (
+                    "(in a builtin the kernel calls)"
+                    if _in_builtin_call(guard.sloc.framework_loc)
+                    else guard.sloc
+                )
+                raise self.tunable_specialized(
+                    min(symbols, key=str),
+                    f", by the test {self._spelled(guard.expr)} {where}",
+                )
+
+    def _holds_for_every_config(
+        self, guard: ShapeGuard, symbols: AbstractSet[sympy.Expr]
+    ) -> bool:
+        """Whether ``guard`` holds under every config, its config value
+        ``symbols`` taking the values the configs give them and its other
+        symbols sizes.  A guard torch or Helion records about a size holds
+        where the size is at least 2, as Helion takes every symbolic size to
+        be, a size a tunable sets included (``Ne(u0, 1)`` beside a dim of
+        ``foo``); a comparison the kernel's code makes must hold for every
+        value the tunables take (``foo == 1`` with ``foo`` from 1 to 8 does
+        not)."""
+        if _recorded_by_compiler(guard) and _holds_for_sizes(guard.expr):
+            return True
+        return self._holds_for_config_values(guard.expr, symbols)
+
+    def _holds_for_config_values(
+        self, expr: sympy.Basic, symbols: AbstractSet[sympy.Expr]
+    ) -> bool:
+        """Whether ``expr`` holds for every value its config value ``symbols``
+        take, its other symbols sizes: by the tunables' ranges where they
+        decide it, else config by config."""
+        ranges = {}
+        for symbol in symbols:
+            bounds = self._config_value_bounds(self.config_value_expressions[symbol])
+            if bounds is None:
+                break
+            ranges[symbol] = ValueRanges(*bounds)
+        else:
+            if _holds_for_sizes(expr, ranges):
+                return True
+        return self._holds_for_each_config(expr, symbols)
+
+    def picked_by_every_config(
+        self, values: Sequence[int | torch.SymInt], op: object
+    ) -> int | None:
+        """The position of the argument of ``min(*values)`` (``max`` for
+        ``op``) that every config picks, when each is a config value:
+        ``min(foo, 8)`` is 8 where ``foo`` takes 16 to 256.  None when the
+        configs pick different ones, or another symbol occurs."""
+        exprs = [_to_sympy(value) for value in values]
+        if any(self.config_value_expression(expr) is None for expr in exprs):
+            return None
+        compare = sympy.Le if op is builtins.min else sympy.Ge
+        for position, candidate in enumerate(exprs):
+            relations = [compare(candidate, other) for other in exprs]
+            if sympy.false not in relations and all(
+                self._holds_for_config_values(
+                    relation,
+                    {
+                        symbol
+                        for symbol in relation.free_symbols
+                        if symbol in self.config_value_expressions
+                    },
+                )
+                for relation in relations
+            ):
+                return position
+        return None
+
+    def _config_value_bounds(
+        self, expression: int | str | ConfigValueExpression
+    ) -> tuple[int, int] | None:
+        """The least and greatest values ``expression`` takes over the
+        configs (its tunables' ranges), or None where they are not known."""
+        from ..autotuner.config_fragment import BaseIntegerFragment
+
+        if isinstance(expression, int):
+            return expression, expression
+        if isinstance(expression, str):
+            fragment = self.config_spec.user_defined_tunables.get(expression)
+            if isinstance(fragment, BaseIntegerFragment):
+                return fragment.low, fragment.high
+            return None
+        bounds = [self._config_value_bounds(arg) for arg in expression.arguments]
+        if any(bound is None for bound in bounds):
+            return None
+        lows = [typing.cast("tuple[int, int]", bound)[0] for bound in bounds]
+        highs = [typing.cast("tuple[int, int]", bound)[1] for bound in bounds]
+        operation = expression.operation
+        if operation == "config":
+            return lows[0], highs[0]
+        if operation in ("min", "max"):
+            pick = min if operation == "min" else max
+            return pick(lows), pick(highs)
+        if operation == "add":
+            return sum(lows), sum(highs)
+        if min(lows) < 0:
+            # The rules below are monotone over nonnegative operands only.
+            return None
+        if operation == "mul":
+            return math.prod(lows), math.prod(highs)
+        if operation == "next_power_of_2" and lows[0] >= 1:
+            return next_power_of_2(lows[0]), next_power_of_2(highs[0])
+        if operation == "cdiv" and lows[1] >= 1:
+            return -(-lows[0] // highs[1]), -(-highs[0] // lows[1])
+        if operation == "floordiv" and lows[1] >= 1:
+            return lows[0] // highs[1], highs[0] // lows[1]
+        return None
+
+    def _holds_for_each_config(
+        self, expr: sympy.Basic, symbols: AbstractSet[sympy.Expr]
+    ) -> bool:
+        """Whether ``expr`` holds under each config of the tunables its
+        config value ``symbols`` read, tried one by one, with its other
+        symbols sizes.  Past ``_CONFIGS_TRIED`` configs, or over a tunable
+        whose values are not listed, it does not hold."""
+        from ..autotuner.config_fragment import EnumFragment
+        from ..runtime.config import Config
+
+        expressions = {
+            symbol: self.config_value_expressions[symbol] for symbol in symbols
+        }
+        names = sorted({key for e in expressions.values() for key in e.config_keys()})
+        # Every value a config may hold: an enum's choices include those its
+        # search leaves out (``search_choices``), which a config can still name.
+        choices = [
+            (
+                list(fragment.choices)
+                if len(fragment.choices) <= _CONFIGS_TRIED
+                else None
+            )
+            if isinstance(fragment, EnumFragment)
+            else fragment.search_values(limit=_CONFIGS_TRIED)
+            for fragment in (
+                self.config_spec.user_defined_tunables[name] for name in names
+            )
+        ]
+        if (
+            any(values is None for values in choices)
+            or math.prod(len(typing.cast("list[object]", values)) for values in choices)
+            > _CONFIGS_TRIED
+        ):
+            return False
+        for values in itertools.product(*typing.cast("list[list[object]]", choices)):
+            config = Config.from_dict(dict(zip(names, values, strict=True)))
+            try:
+                substitutions = {
+                    symbol: sympy.Integer(expression.evaluate(config))
+                    for symbol, expression in expressions.items()
+                }
+            except (TypeError, ValueError, ZeroDivisionError):
+                return False
+            if not _holds_for_sizes(expr.xreplace(substitutions)):
+                return False
+        return True
+
+    def _spelled(self, expr: sympy.Basic) -> str:
+        """``expr`` with each config value spelled as the kernel computes it
+        (``Ne(foo, 1)``, ``next_power_of_2(foo)``)."""
+        return str(
+            expr.xreplace(
+                {
+                    symbol: sympy.Symbol(str(expression))
+                    for symbol, expression in self.config_value_expressions.items()
+                }
+            )
+        )
+
+    def tunable_specialized(
+        self, symbol: sympy.Expr, cause: str = ""
+    ) -> exc.TunableSpecialized:
+        """The refusal of the config value ``symbol`` evaluated at its hint,
+        naming the first tunable it reads, that tunable's hint and ``cause``,
+        what evaluated it (``", by the test Ne(foo, 1) (helpers.py:3 in f)"``)."""
+        name = self.config_value_expressions[symbol].config_keys()[0]
+        tunable = next(
+            leaf
+            for leaf, expression in self.config_value_expressions.items()
+            if expression == ConfigValueExpression("config", (name,))
+        )
+        return exc.TunableSpecialized(
+            name, shape_env_size_hint(self.shape_env, tunable), cause
+        )
+
+    def config_value_expression(
+        self, expr: sympy.Basic
+    ) -> int | ConfigValueExpression | None:
+        """``expr`` as an expression over config values: an integer, a symbol
+        with a recorded ``config_value_expressions`` entry, or sums, products,
+        floor divisions, minima and maxima of those (the argument ``foo * 2``
+        of a host helper over a tunable ``foo``, or ``min(foo, 100)`` written
+        in device code).  None when another symbol occurs."""
+        if not isinstance(expr, sympy.Expr):
+            return None
+        if (expression := self.config_value_expressions.get(expr)) is not None:
+            return expression
+        if isinstance(expr, sympy.Integer):
+            return int(expr)
+        if isinstance(expr, sympy.Add):
+            operation = "add"
+        elif isinstance(expr, sympy.Mul):
+            operation = "mul"
+        elif isinstance(expr, FloorDiv):
+            operation = "floordiv"
+        elif isinstance(expr, sympy.Min):
+            operation = "min"
+        elif isinstance(expr, sympy.Max):
+            operation = "max"
+        else:
+            return None
+        operands: list[int | ConfigValueExpression] = []
+        for arg in expr.args:
+            operand = self.config_value_expression(arg)
+            if operand is None:
+                return None
+            operands.append(operand)
+        return ConfigValueExpression(operation, tuple(operands))
+
+    def config_value(self, value: object, config: Config) -> int | None:
+        """``value`` as the integer ``config`` gives it, or None when it stays
+        dynamic.  Every ``hl.register_tunable`` symbol and host helper over
+        them takes its value from ``config`` (``config_value_expressions``),
+        and every block-size symbol its block's configured size, itself
+        resolved the same way (``block_size=[bs * 2]`` over
+        ``bs = hl.register_block_size(...)``); any other symbol leaves the
+        value dynamic: a dynamic input size, and a grid index or a tile's
+        ``begin``, ``end``, ``count`` or ``id``, which name a block too
+        (``get_block_id``) but take a value per tile at run time."""
+        return self._config_value(value, config, frozenset())
+
+    def config_may_fix(self, value: object) -> bool:
+        """Whether some config gives ``value`` an integer (``config_value``):
+        every symbol in it is a tunable or a host helper over them, or a
+        block-size symbol whose block's size a config may fix in turn."""
+        return self._config_may_fix(value, frozenset())
+
+    def _config_may_fix(self, value: object, resolving: frozenset[int]) -> bool:
+        expr = self._config_expr(value)
+        if expr is None or isinstance(expr, int):
+            return expr is not None
+        sources = self._config_sources(expr, resolving)
+        if sources is None:
+            return False
+        for source in sources.values():
+            if isinstance(source, ConfigValueExpression):
+                continue
+            block_size_source = self.block_sizes[source].block_size_source
+            if isinstance(
+                block_size_source, FixedBlockSizeSource
+            ) and not self._config_may_fix(
+                block_size_source.value, resolving | {source}
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _config_expr(value: object) -> int | sympy.Basic | None:
+        """``value`` as an int or a sympy expression; None for a bool or a
+        value of another type."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, torch.SymInt):
+            return value._sympy_()
+        if isinstance(value, sympy.Basic):
+            return value
+        return None
+
+    def _config_sources(
+        self, expr: sympy.Basic, resolving: frozenset[int]
+    ) -> dict[sympy.Symbol, ConfigValueExpression | int] | None:
+        """Each symbol in ``expr`` with what gives it a value under a config:
+        the expression of a tunable or a host helper over them
+        (``config_value_expressions``), or the id of a block-size symbol's
+        block not in ``resolving``.  None when another symbol is in it."""
+        sources: dict[sympy.Symbol, ConfigValueExpression | int] = {}
+        for symbol in expr.free_symbols:
+            if not isinstance(symbol, sympy.Symbol):
+                return None
+            if (expression := self.config_value_expressions.get(symbol)) is not None:
+                sources[symbol] = expression
+                continue
+            block_id = self._block_size_block_id(symbol)
+            if block_id is None or block_id in resolving:
+                return None
+            sources[symbol] = block_id
+        return sources
+
+    @staticmethod
+    def _block_size_block_id(symbol: sympy.Symbol) -> int | None:
+        """The block whose block-size symbol ``symbol`` is (``BlockSizeOrigin``,
+        not a grid index or a tile's ``begin`` / ``end`` / ``id``)."""
+        from .host_function import HostFunction
+
+        origin_info = HostFunction.current().expr_to_origin.get(symbol)
+        if origin_info is not None and isinstance(origin_info.origin, BlockSizeOrigin):
+            return origin_info.origin.block_id
+        return None
+
+    def _config_value(
+        self, value: object, config: Config, resolving: frozenset[int]
+    ) -> int | None:
+        expr = self._config_expr(value)
+        if expr is None or isinstance(expr, int):
+            return expr
+        sources = self._config_sources(expr, resolving)
+        if sources is None:
+            return None
+        substitutions: dict[sympy.Basic, sympy.Integer] = {}
+        for symbol, source in sources.items():
+            if isinstance(source, ConfigValueExpression):
+                size = source.evaluate(config)
+            else:
+                size = self._config_value(
+                    self.block_sizes[source].from_config(config),
+                    config,
+                    resolving | {source},
+                )
+                if size is None:
+                    return None
+            substitutions[symbol] = sympy.Integer(size)
+        resolved = sympy.sympify(expr.xreplace(substitutions))
+        if not isinstance(resolved, sympy.Integer):
+            resolved = sympy.simplify(resolved)
+        return int(resolved) if isinstance(resolved, sympy.Integer) else None
+
     def size_hint(self, n: int | torch.SymInt) -> int:
         if isinstance(n, torch.SymInt):
             expr = n._sympy_()
@@ -1987,6 +5147,21 @@ class CompileEnvironment:
                 # This preserves the original value passed to the kernel.
                 if expr in var_hints:
                     return int(var_hints[expr])
+                # A min or max over config values and sizes (``min(foo,
+                # 32)``) takes the value their hints give it, as Python's min
+                # would.
+                if isinstance(expr, (sympy.Min, sympy.Max)) and (
+                    free_unbacked_symbols(expr) <= self.config_value_expressions.keys()
+                ):
+                    hinted = expr.xreplace(
+                        {
+                            symbol: var_hints[symbol]
+                            for symbol in expr.free_symbols
+                            if symbol in var_hints
+                        }
+                    )
+                    if isinstance(hinted, sympy.Integer):
+                        return int(hinted)
                 # Fall back to default hint if not found
                 return 8192
 
@@ -2012,6 +5187,7 @@ class CompileEnvironment:
             # cache key. Capture symbols before evaluating the equality, which
             # may replace the backed expression with the constant one.
             self.specialized_vars.update(symbols)
+            self.singleton_vars.update(symbols)
         return singleton
 
     def known_equal(self, a: int | torch.SymInt, b: int | torch.SymInt) -> bool:
@@ -2088,7 +5264,8 @@ class CompileEnvironment:
         A static value proves it directly.  A dynamic value is proven through
         the ``input_tensor_metadata`` specialization fact: the bound kernel is
         then keyed on the exact input sizes and strides, so the traced hint
-        is the runtime value.  Unbacked symbols have no such hint.
+        is the runtime value while that holds (``exact_input_metadata_holds``,
+        ``keyed_hint``).  Unbacked symbols have no such hint.
         """
         if divisor <= 1:
             return True
@@ -2105,15 +5282,10 @@ class CompileEnvironment:
             return False
         if isinstance(expr, sympy.Integer):
             return int(expr) % divisor == 0
-        if "input_tensor_metadata" not in self.compiler_fact_specialization_facts:
+        if not self.exact_input_metadata_holds():
             return False
-        if _has_unbacked(expr):
-            return False
-        try:
-            hint = int(shape_env_size_hint(self.shape_env, expr))
-        except (RuntimeError, TypeError, ValueError):
-            return False
-        return hint % divisor == 0
+        hint = self.keyed_hint(expr)
+        return hint is not None and hint % divisor == 0
 
     @property
     def backend(self) -> Backend:
@@ -2130,7 +5302,7 @@ class CompileEnvironment:
     @property
     def ptx_capability(self) -> tuple[int, int] | None:
         """Compute capability when the kernel lowers to NVIDIA PTX, else None."""
-        if self.backend_name != "triton" or is_hip():
+        if not self.backend.uses_triton_compiler or is_hip():
             return None
         return self.config_spec.target_device_capability
 
@@ -2180,6 +5352,25 @@ class CompileEnvironment:
     def has_current() -> bool:
         return tls.env is not None
 
+    def fixed_block_id(self, size: sympy.Symbol) -> int | None:
+        """The block whose fixed size is the host value ``size`` -- a tile
+        loop over an int argument or a global, ``hl.tile(n,
+        block_size=block)`` -- when exactly one block has it.
+
+        The size of such a tile is its block's own symbol to the tracer,
+        and PyTorch 2.16 hands the lowering the host value's symbol
+        instead (its ``SymNode.expr`` replaces through the shape
+        environment before caching): ``get_block_id`` knows the first
+        alone.  Two blocks of one host value are not told apart here."""
+        blocks = [
+            info.block_id
+            for info in self.block_sizes
+            if isinstance(info.block_size_source, FixedBlockSizeSource)
+            and isinstance(info.block_size_source.value, torch.SymInt)
+            and _symint_expr(info.block_size_source.value) == size
+        ]
+        return blocks[0] if len(blocks) == 1 else None
+
     def get_block_id(self, size: int | torch.SymInt | sympy.Basic) -> int | None:
         """
         Get the block ID associated with a given size expression.
@@ -2211,6 +5402,24 @@ class CompileEnvironment:
             if origin_info is not None and isinstance(origin_info.origin, GridOrigin):
                 return origin_info.origin.block_id
         return None
+
+    def registered_extent_owner(self, block_id: int) -> int | None:
+        """Return an untiled registered config axis behind an extent or its alias."""
+        symbol = self.block_sizes[block_id].symbol()
+        return next(
+            (
+                info.block_id
+                for info in self.block_sizes
+                if isinstance(info.size, AutoSize) and info.symbol() == symbol
+            ),
+            None,
+        )
+
+    def pin_unflattened_along(self, size: int | torch.SymInt) -> None:
+        """For an op along a dim of extent ``size``: pin the loop of the tile
+        it measures unflattened (``BlockSizeInfo.pin_unflattened``)."""
+        if (block_id := self.resolve_block_id(size)) is not None:
+            self.block_sizes[block_id].pin_unflattened()
 
     def resolve_block_id(self, size: object) -> int | None:
         """Resolve the block id carried by ``size``'s symbolic provenance."""
@@ -2296,7 +5505,7 @@ class CompileEnvironment:
             source = info.block_size_source
             if isinstance(source, FixedBlockSizeSource):
                 value = source.value
-            elif self.backend_name == "cute" and isinstance(
+            elif self.backend.canonicalizes_reduction_loop_blocks() and isinstance(
                 source, ReductionLoopBlockSizeSource
             ):
                 value = info.size
@@ -2379,6 +5588,20 @@ class CompileEnvironment:
     def is_jagged_tile(self, block_id: int) -> bool:
         return block_id in self.jagged_tile_parent_ids
 
+    def register_loop_start(
+        self, block_id: int, begin: object, step: object = 1
+    ) -> None:
+        """Record where a loop over ``block_id`` starts and how it steps.
+
+        ``hl.tile`` and ``hl.grid`` take a begin of either sign, and a
+        loop's coordinates (``tile.begin``, ``tile.end``, ``tile.id``, a
+        grid index) start there: what reads their sign asks this record.  A
+        block that several loops run over (one registered block size) holds
+        each loop's.  ``begin`` and ``step`` are the traced values: an int,
+        a symbolic int, or a tensor for a bound that is loaded.
+        """
+        self.loop_starts.setdefault(block_id, []).append((begin, step))
+
 
 class NoCurrentEnvironment(RuntimeError):
     pass
@@ -2407,6 +5630,17 @@ class BlockSizeInfo:
     # input size to the literal.  Cleared once a known-equal non-literal size
     # (a full slice of a specialized dim) joins it.
     literal_size: bool = False
+    # Merging can retire an axis while its stable ID must remain addressable.
+    retired: bool = False
+
+    @property
+    def is_tile(self) -> bool:
+        return not self.reduction and not self.retired
+
+    def retire_reduction(self) -> None:
+        assert self.reduction
+        self.reduction = False
+        self.retired = True
 
     def add_debug_name(self, name: str) -> None:
         if not name:
@@ -2461,6 +5695,10 @@ class BlockSizeInfo:
                 env = CompileEnvironment.current()
                 # Refresh the var_to_val hint to match the resolved block size
                 hint = env.size_hint(size)
+                # An empty logical extent cannot replace a registered physical
+                # width: a later live tile may reuse this same block ID.
+                if hint == 0:
+                    return
                 shape_env_var_hints(env.shape_env)[self.symbol()] = sympy.Integer(hint)
                 with contextlib.suppress(KeyError):
                     # update the size hint now that we know the size
@@ -2491,9 +5729,71 @@ class BlockSizeInfo:
         assert val is not None
         return val
 
+    def from_config_int(self, config: Config, *, key: bool = True) -> int:
+        """The block's size under ``config`` as an integer, for code that
+        needs one at compile time (task counts, module constexprs).
+
+        A size the config fixes (a tunable, or a host helper over tunables
+        such as ``block_k = next_power_of_2(cdiv(k, split_k))``) takes the
+        value ``config_value`` gives it: its symbol is unbacked, with torch's
+        fallback hint, and ``int()`` would pin it to that hint for every
+        later config of the bound kernel.  Symbols ``hl.specialize`` keyed
+        count as their values, and so do module-global ints and closure
+        captures, as constants: the bound kernel does not rebind when one of
+        those changes.  A size over input sizes takes their values, and the
+        binding keys on each input size it reads; ``key=False``, for a
+        heuristic whose answer need not hold for every call, keys nothing.
+        Raises InvalidConfig for a size over a scalar argument, which the
+        bound kernel does not key (``hl.specialize`` it), and for a size with
+        no value at compile time (a config value beside a dynamic size)."""
+        env = CompileEnvironment.current()
+        size = self.from_config_assert(config)
+        if isinstance(size, int):
+            return size
+        # hl.specialize keys its symbols' values, so they are constants here.
+        expr = env.specialize_expr(typing.cast("sympy.Expr", size._sympy_()))
+        sources = env.shape_env.var_to_sources
+        unbacked = free_unbacked_symbols(expr)
+        if any(
+            _is_supported_tensor_input_source(source)
+            for symbol in unbacked
+            for source in sources.get(symbol, ())
+        ):
+            raise exc.InvalidConfig(
+                f"block {self.block_id}'s size {expr} reads a scalar argument, "
+                "whose value the bound kernel does not key; hl.specialize it"
+            )
+        expr = env.definition_constants(expr)
+        value = env.config_value(expr, config)
+        if value is not None:
+            return value
+        if free_unbacked_symbols(expr):
+            raise exc.InvalidConfig(
+                f"block {self.block_id}'s size {expr} has no value at compile "
+                "time, as when a config value meets a dynamic size; use "
+                "static_shapes=True or hl.specialize the size"
+            )
+        if key:
+            # Each input size the block reads keys the binding, through the
+            # symbol that stands for it where torch merged two sizes.
+            for symbol in env.shape_env.replace(expr).free_symbols:
+                symbol = typing.cast("sympy.Symbol", symbol)
+                value = shape_env_size_hint(env.shape_env, symbol)
+                env.keyed_size_equalities.add((symbol, sympy.Integer(value)))
+        return int(shape_env_size_hint(env.shape_env, expr))
+
     def is_flattened(self, config: Config) -> bool:
         spec = CompileEnvironment.current().config_spec
         return spec.flatten_loops.config_get(config.flatten_loops, self.block_id, False)
+
+    def pin_unflattened(self) -> None:
+        """Pin this tile's loop unflattened for an op along its dim
+        (``pin_unflattened_loops``): where a flattened tile's dims share one
+        index (``Backend.flattened_tile_shares_one_index``), none of them is a
+        dim of its own."""
+        env = CompileEnvironment.current()
+        if self.is_tile and env.backend.flattened_tile_shares_one_index():
+            env.config_spec.pin_flatten_loop(self.block_id)
 
     def update_min_block(self, value: int, *, allow_flattened: bool = True) -> None:
         spec = CompileEnvironment.current().config_spec
@@ -2506,6 +5806,11 @@ class BlockSizeInfo:
         spec = CompileEnvironment.current().config_spec
         with contextlib.suppress(KeyError):
             spec.block_sizes.block_id_lookup(self.block_id).update_max(value)
+
+    def update_default_floor(self, value: int) -> None:
+        spec = CompileEnvironment.current().config_spec
+        with contextlib.suppress(KeyError):
+            spec.block_sizes.block_id_lookup(self.block_id).update_default_floor(value)
 
 
 class BlockSizeSource:
@@ -2521,10 +5826,38 @@ class BlockSizeSource:
 @dataclasses.dataclass
 class FixedBlockSizeSource(BlockSizeSource):
     value: int | torch.SymInt
+    # Whether ``value`` reads a symbol that no host variable names, a host
+    # helper over tunables written inline (``inline_config_symbols``), so the
+    # block varies with the config.  The type pass sets it once it knows
+    # those symbols.
+    varies_with_config: bool = dataclasses.field(default=False, compare=False)
+    # Optional config key holding an integer widening multiplier (> 1) on a
+    # static integer logical tile (e.g. a 128-row or 32-col logical tile
+    # executed on a wider physical MMA tile without AST source rewriting).
+    factor_config_key: str | None = dataclasses.field(default=None, compare=False)
+    # Whether ``value`` is the step of an ``hl.grid``: the stride between two
+    # iterations of its loop, and no number of elements of a tile.
+    grid_step: bool = dataclasses.field(default=False, compare=False)
 
     def from_config(
         self, config: Config, block_size_info: BlockSizeInfo
     ) -> int | torch.SymInt:
+        if (
+            self.varies_with_config
+            and isinstance(self.value, torch.SymInt)
+            and (expr := _symint_expr(self.value)) is not None
+        ):
+            # A host helper over tunables written inline in ``block_size``
+            # (``helion.next_power_of_2(foo)``) has no host variable to pass
+            # its value in: the block takes the value under ``config`` and is
+            # static, like a literal block size.
+            resolved = CompileEnvironment.current().config_constants(expr, config)
+            if isinstance(resolved, sympy.Integer):
+                return int(resolved)
+        if self.factor_config_key is not None and isinstance(self.value, int):
+            factor = config.get(self.factor_config_key, 1)
+            if isinstance(factor, int) and not isinstance(factor, bool) and factor > 1:
+                return self.value * factor
         return self.value
 
 
@@ -2533,15 +5866,29 @@ class LoopSpecBlockSizeSource(BlockSizeSource):
     def from_config(self, config: Config, block_size_info: BlockSizeInfo) -> int:
         env = CompileEnvironment.current()
         size = block_size_info.size
-        if isinstance(size, (int, torch.SymInt)) and env.known_equal(size, 1):
+        specs = env.config_spec.block_sizes
+        block_id = block_size_info.block_id
+        # A size-1 dimension tiles by 1 unless its block may overshoot (a
+        # matmul output dimension) and the backend's tiles may exceed it or
+        # the lowering that overshoots pads it (``pads_unit_extent``).
+        if (
+            isinstance(size, (int, torch.SymInt))
+            and env.known_equal(size, 1)
+            and (
+                block_id not in specs.valid_block_ids()
+                or (spec := specs.block_id_lookup(block_id)).max_size <= 1
+                or not (env.backend.tiles_exceed_extents or spec.pads_unit_extent)
+            )
+        ):
             return 1
-        index = env.config_spec.block_sizes.block_id_to_index(block_size_info.block_id)
-        return config.block_sizes[index]
+        return config.block_sizes[specs.block_id_to_index(block_id)]
 
 
 @dataclasses.dataclass
 class ReductionLoopBlockSizeSource(BlockSizeSource):
-    def from_config(self, config: Config, block_size_info: BlockSizeInfo) -> int | None:
+    def from_config(
+        self, config: Config, block_size_info: BlockSizeInfo
+    ) -> int | torch.SymInt | None:
         # ``config.reduction_loops`` holds one entry per *registered* rollable
         # dim (``config_spec.reduction_loops``), so look the dim up by block id
         # as the strategy selection does: an unregistered earlier dim would
@@ -2551,6 +5898,12 @@ class ReductionLoopBlockSizeSource(BlockSizeSource):
             config.reduction_loops, block_size_info.block_id, None
         )
         if chunk is None:
+            # Registered extents use their selected count, never the tracing
+            # hint used to construct their symbolic full-slice reduction alias.
+            if (
+                owner := env.registered_extent_owner(block_size_info.block_id)
+            ) is not None:
+                return env.block_sizes[owner].from_config(config)
             size = max(1, block_size_info.size_hint())
             # Backends override static_rdim_size to control whether the
             # persistent-reduction extent is rounded up to a power of two
@@ -2569,8 +5922,32 @@ def warning(warning: exc.BaseWarning | type[exc.BaseWarning]) -> None:
         raise TypeError(f"expected BaseWarning, got {type(warning)}")
 
     # Check if this warning type should be ignored
-    if not isinstance(warning, tuple(env.settings.ignore_warnings)):
-        print(f"WARNING[{type(warning).__name__}]: {warning.args[0]}", file=sys.stderr)
+    if isinstance(warning, tuple(env.settings.ignore_warnings)):
+        return
+    from .ast_extension import ExtendedAST
+
+    if isinstance(warning, exc.TensorOperationInWrapper) and any(
+        node._compiler_inserted for node in ExtendedAST.current()
+    ):
+        # A host tensor operation a backend rewrite inserted (e.g. the CuTe
+        # operand staging copy), not one the user wrote.
+        return
+    print(f"WARNING[{type(warning).__name__}]: {warning.args[0]}", file=sys.stderr)
+
+
+def warn_dropped(key: str, value: object, reason: str) -> None:
+    """Warn (``exc.ConfigRequestDropped``) that codegen drops the config's
+    explicit request ``key=value``, once per kernel and reason (an autotune
+    search compiles its candidates into captured output).  Only in a kernel's
+    environment: ``ConfigSpec.normalize`` also runs outside it, and again in
+    it for codegen."""
+    if not CompileEnvironment.has_current():
+        return
+    dropped = exc.ConfigRequestDropped(f"{key}={value!r}", reason)
+    reported = CompileEnvironment.current().dropped_requests
+    if str(dropped) not in reported:
+        reported.add(str(dropped))
+        warning(dropped)
 
 
 def _symint_sympy_expr(x: torch.SymInt) -> sympy.Expr:
@@ -2597,6 +5974,13 @@ def _symint_free_symbols(x: torch.SymInt) -> set[sympy.Symbol]:
     return {s for s in x._sympy_().free_symbols if isinstance(s, sympy.Symbol)}
 
 
+def _storage_offset_is_symbolic(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor``'s traced storage offset is a symbolic expression
+    (dynamic shapes) rather than a constant."""
+    offset = tensor.storage_offset()
+    return isinstance(offset, torch.SymInt) and bool(_symint_free_symbols(offset))
+
+
 def _to_sympy(x: int | torch.SymInt | sympy.Expr) -> sympy.Expr:
     if isinstance(x, torch.SymInt):
         return _symint_sympy_expr(x)
@@ -2606,6 +5990,37 @@ def _to_sympy(x: int | torch.SymInt | sympy.Expr) -> sympy.Expr:
         return x
     # type: ignore [missing-attribute]
     return sympy.sympify(x)
+
+
+def compute_symbolic_min_max(
+    args: tuple[int | torch.SymInt, ...], op: object
+) -> torch.SymInt | int:
+    if any(isinstance(arg, (float, torch.SymFloat)) for arg in args):
+        # The symbolic min and max are those of sizes and block sizes: a
+        # SymInt with an integer hint, which a float scalar does not have.
+        name = "min" if op is builtins.min else "max"
+        raise exc.TypeInferenceError(
+            f"{name}() of a float scalar is not supported in device code: it "
+            "takes ints, block sizes and scalar tensors"
+        )
+    env = CompileEnvironment.current()
+    # Over config values, the argument every config picks is the value.
+    if (position := env.picked_by_every_config(args, op)) is not None:
+        return args[position]
+    shape_env = env.shape_env
+    sympy_op = sympy.Min if op is builtins.min else sympy.Max
+    hint_fn = min if op is builtins.min else max
+
+    expr = _to_sympy(args[0])
+    hint = env.size_hint(args[0])
+
+    for arg in args[1:]:
+        rhs_expr = _to_sympy(arg)
+        rhs_hint = env.size_hint(arg)
+        expr = sympy_op(expr, rhs_expr)  # type: ignore[call-arg]
+        hint = hint_fn(hint, rhs_hint)  # type: ignore[arg-type]
+
+    return shape_env.create_symintnode(expr, hint=hint)  # type: ignore[return-value]
 
 
 def _symint_expr(x: torch.SymInt) -> sympy.Expr | None:

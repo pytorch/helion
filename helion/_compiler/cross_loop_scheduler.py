@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
 
+import sympy
+
 from .. import exc
 from .tile_dependency import CoordinateDomain
 from .tile_dependency import CoordinateRelation
@@ -17,15 +19,19 @@ from .tile_dependency import DependencyObligation
 from .tile_dependency import Incidence
 from .tile_dependency import KeyPartition
 from .tile_dependency import TileDependencyGraph
+from .tile_dependency import TileDependencyRelation
+from .tile_dependency import coarser_incidence
 from .tile_dependency import consumer_to_preceding_site_relation
 from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import forget_memoized
 from .tile_dependency import instantiate_symbolic_dependencies
 from .tile_dependency import nested_logical_axes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    import sympy
+    from collections.abc import Iterable
+    from collections.abc import Mapping
+    from collections.abc import Set as AbstractSet
 
     _StaticProducerResolver = Callable[
         [tuple["ReadinessProducer", ...]], tuple[tuple[int, Incidence], ...] | None
@@ -34,8 +40,24 @@ if TYPE_CHECKING:
 ObligationsByRootPair = tuple[
     tuple[tuple[int, int], frozenset[DependencyObligation]], ...
 ]
-CrossLoopDispatchMode = Literal["static", "dynamic"]
+# Per root-barrier wait (producer, consumer): the other producers whose reads in
+# consumer the wait orders (it precedes their first read).
+BarrierCoverSources = tuple[tuple[tuple[int, int], frozenset[int]], ...]
+# static: fixed task ownership. claimed: persistent workers run a fixed first
+# wave, then may claim a root's remaining tasks in order. dynamic: one program
+# per task, in launch-wide ticket order.
+CrossLoopDispatchMode = Literal["static", "claimed", "dynamic"]
 _MAX_SYMBOLIC_RELATION_WORK = 2_000_000
+
+
+# Why an exact all-to-all dependency gets a root barrier and no counter.
+_ALL_TO_ALL = "every consumer task waits for every producer task (exact)"
+_OUT_OF_BUDGET = "the scheduler's work budget ran out"
+_NOT_PROGRESS_SAFE = "the schedule with its counter is not progress-safe"
+_NO_DISPATCH = "the {} dispatch admits no schedule with its counter"
+_EXPLICIT_BARRIER = "an hl.barrier() lies between its roots"
+_CHOSEN_BARRIERS = (_ALL_TO_ALL, _OUT_OF_BUDGET, _NOT_PROGRESS_SAFE, _EXPLICIT_BARRIER)
+_COARSENED_TO_ONE = "its event's readiness keys coarsen to one key"
 
 
 def _new_relation_work_budget() -> Callable[[int], bool]:
@@ -236,6 +258,26 @@ def _supports_readiness_counter_lowering(
     )
 
 
+def _one_task_per_key(consumer: ReadinessConsumer) -> bool:
+    """Whether each readiness key admits exactly one consumer task: any task
+    order then waits for one key per task."""
+    count = consumer.incidence.count_by_key
+    return (
+        count is not None
+        and count.value_bounds() == (1, 1)
+        and consumer.keys_by_consumer.is_total_function()
+    )
+
+
+def _publishes_to_every_key(
+    readiness_producer: ReadinessProducer, producer_domain: CoordinateDomain
+) -> bool:
+    """Whether every producer task arrives on every readiness key."""
+    count = readiness_producer.incidence.count_by_key
+    bounds = None if count is None else count.value_bounds()
+    return bounds is not None and bounds[0] == producer_domain.size
+
+
 def _record_readiness_event(
     pending: dict[
         tuple[CoordinateDomain, tuple[ReadinessProducer, ...]],
@@ -337,6 +379,10 @@ class ReadinessCounterPlan:
     producers: tuple[ReadinessProducer, ...]
     consumers: tuple[ReadinessConsumer, ...]
     continuation_consumer_index: int | None = None
+    # Its waits also order roots barrier-ordered before its producers, whose
+    # own arrivals or waits _without_counter_ordered_waits dropped: every
+    # arrival of its producers releases, after their barrier waits.
+    carries_ordered_roots: bool = False
 
     def __post_init__(self) -> None:
         _readiness_key_domain(self.producers, self.consumers)
@@ -372,26 +418,25 @@ class ReadinessCounterPlan:
         if (
             self.continuation_consumer_index is not None
             or self.readiness_key_domain.size != 1
-            or len(self.producers) != 1
         ):
             return False
-        producer = self.producers[0]
-        producer_domain = root_domains[producer.producer_root]
-        count = producer.incidence.count_by_key
-        if (
-            producer.producer_site_id is not None
-            or producer.incidence.items_by_key.target_domain != producer_domain
-            or count is None
-            or count.value_bounds() != (producer_domain.size, producer_domain.size)
-            or any(
-                consumer.consumer_site_id is not None
-                or consumer.consumer_root <= producer.producer_root
-                or consumer.incidence.items_by_key.target_domain
-                != root_domains[consumer.consumer_root]
-                for consumer in self.consumers
-            )
-        ):
-            return False
+        for producer in self.producers:
+            producer_domain = root_domains[producer.producer_root]
+            count = producer.incidence.count_by_key
+            if (
+                producer.producer_site_id is not None
+                or producer.incidence.items_by_key.target_domain != producer_domain
+                or count is None
+                or count.value_bounds() != (producer_domain.size, producer_domain.size)
+                or any(
+                    consumer.consumer_site_id is not None
+                    or consumer.consumer_root <= producer.producer_root
+                    or consumer.incidence.items_by_key.target_domain
+                    != root_domains[consumer.consumer_root]
+                    for consumer in self.consumers
+                )
+            ):
+                return False
         return charge(
             sum(
                 len(consumer.keys_by_consumer.pieces) ** 2
@@ -763,8 +808,10 @@ def _segmented_nested_loop_counter(
 def collect_nested_loop_scheduling_counters(
     readiness_graph: ReadinessGraph,
     charge: Callable[[int], bool],
+    skipped: dict[DependencyObligation, str] | None = None,
 ) -> tuple[ReadinessCounterPlan, ...]:
-    """Select one exact schedule-independent plan for each nested wait."""
+    """Select one exact schedule-independent plan for each nested wait; records
+    in ``skipped`` why a nested wait has none."""
     root_domains = readiness_graph.root_domains
     result: list[ReadinessCounterPlan] = []
     event_consumers = sorted(
@@ -811,6 +858,19 @@ def collect_nested_loop_scheduling_counters(
             root_domains,
         ):
             result.append(entry)
+        elif skipped is not None:
+            axes = nested_logical_axes(
+                root_domains[readiness_consumer.consumer_root],
+                readiness_consumer.keys_by_consumer.source_domain,
+            )
+            reason = (
+                _OUT_OF_BUDGET
+                if not charge(0)
+                else "the nested loop's wait has no supported counter"
+                + (" (it spans several loop axes)" if len(axes) > 1 else "")
+            )
+            for obligation in readiness_consumer.covered_obligations:
+                skipped.setdefault(obligation, reason)
     return tuple(result)
 
 
@@ -836,14 +896,27 @@ def _compact_nested_loop_counters_for_schedule(
             result.append(plan)
             continue
         event = readiness_graph.events[event_id]
+        # The event's endpoints by their relations (equal, not the same
+        # objects): dropping barrier- or counter-ordered producers and waits
+        # rebuilds a kept counter's producers (a subset of the event's) and
+        # consumers; the quotients below are built from the plan's.
+        incidences = {
+            (producer.producer_root, producer.producer_site_id): producer.incidence
+            for producer in event.producers
+        }
         if (
             not 0 <= consumer.consumer_id < len(event.consumers)
-            or event.consumers[consumer.consumer_id] is not consumer
-            or plan.producers is not event.producers
+            or event.consumers[consumer.consumer_id].incidence != consumer.incidence
+            or any(
+                incidences.get((producer.producer_root, producer.producer_site_id))
+                != producer.incidence
+                for producer in plan.producers
+            )
             or consumer.consumer_site_id is None
         ):
             result.append(plan)
             continue
+        event = ReadinessEvent(plan.producers, event.consumers)
         consumer_root = consumer.consumer_root
         if consumer_root not in scheduled_roots:
             result.append(plan)
@@ -924,12 +997,18 @@ def _compact_nested_loop_counters_for_schedule(
         )
         if entry_has_progress_precedence:
             assert entry is not None
-            result.append(entry)
+            # (Its producers' arrivals still release if the plan's carried.)
+            result.append(
+                dataclasses.replace(
+                    entry, carries_ordered_roots=plan.carries_ordered_roots
+                )
+            )
             continue
-        # Segmented quotients are certified in static worker-wave rank. Dynamic
-        # packets retain the exact semantic counter unless the root-entry
-        # quotient above is proved solely by source-ordered root precedence.
-        if pipeline_plan.dispatch_mode == "dynamic" or (
+        # Segmented quotients are certified in static worker-wave rank. Claimed
+        # and dynamic tasks retain the exact semantic counter unless the
+        # root-entry quotient above is proved solely by source-ordered root
+        # precedence.
+        if pipeline_plan.dispatch_mode != "static" or (
             active_roots is not None
             and any(root not in scheduled_roots for root in active_roots)
         ):
@@ -974,7 +1053,11 @@ def _compact_nested_loop_counters_for_schedule(
         ):
             result.append(plan)
             continue
-        result.append(compact)
+        result.append(
+            dataclasses.replace(
+                compact, carries_ordered_roots=plan.carries_ordered_roots
+            )
+        )
     return tuple(result)
 
 
@@ -992,13 +1075,26 @@ class StaticPipelinePlan:
     # roots whose tasks every rank waits for before a launch exits.
     peer_edges: frozenset[tuple[int, int]] = frozenset()
     done_roots: frozenset[int] = frozenset()
+    barrier_cover_sources: BarrierCoverSources = ()
     # Roots after every synchronized root: they neither wait nor publish.
     trailing_roots: frozenset[int] = frozenset()
     # Per-key cross-rank counters for the peer dependencies no edge carries.
     peer_counters: tuple[ReadinessCounterPlan, ...] = ()
+    # The first roots run at entry, before the grid wait (pre-wait loops: no
+    # dependencies), not on the schedule: not resident, and no slots.
+    pre_wait_roots: int = 0
+    # Why each obligation a root barrier covers has no readiness counter.
+    barrier_reasons: Mapping[DependencyObligation, str] = dataclasses.field(
+        default_factory=dict, compare=False
+    )
+    # The obligations of barrier_reasons whose relation's form found no
+    # counter (none of their reasons is a choice: _CHOSEN_BARRIERS, dispatch).
+    form_failures: frozenset[DependencyObligation] = dataclasses.field(
+        default=frozenset(), compare=False
+    )
 
     def __post_init__(self) -> None:
-        if self.dispatch_mode not in ("static", "dynamic"):
+        if self.dispatch_mode not in ("static", "claimed", "dynamic"):
             raise ValueError(f"invalid cross-loop dispatch mode {self.dispatch_mode!r}")
         if self.worker_count <= 0:
             raise ValueError("worker_count must be positive")
@@ -1051,9 +1147,48 @@ class StaticPipelinePlan:
     def resident_roots(self) -> tuple[int, ...]:
         return tuple(
             root
-            for root in range(len(self.execution_orders))
+            for root in range(self.pre_wait_roots, len(self.execution_orders))
             if root not in self.continuation_roots
         )
+
+    def deferred_peer_releases(
+        self, warp_specialized_roots: frozenset[int]
+    ) -> dict[int, int]:
+        """Map a resident root to the previous one whose last keyed peer release
+        each worker issues from its first task there.
+
+        A worker's last release otherwise waits for its remote stores' acks
+        with nothing to overlap. A warp-specialized next root overlaps that wait
+        with its other partitions; entry waits there would hold the release, and
+        only later roots may consume the keys.
+        """
+        if self.dispatch_mode != "static":
+            return {}
+        resident = self.resident_roots
+        order = {root: index for index, root in enumerate(resident)}
+        deferred: dict[int, int] = {}
+        for prev, nxt in itertools.pairwise(resident):
+            plans = [
+                plan
+                for plan in self.peer_counters
+                if plan.producers[0].producer_root == prev
+                and plan.producers[0].incidence.keys_by_item is not None
+            ]
+            if (
+                plans
+                and nxt in warp_specialized_roots
+                and not any(
+                    consumer == nxt
+                    for _, consumer in self.root_barrier_edges | self.peer_edges
+                )
+                and all(
+                    order.get(consumer.consumer_root, -1) > order[prev]
+                    for plan in plans
+                    for consumer in plan.consumers
+                )
+            ):
+                deferred[nxt] = prev
+        return deferred
 
     def static_base(self, root: int) -> int:
         """Return one root's immutable ownership base, W-aligned unless trailing."""
@@ -1067,6 +1202,8 @@ class StaticPipelinePlan:
         return sum(self._padded_task_count(index) for index in range(root))
 
     def _padded_task_count(self, root: int) -> int:
+        if root < self.pre_wait_roots:
+            return 0
         tasks = self.execution_orders[root].task_count
         return -(-tasks // self.worker_count) * self.worker_count
 
@@ -1081,63 +1218,23 @@ class StaticPipelinePlan:
             kind="value",
         )
 
-    def root_barrier_arrival_count(self, root: int) -> int:
-        """Return the exact number of physical publishers for one root."""
+    def publisher_count(self, root: int) -> int:
+        """Programs that publish a resident root: each dynamic task, else each
+        worker with a task there (once, after its task loop)."""
         tasks = self.execution_orders[root].task_count
-        if self.dispatch_mode == "dynamic" or root in self.continuation_roots:
-            return tasks
-        return min(self.worker_count, tasks)
-
-
-def _without_wave_dominated_nested_counters(
-    plan: StaticPipelinePlan, dispatch_mode: CrossLoopDispatchMode
-) -> tuple[ReadinessCounterPlan, ...]:
-    """Prefer a barrier when a one-wave producer has strictly cheaper sync."""
-    retained = []
-    for counter in plan.readiness_counters:
-        if len(counter.producers) != 1 or len(counter.consumers) != 1:
-            retained.append(counter)
-            continue
-        producer, consumer = counter.producers[0], counter.consumers[0]
-        consumer_domain = plan.root_domains[consumer.consumer_root]
-        arrivals = counter.uniform_arrival_count()
-        if (
-            producer.producer_site_id is not None
-            or consumer.consumer_site_id is None
-            or producer.producer_root >= consumer.consumer_root
-            or producer.producer_root in plan.continuation_roots
-            or plan.root_domains[producer.producer_root].size > plan.worker_count
-            or arrivals is None
-        ):
-            retained.append(counter)
-            continue
-        placement = nested_wait_placement(consumer_domain, consumer)
-        incidence = consumer.incidence
-        counts = incidence.count_by_key or incidence.with_key_major_order().count_by_key
-        bounds = None if counts is None else counts.value_bounds()
-        acquires = None
-        if placement is not None:
-            if (segment_starts := placement[1]) is not None:
-                acquires = consumer_domain.size * len(segment_starts)
-            elif bounds is not None and bounds[0] == bounds[1]:
-                acquires = counter.readiness_key_domain.size * bounds[0]
-            elif consumer.keys_by_consumer.has_total_source():
-                acquires = consumer.keys_by_consumer.source_domain.size
-        if acquires is None:
-            retained.append(counter)
-            continue
-        counter_work = (counter.readiness_key_domain.size * arrivals, acquires)
-        barrier_work = (
-            plan.root_barrier_arrival_count(producer.producer_root),
-            consumer_domain.size
-            if dispatch_mode == "dynamic"
-            else min(plan.worker_count, consumer_domain.size),
+        return (
+            tasks if self.dispatch_mode == "dynamic" else min(self.worker_count, tasks)
         )
-        if barrier_work == counter_work or any(
-            left > right for left, right in zip(barrier_work, counter_work, strict=True)
-        ):
-            retained.append(counter)
-    return tuple(retained)
+
+    def root_barrier_arrival_count(self, root: int) -> int:
+        """Return the exact number of physical publishers for one root under
+        the plan's placement.  Codegen's claim groups (formed after the plan)
+        publish each member from every worker after the group's loop, so a
+        single-wave member's barrier counts the launch's workers instead
+        (``root_barrier_dependency`` in cross_loop_codegen)."""
+        if root in self.continuation_roots:
+            return self.execution_orders[root].task_count
+        return self.publisher_count(root)
 
 
 def _root_task_wave_relation(
@@ -1473,9 +1570,12 @@ def choose_final_arrival_continuations(
             return ()
         execution_by_slot_by_root[root] = execution
     virtual_placements: dict[int, Incidence] = {}
-    counters_by_event = {
-        counter.readiness_key_domain.identity: counter
+    # An event may have several counters (consumer groups): find the one that
+    # serves the continuation's consumer.
+    counters_by_consumer = {
+        (counter.readiness_key_domain.identity, consumer.consumer_id): counter
         for counter in plan.readiness_counters
+        for consumer in counter.consumers
     }
     result: list[FinalArrivalContinuation] = []
     removed_roots: set[int] = set()
@@ -1488,7 +1588,9 @@ def choose_final_arrival_continuations(
         )
         if consumer_root in excluded_roots or consumer_root in removed_roots:
             continue
-        counter = counters_by_event.get(continuation.event_id)
+        counter = counters_by_consumer.get(
+            (continuation.event_id, continuation.consumer_index)
+        )
         if counter is None:
             continue
         dominance = _continuation_dominance_owner(
@@ -1622,21 +1724,314 @@ def _coarsen_event(
     return tuple(producers), tuple(consumers)
 
 
+def _spanned_key_axes(consumer: ReadinessConsumer) -> frozenset[int]:
+    """The key axes a root consumer task reads whole (none if single-valued)."""
+    if (
+        consumer.consumer_site_id is not None
+        or consumer.keys_by_consumer.is_single_valued()
+    ):
+        return frozenset()
+    return frozenset(
+        axis
+        for piece in consumer.keys_by_consumer.pieces
+        for axis, begin, end, step in piece.target_ranges
+        if step != 1 or sympy.simplify(end - begin) != 1  # pyrefly: ignore [unsupported-operation]
+    )
+
+
+def _whole_axis_lowerings(
+    event: ReadinessEvent,
+    lowering_relations: tuple[
+        tuple[ReadinessProducer, ...], tuple[ReadinessConsumer, ...]
+    ],
+    charge: Callable[[int], bool],
+) -> list[tuple[tuple[ReadinessProducer, ...], tuple[ReadinessConsumer, ...]]]:
+    """The event's counter lowerings.
+
+    One over every consumer when the axes its consumers read whole leave a key
+    (and, for consumers reading different axes whole, more than one).
+    Otherwise consumers reading different axes whole (e.g. every token of a
+    split vs every split of a token) cannot share keys: each such group gets
+    its own coarse counter (event-local consumer IDs kept), beside the fine
+    keys of the single-valued consumers.
+    """
+    groups: dict[frozenset[int], list[int]] = {}
+    for consumer in lowering_relations[1]:
+        if axes := _spanned_key_axes(consumer):
+            groups.setdefault(axes, []).append(consumer.consumer_id)
+    whole = _coarsen_for_whole_axis_consumers(event, lowering_relations, charge)
+    # One key for consumers spanning different axes would make each wait for
+    # every producer: the groups keep their own keys instead.
+    if whole is not None and not (
+        len(groups) > 1
+        and lowering_relations[0] == event.producers
+        and whole[0][0].incidence.items_by_key.source_domain.size == 1
+    ):
+        return [whole]
+    if lowering_relations[0] != event.producers:
+        return [lowering_relations]
+    result = [lowering_relations]
+    if len(groups) < 2:
+        return result
+    for ids in groups.values():
+        subset = dataclasses.replace(
+            event,
+            consumers=tuple(
+                dataclasses.replace(event.consumers[original], consumer_id=index)
+                for index, original in enumerate(ids)
+            ),
+        )
+        coarsened = _coarsen_for_whole_axis_consumers(
+            subset, (subset.producers, subset.consumers), charge
+        )
+        if coarsened is not None:
+            producers, consumers = coarsened
+            result.append(
+                (
+                    producers,
+                    tuple(
+                        dataclasses.replace(
+                            consumer, consumer_id=ids[consumer.consumer_id]
+                        )
+                        for consumer in consumers
+                    ),
+                )
+            )
+    return result
+
+
+def _kept_axes(
+    domain: CoordinateDomain, kept: tuple[int, ...], identity: int | None
+) -> tuple[CoordinateDomain, KeyPartition]:
+    """The event domain of ``domain``'s ``kept`` axes under ``identity``, and
+    the projection onto it (a subdomain of the same counts always has one)."""
+    counts = domain.axis_count_expressions
+    coarse = CoordinateDomain(
+        kept,
+        tuple((axis, counts[axis]) for axis in kept),
+        kind="event",
+        identity=identity,
+    )
+    return coarse, cast("KeyPartition", KeyPartition.projection(domain, coarse))
+
+
+def _coarsen_for_whole_axis_consumers(
+    event: ReadinessEvent,
+    lowering_relations: tuple[
+        tuple[ReadinessProducer, ...], tuple[ReadinessConsumer, ...]
+    ],
+    charge: Callable[[int], bool],
+) -> tuple[tuple[ReadinessProducer, ...], tuple[ReadinessConsumer, ...]] | None:
+    """Project out the key axes a root consumer reads whole.
+
+    A consumer task that reads every key along an axis (e.g. every row of its
+    split) has no single fine key; one key per remaining coordinate, published
+    by every producer along that axis, serves it exactly.
+    """
+    spanned = {
+        axis
+        for consumer in lowering_relations[1]
+        for axis in _spanned_key_axes(consumer)
+    }
+    domain = event.readiness_key_domain
+    kept = tuple(axis for axis in domain.axis_order if axis not in spanned)
+    if not spanned or not kept:
+        return None
+    coarse_domain, partition = _kept_axes(domain, kept, event.event_id)
+    # A consumer needs only its key per task, not a per-key consumer count, so a
+    # consumer whose incidence does not coarsen uniformly takes its projected keys.
+    known_consumers: dict[int, Incidence] = {}
+    for index, consumer in enumerate(event.consumers):
+        if consumer.incidence.coarsen(partition) is not None:
+            continue
+        keys = consumer.keys_by_consumer.project_target(coarse_domain)
+        items = consumer.incidence.items_by_key.project_source(coarse_domain)
+        if keys is None or items is None or not keys.is_single_valued():
+            return None
+        known_consumers[index] = Incidence._from_constructed(items, keys_by_item=keys)
+    coarsened = _coarsen_event(
+        event, partition, known_consumer_incidences=known_consumers, charge=charge
+    )
+    if coarsened is None or not all(
+        consumer.consumer_site_id is not None
+        or consumer.keys_by_consumer.is_single_valued()
+        for consumer in coarsened[1]
+    ):
+        return None
+    return coarsened
+
+
+def _keyed_canonically(
+    plan: ReadinessCounterPlan, identity: int | None
+) -> ReadinessCounterPlan | None:
+    """``plan`` keyed by its key axes of more than one key, numbered from 0 under
+    ``identity``: one spelling of a key space, whatever size-1 axes (a
+    consumer's single row) and axis numbers its event kept."""
+    domain = plan.readiness_key_domain
+    counts = domain.axis_count_expressions
+    kept = tuple(axis for axis in domain.axis_order if counts[axis] != 1)
+    incidences: list[Incidence | None] = [
+        endpoint.incidence for endpoint in (*plan.producers, *plan.consumers)
+    ]
+    if kept != domain.axis_order:
+        _coarse, partition = _kept_axes(domain, kept, domain.identity)
+        incidences = [
+            None if incidence is None else incidence.coarsen(partition)
+            for incidence in incidences
+        ]
+    canonical = CoordinateDomain(
+        tuple(range(len(kept))),
+        tuple((index, counts[axis]) for index, axis in enumerate(kept)),
+        kind="event",
+        identity=identity,
+    )
+    renamed = [
+        None
+        if incidence is None
+        else incidence.rename_domains(canonical, incidence.items_by_key.target_domain)
+        for incidence in incidences
+    ]
+    if any(incidence is None for incidence in renamed):
+        return None
+    renamed = cast("list[Incidence]", renamed)
+    producer_count = len(plan.producers)
+    return dataclasses.replace(
+        plan,
+        producers=tuple(
+            dataclasses.replace(producer, incidence=incidence)
+            for producer, incidence in zip(
+                plan.producers, renamed[:producer_count], strict=True
+            )
+        ),
+        consumers=tuple(
+            dataclasses.replace(consumer, incidence=incidence)
+            for consumer, incidence in zip(
+                plan.consumers, renamed[producer_count:], strict=True
+            )
+        ),
+    )
+
+
+def _same_relation(
+    left: CoordinateRelation | None, right: CoordinateRelation | None
+) -> bool:
+    if left is None or right is None:
+        return left is right
+    return left.covers(right) and right.covers(left)
+
+
+def _same_incidence(left: Incidence, right: Incidence) -> bool:
+    """Equal relations both ways (a count follows from its key's items)."""
+    return _same_relation(left.items_by_key, right.items_by_key) and _same_relation(
+        left.keys_by_item, right.keys_by_item
+    )
+
+
+def _merged_identical_counters(
+    counters: tuple[ReadinessCounterPlan, ...], charge: Callable[[int], bool]
+) -> tuple[ReadinessCounterPlan, ...]:
+    """Counters that are one key space become one: root-level counters whose
+    producers' relations, keyed canonically, are equal (the same arrivals on
+    the same keys).  Their consumers join, a consumer of the same root and keys
+    taking the union of the obligations both waits ordered."""
+    result: list[ReadinessCounterPlan] = []
+    canonical: list[ReadinessCounterPlan | None] = []
+    for plan in counters:
+        mergeable = (
+            plan.continuation_consumer_index is None
+            and all(producer.producer_site_id is None for producer in plan.producers)
+            and all(consumer.consumer_site_id is None for consumer in plan.consumers)
+        )
+        merged = False
+        for index, base in enumerate(canonical):
+            if not mergeable or base is None:
+                continue
+            if base.readiness_key_domain.size != plan.readiness_key_domain.size or [
+                producer.producer_root for producer in base.producers
+            ] != [producer.producer_root for producer in plan.producers]:
+                continue
+            pieces = sum(
+                len(endpoint.incidence.items_by_key.pieces)
+                for endpoint in (*base.producers, *plan.producers)
+            )
+            if not charge(1 + pieces * pieces):
+                break
+            mine = _keyed_canonically(plan, base.readiness_key_domain.identity)
+            if mine is None or not all(
+                _same_incidence(left.incidence, right.incidence)
+                for left, right in zip(base.producers, mine.producers, strict=True)
+            ):
+                continue
+            consumers = list(base.consumers)
+            for consumer in mine.consumers:
+                same = next(
+                    (
+                        position
+                        for position, other in enumerate(consumers)
+                        if other.consumer_root == consumer.consumer_root
+                        and _same_incidence(other.incidence, consumer.incidence)
+                    ),
+                    None,
+                )
+                if same is None:
+                    consumers.append(
+                        dataclasses.replace(
+                            consumer,
+                            consumer_id=1
+                            + max(other.consumer_id for other in consumers),
+                        )
+                    )
+                else:
+                    kept = consumers[same]
+                    consumers[same] = dataclasses.replace(
+                        kept,
+                        # The same relation: either's certified task order.
+                        incidence=kept.incidence
+                        if kept.incidence.grouped_items is not None
+                        else consumer.incidence,
+                        covered_obligations=kept.covered_obligations
+                        | consumer.covered_obligations,
+                    )
+            result[index] = canonical[index] = dataclasses.replace(
+                base, consumers=tuple(consumers)
+            )
+            merged = True
+            break
+        if not merged:
+            result.append(plan)
+            canonical.append(
+                _keyed_canonically(plan, plan.readiness_key_domain.identity)
+                if mergeable
+                else None
+            )
+    return tuple(result)
+
+
 def choose_readiness_counters(
     readiness_graph: ReadinessGraph,
     continuations: tuple[FinalArrivalContinuation, ...],
     *,
     excluded_obligations: frozenset[DependencyObligation] = frozenset(),
     charge: Callable[[int], bool],
+    skipped: dict[DependencyObligation, str] | None = None,
 ) -> tuple[ReadinessCounterPlan, ...]:
-    """Select root-entry events representable by readiness counters."""
+    """Select root-entry events representable by readiness counters; records in
+    ``skipped`` why each obligation of an event it drops has none."""
     continuation_consumers = {
         (continuation.event_id, continuation.consumer_index)
         for continuation in continuations
     }
+
+    def skip(consumers: Iterable[ReadinessConsumer], reason: str) -> None:
+        if skipped is not None:
+            for consumer in consumers:
+                for obligation in consumer.covered_obligations:
+                    skipped.setdefault(obligation, reason)
+
     selected: list[ReadinessCounterPlan] = []
     for event in readiness_graph.events:
         if event.root_barrier_producer_root is not None:
+            skip(event.consumers, _ALL_TO_ALL)
             continue
         if not charge(
             1
@@ -1651,6 +2046,7 @@ def choose_readiness_counters(
                 for producer in event.producers
             )
         ):
+            skip(event.consumers, _OUT_OF_BUDGET)
             continue
         lowering_relations = (
             (event.producers, event.consumers)
@@ -1684,55 +2080,88 @@ def choose_readiness_counters(
                 if lowering_relations is not None:
                     break
         if lowering_relations is None:
-            continue
-        lowered_producers, lowered_consumers = lowering_relations
-        retained_consumers: list[ReadinessConsumer] = []
-        continuation_consumer_indices: list[int] = []
-        for consumer_index, readiness_consumer in enumerate(lowered_consumers):
-            if (
-                readiness_consumer.consumer_site_id is not None
-                or readiness_consumer.keys_by_consumer.canonical_single_valued() is None
-            ):
-                continue
-            remaining = readiness_consumer.covered_obligations - excluded_obligations
-            is_continuation = (
-                event.event_id,
-                consumer_index,
-            ) in continuation_consumers
-            if not is_continuation and not remaining:
-                continue
-            if is_continuation:
-                continuation_consumer_indices.append(len(retained_consumers))
-            retained_consumers.append(
-                dataclasses.replace(
-                    readiness_consumer,
-                    covered_obligations=(
-                        readiness_consumer.covered_obligations
-                        if is_continuation
-                        else frozenset(remaining)
-                    ),
-                )
+            skip(
+                event.consumers,
+                # The quotient and coarsening above charge the budget.
+                _OUT_OF_BUDGET
+                if not charge(0)
+                else "a producer publishes to no fixed number of readiness keys a task",
             )
-        if len(continuation_consumer_indices) > 1:
-            raise ValueError("one readiness counter cannot have multiple continuations")
-        continuation_consumer_index = (
-            continuation_consumer_indices[0] if continuation_consumer_indices else None
-        )
-        if not retained_consumers:
             continue
-        candidate = ReadinessCounterPlan(
-            producers=lowered_producers,
-            consumers=tuple(retained_consumers),
-            continuation_consumer_index=continuation_consumer_index,
-        )
-        if not _supports_emitted_counter_plan_lowering(
-            candidate,
-            readiness_graph.root_domains,
+        for lowered_producers, lowered_consumers in _whole_axis_lowerings(
+            event, lowering_relations, charge
         ):
-            continue
-        if candidate.is_root_barrier_equivalent(readiness_graph.root_domains, charge):
-            continue
-        selected.append(candidate)
+            retained_consumers: list[ReadinessConsumer] = []
+            continuation_consumer_indices: list[int] = []
+            for readiness_consumer in lowered_consumers:
+                if readiness_consumer.consumer_site_id is not None:
+                    continue  # (a nested loop's counter)
+                if (
+                    readiness_consumer.keys_by_consumer.canonical_single_valued()
+                    is None
+                ):
+                    skip(
+                        [readiness_consumer],
+                        "a consumer task waits for several readiness keys",
+                    )
+                    continue
+                remaining = (
+                    readiness_consumer.covered_obligations - excluded_obligations
+                )
+                is_continuation = (
+                    event.event_id,
+                    readiness_consumer.consumer_id,
+                ) in continuation_consumers
+                if not is_continuation and not remaining:
+                    continue
+                if is_continuation:
+                    continuation_consumer_indices.append(len(retained_consumers))
+                retained_consumers.append(
+                    dataclasses.replace(
+                        readiness_consumer,
+                        covered_obligations=(
+                            readiness_consumer.covered_obligations
+                            if is_continuation
+                            else frozenset(remaining)
+                        ),
+                    )
+                )
+            if len(continuation_consumer_indices) > 1:
+                raise ValueError(
+                    "one readiness counter cannot have multiple continuations"
+                )
+            continuation_consumer_index = (
+                continuation_consumer_indices[0]
+                if continuation_consumer_indices
+                else None
+            )
+            if not retained_consumers:
+                continue
+            candidate = ReadinessCounterPlan(
+                producers=lowered_producers,
+                consumers=tuple(retained_consumers),
+                continuation_consumer_index=continuation_consumer_index,
+            )
+            if not _supports_emitted_counter_plan_lowering(
+                candidate,
+                readiness_graph.root_domains,
+            ):
+                skip(retained_consumers, "its counter has no supported lowering")
+                continue
+            if candidate.is_root_barrier_equivalent(
+                readiness_graph.root_domains, charge
+            ):
+                # An event of several keys that its lowering coarsens to one is
+                # a dropped event, not an all-to-all relation: a form failure,
+                # which the ladder retries apart.
+                skip(
+                    retained_consumers,
+                    _ALL_TO_ALL
+                    if event.readiness_key_domain.size == 1
+                    else _COARSENED_TO_ONE,
+                )
+                continue
+            selected.append(candidate)
     selected_continuation_count = sum(
         counter_plan.continuation_consumer_index is not None
         for counter_plan in selected
@@ -1752,23 +2181,55 @@ def _build_readiness_events(
     publishable_site_ids: frozenset[int] | None = None,
     prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
     charge: Callable[[int], bool],
+    fallback_reasons: dict[DependencyObligation, str] | None = None,
+    unkeyed: set[DependencyObligation] | None = None,
+    symbolic_dependencies: tuple[TileDependencyRelation, ...] | None = None,
+    apart: frozenset[DependencyObligation] = frozenset(),
 ) -> tuple[ReadinessEvent, ...]:
-    """Build canonical readiness events from the dependency graph."""
-    symbolic_dependencies = instantiate_symbolic_dependencies(
-        dependency_graph,
-        root_domains=root_domains,
-        site_domains=site_domains,
-        prove_nonnegative=prove_nonnegative,
-    )
+    """Build canonical readiness events from the dependency graph (or from its
+    given ``symbolic_dependencies``); records in ``fallback_reasons`` why an
+    obligation lost a keyed relation (for those only a whole-root event covers,
+    why they have no keyed one) and in ``unkeyed`` the obligations only a
+    whole-root event covers.  A producer with an obligation the ladder plans
+    ``apart`` forms its own consumer quotient: a failure of the joined one does
+    not reach it, and joined with another producer's, a coarsened wait would
+    move to that producer's first read, ahead of the barrier wait it
+    replaces."""
+    if symbolic_dependencies is None:
+        symbolic_dependencies = instantiate_symbolic_dependencies(
+            dependency_graph,
+            root_domains=root_domains,
+            site_domains=site_domains,
+            prove_nonnegative=prove_nonnegative,
+        )
     site_by_id = {site.site_id: site for site in dependency_graph.execution_sites}
-    exact_dependencies = tuple(
-        dependency
-        for dependency in symbolic_dependencies
-        if dependency.incidence is not None
-        and dependency.incidence.items_by_key.source_axes_affecting_targets()
-        is not None
-        and charge(1 + len(dependency.incidence.items_by_key.pieces))
-    )
+    reasons: dict[DependencyObligation, str] = {}
+    exact: list[TileDependencyRelation] = []
+    for dependency in symbolic_dependencies:
+        incidence = dependency.incidence
+        reason = dependency.failure or "no tile incidence"
+        if dependency_graph.barrier_ordered(
+            dependency.producer_root, dependency.consumer_root
+        ):
+            reason = _EXPLICIT_BARRIER
+        elif incidence is not None:
+            if incidence.items_by_key.source_axes_affecting_targets() is None:
+                reason = (
+                    "which producer tasks a consumer task needs is no function of "
+                    "its coordinates"
+                )
+            elif not charge(1 + len(incidence.items_by_key.pieces)):
+                reason = _OUT_OF_BUDGET
+            else:
+                exact.append(dependency)
+                continue
+        obligation = (
+            dependency.dependency_id,
+            dependency.producer_site_id,
+            dependency.consumer_site_id,
+        )
+        reasons.setdefault(obligation, reason)
+    exact_dependencies = tuple(exact)
     obligations_by_root_pair = dependency_graph.obligations_by_root_pair()
     all_obligations_by_pair = {
         pair: set(obligations) for pair, obligations in obligations_by_root_pair
@@ -1869,9 +2330,10 @@ def _build_readiness_events(
                 )
 
     # Consumer keys carry a fallback flag: root-entry projections of nested
-    # consumers stay out of direct root events so a nested counter can drop them.
+    # consumers stay out of direct root events so a nested counter can drop them;
+    # and the producer root the ladder plans apart (else -1).
     exact_relations: dict[
-        tuple[int, int | None, CoordinateDomain, bool],
+        tuple[int, int | None, CoordinateDomain, bool, int],
         dict[
             tuple[int, int | None, CoordinateDomain],
             list[tuple[Incidence, DependencyObligation]],
@@ -1889,7 +2351,14 @@ def _build_readiness_events(
         fallback: bool = False,
     ) -> None:
         relation = incidence.items_by_key
-        consumer = (consumer_root, consumer_site_id, relation.source_domain, fallback)
+        apart_root = producer_root if covered_obligations & apart else -1
+        consumer = (
+            consumer_root,
+            consumer_site_id,
+            relation.source_domain,
+            fallback,
+            apart_root,
+        )
         producer = (producer_root, producer_site_id, relation.target_domain)
         exact_relations.setdefault(consumer, {}).setdefault(producer, []).extend(
             (incidence, obligation) for obligation in covered_obligations
@@ -1952,6 +2421,10 @@ def _build_readiness_events(
                 root_domains[dependency.producer_root]
             )
             if projected is None:
+                reasons.setdefault(
+                    obligation,
+                    "the nested producer's loop does not project onto its root's tasks",
+                )
                 continue
             root_incidence = projected
         if not consumer_is_root:
@@ -1959,6 +2432,10 @@ def _build_readiness_events(
                 root_domains[dependency.consumer_root]
             )
             if projected is None:
+                reasons.setdefault(
+                    obligation,
+                    "the nested consumer's loop does not project onto its root's tasks",
+                )
                 continue
             root_incidence = projected
         add_exact_relation(
@@ -2005,6 +2482,11 @@ def _build_readiness_events(
                 )
             )
             if key_incidence is None:
+                for obligation in obligations:
+                    reasons.setdefault(
+                        obligation,
+                        "the readiness keys do not invert to the producer's tasks",
+                    )
                 continue
             _record_readiness_event(
                 pending_events,
@@ -2035,9 +2517,10 @@ def _build_readiness_events(
             item[0][0],
             -1 if item[0][1] is None else item[0][1],
             item[0][3],
+            item[0][4],
         ),
     ):
-        consumer_root, consumer_site_id, consumer_domain, _fallback = consumer
+        consumer_root, consumer_site_id, consumer_domain, _fallback, _apart = consumer
         merged_relations: list[
             tuple[
                 tuple[int, int | None, CoordinateDomain],
@@ -2149,8 +2632,7 @@ def _build_readiness_events(
             )
             + readiness_key_axes,
         )
-        event_producers: list[ReadinessProducer] = []
-        covered_obligations: set[DependencyObligation] = set()
+        lowered: list[tuple[ReadinessProducer, frozenset[DependencyObligation]]] = []
         for producer, incidence, relation_points in merged_relations:
             producer_root, producer_site_id, _producer_domain = producer
             if not charge(
@@ -2162,21 +2644,53 @@ def _build_readiness_events(
             producer_incidence = incidence.coarsen(partition)
             if producer_incidence is None:
                 break
-            event_producers.append(
-                ReadinessProducer(producer_root, producer_incidence, producer_site_id)
+            lowered.append(
+                (
+                    ReadinessProducer(
+                        producer_root, producer_incidence, producer_site_id
+                    ),
+                    relation_points,
+                )
             )
-            covered_obligations.update(relation_points)
         else:
+            keyed = [
+                _supports_readiness_counter_lowering(producer)
+                and not _publishes_to_every_key(producer, relation[0][2])
+                for (producer, _points), relation in zip(
+                    lowered, merged_relations, strict=True
+                )
+            ]
+            if any(keyed) and not all(keyed):
+                # A producer task every key waits on (e.g. a small root each
+                # consumer reads whole) would publish to every key: it gets its
+                # own events, so the other producers keep their keys (and the
+                # consumer can wait for it once).
+                add_producer_key_events(
+                    consumer_root=consumer_root,
+                    consumer_site_id=consumer_site_id,
+                    relations=[
+                        relation
+                        for relation, is_keyed in zip(
+                            merged_relations, keyed, strict=True
+                        )
+                        if not is_keyed
+                    ],
+                )
+                lowered = [
+                    item
+                    for item, is_keyed in zip(lowered, keyed, strict=True)
+                    if is_keyed
+                ]
             _record_readiness_event(
                 pending_events,
                 readiness_key_domain=readiness_key_domain,
-                producers=tuple(event_producers),
+                producers=tuple(producer for producer, _points in lowered),
                 consumers=(
                     ReadinessConsumer(
                         consumer_root,
                         partition.as_incidence(grouped_items=consumer_group_order),
                         0,
-                        frozenset(covered_obligations),
+                        frozenset().union(*(points for _producer, points in lowered)),
                         consumer_site_id,
                     ),
                 ),
@@ -2256,6 +2770,22 @@ def _build_readiness_events(
         raise AssertionError(
             "readiness events must cover the dependency manifest exactly"
         )
+    if fallback_reasons is not None:
+        # Represented obligations keep why a relation of theirs was dropped
+        # (their event's counter may still fail).
+        fallback_reasons.update(reasons)
+        for obligation in manifest_obligations - represented_obligations:
+            _, producer_site_id, consumer_site_id = obligation
+            reason = reasons.get(obligation, "no keyed readiness relation")
+            for side, site_id in (
+                ("producer", producer_site_id),
+                ("consumer", consumer_site_id),
+            ):
+                if site_id is not None and site_domains[site_id] is None:
+                    reason = f"the {side}'s loop has no static extent"
+            fallback_reasons[obligation] = reason
+    if unkeyed is not None:
+        unkeyed.update(manifest_obligations - represented_obligations)
     return events
 
 
@@ -2385,6 +2915,10 @@ def _consumer_major_producer_order(
                 for candidate in exact_candidates[1:]
             ):
                 continue
+            # The root's own order, however expressed, is no reorder.
+            same = exact_candidates[0].tasks_by_ordinal.then(order.ordinal_by_task)
+            if same is not None and same.is_positional_bijection():
+                continue
             result[root] = exact_candidates[0]
         return result
 
@@ -2400,6 +2934,9 @@ def _consumer_major_producer_order(
         if consumer_root in excluded_roots:
             continue
         incoming_counter_roots.add(consumer_root)
+        if consumer.consumer_site_id is None and _one_task_per_key(consumer):
+            # Grouping by key gains nothing: keep the root's own order.
+            continue
         consumer_keys = _keys_by_consumer_root_task(readiness_graph, consumer)
         if consumer.consumer_site_id is not None:
             root_domain = readiness_graph.root_domains[consumer_root]
@@ -2642,7 +3179,7 @@ def _schedule_is_progress_safe(
 
         if not same_root:
             continue
-        # Dynamic tickets establish only source-ordered packet prefixes. A
+        # Dynamic tickets and claims establish only source-ordered prefixes. A
         # same-root inter-CTA wait therefore requires static ownership and its
         # exact worker-rank proof.
         if pipeline_plan.dispatch_mode != "static" or plan is None:
@@ -2740,52 +3277,265 @@ def _supports_emitted_counter_plan_lowering(
     )
 
 
+def _kept_continuation(
+    plan: ReadinessCounterPlan, kept: Iterable[tuple[int, ReadinessConsumer]]
+) -> int | None:
+    """The index of ``plan``'s continuation among the ``(index, consumer)``
+    pairs it keeps."""
+    index = plan.continuation_consumer_index
+    indices = [old for old, _consumer in kept]
+    return None if index is None or index not in indices else indices.index(index)
+
+
+_NEVER = 1 << 30
+
+
+class _WaitPlacement:
+    """Where codegen places a wait: before a consumer root's first access, in
+    its lowering order of memory ops, to an allocation the wait covers (those
+    the reads of its obligations' dependencies touch).  Without a graph, all
+    waits are at one point.  A model of codegen's ``_schedule_waits``, not
+    its equal (that also puts every wait before any write, untracked load or
+    state use, so a wait may sit earlier than modelled, never later):
+    soundness rests on the covers the plan records, which codegen places,
+    not on this model."""
+
+    def __init__(self, dependency_graph: TileDependencyGraph | None = None) -> None:
+        self.by_root: dict[int, list[tuple[int, int]]] = {}
+        # Per dependency id: the allocation its consumer access reads, and
+        # its producer root.
+        self.allocation: dict[int, int] = {}
+        self.producer_root: dict[int, int] = {}
+        if dependency_graph is None:
+            return
+        for access in dependency_graph.accesses:
+            self.by_root.setdefault(access.root, []).append(
+                (access.program_index, access.allocation_id)
+            )
+        for edge in dependency_graph.edges:
+            for dependency in edge.access_dependencies:
+                self.allocation[dependency.dependency_id] = dependency_graph.accesses[
+                    dependency.consumer_access_id
+                ].allocation_id
+                self.producer_root[dependency.dependency_id] = edge.producer_root
+
+    def first(self, root: int, obligations: Iterable[DependencyObligation]) -> int:
+        """Where ``root``'s wait for ``obligations`` goes."""
+        covers = {self.allocation[o[0]] for o in obligations if o[0] in self.allocation}
+        return min(
+            (
+                index
+                for index, allocation in self.by_root.get(root, ())
+                if allocation in covers
+            ),
+            default=_NEVER,
+        )
+
+
+def _split_by_covers(
+    counters: tuple[ReadinessCounterPlan, ...],
+    wait_placement: _WaitPlacement,
+    root_domains: tuple[CoordinateDomain, ...],
+) -> tuple[ReadinessCounterPlan, ...]:
+    """Split each counter whose waits allocation covers place (no
+    continuation, which does not wait; no nested-site consumer, whose wait its
+    site places) into one counter per set of producers feeding the same
+    allocations in every consumer, each with the counter's keys: each wait
+    then sits at the first read of what it orders.  The consumers wait on
+    every piece, so the pieces order what the counter ordered."""
+    allocation = wait_placement.allocation
+    result: list[ReadinessCounterPlan] = []
+    for counter in counters:
+        producers = {p.producer_root: p for p in counter.producers}
+        owner = {
+            o: wait_placement.producer_root.get(o[0])
+            for c in counter.consumers
+            for o in c.covered_obligations
+        }
+        if (
+            counter.continuation_consumer_index is not None
+            or any(c.consumer_site_id is not None for c in counter.consumers)
+            or len(producers) != len(counter.producers)
+            or not set(owner.values()) <= producers.keys()
+        ):
+            result.append(counter)
+            continue
+        pieces: dict[tuple[frozenset[int], ...], list[ReadinessProducer]] = {}
+        for root, producer in producers.items():
+            covers = tuple(
+                frozenset(
+                    allocation[o[0]] for o in c.covered_obligations if owner[o] == root
+                )
+                for c in counter.consumers
+            )
+            pieces.setdefault(covers, []).append(producer)
+        split = []
+        for piece in pieces.values():
+            roots = {p.producer_root for p in piece}
+            consumers = tuple(
+                dataclasses.replace(
+                    c,
+                    covered_obligations=frozenset(
+                        o for o in c.covered_obligations if owner[o] in roots
+                    ),
+                )
+                for c in counter.consumers
+                if any(owner[o] in roots for o in c.covered_obligations)
+            )
+            split.append(
+                dataclasses.replace(
+                    counter, producers=tuple(piece), consumers=consumers
+                )
+            )
+        if len(split) > 1 and all(
+            _supports_emitted_counter_plan_lowering(piece, root_domains)
+            for piece in split
+        ):
+            result.extend(split)
+        else:
+            result.append(counter)
+    return tuple(result)
+
+
+def _barrier_cover(
+    producer: int,
+    consumer: int,
+    own_first: int,
+    edges: AbstractSet[tuple[int, int]],
+    reach: AbstractSet[tuple[int, int]],
+    pair_obligations: Mapping[tuple[int, int], frozenset[DependencyObligation]],
+    wait_placement: _WaitPlacement,
+) -> int | None:
+    """The producer of the barrier wait of ``consumer`` that orders
+    ``producer`` no later than its first read (``own_first``): producer's own
+    edge, else a selected edge from a root producer is barrier-ordered before
+    whose wait precedes that read; None if none."""
+    if (producer, consumer) in edges:
+        return producer
+    return next(
+        (
+            middle
+            for middle in sorted(
+                source for source, target in edges if target == consumer
+            )
+            if (producer, middle) in reach
+            and wait_placement.first(
+                consumer, pair_obligations.get((middle, consumer), ())
+            )
+            <= own_first
+        ),
+        None,
+    )
+
+
 def _finalize_emitted_synchronization(
     *,
     readiness_graph: ReadinessGraph,
     obligations_by_root_pair: ObligationsByRootPair,
     readiness_counters: tuple[ReadinessCounterPlan, ...],
-) -> tuple[tuple[ReadinessCounterPlan, ...], frozenset[tuple[int, int]]]:
-    """Select fallback barriers and remove counter consumers they subsume."""
+    wait_placement: _WaitPlacement,
+) -> tuple[
+    tuple[ReadinessCounterPlan, ...], frozenset[tuple[int, int]], BarrierCoverSources
+]:
+    """Select fallback barriers and remove the counter waits and arrivals they
+    subsume.  A root barrier orders every task of its producer before every
+    task of its consumer: a consumer every producer is barrier-ordered before,
+    by a barrier wait preceding its reads (``_barrier_cover``), needs no
+    counter wait, and a producer whose barrier every consumer waits on needs no
+    counter arrival, since that wait orders all of its accesses (not only
+    those no counter orders)."""
     readiness_counters = tuple(
         plan
         for plan in readiness_counters
         if _supports_emitted_counter_plan_lowering(plan, readiness_graph.root_domains)
     )
     covered_obligations = _covered_obligations(readiness_counters)
+    cover_sources: dict[tuple[int, int], set[int]] = {}
     root_barrier_edges = _select_root_barrier_edges(
         obligations_by_root_pair=obligations_by_root_pair,
         covered_obligations=covered_obligations,
+        wait_placement=wait_placement,
+        cover_sources=cover_sources,
     )
     root_order_edges = _root_barrier_reachability(root_barrier_edges)
+    pair_obligations = dict(obligations_by_root_pair)
+
+    def cover(producer: int, consumer: ReadinessConsumer) -> int | None:
+        return _barrier_cover(
+            producer,
+            consumer.consumer_root,
+            wait_placement.first(
+                consumer.consumer_root,
+                consumer.covered_obligations
+                & pair_obligations.get((producer, consumer.consumer_root), set()),
+            ),
+            root_barrier_edges,
+            root_order_edges,
+            pair_obligations,
+            wait_placement,
+        )
+
     retained: list[ReadinessCounterPlan] = []
     for plan in readiness_counters:
-        kept = tuple(
-            (index, consumer)
-            for index, consumer in enumerate(plan.consumers)
-            if index == plan.continuation_consumer_index
-            or not all(
-                (producer.producer_root, consumer.consumer_root) in root_order_edges
-                for producer in plan.producers
-            )
-        )
+        kept_indices = []
+        for index, consumer in enumerate(plan.consumers):
+            covers = [cover(p.producer_root, consumer) for p in plan.producers]
+            if index == plan.continuation_consumer_index or None in covers:
+                kept_indices.append(index)
+                continue
+            for producer, middle in zip(plan.producers, covers, strict=True):
+                if middle is not None and middle != producer.producer_root:
+                    cover_sources.setdefault(
+                        (middle, consumer.consumer_root), set()
+                    ).add(producer.producer_root)
+        kept = tuple((index, plan.consumers[index]) for index in kept_indices)
         if not kept:
             continue
+        consumers = tuple(consumer for _index, consumer in kept)
+        # A continuation runs on its producers' arrivals: they all stay.
+        barrier_producers = (
+            {
+                producer.producer_root
+                for producer in plan.producers
+                if all(
+                    (producer.producer_root, consumer.consumer_root)
+                    in root_barrier_edges
+                    for consumer in consumers
+                )
+            }
+            if plan.continuation_consumer_index is None
+            else set()
+        )
+        producers = plan.producers
+        if barrier_producers:
+            producers = tuple(
+                producer
+                for producer in producers
+                if producer.producer_root not in barrier_producers
+            )
+            consumers = tuple(
+                dataclasses.replace(
+                    consumer,
+                    covered_obligations=consumer.covered_obligations.difference(
+                        *(
+                            pair_obligations.get((root, consumer.consumer_root), ())
+                            for root in barrier_producers
+                        )
+                    ),
+                )
+                for consumer in consumers
+            )
         retained.append(
             dataclasses.replace(
                 plan,
-                consumers=tuple(consumer for _index, consumer in kept),
-                continuation_consumer_index=next(
-                    (
-                        new
-                        for new, (old, _consumer) in enumerate(kept)
-                        if old == plan.continuation_consumer_index
-                    ),
-                    None,
-                ),
+                producers=producers,
+                consumers=consumers,
+                continuation_consumer_index=_kept_continuation(plan, kept),
             )
         )
-    retained_counters = tuple(retained)
+    retained_counters = _without_counter_ordered_waits(
+        tuple(retained), root_order_edges, pair_obligations, wait_placement
+    )
     retained_obligations = _covered_obligations(retained_counters)
     for pair, obligations in obligations_by_root_pair:
         if pair in root_order_edges:
@@ -2796,7 +3546,159 @@ def _finalize_emitted_synchronization(
                 f"{pair[0]}->{pair[1]} has no cross-loop "
                 f"synchronization path for dependencies {uncovered!r}"
             )
-    return retained_counters, root_barrier_edges
+    return (
+        retained_counters,
+        root_barrier_edges,
+        tuple(
+            sorted(
+                (pair, frozenset(sources)) for pair, sources in cover_sources.items()
+            )
+        ),
+    )
+
+
+def _without_counter_ordered_waits(
+    counters: tuple[ReadinessCounterPlan, ...],
+    root_order_edges: set[tuple[int, int]],
+    pair_obligations: Mapping[tuple[int, int], frozenset[DependencyObligation]],
+    wait_placement: _WaitPlacement,
+) -> tuple[ReadinessCounterPlan, ...]:
+    """Remove the counter waits and arrivals another counter's wait orders
+    transitively.
+
+    A producer root's workers wait for the root barriers ordered before it (at
+    kernel scope, in their first task or before a skipped task's arrival)
+    ahead of every arrival they make, and every arrival on a counter carrying
+    another root's obligations is a release (``carries_ordered_roots``, set
+    here, keeps it so in codegen).  So a wait
+    for a key that a producer root arrives on at least once (every key) also
+    orders every root barrier-ordered before that producer
+    (``root_order_edges``).  The arrivals of such a root on the same counter
+    add nothing to its waits: they go.  A wait of the same consumer root for a
+    counter all of whose producers are such roots, behind a carrying wait that
+    precedes its reads, orders nothing more: it goes, and its obligations join
+    the carrying consumer's (so that its waits also cover their reads); the
+    carrying consumer waits in every task (a total key relation at root
+    level).  A continuation keeps its arrivals."""
+
+    def carrying(plan: ReadinessCounterPlan) -> frozenset[int]:
+        """The roots barrier-ordered before a producer arriving on every key."""
+        producers = set()
+        for producer in plan.producers:
+            counts = producer.incidence.count_by_key
+            bounds = None if counts is None else counts.value_bounds()
+            if producer.producer_site_id is None and bounds and bounds[0] >= 1:
+                producers.add(producer.producer_root)
+        return frozenset(
+            source for source, target in root_order_edges if target in producers
+        )
+
+    counters = tuple(
+        dataclasses.replace(
+            plan,
+            producers=tuple(
+                producer
+                for producer in plan.producers
+                if producer.producer_root not in carried
+            ),
+            carries_ordered_roots=True,
+        )
+        if plan.continuation_consumer_index is None
+        and (carried := carrying(plan))
+        and any(producer.producer_root in carried for producer in plan.producers)
+        else plan
+        for plan in counters
+    )
+
+    def carries(plan: ReadinessCounterPlan, index: int) -> frozenset[int]:
+        consumer = plan.consumers[index]
+        if (
+            index == plan.continuation_consumer_index
+            or consumer.consumer_site_id is not None
+            or not consumer.keys_by_consumer.is_total_function()
+        ):
+            return frozenset()
+        return carrying(plan)
+
+    carriers = {
+        (position, index): (plan.consumers[index].consumer_root, carried)
+        for position, plan in enumerate(counters)
+        for index in range(len(plan.consumers))
+        if (carried := carries(plan, index))
+    }
+
+    def first(key: tuple[int, int]) -> int:
+        consumer = counters[key[0]].consumers[key[1]]
+        return wait_placement.first(
+            consumer.consumer_root, consumer.covered_obligations
+        )
+
+    def qualifies(key: tuple[int, int], own: tuple[int, int]) -> bool:
+        """A carrier qualifies if its wait precedes own's reads."""
+        return first(key) <= first(own)
+
+    def carried_by_others(root: int, own: tuple[int, int]) -> frozenset[int]:
+        return frozenset(
+            source
+            for key, (carrier_root, carried) in carriers.items()
+            if carrier_root == root and key != own and qualifies(key, own)
+            for source in carried
+        )
+
+    dropped = {
+        (position, index)
+        for position, plan in enumerate(counters)
+        for index, consumer in enumerate(plan.consumers)
+        if index != plan.continuation_consumer_index
+        and {producer.producer_root for producer in plan.producers}
+        <= carried_by_others(consumer.consumer_root, (position, index))
+    }
+    if not dropped:
+        return counters
+    # Each dropped wait's obligations join a carrier kept for their producer
+    # root (one exists: a dropped carrier's producers are carried by a later
+    # producer's carrier, which carries what it carried).
+    joined: dict[tuple[int, int], set[DependencyObligation]] = {}
+    for position, index in sorted(dropped):
+        consumer = counters[position].consumers[index]
+        for obligation in consumer.covered_obligations:
+            carrier = min(
+                key
+                for (source, target), obligations in pair_obligations.items()
+                if target == consumer.consumer_root and obligation in obligations
+                for key, (carrier_root, carried) in carriers.items()
+                if carrier_root == target
+                and key not in dropped
+                and source in carried
+                and qualifies(key, (position, index))
+            )
+            joined.setdefault(carrier, set()).add(obligation)
+    result = []
+    for position, plan in enumerate(counters):
+        kept = [
+            (index, consumer)
+            for index, consumer in enumerate(plan.consumers)
+            if (position, index) not in dropped
+        ]
+        if not kept:
+            continue
+        result.append(
+            dataclasses.replace(
+                plan,
+                consumers=tuple(
+                    dataclasses.replace(
+                        consumer,
+                        covered_obligations=consumer.covered_obligations
+                        | joined.get((position, index), set()),
+                    )
+                    for index, consumer in kept
+                ),
+                continuation_consumer_index=_kept_continuation(plan, kept),
+                carries_ordered_roots=plan.carries_ordered_roots
+                or any((position, index) in joined for index, _consumer in kept),
+            )
+        )
+    return tuple(result)
 
 
 def _try_finalize_pipeline_proposal(
@@ -2810,6 +3712,7 @@ def _try_finalize_pipeline_proposal(
     dispatch_mode: CrossLoopDispatchMode,
     trailing_roots: frozenset[int],
     charge: Callable[[int], bool],
+    pre_wait_roots: int = 0,
 ) -> StaticPipelinePlan | None:
     """Freeze one canonical placement, then lower its final counters."""
     emitted_continuations = _emitted_final_arrival_continuations(
@@ -2861,6 +3764,7 @@ def _try_finalize_pipeline_proposal(
             root_barrier_edges=root_barrier_edges,
             dispatch_mode=dispatch_mode,
             trailing_roots=trailing_roots,
+            pre_wait_roots=pre_wait_roots,
         )
     except (ValueError, exc.CrossLoopSchedulingError):
         return None
@@ -2935,12 +3839,16 @@ def build_static_pipeline_plan(
     continuation_ineligible_roots: frozenset[int] = frozenset(),
     prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
     cross_loop_dispatch_mode: CrossLoopDispatchMode = "static",
+    pre_wait_roots: int = 0,
 ) -> StaticPipelinePlan:
-    """Derive all generic readiness strategies without inspecting root bodies."""
-    if cross_loop_dispatch_mode not in ("static", "dynamic"):
+    """Derive all generic readiness strategies without inspecting root bodies.
+    The first ``pre_wait_roots`` roots run before the grid wait, off the
+    schedule (``StaticPipelinePlan.pre_wait_roots``)."""
+    if cross_loop_dispatch_mode not in ("static", "claimed", "dynamic"):
         raise ValueError(
-            "cross-loop dispatch mode must be either 'static' or 'dynamic'"
+            f"invalid cross-loop dispatch mode {cross_loop_dispatch_mode!r}"
         )
+    forget_memoized()
     charge = _new_relation_work_budget()
     root_identities = tuple(
         order.tasks_by_ordinal.target_domain.identity for order in root_task_orders
@@ -2965,7 +3873,8 @@ def build_static_pipeline_plan(
         order.tasks_by_ordinal.target_domain for order in root_task_orders
     )
     # Local counters order same-rank dependencies only, each peer_counter
-    # dependency gets a direct peer edge, and inband data carries its readiness.
+    # dependency gets a direct peer edge, and inband and cluster data carry
+    # their readiness.
     transports = {
         (edge.producer_root, edge.consumer_root, dependency_graph.transport(dependency))
         for edge in dependency_graph.edges
@@ -2987,7 +3896,7 @@ def build_static_pipeline_plan(
     cross_rank_roots = frozenset(
         root
         for producer, consumer, transport in transports
-        if transport != "counter"
+        if transport not in ("counter", "cluster")
         for root in (producer, consumer)
     ) | {
         access.root
@@ -3003,199 +3912,361 @@ def build_static_pipeline_plan(
     trailing_roots = frozenset(
         range(max(synchronized_roots, default=-1) + 1, len(root_task_orders))
     )
-    dependency_graph = dataclasses.replace(
-        dependency_graph,
-        edges=tuple(
-            dataclasses.replace(edge, access_dependencies=local)
-            for edge in dependency_graph.edges
-            if (
-                local := tuple(
-                    dependency
-                    for dependency in edge.access_dependencies
-                    if dependency_graph.transport(dependency) == "counter"
-                )
-            )
-        ),
+    dependency_graph = dependency_graph.with_dependencies(
+        lambda d: dependency_graph.transport(d) == "counter"
     )
-    readiness_graph = ReadinessGraph(
-        root_domains,
-        _build_readiness_events(
+    symbolic_dependencies = instantiate_symbolic_dependencies(
+        dependency_graph,
+        root_domains=root_domains,
+        site_domains=site_domains,
+        prove_nonnegative=prove_nonnegative,
+    )
+    # A dependency whose every relation is empty (no consumer task reads what
+    # a producer task writes) orders nothing.
+    vacuous = {
+        d.dependency_id
+        for d in symbolic_dependencies
+        if d.incidence is not None and not d.incidence.items_by_key.pieces
+    } - {
+        d.dependency_id
+        for d in symbolic_dependencies
+        if d.incidence is None or d.incidence.items_by_key.pieces
+    }
+    if vacuous:
+        symbolic_dependencies = tuple(
+            d for d in symbolic_dependencies if d.dependency_id not in vacuous
+        )
+        dependency_graph = dependency_graph.with_dependencies(
+            lambda d: d.dependency_id not in vacuous
+        )
+
+    def plan_for(
+        symbolic_dependencies: tuple[TileDependencyRelation, ...],
+        apart: frozenset[DependencyObligation] = frozenset(),
+    ) -> StaticPipelinePlan:
+        charge = _new_relation_work_budget()
+        fallback_reasons: dict[DependencyObligation, str] = {}
+        unkeyed: set[DependencyObligation] = set()
+        events = _build_readiness_events(
             dependency_graph,
             root_domains=root_domains,
             site_domains=site_domains,
             publishable_site_ids=publishable_site_ids,
             prove_nonnegative=prove_nonnegative,
             charge=charge,
-        ),
-    )
-    obligations_by_root_pair = dependency_graph.obligations_by_root_pair()
-
-    def try_plan(
-        counters: tuple[ReadinessCounterPlan, ...],
-        barriers: frozenset[tuple[int, int]],
-        dispatch_mode: CrossLoopDispatchMode = "static",
-    ) -> StaticPipelinePlan | None:
-        return _try_finalize_pipeline_proposal(
-            readiness_graph=readiness_graph,
-            obligations_by_root_pair=obligations_by_root_pair,
-            configured_orders=root_task_orders,
-            worker_count=worker_count,
-            readiness_counters=counters,
-            root_barrier_edges=barriers,
-            dispatch_mode=dispatch_mode,
-            trailing_roots=trailing_roots,
-            charge=charge,
+            fallback_reasons=fallback_reasons,
+            unkeyed=unkeyed,
+            symbolic_dependencies=symbolic_dependencies,
+            apart=apart,
         )
+        readiness_graph = ReadinessGraph(root_domains, events)
+        # Why the obligations of events no counter takes have none.
+        skipped: dict[DependencyObligation, str] = {}
+        obligations_by_root_pair = dependency_graph.obligations_by_root_pair()
 
-    def finalize_plan(
-        counters: tuple[ReadinessCounterPlan, ...],
-        dispatch_mode: CrossLoopDispatchMode = "static",
-    ) -> tuple[
-        tuple[ReadinessCounterPlan, ...],
-        frozenset[tuple[int, int]],
-        StaticPipelinePlan | None,
-    ]:
-        counters, barriers = _finalize_emitted_synchronization(
-            readiness_graph=readiness_graph,
-            obligations_by_root_pair=obligations_by_root_pair,
-            readiness_counters=counters,
+        wait_placement = _WaitPlacement(dependency_graph)
+
+        def try_plan(
+            counters: tuple[ReadinessCounterPlan, ...],
+            barriers: frozenset[tuple[int, int]],
+            covers: BarrierCoverSources,
+            dispatch_mode: CrossLoopDispatchMode = "static",
+        ) -> StaticPipelinePlan | None:
+            plan = _try_finalize_pipeline_proposal(
+                readiness_graph=readiness_graph,
+                obligations_by_root_pair=obligations_by_root_pair,
+                configured_orders=root_task_orders,
+                worker_count=worker_count,
+                readiness_counters=counters,
+                root_barrier_edges=barriers,
+                dispatch_mode=dispatch_mode,
+                trailing_roots=trailing_roots,
+                charge=charge,
+                pre_wait_roots=pre_wait_roots,
+            )
+            return (
+                None
+                if plan is None
+                else dataclasses.replace(plan, barrier_cover_sources=covers)
+            )
+
+        def finalize_plan(
+            counters: tuple[ReadinessCounterPlan, ...],
+            dispatch_mode: CrossLoopDispatchMode = "static",
+        ) -> tuple[
+            tuple[ReadinessCounterPlan, ...],
+            frozenset[tuple[int, int]],
+            StaticPipelinePlan | None,
+        ]:
+            counters, barriers, covers = _finalize_emitted_synchronization(
+                readiness_graph=readiness_graph,
+                obligations_by_root_pair=obligations_by_root_pair,
+                readiness_counters=counters,
+                wait_placement=wait_placement,
+            )
+            return (
+                counters,
+                barriers,
+                try_plan(counters, barriers, covers, dispatch_mode),
+            )
+
+        nested_loop_counters = collect_nested_loop_scheduling_counters(
+            readiness_graph, charge, skipped
         )
-        return counters, barriers, try_plan(counters, barriers, dispatch_mode)
+        nested_loop_obligations = _covered_obligations(nested_loop_counters)
 
-    nested_loop_counters = collect_nested_loop_scheduling_counters(
-        readiness_graph, charge
-    )
-    nested_loop_obligations = _covered_obligations(nested_loop_counters)
+        all_resident_candidate_counters = (
+            *_merged_identical_counters(
+                choose_readiness_counters(
+                    readiness_graph,
+                    (),
+                    excluded_obligations=nested_loop_obligations,
+                    charge=charge,
+                    skipped=skipped,
+                ),
+                charge,
+            ),
+            *nested_loop_counters,
+        )
+        candidate_obligations = _covered_obligations(all_resident_candidate_counters)
+        # A path that failed before another covered the obligation leaves no reason.
+        for obligation in candidate_obligations:
+            skipped.pop(obligation, None)
+        try:
+            all_resident_counters, all_resident_barriers, all_resident_plan = (
+                finalize_plan(all_resident_candidate_counters)
+            )
+        except (ValueError, exc.CrossLoopSchedulingError) as error:
+            raise exc.InvalidConfig(
+                f"the num_sm_multiplier grid of {worker_count} workers does not "
+                "admit complete cross-loop synchronization"
+            ) from error
+        if all_resident_plan is None and all_resident_counters:
+            with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
+                (
+                    all_resident_counters,
+                    all_resident_barriers,
+                    all_resident_plan,
+                ) = finalize_plan(())
+                for obligation in candidate_obligations:
+                    skipped.setdefault(obligation, _NOT_PROGRESS_SAFE)
+        if all_resident_plan is None:
+            raise exc.InvalidConfig(
+                f"the num_sm_multiplier grid of {worker_count} workers does not "
+                "admit a progress-safe all-resident cross-loop schedule"
+            )
 
-    all_resident_candidate_counters = (
-        *choose_readiness_counters(
+        continuation_candidates = derive_final_arrival_continuations(
+            readiness_graph, all_resident_counters
+        )
+        causal_relations = dict(
+            _root_causal_prerequisite_relations(readiness_graph, charge)
+            if continuation_candidates
+            else ()
+        )
+        continuations = choose_final_arrival_continuations(
             readiness_graph,
-            (),
-            excluded_obligations=nested_loop_obligations,
+            continuation_candidates,
+            all_resident_plan,
+            excluded_roots=continuation_ineligible_roots,
+            causal_relations=causal_relations,
             charge=charge,
-        ),
-        *nested_loop_counters,
-    )
-    try:
-        all_resident_counters, all_resident_barriers, all_resident_plan = finalize_plan(
-            all_resident_candidate_counters
         )
-    except (ValueError, exc.CrossLoopSchedulingError) as error:
-        raise exc.InvalidConfig(
-            f"the num_sm_multiplier grid of {worker_count} workers does not "
-            "admit complete cross-loop synchronization"
-        ) from error
-    if all_resident_plan is None and all_resident_counters:
-        with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
-            (
+        continuation_counters = _assign_final_arrival_continuations(
+            readiness_graph,
+            all_resident_counters,
+            continuations,
+        )
+        proposal = all_resident_plan
+        if cross_loop_dispatch_mode != "static" or (
+            continuations and continuation_counters is not None
+        ):
+            candidate_counters = (
+                continuation_counters
+                if continuations and continuation_counters is not None
+                else all_resident_counters
+            )
+            candidate = try_plan(
+                candidate_counters,
+                all_resident_barriers,
+                all_resident_plan.barrier_cover_sources,
+                cross_loop_dispatch_mode,
+            )
+            final_continuations = (
+                None
+                if candidate is None
+                else _emitted_final_arrival_continuations(
+                    readiness_graph, candidate.readiness_counters
+                )
+            )
+            if (
+                candidate is not None
+                and final_continuations is not None
+                and choose_final_arrival_continuations(
+                    readiness_graph,
+                    final_continuations,
+                    candidate,
+                    excluded_roots=continuation_ineligible_roots,
+                    causal_relations=causal_relations,
+                    charge=charge,
+                )
+                == final_continuations
+            ):
+                proposal = candidate
+        if proposal.dispatch_mode != cross_loop_dispatch_mode:
+            # Continuation ownership is optional. Retry the identical claimed or
+            # dynamic dispatch with every root resident before rejecting the mode.
+            proposal = try_plan(
                 all_resident_counters,
                 all_resident_barriers,
-                all_resident_plan,
-            ) = finalize_plan(())
-    if all_resident_plan is None:
-        raise exc.InvalidConfig(
-            f"the num_sm_multiplier grid of {worker_count} workers does not "
-            "admit a progress-safe all-resident cross-loop schedule"
+                all_resident_plan.barrier_cover_sources,
+                cross_loop_dispatch_mode,
+            )
+            if proposal is None:
+                with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
+                    _, _, proposal = finalize_plan((), cross_loop_dispatch_mode)
+                for obligation in candidate_obligations:
+                    skipped.setdefault(
+                        obligation,
+                        _NO_DISPATCH.format(cross_loop_dispatch_mode),
+                    )
+            if proposal is None:
+                raise exc.InvalidConfig(
+                    "the requested dynamic cross-loop pipeline does not admit a "
+                    "progress-safe cross-loop schedule"
+                )
+        # Last, after the all-to-all rule and the continuations (which see
+        # whole events): the waits allocation covers place split by cover.
+        split = _merged_identical_counters(
+            _split_by_covers(proposal.readiness_counters, wait_placement, root_domains),
+            charge,
+        )
+        if split != proposal.readiness_counters:
+            proposal = (
+                try_plan(
+                    split,
+                    proposal.root_barrier_edges,
+                    proposal.barrier_cover_sources,
+                    proposal.dispatch_mode,
+                )
+                or proposal
+            )
+        barrier_reasons, form_failures = _barrier_reasons(
+            proposal,
+            obligations_by_root_pair,
+            candidate_obligations,
+            skipped,
+            fallback_reasons,
+            frozenset(unkeyed),
+            (*_CHOSEN_BARRIERS, _NO_DISPATCH.format(cross_loop_dispatch_mode)),
+        )
+        return dataclasses.replace(
+            proposal,
+            barrier_reasons=barrier_reasons,
+            form_failures=form_failures,
+            peer_edges=peer_edges,
+            # Parity and credit already keep in-band roots from reusing live buffers.
+            done_roots=_unordered_reuse_roots(
+                tuple(pair for pair, _ in peer_pairs),
+                peer_edges,
+                peer_counters,
+                dependency_graph.inband_read_roots,
+                proposal.root_barrier_edges,
+            ),
+            peer_counters=peer_counters,
         )
 
-    cheaper_counters = _without_wave_dominated_nested_counters(
-        all_resident_plan, cross_loop_dispatch_mode
-    )
-    if cheaper_counters != all_resident_plan.readiness_counters:
-        with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
-            cheaper_counters, cheaper_barriers, cheaper_plan = finalize_plan(
-                cheaper_counters
-            )
-            if cheaper_plan is not None:
-                all_resident_counters = cheaper_counters
-                all_resident_barriers = cheaper_barriers
-                all_resident_plan = cheaper_plan
-
-    continuation_candidates = derive_final_arrival_continuations(
-        readiness_graph, all_resident_counters
-    )
-    causal_relations = dict(
-        _root_causal_prerequisite_relations(readiness_graph, charge)
-        if continuation_candidates
-        else ()
-    )
-    continuations = choose_final_arrival_continuations(
-        readiness_graph,
-        continuation_candidates,
-        all_resident_plan,
-        excluded_roots=continuation_ineligible_roots,
-        causal_relations=causal_relations,
-        charge=charge,
-    )
-    continuation_counters = _assign_final_arrival_continuations(
-        readiness_graph,
-        all_resident_counters,
-        continuations,
-    )
-    proposal = all_resident_plan
-    if cross_loop_dispatch_mode == "dynamic" or (
-        continuations and continuation_counters is not None
-    ):
-        candidate_counters = (
-            continuation_counters
-            if continuations and continuation_counters is not None
-            else all_resident_counters
-        )
-        candidate = try_plan(
-            candidate_counters,
-            all_resident_barriers,
-            cross_loop_dispatch_mode,
-        )
-        final_continuations = (
-            None
-            if candidate is None
-            else _emitted_final_arrival_continuations(
-                readiness_graph, candidate.readiness_counters
-            )
-        )
-        if (
-            candidate is not None
-            and final_continuations is not None
-            and choose_final_arrival_continuations(
-                readiness_graph,
-                final_continuations,
-                candidate,
-                excluded_roots=continuation_ineligible_roots,
-                causal_relations=causal_relations,
-                charge=charge,
-            )
-            == final_continuations
+    plan = plan_for(symbolic_dependencies)
+    # The ladder: an obligation a root barrier orders because its relation's
+    # form found no counter (StaticPipelinePlan.form_failures) retries one rung
+    # further while that leaves fewer obligations to root barriers, so a finer
+    # relation never ends on a barrier a coarser one avoids.  Rung 1 keeps the
+    # relation but plans its producer apart: a consumer quotient of its own,
+    # which a failure of the joined quotient (other producers' relations at
+    # the site) does not reach; rungs 2 and 3 are coarser_incidence's 1 and 2,
+    # also apart, so a coarsened wait stays at its own reads.  Only root pairs
+    # every such obligation of which may retry can lose their barrier; an
+    # obligation that lost its counter only to its pair's barrier (no cause)
+    # keeps its relation.  A trial keeps the rungs of the obligations it
+    # covers and reverts the others (they bought nothing; the next round tries
+    # their next rungs), and is taken only if no obligation loses a counter.
+    pairs = dependency_graph.obligations_by_root_pair()
+    obligations = frozenset().union(*(o for _pair, o in pairs))
+    incidences = {
+        (d.dependency_id, d.producer_site_id, d.consumer_site_id): d
+        for d in symbolic_dependencies
+    }
+    rungs: dict[DependencyObligation, int] = {}
+    apart: frozenset[DependencyObligation] = frozenset()
+    while True:
+        uncovered = obligations - _covered_obligations(plan.readiness_counters)
+        coarser: dict[DependencyObligation, tuple[int, TileDependencyRelation]] = {}
+        for _pair, pair_obligations in pairs:
+            trials = {}
+            for obligation in pair_obligations & uncovered:
+                if obligation not in plan.barrier_reasons:
+                    continue
+                # (A site with no static extent has no relation.)
+                dependency = incidences.get(obligation)
+                if (
+                    dependency is None
+                    or dependency.incidence is None
+                    or obligation not in plan.form_failures
+                ):
+                    break
+                for rung in range(rungs.get(obligation, 0) + 1, 4):
+                    # Rung 1 keeps the relation, apart from other producers'.
+                    incidence = (
+                        dependency.incidence
+                        if rung == 1
+                        else coarser_incidence(
+                            dependency.incidence,
+                            rung - 1,
+                            consumer_root=root_domains[dependency.consumer_root],
+                            producer_root=root_domains[dependency.producer_root],
+                        )
+                    )
+                    if incidence is not None:
+                        trials[obligation] = (
+                            rung,
+                            dataclasses.replace(dependency, incidence=incidence),
+                        )
+                        break
+                else:
+                    break
+            else:
+                coarser.update(trials)
+        tried = {obligation: rung for obligation, (rung, _d) in coarser.items()}
+        trial = None
+        while coarser:
+            trial_incidences = {
+                **incidences,
+                **{obligation: d for obligation, (_rung, d) in coarser.items()},
+            }
+            try:
+                trial = plan_for(
+                    tuple(trial_incidences.values()), apart | frozenset(coarser)
+                )
+            except (exc.InvalidConfig, exc.CrossLoopSchedulingError):
+                return plan
+            kept = {
+                obligation: trial_rung
+                for obligation, trial_rung in coarser.items()
+                if obligation in _covered_obligations(trial.readiness_counters)
+            }
+            if kept == coarser:
+                break
+            coarser, trial = kept, None
+        rungs.update(tried)
+        if trial is None or not (
+            obligations - _covered_obligations(trial.readiness_counters) < uncovered
         ):
-            proposal = candidate
-    if cross_loop_dispatch_mode == "dynamic" and proposal.dispatch_mode != "dynamic":
-        # Continuation ownership is optional. Retry the identical dynamic
-        # packet stream with every root resident before rejecting the mode.
-        proposal = try_plan(
-            all_resident_counters,
-            all_resident_barriers,
-            "dynamic",
-        )
-        if proposal is None:
-            with contextlib.suppress(ValueError, exc.CrossLoopSchedulingError):
-                _, _, proposal = finalize_plan((), "dynamic")
-        if proposal is None:
-            raise exc.InvalidConfig(
-                "the requested dynamic cross-loop pipeline does not admit a "
-                "progress-safe cross-loop schedule"
-            )
-    return dataclasses.replace(
-        proposal,
-        peer_edges=peer_edges,
-        # Parity and credit already keep in-band roots from reusing live buffers.
-        done_roots=_unordered_reuse_roots(
-            tuple(pair for pair, _ in peer_pairs),
-            peer_edges,
-            peer_counters,
-            dependency_graph.inband_read_roots,
-            proposal.root_barrier_edges,
-        ),
-        peer_counters=peer_counters,
-    )
+            if not tried:
+                return plan
+            # Nothing bought on these rungs: the next ones.
+            continue
+        plan, incidences = trial, trial_incidences
+        apart |= frozenset(coarser)
 
 
 def _unordered_reuse_roots(
@@ -3269,12 +4340,71 @@ def _keyed_peer_counters(
     return tuple(result)
 
 
+def _barrier_reasons(
+    plan: StaticPipelinePlan,
+    obligations_by_root_pair: ObligationsByRootPair,
+    candidate_obligations: frozenset[DependencyObligation],
+    skipped: Mapping[DependencyObligation, str],
+    fallback_reasons: Mapping[DependencyObligation, str],
+    unkeyed: frozenset[DependencyObligation],
+    chosen: tuple[str, ...],
+) -> tuple[dict[DependencyObligation, str], frozenset[DependencyObligation]]:
+    """Why each obligation a root barrier of ``plan`` orders has no counter,
+    and those of them whose relation's form found none (no reason in
+    ``chosen``, the scheduler's deliberate barriers).  An obligation a
+    candidate counter covered with no skip recorded lost it only to a barrier
+    that orders it anyway: no cause, left out."""
+    covered = _covered_obligations(plan.readiness_counters)
+    ordered = _root_barrier_reachability(plan.root_barrier_edges)
+
+    def skip_reason(obligation: DependencyObligation) -> str | None:
+        reason = skipped.get(obligation)
+        # A whole-root event the builder made for want of a keyed relation is
+        # no exact all-to-all dependency: its fallback reason says why.
+        if reason == _ALL_TO_ALL and obligation in unkeyed:
+            return None
+        return reason
+
+    causes = {
+        obligation: tuple(
+            dict.fromkeys(
+                reason
+                for reason in (
+                    skip_reason(obligation),
+                    fallback_reasons.get(obligation),
+                )
+                if reason is not None
+            )
+        )
+        for pair, obligations in obligations_by_root_pair
+        if pair in ordered
+        for obligation in obligations - covered
+        if obligation in skipped or obligation not in candidate_obligations
+    }
+    return (
+        {
+            obligation: "; ".join(reasons) or "no readiness counter was selected"
+            for obligation, reasons in causes.items()
+        },
+        frozenset(
+            obligation
+            for obligation, reasons in causes.items()
+            if reasons and not any(reason in chosen for reason in reasons)
+        ),
+    )
+
+
 def _select_root_barrier_edges(
     *,
     obligations_by_root_pair: ObligationsByRootPair,
     covered_obligations: frozenset[DependencyObligation],
+    wait_placement: _WaitPlacement,
+    cover_sources: dict[tuple[int, int], set[int]],
 ) -> frozenset[tuple[int, int]]:
-    """Choose the minimal source-ordered root-barrier fallback edges."""
+    """Choose the minimal source-ordered root-barrier fallback edges.  An edge
+    the selected ones order transitively goes only if one of them waits before
+    its reads; that wait then covers its producer (``cover_sources``)."""
+    pair_obligations = dict(obligations_by_root_pair)
     selected_edges: set[tuple[int, int]] = set()
     for pair, obligations in sorted(
         obligations_by_root_pair,
@@ -3292,8 +4422,22 @@ def _select_root_barrier_edges(
                 "a whole-root barrier can cover only a strict source-ordered "
                 f"dependency, got {producer_root}->{consumer_root}"
             )
-        if pair in _root_barrier_reachability(selected_edges):
-            continue
+        reach = _root_barrier_reachability(selected_edges)
+        if pair in reach:
+            middle = _barrier_cover(
+                producer_root,
+                consumer_root,
+                wait_placement.first(consumer_root, obligations - covered_obligations),
+                selected_edges,
+                reach,
+                pair_obligations,
+                wait_placement,
+            )
+            if middle is not None:
+                cover_sources.setdefault((middle, consumer_root), set()).add(
+                    producer_root
+                )
+                continue
         selected_edges.add(pair)
     return frozenset(selected_edges)
 

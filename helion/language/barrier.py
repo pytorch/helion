@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 
 __all__ = ["barrier"]
 
+BARRIER_PID_TYPE_REASON = (
+    "hl.barrier() needs its phases (the top-level loops between barriers) to "
+    "run in order, which this backend doesn't do under this pid_type"
+)
+
 
 @_decorators.api(
     is_device_loop=False,
@@ -22,7 +27,11 @@ __all__ = ["barrier"]
     signature=inspect.signature(lambda: None),
 )
 def barrier() -> None:
-    """Grid-wide barrier separating top-level `hl.tile` / `hl.grid` loops."""
+    """Grid-wide barrier separating top-level `hl.tile` / `hl.grid` loops.
+
+    In a megakernel (loops scheduled by their tile dependencies), every
+    same-rank dependency it separates is synchronized as a whole-root barrier;
+    independent loops are not ordered."""
     raise exc.NotInsideKernel
 
 
@@ -33,15 +42,13 @@ def _(origin: Origin, **kwargs: object) -> LiteralType:
         raise exc.BarrierOnlyAllowedAtTopLevel
 
     env = CompileEnvironment.current()
-    # A barrier introduces a sequential phase boundary between top-level loops,
-    # so force persistent kernels (other PID choices are incompatible).
+    # Keep blocked persistent execution and any additional PID schedules in
+    # which this backend can preserve the phase boundary.
     env.has_barrier = True
     for disallowed in ("flat", "xyz", "persistent_interleaved"):
-        env.config_spec.disallow_pid_type(
-            disallowed,
-            reason="hl.barrier() forces a persistent kernel (sequential phase "
-            "boundary between top-level loops); this pid_type is incompatible",
-        )
+        if env.backend.barrier_allows_pid_type(disallowed):
+            continue
+        env.config_spec.disallow_pid_type(disallowed, reason=BARRIER_PID_TYPE_REASON)
 
     # Return None literal with a dedicated marker type.
     return BarrierResultType(origin=origin, value=None)

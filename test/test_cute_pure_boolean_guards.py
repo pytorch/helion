@@ -11,6 +11,9 @@ import pytest
 
 from helion._compiler.cute.affine_vector_io import _conjunction
 from helion._compiler.cute.affine_vector_io import _pure_boolean_guard
+from helion._compiler.cute.boolean_guards import reassociate_boolean_guards
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _expression(source: str) -> ast.expr:
@@ -44,6 +47,7 @@ def _namespace(**values: object) -> dict[str, object]:
         "False",
         "x < limit",
         "0 <= x < limit",
+        "(x >= lower) & (x < limit)",
         "not x",
         "not cutlass.Float32(x)",
         "cutlass.Boolean(x)",
@@ -70,6 +74,7 @@ def test_supported_guards_are_pure_boolean_scalars(source: str) -> None:
         "cutlass.Int32(x)",
         "cutlass.Float32(x)",
         "x < limit and 2",
+        "(x < limit) & 2",
         "x < limit or -0.0",
         "effect() > 0",
         "operator.lt(x.iterator.load(), limit)",
@@ -226,3 +231,47 @@ def test_operator_comparison_guards_preserve_short_circuit_arithmetic(x: float) 
     )
     namespace = _namespace(x=x, operator=operator)
     assert eval(_compile(after), namespace) is eval(_compile(before), namespace)
+
+
+@pytest.mark.parametrize("op", ["and", "or"])
+def test_flat_chains_of_pure_guards_are_reassociated_right(op: str) -> None:
+    # The SDK preprocessor copies the accumulated left operand of a flat
+    # ``and`` / ``or`` four times per term (4^N nodes); both chain kinds of
+    # pure guards are re-nested to the right with their order and values kept.
+    inner = "or" if op == "and" else "and"
+    chain_op = ast.And if op == "and" else ast.Or
+    terms = [f"(s{index} <= r {inner} r < e{index})" for index in range(6)]
+    source = f"sel = {f' {op} '.join(terms)}\nif sel:\n    pass\n"
+    before = ast.parse(source).body
+    after = reassociate_boolean_guards(ast.parse(source).body)
+    assign = after[0]
+    assert isinstance(assign, ast.Assign)
+    cursor = assign.value
+    leaves = []
+    while isinstance(cursor, ast.BoolOp) and type(cursor.op) is chain_op:
+        assert len(cursor.values) == 2
+        leaves.append(ast.unparse(cursor.values[0]))
+        cursor = cursor.values[1]
+    leaves.append(ast.unparse(cursor))
+    assert leaves == [term[1:-1] for term in terms]
+    for node in ast.walk(assign):
+        if isinstance(node, ast.BoolOp):
+            assert len(node.values) == 2
+    for r in range(12):
+        namespace = {"r": r, **{f"s{i}": 2 * i for i in range(6)}}
+        namespace.update({f"e{i}": 2 * i + 1 for i in range(6)})
+        assert eval(_compile(before[0].value), {}, dict(namespace)) == eval(
+            _compile(assign.value), {}, dict(namespace)
+        )
+
+
+def test_a_python_bool_complement_does_not_change_an_assigned_guard_type() -> None:
+    body = ast.parse("r = (x > 0) and ~(k < 0) and False").body
+    original = ast.dump(body[0])
+    assert ast.dump(reassociate_boolean_guards(body)[0]) == original
+
+
+def test_packet_inversion_requires_a_dsl_boolean_operand() -> None:
+    assert not _pure_boolean_guard(_expression("~(k < 0)"), packet=True)
+    assert _pure_boolean_guard(_expression("~(cutlass.Int32(k) < 0)"), packet=True)
+    assert _pure_boolean_guard(_expression("~cutlass.Boolean(k < 0)"), packet=True)

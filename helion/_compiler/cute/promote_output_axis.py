@@ -3,9 +3,11 @@
 The remaining device-loop axes retain their original order. In particular, a
 gathered row axis stays serial: this transformation does not assume that its
 indices are unique. Every write, and every load from a written allocation, must
-use either the promoted tile as the exact final subscript of one contiguous
-tensor view, or a proved disjoint column residue in flattened storage. The
-implementation only writes fresh host allocations, so input
+use either the promoted tile, or its first element, as one exact subscript
+position of a contiguous tensor view (with every later position provably in
+range, see ``_partition_position``), or a proved disjoint column residue in
+flattened storage; and all of them have it at the same position of an
+allocation. The implementation only writes fresh host allocations, so input
 aliasing cannot invalidate that partition proof on a later bound-kernel call.
 """
 
@@ -13,19 +15,25 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
 
+from ...autotuner import config_fragment
+from ...autotuner.config_fragment import ConfigSpecFragment
 from ...autotuner.config_spec import L2GroupingSpec
 from ...autotuner.config_spec import LoopOrderSpec
 from ...language import _tracing_ops
 from ...language import creation_ops
+from ...language import matmul_ops
 from ...language import memory_ops
 from ...language import tile_ops
 from ...language import view_ops
+from ...language.barrier import barrier
+from ...language.constexpr import ConstExpr
 from ...language.constexpr import specialize
 from ...language.tunable_ops import register_block_size
 from ..ast_extension import ExtendedAST
@@ -35,16 +43,22 @@ from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
+from ..indexing_strategy import block_scalar_origin
+from ..indexing_strategy import is_tile_subscript
 from ..indexing_strategy import subscript_tile_info
 from ..inductor_lowering import codegen_call_with_graph
 from ..tile_dependency import TaskAxis
 from ..type_info import CallableType
+from ..type_info import ConfigFragmentType
 from ..type_info import GridIndexType
 from ..type_info import IterType
+from ..type_info import LiteralType
 from ..type_info import SequenceType
+from ..type_info import SymIntType
 from ..type_info import TensorAttributeType
 from ..type_info import TensorType
 from ..type_info import TileIndexType
+from ..variable_origin import TileBeginOrigin
 from .flat_index_partition import is_flat_column_partition
 
 if TYPE_CHECKING:
@@ -75,7 +89,9 @@ _FRESH_FACTORIES = frozenset(
 # only dtype/device defaults (``register_tensor_factory_layout`` records them
 # the same way).  Freshness is about storage; the layout proofs read the
 # result's strides and storage offset themselves.
-_FRESH_STRIDED_FACTORIES = frozenset((torch.empty_strided,))
+# ``torch.constant_pad_nd`` always allocates its padded result (the CuTe
+# ``stage_aligned_operands`` pass relays unaligned matmul operands through it).
+_FRESH_STRIDED_FACTORIES = frozenset((torch.empty_strided, torch.constant_pad_nd))
 _FRESH_TENSOR_METHODS = frozenset({"new_empty", "new_zeros", "new_ones", "new_full"})
 _READ_ONLY_HOST_CALLS = _FRESH_FACTORIES | frozenset(
     (
@@ -101,6 +117,7 @@ _READ_ONLY_TENSOR_METHODS = (
             "detach",
             "dim",
             "element_size",
+            "expand",
             "flatten",
             "is_contiguous",
             "ndimension",
@@ -130,6 +147,10 @@ _PURE_CALLS = frozenset(
         _tracing_ops._mask_to,
         creation_ops.full,
         view_ops.subscript,
+        # A contraction of its operands into a fresh register value: no
+        # memory access, no state, deterministic.
+        matmul_ops.dot,
+        matmul_ops.dot_scaled,
         tile_ops.tile_index,
         tile_ops.tile_begin,
         tile_ops.tile_end,
@@ -167,11 +188,12 @@ def _shape_metadata(value: object) -> bool:
 
 
 def _read_only_host_dsl(call: ast.Call, callee: CallableType) -> bool:
-    # These exact DSL APIs specialize integer metadata or register a tile size;
-    # they do not mutate tensor storage. Opaque containers and tensor arguments
-    # are outside this proof. Nested argument calls are checked independently.
+    # These exact DSL APIs wrap or specialize integer metadata or register a
+    # tile size; they do not mutate tensor storage. Opaque containers and tensor
+    # arguments are outside this proof. Nested calls are checked independently.
     return any(
-        callee.value is function for function in (specialize, register_block_size)
+        callee.value is function
+        for function in (ConstExpr, specialize, register_block_size)
     ) and all(
         isinstance(argument, ExtendedAST)
         and (metadata_type := argument._type_info) is not None
@@ -180,34 +202,134 @@ def _read_only_host_dsl(call: ast.Call, callee: CallableType) -> bool:
     )
 
 
-def _integer_metadata_call(call: ast.Call, callee: CallableType) -> bool:
+def integer_metadata_callables() -> tuple[object, ...]:
+    """Host helpers whose integer result is a pure function of their arguments.
+
+    ``hl.register_tunable`` / ``hl.register_block_size`` read the config and
+    the ``helion.cdiv`` / power-of-two helpers derive tile extents from it;
+    none of them touch tensor storage, so a proof that re-executes the host
+    prelude per launch (ordered phases) or ignores it (freshness) may admit
+    them. Autotuner fragment constructors are admitted for the tunable's
+    fragment argument.
+    """
+    from ... import cdiv
     from ... import next_power_of_2
-    from ..type_info import LiteralType
-    from ..type_info import SymIntType
+    from ..._utils import prev_power_of_2
+    from ...language.tunable_ops import register_block_size
+    from ...language.tunable_ops import register_tunable
 
     return (
-        any(callee.value is function for function in (min, max, next_power_of_2))
-        and not call.keywords
+        min,
+        max,
+        abs,
+        cdiv,
+        next_power_of_2,
+        prev_power_of_2,
+        register_tunable,
+        register_block_size,
+    )
+
+
+_PURE_FRAGMENT_CONSTRUCTORS = tuple(
+    value
+    for value in vars(config_fragment).values()
+    if isinstance(value, type)
+    and issubclass(value, ConfigSpecFragment)
+    and value.__module__ == config_fragment.__name__
+)
+
+
+def _integer_metadata_sequence(info: TypeInfo | None) -> bool:
+    """Exact built-in sequences cannot hide overloaded iteration or values."""
+    return (
+        isinstance(info, SequenceType)
+        and info.python_type in (tuple, list)
+        and info.contents_exact
+        and all(
+            isinstance(item, SymIntType)
+            or isinstance(item, LiteralType)
+            and type(item.value) in (int, str)
+            or _integer_metadata_sequence(item)
+            for item in info.element_types
+        )
+    )
+
+
+def _integer_metadata_call(call: ast.Call, callee: CallableType) -> bool:
+
+    function = callee.value
+    fragment_constructor = any(
+        function is constructor for constructor in _PURE_FRAGMENT_CONSTRUCTORS
+    )
+    if not (
+        any(function is candidate for candidate in integer_metadata_callables())
+        or fragment_constructor
+    ):
+        return False
+    return (
+        not call.keywords
         and bool(call.args)
         and all(
             isinstance(arg, ExtendedAST)
             and (
-                isinstance(arg._type_info, SymIntType)
+                isinstance(arg._type_info, (SymIntType, ConfigFragmentType))
                 or isinstance(arg._type_info, LiteralType)
-                and type(arg._type_info.value) is int
+                and type(arg._type_info.value) in (int, str)
+                or fragment_constructor
+                and _integer_metadata_sequence(arg._type_info)
             )
             for arg in call.args
         )
     )
 
 
+_PURE_SCALAR_BUILTINS = frozenset((float, int, bool, abs, round))
+_PURE_SCALAR_MODULE_FUNCTIONS = frozenset(
+    value
+    for name, value in vars(math).items()
+    if callable(value) and not name.startswith("_")
+)
+
+
+def _pure_scalar_call(call: ast.Call, callee: CallableType) -> bool:
+    """A numeric builtin or ``math`` function over numeric arguments.
+
+    ``sm_scale = 1.0 / math.sqrt(float(head_dim))`` computes a host scalar
+    from shape metadata; neither call can reach tensor storage. Arguments
+    must be numbers (literals, symbolic ints/floats): a tensor argument would
+    be an implicit ``.item()`` and is outside this proof.
+    """
+    from ..type_info import LiteralType
+    from ..type_info import NumericType
+
+    function = callee.value
+    if not (
+        any(function is builtin for builtin in _PURE_SCALAR_BUILTINS)
+        or any(function is candidate for candidate in _PURE_SCALAR_MODULE_FUNCTIONS)
+    ):
+        return False
+    return all(
+        isinstance(argument, ExtendedAST)
+        and (
+            isinstance(argument._type_info, NumericType)
+            or isinstance(argument._type_info, LiteralType)
+            and type(argument._type_info.value) in (int, float, bool)
+        )
+        for argument in (*call.args, *(keyword.value for keyword in call.keywords))
+    )
+
+
 def _fresh_tensors(
-    host: HostFunction, *, integer_metadata_calls: bool = False
+    host: HostFunction,
+    *,
+    integer_metadata_calls: bool = False,
+    allow_barrier: bool = False,
 ) -> set[torch.Tensor]:
     """Prove that factory storage survives all host-side operations.
 
-    Fresh storage comes from the ``torch.*`` factories, ``torch.empty_strided``
-    and the ``Tensor.new_*`` methods.  Host tracing can mutate the same
+    Fresh storage comes from the ``torch.*`` factories, ``torch.empty_strided``,
+    ``torch.constant_pad_nd`` (the operand staging copy) and the
+    ``Tensor.new_*`` methods.  Host tracing can mutate the same
     FakeTensor retained by an allocation's type metadata. After
     ``out.set_(input)``, even that allocation node then names input storage.
     Unknown calls or host writes therefore invalidate the entire proof; a
@@ -257,8 +379,13 @@ def _fresh_tensors(
                 and (
                     any(callee.value is function for function in _READ_ONLY_HOST_CALLS)
                     or _read_only_host_dsl(call, callee)
+                    or _pure_scalar_call(call, callee)
                     or integer_metadata_calls
                     and _integer_metadata_call(call, callee)
+                    or allow_barrier
+                    and callee.value is barrier
+                    and not call.args
+                    and not call.keywords
                 )
                 or isinstance(callee, TensorAttributeType)
                 and callee.attr() in _READ_ONLY_TENSOR_METHODS
@@ -313,42 +440,117 @@ def _access_tensor(node: torch.fx.Node) -> torch.Tensor | None:
     return None
 
 
-def _is_exact_partition(
+def _partition_position(
     node: torch.fx.Node,
     tensor: torch.Tensor,
     block_id: int,
     env: CompileEnvironment,
-) -> bool:
+) -> int | None:
+    """The subscript position at which the access partitions ``tensor`` by
+    the promoted tile, or ``None`` when no position is proved to.
+
+    The proof below is one access's: the tile that an address belongs to is
+    read off the address by the position.  Two accesses of one allocation
+    with the tile at two positions read two tiles off one address
+    (``out[b, row, column]`` and ``out[b, column, row]`` of a square
+    ``out``), so ``_partitioned_memory`` asks every access of an allocation
+    for one position.  The column residue of flattened 1-D storage is
+    position 0: where a 1-D tensor is as long as the tile's extent, the
+    residue of an address is the address.
+    """
     indices = node.args[1]
     if not isinstance(indices, (list, tuple)) or len(indices) != tensor.ndim:
-        return False
+        return None
     if tensor.ndim == 1 and env.known_equal(tensor.stride(0), 1):
         if is_flat_column_partition(indices[0], block_id, env):
-            return True
-    info = subscript_tile_info(env, indices[-1])
+            return 0
+    # Exactly one subscript position has the promoted block, and it stays
+    # inside the CTA's own tile of a dimension the loop covers whole.  It
+    # need not be the final position: ``out[b, h, tile_m, :]`` partitions
+    # rows just as ``out[b, tile_n]`` partitions columns.
+    positions = [
+        position
+        for position, index in enumerate(indices)
+        if (info := subscript_tile_info(env, index)) is not None
+        and info.block_id == block_id
+    ]
+    if len(positions) != 1:
+        return None
+    position = positions[0]
+    info = subscript_tile_info(env, indices[position])
+    assert info is not None
     if (
-        info is None
-        or info.block_id != block_id
-        or not env.known_equal(info.offset, 0)
+        not env.known_equal(info.offset, 0)
         or info.block_size is not None
+        or not _stays_in_own_tile(indices[position])
     ):
-        return False
+        return None
     extent = env.block_sizes[block_id].size
     if not isinstance(extent, (int, torch.SymInt)) or not env.known_equal(
-        tensor.shape[-1], extent
+        tensor.shape[position], extent
     ):
-        return False
-    # Row-major contiguous layout gives each final-axis coordinate a unique
-    # residue modulo the row width, even when another index is an arbitrary
-    # gather. Reject overlapping/strided views rather than infer injectivity.
+        return None
+    # Row-major contiguous layout: the flat address is ``outer * R + t * r +
+    # inner`` with ``r`` the product of the sizes after ``position``, ``R``
+    # that product times this dimension's size and ``0 <= inner < r`` whenever
+    # every index after ``position`` is in range, so ``t = (address mod R) //
+    # r`` and two different tile values never share an address, whatever the
+    # indices before ``position`` are (even a gather with out-of-range
+    # values).  The in-range requirement after ``position`` is proved by the
+    # index kind: tile indices are masked to their extent, slices cannot
+    # exceed the dimension and scalars are one coordinate for every tile
+    # value; an arbitrary gather there is declined rather than assumed in
+    # range.  Reject overlapping/strided views rather than infer injectivity.
+    # A contiguous allocation writes the stride over an unbacked size as
+    # ``Max(1, u)`` (a size-0 dim keeps a stride of one); both spellings are
+    # the same layout.
+    if not all(_in_range_index(env, index) for index in indices[position + 1 :]):
+        return None
     stride: int | torch.SymInt = 1
+    clamped_stride: int | torch.SymInt = 1
     for size, actual_stride in reversed(
         tuple(zip(tensor.shape, tensor.stride(), strict=True))
     ):
-        if not env.known_equal(actual_stride, stride):
-            return False
+        if not (
+            env.known_equal(actual_stride, stride)
+            or env.known_equal(actual_stride, clamped_stride)
+        ):
+            return None
         stride = stride * size
-    return True
+        clamped_stride = clamped_stride * torch.sym_max(1, size)
+    return position
+
+
+def _stays_in_own_tile(index: object) -> bool:
+    """Whether a subscript entry that has the promoted tile's block indexes
+    only elements of the tile a CTA owns: the tile itself (the block's size
+    symbol, or ``tile.index`` plus an offset, which the caller requires to
+    be zero) or its first element, ``tile.begin``.  The other scalars of a
+    tile (``block_scalar_origin``: ``tile.end``, ``tile.id``, ``tile.count``,
+    its extent) have the block too and name an element of another tile, or
+    of none: tile ``t`` reads column ``t`` through ``out[.., tile.id]``,
+    which the CTA of tile ``t // block_size`` stores."""
+    assert isinstance(index, torch.fx.Node)
+    return (
+        is_tile_subscript(index)
+        or type(block_scalar_origin(index.meta.get("val"))) is TileBeginOrigin
+    )
+
+
+def _in_range_index(env: CompileEnvironment, index: object) -> bool:
+    """Whether a subscript entry provably stays inside its dimension: a tile
+    index (masked to the tile's extent), a slice, or a scalar (``hl.grid``
+    index, ``tile.begin``, constant).  A gather (tensor-valued index) is not
+    proved in range."""
+    if isinstance(index, (slice, int, torch.SymInt)):
+        return True
+    if not isinstance(index, torch.fx.Node):
+        return False
+    if index.target is tile_ops.tile_index:
+        return True
+    if subscript_tile_info(env, index) is not None:
+        return True
+    return isinstance(index.meta.get("val"), (int, torch.SymInt))
 
 
 def _partitioned_memory(
@@ -358,7 +560,8 @@ def _partitioned_memory(
     env: CompileEnvironment,
 ) -> bool:
     accesses: list[tuple[torch.fx.Node, torch.Tensor]] = []
-    written: dict[int, torch.Tensor] = {}
+    # The view and the tile's position of a store, by the allocation.
+    written: dict[int, tuple[torch.Tensor, int]] = {}
     for graph in device_ir.graphs:
         for node in graph.graph.nodes:
             if not _ordinary_operation(node):
@@ -370,18 +573,22 @@ def _partitioned_memory(
                 return False
             accesses.append((node, tensor))
             if node.target is memory_ops.store:
-                if tensor not in fresh or not _is_exact_partition(
-                    node, tensor, block_id, env
-                ):
+                if tensor not in fresh:
                     return False
-                written[tensor.untyped_storage()._cdata] = tensor
+                position = _partition_position(node, tensor, block_id, env)
+                if position is None:
+                    return False
+                written[tensor.untyped_storage()._cdata] = (tensor, position)
     if not written:
         return False
+    # Every store and every load of a stored allocation goes through that
+    # one view with the tile at that one position: the CTA of a tile then
+    # touches the elements of its own tile along one dim and no others.
     for node, tensor in accesses:
-        stored_view = written.get(tensor.untyped_storage()._cdata)
-        if stored_view is not None and (
-            tensor is not stored_view
-            or not _is_exact_partition(node, tensor, block_id, env)
+        stored = written.get(tensor.untyped_storage()._cdata)
+        if stored is not None and (
+            tensor is not stored[0]
+            or _partition_position(node, tensor, block_id, env) != stored[1]
         ):
             return False
     return True

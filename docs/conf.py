@@ -72,7 +72,7 @@ sphinx_gallery_conf = {
     "gallery_dirs": "examples",  # path to where to save gallery generated output
     "filename_pattern": r".*\.py$",  # Include all Python files
     "ignore_pattern": r"(__init__|utils)\.py",  # Exclude __init__.py files
-    "plot_gallery": "False",
+    "plot_gallery": False,
     "subsection_order": sphinx_gallery.sorting.ExplicitOrder(
         [
             "../examples",
@@ -183,6 +183,7 @@ html_sidebars = {
     "examples/index": [],
     "installation": [],
     "deployment_autotuning": [],
+    "hf_kernels": [],
     "tileir_backend": [],
     "events": [],
 }
@@ -238,6 +239,11 @@ intersphinx_mapping = {
 }
 
 intersphinx_resolve_self = "helion"
+
+# Retry transient HTTP failures (e.g. the conference site returning 504),
+# with a bounded wait per request. Persistent broken links still fail CI.
+linkcheck_retries = 3
+linkcheck_timeout = 30
 
 # Linkcheck configuration - ignore URLs that block automated checkers
 linkcheck_ignore = [

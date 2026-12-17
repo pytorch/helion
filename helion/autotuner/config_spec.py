@@ -14,175 +14,42 @@ from typing import Callable
 from typing import Iterator
 from typing import NamedTuple
 from typing import cast
+import warnings
 
 import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 import torch.distributed as dist
 
 from .._compat import _regs_per_block
+from .._compat import amd_base_arch
 from .._compat import device_num_sm
 from .._compat import get_triton_version
+from .._compat import is_amd_cdna_device
 from .._compat import num_compute_units
 from .._compat import supports_amd_cdna_tunables
 from .._compat import supports_maxnreg
 from .._compat import supports_tensor_descriptor
-from .._compat import target_device_capability as get_target_device_capability
 from .._compat import warps_to_threads
-from .._compiler.cute.block_scaled_config import BLOCK_SCALED_CONFIG_KEYS
-from .._compiler.cute.block_scaled_config import block_scaled_choices
-from .._compiler.cute.block_scaled_config import normalize_block_scaled_config
-from .._compiler.cute.cute_flash import _FLASH_EXP2_PACKET_PARAMS
-from .._compiler.cute.cute_flash import _FLASH_MANUAL_EXP2_PACKET_PARAMS
-from .._compiler.cute.cute_flash import _FLASH_MANUAL_EXP2_PACKET_SCHEDULES
-from .._compiler.cute.cute_flash import FLASH_CAUSAL_LPT_SWIZZLE_KEY
-from .._compiler.cute.cute_flash import FLASH_CONFIG_KEYS
-from .._compiler.cute.cute_flash import FLASH_CORR_REGS_KEY
-from .._compiler.cute.cute_flash import FLASH_E2E_FREQ_KEY
-from .._compiler.cute.cute_flash import FLASH_E2E_OFFSET0_KEY
-from .._compiler.cute.cute_flash import FLASH_E2E_OFFSET_KEY
-from .._compiler.cute.cute_flash import FLASH_E2E_RES_KEY
-from .._compiler.cute.cute_flash import FLASH_E2E_SCHEDULE_KEY
-from .._compiler.cute.cute_flash import FLASH_EPI_STG_GMEM_KEY
-from .._compiler.cute.cute_flash import FLASH_EPI_STG_KEY
-from .._compiler.cute.cute_flash import FLASH_EPI_STG_STORE_KEY
-from .._compiler.cute.cute_flash import FLASH_EPI_TMA_KEY
-from .._compiler.cute.cute_flash import FLASH_EXP2_IMPL_KEY
-from .._compiler.cute.cute_flash import FLASH_EXP2_PACKET_KEY
-from .._compiler.cute.cute_flash import FLASH_KV_STAGE_KEY
-from .._compiler.cute.cute_flash import FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS
-from .._compiler.cute.cute_flash import FLASH_MASKED_E2E_SCHEDULE_KEY
-from .._compiler.cute.cute_flash import FLASH_MMA_INTERLEAVE_KEY
-from .._compiler.cute.cute_flash import FLASH_OTHER_REGS_KEY
-from .._compiler.cute.cute_flash import FLASH_PERSISTENT_KEY
-from .._compiler.cute.cute_flash import FLASH_PIPELINE_FAMILY_KEY
-from .._compiler.cute.cute_flash import FLASH_ROWMAX_KEY
-from .._compiler.cute.cute_flash import FLASH_SOFTMAX_LOWERING_KEY
-from .._compiler.cute.cute_flash import FLASH_SOFTMAX_REGS_KEY
-from .._compiler.cute.cute_flash import FLASH_TOPOLOGY_KEY
-from .._compiler.cute.cute_flash import FLASH_WAIT_HINT_KEY
-from .._compiler.cute.cute_flash import ROW_MMA_FAMILY
-from .._compiler.cute.cute_flash import FlashAttentionConfig
-from .._compiler.cute.cute_flash import _flash_compound_exp2_packet_overrides
-from .._compiler.cute.cute_flash import _flash_e2e_offset_period
-from .._compiler.cute.cute_flash import _flash_e2e_schedule_default
-from .._compiler.cute.cute_flash import _flash_env_get
-from .._compiler.cute.cute_flash import _flash_masked_e2e_schedule_params
-from .._compiler.cute.cute_flash import _flash_normalize_e2e_offset
-from .._compiler.cute.cute_flash import _flash_normalize_e2e_params
-from .._compiler.cute.cute_flash import _flash_parse_e2e_schedule
-from .._compiler.cute.cute_flash import _flash_pipeline_family_flags
-from .._compiler.cute.cute_flash import _flash_resident_softmax_overrides
-from .._compiler.cute.cute_flash import flash_effective_config_values
-from .._compiler.cute.cute_flash import flash_env_fingerprint
-from .._compiler.cute.cute_flash import flash_exp2_packet_is_compound
-from .._compiler.cute.cute_flash import resolve_flash_config
-from .._compiler.cute.cute_mma_dag import AXIS_LEAD
-from .._compiler.cute.cute_mma_dag import AXIS_LOOP
-from .._compiler.cute.cute_mma_dag import AXIS_ROOT
-from .._compiler.cute.cute_mma_dag import MMA_DAG_DEFAULT_STAGES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_DEFAULT_WARPS
-from .._compiler.cute.cute_mma_dag import MMA_DAG_EXCHANGE_CHOICES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_EXCHANGE_KEY
-from .._compiler.cute.cute_mma_dag import MMA_DAG_KEY
-from .._compiler.cute.cute_mma_dag import MMA_DAG_KEYS
-from .._compiler.cute.cute_mma_dag import MMA_DAG_LOADS_CHOICES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_LOADS_KEY
-from .._compiler.cute.cute_mma_dag import MMA_DAG_MODES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_OFF
-from .._compiler.cute.cute_mma_dag import MMA_DAG_PASS_WARPS_CHOICES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
-from .._compiler.cute.cute_mma_dag import MMA_DAG_PASS_WARPS_OFF
-from .._compiler.cute.cute_mma_dag import MMA_DAG_PASS_WARPS_ON
-from .._compiler.cute.cute_mma_dag import MMA_DAG_STAGE_CHOICES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_STAGES_KEY
-from .._compiler.cute.cute_mma_dag import MMA_DAG_STORE_CHOICES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_STORE_KEY
-from .._compiler.cute.cute_mma_dag import MMA_DAG_TCGEN05
-from .._compiler.cute.cute_mma_dag import MMA_DAG_WARP
-from .._compiler.cute.cute_mma_dag import MMA_DAG_WARP_CHOICES
-from .._compiler.cute.cute_mma_dag import MMA_DAG_WARPS_KEY
-from .._compiler.cute.cute_mma_dag import CuteMmaDagFacts
-from .._compiler.cute.cute_mma_dag import mma_dag_pass_warps_reason
-from .._compiler.cute.cutedsl_compat import fixed_l2_evict_last_store_policy_supported
-from .._compiler.cute.direct_affine_plan import direct_affine_schedule_choices
-from .._compiler.cute.radix_selection_config import ALGORITHM_KEY as RADIX_ALGORITHM_KEY
-from .._compiler.cute.radix_selection_config import ALGORITHMS as RADIX_ALGORITHMS
-from .._compiler.cute.radix_selection_config import BOOLEAN_KEYS as RADIX_BOOLEAN_KEYS
-from .._compiler.cute.radix_selection_config import CONFIG_KEYS as RADIX_CONFIG_KEYS
-from .._compiler.cute.radix_selection_config import (
-    GEOMETRY_CHOICES as RADIX_GEOMETRY_CHOICES,
-)
-from .._compiler.cute.radix_selection_config import HISTOGRAM_KEY as RADIX_HISTOGRAM_KEY
-from .._compiler.cute.radix_selection_config import (
-    HISTOGRAM_MODES as RADIX_HISTOGRAM_MODES,
-)
-from .._compiler.cute.radix_selection_config import (
-    PIPELINE_CHOICES as RADIX_PIPELINE_CHOICES,
-)
-from .._compiler.cute.radix_selection_config import normalize_radix_selection
-from .._compiler.cute.split_k_cluster import validate_cluster_config
-from .._compiler.cute.split_k_cluster_config import (
-    FINALIZER_KEY as SPLIT_K_FINALIZER_KEY,
-)
-from .._compiler.cute.split_k_cluster_config import FINALIZER_WARPS
-from .._compiler.cute.split_k_cluster_config import SCHEDULE_KEY as SPLIT_K_SCHEDULE_KEY
-from .._compiler.cute.split_k_cluster_config import SCHEDULES as SPLIT_K_SCHEDULES
-from .._compiler.cute.split_k_cluster_config import normalize_cluster_finalizer
-from .._compiler.cute.split_k_cluster_config import normalize_cluster_schedule
-from .._compiler.cute.split_k_workspace_config import STAGES_KEY as SPLIT_K_STAGES_KEY
-from .._compiler.cute.split_k_workspace_config import WORKSPACE_CONFIG_KEYS
-from .._compiler.cute.split_k_workspace_config import (
-    WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY,
-)
-from .._compiler.cute.split_k_workspace_config import normalize_workspace_config
-from .._compiler.cute.tcgen05_config import CUTE_TCGEN05_DIAGNOSTIC_CONFIG_KEYS
-from .._compiler.cute.tcgen05_config import CUTE_TCGEN05_STRATEGY_CONFIG_KEYS
-from .._compiler.cute.tcgen05_config import CUTE_TCGEN05_TUNABLE_KEYS
-from .._compiler.cute.tcgen05_config import CuteTcgen05Config
-from .._compiler.cute.tcgen05_config import Tcgen05AbStagesThreeSearchConstraints
-from .._compiler.cute.tcgen05_config import Tcgen05ClusterM2SearchConstraints
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    CONFIG_KEYS as GROUPED_RNA_CONFIG_KEYS,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    CONVERTER_WARPS as GROUPED_RNA_WARPS,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    PREFIX_SCAN_KEY as GROUPED_PREFIX_SCAN_KEY,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    PREFIX_SCANS as GROUPED_PREFIX_SCANS,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    RESIDENT_CTAS_KEY as GROUPED_RNA_RESIDENT_CTAS_KEY,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    STAGES_KEY as GROUPED_RNA_STAGES_KEY,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import (
-    WARPS_KEY as GROUPED_RNA_WARPS_KEY,
-)
-from .._compiler.cute.tcgen05_flat_grouped_config import normalize_grouped_rna_config
-from .._compiler.cute.tcgen05_grouped_descriptors import DESCRIPTOR_KEY
-from .._compiler.cute.tcgen05_grouped_descriptors import DYNAMIC
-from .._compiler.cute.tcgen05_grouped_descriptors import WRAPPED
-from .._compiler.cute.tcgen05_tma_rn import AUTO as CUTE_MMA_F32_AUTO
-from .._compiler.cute.tcgen05_tma_rn import (
-    CONVERSION_KEY as CUTE_MMA_F32_CONVERSION_KEY,
-)
-from .._compiler.cute.tcgen05_tma_rn import TMA_RN as CUTE_MMA_F32_TMA_RN
-from .._compiler.cute.tcgen05_tma_rn import WARP_RAW as CUTE_MMA_F32_WARP_RAW
-from .._compiler.cute.thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
+from .._compiler.backend_registry import all_search_surfaces
+from .._compiler.backend_registry import registry_generation
+from .._compiler.cute.autotune.config_keys import CUTE_TOPK_CHOICES
+from .._compiler.cute.flash_facts import FlashEnv
+from .._compiler.cute.flash_facts import FlashSurfaceFacts
 from .._utils import indexing_uses_tensor_descriptor
+from .._utils import prev_power_of_2
+from .._utils import widest_halvable
 from ..exc import InvalidConfig
+from ..runtime.config import _copy_config_structure
+from ..runtime.structural_policy import SelectedConfig
+from ..runtime.structural_policy import StructuralConfig
+from ..runtime.triton.launcher import MAX_CLUSTER_SIZE
 from ..runtime.triton.launcher import get_num_xcd
 from .block_id_sequence import BlockIdSequence
 from .block_id_sequence import _BlockIdItem
 from .block_id_sequence import _PowerOfTwoBlockIdItem
 from .compiler_coverage import CompilerCoverageGroup
 from .compiler_coverage import coverage_policy
+from .config_fragment import BaseIntegerFragment
 from .config_fragment import BlockSizeFragment
 from .config_fragment import BooleanFragment
 from .config_fragment import ConfigSpecFragment
@@ -193,6 +60,7 @@ from .config_fragment import NumThreadsFragment
 from .config_fragment import NumWarpsFragment
 from .config_fragment import PermutationFragment
 from .config_fragment import PowerOfTwoFragment
+from .config_fragment import _fragment_domain_fields
 from .config_fragment import assert_integer_power_of_two
 import helion
 
@@ -200,22 +68,38 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from typing import SupportsIndex
 
     import sympy
 
-    from .._compiler.autotuner_heuristics.cute_fragment_common import (
+    from .._compiler.backend import Backend
+    from .._compiler.cute.autotune.heuristics.cute_fragment_common import (
         FragmentRootRequirement,
     )
-    from .._compiler.backend import Backend
+    from .._compiler.cute.cute_flash import FlashAttentionConfig
+    from .._compiler.cute.cute_flash_bwd_row_mma import FlashBwdRowFacts
+    from .._compiler.cute.cute_mma_dag import CuteMmaDagFacts
+    from .._compiler.cute.cute_register_subblocks import RegisterSubblockFacts
     from .._compiler.cute.loop_nesting import TileLoopPath
-    from .._compiler.cute.radix_selection import RadixSelectionGraph
+    from .._compiler.cute.selection.radix_selection import RadixSelectionGraph
     from .._compiler.cute.split_k_cluster import ClusterKFacts
-    from .._compiler.cute.tcgen05_constants import Tcgen05RowvecAuxFacts
+    from .._compiler.cute.tcgen05_config import CuteTcgen05Config
     from ..runtime.config import IndexingLiteral
     from ..runtime.config import PidTypeLiteral
     from .config_generation import ConfigGeneration
+    from .search_surface import BackendSearchSurface
 
 log = logging.getLogger(__name__)
+
+
+def _override_entries(
+    overrides: Mapping[str, object] | StructuralConfig | None,
+) -> Mapping[str, object] | None:
+    """``autotune_config_overrides`` as the options they name. A late policy
+    envelope, which a search rejects, still names them."""
+    if isinstance(overrides, StructuralConfig):
+        return overrides.config.config
+    return overrides
 
 
 def _live_log_restriction(feature: str, reason: str, verbose: bool) -> None:
@@ -270,40 +154,6 @@ def _record_restriction(
 
 
 _TARGET_DEVICE_CAPABILITY_UNSET = object()
-
-
-def _normalize_cute_flash_ws_inactive_values(config: dict[str, object]) -> None:
-    """Preserve recognized fixed-config aliases outside the WS search domain."""
-    masked_schedule = config.get(FLASH_MASKED_E2E_SCHEDULE_KEY)
-    if isinstance(masked_schedule, str) and (
-        masked_schedule in ("inherit", "xu", "16/4", "8/2")
-        or masked_schedule
-        in (
-            f"{freq}/{res}"
-            for freq, res in _FLASH_MANUAL_EXP2_PACKET_SCHEDULES.values()
-        )
-    ):
-        config[FLASH_MASKED_E2E_SCHEDULE_KEY] = "inherit"
-    packet = config.get(FLASH_EXP2_PACKET_KEY)
-    if isinstance(packet, str) and (
-        packet in _FLASH_EXP2_PACKET_PARAMS
-        or packet in _FLASH_MANUAL_EXP2_PACKET_PARAMS
-    ):
-        config[FLASH_EXP2_PACKET_KEY] = "1x1"
-    wait_hint = config.get(FLASH_WAIT_HINT_KEY)
-    if type(wait_hint) is int and wait_hint in (0, 10_000_000):
-        config[FLASH_WAIT_HINT_KEY] = 10_000_000
-
-
-def _copy_config_structure(value: object) -> object:
-    """Copy built-in config containers while preserving opaque leaf objects."""
-    if type(value) is dict:
-        return {key: _copy_config_structure(item) for key, item in value.items()}
-    if type(value) is list:
-        return [_copy_config_structure(item) for item in value]
-    if type(value) is tuple:
-        return tuple(_copy_config_structure(item) for item in value)
-    return value
 
 
 class TensorNumelConstraint(NamedTuple):
@@ -700,13 +550,33 @@ class ReductionDescriptor(NamedTuple):
     fixed_tile_size_hint: int | None = None
 
 
+class ReductionOperand(NamedTuple):
+    """One reduction node of an original graph: what it reads and what it leaves.
+
+    ``block_id`` and ``graph_id`` match a :class:`ReductionDescriptor`. Under a
+    candidate, ``input_tile``'s elements over ``output_tile``'s are the elements
+    each reduced segment covers, and ``output_tile``'s are the segments one
+    program reduces (``output_tile`` is ``None`` for a reduction to a scalar).
+    """
+
+    graph_id: int
+    block_id: int
+    input_tile: LiveTile
+    output_tile: LiveTile | None
+    # Position among its graph's recorded reductions, which
+    # ``ReductionKernelFact.load_vectors`` names to say what a load feeds.
+    index: int
+
+
 class ReductionKernelFact(NamedTuple):
     """The per-kernel reduction product: reduction descriptors, every tunable off-grid
-    non-reduction loop, parallel grid axes, the complete live-tile timeline, and axes whose
-    contiguous memory access makes them coalescing-sensitive.
+    non-reduction loop, parallel grid axes, the complete live-tile timeline, axes whose
+    contiguous memory access makes them coalescing-sensitive, and each reduction node's
+    input and output tiles.
 
-    Built by ``build_reduction_kernel_fact``. ``reductions`` may be empty (a kernel with only
-    GRID_TILE / DECLINED reductions, or none) — the seed then declines.
+    Built by ``build_reduction_kernel_fact``. ``reductions`` holds every occurrence, GRID_TILE
+    and DECLINED ones included, so it is empty only for a kernel without reductions; the
+    reduction seed declines when no member is sized (``SIZED_REDUCTION_CATEGORIES``).
     """
 
     reductions: tuple[ReductionDescriptor, ...]
@@ -714,6 +584,15 @@ class ReductionKernelFact(NamedTuple):
     grid_axis_block_ids: tuple[int, ...] = ()
     live_tile_steps: tuple[tuple[LiveTile, ...], ...] = ()
     coalescing_sensitive_block_ids: tuple[int, ...] = ()
+    reduction_operands: tuple[ReductionOperand, ...] = ()
+    # A value or a global memory access has no known per-program size under a
+    # candidate (``GraphAnalysis.has_unsized_value_or_access``).
+    has_unsized_value_or_access: bool = False
+    # Each load of the original graphs: its graph, its value tile, the elements
+    # one thread reads in one 16-byte access along its last dimension (1 when
+    # that cannot be shown), and the ``ReductionOperand.index`` of each
+    # reduction its value feeds.
+    load_vectors: tuple[tuple[int, LiveTile, int, frozenset[int]], ...] = ()
 
 
 class MatmulWithReductionEpilogueFact(NamedTuple):
@@ -740,14 +619,18 @@ class MatmulWithReductionEpilogueFact(NamedTuple):
 
 class MemoryOpFact(NamedTuple):
     """Metadata linking one ``Config.indexing`` slot to its graph memory op, one entry per
-    load/store in graph-traversal order (so ``memory_op_facts[i]`` describes ``config.indexing[i]``).
+    lowering of a load/store in the order code generation lowers them (a ``while`` condition's
+    load gets two on a backend that slots each lowering): ``indexing_index`` is the slot for the
+    configs that roll no reduction (a load of a ``tile.index`` value or of a stack tensor, which
+    takes none, has one after the others), and ``DeviceIR.config_memory_op_facts`` gives the
+    facts of any config.
     Lets heuristics reason about *which* load/store a slot is, not a bare positional index.
 
     The reduction-fact builders consume the enrichment fields below (all reduction-AGNOSTIC — no
     notion of which axis is "the" reduction; the builders index them by the reduction's ``block_id``).
     """
 
-    indexing_index: int  # slot in Config.indexing (== position in this list)
+    indexing_index: int  # slot in Config.indexing of a config that rolls no reduction
     kind: str  # "load" | "store"
     eviction_index: int | None  # slot in Config.load_eviction_policies, else None
     tensor_name: str | None  # host buffer name being accessed, e.g. "x", "weight"
@@ -764,6 +647,11 @@ class MemoryOpFact(NamedTuple):
     # store's full subscript-axis tuple (store[tile_m, tile_n] -> (id_m, id_n)); the forward
     # walk cuts at both reductions and stores. Empty == value never bypasses a reduction.
     stores_fed: tuple[tuple[int | None, ...], ...] = ()
+    # The per-dim tuples below have one entry for each subscript that indexes a dim of the
+    # accessed tensor, in the tensor's dim order, but for the bare integers (``x[3, tile]`` has
+    # one entry, for dim 1). A ``None`` in the subscript adds a dim to the op's value and indexes
+    # none of the tensor: it has no entry, and the subscripts behind it keep their dims
+    # (``bias[None, tile]`` has one entry, ``tile`` on dim 0; ``new_axes`` counts the ``None``s).
     # block-id per non-bare-int subscript, from the accessed tensor's SHAPE dims (``None`` where
     # unresolvable). Shape-resolved fallback for the gates below (the plain-slice case,
     # e.g. ``out[tile_m, :]``).
@@ -804,6 +692,46 @@ class MemoryOpFact(NamedTuple):
     # check (a full-rank ``[M,1]`` broadcast passes ndim) or a shape-only product (a stride-0 expand
     # passes shape).
     accessed_numel: int = 0
+    # For an op indexed through an INDEX TENSOR that no tile axis resolves (a gather or
+    # scatter: the ``ids[tile]`` in ``table[ids[tile], tile_d]``): the elements it addresses
+    # for one element of the tunable tiles, i.e. the numel of the region ``tensor[index]`` with
+    # every tunable block size (``ConfigSpec.block_sizes``) set to one and every other block
+    # at its loop's extent. 1 for an embedding lookup, the row width for
+    # ``table[ids[tile], :]``, k for k ids per token. Such an op is addressed once per index
+    # element, however long the gathered axis is, so its footprint is this, not
+    # ``subscript_extents`` or ``accessed_numel``. A scalar subscript selects one element, a
+    # grid index included (``subscript_extents`` charges other ops a grid index's whole axis).
+    # ``None`` for any other op, and for a region without such a numel: one that is not linear
+    # in a tunable block size (a size of ``tile // 2``, or two index tensors over one tile), or
+    # one that depends on a registered tunable.
+    gather_numel: int | None = None
+    # For an op with a subscript computed from a load (``ids[tile]`` or anything derived from
+    # it), whose address therefore waits on that load: whether it takes rows of what the
+    # loaded index picks, i.e. its other subscripts span more than one element and no loaded
+    # index addresses a stride-1 dim of the tensor. True for ``table[ids[tile], tile_d]``
+    # however the rest of the row is written (a tile, a slice, ``hl.arange``), False for
+    # ``x[tile_m, cols[tile_n]]``, which scatters the elements themselves, and for one
+    # element per index element (``scales[ids[tile]]``, ``t[ids[tile], 3]``). None for an op
+    # without such a subscript (``hl.arange`` alone is computed, not loaded, and so is
+    # ``tile.index``, subscripted or not). Independent of ``gather_numel``.
+    row_gather: bool | None = None
+    # For such an op: the blocks its loaded indices run along, one entry per dim of such an
+    # index that is not of size one, None for a dim without a block. ``(block of tile,)`` for
+    # the ``ids[tile]`` of an embedding lookup: one fetch per element of the tile.
+    loaded_index_block_ids: tuple[int | None, ...] = ()
+    # The ``None``s in the op's subscript: dims of the op's value that are no dim of the accessed
+    # tensor (``out[None, tile_m, tile_n]`` -> 1). The per-dim tuples have no entry for them.
+    new_axes: int = 0
+    # Per entry of the per-dim tuples: whether the subscript is a scalar index, which selects one
+    # element and adds no dim to the op's value: a 0-d index tensor, or a SymInt other than a
+    # tile's own size (``tile.begin``, ``tile.id``, a grid index, a kernel argument).
+    # ``subscript_block_ids`` names the block such a scalar comes from, as it does for the block's
+    # tile: a reader that needs the tile itself on a dim (its lanes) checks this. The transposed
+    # and batched layout readers (``transposed_stores._tile_dims``, ``_batched_blocks``) do; the
+    # other readers of the lanes of a dim read the block as before: the seed heuristics, and
+    # two rules of config normalization (``packet_store_policy.store_policy_reaches_a_packet``,
+    # ``search_surface.loads_take_packets`` through ``_reads_along``).
+    subscript_is_scalar: tuple[bool, ...] = ()
 
 
 class AccumulatorFact(NamedTuple):
@@ -814,6 +742,139 @@ class AccumulatorFact(NamedTuple):
 
     dim_block_ids: tuple[int | None, ...]
     itemsize: int
+
+
+# A dsmem transport's limits (``cross_loop_dsmem``): the cluster shared memory
+# every CTA declares opens with a header (the flag, 8 bytes, then one barrier
+# an entry), and every entry's slab together takes at most ``MAX_CLUSTER_SLAB``
+# bytes after it, leaving the rest of what a CTA may take (227 KB on sm_100) to
+# the kernel's dynamic shared memory (past 48 KB a static array needs a ptxas
+# of CUDA 13, which Triton uses for sm_100 and up); clusters of at most
+# ``MAX_CLUSTER_SIZE`` (the launcher's portable limit), one size for every
+# entry but local ones (one CTA's: size 1) and replicated ones (the launch's).
+CLUSTER_SMEM_HEADER = 128
+MAX_DSMEM_ENTRIES = (CLUSTER_SMEM_HEADER - 8) // 8
+
+
+def cluster_barrier_offset(entry: int) -> int:
+    """The byte offset of the ``entry``-th entry's barrier in the header,
+    after the launch flag's 8 bytes (``cluster_entry`` arms them)."""
+    return 8 + 8 * entry
+
+
+MAX_CLUSTER_SLAB = 96 * 1024
+
+
+class DsmemLayout:
+    """A CTA's cluster shared memory for the ``cross_loop_dsmem`` entries
+    taken so far, in candidate order: the header, then each entry's slab,
+    16-byte aligned.  Normalize and codegen pack entries with it alike."""
+
+    def __init__(self) -> None:
+        self.size: int | None = None
+        self.entries = 0
+        self.offset = CLUSTER_SMEM_HEADER
+
+    def refusal(self, cluster: int, nbytes: int) -> str | None:
+        """The limit one more entry (``nbytes`` of slab in clusters of
+        ``cluster``) breaks, or None."""
+        end = self._buffer() + nbytes - CLUSTER_SMEM_HEADER
+        if not 1 <= cluster <= MAX_CLUSTER_SIZE:
+            return f"clusters of {cluster} (1 to {MAX_CLUSTER_SIZE})"
+        if self.entries >= MAX_DSMEM_ENTRIES:
+            return f"more than {MAX_DSMEM_ENTRIES} entries"
+        if cluster > 1 and cluster != (self.size or cluster):
+            return f"clusters of {cluster}, unlike an earlier entry's"
+        if end > MAX_CLUSTER_SLAB:
+            return f"slabs of {end} bytes (at most {MAX_CLUSTER_SLAB})"
+        return None
+
+    def take(self, cluster: int, nbytes: int) -> tuple[int, int]:
+        """Take one more entry: the offsets of its slab and its barrier."""
+        buffer, barrier = self._buffer(), cluster_barrier_offset(self.entries)
+        self.size, self.entries, self.offset = (
+            cluster if cluster > 1 else self.size,
+            self.entries + 1,
+            buffer + nbytes,
+        )
+        return buffer, barrier
+
+    def _buffer(self) -> int:
+        return (self.offset + 15) // 16 * 16
+
+
+def dsmem_replicated(size: int, tasks: Sequence[int | None]) -> bool:
+    """Whether a load of the whole allocation has a replicated slab
+    (``cross_loop_dsmem``; clusters of 1 in ``DsmemLayout``), its consumer
+    root's axes running ``tasks`` each (None: unknown): more than one axis of
+    several tasks, or one of other than ``size`` (else a per-rank consumer's
+    split axis, or one consumer task a key)."""
+    several = [count for count in tasks if count != 1]
+    return len(several) > 1 or (len(several) == 1 and several[0] != size)
+
+
+class DsmemSlabFacts(NamedTuple):
+    """A dsmem candidate's slab under a config (``cross_loop_dsmem``): the
+    factors of its elements (the ranges its load reads), of each store's tile
+    (the ranges it writes; a producer task's tile is their sum) and, for a
+    load of the whole allocation, its consumer root's axes (an extent and a
+    block size each), each factor an integer, a tunable expression
+    (``ConfigValueExpression``) or ``("block", i)``, the config's
+    ``block_sizes[i]``.  Its 32-bit elements make ``4 * numel`` bytes, in
+    clusters of ``numel // tile``, or of 1 when the axes' task counts make the
+    slab replicated (``dsmem_replicated``).  ``refusal`` is the rule a
+    candidate breaks under every config, which is never carried."""
+
+    numel: tuple[object, ...]
+    tiles: tuple[tuple[object, ...], ...]
+    axes: tuple[tuple[object, object], ...] | None = None
+    refusal: str | None = None
+    # The candidate's load, which a refusal names.
+    name: str | None = None
+
+    def evaluate(self, config: dict[str, object]) -> tuple[int, int] | None:
+        """``(cluster size, slab bytes)`` under ``config``, or None when a
+        factor has no integer value there."""
+        block_sizes = config.get("block_sizes")
+
+        def product(factors: tuple[object, ...]) -> int | None:
+            total = 1
+            for factor in factors:
+                if isinstance(factor, tuple):
+                    index = factor[1]
+                    value = (
+                        block_sizes[index]
+                        if isinstance(block_sizes, list) and index < len(block_sizes)
+                        else None
+                    )
+                elif isinstance(factor, int):
+                    value = factor
+                else:
+                    try:
+                        value = factor.evaluate(config)  # pyrefly: ignore [missing-attribute]
+                    except (KeyError, TypeError):
+                        return None
+                if not isinstance(value, int) or value < 1:
+                    return None
+                total *= value
+            return total
+
+        def tasks(extent: object, block: object) -> int | None:
+            count, size = product((extent,)), product((block,))
+            return None if count is None or size is None else -(-count // size)
+
+        numel, tiles = product(self.numel), [product(tile) for tile in self.tiles]
+        if numel is None or None in tiles:
+            return None
+        tile = sum(t for t in tiles if t is not None)
+        if numel % tile:
+            return None
+        size = numel // tile
+        if self.axes is not None and dsmem_replicated(
+            size, list(itertools.starmap(tasks, self.axes))
+        ):
+            size = 1
+        return size, 4 * numel
 
 
 class PointwiseElementwiseFact(NamedTuple):
@@ -829,7 +890,11 @@ class PointwiseElementwiseFact(NamedTuple):
       = ``sum(accessed_numel // total_numel)`` over those ops (flat kernel: 1 per op; rope:
       heads*head_dim). A BROADCAST operand (``bias[N]``, ``[M,1]``, stride-0) has
       ``accessed_numel < total_numel`` → amortized → excluded; an OVERSIZED operand still touches the
-      full problem → counted (hence ``>=``).
+      full problem → counted (hence ``>=``). A GATHERED op (one indexed through an index tensor,
+      ``table[ids[tile], tile_d]``; see ``MemoryOpFact.gather_numel``) is the exception
+      to the tensor-size ratio: it reads one row per index element however many rows the table
+      has, so it adds ``MemoryOpFact.gather_numel`` (1 for an embedding lookup; the row width
+      for ``table[ids[tile], :]``), not ``vocab / tokens``.
     - ``storage_itemsize`` / ``compute_itemsize``: the STORAGE (HBM) and widest COMPUTE (fp32) byte
       widths that scale slab_numel into the two budgets — ``slab_numel * storage`` = bandwidth traffic,
       ``slab_numel * compute`` = register cap (compute reads the promoted dtype; a memory op knows only
@@ -851,7 +916,17 @@ class PointwiseElementwiseFact(NamedTuple):
     - ``max_op_slab_numel``: the LARGEST single op's untiled fan-out, vs ``slab_numel``'s SUM
       of the same quantity. Bytes ADD across ops (so the sum sizes the byte/register budgets)
       but LANES do not (separate vector instructions over the same threads), so the max is what
-      bounds a num_warps starvation cap.
+      bounds a num_warps starvation cap: the product of the op's extents at untiled positions,
+      or for a gathered op its ``gather_numel``.
+    - ``row_gather``: the kernel has a LOAD behind a loaded index that takes rows
+      (``MemoryOpFact.row_gather``), as an embedding lookup does, and every element gather
+      beside it fetches along blocks the rows are picked along
+      (``MemoryOpFact.loaded_index_block_ids``): one scale per row does not make the kernel an
+      element gather, one weight per column does. The address of a row load waits on another
+      load, and all warps of the program wait with it, so the warps a tile's lanes ask for
+      beyond the default buy nothing; a grid too small to fill the device keeps its residency
+      warps (see ``TritonPointwiseSeedHeuristic._warps_for_sm100``). Unlike the slab fields it
+      also counts a table with fewer elements than the output.
     """
 
     total_numel: int
@@ -862,16 +937,18 @@ class PointwiseElementwiseFact(NamedTuple):
     sfu_ops: int = 0
     gather_stride: int = 1
     max_op_slab_numel: int = 1
+    row_gather: bool = False
 
 
 def shrink_block_sizes_for_numel_constraints(
     constraints: list[TensorNumelConstraint],
     block_sizes: list[int],
-    min_sizes: list[int],
+    min_sizes: Sequence[int | None],
 ) -> None:
     """Shrink *block_sizes* in-place so every *constraint* is satisfied.
 
-    Halves the largest involved block size first for balanced tiles.
+    Halves the largest involved block size first for balanced tiles, never
+    below its entry of *min_sizes* (``None``: a size that never shrinks).
     Fixed-point loop handles cross-constraint interactions.
     """
     prev = list(block_sizes)
@@ -880,13 +957,9 @@ def shrink_block_sizes_for_numel_constraints(
             while not constraint.check_fn(
                 *(block_sizes[i] for i in constraint.block_indices)
             ):
-                best_idx: int | None = None
-                best_val = -1
-                for i in constraint.block_indices:
-                    can_halve = block_sizes[i] // 2 >= min_sizes[i]
-                    if can_halve and block_sizes[i] > best_val:
-                        best_val = block_sizes[i]
-                        best_idx = i
+                best_idx = widest_halvable(
+                    (i, block_sizes[i], min_sizes[i]) for i in constraint.block_indices
+                )
                 if best_idx is None:
                     log.warning(
                         "tensor numel constraint unsatisfiable at minimum "
@@ -900,50 +973,25 @@ def shrink_block_sizes_for_numel_constraints(
         prev = list(block_sizes)
 
 
+def fit_thread_count(threads: int, block_size: int) -> int:
+    """The largest power of two at most ``threads`` that divides
+    ``block_size`` (at least 1): a ``num_threads`` entry fitted to its block.
+    ``NumThreadsSpec`` takes any whole number of warps, and halving one that
+    is not a power of two (96) never divides a power-of-two block."""
+    threads = prev_power_of_2(threads, block_size)
+    while threads > 1 and block_size % threads != 0:
+        threads //= 2
+    return threads
+
+
 DEFAULT_NUM_WARPS = 4
 DEFAULT_NUM_STAGES = 1
+# CUDA Tile takes ``num_warps`` as its ``num_worker_warps_per_cta`` hint,
+# a power of two from 1 to 32.
+TILEIR_MAX_NUM_WARPS = 32
+# setmaxnreg's per-thread register range (``worker_registers``).
+MIN_REGISTERS, MAX_REGISTERS = 24, 256
 VALID_CROSS_LOOP_PIPELINES = ("barrier", "static", "dynamic")
-CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY = "cute_chunk_recurrence_dv_partitions"
-CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY = "cute_chunk_recurrence_register_cap"
-VALID_CUTE_CHUNK_RECURRENCE_REGISTER_CAPS = (None, 72, 76, 80)
-CUTE_GDN_RECURRENCE_STAGES_KEY = "cute_gdn_recurrence_stages"
-CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY = "cute_gdn_recurrence_epilogue_warps"
-CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY = "cute_gdn_recurrence_token_groups"
-CUTE_GDN_RECURRENCE_MMA_M_KEY = "cute_gdn_recurrence_mma_m"
-CUTE_CHUNK_PREPARE_SCHEDULE_KEY = "cute_chunk_prepare_schedule"
-VALID_CUTE_CHUNK_PREPARE_SCHEDULES = (
-    "split_alias_cpc1",
-    "split_alias_cpc2",
-    "split_alias_cpc3",
-    "split_alias_cpc4",
-    "split_alias_cpc5",
-)
-CUTE_AFFINE_SCAN_SCHEDULE_KEY = "cute_affine_scan_schedule"
-CUTE_TOPK_CHOICES: dict[str, tuple[int | str, ...]] = {
-    "cute_topk_lanes_per_row": (16, 1, 2, 4, 8, 32),
-    "cute_topk_rows_per_block": (8, 1, 2, 4, 16, 32, 64, 128),
-    "cute_topk_vector_width": (8, 1, 2, 4),
-    "cute_topk_output_vector_width": (1, 2, 4, 8),
-    "cute_topk_value_mode": ("gather", "decode"),
-    "cute_topk_key_dtype": ("int32", "float32", "float32_bits", "float32_native"),
-    "cute_topk_rank_mode": ("signed", "ordinal"),
-    "cute_topk_selection_layout": ("replicated", "distributed"),
-    "cute_topk_sort_network": ("batcher", "compact", "compact_pruned"),
-    "cute_topk_key_encoder": ("dsl", "asm", "paired"),
-    "cute_topk_defer_value_gathers": (False, True),
-    "cute_topk_merge_schedule": ("sequential", "balanced"),
-}
-CUTE_TOPK_CONFIG_KEYS: frozenset[str] = frozenset(CUTE_TOPK_CHOICES)
-
-
-def _cute_chunk_recurrence_config_is_safe(
-    dv_partitions: object, register_cap: object
-) -> bool:
-    """Reject register caps on the TMEM schedule's dynamic register protocol."""
-
-    return dv_partitions != 2 or register_cap is None
-
-
 # Upper bound (power of two) that a matmul tile dimension's block size may reach
 # even when the dimension itself is smaller. Applied only to dimensions that
 # feed an hl.dot (see enforce_dot_requirements), so the autotuner can mask-
@@ -954,6 +1002,10 @@ def _cute_chunk_recurrence_config_is_safe(
 # for elementwise/reduction kernels a larger-than-dimension tile is pure waste.
 SMALL_DIM_BLOCK_SIZE_OVERSHOOT = 64
 
+# Programs per compute unit in the budget ``raise_grid_block_minimums`` gives
+# each root grid: programs beyond it only queue behind the first waves.
+GRID_PROGRAMS_PER_COMPUTE_UNIT = 64
+
 # Base backend tunable keys (public)
 _BASE_BACKEND_TUNABLE_KEYS: frozenset[str] = frozenset(
     {
@@ -962,51 +1014,12 @@ _BASE_BACKEND_TUNABLE_KEYS: frozenset[str] = frozenset(
         "num_ctas",
         "occupancy",
         "pallas_worklist_grouping",
+        "pallas_worklist_bucket_rows",
         "pallas_loop_type",
         "pallas_emit_pipeline_group_size",
         "pallas_use_low_level_scheduler",
         "pallas_fold_dot_lhs_cast",
         "pallas_pre_broadcast",
-        *CUTE_TCGEN05_TUNABLE_KEYS,
-    }
-)
-_BACKEND_DIAGNOSTIC_CONFIG_KEYS = CUTE_TCGEN05_DIAGNOSTIC_CONFIG_KEYS
-
-
-# A proved complete MXFP8 root is replaced by one native scaled contraction.
-# These coordinates describe the displaced SIMT/collective lowering and cannot
-# change that contraction. Keep the native geometry and every user tunable.
-_CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
-    {
-        "block_sizes",
-        "num_threads",
-        "loop_orders",
-        "l2_groupings",
-        "flatten_loops",
-        "indexing",
-        "load_eviction_policies",
-        "load_cache_modifiers",
-        "store_cache_modifiers",
-        "cute_vector_widths",
-        "cute_lane_layouts",
-        "cute_reduction_reloads",
-        "cute_collective_mma",
-        "cute_collective_static_layouts",
-        "cute_collective_compute",
-        "cute_collective_native_seeded",
-        "cute_collective_tmem_seed",
-        "cute_collective_tmem_a",
-        "cute_collective_stages",
-        "cute_collective_copy",
-        "cute_collective_recipe",
-        "cute_collective_operand_packets",
-        "cute_collective_epilogue",
-        "cute_gathered_mma_n",
-        "cute_gathered_mma_stages",
-        "cute_register_chain",
-        "cute_pdl",
-        "cute_min_blocks_per_mp",
-        "epilogue_subtile",
     }
 )
 
@@ -1021,133 +1034,47 @@ def _get_backend_tunable_keys() -> frozenset[str]:
         return _BASE_BACKEND_TUNABLE_KEYS
 
 
+# cross_loop_inband_protocol's choices: "tagged" in-band words carry the launch
+# epoch; "lamport" words carry none, each lane xor'd with a NaN key, in three
+# launch slots that readers re-arm.
+INBAND_PROTOCOLS: tuple[str, ...] = ("tagged", "lamport")
+
 BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
-_BACKEND_STRATEGY_CONFIG_KEYS = CUTE_TCGEN05_STRATEGY_CONFIG_KEYS
-# All config keys whose support depends on the backend.  The base Backend
-# class rejects these by default; each backend subclass opts in selectively.
-BACKEND_SPECIFIC_KEYS: frozenset[str] = (
-    BACKEND_TUNABLE_KEYS
-    | _BACKEND_DIAGNOSTIC_CONFIG_KEYS
-    | _BACKEND_STRATEGY_CONFIG_KEYS
-    | BLOCK_SCALED_CONFIG_KEYS
-    | {SPLIT_K_SCHEDULE_KEY, SPLIT_K_FINALIZER_KEY}
-    | WORKSPACE_CONFIG_KEYS
-    | GROUPED_RNA_CONFIG_KEYS
-    | frozenset(FLASH_CONFIG_KEYS)
-    | {
+# Generic keys whose support is gated per backend (``supports_config_key``)
+# rather than declared by one backend's surface: the Triton host descriptor and
+# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, transposed
+# dot operand loads, dot-store flattening and reduction splits, the cross-loop
+# pipeline and Gluon ring knobs, and the prefetch forms.
+_BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
+    {
         "cross_loop_pipeline",
-        "cute_flash_gate_warpgroups",
-        "cute_flash_bwd_persistent",
-        "cute_flash_bwd_two_cta",
-        "cute_flash_bwd_exp2_f32",
-        CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY,
-        CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY,
-        CUTE_GDN_RECURRENCE_STAGES_KEY,
-        CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY,
-        CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY,
-        CUTE_GDN_RECURRENCE_MMA_M_KEY,
-        *MMA_DAG_KEYS,
-        CUTE_CHUNK_PREPARE_SCHEDULE_KEY,
-        CUTE_AFFINE_SCAN_SCHEDULE_KEY,
-        *CUTE_TOPK_CONFIG_KEYS,
-        *RADIX_CONFIG_KEYS,
-        "num_threads",
-        "cute_vector_widths",
-        "cute_lane_layouts",
-        "cute_reduction_reloads",
-        "cute_reduction_schedule",
-        "cute_reduction_pipeline_depth",
-        "cute_reduction_local_tree",
-        "cute_reduction_row_schedule",
-        "cute_reduction_pack_output",
-        "cute_reduction_sequence",
-        "cute_host_paired_sum",
-        "cute_reduction_group_rows",
-        "cute_materialized_schedule",
-        "cute_materialized_operand_schedule",
-        "cute_fragment_scan",
-        "cute_fragment_reduction",
-        "cute_fragment_threads",
-        "cute_fragment_register_loads",
-        "cute_fragment_producer_cache",
-        "cute_fragment_warp_scan",
-        "cute_fragment_topk_network",
-        "cute_fragment_atomic_aggregation",
-        "cute_fragment_integer_atomic_epochs",
-        "cute_topk_coarse_keys",
-        "cute_topk_key_recovery",
-        "cute_fragment_local_atomic_registers",
-        "cute_fragment_register_snapshots",
-        "cute_fragment_register_producers",
-        "cute_fragment_scan_exports",
-        "cute_fragment_warp_producer_regions",
-        "cute_fragment_bounded_gather",
-        "cute_fragment_published_scalars",
-        "cute_fragment_skip_zero_atomics",
-        "cute_fragment_atomic_consumer_fusion",
-        "cute_fragment_pure_producer_regions",
-        "cute_integer_loop_reduction",
-        "cute_fragment_packet_loads",
-        "cute_fragment_warp_results",
-        "cute_fragment_private_scalar_loops",
-        "cute_pointwise_pid_type",
-        "cute_async_load_stages",
-        "cute_async_load_lookahead",
-        "cute_async_load_group_rows",
-        "cute_async_load_cache",
-        "cute_async_store_policy",
-        "cute_bf16x2_recurrence",
-        "cute_register_chain",
-        "cute_signed_bitfield_bf16",
-        "cute_collective_mma",
-        "cute_collective_static_layouts",
-        "cute_collective_copy",
-        "cute_collective_recipe",
-        "cute_collective_operand_packets",
-        "cute_collective_epilogue",
-        "cute_collective_stages",
-        "cute_collective_compute",
-        "cute_collective_native_seeded",
-        "cute_collective_tmem_seed",
-        "cute_collective_tmem_a",
-        "cute_gathered_mma_n",
-        "cute_gathered_mma_stages",
-        "cute_proven_bounds",
-        "cute_rng_packet",
-        "cute_independent_reduction",
-        "cute_cluster_warp_online",
-        "cute_register_row",
-        "cute_register_row_tensor_copy",
-        "cute_scalar_epilogue",
-        "cute_scalar_epilogue_keep_inputs",
-        "cute_scalar_epilogue_owner_fold",
-        "cute_warp_fp32_redux",
-        "cute_replicated_reduction",
-        "cute_vector_packet_unroll",
-        "cute_vloop_sink",
-        "cute_lane_unroll",
-        "cute_pdl",
-        "cute_warp_aggregated_atomics",
-        "cute_packet_prefetch",
-        "cute_cluster_n",
-        "cute_min_blocks_per_mp",
+        "cross_loop_tmem_prefetch",
+        "cross_loop_dsmem",
+        "cross_loop_inband_protocol",
+        "worker_registers",
+        "cross_loop_claim_groups",
         "load_cache_modifiers",
         "store_cache_modifiers",
         "host_tensor_descriptors",
+        "prefetch_indexing",
         "pallas_loop_type",
         "pallas_emit_pipeline_group_size",
         "pallas_use_low_level_scheduler",
         "pallas_fold_dot_lhs_cast",
         "pallas_load_buffer_count",
+        "pallas_worklist_buffer_count",
         "pallas_indirect_access_mode",
         "pallas_pre_broadcast",
+        "transposed_dot_loads",
         "xcd_remap",
+        "flatten_dot_stores",
+        "reduction_splits",
     }
 )
-VALID_KEYS: frozenset[str] = frozenset(
-    [
+# The generic keys every backend's ``ConfigSpec`` understands.
+GENERIC_KEYS: frozenset[str] = frozenset(
+    {
         "block_sizes",
-        "num_threads",
         "loop_orders",
         "l2_groupings",
         "reduction_loops",
@@ -1158,18 +1085,6 @@ VALID_KEYS: frozenset[str] = frozenset(
         "range_multi_buffers",
         "range_flattens",
         "static_ranges",
-        "cross_loop_pipeline",
-        CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY,
-        CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY,
-        CUTE_GDN_RECURRENCE_STAGES_KEY,
-        CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY,
-        CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY,
-        CUTE_GDN_RECURRENCE_MMA_M_KEY,
-        *MMA_DAG_KEYS,
-        CUTE_CHUNK_PREPARE_SCHEDULE_KEY,
-        CUTE_AFFINE_SCAN_SCHEDULE_KEY,
-        *CUTE_TOPK_CONFIG_KEYS,
-        *RADIX_CONFIG_KEYS,
         "num_warps",
         "num_stages",
         "pid_type",
@@ -1179,118 +1094,16 @@ VALID_KEYS: frozenset[str] = frozenset(
         "indexing",
         "atomic_indexing",
         "load_eviction_policies",
-        "load_cache_modifiers",
-        "store_cache_modifiers",
-        "host_tensor_descriptors",
-        "pallas_loop_type",
-        "pallas_emit_pipeline_group_size",
-        "pallas_use_low_level_scheduler",
-        "pallas_fold_dot_lhs_cast",
-        "pallas_load_buffer_count",
-        "pallas_indirect_access_mode",
-        "pallas_pre_broadcast",
         "pallas_internal_scratch",
-        "cute_vector_widths",
-        "cute_lane_layouts",
-        "cute_reduction_reloads",
-        "cute_reduction_schedule",
-        "cute_reduction_pipeline_depth",
-        "cute_reduction_local_tree",
-        "cute_reduction_row_schedule",
-        "cute_reduction_pack_output",
-        "cute_reduction_sequence",
-        "cute_host_paired_sum",
-        "cute_reduction_group_rows",
-        "cute_materialized_schedule",
-        "cute_materialized_operand_schedule",
-        "cute_fragment_scan",
-        "cute_fragment_reduction",
-        "cute_fragment_threads",
-        "cute_fragment_register_loads",
-        "cute_fragment_producer_cache",
-        "cute_fragment_warp_scan",
-        "cute_fragment_topk_network",
-        "cute_fragment_atomic_aggregation",
-        "cute_fragment_integer_atomic_epochs",
-        "cute_topk_coarse_keys",
-        "cute_topk_key_recovery",
-        "cute_fragment_local_atomic_registers",
-        "cute_fragment_register_snapshots",
-        "cute_fragment_register_producers",
-        "cute_fragment_scan_exports",
-        "cute_fragment_warp_producer_regions",
-        "cute_fragment_bounded_gather",
-        "cute_fragment_published_scalars",
-        "cute_fragment_skip_zero_atomics",
-        "cute_fragment_atomic_consumer_fusion",
-        "cute_fragment_pure_producer_regions",
-        "cute_integer_loop_reduction",
-        "cute_fragment_packet_loads",
-        "cute_fragment_warp_results",
-        "cute_fragment_private_scalar_loops",
-        "cute_pointwise_pid_type",
-        "cute_async_load_stages",
-        "cute_async_load_lookahead",
-        "cute_async_load_group_rows",
-        "cute_async_load_cache",
-        "cute_async_store_policy",
-        "cute_bf16x2_recurrence",
-        "cute_register_chain",
-        "cute_signed_bitfield_bf16",
-        "cute_collective_mma",
-        "cute_collective_static_layouts",
-        "cute_collective_copy",
-        "cute_collective_recipe",
-        "cute_collective_operand_packets",
-        "cute_collective_epilogue",
-        "cute_collective_stages",
-        "cute_collective_compute",
-        "cute_collective_native_seeded",
-        "cute_collective_tmem_seed",
-        "cute_collective_tmem_a",
-        "cute_gathered_mma_n",
-        "cute_gathered_mma_stages",
-        "cute_proven_bounds",
-        "cute_rng_packet",
-        "cute_independent_reduction",
-        "cute_cluster_warp_online",
-        "cute_register_row",
-        "cute_register_row_tensor_copy",
-        "cute_scalar_epilogue",
-        "cute_scalar_epilogue_keep_inputs",
-        "cute_scalar_epilogue_owner_fold",
-        "cute_warp_fp32_redux",
-        "cute_replicated_reduction",
-        "cute_vector_packet_unroll",
-        "cute_vloop_sink",
-        "cute_lane_unroll",
-        "cute_pdl",
-        "cute_warp_aggregated_atomics",
-        "cute_packet_prefetch",
-        "cute_cluster_n",
-        "cute_min_blocks_per_mp",
-        *BACKEND_TUNABLE_KEYS,
         "advanced_controls_file",
         "epilogue_subtile",
-        "xcd_remap",
-        *_BACKEND_DIAGNOSTIC_CONFIG_KEYS,
-        *_BACKEND_STRATEGY_CONFIG_KEYS,
-        *FLASH_CONFIG_KEYS,
-        "cute_flash_bwd_persistent",
-        "cute_flash_bwd_two_cta",
-        "cute_flash_bwd_exp2_f32",
-        "cute_flash_gate_warpgroups",
-        *BLOCK_SCALED_CONFIG_KEYS,
-        SPLIT_K_SCHEDULE_KEY,
-        SPLIT_K_FINALIZER_KEY,
-        *WORKSPACE_CONFIG_KEYS,
-        *GROUPED_RNA_CONFIG_KEYS,
-    ]
+    }
 )
 # Loop types the autotuner searches by default for every Pallas inner loop.
 AUTOTUNED_PALLAS_LOOP_TYPES = ("emit_pipeline", "unroll", "fori_loop")
 VALID_PALLAS_LOOP_TYPES = AUTOTUNED_PALLAS_LOOP_TYPES
 VALID_PALLAS_WORKLIST_GROUPINGS = (0, 1, 2)
+AUTOTUNED_PALLAS_WORKLIST_BUCKET_ROWS = (0, 16, 32, 64)
 VALID_PID_TYPES = (
     "flat",
     "xyz",
@@ -1300,6 +1113,27 @@ VALID_PID_TYPES = (
 MIN_NUM_SM_MULTIPLIER = 1
 MAX_NUM_SM_MULTIPLIER = 128
 DEFAULT_NUM_SM_MULTIPLIER = 1
+
+
+def ring_depth(config: Mapping[str, object], backend_name: str) -> int:
+    """Slots of the gluon backend's shared-memory ring (``gluon_ring``):
+    ``num_stages`` when at least 2 on programs of whole warpgroups (Triton
+    warp-specializes only those) with tensor-descriptor loads (the ring's only
+    kind), else 0 (no ring: loads are plain loads, dot operands staged from
+    registers)."""
+    stages = cast("int", config.get("num_stages", DEFAULT_NUM_STAGES))
+    indexing = config.get("indexing", "pointer")
+    if (
+        backend_name != "gluon"
+        or stages < 2
+        or cast("int", config.get("num_warps", DEFAULT_NUM_WARPS)) % 4
+        or "tensor_descriptor"
+        not in ([indexing] if isinstance(indexing, str) else cast("list", indexing))
+    ):
+        return 0
+    return stages
+
+
 EPILOGUE_SUBTILE_EXTENDED_CHOICES = (None, 2, 4)
 EPILOGUE_SUBTILE_DEFAULT_CHOICES = (None, 2)
 EPILOGUE_SUBTILE_MIN_K_HINT = 1024
@@ -1313,144 +1147,16 @@ VALID_MAXNREG = AUTOTUNED_MAXNREG
 MIN_MAXNREG = 1
 MAX_MAXNREG = 256
 DEFAULT_MAXNREG = None
-_CUTE_IMPLICIT_DEFAULT_KEYS: frozenset[str] = frozenset(
-    {
-        *RADIX_CONFIG_KEYS,
-        "loop_orders",
-        "flatten_loops",
-        "l2_groupings",
-        "range_unroll_factors",
-        "range_warp_specializes",
-        "range_num_stages",
-        "range_multi_buffers",
-        "range_flattens",
-        "static_ranges",
-        "load_eviction_policies",
-        "indexing",
-        "atomic_indexing",
-        "num_warps",
-        "num_stages",
-        "pid_type",
-        "num_sm_multiplier",
-        "maxnreg",
-        "cute_reduction_schedule",
-        "cute_reduction_pipeline_depth",
-        "cute_reduction_local_tree",
-        "cute_reduction_row_schedule",
-        "cute_reduction_pack_output",
-        "cute_reduction_sequence",
-        "cute_host_paired_sum",
-        "cute_reduction_group_rows",
-        "cute_materialized_schedule",
-        "cute_materialized_operand_schedule",
-        "cute_fragment_scan",
-        "cute_fragment_reduction",
-        "cute_fragment_threads",
-        "cute_fragment_register_loads",
-        "cute_fragment_producer_cache",
-        "cute_fragment_warp_scan",
-        "cute_fragment_topk_network",
-        "cute_fragment_atomic_aggregation",
-        "cute_fragment_integer_atomic_epochs",
-        "cute_topk_coarse_keys",
-        "cute_topk_key_recovery",
-        "cute_fragment_local_atomic_registers",
-        "cute_fragment_register_snapshots",
-        "cute_fragment_register_producers",
-        "cute_fragment_scan_exports",
-        "cute_fragment_warp_producer_regions",
-        "cute_fragment_bounded_gather",
-        "cute_fragment_published_scalars",
-        "cute_fragment_skip_zero_atomics",
-        "cute_fragment_atomic_consumer_fusion",
-        "cute_fragment_pure_producer_regions",
-        "cute_integer_loop_reduction",
-        "cute_fragment_packet_loads",
-        "cute_fragment_warp_results",
-        "cute_fragment_private_scalar_loops",
-        "cute_pointwise_pid_type",
-        "cute_async_load_stages",
-        "cute_async_load_lookahead",
-        "cute_async_load_group_rows",
-        "cute_async_load_cache",
-        "cute_async_store_policy",
-        "cute_bf16x2_recurrence",
-        "cute_register_chain",
-        "cute_signed_bitfield_bf16",
-        "cute_collective_mma",
-        "cute_collective_static_layouts",
-        "cute_collective_copy",
-        "cute_collective_recipe",
-        "cute_collective_operand_packets",
-        "cute_collective_epilogue",
-        "cute_collective_stages",
-        "cute_collective_compute",
-        "cute_collective_native_seeded",
-        "cute_collective_tmem_seed",
-        "cute_collective_tmem_a",
-        "cute_gathered_mma_n",
-        "cute_gathered_mma_stages",
-        "cute_proven_bounds",
-        "cute_rng_packet",
-        "cute_independent_reduction",
-        "cute_cluster_warp_online",
-        "cute_register_row",
-        "cute_register_row_tensor_copy",
-        "cute_scalar_epilogue",
-        "cute_scalar_epilogue_keep_inputs",
-        "cute_scalar_epilogue_owner_fold",
-        "cute_warp_fp32_redux",
-        "cute_replicated_reduction",
-        "cute_vector_packet_unroll",
-        "cute_vloop_sink",
-        "cute_lane_unroll",
-        "cute_pdl",
-        "cute_warp_aggregated_atomics",
-        "cute_packet_prefetch",
-        *BLOCK_SCALED_CONFIG_KEYS,
-        SPLIT_K_SCHEDULE_KEY,
-        SPLIT_K_FINALIZER_KEY,
-        *WORKSPACE_CONFIG_KEYS,
-    }
-)
 
 
 # For tileir backend or AMD ROCM, eviction policies are not supported.
 # Keep this uncached: some tests patch the AMD capability helper, and caching
 # only on backend name can poison later Triton ConfigSpec construction inside
 # the same worker process.
-def get_valid_eviction_policies(backend_name: str) -> tuple[str, ...]:
-    if backend_name == "triton" and not supports_amd_cdna_tunables():
+def get_valid_eviction_policies(backend: Backend) -> tuple[str, ...]:
+    if backend.uses_triton_compiler and not supports_amd_cdna_tunables():
         return ("", "first", "last")
-    if backend_name == "cute":
-        # "first"/"last" lower to ld.global L1 eviction hints
-        # (level1_eviction_priority=evict_first/evict_last) on the
-        # vectorized load sites.  Pays off for reload-from-gmem sweeps
-        # (keep re-read rows resident, evict on the final pass).
-        # "streaming" lowers to the ld.global.cs cache operator
-        # (evict-first at BOTH L1 and L2): single-use streaming reads
-        # stop displacing useful/dirty L2 lines, which is worth ~20% on
-        # row reductions whose footprint is within ~2x of L2 (measured
-        # 57.3us -> 47.1us on cross-entropy 32768x2048 fp32 on B200
-        # under do_bench's dirty-L2 flush; triton's evict_first hints L2
-        # too, so this closes a structural gap vs the triton backend).
-        # "l2_last" emits createpolicy.fractional.L2::evict_last +
-        # ld.global.L2::cache_hint (inline PTX) on 16-byte hoisted vec
-        # loads only — triton's evict_last equivalent, which keeps up to
-        # ~L2-size of a streaming input resident across other traffic
-        # (+1.7% on fp32 elementwise mul on B200).
-        # Matching explicit L1/L2 priorities preserve a packet for later
-        # row passes or evict it after its final use; also 16-byte loads only.
-        return (
-            "",
-            "first",
-            "last",
-            "streaming",
-            "l2_last",
-            "l1_l2_first",
-            "l1_l2_last",
-        )
-    return ("",)
+    return backend.config_spec_extension().eviction_policies()
 
 
 def get_valid_load_cache_modifiers(backend_name: str) -> tuple[str, ...]:
@@ -1463,6 +1169,18 @@ def get_valid_store_cache_modifiers(backend_name: str) -> tuple[str, ...]:
     if backend_name == "triton" and supports_amd_cdna_tunables():
         return ("", ".cs", ".wt")
     return ("",)
+
+
+def _canonical_config(config: helion.Config | None) -> str | None:
+    """``config`` as the persistent cache identity names a compiler config
+    (``ConfigSpec.cache_fingerprint_hash``)."""
+    if config is None:
+        return None
+    return json.dumps(
+        config.config,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 class SearchDimensionInfo(NamedTuple):
@@ -1494,7 +1212,19 @@ class ConfigSpec:
     ) -> None:
         self.backend = backend
         self.backend_name = backend.name
+        # Explicit dependency markers fix launch placement independently of
+        # backend scheduling knobs; populated during type propagation.
+        self.has_explicit_pdl = False
+        # The backend's contribution to this spec's search surface (keys,
+        # fields, normalization phases, seeds); stateless, so one object per
+        # backend serves every spec.
+        self.search_surface: BackendSearchSurface = backend.config_spec_extension()
         self.device = device
+        # ``VALID_KEYS`` split into (supported, unsupported), keyed on the
+        # backend and target it was computed for; see ``_config_key_support``.
+        self._config_key_support_cache: (
+            tuple[tuple[object, ...], frozenset[str], frozenset[str]] | None
+        ) = None
         # When True, search-space restriction decisions are logged live (at
         # INFO) the moment they are applied, in addition to being recorded for
         # the end-of-run summary. Sourced from
@@ -1509,19 +1239,68 @@ class ConfigSpec:
         # dimensions that have no ReductionLoopSpec.  DeviceIR fills this
         # before configs are normalized.
         self.reduction_block_ids: set[int] = set()
+        # What the backend's ``register_search_surface`` found in the kernel,
+        # for its search surface's fields and normalization: an object of the
+        # backend's own type, or None when it recorded nothing.
+        self.backend_facts: object | None = None
         self.cute_indexed_reduction_block_ids: set[int] = set()
+        # The reduction blocks with a static extent, and that extent (a
+        # dynamic one is planned from its hint and never runs unpadded).
+        self.cute_static_reduction_extents: dict[int, int] = {}
+        # The reduction blocks an ``hl.reduce`` may reduce: its padded slots
+        # fold the user's ``other``, which need not be the combine's
+        # identity, so such a row never runs unpadded.
+        self.cute_user_reduce_block_ids: set[int] = set()
+        # The reduction blocks a scan may run along (``_block_is_scanned``):
+        # their parallel scans walk the cyclic lanes, so such a row never
+        # holds several packets per thread.
+        self.cute_scanned_block_ids: set[int] = set()
+        # Set by DeviceIR analysis: per block, the widest element of a value
+        # a load or a store moves along it (``row_itemsizes``).  A persistent
+        # row holds several packets per thread only where they fit
+        # (``fits_row_packets``).
+        self.cute_row_itemsizes: dict[int, int] = {}
         # Non-reduction tiles that execute simultaneously. Sibling loops and
         # separate roots reuse physical axes during CuTe launch planning.
-        self.cute_tile_loop_paths: tuple[TileLoopPath, ...] = ()
+        # Their paths (``cute_tile_loop_paths``), each with the reduction
+        # blocks it runs beside: used between the path's root and its
+        # innermost loop, or inside that loop.
+        self.cute_tile_loop_path_reductions: dict[TileLoopPath, frozenset[int]] = {}
+        # The blocks reduced inside the innermost loop of one of those paths,
+        # as opposed to behind or around it
+        # (``innermost_loop_reduction_blocks``).
+        self.cute_innermost_loop_reduction_blocks: frozenset[int] = frozenset()
+        # The static size of each block on the ``cute_tile_loop_paths`` that
+        # no config tunes: a fixed ``hl.tile`` block size, or an ``hl.grid``'s
+        # step (``hl.grid(0, 64, 8)`` records 8, although its loop runs one
+        # thread per index).
+        self.cute_tile_fixed_block_sizes: dict[int, int] = {}
+        # The blocks on those paths whose fixed size is not a static int: an
+        # expression of tunables (``block_size=next_power_of_2(bm)``), or
+        # another SymInt such as a dynamic size or an int argument.
+        self.cute_tile_symbolic_fixed_blocks: frozenset[int] = frozenset()
+        # The path of each tile strategy a launch builds, ending at its
+        # blocks: every root's grid and every tile loop, so a path repeats
+        # when loops share their blocks.
+        self.cute_tile_strategy_paths: tuple[TileLoopPath, ...] = ()
         self.cute_inactive_tile_block_ids: set[int] = set()
+        # The loops of the ``cute_tile_loop_paths`` (block-id tuples) the
+        # per-thread planner lays out N-D whatever their ``flatten_loops`` entry
+        # (``per_thread_planning.tile_loop_keeps_nd_layout``).
+        self.cute_nd_tile_loops: frozenset[tuple[int, ...]] = frozenset()
+        # Whether fp32 matmuls stay exact (dot_precision ieee / tf32x3): the
+        # SIMT GEMM knob's precondition, recorded by DeviceIR.
+        self.cute_fp32_dot_exact: bool = False
         self.user_defined_tunables = (
             {} if user_defined_tunables is None else dict(user_defined_tunables)
         )
-        # Bound kernels pass an explicit target capability. Direct CuTe specs
-        # use the current CUDA device so validation still enforces arch gates.
+        # Bound kernels pass an explicit target capability; the backend's
+        # surface picks the default a direct spec validates against.
         if target_device_capability is _TARGET_DEVICE_CAPABILITY_UNSET:
             self.target_device_capability: tuple[int, int] | None = (
-                get_target_device_capability() if self.backend_name == "cute" else None
+                self.search_surface.default_target_device_capability()
+                if device is None
+                else self.search_surface.default_target_device_capability_for(device)
             )
         else:
             self.target_device_capability = cast(
@@ -1533,6 +1312,9 @@ class ConfigSpec:
         # support/search/normalize decisions match the device used in codegen
         # (rather than the current device).  1 disables/no-ops xcd_remap.
         self.num_xcd: int = get_num_xcd(device)
+        # Whether a store writes a dot result (``flatten_dot_stores`` applies):
+        # set by the backend's ``register_search_surface``.
+        self.has_dot_stores: bool = False
         # Persistent grid SM/CU count of the compile device (after reserved_sms);
         # used to check XCD-alignment of the persistent_interleaved grid stride.
         # Defaults to the device CU count (consistent with num_xcd) when not
@@ -1545,14 +1327,45 @@ class ConfigSpec:
         self.l2_groupings: BlockIdSequence[L2GroupingSpec] = BlockIdSequence()
         self.flatten_loops: BlockIdSequence[FlattenLoopSpec] = BlockIdSequence()
         self.reduction_loops: BlockIdSequence[ReductionLoopSpec] = BlockIdSequence()
+        # Set by ``TritonBackend.register_search_surface``: the reduction dim
+        # of the row reduction ``reduction_splits`` can split across programs
+        # (``helion/_compiler/triton/reduction_split.py``).
+        self.reduction_splits: BlockIdSequence[ReductionSplitSpec] = BlockIdSequence()
         self.reduction_fusion_available: bool = False
-        self.cute_vector_widths: BlockIdSequence[CuteVectorWidthSpec] = (
-            BlockIdSequence()
-        )
+        # Set by ``TritonBackend.register_search_surface`` when a load in a
+        # device loop can take the ``transposed_dot_loads`` order.
+        self.transposed_dot_loads_available: bool = False
+        self.cute_vector_widths: BlockIdSequence[VectorWidthSpec] = BlockIdSequence()
         self.cute_lane_layouts: BlockIdSequence[CuteLaneLayoutSpec] = BlockIdSequence()
         self.cute_reduction_reloads: BlockIdSequence[CuteReductionReloadSpec] = (
             BlockIdSequence()
         )
+        # Set by DeviceIR analysis: a looped row reduction the lane jam takes
+        # (``CuteReductionLaneJamHeuristic.is_eligible``) beside a kernel-local
+        # workspace a later sweep reads back, so ``cute_scratch_forwarding``
+        # is tunable at every extent.
+        self.cute_scratch_forwarding_sites = False
+        # Set by DeviceIR analysis: a row reduction that loads an operand
+        # indexed by the reduction dimension alone (``w[:]``), so the kernel's
+        # structure offers ``cute_share_invariant_operands`` at every extent.
+        self.cute_share_invariant_operand_sites = False
+        # Set by DeviceIR analysis: a looped sweep (a reduction loop the roller
+        # builds) reads two or more tensors (an add + LayerNorm's input and
+        # residual), so ``cute_pipeline_row_packets`` is tunable.
+        self.cute_pipeline_row_packet_sites = False
+        # Set with the compiler seeds (or the coverage groups when automatic
+        # seeds are off): whether ``cute_share_invariant_operands`` is live at
+        # this shape (its seeded layout exists, the row-invariant operands
+        # carry at least the bytes each row streams in, and none of the pass's
+        # known declines applies to that layout:
+        # ``share_row_invariant_operands.staging_declines``).
+        # Normalization pins the knob off unless it is True, an explicit True
+        # included.
+        self.cute_share_invariant_operand_fires: bool | None = None
+        # Why the knob is not live at this shape, for the warning a provided
+        # config's pinned True gives once per binding.
+        self.cute_share_invariant_operand_pin_reason = ""
+        self.cute_share_invariant_operand_pin_warned = False
         # Device-IR facts enable this only for plausible in-place 16-bit state
         # updates. Generated-AST matching is stricter and remains authoritative.
         self.cute_resident_reduction_blocks: set[int] = set()
@@ -1562,15 +1375,233 @@ class ConfigSpec:
         # see ``cute/register_tile_admission.py``).  Only these may keep a
         # thread count below their extent persistent.
         self.cute_register_tile_reduction_blocks: set[int] = set()
+        # Set by DeviceIR analysis: the kernel has a rollable reduction and
+        # no two of its memory accesses can need an order across threads (no
+        # loop region reads back storage it stores, and a tensor it stores
+        # into is touched by that store only and shares no buffer with
+        # another tensor it accesses).  A row held in
+        # registers on vector lanes has a place for few of the thread barriers
+        # such an order takes, so only these kernels keep a lane-unrolled row
+        # persistent beside several rows per block or carry row seeds that
+        # do.
+        self.cute_register_lane_rows = False
+        # Set by DeviceIR analysis: block id -> size of each fixed-size tile
+        # axis of a root loop beginning at 0 whose block is the whole axis,
+        # 2 to 16 elements, and which the kernel reduces over.  Its
+        # ``num_threads`` slot (auto or one thread) may hold the axis in
+        # registers, each thread with every run of its elements.  Every other
+        # fixed-size root tile axis the kernel reduces over has the slot too,
+        # on which one thread normalizes to auto (``RegisterRunThreadsSpec``).
+        self.cute_register_run_blocks: dict[int, int] = {}
         self.cute_async_load_pipeline_enabled = False
         self.cute_bf16x2_recurrence_enabled = False
+        # Set by DeviceIR analysis: a reduction over a strided full slice
+        # beside a contiguous grid tile, the layout the strided-reduction seeds
+        # sink (``CuteStridedReductionHeuristic.strided_reduction``), so
+        # ``cute_vloop_sink`` and ``cute_lane_unroll`` are tunable at every
+        # extent.
+        self.cute_strided_reduction_sites = False
         self.cute_signed_bitfield_bf16_available = False
+        # Set by DeviceIR analysis: the reductions whose ``reduction_loops``
+        # slot may roll (is not pinned), and the persistent rows without a
+        # slot, along which a load reads a bool tensor, none in a kernel with
+        # a matmul; ``cute_bool_byte_packets`` is tunable when there are any
+        # (``bool_reduction_row_blocks``).
+        self.cute_bool_byte_packet_blocks: frozenset[int] = frozenset()
+        # Set by DeviceIR analysis: the blocks of the device loops over a
+        # static extent that load a float tensor along their tile, none in a
+        # kernel with a matmul; ``cute_tail_peel`` is tunable when there are
+        # any (``tail_peel_blocks``).
+        self.cute_tail_peel_blocks: frozenset[int] = frozenset()
+        # Set by DeviceIR analysis: the blocks of the device loops that store
+        # along their tile into the last dimension of a packet-dtype tensor
+        # of two or more dimensions, none in a kernel with a matmul;
+        # ``cute_store_packet_tiers`` is tunable when there are any
+        # (``store_tier_blocks``).
+        self.cute_store_tier_blocks: frozenset[int] = frozenset()
+        # Set by DeviceIR analysis: for each of those blocks, the most vector
+        # lanes with which its loops still store packets under the layout of
+        # the tensors they store (16: any width; 0: none).  Config
+        # normalization reads ``cute_store_packet_tiers`` off where no packet
+        # is stored; the search space does not depend on it
+        # (``store_packet_lane_limits``).
+        self.cute_store_tier_packet_lanes: dict[int, int] = {}
+        # Set by DeviceIR analysis: for each of those blocks, a number of
+        # elements every packet its loops store starts a multiple of from
+        # its tensor's base (1: not known).  Vector lanes that divide it
+        # need no alignment guard, so ``cute_store_packet_tiers`` reads off
+        # there too (``aligned_row_multiples``).
+        self.cute_store_tier_row_multiples: dict[int, int] = {}
+        # Set by DeviceIR analysis: whether a load or store goes through a
+        # stack tensor of a packet dtype (``hl.stacktensor_like``: an address
+        # read on the device), in a kernel with static shapes,
+        # ``index_dtype=torch.int32`` and no matmul.  The search then gives
+        # the configs it decodes ``cute_pointer_packets`` where they have
+        # vector lanes (``pointer_packets.device_pointer_accesses``, as the
+        # next two).
+        self.cute_pointer_packet_sites = False
+        # ... the widest element among those accesses (0 without one): the
+        # pointwise seeds size their packets by it where the kernel's own
+        # tensors hold nothing wider ...
+        self.cute_pointer_packet_itemsize = 0
+        # Set by DeviceIR analysis: whether such an access has an
+        # ``extra_mask``, in a kernel with static shapes and no matmul under
+        # any index type.  The search then has ``cute_masked_packets`` among
+        # its fields: the flat layout is the same for every index type a
+        # binding resolves.  Where ``cute_pointer_packet_sites`` is set too
+        # the search draws the field and the pointwise seeds set it on the
+        # row tiles of a launch whose rows may be off; elsewhere the search
+        # leaves it at its default.
+        self.cute_masked_packet_sites = False
+        # Set by DeviceIR analysis: whether the kernel has inline assembly
+        # (``hl.inline_asm_elementwise``) that is declared pure and proven to
+        # be scalar arithmetic, the compiler's own uniform stream
+        # (``hl.rand``) apart.  The search then gives the configs it decodes
+        # ``cute_asm_packets`` where they have vector lanes
+        # (``asm_packets.has_scalar_arithmetic_assembly``).
+        self.cute_asm_packet_sites = False
+        # Set by DeviceIR analysis: whether the kernel has a scan
+        # (``torch.cumsum``, ``hl.associative_scan``), none in a kernel with a
+        # matmul or without static shapes.  The search then gives the configs
+        # it decodes ``cute_scan_warp_totals``
+        # (``scan_ops.has_associative_scan``).
+        self.cute_scan_sites = False
+        # Set by DeviceIR analysis: the names (``MemoryOpFact.tensor_name``)
+        # of the stored tensors whose base is on no 16-byte boundary, none in
+        # a kernel with a matmul.  Config normalization reads
+        # ``cute_store_policy`` as the default where every packet the policy
+        # applies to would go to one of them (``unaligned_store_tensors``).
+        self.cute_unaligned_store_tensors: frozenset[str] = frozenset()
+        # Set by DeviceIR analysis: ``(MemoryOpFact.tensor_name, subscript
+        # position)`` of the store subscripts that are slices, none in a
+        # kernel with a matmul.  The same normalization reads a slice's
+        # lanes off the blocks that are not tiles (``sliced_store_dims``).
+        self.cute_sliced_store_dims: frozenset[tuple[str, int]] = frozenset()
+        # Set by DeviceIR analysis: the blocks of the device loops whose
+        # reductions over their own tile are all fp32 or fp64 sums added to
+        # a value the loop carries, none in a kernel with a matmul;
+        # ``cute_defer_tile_reduce`` is tunable when there are any
+        # (``carried_tile_sum_blocks``).
+        self.cute_carried_tile_sum_blocks: frozenset[int] = frozenset()
+        # Set by DeviceIR analysis: an hl.tile loop body that reduces and
+        # stores a value that reads none of its reductions, in a kernel
+        # without a matmul; ``cute_accumulate_stores`` is tunable
+        # (``accumulate_store_sites``).
+        self.cute_accumulate_store_sites = False
+        # Set by DeviceIR analysis: a flattened gather whose lane tile
+        # (``index = row + tile.index``) is a tile of a store but not the one
+        # on the stored tensor's last dimension, both tensors of a dtype with
+        # 16-byte packets, in a kernel with static shapes and without a
+        # matmul: no thread layout makes both the loads and the stores
+        # contiguous, so ``cute_staged_store`` is tunable, and
+        # ``cute_vloop_sink`` and ``cute_lane_unroll`` (the gather's packet
+        # loads) at every extent (``lane_gather_stores``).
+        self.cute_lane_gather_store_sites = False
+        # Set by DeviceIR analysis: a load of a tensor whose stride-1
+        # dimension a tile indexes other than the tile on the stride-1
+        # dimension of a store of the same graph (a transposing copy), the
+        # loaded tensor of a dtype with 16-byte packets, in a kernel with
+        # static shapes and without a matmul: ``cute_staged_load`` is tunable
+        # (``transposed_load_sites``).
+        self.cute_transposed_load_sites = False
+        # Set by DeviceIR analysis: a store of rank 3 or more, every dim a
+        # tile's, into the kernel's only stored tensor (which no access
+        # loads), of a dtype with 16-byte packets, beside a load over the
+        # same tiles, in a pointwise kernel with static shapes: the
+        # structure of a batched layout change, where the threads that read
+        # whole cache lines scatter the stores, so ``cute_staged_store`` is
+        # tunable, and ``cute_vloop_sink`` (several packets of the load's
+        # tile per thread), at every shape (``staged_batched_store_sites``).
+        self.cute_staged_batched_store_sites = False
+        # The tiles whose occupancy floor the CuTe staged seed lowered
+        # (``lower_staged_floors``): a later round of seeding puts these
+        # back, and no other, before the heuristics size their seeds.
+        self.cute_staged_lowered_floors: tuple[int, ...] = ()
+        # Set by DeviceIR analysis under ``Settings.cute_exact_division``: an
+        # fp32 quotient whose divisor is a scalar or a broadcast row value
+        # (``hoist_loop_invariant_recip``'s exact hoist can apply), so
+        # ``cute_exact_div_form`` is tunable.
+        self.cute_exact_division_sites = False
+        self.cute_pair_lane_math_sites = False
+        # Set by DeviceIR analysis: a load through a computed or gathered
+        # coordinate or with an ``extra_mask``
+        # (``guarded_lanes.has_guarded_lane_sites``), so
+        # ``cute_guarded_lanes`` is tunable at every extent.
+        self.cute_guarded_lane_sites = False
+        # Set by DeviceIR analysis: an fp32 ``torch.maximum`` / ``minimum``
+        # of two tensors (``handler_ops.has_fp32_extrema``), so
+        # ``cute_fmnmx_extrema`` is tunable.
+        self.cute_fmnmx_extrema_sites = False
+        # Set by DeviceIR analysis: an ``hl.load`` under an ``extra_mask``
+        # whose last subscript is a scaled or gathered coordinate that
+        # loads no packets
+        # (``predicated_element_loads.has_masked_gather_sites``), so
+        # ``cute_predicated_element_loads`` is tunable at every extent.
+        self.cute_masked_gather_sites = False
+        # Set by DeviceIR analysis: one tensor loaded at subscripts a constant
+        # apart, the taps of a window (``predicated_element_loads.
+        # has_window_taps``), so ``cute_predicated_element_loads`` is tunable
+        # at every extent of a kernel with a reduction and no matmul.
+        self.cute_window_tap_sites = False
+        # Set by DeviceIR analysis: a reduction kernel that loads, indexed by
+        # the reduction dimension and every grid dimension, a tensor no
+        # reduction reads (``early_sweep_loads.has_late_read_operands``), so
+        # ``cute_early_sweep_loads`` is tunable at every extent of a kernel
+        # without a matmul.
+        self.cute_late_read_sites = False
+        # Set by DeviceIR analysis: a reduction kernel that loads through a
+        # value it loads (``cached_gathers.has_loaded_index_gathers``), so
+        # ``cute_cached_gathers`` is tunable at every extent of a kernel
+        # without a matmul.
+        self.cute_loaded_index_gather_sites = False
         self.cute_scaled_mma_available = False
+        # Set by the CuTe host-structure hook: a batched block-scaled root
+        # whose two stores are proved row placements through a forward and
+        # an inverse owner table, and the extents (M, N, K) the binding
+        # proves for it, which decide the tiles two CTAs can place.
+        self.cute_scaled_owned_rows = False
+        self.cute_scaled_owned_row_extents: tuple[int, int, int] | None = None
+        self.cute_mxfp8_fused_scales_available = False
+        self.cute_mxfp8_sf_tma_available = False
+        self.cute_mxfp8_problem_shape: tuple[int, int, int] | None = None
+        self.cute_mxfp8_output_element_size = 0
+        self.cute_mxfp8_tma_output_available = False
         self.cute_mxfp8_mma_available = False
+        # Set by DeviceIR analysis (``mxfp8_mma.expose_mxfp8``, ...): an SM120 native block-scaled plan
+        # (``sm120_block_scaled_plan``) proves the contraction short of its launch config, so ``cute_scaled_mma``
+        # defaults to it on SM120.  The plan must then accept every flat-pid config that selects it: the search
+        # surface collapses the replaced root's source-only knobs.
+        self.cute_sm120_block_scaled_available = False
+        # Set with it when the proved kernel has no generic CuTe lowering on SM120 (``mxfp8_sm120``'s
+        # ``generic_lowering_refuses``): ``cute_scaled_mma`` then offers True alone, since a config that turns
+        # the native plan off could not compile (``block_scaled_config.sm120_block_scaled_choices``).
+        self.cute_sm120_block_scaled_native_only = False
+        # Set with it by a format whose plan's CTA tile K is a knob (``nvfp4_sm120.expose_nvfp4_sm120``): the
+        # ``cute_scaled_tile_k`` choices, the default first (``block_scaled_config.sm120_block_scaled_choices``).
+        self.cute_sm120_block_scaled_tile_k: tuple[int, ...] = ()
+        # Set with it by the W4A8 format (``w4a8_sm120.expose_w4a8_sm120``): the proved plan's (M, N, K), which
+        # offers its knobs (``block_scaled_config.SM120_W4A8_CHOICES``: ``cute_w4a8_decode``, ``cute_sm120_swizzle``,
+        # ``cute_sm120_raster_m``) and gives their canonical values (``canonicalize_sm120_w4a8_config``).
+        self.cute_sm120_w4a8_shape: tuple[int, int, int] | None = None
+        # Set with it when that W4A8 plan's weight comes pre-decoded (``sm120_prepared_scales``): no decode knob.
+        self.cute_sm120_w4a8_predecoded = False
+        # Set by DeviceIR analysis (``nvfp4_attention_sm120``): a proved NVFP4-KV prefill attention on SM120.
+        self.cute_nvfp4_attention_available = False
+        # Set by DeviceIR analysis (``bf16_kv_attention``): a proved BF16-KV pool prefill attention on SM120 or SM89.
+        self.cute_bf16_kv_attention_available = False
+        # Set with it: the storage that attention reads (``bf16_kv_attention_config.KV_FORMAT_*``); a packed one's
+        # CTAs (q4_gs32_zpf16, NVFP4) take more shared memory, which bounds the CTAs per SM.
+        self.cute_bf16_kv_attention_kv_format = 0
+        self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False
         self.cute_warp_aggregated_atomics_enabled = False
+        self.cute_privatize_atomics_enabled = False
         self.cute_packet_prefetch_enabled = False
+        # Set by DeviceIR analysis: a max, a min or an ``any`` reduction whose
+        # warp reduction ``cute_warp_fp32_redux`` takes natively on the target
+        # (``has_native_redux_reduction``), so the knob is tunable.
+        self.cute_native_redux_sites = False
         self.range_unroll_factors: BlockIdSequence[RangeUnrollFactorSpec] = (
             BlockIdSequence()
         )
@@ -1583,22 +1614,53 @@ class ConfigSpec:
         )
         self.range_flattens: BlockIdSequence[RangeFlattenSpec] = BlockIdSequence()
         self.static_ranges: BlockIdSequence[StaticRangeSpec] = BlockIdSequence()
+        # The cross-loop K loops whose ungated weight stream may prefetch into
+        # tensor memory ahead of their task's dependency wait, a tile count each
+        # (``gluon_ring``): a hand-set override the search never proposes.
+        self.cross_loop_tmem_prefetch: BlockIdSequence[CrossLoopTmemPrefetchSpec] = (
+            BlockIdSequence()
+        )
+        # One entry per load a launch cluster may carry from its allocation's
+        # stores (TileDependencyGraph.dsmem_candidates); True carries it so.
+        self.cross_loop_dsmem = ListOf(BooleanFragment(), length=0)
+        # Each candidate's slab facts (``cross_loop_dsmem.dsmem_slab_facts``;
+        # None: codegen alone checks it), which ``normalize`` holds to the
+        # limits that need no more than the config.
+        self.cross_loop_dsmem_slabs: tuple[DsmemSlabFacts | None, ...] = ()
 
         self.allowed_pid_types: tuple[PidTypeLiteral, ...] = tuple(VALID_PID_TYPES)
+        # Keep alternative pid types searchable when an ordered reference uses flat.
+        self.cute_ordered_phase_pid_search: bool = False
+        # Confirmed dependent owners require ordinary ordered launches, not PDL.
+        self.cute_dependent_phase_launches: bool = False
         # Why each disabled pid_type was removed, for search-space logging.
         self.disallowed_pid_type_reasons: dict[str, str] = {}
+        # All independent vetoes, including callers without a diagnostic reason.
+        # A backend may restore a restriction it owns only if no other veto exists.
+        self.disallowed_pid_type_causes: dict[str, set[str | None]] = {}
         # (feature, reason) pairs for every non-pid_type search-space restriction
         # (currently the tcgen05 narrowing applied per matmul), for search-space
         # logging. De-duplicated; ordered by first occurrence.
         self.restriction_reasons: list[tuple[str, str]] = []
         self.max_num_sm_multiplier: int = MAX_NUM_SM_MULTIPLIER
+        self.default_num_sm_multiplier: int = backend.default_num_sm_multiplier()
         self.grid_block_ids: list[int] = []
+        # A scalar root runs one logical iteration per program. Its stride
+        # is independent of that width; None denotes a nonliteral stride.
+        self.literal_root_grid_steps: dict[int, int | None] = {}
         # Ordered root grids and nested-graph ownership, independent of any
         # specialized matmul/reduction policy.
         self.kernel_grid_fact: KernelGridFact | None = None
         self.tensor_numel_constraints: list[TensorNumelConstraint] = []
+        # The numel constraints of the tiles over each rollable reduction
+        # dim, by block id, when that reduction is persistent and its tiles
+        # hold its whole padded extent (Triton codegen; checked for a None
+        # the override keeps, ``_fit_override_persistence_to_tiles``).
+        self.persistent_reduction_numel_constraints: dict[
+            int, list[TensorNumelConstraint]
+        ] = {}
         self.load_eviction_policies = ListOf(
-            EnumFragment(choices=get_valid_eviction_policies(self.backend_name)),
+            EnumFragment(choices=get_valid_eviction_policies(backend)),
             length=0,
         )
         self.load_cache_modifiers = ListOf(
@@ -1617,13 +1679,34 @@ class ConfigSpec:
             EnumFragment(choices=self.valid_atomic_indexing_types()),
             length=0,
         )
+        self.prefetch_indexing = ListOf(
+            EnumFragment(choices=self.valid_prefetch_indexing_types()),
+            length=0,
+        )
         self.pallas_load_buffer_count = ListOf(
             IntegerFragment(1, 2, 1),
+            length=0,
+        )
+        self.pallas_worklist_buffer_count = ListOf(
+            IntegerFragment(2, 8, 2),
             length=0,
         )
         self.epilogue_subtile_candidate_enabled: bool = False
         self.epilogue_subtile_autotune_choices: tuple[int | None, ...] | None = None
         self.epilogue_subtile_k_hint: int = 0
+        # Cleared by the CuTe DeviceIR pass when no contraction can reach the
+        # collective marker; the ``cute_collective_*`` fragments then stay out
+        # of the search surface while normalization keeps their defaults.
+        self.cute_collective_knobs_enabled: bool = True
+        # Set by the CuTe seed postprocessing when the compiler seeds held
+        # seeds of the gathered pipeline (``cute_collective_compute``
+        # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
+        # are searchable then. It withholds the seeds from a binding whose
+        # operand layouts the pipeline's proof refuses
+        # (``withhold_unproved_gathered_seeds``), and knobs that only the kept
+        # seeds opened would change the search space with the operands' sizes
+        # and alignment.
+        self.cute_gathered_mma_seeded: bool = False
         self.has_pallas_inner_loops: bool = False
         # Set by the Pallas graph lowering when an inner-loop dot can consume
         # an f32 producer directly instead of its explicit bf16/f16 cast.
@@ -1635,9 +1718,58 @@ class ConfigSpec:
         # implicit cross-root dependency the backend can lower (CuTe offers
         # the barrier pipeline only).
         self.cross_loop_pipeline: EnumFragment | None = None
+        # One entry per inband allocation whose words may travel as Lamport words
+        # (TileDependencyGraph.lamport_candidate_ids, sorted).
+        self.cross_loop_inband_protocol = ListOf(
+            EnumFragment(choices=INBAND_PROTOCOLS), length=0
+        )
+        # Whether a cross-rank dependency transports a scatter in band: its
+        # guard-skipped tasks need static or claimed (gluon ring) roots.
+        self.inband_scatter: bool = False
+        # Set when a later write overlaps a load of a prefetch-only root that
+        # it no longer waits for: if that leaves no dependency (no
+        # cross_loop_pipeline), a config saved before still loads (normalize
+        # ignores the key).
+        self.cross_loop_pipeline_retired: bool = False
         # Whether the kernel runs several phases in one persistent launch
         # (``hl.barrier()`` or an implicit cross-root dependency).
         self.multi_phase: bool = False
+        # Only offer choices representable by the binding's AOT bundle format.
+        self.unversioned_aot_bundle: bool = False
+        # An AOT cache without a structural policy took the binding after it
+        # was made, whatever the kernel's default cache says
+        # (``Cache[Search]``, a direct construction).  Searches that exist
+        # have laid the fields out, so nothing that decides which fields are
+        # offered may read this flag (``unversioned_aot_bundle`` is theirs):
+        # it acts on the code that is generated and on what a config
+        # normalizes to.
+        self.unversioned_aot_owner: bool = False
+        # A private initialization may replace only a local cooperative join.
+        self.cute_local_grid_init_available: bool = False
+        # Set only for a single native paired-attention root. The selected
+        # emitter also proves complete load/store effects before adding its ABI.
+        self.cute_pdl_capture_overlap_available: bool = False
+        # Whether the search samples that kernel's dependent-launch policy:
+        # only where candidates are timed as back-to-back launches of one
+        # captured graph (``autotune_benchmark_input_banks`` above one), the
+        # regime that observes it. Elsewhere searched configs keep the default.
+        self.cute_pdl_capture_overlap_searched: bool = False
+        # Whether the kernel's searches behind a benchmark prelude time their
+        # candidates in back-to-back cycles of the prelude's work and the
+        # candidate (``autotune_prelude_regime="cycle"``), the one benchmark
+        # that sees what a candidate does to the launch of the kernel its
+        # sequence runs next.  Set from the kernel's settings when it binds,
+        # so a backend can shape the search space by it at bind.
+        self.timed_in_sequence_cycles: bool = False
+        # Whether the search samples the range skew of that kernel's balanced
+        # work partition: the same regime, whose back-to-back launches of
+        # several input banks resolve an effect of a few tenths of a percent.
+        self.cute_mma_dag_partition_skew_searched: bool = False
+        # Whether the search samples that kernel's boundary L2 prefetch: the
+        # same regime, the only one in which a call finds the pages an
+        # earlier call requested for it still in L2. Elsewhere searched
+        # configs keep it off, as the default does.
+        self.cute_mma_dag_boundary_prefetch_searched: bool = False
         # Enabled only when the exact five-factor BT16 recurrence carrier is
         # detected. Choice ordering makes the geometry seed the no-autotune
         # default while leaving both legal schedules in cold/full search.
@@ -1679,8 +1811,106 @@ class ConfigSpec:
         self.cute_mma_dag_store: EnumFragment | None = None
         self.cute_mma_dag_exchange: EnumFragment | None = None
         self.cute_mma_dag_pass_warps: EnumFragment | None = None
+        self.cute_mma_dag_v_lag: EnumFragment | None = None
+        self.cute_mma_dag_sleep_waits: EnumFragment | None = None
+        self.cute_mma_dag_early_tmem_retirement: EnumFragment | None = None
+        self.cute_mma_dag_query_tma: EnumFragment | None = None
+        self.cute_mma_dag_value_metadata_skip: EnumFragment | None = None
+        self.cute_mma_dag_value_metadata_read_overlap: EnumFragment | None = None
+        self.cute_mma_dag_probability_schedule: EnumFragment | None = None
+        self.cute_mma_dag_key_clip: EnumFragment | None = None
+        # The paired schedule's work partition, where the kernel can run more
+        # than one unit per CTA, and the range skew of its balanced partition.
+        self.cute_mma_dag_partition: EnumFragment | None = None
+        self.cute_mma_dag_partition_skew: EnumFragment | None = None
+        # The ``setmaxnreg`` counts of the paired schedule's roles (compute,
+        # K conversion, V conversion, control), among the measured splits
+        # that fit the CTA's register pool; the default is the split the
+        # body has always run.
+        self.cute_mma_dag_register_quotas: EnumFragment | None = None
+        # K pages the paired schedule's idle control warp requests into L2
+        # for a unit that has not started, where the bind's grid has a form
+        # for it; zero, the default, is off.
+        self.cute_mma_dag_boundary_prefetch: EnumFragment | None = None
+        # K pages that prefetch's serving CTAs request in a launch without a
+        # head start, on a grid of fewer units than SMs; zero is off.
+        self.cute_mma_dag_boundary_prefetch_cold: EnumFragment | None = None
+        # CTAs ahead of its own for whose stream the spare warp of a
+        # persistent CTA of that schedule requests the first pages into L2,
+        # on a grid of more units than SMs; zero, the default, is off.
+        self.cute_mma_dag_boundary_prefetch_ahead: EnumFragment | None = None
+        # Pages ahead of its end at which the paired schedule's loader
+        # releases the launch's dependents, where the kernel takes the
+        # guarded capture policy; four, the default, is the release's own.
+        self.cute_mma_dag_release_lead: EnumFragment | None = None
+        # Pages of raw V the paired schedule stages per head, where the
+        # device's shared memory holds more than the default's two with one
+        # unit per CTA.
+        self.cute_mma_dag_value_ring: EnumFragment | None = None
+        # Tiles of raw V a persistent CTA of that schedule stages in a ring
+        # counted in tiles, for a kernel with a sliding window; zero, the
+        # default, is the ring counted in pages.
+        self.cute_mma_dag_value_ring_tiles: EnumFragment | None = None
+        # The order in which the paired schedule streams a unit's pages,
+        # where fast math licenses another than the source's: the bucketed
+        # one where some unit can have enough interior pages for it to pay,
+        # the reversed walk under a sliding window.
+        self.cute_mma_dag_page_order: EnumFragment | None = None
+        # Where a walk in reversed page order takes the work item's oldest
+        # page, wherever the kernel is offered that order.
+        self.cute_mma_dag_clipped_page_lead: EnumFragment | None = None
+        # Which threads of a balanced CTA of that schedule look at the
+        # counter of the split unit it runs the lowest part of, on a grid
+        # of more units than SMs: the compute group, the default, or the
+        # CTA's spare warp.
+        self.cute_mma_dag_partition_look: EnumFragment | None = None
         self.cute_mma_dag_loads: EnumFragment | None = None
+        # How the warp mode's TMA ring hands slots back
+        # (``cute_mma_dag_slot_release``: barrier / mbarrier).
+        self.cute_mma_dag_slot_release: EnumFragment | None = None
+        # The unroll hint of the loops walking a ring (``cute_mma_dag_unroll``).
+        self.cute_mma_dag_unroll: EnumFragment | None = None
+        self.cute_mma_dag_aux: EnumFragment | None = None
+        # How a dot operand that is a pointwise chain over loaded tiles
+        # reaches its tile (``cute_mma_dag_derived``: the exchange of a
+        # derived fragment, or a packet pass from the staged sources).
+        self.cute_mma_dag_derived: EnumFragment | None = None
+        # The tensor-memory region programs' epilogue layout
+        # (``cute_mma_dag_epilogue``: one row per thread on four warps, or
+        # the row's columns split over a warp pair on eight, or ``chain``
+        # for the 6-warp persistent vertical-chain schedule).
+        self.cute_mma_dag_epilogue: EnumFragment | None = None
+        # N-tile work-unit splitting for ``cute_mma_dag_epilogue='chain'``.
+        self.cute_mma_dag_chain_groups: EnumFragment | None = None
+        # The region programs' ring-loop schedule (``cute_mma_dag_lookahead``:
+        # the one dot of the loop issued one iteration ahead of its epilogue).
+        self.cute_mma_dag_lookahead: EnumFragment | None = None
+        # The tcgen05 mode's persistent launch (CTAs per SM); None where the
+        # mode or its one-tile-per-CTA region programs leave it no subject.
+        self.cute_mma_dag_persistent: EnumFragment | None = None
+        # The tcgen05 region renderer's thread-block cluster over a
+        # full-slice fragment axis; None where the program has no such axis.
+        self.cute_mma_dag_cluster: EnumFragment | None = None
+        # How the split's CTAs combine their row reductions: one cluster's
+        # distributed shared memory, or the fixup grid's global workspace.
+        self.cute_mma_dag_split: EnumFragment | None = None
         self.cute_mma_dag_facts: CuteMmaDagFacts | None = None
+        # A single MMA-DAG phase in an explicitly ordered launch bundle.
+        self.cute_mma_dag_phase_index: int | None = None
+        self.cute_mma_dag_phase_eviction_map: dict[int, int] = {}
+        self.cute_mma_dag_phase_load_slots: frozenset[int] = frozenset()
+        self.cute_mma_dag_phase_owned_blocks: frozenset[int] = frozenset()
+        # Enabled only when the register sub-block family
+        # (``cute_register_subblocks``, cute_register_subblocks.py) admits
+        # the root: the family switch and its knobs; the facts carry the
+        # register estimates ``normalize`` validates a knob choice against.
+        self.cute_register_subblocks: EnumFragment | None = None
+        self.cute_register_subblocks_warps: EnumFragment | None = None
+        self.cute_register_subblocks_prefetch: EnumFragment | None = None
+        self.cute_register_subblocks_mask: EnumFragment | None = None
+        self.cute_register_subblocks_colside: EnumFragment | None = None
+        self.cute_register_subblocks_roll: EnumFragment | None = None
+        self.cute_register_subblocks_facts: RegisterSubblockFacts | None = None
         # Enabled only when the exact five-factor BT16 chunk-prepare carrier is
         # detected. Choice order defines the default and ranked seed order.
         self.cute_chunk_prepare_schedule: EnumFragment | None = None
@@ -1695,18 +1925,61 @@ class ConfigSpec:
         self.cute_topk_key_recovery_search_enabled = False
         self.cute_topk_choices = dict(CUTE_TOPK_CHOICES)
         self.cute_radix_selection_graph: RadixSelectionGraph | None = None
-        self._cute_tcgen05_config = CuteTcgen05Config(self)
+        # The backend's per-spec state (``BackendSearchSurface.new_spec_state``):
+        # CuTe stores its tcgen05 GEMM facade here (read through ``tcgen05``);
+        # every other backend stores ``None`` and never reads it.
+        self._cute_tcgen05_config: CuteTcgen05Config = cast(
+            "CuteTcgen05Config", self.search_surface.new_spec_state(self)
+        )
         self.cute_host_paired_sum_available: bool = False
+        # Whether the host body holds a ``partial.sum(0)`` that the kernel can
+        # compute itself (the knob's ``"epilogue"`` choice).
+        self.cute_host_partial_sum_available: bool = False
         # A separately launched, proved pointwise producer can share one
         # Config with a native GEMM. Keep its ordinary SIMT layout knobs in
         # the native search schema; MMA-owned axes retain their auto layout.
         self.cute_pointwise_region_block_ids: frozenset[int] = frozenset()
+        # Root-grid axes fixed at one element per tile -> static tile count
+        # (``cute_tiles_per_block`` packs several of their tiles per CTA).
+        self.cute_tile_pack_counts: dict[int, int] = {}
         # Separately launched pointwise grids whose axes have one root owner.
         # Their search floors use the rank of that launch, independently of
         # any native MMA region sharing the complete kernel configuration.
         self.cute_pointwise_region_grid_groups: tuple[tuple[int, ...], ...] = ()
         self.cute_split_k_cluster_facts: ClusterKFacts | None = None
         self.cute_split_k_workspace_available: bool = False
+        # ``cute_split_k_partitions`` values of a proved plain GEMM store
+        # (``split_k_workspace.plain_store_partition_choices``); empty for
+        # the atomic pattern, which partitions through its own tunable.
+        self.cute_split_k_partition_choices: tuple[int, ...] = ()
+        # ``cute_split_k_atomic_epilogue`` is offered when the proved split-K
+        # reduction is an atomic add into an output kept in a dtype with a
+        # packed atomic add (``split_k_workspace.atomic_epilogue_admissible``).
+        self.cute_split_k_atomic_epilogue_available: bool = False
+        # A proved per-group row contraction and the tiles its in-place
+        # ``cute_ragged_k_gemm`` lowering has for it (the backend's
+        # ``RaggedKFacts``, read through its ``ragged_k_facts_of``).
+        self.cute_ragged_k_gemm_facts: object | None = None
+        # The reason that lowering refuses a contraction it proved, as a
+        # sentence for the error of a config that asks for it.
+        self.cute_ragged_k_gemm_refusal: str | None = None
+        # SM100 persistent CLC / K-gather ragged-K facts (the backend's
+        # ``RaggedKSm100Facts``, read through ``ragged_k_sm100_facts_of``).
+        self.cute_ragged_k_sm100_facts: object | None = None
+        # The reason the SM100 persistent lowering refuses a proved contraction.
+        self.cute_ragged_k_sm100_refusal: str | None = None
+        # A producer loop and the consumer loop that reads its rows, bound as
+        # kernels of their own (the backend's ``CompanionState``, read through
+        # its ``companion_state_of``): ``cross_loop_pipeline="companion"``.
+        self.cute_companion_pipeline: object | None = None
+        # ``cute_split_k_partials="output"`` (16-bit partials) is offered when
+        # a proved plain GEMM store's 16-bit output may take them
+        # (``split_k_workspace.partials_admissible``).
+        self.cute_split_k_partials_available: bool = False
+        # The tiles and rings the proved schedule's producer takes (the CuTe
+        # backend's ``WorkspaceGeometry``), read by the search's repair of the
+        # workspace knobs; None without a proof.
+        self.cute_split_k_workspace_geometry: object | None = None
         self.cute_materialized_schedule_available: bool = False
         self.cute_materialized_schedule_search_enabled: bool = False
         self.cute_row_matrix_transport_available: bool = False
@@ -1714,6 +1987,61 @@ class ConfigSpec:
         self.cute_fragment_scan_search_enabled = False
         self.cute_fragment_reduction_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_reduction_search_enabled = False
+        self.cute_fragment_reduction_shared = False
+        self.cute_fragment_cta_requires_flat = False
+        self.cute_explicit_local_barrier = False
+        self.cute_fragment_warp_topk_requires_flat = False
+        self.cute_fragment_warp_reduction_requires_flat = False
+        self.cute_normalizable_column: tuple[int, int] | None = None
+        self.cute_column_sum_structure = False
+        self.cute_ordered_column_sum_roots: dict[int, tuple[int, int, int, int]] = {}
+        self.cute_selection_handoff_structure = False
+        self.cute_selection_handoff_roots: tuple[int, int] | None = None
+        self.cute_packed_publication_pattern = False
+        self.cute_row_publication_structure = False
+        self.cute_row_reduction_structure = False
+        self.cute_row_prefetch_structure = False
+        self.cute_indexed_row_structure = False
+        self.cute_staged_grid_structure = False
+        self.cute_row_epilogue_structure = False
+        self.cute_early_indexed_axis: int | None = None
+        self.cute_single_row_publication_roots: dict[int, tuple[int, int]] = {}
+        self.cute_spare_row_prefetch_root: int | None = None
+        self.cute_warp_row_reduction_roots: dict[int, tuple[int, int, int, int]] = {}
+        # Flat field presence follows the carry's FX structure. Physical roots
+        # and extents below authorize a choice separately on each binding.
+        self.cute_warp_row_dot_structure = False
+        self.cute_shared_row_carry_structure = False
+        self.cute_reusable_row_inputs: dict[int, int] = {}
+        self.cute_indexed_row_epilogue_axes: tuple[tuple[int, ...], ...] = ()
+        self.cute_staged_row_domains: tuple[tuple[int, int, int], ...] = ()
+        self.cute_staged_indexed_row_axes: tuple[
+            tuple[int, int, int, int, bool], ...
+        ] = ()
+        self.cute_warp_row_dot_roots: dict[int, tuple[tuple[int, int], ...]] = {}
+        self.cute_fragment_compact_row_extents: dict[int, int] = {}
+        self.cute_fragment_row_carry_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_row_carry_unmasked_rows: tuple[tuple[int, int], ...] = ()
+        self.cute_fragment_row_carry_contractions: tuple[tuple[int, int], ...] = ()
+        self.cute_fragment_row_carry_row_axes: frozenset[int] = frozenset()
+        self.cute_fragment_row_carry_packet_tiles: frozenset[tuple[int, int]] = (
+            frozenset()
+        )
+        self.cute_fragment_row_carry_shared: bool = False
+        self.cute_fragment_row_carry_search_enabled = False
+        self.cute_fp32_dot_root_ids: frozenset[int] = frozenset()
+        self.cute_fp32_dot_search_enabled = False
+        self.cute_fragment_half_mma_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_half_mma_search_enabled = False
+        # Validated lane carrier of an ordinary-barrier gathered phase pair.
+        self.cute_gathered_phase_carriers: tuple[dict[str, object], ...] = ()
+        # Row, column and split block IDs, output extents and static split capacity.
+        self.cute_parallel_split_merge_axes: (
+            tuple[int, int, int, int, int, int] | None
+        ) = None
+        self.cute_gathered_page_value_bid: int | None = None
+        self.cute_gathered_phase_search_lanes: frozenset[tuple[int, ...]] = frozenset()
+        self.cute_fp32_dot_seed_worthy = False
         self.cute_fragment_thread_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_threads_search_enabled = False
         self.cute_fragment_producer_cache_root_ids: frozenset[int] = frozenset()
@@ -1725,7 +2053,10 @@ class ConfigSpec:
         ] = ()
         self.cute_fragment_warp_scan_search_enabled = False
         self.cute_fragment_topk_network_root_ids: frozenset[int] = frozenset()
+        self.cute_shared_selection_network_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_topk_network_search_enabled = False
+        self.cute_fragment_cta_topk_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_cta_topk_search_enabled = False
         self.cute_fragment_atomic_aggregation_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_integer_atomic_epochs_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_integer_atomic_epochs_search_enabled = False
@@ -1755,6 +2086,20 @@ class ConfigSpec:
         self.cute_fragment_register_snapshot_min_threads = 0
         self.cute_fragment_packet_load_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_packet_loads_search_enabled = False
+        self.cute_fragment_padded_rows_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_padded_rows_search_enabled = False
+        self.cute_fragment_unrolled_loops_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_unrolled_loops_search_enabled = False
+        self.cute_fragment_vector_io_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_vector_io_search_enabled = False
+        self.cute_fragment_batched_loads_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_batched_loads_search_enabled = False
+        self.cute_fragment_split_k_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_split_k_search_enabled = False
+        self.cute_fragment_mma_rows_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_mma_rows_search_enabled = False
+        self.cute_fragment_slab_loads_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_slab_loads_search_enabled = False
         self.cute_fragment_register_loads_search_enabled = False
         self.cute_fragment_warp_result_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_results_search_enabled = False
@@ -1779,6 +2124,12 @@ class ConfigSpec:
         # flash detector fires (see ``lower_to_device_ir``). The shape needed to
         # build the fragments (head_dim / num_kv) is captured at the same time.
         self.cute_flash_search_enabled: bool = False
+        # Knobs whose value picks a distinct kernel body (a pipeline family).
+        # The full-effort final selection keeps the best shortlisted config
+        # of every such family in contention for its steady windows
+        # (``FinalSelectionConfig.family_finalists``); a surface that offers
+        # several bodies names its family knobs when it is enabled.
+        self.final_selection_family_keys: tuple[str, ...] = ()
         # Gated (softmax-free) attention surface: pins the 128x128 tile shape
         # and exposes only the K/V TMA ring depth. See ``cute_flash_gated``.
         self.cute_flash_gated_search_enabled: bool = False
@@ -1794,6 +2145,17 @@ class ConfigSpec:
         self._cute_flash_gated_kv_stage_choices_by_tile: dict[
             tuple[int, int], tuple[int, ...]
         ] = {}
+        # Register-MMA row-program tiles of the gated surface
+        # (``cute_flash_gated_row_mma``): the legal warp counts per (query
+        # rows, KV tile) and the ring depths per (query rows, KV tile, warps).
+        self._cute_flash_gated_row_warp_choices_by_tile: dict[
+            tuple[int, int], tuple[int, ...]
+        ] = {}
+        self._cute_flash_gated_row_stage_choices: dict[
+            tuple[int, int, int], tuple[int, ...]
+        ] = {}
+        # 16-row programs of the grid when known (the row seeds are capped).
+        self._cute_flash_gated_row_seed_programs: int | None = None
         self._cute_flash_head_dim: int | None = None
         # V/O head dim when it differs from the Q/K head dim (MLA prefill).
         self._cute_flash_head_dim_v: int | None = None
@@ -1812,6 +2174,7 @@ class ConfigSpec:
         self._cute_flash_has_list_walk: bool = False
         self._cute_flash_small_biased_candidate: bool = False
         self._cute_flash_standard_dense_output: bool = False
+        self._cute_flash_dense_lse_output: bool = False
         self._cute_flash_standard_causal_output: bool = False
         self._cute_flash_tmem_rowmax_compatible: bool = False
         self._cute_flash_causal_resident_compatible: bool = False
@@ -1842,17 +2205,23 @@ class ConfigSpec:
         # call this spec makes (fragments, resolver, seeds, packet overrides).
         self._cute_flash_fast_math: bool = False
         self._cute_flash_block_size_targets: dict[int, int] = {}
-        # Memo for ``flash_autotune_fragments``: every other input is fixed
-        # ConfigSpec state, so (topology_override, pipeline_family_override) is
-        # a complete key once the env fingerprint below matches. The fragments
-        # builder resolves dozens of configs per call and normalization calls
-        # it for every candidate, so this cache dominates coverage-design cost.
+        # The ``HELION_CUTE_FLASH_*`` knob channel captured when the flash
+        # surface was enabled (bind time); every flash builder this spec calls
+        # reads it instead of the process environment.
+        self._cute_flash_env: FlashEnv | None = None
+        # Memo for ``flash_fragments_from_facts``: the facts and the two
+        # overrides are its complete input. The builder resolves dozens of
+        # configs per call and normalization calls it for every candidate,
+        # so this cache dominates coverage-design cost.
         self._cute_flash_fragments_cache: dict[
-            tuple[str | None, str | None], dict[str, ConfigSpecFragment]
+            tuple[FlashSurfaceFacts, str | None, str | None],
+            dict[str, ConfigSpecFragment],
         ] = {}
-        self._cute_flash_fragments_env_fingerprint: (
-            tuple[tuple[str, str], ...] | None
-        ) = None
+        # Memoized ``flash_surface._resolve_cute_flash_pins`` results; reset by
+        # ``enable_cute_flash_search``.
+        self._cute_flash_pin_resolutions: dict[
+            tuple[object, ...], FlashAttentionConfig
+        ] = {}
         # Some large attention outputs require the FA4-only TMA epilogue, but
         # odd KV-tile counts and some score plans require the incompatible WS
         # flash topology. Keep that narrow fallback explicit so codegen does
@@ -1863,10 +2232,42 @@ class ConfigSpec:
         # backward-attention detector fires (see cute_flash_bwd.py). Pins the
         # (kv_tile, q_tile) block sizes to the 128x128 flash envelope.
         self.cute_flash_bwd_search_enabled: bool = False
+        self._cute_flash_bwd_aux_smem_candidates: tuple[int, ...] = ()
+        self._cute_flash_bwd_ds_tmem_allowed: bool = False
+        self._cute_flash_bwd_stats_mma_allowed: bool = True
+        self._cute_flash_bwd_s_first_allowed: bool = False
+        self._cute_flash_bwd_kv_stage_allowed: bool = False
+        self._cute_flash_bwd_has_mask: bool = True
+        self._cute_flash_bwd_has_hook: bool = True
+        self._cute_flash_bwd_additive_bias: bool = True
         self._cute_flash_bwd_block_size_targets: dict[int, int] = {}
         self._cute_flash_bwd_two_cta_allowed: bool = False
+        self._cute_flash_bwd_persistent_allowed: bool = True
+        self._cute_flash_bwd_table_step_choices: tuple[int, ...] = (0,)
+        # The 2-CTA pair kernel's automatic step table (0: no pair kernel).
+        self._cute_flash_bwd_two_cta_table_steps: int = 0
+        # The FlexAttention backward envelope: opens the mask-form knob.
+        self._cute_flash_bwd_flex: bool = False
+        self._cute_flash_bwd_tile_groups: tuple[int, ...] = (0,)
+        self._cute_flash_bwd_fast_math: bool = False
+        # The dense backward's register-MMA row family: the plan facts that
+        # legalize its knobs (None off the dense bwd surface).
+        self._cute_flash_bwd_row_facts: FlashBwdRowFacts | None = None
+        # Each reduction_loops slot, by position, whose entry the override
+        # sets to None: its value in the autotuning reference config without
+        # the override, which the slot takes where the backend cannot keep
+        # it persistent (``mark_override_persistent_reductions``).  A slot
+        # whose None stands unchecked (a runtime extent) has no entry.
+        self._override_reference_values: dict[int, object] = {}
+        # Whether ``warn_override_persistence_refused`` has warned.
+        self._override_refusal_warned = False
+        # Whether ``warn_wide_persistent_rows_refused`` has warned.
+        self._wide_row_refusal_warned = False
         self.compiler_default_config: helion.Config | None = None
         self.compiler_seed_configs: list[helion.Config] = []
+        # A compiler may request complete initial coverage of its normalized
+        # seeds after the unchanged nominal and declared-coverage population.
+        self.compiler_seed_overflow_requested: bool = False
         self._compiler_coverage_groups: tuple[CompilerCoverageGroup, ...] = ()
         self._compiler_coverage_fields: tuple[tuple[str | int, ...], ...] = ()
         self.cute_matmul_min_blocks_search_enabled: bool = False
@@ -1874,6 +2275,12 @@ class ConfigSpec:
         # retry. ``None`` leaves all benchmark behavior unchanged.
         self.compiler_seed_timeout_retry_repetitions: int | None = None
         self.autotuner_heuristics: list[str] = []
+        # Seeds the compiler ranks first, in its order: its structural pick
+        # for this kernel among the seeds it emits. ``HeuristicSearch``, which
+        # times only some of the seeds, takes these right after a promoted
+        # default; no other search reads them. They are part of the
+        # persistent cache identity (``cache_fingerprint_hash``).
+        self.autotuner_lead_seeds: list[helion.Config] = []
         self.matmul_facts: list[MatmulFact] = []
         # Whole-kernel composed contraction fact (built for ANY kernel with >=1
         # matmul fact); both matmul front ends read it so workload analysis is
@@ -1890,12 +2297,50 @@ class ConfigSpec:
         # (``update_allow_flattened``); re-registered for PURE pointwise
         # kernels on cute once device-IR analysis proves the fact.
         self.cute_reflatten_candidates: list[FlattenLoopSpec] = []
+        # Blocks whose tile.index the kernel reads (``defer_flatten_loop``
+        # with ``per_element``): a flattened tile decodes each of their
+        # indices from the flat offset.
+        self.cute_tile_index_block_ids: set[int] = set()
         self.backend_tunable_fragments = self.backend.tunable_fragments()
-        unknown_tunables = set(self.backend_tunable_fragments) - BACKEND_TUNABLE_KEYS
+        # A backend may give a fragment to any of its own surface's keys
+        # (built-in or plugin) except Helion's gated generic ones;
+        # _surface_key_fragments adds those to the search.
+        unknown_tunables = (
+            set(self.backend_tunable_fragments)
+            - BACKEND_TUNABLE_KEYS
+            - self._own_surface_keys()
+        )
         if unknown_tunables:
             raise RuntimeError(
                 f"Backend {self.backend_name!r} returned unknown tunables: {sorted(unknown_tunables)!r}"
             )
+        unsupported = sorted(
+            key
+            for key in self._surface_key_fragments()
+            if not self.backend.supports_config_key(key)
+        )
+        if unsupported:
+            raise RuntimeError(
+                f"Backend {self.backend_name!r} gives fragments to its surface keys "
+                f"{unsupported!r} but its supports_config_key rejects them here; "
+                "return a fragment only for a key it supports (an override must "
+                "defer to super() for its surface keys)"
+            )
+
+    def rollable_reduction_block_ids(self) -> set[int]:
+        """Axes that may roll, without changing legacy reduction-loop slots."""
+        return {
+            spec.block_id
+            for spec in self.reduction_loops
+            if spec.persistent_reason is None
+        }
+
+    @property
+    def cute_tile_loop_paths(self) -> tuple[TileLoopPath, ...]:
+        """The CuTe tile loop paths: the keys of
+        ``cute_tile_loop_path_reductions``, which records each path's
+        reductions."""
+        return tuple(self.cute_tile_loop_path_reductions)
 
     @property
     def compiler_coverage_groups(self) -> tuple[CompilerCoverageGroup, ...]:
@@ -2028,6 +2473,10 @@ class ConfigSpec:
             return ("pointer", "tensor_descriptor")
         return ("pointer",)
 
+    def valid_prefetch_indexing_types(self) -> tuple[IndexingLiteral, ...]:
+        """Prefetches lower as pointers or as TMA boxes (tensor_descriptor)."""
+        return self.valid_atomic_indexing_types()
+
     def _remove_duplicates(self) -> None:
         self.num_threads._remove_duplicates()
         self.loop_orders._remove_duplicates()
@@ -2040,6 +2489,55 @@ class ConfigSpec:
         self.range_flattens._remove_duplicates()
         self.static_ranges._remove_duplicates()
 
+    def defer_flatten_loop(
+        self,
+        block_id: int,
+        *,
+        spec: FlattenLoopSpec | None = None,
+        per_element: bool = False,
+    ) -> None:
+        """Drop the flatten_loops choice of ``block_id``'s loop until the
+        kernel proves pure pointwise: it waits in ``cute_reflatten_candidates``,
+        which CuTe's device-IR analysis offers again for such a kernel
+        (``restore_pointwise_flatten_choices``).  ``spec``: the loop's own
+        choice, the one that waits (a partial access of the loop); without
+        it, every choice that holds the block waits, unless it shares a block
+        with one already waiting (the loop or loops that read the block's
+        tile.index: the choices of a [bm, bn, bk] loop and a [bm, bn] loop
+        would come back both).  ``per_element``: the kernel reads the block's
+        tile.index (``cute_tile_index_block_ids``)."""
+        if per_element:
+            self.cute_tile_index_block_ids.add(block_id)
+        waiting = self.cute_reflatten_candidates
+        if spec is not None:
+            if all(c.block_ids != spec.block_ids for c in waiting):
+                waiting.append(spec)
+        else:
+            for held in self.flatten_loops:
+                if block_id in held.block_ids and all(
+                    not set(c.block_ids) & set(held.block_ids) for c in waiting
+                ):
+                    waiting.append(held)
+        self.flatten_loops.disable_block_id(block_id)
+
+    def reads_tile_index(self, spec: FlattenLoopSpec) -> bool:
+        """Whether the kernel reads the tile.index of a block of ``spec``'s
+        loop (``cute_tile_index_block_ids``)."""
+        return any(
+            block_id in self.cute_tile_index_block_ids for block_id in spec.block_ids
+        )
+
+    def pin_flatten_loop(self, block_id: int) -> None:
+        """Pin the flatten_loops choice of ``block_id``'s loop to False.
+
+        Its slot stays (``FlattenLoopSpec.pinned``).  So does that of a CuTe
+        pointwise re-registration candidate (``cute_reflatten_candidates``):
+        CuTe re-offers it pinned, so a config saved before the pin still loads.
+        """
+        for spec in (*self.flatten_loops, *self.cute_reflatten_candidates):
+            if block_id in spec.block_ids:
+                spec.pinned = True
+
     def disallow_pid_type(
         self, pid_type: PidTypeLiteral, reason: str | None = None
     ) -> None:
@@ -2051,6 +2549,7 @@ class ConfigSpec:
         """
 
         newly_disabled = pid_type in self.allowed_pid_types
+        self.disallowed_pid_type_causes.setdefault(pid_type, set()).add(reason)
         if newly_disabled and reason is not None:
             self.disallowed_pid_type_reasons.setdefault(pid_type, reason)
         self.allowed_pid_types = tuple(
@@ -2062,1740 +2561,123 @@ class ConfigSpec:
                 f"pid_type={pid_type!r} disabled", reason, self.log_restrictions_verbose
             )
 
-    @property
-    def cute_tcgen05_search_enabled(self) -> bool:
-        return self._cute_tcgen05_config.search_enabled
+    def record_restriction(self, feature: str, reason: str | None) -> None:
+        """Record a backend's search-space restriction (``restriction_reasons``).
 
-    @cute_tcgen05_search_enabled.setter
-    def cute_tcgen05_search_enabled(self, value: bool) -> None:
-        self._cute_tcgen05_config.search_enabled = value
-
-    @property
-    def cute_tcgen05_aux_kernel_detected(self) -> bool:
-        return self._cute_tcgen05_config.aux_kernel_detected
-
-    @cute_tcgen05_aux_kernel_detected.setter
-    def cute_tcgen05_aux_kernel_detected(self, value: bool) -> None:
-        self._cute_tcgen05_config.aux_kernel_detected = value
-
-    @property
-    def cute_tcgen05_exact_shape_aux_kernel_detected(self) -> bool:
-        return self._cute_tcgen05_config.exact_shape_aux_kernel_detected
-
-    @cute_tcgen05_exact_shape_aux_kernel_detected.setter
-    def cute_tcgen05_exact_shape_aux_kernel_detected(self, value: bool) -> None:
-        self._cute_tcgen05_config.exact_shape_aux_kernel_detected = value
-
-    @property
-    def cute_tcgen05_matmul_has_non_tcgen05_operand(self) -> bool:
-        return self._cute_tcgen05_config.matmul_has_non_tcgen05_operand
-
-    @cute_tcgen05_matmul_has_non_tcgen05_operand.setter
-    def cute_tcgen05_matmul_has_non_tcgen05_operand(self, value: bool) -> None:
-        self._cute_tcgen05_config.matmul_has_non_tcgen05_operand = value
-
-    @property
-    def cute_tcgen05_rowvec_aux_facts(self) -> Tcgen05RowvecAuxFacts | None:
-        return self._cute_tcgen05_config.rowvec_aux_facts
-
-    @cute_tcgen05_rowvec_aux_facts.setter
-    def cute_tcgen05_rowvec_aux_facts(
-        self, value: Tcgen05RowvecAuxFacts | None
-    ) -> None:
-        self._cute_tcgen05_config.rowvec_aux_facts = value
-
-    @property
-    def cute_tcgen05_matmul_operands_tma_provable(self) -> bool:
-        return self._cute_tcgen05_config.matmul_operands_tma_provable
-
-    @cute_tcgen05_matmul_operands_tma_provable.setter
-    def cute_tcgen05_matmul_operands_tma_provable(self, value: bool) -> None:
-        self._cute_tcgen05_config.matmul_operands_tma_provable = value
-
-    def _cute_flash_autotune_fragments(
-        self,
-        topology_override: str | None = None,
-        pipeline_family_override: str | None = None,
-    ) -> dict[str, ConfigSpecFragment]:
-        """Memoized ``flash_autotune_fragments`` for this spec's flash surface.
-
-        The env fingerprint covers every ``HELION_CUTE_FLASH_*`` variable the
-        builder reads transitively, so patched environments (tests, scripts)
-        invalidate the memo instead of seeing stale fragments. The function is
-        resolved through the module attribute on every miss so tests that
-        ``patch.object`` it still intercept the real computation.
+        ``reason`` explains why ``feature`` was narrowed for this kernel; it is
+        recorded once (first occurrence wins) and surfaced by the search-space
+        logger, and logged live under verbose restriction logging.
         """
-        # Fragment values are shared: they are immutable dataclasses that all
-        # callers replace rather than mutate. The mapping is copied because
-        # callers merge it into their own field dicts.
-        fingerprint = flash_env_fingerprint()
-        if fingerprint != self._cute_flash_fragments_env_fingerprint:
-            self._cute_flash_fragments_cache.clear()
-            self._cute_flash_fragments_env_fingerprint = fingerprint
-        key = (topology_override, pipeline_family_override)
-        cached = self._cute_flash_fragments_cache.get(key)
-        if cached is None:
-            from .._compiler.cute.cute_flash import flash_autotune_fragments
+        _record_restriction(
+            self.restriction_reasons, feature, reason, self.log_restrictions_verbose
+        )
 
-            assert self._cute_flash_head_dim is not None
-            assert self._cute_flash_num_kv is not None
-            cached = flash_autotune_fragments(
-                self._cute_flash_head_dim,
-                self._cute_flash_num_kv,
-                num_bh=self._cute_flash_num_bh,
-                tensor_4d_heads=self._cute_flash_tensor_4d_heads,
-                dtype=self._cute_flash_dtype,
-                is_causal=self._cute_flash_is_causal,
-                has_kv_tile_pruning=self._cute_flash_has_kv_tile_pruning,
-                requires_ws_overlap=self._cute_flash_requires_ws_overlap,
-                has_list_walk=self._cute_flash_has_list_walk,
-                flex_trivial_walk=self._cute_flash_flex_trivial_walk,
-                flex_has_mask_region=self._cute_flash_flex_has_mask_region,
-                flex_has_score_region=self._cute_flash_flex_has_score_region,
-                device_sm_count=self._cute_flash_device_sm_count,
-                q_seq=self._cute_flash_q_seq,
-                flex_aux_smem_candidates=self._cute_flash_flex_aux_smem_candidates,
-                flex_prefetch_regs=self._cute_flash_flex_prefetch_regs,
-                flex_coalesce_steps=self._cute_flash_flex_coalesce_steps,
-                flex_hook_ops=self._cute_flash_flex_hook_ops,
-                small_biased_candidate=self._cute_flash_small_biased_candidate,
-                standard_dense_output=self._cute_flash_standard_dense_output,
-                standard_causal_output=self._cute_flash_standard_causal_output,
-                tmem_rowmax_compatible=self._cute_flash_tmem_rowmax_compatible,
-                causal_resident_compatible=self._cute_flash_causal_resident_compatible,
-                target_device_capability=self.target_device_capability,
-                output_requires_tma=self._cute_flash_output_requires_tma,
-                supports_tensor_4d_tma=self._cute_flash_supports_tensor_4d_tma,
-                has_row_epilogue=self._cute_flash_has_row_epilogue,
-                plain_row_body=self._cute_flash_plain_row_body,
-                has_score_modifiers=self._cute_flash_has_score_modifiers,
-                score_modifier_kinds=self._cute_flash_score_modifier_kinds,
-                topology_override=topology_override,
-                pipeline_family_override=pipeline_family_override,
-                head_dim_v=self._cute_flash_head_dim_v,
-                kv_group=self._cute_flash_kv_group,
-                fast_math=self._cute_flash_fast_math,
-            )
-            self._cute_flash_fragments_cache[key] = cached
-        return dict(cached)
+    @property
+    def tcgen05(self) -> CuteTcgen05Config:
+        """The CuTe tcgen05 GEMM facade (``_cute_tcgen05_config``).
 
-    def _resolve_cute_flash_config(
-        self, config: Mapping[str, object]
-    ) -> FlashAttentionConfig:
+        Built in ``__init__`` by ``BackendSearchSurface.new_spec_state``: one
+        ``CuteTcgen05Config`` per CuTe spec.  Every other backend's spec stores
+        ``None`` in the slot and nothing in core reads it (the per-block thread
+        knobs ask ``BackendSearchSurface.pins_thread_knobs``), so the return
+        type describes the CuTe case only.  The setter exists for tests that
+        install a stand-in.
+        """
+        return self._cute_tcgen05_config
+
+    @tcgen05.setter
+    def tcgen05(self, value: CuteTcgen05Config) -> None:
+        self._cute_tcgen05_config = value
+
+    @property
+    def flash_facts(self) -> FlashSurfaceFacts:
+        """This spec's flash surface facts, built from its ``_cute_flash_*``
+        attributes (written by ``enable_cute_flash_search``; tests adjust them
+        directly) and the knob channel captured when the surface was enabled.
+        """
         assert self._cute_flash_head_dim is not None
-        assert self._cute_flash_num_kv is not None
-        flash_config = config
-        if self._cute_flash_requires_ws_overlap:
-            flash_config = {**config, FLASH_PIPELINE_FAMILY_KEY: "ws_overlap"}
-        return resolve_flash_config(
-            self._cute_flash_head_dim,
-            self._cute_flash_num_kv,
-            flash_config,
-            head_dim_v=self._cute_flash_head_dim_v,
-            dtype=self._cute_flash_dtype,
+        return FlashSurfaceFacts(
+            head_dim=self._cute_flash_head_dim,
+            num_kv=self._cute_flash_num_kv,
             num_bh=self._cute_flash_num_bh,
+            tensor_4d_heads=self._cute_flash_tensor_4d_heads,
+            dtype=self._cute_flash_dtype,
+            block_size_targets=self._cute_flash_block_size_targets,
             is_causal=self._cute_flash_is_causal,
             has_kv_tile_pruning=self._cute_flash_has_kv_tile_pruning,
             requires_ws_overlap=self._cute_flash_requires_ws_overlap,
-            has_list_walk=self._cute_flash_has_list_walk,
-            flex_trivial_walk=self._cute_flash_flex_trivial_walk,
             small_biased_candidate=self._cute_flash_small_biased_candidate,
             standard_dense_output=self._cute_flash_standard_dense_output,
+            dense_lse_output=self._cute_flash_dense_lse_output,
             standard_causal_output=self._cute_flash_standard_causal_output,
             tmem_rowmax_compatible=self._cute_flash_tmem_rowmax_compatible,
             causal_resident_compatible=self._cute_flash_causal_resident_compatible,
+            output_requires_tma=self._cute_flash_output_requires_tma,
             supports_tensor_4d_tma=self._cute_flash_supports_tensor_4d_tma,
-            target_device_capability=self.target_device_capability,
-            prefer_packed_reduce=(
-                self._cute_flash_has_kv_tile_pruning
-                or self._cute_flash_requires_ws_overlap
-            ),
-            plain_row_body=self._cute_flash_plain_row_body,
             has_row_epilogue=self._cute_flash_has_row_epilogue,
+            plain_row_body=self._cute_flash_plain_row_body,
             has_score_modifiers=self._cute_flash_has_score_modifiers,
             score_modifier_kinds=self._cute_flash_score_modifier_kinds,
+            device_sm_count=self._cute_flash_device_sm_count,
+            head_dim_v=self._cute_flash_head_dim_v,
             kv_group=self._cute_flash_kv_group,
             fast_math=self._cute_flash_fast_math,
+            has_list_walk=self._cute_flash_has_list_walk,
+            flex_has_score_region=self._cute_flash_flex_has_score_region,
+            flex_has_mask_region=self._cute_flash_flex_has_mask_region,
+            flex_trivial_walk=self._cute_flash_flex_trivial_walk,
+            q_seq=self._cute_flash_q_seq,
+            kv_seq=self._cute_flash_kv_seq,
             flex_aux_smem_candidates=self._cute_flash_flex_aux_smem_candidates,
             flex_prefetch_regs=self._cute_flash_flex_prefetch_regs,
             flex_coalesce_steps=self._cute_flash_flex_coalesce_steps,
             flex_hook_ops=self._cute_flash_flex_hook_ops,
+            env=self._cute_flash_env,
         )
-
-    def _cute_flash_config_topology(self, config: Mapping[str, object]) -> str:
-        """Resolve only structural selectors before validating lowering children."""
-        assert self._cute_flash_num_kv is not None
-        if self._cute_flash_requires_ws_overlap:
-            return "ws_overlap"
-        family = _flash_pipeline_family_flags(config.get(FLASH_PIPELINE_FAMILY_KEY))
-        topology = (
-            family.topology if family is not None else config.get(FLASH_TOPOLOGY_KEY)
-        )
-        if topology in ("fa4", "ws_overlap"):
-            if topology == "fa4" and self._cute_flash_num_kv % 2:
-                return "ws_overlap"
-            return cast("str", topology)
-        # Register-MMA rows support odd KV counts and have their own admission.
-        # The environment can select them when no explicit parent is present.
-        # Resolve only structural selectors so unrelated lowering children keep
-        # their established validation order.
-        structural = {
-            key: value
-            for key, value in config.items()
-            if key in (FLASH_PIPELINE_FAMILY_KEY, *FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS)
-        }
-        return self._resolve_cute_flash_config(structural).topology
-
-    def _legalize_cute_flash_compiler_seed(
-        self, seed: helion.Config | None
-    ) -> helion.Config | None:
-        """Project compiler-owned causal seeds onto a required TMA output path."""
-        if seed is None or not self._cute_flash_output_requires_tma:
-            return seed
-        if self._resolve_cute_flash_config(seed.config).epi_tma:
-            return seed
-        if not self._cute_flash_is_causal:
-            return None
-        projected = helion.Config.from_dict(
-            {
-                **seed.config,
-                FLASH_EPI_TMA_KEY: True,
-                FLASH_EPI_STG_KEY: False,
-                FLASH_EPI_STG_STORE_KEY: "slice",
-                FLASH_EPI_STG_GMEM_KEY: "stage",
-            }
-        )
-        effective = self._resolve_cute_flash_config(projected.config)
-        return projected if effective.epi_tma and not effective.epi_stg else None
-
-    def _legalize_cute_flash_compiler_seeds(
-        self, seeds: Sequence[helion.Config]
-    ) -> list[helion.Config]:
-        """Legalize and deduplicate compiler seeds while preserving rank order."""
-        result: list[helion.Config] = []
-        seen: set[helion.Config] = set()
-        for seed in seeds:
-            projected = self._legalize_cute_flash_compiler_seed(seed)
-            if projected is not None and projected not in seen:
-                result.append(projected)
-                seen.add(projected)
-        return result
-
-    def _normalize_cute_flash(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        """Normalize the flash-attention autotune surface.
-
-        Only runs when ``cute_flash_search_enabled`` is set (the flash detector
-        fired). Active keys are validated against their fragments, while legacy
-        structural keys are projected into the compound pipeline-family key and
-        removed before the config is used as an autotune identity.
-        """
-        if not self.cute_flash_search_enabled:
-            return
-        assert self._cute_flash_head_dim is not None
-        assert self._cute_flash_num_kv is not None
-        # ``q_tile_count`` is a family-derived invariant and is projected back
-        # to its canonical value below.  The historical MMA key accepted any
-        # truthy object, so preserve that fixed-config compatibility before the
-        # active Boolean fragment validates it.
-        if FLASH_MMA_INTERLEAVE_KEY in config:
-            config[FLASH_MMA_INTERLEAVE_KEY] = bool(config[FLASH_MMA_INTERLEAVE_KEY])
-        causal_lpt = config.get(FLASH_CAUSAL_LPT_SWIZZLE_KEY)
-        if (
-            (
-                self._cute_flash_is_causal
-                or self._cute_flash_has_kv_tile_pruning
-                or self._cute_flash_has_list_walk
-            )
-            and type(causal_lpt) is int
-            and self._cute_flash_num_bh is not None
-        ):
-            # A causal launch group wider than the grid (a config carried over
-            # from a larger grid) names the whole-grid order; the resolver
-            # projects the explicit stateful lowering's width below.
-            config[FLASH_CAUSAL_LPT_SWIZZLE_KEY] = min(
-                causal_lpt, max(self._cute_flash_num_bh, 1)
-            )
-        config.update(
-            _flash_resident_softmax_overrides(config.get(FLASH_SOFTMAX_LOWERING_KEY))
-        )
-        block_size_targets = self._cute_flash_block_size_target_list()
-        if fix_invalid:
-            config["block_sizes"] = list(block_size_targets)
-            config["pid_type"] = "flat"
-            self._normalize_cute_flash_default_sequence(config, "l2_groupings", 1)
-            self._normalize_cute_flash_default_sequence(config, "num_threads", 0)
-            self._normalize_cute_flash_default_sequence(config, "cute_vector_widths", 1)
-            self._normalize_cute_flash_default_sequence(
-                config, "cute_lane_layouts", "blocked"
-            )
-            self._normalize_cute_flash_default_loop_orders(config)
-            config.pop("epilogue_subtile", None)
-        elif not self._is_cute_flash_config_envelope(config, block_size_targets):
-            return
-
-        has_legacy_structural_config = any(
-            config.get(key) is not None for key in FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS
-        )
-        legacy_effective = None
-        if has_legacy_structural_config and FLASH_PIPELINE_FAMILY_KEY not in config:
-            legacy_resolution_config = {
-                key: config[key]
-                for key in FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS
-                if key in config
-            }
-            if FLASH_PERSISTENT_KEY in config:
-                legacy_resolution_config[FLASH_PERSISTENT_KEY] = config[
-                    FLASH_PERSISTENT_KEY
-                ]
-            legacy_effective = self._resolve_cute_flash_config(legacy_resolution_config)
-        requested_family = _flash_pipeline_family_flags(
-            config.get(FLASH_PIPELINE_FAMILY_KEY)
-        )
-        if (
-            self._cute_flash_requires_ws_overlap
-            or (
-                requested_family is not None
-                and requested_family.topology == "ws_overlap"
-            )
-            or (
-                legacy_effective is not None
-                and legacy_effective.topology == "ws_overlap"
-            )
-        ):
-            # Resolve the parent before expanding a compound packet: an inactive
-            # child must not turn a legacy WS parent into an FA4 family.
-            _normalize_cute_flash_ws_inactive_values(config)
-        config.update(
-            _flash_compound_exp2_packet_overrides(
-                self._cute_flash_head_dim,
-                self._cute_flash_num_kv,
-                config,
-                dtype=self._cute_flash_dtype,
-                is_causal=self._cute_flash_is_causal,
-                has_kv_tile_pruning=self._cute_flash_has_kv_tile_pruning,
-                requires_ws_overlap=self._cute_flash_requires_ws_overlap,
-                small_biased_candidate=self._cute_flash_small_biased_candidate,
-                standard_dense_output=self._cute_flash_standard_dense_output,
-                standard_causal_output=self._cute_flash_standard_causal_output,
-                head_dim_v=self._cute_flash_head_dim_v,
-                fast_math=self._cute_flash_fast_math,
-            )
-        )
-        if self._cute_flash_requires_ws_overlap:
-            config[FLASH_PIPELINE_FAMILY_KEY] = "ws_overlap"
-            topology_override = "ws_overlap"
-            pipeline_family_override = "ws_overlap"
-        else:
-            requested_family = _flash_pipeline_family_flags(
-                config.get(FLASH_PIPELINE_FAMILY_KEY)
-            )
-            if requested_family is not None:
-                requested_family_name = str(config[FLASH_PIPELINE_FAMILY_KEY])
-                if (
-                    requested_family.tensor_4d_tma
-                    and not self._cute_flash_supports_tensor_4d_tma
-                ):
-                    effective_family = self._resolve_cute_flash_config(
-                        {FLASH_PIPELINE_FAMILY_KEY: requested_family_name}
-                    ).pipeline_family
-                    pipeline_family_override = effective_family
-                    effective_flags = _flash_pipeline_family_flags(effective_family)
-                    assert effective_flags is not None
-                    topology_override = effective_flags.topology
-                else:
-                    pipeline_family_override = requested_family_name
-                    topology_override = requested_family.topology
-            else:
-                pipeline_family_override = (
-                    legacy_effective.pipeline_family
-                    if legacy_effective is not None
-                    else None
-                )
-                valid_manual_topologies = {"fa4", "ws_overlap", ROW_MMA_FAMILY}
-                topology_value = config.get(FLASH_TOPOLOGY_KEY)
-                topology_override = (
-                    topology_value
-                    if topology_value in valid_manual_topologies
-                    else None
-                )
-
-        def make_fragments(
-            topology: str | None,
-            family: str | None,
-        ) -> dict[str, ConfigSpecFragment]:
-            return self._cute_flash_autotune_fragments(topology, family)
-
-        if (
-            fix_invalid
-            and self._cute_flash_output_requires_tma
-            and pipeline_family_override is not None
-        ):
-            requested_effective = self._resolve_cute_flash_config(
-                {
-                    FLASH_PIPELINE_FAMILY_KEY: pipeline_family_override,
-                    FLASH_EPI_TMA_KEY: True,
-                    FLASH_EPI_STG_KEY: False,
-                }
-            )
-            if not requested_effective.epi_tma:
-                config.pop(FLASH_PIPELINE_FAMILY_KEY, None)
-                topology_override = None
-                pipeline_family_override = None
-
-        fragments = make_fragments(
-            cast("str | None", topology_override), pipeline_family_override
-        )
-        fragment_family = _flash_pipeline_family_flags(
-            fragments[FLASH_PIPELINE_FAMILY_KEY].default()
-        )
-        if fragment_family is not None and fragment_family.topology == "ws_overlap":
-            # Fixed configs may contain old FA4 values for inactive WS fields.
-            # Keep those aliases out of the search fragments; unknown values
-            # still reach strict membership validation below.
-            _normalize_cute_flash_ws_inactive_values(config)
-        e2e_offset_was_present = FLASH_E2E_OFFSET_KEY in config
-        e2e_offset0_was_present = FLASH_E2E_OFFSET0_KEY in config
-        e2e_offset_keys = (FLASH_E2E_OFFSET_KEY, FLASH_E2E_OFFSET0_KEY)
-        explicit_e2e_offsets = {
-            key: config[key] for key in e2e_offset_keys if key in config
-        }
-        for key, fragment in fragments.items():
-            choices = cast("EnumFragment", fragment).choices
-            if key in config:
-                if config[key] not in choices:
-                    if key in e2e_offset_keys:
-                        # Legacy explicit e2e frequency overrides can make offsets
-                        # outside the autotune fragment valid. Validate the effective
-                        # cadence after the e2e keys have been normalized below.
-                        pass
-                    elif fix_invalid:
-                        config[key] = fragment.default()
-                    else:
-                        raise InvalidConfig(
-                            f"{key} must be one of {list(choices)!r}, "
-                            f"got {config[key]!r}"
-                        )
-            else:
-                if key not in (*e2e_offset_keys, FLASH_PIPELINE_FAMILY_KEY):
-                    config[key] = fragment.default()
-        if FLASH_PIPELINE_FAMILY_KEY not in config:
-            family_fragment = fragments[FLASH_PIPELINE_FAMILY_KEY]
-            config[FLASH_PIPELINE_FAMILY_KEY] = (
-                legacy_effective.pipeline_family
-                if legacy_effective is not None
-                else family_fragment.default()
-            )
-
-        effective = self._resolve_cute_flash_config(config)
-        if self._cute_flash_output_requires_tma and not effective.epi_tma:
-            if not fix_invalid:
-                raise InvalidConfig(
-                    f"{FLASH_EPI_TMA_KEY}=False is not legal for this output shape"
-                )
-            config[FLASH_EPI_TMA_KEY] = True
-            config[FLASH_EPI_STG_KEY] = False
-            effective = self._resolve_cute_flash_config(config)
-            if not effective.epi_tma:
-                repair_fragments = make_fragments(None, None)
-                family_fragment = cast(
-                    "EnumFragment", repair_fragments[FLASH_PIPELINE_FAMILY_KEY]
-                )
-                for family in family_fragment.choices:
-                    repaired = self._resolve_cute_flash_config(
-                        {
-                            **config,
-                            FLASH_PIPELINE_FAMILY_KEY: family,
-                            FLASH_EPI_TMA_KEY: True,
-                            FLASH_EPI_STG_KEY: False,
-                        }
-                    )
-                    if repaired.epi_tma:
-                        config[FLASH_PIPELINE_FAMILY_KEY] = family
-                        effective = repaired
-                        fragments = repair_fragments
-                        break
-            if not effective.epi_tma:
-                raise InvalidConfig(
-                    "CuTe flash output requires TMA, but no legal TMA output "
-                    "schedule is available"
-                )
-        effective_topology = effective.topology
-        config.update(flash_effective_config_values(effective))
-        if effective.softmax_lowering in ("resident_value_graph", "resident_stateful"):
-            # The value graph owns its all-XU cadence. Legacy aliases and
-            # inherited offsets must not reintroduce an inactive split schedule.
-            for key in (FLASH_EXP2_IMPL_KEY, FLASH_E2E_FREQ_KEY, FLASH_E2E_RES_KEY):
-                config.pop(key, None)
-        elif effective_topology == "fa4":
-            config.update(explicit_e2e_offsets)
-            if effective.alternating_warpgroups:
-                # Both softmax warpgroups of the alternating family process
-                # the same rows: one emulation phase. Keep the resolver's pin
-                # in the search identity so offsets differing only in the
-                # second phase do not name the same program twice.
-                config[FLASH_E2E_OFFSET0_KEY] = config[FLASH_E2E_OFFSET_KEY]
-        e2e_schedule_default = _flash_e2e_schedule_default(
-            effective_topology, self._cute_flash_head_dim
-        )
-        exp2_impl, e2e_freq, e2e_res = _flash_parse_e2e_schedule(
-            str(config[FLASH_E2E_SCHEDULE_KEY]), e2e_schedule_default
-        )
-        if FLASH_EXP2_IMPL_KEY in config:
-            exp2_impl = str(config[FLASH_EXP2_IMPL_KEY])
-        if FLASH_E2E_FREQ_KEY in config:
-            e2e_freq = cast("int", config[FLASH_E2E_FREQ_KEY])
-        if FLASH_E2E_RES_KEY in config:
-            e2e_res = cast("int", config[FLASH_E2E_RES_KEY])
-        _impl, e2e_freq, e2e_res, _schedule = _flash_normalize_e2e_params(
-            exp2_impl,
-            e2e_freq,
-            e2e_res,
-            e2e_schedule_default,
-        )
-        masked_e2e_schedule = str(config.get(FLASH_MASKED_E2E_SCHEDULE_KEY, "inherit"))
-        _masked_schedule, masked_e2e_freq, masked_e2e_res = (
-            _flash_masked_e2e_schedule_params(
-                masked_e2e_schedule,
-                e2e_schedule_default,
-                e2e_freq,
-                e2e_res,
-            )
-        )
-        if not (
-            self._cute_flash_is_causal
-            or self._cute_flash_has_kv_tile_pruning
-            or self._cute_flash_has_list_walk
-        ):
-            masked_e2e_freq = e2e_freq
-            masked_e2e_res = e2e_res
-        e2e_offset_period = _flash_e2e_offset_period(
-            e2e_freq,
-            e2e_res,
-            masked_e2e_freq,
-            masked_e2e_res,
-        )
-        if (
-            e2e_offset_period > 0
-            and effective_topology == "fa4"
-            and self._cute_flash_head_dim == 64
-        ):
-            split_default_freq = e2e_freq if e2e_res > 0 else masked_e2e_freq
-            schedule_default_offset = split_default_freq // 8
-        else:
-            schedule_default_offset = 0
-        default_offset = schedule_default_offset
-        env_offset = _flash_env_get("HELION_CUTE_FLASH_E2E_OFFSET")
-        if env_offset is not None:
-            default_offset = int(env_offset)
-            if e2e_offset_period == 0:
-                default_offset = 0
-            elif default_offset < 0:
-                default_offset = schedule_default_offset
-            else:
-                default_offset %= e2e_offset_period
-        if not e2e_offset_was_present:
-            config[FLASH_E2E_OFFSET_KEY] = default_offset
-        default_offset0 = 0
-        env_offset0 = _flash_env_get("HELION_CUTE_FLASH_E2E_OFFSET0")
-        if env_offset0 is not None:
-            env_offset0_value = int(env_offset0)
-            if e2e_offset_period == 0:
-                default_offset0 = 0
-            elif env_offset0_value < 0:
-                default_offset0 %= e2e_offset_period
-            else:
-                default_offset0 = env_offset0_value % e2e_offset_period
-        if not e2e_offset0_was_present:
-            config[FLASH_E2E_OFFSET0_KEY] = default_offset0
-        for key, default in (
-            (FLASH_E2E_OFFSET_KEY, default_offset),
-            (FLASH_E2E_OFFSET0_KEY, default_offset0),
-        ):
-            e2e_offset_value = config[key]
-            if not isinstance(e2e_offset_value, int):
-                if fix_invalid:
-                    config[key] = default
-                    e2e_offset_value = default
-                else:
-                    raise InvalidConfig(
-                        f"{key} must be an integer, got {e2e_offset_value!r}"
-                    )
-            e2e_offset = e2e_offset_value
-            e2e_offset_invalid = (
-                e2e_offset != 0
-                if e2e_offset_period == 0
-                else e2e_offset < 0 or e2e_offset >= e2e_offset_period
-            )
-            if e2e_offset_invalid:
-                if fix_invalid:
-                    config[key] = _flash_normalize_e2e_offset(
-                        e2e_offset, default, e2e_offset_period
-                    )
-                else:
-                    expected = (
-                        [0]
-                        if e2e_offset_period == 0
-                        else list(range(e2e_offset_period))
-                    )
-                    raise InvalidConfig(
-                        f"{key} must be one of {expected!r} for "
-                        f"{FLASH_E2E_SCHEDULE_KEY}={config[FLASH_E2E_SCHEDULE_KEY]!r}, "
-                        f"got {e2e_offset!r}"
-                    )
-        self._normalize_cute_flash_register_budget(
-            config,
-            fragments,
-            effective_topology,
-            fix_invalid=fix_invalid,
-        )
-        for key in FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS:
-            config.pop(key, None)
-
-    def _normalize_cute_flash_register_budget(
-        self,
-        config: dict[str, object],
-        fragments: Mapping[str, ConfigSpecFragment],
-        effective_topology: str,
-        *,
-        fix_invalid: bool,
-    ) -> None:
-        if effective_topology != "fa4":
-            return
-        softmax_regs = config.get(FLASH_SOFTMAX_REGS_KEY)
-        corr_regs = config.get(FLASH_CORR_REGS_KEY)
-        other_regs = config.get(FLASH_OTHER_REGS_KEY)
-        if (
-            type(softmax_regs) is not int
-            or type(corr_regs) is not int
-            or type(other_regs) is not int
-        ):
-            return
-        budget = 2 * softmax_regs + corr_regs + other_regs
-        if budget <= 512:
-            return
-        message = (
-            "FA4 register budget exceeds 512: "
-            f"2 * {FLASH_SOFTMAX_REGS_KEY} ({softmax_regs}) + "
-            f"{FLASH_CORR_REGS_KEY} ({corr_regs}) + "
-            f"{FLASH_OTHER_REGS_KEY} ({other_regs}) = {budget}"
-        )
-        if not fix_invalid:
-            raise InvalidConfig(message)
-
-        def _int_choices(key: str) -> tuple[int, ...]:
-            fragment = cast("EnumFragment", fragments[key])
-            return tuple(value for value in fragment.choices if type(value) is int)
-
-        current = (softmax_regs, corr_regs, other_regs)
-        best: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
-        for softmax_candidate in _int_choices(FLASH_SOFTMAX_REGS_KEY):
-            for corr_candidate in _int_choices(FLASH_CORR_REGS_KEY):
-                for other_candidate in _int_choices(FLASH_OTHER_REGS_KEY):
-                    candidate = (softmax_candidate, corr_candidate, other_candidate)
-                    if 2 * softmax_candidate + corr_candidate + other_candidate > 512:
-                        continue
-                    score = (
-                        sum(a != b for a, b in zip(candidate, current, strict=True)),
-                        sum(
-                            abs(a - b) for a, b in zip(candidate, current, strict=True)
-                        ),
-                        -softmax_candidate,
-                    )
-                    if best is None or score < best[0]:
-                        best = (score, candidate)
-        if best is None:
-            raise InvalidConfig(message)
-        _score, (softmax_regs, corr_regs, other_regs) = best
-        config[FLASH_SOFTMAX_REGS_KEY] = softmax_regs
-        config[FLASH_CORR_REGS_KEY] = corr_regs
-        config[FLASH_OTHER_REGS_KEY] = other_regs
-
-    def enable_cute_flash_search(
-        self,
-        *,
-        head_dim: int,
-        num_kv: int,
-        num_bh: int | None = None,
-        tensor_4d_heads: int | None = None,
-        dtype: torch.dtype = torch.float16,
-        block_size_targets: Mapping[int, int],
-        is_causal: bool = False,
-        has_kv_tile_pruning: bool = False,
-        requires_ws_overlap: bool = False,
-        small_biased_candidate: bool = False,
-        standard_dense_output: bool = False,
-        standard_causal_output: bool = False,
-        tmem_rowmax_compatible: bool | None = None,
-        causal_resident_compatible: bool = False,
-        output_requires_tma: bool = False,
-        supports_tensor_4d_tma: bool = True,
-        has_row_epilogue: bool = False,
-        plain_row_body: bool = True,
-        has_score_modifiers: bool = False,
-        score_modifier_kinds: Sequence[str] = (),
-        device_sm_count: int = 0,
-        head_dim_v: int | None = None,
-        kv_group: int = 1,
-        fast_math: bool = False,
-        has_list_walk: bool = False,
-        flex_has_score_region: bool = False,
-        flex_has_mask_region: bool = False,
-        flex_trivial_walk: bool = False,
-        q_seq: int | None = None,
-        kv_seq: int | None = None,
-        flex_aux_smem_candidates: Sequence[int] = (),
-        flex_prefetch_regs: Sequence[int] = (),
-        flex_coalesce_steps: Sequence[int] = (),
-        flex_hook_ops: int = 0,
-    ) -> None:
-        self.cute_attention_generic_fallback_enabled = False
-        self._cute_attention_generic_fallback_block_size_targets = {}
-        self.cute_flash_search_enabled = True
-        self._cute_flash_device_sm_count = device_sm_count
-        self._cute_flash_fragments_cache.clear()
-        self._cute_flash_fragments_env_fingerprint = None
-        self._cute_flash_head_dim = head_dim
-        self._cute_flash_head_dim_v = (
-            None if head_dim_v is None or head_dim_v == head_dim else head_dim_v
-        )
-        self._cute_flash_num_kv = num_kv
-        self._cute_flash_num_bh = num_bh
-        self._cute_flash_kv_group = kv_group
-        self._cute_flash_tensor_4d_heads = tensor_4d_heads
-        self._cute_flash_dtype = dtype
-        self._cute_flash_is_causal = is_causal
-        self._cute_flash_has_kv_tile_pruning = has_kv_tile_pruning
-        self._cute_flash_requires_ws_overlap = requires_ws_overlap
-        self._cute_flash_has_list_walk = has_list_walk
-        self._cute_flash_small_biased_candidate = small_biased_candidate
-        self._cute_flash_standard_dense_output = standard_dense_output
-        self._cute_flash_standard_causal_output = standard_causal_output
-        self._cute_flash_causal_resident_compatible = causal_resident_compatible
-        self._cute_flash_tmem_rowmax_compatible = (
-            standard_dense_output or standard_causal_output
-            if tmem_rowmax_compatible is None
-            else tmem_rowmax_compatible
-        )
-        self._cute_flash_output_requires_tma = output_requires_tma
-        self._cute_flash_supports_tensor_4d_tma = supports_tensor_4d_tma
-        self._cute_flash_has_row_epilogue = has_row_epilogue
-        self._cute_flash_plain_row_body = plain_row_body
-        self._cute_flash_has_score_modifiers = has_score_modifiers
-        self._cute_flash_score_modifier_kinds = tuple(score_modifier_kinds)
-        self._cute_flash_fast_math = fast_math
-        self._cute_flash_has_list_walk = has_list_walk
-        self._cute_flash_flex_has_score_region = flex_has_score_region
-        self._cute_flash_flex_has_mask_region = flex_has_mask_region
-        self._cute_flash_flex_trivial_walk = flex_trivial_walk
-        self._cute_flash_q_seq = q_seq
-        self._cute_flash_kv_seq = kv_seq
-        self._cute_flash_flex_aux_smem_candidates = tuple(flex_aux_smem_candidates)
-        self._cute_flash_flex_prefetch_regs = tuple(flex_prefetch_regs)
-        self._cute_flash_flex_coalesce_steps = tuple(flex_coalesce_steps)
-        self._cute_flash_flex_hook_ops = flex_hook_ops
-        self._cute_flash_block_size_targets = dict(block_size_targets)
-        for block_id, target in block_size_targets.items():
-            spec = self.block_sizes.block_id_lookup(block_id)
-            spec.autotuner_min = target
-            spec.max_size = target
-
-    def enable_cute_flash_gated_search(
-        self,
-        *,
-        block_size_targets: Mapping[int, int],
-        kv_block_id: int,
-        kv_tile_choices: Sequence[int],
-        kv_stage_choices: Sequence[int],
-        kv_stage_default: int,
-        gate_warpgroup_choices: Sequence[int] = (1,),
-        gate_warpgroup_default: int = 1,
-        kv_stage_choices_by_tile: Mapping[tuple[int, int], Sequence[int]] | None = None,
-        q_block_id: int | None = None,
-        q_tile_choices: Sequence[int] = (128,),
-    ) -> None:
-        """Enable the gated (softmax-free) fused attention surface.
-
-        Restricts the query block size to the fused body's row tiles (128, or
-        also 64) and the KV block size to its tile widths (the detector fires
-        only there) and exposes the K/V TMA ring depth and the number of gate
-        warpgroups.
-        """
-        self.cute_flash_gated_search_enabled = True
-        self._cute_flash_gated_block_size_targets = dict(block_size_targets)
-        self._cute_flash_gated_kv_block_id = kv_block_id
-        self._cute_flash_gated_q_block_id = q_block_id
-        self._cute_flash_gated_q_tile_choices = tuple(sorted(q_tile_choices))
-        self._cute_flash_gated_kv_tile_choices = tuple(sorted(kv_tile_choices))
-        self._cute_flash_gated_kv_stage_choices = tuple(kv_stage_choices)
-        self._cute_flash_gated_kv_stage_default = kv_stage_default
-        self._cute_flash_gated_gate_warpgroup_choices = tuple(gate_warpgroup_choices)
-        self._cute_flash_gated_gate_warpgroup_default = gate_warpgroup_default
-        self._cute_flash_gated_kv_stage_choices_by_tile = {
-            tile: tuple(stages)
-            for tile, stages in (kv_stage_choices_by_tile or {}).items()
-        }
-        for block_id, target in block_size_targets.items():
-            spec = self.block_sizes.block_id_lookup(block_id)
-            if block_id == kv_block_id:
-                spec.autotuner_min = min(self._cute_flash_gated_kv_tile_choices)
-                spec.max_size = max(self._cute_flash_gated_kv_tile_choices)
-                if min(self._cute_flash_gated_q_tile_choices) < spec.max_size:
-                    # The frontend caps a KV loop bounded by the query tile
-                    # (``hl.tile(0, tile_q.end)``) at the query block size.  The
-                    # fused body walks each work item's KV range independently
-                    # of the tile height, so a 128-column KV tile over a 64-row
-                    # query tile is legal (and the efficient shape).
-                    spec.bounded_by_block_id = None
-            elif block_id == q_block_id:
-                spec.autotuner_min = min(self._cute_flash_gated_q_tile_choices)
-                spec.max_size = max(self._cute_flash_gated_q_tile_choices)
-                # The 128-row tile stays the default; 64 rows is a search choice.
-                spec.default_size = target
-            else:
-                spec.autotuner_min = target
-                spec.max_size = target
-
-    def _cute_flash_gated_tiles(self) -> list[tuple[int, int]]:
-        """Every fused (query rows, KV tile) shape with a ring depth that fits
-        shared memory: tallest query tile and widest KV tile first."""
-        by_tile = self._cute_flash_gated_kv_stage_choices_by_tile
-        return [
-            (q_tile, kv_tile)
-            for q_tile in sorted(self._cute_flash_gated_q_tile_choices, reverse=True)
-            for kv_tile in sorted(self._cute_flash_gated_kv_tile_choices, reverse=True)
-            if not by_tile or by_tile.get((q_tile, kv_tile))
-        ]
-
-    def _cute_flash_gated_block_size_lists(self) -> list[list[int]]:
-        """The block sizes of every fused tile shape (``_cute_flash_gated_tiles`` order)."""
-        base = self._cute_flash_gated_block_size_target_list()
-        kv_block_id = self._cute_flash_gated_kv_block_id
-        assert kv_block_id is not None
-        kv_index = self.block_sizes.block_id_to_index(kv_block_id)
-        q_block_id = self._cute_flash_gated_q_block_id
-        q_index = (
-            self.block_sizes.block_id_to_index(q_block_id)
-            if q_block_id is not None
-            else None
-        )
-        result: list[list[int]] = []
-        for q_tile, kv_tile in self._cute_flash_gated_tiles():
-            block_sizes = list(base)
-            block_sizes[kv_index] = kv_tile
-            if q_index is not None:
-                block_sizes[q_index] = q_tile
-            result.append(block_sizes)
-        return result
-
-    def _cute_flash_gated_block_size_target_list(self) -> list[int]:
-        targets: list[int | None] = [None] * len(self.block_sizes)
-        for block_id, target in self._cute_flash_gated_block_size_targets.items():
-            targets[self.block_sizes.block_id_to_index(block_id)] = target
-        if any(target is None for target in targets):
-            raise InvalidConfig(
-                "CuTe gated attention search has incomplete block sizes"
-            )
-        return [target for target in targets if target is not None]
-
-    def cute_flash_gated_seed_configs(self) -> list[helion.Config]:
-        if not self.cute_flash_gated_search_enabled:
-            return []
-        from .._compiler.cute.cute_flash_gated import gated_seed_configs
-
-        return gated_seed_configs(
-            self._cute_flash_gated_block_size_lists(),
-            self._cute_flash_gated_kv_stage_choices,
-            self._cute_flash_gated_kv_stage_default,
-            tiles=self._cute_flash_gated_tiles(),
-            kv_stage_choices_by_tile=self._cute_flash_gated_kv_stage_choices_by_tile,
-        )
-
-    def _cute_flash_gated_kv_tile(self, config: dict[str, object]) -> int:
-        """The KV tile width of a config on the gated surface."""
-        kv_block_id = self._cute_flash_gated_kv_block_id
-        assert kv_block_id is not None
-        value = config.get("block_sizes")
-        assert isinstance(value, (list, tuple))
-        kv_tile = value[self.block_sizes.block_id_to_index(kv_block_id)]
-        assert isinstance(kv_tile, int)
-        return kv_tile
-
-    def _cute_flash_gated_q_tile(self, config: dict[str, object]) -> int:
-        """The query tile height of a config on the gated surface."""
-        q_block_id = self._cute_flash_gated_q_block_id
-        if q_block_id is None:
-            return max(self._cute_flash_gated_q_tile_choices)
-        value = config.get("block_sizes")
-        assert isinstance(value, (list, tuple))
-        q_tile = value[self.block_sizes.block_id_to_index(q_block_id)]
-        assert isinstance(q_tile, int)
-        return q_tile
-
-    def _normalize_cute_flash_gated(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        """Normalize the gated attention surface (see ``_normalize_cute_flash``)."""
-        if not self.cute_flash_gated_search_enabled:
-            return
-        block_size_lists = self._cute_flash_gated_block_size_lists()
-        block_size_targets = block_size_lists[0]
-        if fix_invalid:
-            if config.get("block_sizes") not in block_size_lists:
-                config["block_sizes"] = list(block_size_targets)
-            config["pid_type"] = "flat"
-            self._normalize_cute_flash_default_sequence(config, "l2_groupings", 1)
-            self._normalize_cute_flash_default_sequence(config, "num_threads", 0)
-            self._normalize_cute_flash_default_sequence(config, "cute_vector_widths", 1)
-            self._normalize_cute_flash_default_sequence(
-                config, "cute_lane_layouts", "blocked"
-            )
-            self._normalize_cute_flash_default_loop_orders(config)
-            config.pop("epilogue_subtile", None)
-        elif not any(
-            self._is_cute_flash_config_envelope(config, block_sizes)
-            for block_sizes in block_size_lists
-        ):
-            return
-        from .._compiler.cute.cute_flash_gated import gated_kv_stage_default
-
-        # The legal ring depths depend on the tile shape (shared memory), so
-        # validate against the config's own tile.
-        kv_tile = self._cute_flash_gated_kv_tile(config)
-        choices = self._cute_flash_gated_kv_stage_choices_by_tile.get(
-            (self._cute_flash_gated_q_tile(config), kv_tile),
-            self._cute_flash_gated_kv_stage_choices,
-        )
-        stage_default = (
-            self._cute_flash_gated_kv_stage_default
-            if self._cute_flash_gated_kv_stage_default in choices
-            else gated_kv_stage_default(choices)
-        )
-        value = config.get(FLASH_KV_STAGE_KEY)
-        if value is None:
-            config[FLASH_KV_STAGE_KEY] = stage_default
-        elif value not in choices:
-            if not fix_invalid:
-                raise InvalidConfig(
-                    f"{FLASH_KV_STAGE_KEY} must be one of {list(choices)!r} "
-                    f"for block_sizes {config.get('block_sizes')!r}, got {value!r}"
-                )
-            config[FLASH_KV_STAGE_KEY] = stage_default
-        from .._compiler.cute.cute_flash_gated import FLASH_GATE_WARPGROUPS_KEY
-        from .._compiler.cute.cute_flash_gated import gated_gate_warpgroup_choices
-        from .._compiler.cute.cute_flash_gated import gated_gate_warpgroup_default
-
-        # The legal warpgroup counts depend on the tile (its chunks must split
-        # evenly among the warpgroups), so validate against the config's own.
-        wg_choices = tuple(
-            g
-            for g in gated_gate_warpgroup_choices(
-                self._cute_flash_gated_q_tile(config),
-                self._cute_flash_gated_kv_tile(config),
-            )
-            if g in self._cute_flash_gated_gate_warpgroup_choices
-        ) or (1,)
-        wg_default = gated_gate_warpgroup_default(wg_choices)
-        wgs = config.get(FLASH_GATE_WARPGROUPS_KEY)
-        if wgs is None:
-            config[FLASH_GATE_WARPGROUPS_KEY] = wg_default
-        elif wgs not in wg_choices:
-            if not fix_invalid:
-                raise InvalidConfig(
-                    f"{FLASH_GATE_WARPGROUPS_KEY} must be one of {list(wg_choices)!r} "
-                    f"for block_sizes {config.get('block_sizes')!r}, got {wgs!r}"
-                )
-            config[FLASH_GATE_WARPGROUPS_KEY] = wg_default
-
-    def enable_cute_chunk_recurrence_search(self, *, preferred_partitions: int) -> None:
-        """Expose the exact BT16 recurrence schedule as CuTe search knobs."""
-
-        if preferred_partitions not in (2, 4):
-            raise ValueError(
-                "unsupported chunk-recurrence DV partition count: "
-                f"{preferred_partitions}"
-            )
-        alternate = 4 if preferred_partitions == 2 else 2
-        self.cute_chunk_recurrence_dv_partitions = EnumFragment(
-            choices=(preferred_partitions, alternate)
-        )
-        self.cute_chunk_recurrence_register_cap = EnumFragment(
-            choices=VALID_CUTE_CHUNK_RECURRENCE_REGISTER_CAPS
-        )
-
-    def enable_cute_gdn_recurrence_search(
-        self,
-        *,
-        value_block_id: int,
-        stage_choices_by_tile: Mapping[tuple[int, int], Sequence[int]],
-        epilogue_warp_choices: Sequence[int],
-        mma_m_choices_by_tile: Mapping[tuple[int, int], Sequence[int]],
-        token_group_choices_by_tile: Mapping[tuple[int, int, int], Sequence[int]],
-    ) -> None:
-        """Expose the gdn recurrence TMA ring depth, epilogue warp count,
-        tcgen05 M and token group count.
-
-        ``mma_m_choices_by_tile`` maps every (dstate tile, epilogue warps)
-        pair the planner lowers (the candidate tiles first, then the wider
-        admitted tiles the ``block_sizes`` search reaches for a
-        non-power-of-two dstate) to its legal MMA heights, preferred first;
-        ``stage_choices_by_tile`` maps every (tile, M) pair to its legal ring
-        depths and ``token_group_choices_by_tile`` every (tile, warps, M)
-        triple to its pipelined token groups.  Each search domain is the
-        union of its map's values so each per-tile seed is legal as written,
-        and :meth:`normalize` re-validates the values against the selected
-        tile: a defaulted value follows the tile, an explicit value the tile
-        cannot take is rejected.
-        """
-
-        mma_m_choices: list[int] = []
-        for choices in mma_m_choices_by_tile.values():
-            for mma_m in choices:
-                if mma_m not in mma_m_choices:
-                    mma_m_choices.append(mma_m)
-        stage_choices: list[int] = []
-        for choices in stage_choices_by_tile.values():
-            for stages in choices:
-                if stages not in stage_choices:
-                    stage_choices.append(stages)
-        group_choices: list[int] = []
-        for choices in token_group_choices_by_tile.values():
-            for groups in choices:
-                if groups not in group_choices:
-                    group_choices.append(groups)
-        if (
-            not stage_choices
-            or not epilogue_warp_choices
-            or not mma_m_choices
-            or not group_choices
-        ):
-            raise ValueError("gdn recurrence search requires at least one choice")
-        self.cute_gdn_recurrence_value_block_id = value_block_id
-        self.cute_gdn_recurrence_mma_m_choices_by_tile = {
-            tile: tuple(choices) for tile, choices in mma_m_choices_by_tile.items()
-        }
-        # The full 128-row tile leads the domain: it is legal for every
-        # tile, so a config that leaves the knob out keeps the full MMA.
-        self.cute_gdn_recurrence_mma_m = EnumFragment(
-            choices=tuple(sorted(mma_m_choices, reverse=True))
-        )
-        self.cute_gdn_recurrence_stage_choices_by_tile = {
-            tile: tuple(choices) for tile, choices in stage_choices_by_tile.items()
-        }
-        self.cute_gdn_recurrence_stages = EnumFragment(choices=tuple(stage_choices))
-        self.cute_gdn_recurrence_epilogue_warps = EnumFragment(
-            choices=tuple(epilogue_warp_choices)
-        )
-        self.cute_gdn_recurrence_token_group_choices_by_tile = {
-            tile: tuple(choices)
-            for tile, choices in token_group_choices_by_tile.items()
-        }
-        self.cute_gdn_recurrence_token_groups = EnumFragment(
-            choices=tuple(group_choices)
-        )
-
-    def enable_cute_mma_dag_search(self, facts: CuteMmaDagFacts) -> None:
-        """Expose the warp-MMA recurrence mode, warp count and stage depth.
-
-        ``off`` leads the mode domain so a config that leaves the knob out
-        keeps the ordinary lowering; the seed heuristic (and, on validated
-        targets, the promoted default) selects ``warp``.
-        """
-        self.cute_mma_dag_facts = facts
-        modes = MMA_DAG_MODES
-        if facts.tcgen05 is not None:
-            modes = (*modes, MMA_DAG_TCGEN05)
-        self.cute_mma_dag = EnumFragment(choices=modes)
-        self.cute_mma_dag_warps = EnumFragment(
-            choices=(
-                MMA_DAG_DEFAULT_WARPS,
-                *(w for w in MMA_DAG_WARP_CHOICES if w != MMA_DAG_DEFAULT_WARPS),
-            )
-        )
-        self.cute_mma_dag_stages = EnumFragment(
-            choices=(
-                MMA_DAG_DEFAULT_STAGES,
-                *(s for s in MMA_DAG_STAGE_CHOICES if s != MMA_DAG_DEFAULT_STAGES),
-            )
-        )
-        self.cute_mma_dag_store = EnumFragment(choices=MMA_DAG_STORE_CHOICES)
-        self.cute_mma_dag_exchange = EnumFragment(choices=MMA_DAG_EXCHANGE_CHOICES)
-        self.cute_mma_dag_pass_warps = EnumFragment(choices=MMA_DAG_PASS_WARPS_CHOICES)
-        self.cute_mma_dag_loads = EnumFragment(choices=MMA_DAG_LOADS_CHOICES)
-
-    def _normalize_cute_mma_dag(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        """Validate the warp-MMA dataflow knobs against the selected tiles
-        and pin the knobs the replaced body ignores to one identity."""
-        from .._compiler.cute.cute_mma_dag import mma_dag_config_reason
-        from .._compiler.cute.cute_mma_dag import mma_dag_repair
-
-        facts = self.cute_mma_dag_facts
-        assert facts is not None
-        for key, fragment in (
-            (MMA_DAG_KEY, self.cute_mma_dag),
-            (MMA_DAG_WARPS_KEY, self.cute_mma_dag_warps),
-            (MMA_DAG_STAGES_KEY, self.cute_mma_dag_stages),
-            (MMA_DAG_STORE_KEY, self.cute_mma_dag_store),
-            (MMA_DAG_EXCHANGE_KEY, self.cute_mma_dag_exchange),
-            (MMA_DAG_PASS_WARPS_KEY, self.cute_mma_dag_pass_warps),
-            (MMA_DAG_LOADS_KEY, self.cute_mma_dag_loads),
-        ):
-            assert fragment is not None
-            value = config.setdefault(key, fragment.default())
-            if value not in fragment.choices or type(value) is bool:
-                if fix_invalid:
-                    config[key] = fragment.default()
-                else:
-                    raise InvalidConfig(
-                        f"{key} must be one of {fragment.choices!r}, got {value!r}"
-                    )
-        if config[MMA_DAG_KEY] == MMA_DAG_OFF:
-            # The warp count, stage depth and data routes are inert without
-            # the mode.
-            config[MMA_DAG_WARPS_KEY] = MMA_DAG_DEFAULT_WARPS
-            config[MMA_DAG_STAGES_KEY] = MMA_DAG_DEFAULT_STAGES
-            config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
-            config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
-            config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
-            config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
-            return
-        block_sizes = config.get("block_sizes")
-        assert isinstance(block_sizes, list)
-        indices = {
-            axis.block_id: self.block_sizes.block_id_to_index(axis.block_id)
-            for axis in facts.axes
-            if axis.kind in (AXIS_ROOT, AXIS_LOOP, AXIS_LEAD)
-            and axis.block_id in self.block_sizes.valid_block_ids()
-        }
-        # Leading root tiles are batch coordinates: one row per CTA.
-        for axis in facts.axes:
-            if axis.kind == AXIS_LEAD and axis.block_id in indices:
-                block_sizes[indices[axis.block_id]] = 1
-        sizes_by_block = {
-            block_id: block_sizes[index] for block_id, index in indices.items()
-        }
-        warps, stages = config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY]
-        mode = cast("str", config[MMA_DAG_KEY])
-        reason = mma_dag_config_reason(facts, sizes_by_block, warps, stages, mode)
-        if reason is not None:
-            if not fix_invalid:
-                raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
-            repaired = mma_dag_repair(facts, sizes_by_block, warps, stages, mode)
-            if repaired is None and mode == MMA_DAG_TCGEN05:
-                # No tcgen05 geometry near the request: the warp mode runs
-                # the same program.
-                config[MMA_DAG_KEY] = MMA_DAG_WARP
-                repaired = mma_dag_repair(facts, sizes_by_block, warps, stages)
-            if repaired is None:
-                config[MMA_DAG_KEY] = MMA_DAG_OFF
-                config[MMA_DAG_WARPS_KEY] = MMA_DAG_DEFAULT_WARPS
-                config[MMA_DAG_STAGES_KEY] = MMA_DAG_DEFAULT_STAGES
-                config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
-                config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
-                config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
-                config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
-                return
-            new_sizes, config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY] = repaired
-            for block_id, index in indices.items():
-                block_sizes[index] = new_sizes[block_id]
-        # Knobs without a subject are inert: no fragment read straight as an
-        # A operand (only the shared tile can feed a transposed one), no loop
-        # snapshot to stage.
-        if not facts.identity_candidates:
-            config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
-        if not facts.staging:
-            config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
-        if config[MMA_DAG_PASS_WARPS_KEY] == MMA_DAG_PASS_WARPS_ON and (
-            mma_dag_pass_warps_reason(
-                facts,
-                cast("int", config[MMA_DAG_WARPS_KEY]),
-                cast("int", config[MMA_DAG_STAGES_KEY]),
-                cast("str", config[MMA_DAG_KEY]),
-            )
-            is not None
-        ):
-            config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
-        # The loads route has a subject only in the tensor-memory region
-        # programs whose derived values read tiles.
-        if config[MMA_DAG_KEY] != MMA_DAG_TCGEN05 or not (
-            facts.tcgen05 is not None and facts.tcgen05.aux_items
-        ):
-            config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
-        # Inert knobs: the body is replaced, so equal kernels share one
-        # autotune identity (the occupancy hint stays searchable).
-        config["pid_type"] = "flat"
-        if "loop_orders" in config:
-            config["loop_orders"] = [item._fill_missing() for item in self.loop_orders]
-        if "l2_groupings" in config:
-            config["l2_groupings"] = [1 for _ in self.l2_groupings]
-        for key, default in (
-            ("num_threads", 0),
-            ("cute_vector_widths", 1),
-            ("cute_lane_layouts", "blocked"),
-            ("cute_reduction_reloads", "auto"),
-            ("load_eviction_policies", ""),
-            ("reduction_loops", None),
-            ("flatten_loops", False),
-        ):
-            value = config.get(key)
-            if isinstance(value, list):
-                config[key] = [default for _ in value]
-        for key in ("cute_collective_mma", "cute_register_chain"):
-            if key in config:
-                config[key] = False
-        for key, field in self._flat_fields().items():
-            if (
-                key.startswith(
-                    ("cute_fragment_", "cute_collective_", "cute_gathered_mma_")
-                )
-                or key == "cute_proven_bounds"
-            ) and key in config:
-                if isinstance(field, ConfigSpecFragment):
-                    config[key] = field.default()
-
-    def _cute_gdn_recurrence_tile_of(self, config: dict[str, object]) -> int | None:
-        """The dstate tile ``config`` selects, or ``None`` when the gdn knobs
-        are off or ``config`` carries no dstate tile."""
-
-        block_id = self.cute_gdn_recurrence_value_block_id
-        if self.cute_gdn_recurrence_stages is None or block_id is None:
-            return None
-        block_sizes = config.get("block_sizes")
-        if not isinstance(block_sizes, list):
-            return None
-        return self.block_sizes.config_get(cast("list[int]", block_sizes), block_id)
-
-    def _cute_gdn_recurrence_mma_m_choices_for(
-        self, config: dict[str, object]
-    ) -> tuple[int, ...] | None:
-        """Legal gdn tcgen05 M values for the dstate tile and epilogue warp
-        count ``config`` selects; ``None`` when the knob is off or the pair
-        is one the planner declines (the kernel then takes the SIMT lowering
-        and the knob is inert)."""
-
-        block_size = self._cute_gdn_recurrence_tile_of(config)
-        warps = config.get(CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY)
-        if block_size is None or type(warps) is not int:
-            return None
-        return self.cute_gdn_recurrence_mma_m_choices_by_tile.get((block_size, warps))
-
-    def _cute_gdn_recurrence_stage_choices_for(
-        self, config: dict[str, object]
-    ) -> tuple[int, ...] | None:
-        """Legal gdn ring depths for the dstate tile and tcgen05 M ``config``
-        selects; ``None`` when the knob is off or the pair is one the planner
-        declines.  Every pair the planner lowers has an entry, so a depth
-        accepted here never fails at codegen."""
-
-        block_size = self._cute_gdn_recurrence_tile_of(config)
-        mma_m = config.get(CUTE_GDN_RECURRENCE_MMA_M_KEY)
-        if block_size is None or type(mma_m) is not int:
-            return None
-        return self.cute_gdn_recurrence_stage_choices_by_tile.get((block_size, mma_m))
-
-    def _cute_gdn_recurrence_token_group_choices_for(
-        self, config: dict[str, object]
-    ) -> tuple[int, ...] | None:
-        """Legal gdn token groups for the dstate tile, epilogue warp count and
-        tcgen05 M ``config`` selects; ``None`` when the knob is off or the
-        triple is one the planner declines."""
-
-        block_size = self._cute_gdn_recurrence_tile_of(config)
-        warps = config.get(CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY)
-        mma_m = config.get(CUTE_GDN_RECURRENCE_MMA_M_KEY)
-        if block_size is None or type(warps) is not int or type(mma_m) is not int:
-            return None
-        return self.cute_gdn_recurrence_token_group_choices_by_tile.get(
-            (block_size, warps, mma_m)
-        )
-
-    def enable_cute_flash_bwd_search(
-        self,
-        *,
-        block_size_targets: Mapping[int, int],
-        two_cta_allowed: bool = False,
-    ) -> None:
-        """Enable the CuTe flash-attention BACKWARD surface.
-
-        Pins the (kv_tile, q_tile) block sizes to the 128x128 envelope the
-        fused backward emitter supports. ``two_cta_allowed`` opens the
-        ``cute_flash_bwd_two_cta`` knob (cluster-of-2 tcgen05 family) when the
-        problem shape supports 256-row cluster KV tiles.
-        """
-        self.cute_flash_bwd_search_enabled = True
-        self._cute_flash_bwd_block_size_targets = dict(block_size_targets)
-        self._cute_flash_bwd_two_cta_allowed = two_cta_allowed
-        for block_id, target in block_size_targets.items():
-            spec = self.block_sizes.block_id_lookup(block_id)
-            spec.autotuner_min = target
-            spec.max_size = target
-
-    def enable_cute_attention_generic_fallback(
-        self, *, block_size_targets: Mapping[int, int] | None = None
-    ) -> None:
-        """Use generic CuTe for an attention shape with no legal flash output."""
-        self.cute_attention_generic_fallback_enabled = True
-        self._cute_attention_generic_fallback_block_size_targets = dict(
-            block_size_targets or {}
-        )
-        # These are legality bounds for the generic attention lowering, not a
-        # selected winner. They make the ordinary default a known-good initial
-        # candidate while leaving all larger block sizes available to tuning.
-        for (
-            block_id,
-            target,
-        ) in self._cute_attention_generic_fallback_block_size_targets.items():
-            spec = self.block_sizes.block_id_lookup(block_id)
-            spec.autotuner_min = max(spec.autotuner_min, target)
-
-    def enable_cute_chunk_prepare_schedule_search(
-        self, *, preferred_schedule: str
-    ) -> None:
-        """Expose the exact BT16 prepare shared-memory schedule knob."""
-
-        if not self.supports_config_key(CUTE_CHUNK_PREPARE_SCHEDULE_KEY):
-            raise InvalidConfig(
-                f"{CUTE_CHUNK_PREPARE_SCHEDULE_KEY} is not supported by backend "
-                f"{self.backend_name!r}"
-            )
-        if preferred_schedule not in VALID_CUTE_CHUNK_PREPARE_SCHEDULES:
-            raise ValueError(
-                f"unsupported chunk-prepare schedule: {preferred_schedule!r}"
-            )
-        self.cute_chunk_prepare_schedule = EnumFragment(
-            choices=(
-                preferred_schedule,
-                *(
-                    schedule
-                    for schedule in VALID_CUTE_CHUNK_PREPARE_SCHEDULES
-                    if schedule != preferred_schedule
-                ),
-            )
-        )
-
-    def enable_cute_affine_scan_search(self, *, step_count: int | None) -> None:
-        """Expose measured direct-affine schedules for a compatible CuTe scan."""
-
-        if self.backend_name != "cute":
-            raise InvalidConfig("direct affine scan configuration requires CuTe")
-        self.cute_affine_scan_schedule = EnumFragment(
-            choices=direct_affine_schedule_choices(step_count)
-        )
-
-    def enable_cute_topk_search(
-        self, selection_dtype: torch.dtype | None = None
-    ) -> None:
-        """Expose the independent row, lane, and vector geometry of top-k."""
-        self.cute_topk_search_enabled = True
-        if selection_dtype == torch.float32:
-            # A full FP32 value plus an index cannot fit any 32-bit key.
-            # The 16-bit packed encoders are not legal for this representation.
-            self.cute_topk_choices = {
-                **CUTE_TOPK_CHOICES,
-                "cute_topk_key_dtype": ("int64",),
-                "cute_topk_key_encoder": ("dsl",),
-                "cute_topk_defer_value_gathers": (False,),
-            }
-        # The root emitter supplies its own tiling. Ordinary block sizes do
-        # not change its code; retain valid defaults for shared compiler
-        # bookkeeping without searching duplicate generated kernels.
-        for spec in self.block_sizes:
-            target = spec._fragment(self).default_val
-            spec.autotuner_min = target
-            spec.max_size = target
-
-    def _pre_normalize_cute_flash_block_sizes(self, config: dict[str, object]) -> None:
-        if "block_sizes" not in config:
-            return
-        if self.cute_flash_search_enabled:
-            block_size_targets = self._cute_flash_block_size_target_list()
-        elif self.cute_flash_gated_search_enabled:
-            if config["block_sizes"] in self._cute_flash_gated_block_size_lists():
-                return
-            block_size_targets = self._cute_flash_gated_block_size_target_list()
-        else:
-            return
-        value = config["block_sizes"]
-        raw_block_sizes = [*value] if isinstance(value, (list, tuple)) else [value]
-        if raw_block_sizes == block_size_targets:
-            return
-        config["block_sizes"] = list(block_size_targets)
-
-    def _cute_flash_block_size_target_list(self) -> list[int]:
-        targets: list[int | None] = [None] * len(self.block_sizes)
-        for block_id, target in self._cute_flash_block_size_targets.items():
-            targets[self.block_sizes.block_id_to_index(block_id)] = target
-        if any(target is None for target in targets):
-            raise InvalidConfig(
-                "CuTe flash attention search has incomplete block sizes"
-            )
-        return [target for target in targets if target is not None]
-
-    def _normalize_cute_flash_default_sequence(
-        self,
-        config: dict[str, object],
-        key: str,
-        default: object,
-    ) -> None:
-        value = config.get(key)
-        if not value:
-            config.pop(key, None)
-            return
-        if not isinstance(value, list) or any(item != default for item in value):
-            config.pop(key, None)
-            return
-        config.pop(key, None)
-
-    def _normalize_cute_flash_default_loop_orders(
-        self, config: dict[str, object]
-    ) -> None:
-        value = config.get("loop_orders")
-        if not value:
-            config.pop("loop_orders", None)
-            return
-        defaults = [spec._fill_missing() for spec in self.loop_orders]
-        if value != defaults:
-            config.pop("loop_orders", None)
-            return
-        config.pop("loop_orders", None)
-
-    def _is_cute_flash_config_envelope(
-        self, config: dict[str, object], block_size_targets: list[int]
-    ) -> bool:
-        if config.get("block_sizes") != block_size_targets:
-            return False
-        if config.get("pid_type", "flat") != "flat":
-            return False
-        if "epilogue_subtile" in config:
-            return False
-        for key, default in (
-            ("l2_groupings", 1),
-            ("num_threads", 0),
-            ("cute_vector_widths", 1),
-            ("cute_lane_layouts", "blocked"),
-        ):
-            value = config.get(key)
-            if value and (
-                not isinstance(value, list) or any(item != default for item in value)
-            ):
-                return False
-        loop_orders = config.get("loop_orders")
-        if loop_orders:
-            defaults = [spec._fill_missing() for spec in self.loop_orders]
-            if loop_orders != defaults:
-                return False
-        return True
 
     @property
-    def _tcgen05_cluster_m_search_choices(self) -> tuple[int, ...] | None:
-        return self._cute_tcgen05_config.cluster_m_search_choices
-
-    @_tcgen05_cluster_m_search_choices.setter
-    def _tcgen05_cluster_m_search_choices(self, value: tuple[int, ...] | None) -> None:
-        self._cute_tcgen05_config.cluster_m_search_choices = value
-
-    @property
-    def _tcgen05_cluster_m2_search_constraints(
-        self,
-    ) -> Tcgen05ClusterM2SearchConstraints | None:
-        return self._cute_tcgen05_config.cluster_m2_search_constraints
-
-    @_tcgen05_cluster_m2_search_constraints.setter
-    def _tcgen05_cluster_m2_search_constraints(
-        self, value: Tcgen05ClusterM2SearchConstraints | None
-    ) -> None:
-        self._cute_tcgen05_config.cluster_m2_search_constraints = value
-
-    @property
-    def _tcgen05_ab_stages_three_search_constraints(
-        self,
-    ) -> Tcgen05AbStagesThreeSearchConstraints | None:
-        return self._cute_tcgen05_config.ab_stages_three_search_constraints
-
-    @_tcgen05_ab_stages_three_search_constraints.setter
-    def _tcgen05_ab_stages_three_search_constraints(
-        self, value: Tcgen05AbStagesThreeSearchConstraints | None
-    ) -> None:
-        self._cute_tcgen05_config.ab_stages_three_search_constraints = value
-
-    @property
-    def _tcgen05_num_epi_warps_search_choices(self) -> tuple[int, ...] | None:
-        return self._cute_tcgen05_config.num_epi_warps_search_choices
-
-    @_tcgen05_num_epi_warps_search_choices.setter
-    def _tcgen05_num_epi_warps_search_choices(
-        self, value: tuple[int, ...] | None
-    ) -> None:
-        self._cute_tcgen05_config.num_epi_warps_search_choices = value
-
-    @property
-    def _tcgen05_num_epi_warps_validation_choices(self) -> tuple[int, ...] | None:
-        return self._cute_tcgen05_config.num_epi_warps_validation_choices
-
-    @_tcgen05_num_epi_warps_validation_choices.setter
-    def _tcgen05_num_epi_warps_validation_choices(
-        self, value: tuple[int, ...] | None
-    ) -> None:
-        self._cute_tcgen05_config.num_epi_warps_validation_choices = value
-
-    def _tcgen05_full_tile_direct_entry_seed_eligible(self) -> bool:
-        return self._cute_tcgen05_config.full_tile_direct_entry_seed_eligible()
-
-    def _tcgen05_full_tile_direct_entry_seed_bk(self) -> int | None:
-        return self._cute_tcgen05_config.full_tile_direct_entry_seed_bk()
-
-    def _tcgen05_full_tile_direct_entry_seed_config(self) -> helion.Config | None:
-        return self._cute_tcgen05_config.full_tile_direct_entry_seed_config()
-
-    def register_cute_tcgen05_mma_analysis(
-        self,
-        *,
-        m_block_id: int,
-        n_block_id: int,
-        k_block_id: int,
-        compile_time_static_extents: tuple[int | None, int | None, int | None],
-        input_dtype: torch.dtype,
-        has_leading_passthrough: bool,
-        explicit_epi_tile_compatible: bool,
-        leading_work_multiplier: int = 1,
-    ) -> None:
-        self._cute_tcgen05_config.register_mma_analysis(
-            m_block_id=m_block_id,
-            n_block_id=n_block_id,
-            k_block_id=k_block_id,
-            compile_time_static_extents=compile_time_static_extents,
-            input_dtype=input_dtype,
-            has_leading_passthrough=has_leading_passthrough,
-            explicit_epi_tile_compatible=explicit_epi_tile_compatible,
-            leading_work_multiplier=leading_work_multiplier,
-        )
-
-    def _tcgen05_matmul_block_fragments(
-        self,
-    ) -> tuple[BlockSizeFragment, BlockSizeFragment, BlockSizeFragment] | None:
-        return self._cute_tcgen05_config._matmul_block_fragments()
-
-    def _tcgen05_matmul_block_ids(self) -> tuple[int, int, int] | None:
-        return self._cute_tcgen05_config.matmul_block_ids
-
-    def _tcgen05_matmul_compile_time_static_extents(
-        self,
-    ) -> tuple[int | None, int | None, int | None] | None:
-        return self._cute_tcgen05_config.matmul_compile_time_static_extents
-
-    def _tcgen05_matmul_seed_block_sizes(
-        self, *, bm: int, bn: int, bk: int
-    ) -> list[int] | None:
-        return self._cute_tcgen05_config._matmul_seed_block_sizes(
-            bm=bm,
-            bn=bn,
-            bk=bk,
-        )
-
-    def restrict_tcgen05_cluster_m_search(self, choices: tuple[int, ...]) -> None:
-        self._cute_tcgen05_config.restrict_cluster_m_search(choices)
-
-    def allow_tcgen05_cluster_m2_search(
-        self,
-        *,
-        static_k: int,
-        max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
-        allow_edge_k_tail_family: bool = False,
-    ) -> None:
-        self._cute_tcgen05_config.allow_cluster_m2_search(
-            static_k=static_k,
-            max_k_tiles=max_k_tiles,
-            allow_edge_k_tail_family=allow_edge_k_tail_family,
-        )
-
-    @staticmethod
-    def _tcgen05_cluster_m2_bk_is_valid(
-        bk: int, constraints: Tcgen05ClusterM2SearchConstraints
-    ) -> bool:
-        return CuteTcgen05Config.cluster_m2_bk_is_valid(bk, constraints)
-
-    def _tcgen05_c_input_seed_config(self) -> helion.Config | None:
-        return self._cute_tcgen05_config._c_input_seed_config()
+    def flash_env(self) -> FlashEnv | None:
+        """The knob channel the flash surface was bound under (None: unbound)."""
+        return self._cute_flash_env
 
     def autotune_seed_configs(self) -> list[helion.Config]:
-        seeds = self._cute_tcgen05_config.autotune_seed_configs()
-        if self.backend_name == "cute" and self.cute_flash_search_enabled:
-            from .._compiler.cute.cute_flash import flash_attention_seed_configs
+        """The backend's ordered compiler seeds for this spec's enabled families."""
+        return self.search_surface.seed_configs(self)
 
-            assert self._cute_flash_head_dim is not None
-            flash_seeds = list(
-                flash_attention_seed_configs(
-                    self._cute_flash_head_dim,
-                    self._cute_flash_num_kv,
-                    head_dim_v=self._cute_flash_head_dim_v,
-                    num_bh=self._cute_flash_num_bh,
-                    num_sm=self.num_sm,
-                    tensor_4d_heads=self._cute_flash_tensor_4d_heads,
-                    dtype=self._cute_flash_dtype,
-                    is_causal=self._cute_flash_is_causal,
-                    has_kv_tile_pruning=self._cute_flash_has_kv_tile_pruning,
-                    requires_ws_overlap=self._cute_flash_requires_ws_overlap,
-                    has_list_walk=self._cute_flash_has_list_walk,
-                    flex_trivial_walk=self._cute_flash_flex_trivial_walk,
-                    small_biased_candidate=self._cute_flash_small_biased_candidate,
-                    standard_dense_output=self._cute_flash_standard_dense_output,
-                    standard_causal_output=self._cute_flash_standard_causal_output,
-                    tmem_rowmax_compatible=self._cute_flash_tmem_rowmax_compatible,
-                    causal_resident_compatible=self._cute_flash_causal_resident_compatible,
-                    target_device_capability=self.target_device_capability,
-                    supports_tensor_4d_tma=(self._cute_flash_supports_tensor_4d_tma),
-                    has_row_epilogue=self._cute_flash_has_row_epilogue,
-                    plain_row_body=self._cute_flash_plain_row_body,
-                    has_score_modifiers=self._cute_flash_has_score_modifiers,
-                    score_modifier_kinds=self._cute_flash_score_modifier_kinds,
-                    block_size_targets=self._cute_flash_block_size_target_list(),
-                    device_sm_count=self._cute_flash_device_sm_count,
-                    fast_math=self._cute_flash_fast_math,
-                    q_seq=self._cute_flash_q_seq,
-                    flex_aux_smem_candidates=self._cute_flash_flex_aux_smem_candidates,
-                    flex_prefetch_regs=self._cute_flash_flex_prefetch_regs,
-                    flex_coalesce_steps=self._cute_flash_flex_coalesce_steps,
-                    flex_hook_ops=self._cute_flash_flex_hook_ops,
-                )
+    def _config_key_support(self) -> tuple[frozenset[str], frozenset[str]]:
+        """``VALID_KEYS`` partitioned into (supported, unsupported) keys.
+
+        ``normalize`` asks about every key of every config it sees, and the
+        answer depends only on the backend and target.  Tests reassign those
+        after construction, so the partition is cached against them.
+        """
+        state = (
+            self.backend,
+            self.backend_name,
+            self.device,
+            self.target_device_capability,
+            registry_generation(),
+        )
+        cached = self._config_key_support_cache
+        if cached is None or cached[0] != state:
+            keys = valid_keys()
+            supported = frozenset(
+                key for key in keys if self._supports_config_key_uncached(key)
             )
-            flash_seeds = self._legalize_cute_flash_compiler_seeds(flash_seeds)
-            seeds.extend(flash_seeds)
-        if self.backend_name == "cute" and self.cute_flash_gated_search_enabled:
-            seeds.extend(self.cute_flash_gated_seed_configs())
-        return seeds
-
-    def _fix_tcgen05_cluster_m2_search_config(self, config: dict[str, object]) -> None:
-        self._cute_tcgen05_config._fix_cluster_m2_search_config(config)
-
-    def allow_tcgen05_ab_stages_three_search(
-        self,
-        *,
-        dtype_bytes: int,
-        device: torch.device,
-    ) -> None:
-        self._cute_tcgen05_config.allow_ab_stages_three_search(
-            dtype_bytes=dtype_bytes,
-            device=device,
-        )
-
-    def register_cute_tcgen05_grouped_worklist_smem_facts(
-        self,
-        *,
-        group_count: int,
-        device_split_sizes: bool,
-        output_dtype_bytes: int = 2,
-    ) -> None:
-        self._cute_tcgen05_config.register_grouped_worklist_smem_facts(
-            group_count=group_count,
-            device_split_sizes=device_split_sizes,
-            output_dtype_bytes=output_dtype_bytes,
-        )
-
-    @staticmethod
-    def _cute_per_cta_ab_smem_budget_bytes(device: torch.device) -> int:
-        return CuteTcgen05Config.per_cta_ab_smem_budget_bytes(device)
-
-    def _tcgen05_ab_stages_three_fits(
-        self,
-        *,
-        bm: int,
-        bn: int,
-        bk: int,
-        cluster_m: int,
-    ) -> bool:
-        return self._cute_tcgen05_config.ab_stages_three_fits(
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            cluster_m=cluster_m,
-        )
-
-    def _tcgen05_grouped_dynamic_stages_fit_for_target(
-        self,
-        *,
-        dtype_bytes: int,
-        output_dtype_bytes: int,
-        device: torch.device,
-        bm: int,
-        bn: int,
-        bk: int,
-        cluster_m: int,
-        ab_stages: int,
-        c_stages: int,
-    ) -> bool:
-        return self._cute_tcgen05_config.grouped_dynamic_stages_fit_for_target(
-            dtype_bytes=dtype_bytes,
-            output_dtype_bytes=output_dtype_bytes,
-            device=device,
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            cluster_m=cluster_m,
-            ab_stages=ab_stages,
-            c_stages=c_stages,
-        )
-
-    def _fix_tcgen05_ab_stages_three_search_config(
-        self, config: dict[str, object]
-    ) -> None:
-        self._cute_tcgen05_config._fix_ab_stages_three_search_config(config)
-
-    def _fix_tcgen05_with_scheduler_search_config(
-        self, config: dict[str, object]
-    ) -> None:
-        self._cute_tcgen05_config._fix_with_scheduler_search_config(config)
-
-    def _fix_tcgen05_cluster_m1_persistent_search_config(
-        self, config: dict[str, object]
-    ) -> None:
-        self._cute_tcgen05_config._fix_cluster_m1_persistent_search_config(config)
-
-    def restrict_tcgen05_num_epi_warps_search(self, choices: tuple[int, ...]) -> None:
-        self._cute_tcgen05_config.restrict_num_epi_warps_search(choices)
-
-    def restrict_tcgen05_num_epi_warps_validation(
-        self, choices: tuple[int, ...]
-    ) -> None:
-        self._cute_tcgen05_config.restrict_num_epi_warps_validation(choices)
-
-    def narrow_tcgen05_autotune_to_validated_configs(
-        self,
-        *,
-        allow_persistent_pid_types: bool = False,
-        allow_cluster_m2_search: bool = False,
-        cluster_m2_static_k: int | None = None,
-        allow_cluster_m2_edge_k_tail_family: bool = False,
-        allow_cluster_m2_fp8_small_grid: bool = False,
-        allow_cluster_m2_one_wave_tiles: bool = False,
-        cluster_m2_one_wave_only: bool = False,
-        ab_stages_three_dtype_bytes: int | None = None,
-        ab_stages_three_device: torch.device | None = None,
-        reason: str | None = None,
-    ) -> None:
-        self._cute_tcgen05_config.narrow_autotune_to_validated_configs(
-            allow_persistent_pid_types=allow_persistent_pid_types,
-            allow_cluster_m2_search=allow_cluster_m2_search,
-            cluster_m2_static_k=cluster_m2_static_k,
-            allow_cluster_m2_edge_k_tail_family=allow_cluster_m2_edge_k_tail_family,
-            allow_cluster_m2_fp8_small_grid=allow_cluster_m2_fp8_small_grid,
-            allow_cluster_m2_one_wave_tiles=allow_cluster_m2_one_wave_tiles,
-            cluster_m2_one_wave_only=cluster_m2_one_wave_only,
-            ab_stages_three_dtype_bytes=ab_stages_three_dtype_bytes,
-            ab_stages_three_device=ab_stages_three_device,
-        )
-        _record_restriction(
-            self.restriction_reasons,
-            "tcgen05 search narrowed to validated configs",
-            reason,
-            self.log_restrictions_verbose,
-        )
+            cached = (state, supported, keys - supported)
+            self._config_key_support_cache = cached
+        return cached[1], cached[2]
 
     def supports_config_key(self, key: str) -> bool:
+        if key in valid_keys():
+            return key in self._config_key_support()[0]
+        return self._supports_config_key_uncached(key)
+
+    def _supports_config_key_uncached(self, key: str) -> bool:
+        # Reads only the attributes in ``_config_key_support``'s state tuple;
+        # a new dependency here must join that tuple or the cache goes stale.
         if key == "reduction_fusion":
-            return self.backend_name != "cute" and self.backend.supports_config_key(key)
+            return self.backend.supports_config_key(key)
         if key == "host_tensor_descriptors":
             return (
                 self.device is not None
@@ -3803,6 +2685,19 @@ class ConfigSpec:
                 and self.target_device_capability is not None
                 and self.target_device_capability >= (9, 0)
                 and self.backend.supports_config_key(key)
+            )
+        if key == "prefetch_indexing":
+            # Prefetches lower only to PTX (``CompileEnvironment.ptx_capability``).
+            return (
+                self.target_device_capability is not None
+                and self.backend.supports_config_key(key)
+            )
+        if key == "flatten_dot_stores":
+            # By the compile device, not the GPU ``supports_amd_cdna_tunables``
+            # read first (KNOWN_GAPS.md,
+            # amd-cdna-tunables-follow-the-first-current-gpu).
+            return self.backend.supports_config_key(key) and (
+                is_amd_cdna_device(self.device)
             )
         if (
             key == "cross_loop_pipeline"
@@ -3822,562 +2717,23 @@ class ConfigSpec:
             )
         self.cross_loop_pipeline = EnumFragment(choices)
 
-    def enable_cute_async_load_pipeline(self) -> None:
-        """Expose the narrow CuTe async state-load search dimensions."""
-        if self.backend_name != "cute":
-            raise InvalidConfig("async state-load pipelining requires CuTe")
-        self.cute_async_load_pipeline_enabled = True
+    @property
+    def offers_megakernel(self) -> bool:
+        """Whether some config compiles this kernel as a megakernel: it has
+        cross-loop dependencies and its backend lowers a pipeline other than
+        root barriers between separate phases."""
+        fragment = self.cross_loop_pipeline
+        # "companion" joins two roots in one launch without the megakernel's
+        # task schedule (and its timeline).
+        return fragment is not None and any(
+            choice not in ("barrier", "companion") for choice in fragment.choices
+        )
 
     @property
     def cute_l2_evict_last_store_policy_supported(self) -> bool:
-        """Whether the fixed async-store policy is valid for this target."""
+        """Whether the fixed store-policy descriptor is valid for this target."""
 
-        return fixed_l2_evict_last_store_policy_supported(
-            self.target_device_capability,
-            torch.version.cuda,
-        )
-
-    def enable_cute_bf16x2_recurrence(self) -> None:
-        """Expose native packed-BF16 recurrence lowering to the tuner."""
-        if self.backend_name != "cute":
-            raise InvalidConfig("packed BF16 recurrence lowering requires CuTe")
-        self.cute_bf16x2_recurrence_enabled = True
-
-    def enable_cute_proven_bounds(self) -> None:
-        """Expose proof-driven CuTe bounds cleanup to the tuner."""
-        if self.backend_name != "cute":
-            raise InvalidConfig("proven bounds cleanup requires CuTe")
-        self.cute_proven_bounds_enabled = True
-
-    def enable_cute_packet_prefetch(self) -> None:
-        """Expose independent packet staging to the pointwise tuner."""
-        if self.backend_name != "cute":
-            raise InvalidConfig("packet prefetch requires CuTe")
-        self.cute_packet_prefetch_enabled = True
-
-    def _cute_config_forms_register_tile(
-        self,
-        config: dict[str, object],
-        rl_spec: ReductionLoopSpec,
-        available: int,
-    ) -> bool:
-        """Whether ``config`` spells out a per-thread register tile for the
-        persistent reduction ``rl_spec`` (see
-        ``DeviceGridState.nest_reduction_lane_outside_vector_tiles``).
-
-        The reduction block must admit the register tile (a static extent and
-        a body the two-pass schedule can lower,
-        ``cute_register_tile_reduction_blocks``); the reduction thread count
-        must be explicit, divide the extent and fit the remaining budget; every
-        lane-looped tile block must hold exactly one vector per thread
-        (elements per thread == its ``cute_vector_widths`` entry > 1), at least
-        one such block must exist, and the unrolled per-thread element count
-        stays within ``CUTE_REGISTER_TILE_MAX_ELEMENTS``.  Anything else keeps
-        the looped reduction a shrunk thread count always meant.
-        """
-        if rl_spec.block_id not in self.cute_register_tile_reduction_blocks:
-            return False
-        nt_list = cast("list[int]", config.get("num_threads", []) or [])
-        bs_list = cast("list[int]", config.get("block_sizes", []) or [])
-        vec_list = cast("list[int]", config.get("cute_vector_widths", []) or [])
-        requested = self.num_threads.config_get(nt_list, rl_spec.block_id, 0)
-        if (
-            not isinstance(requested, int)
-            or requested <= 0
-            or requested > available
-            or rl_spec.size_hint % requested
-        ):
-            return False
-        unrolled = rl_spec.size_hint // requested
-        reduction_block_ids = self.reduction_block_ids | {
-            spec.block_id for spec in self.reduction_loops
-        }
-        vector_block_ids = self.cute_vector_widths.valid_block_ids()
-        vector_blocks = 0
-        for nt_spec in self.num_threads:
-            block_id = nt_spec.block_id
-            if block_id in reduction_block_ids:
-                continue
-            nt = self.num_threads.config_get(nt_list, block_id, 0)
-            bs = self.block_sizes.config_get(bs_list, block_id, 1)
-            if (
-                not isinstance(nt, int)
-                or not isinstance(bs, int)
-                or nt <= 0
-                or nt >= bs
-            ):
-                # No lane loop on this block.
-                continue
-            vec = (
-                self.cute_vector_widths.config_get(vec_list, block_id, 1)
-                if block_id in vector_block_ids
-                else 1
-            )
-            if bs % nt or not isinstance(vec, int) or vec <= 1 or bs // nt != vec:
-                return False
-            unrolled *= vec
-            vector_blocks += 1
-        return vector_blocks > 0 and unrolled <= CUTE_REGISTER_TILE_MAX_ELEMENTS
-
-    def _normalize_cute_pointwise_pid_type(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_pointwise_pid_type"
-        value = config.get(key, "inherit")
-        if type(value) is str and value == "inherit":
-            config.pop(key, None)
-            return
-        if (
-            type(value) is str
-            and value == "flat"
-            and self.cute_pointwise_region_block_ids
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(f"{key}={value!r} requires a proved pointwise region")
-
-    def _normalize_cute_fragment_option(
-        self,
-        config: dict[str, object],
-        key: str,
-        root_ids: frozenset[int],
-        requirement: str,
-        *,
-        fix_invalid: bool,
-        choices: tuple[bool | int | str, ...] = (False, True),
-    ) -> None:
-        """Normalize independent modes without weakening their typed defaults."""
-        default = choices[0]
-        value = config.get(key, default)
-        if type(value) is type(default):
-            if value == default:
-                config.pop(key, None)
-                return
-            if (
-                value in choices
-                and root_ids
-                and not config.get("cute_collective_mma")
-                and not config.get("cute_register_chain")
-            ):
-                return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(f"{key}={value!r} requires {requirement}")
-
-    def _normalize_cute_fragment_published_scalars(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_published_scalars",
-            self.cute_fragment_published_scalar_root_ids,
-            "a complete fragment with published scalar candidates",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_skip_zero_atomics(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_skip_zero_atomics",
-            self.cute_fragment_skip_zero_atomics_root_ids,
-            "a proved unused or dead-zero-result relaxed CTA-local Int32 atomic add",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_private_scalar_loops(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_private_scalar_loops",
-            self.cute_fragment_private_scalar_loop_root_ids,
-            "a proved read-only scalar finalizer loop",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_producer_cache(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_producer_cache",
-            self.cute_fragment_producer_cache_root_ids,
-            "repeated pure fragment producers",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_warp_scan(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        from .._compiler.autotuner_heuristics.cute_fragment_common import (
-            active_fragment_roots,
-        )
-
-        key = "cute_fragment_warp_scan"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and active_fragment_roots(
-                self.cute_fragment_warp_scan_root_ids,
-                self.cute_fragment_warp_scan_requirements,
-                config,
-            )
-            and not config.get("cute_collective_mma")
-            and not config.get("cute_register_chain")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires a supported bounded warp-prefix scan"
-        )
-
-    def _normalize_cute_fragment_topk_network(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_topk_network",
-            self.cute_fragment_topk_network_root_ids,
-            "a supported complete fragment top-k",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_atomic_aggregation(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_atomic_aggregation",
-            self.cute_fragment_atomic_aggregation_root_ids,
-            "proved CTA-private Int32 relaxed unused atomic updates",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_atomic_consumer_fusion(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_atomic_consumer_fusion",
-            self.cute_fragment_atomic_consumer_fusion_root_ids,
-            "a proved same-coordinate local Int32 atomic consumer region",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_pure_producer_regions(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_pure_producer_regions",
-            self.cute_fragment_pure_producer_regions_root_ids,
-            "a proved same-owner pure producer publication region",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_integer_atomic_epochs(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_integer_atomic_epochs",
-            self.cute_fragment_integer_atomic_epochs_root_ids,
-            "proved CTA-private Int32 relaxed unused loop updates",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_local_atomic_registers(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_local_atomic_registers"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_local_atomic_registers_root_ids
-            and cast("int", config.get("cute_fragment_threads", 128))
-            >= self.cute_fragment_local_atomic_register_min_threads
-            and not config.get("cute_collective_mma")
-            and not config.get("cute_register_chain")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires proved same-coordinate local Int32 atomic return consumers"
-        )
-
-    def _normalize_cute_integer_loop_reduction(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_integer_loop_reduction"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if value is True and self.cute_integer_loop_reduction_available:
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key} requires a pure single integer min/max loop recurrence"
-        )
-
-    def _normalize_cute_fragment_bounded_gather(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_bounded_gather"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_bounded_gather_root_ids
-            and not config.get("cute_collective_mma")
-            and not config.get("cute_register_chain")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(f"{key} requires a proved bounded last-axis gather")
-
-    def _normalize_cute_fragment_warp_producer_regions(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_warp_producer_regions"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_warp_producer_regions_root_ids
-            and config.get("cute_fragment_warp_scan") is True
-            and config.get("cute_fragment_reduction") == "warp"
-            and not any(
-                config.get(other)
-                for other in (
-                    "cute_collective_mma",
-                    "cute_register_chain",
-                    "cute_fragment_register_snapshots",
-                    "cute_fragment_register_loads",
-                    "cute_fragment_register_producers",
-                    "cute_fragment_warp_results",
-                    "cute_fragment_scan_exports",
-                )
-            )
-            and not config.get("reduction_loops")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key} requires a proved scalar-frontier warp producer prefix"
-        )
-
-    def _normalize_cute_fragment_scan_exports(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_scan_exports"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_scan_exports_root_ids
-            and config.get("cute_fragment_warp_scan") is True
-            and not any(
-                config.get(k)
-                for k in (
-                    "cute_collective_mma",
-                    "cute_register_chain",
-                    "cute_fragment_register_snapshots",
-                    "cute_fragment_register_loads",
-                    "cute_fragment_register_producers",
-                    "cute_fragment_warp_results",
-                    "cute_fragment_pure_producer_regions",
-                )
-            )
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key} requires shared producers and a proved terminal warp-scan interval"
-        )
-
-    def _normalize_cute_fragment_register_producers(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_register_producers"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_register_producer_root_ids
-            and config.get("cute_fragment_register_snapshots") is True
-            and not config.get("cute_collective_mma")
-            and not config.get("cute_register_chain")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires bounded readonly snapshots and repeated pure producers"
-        )
-
-    def _normalize_cute_fragment_register_snapshots(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_register_snapshots"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_register_snapshots_root_ids
-            and cast("int", config.get("cute_fragment_threads", 128))
-            >= self.cute_fragment_register_snapshot_min_threads
-            and (
-                not self.cute_fragment_register_snapshot_while_root_ids
-                or config.get("cute_fragment_bounded_gather", False) is True
-            )
-            and not config.get("cute_collective_mma")
-            and not config.get("cute_register_chain")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires proved bounded readonly rank-one snapshots with exact integer reductions"
-        )
-
-    def _normalize_cute_fragment_packet_loads(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_packet_loads",
-            self.cute_fragment_packet_load_root_ids,
-            "a complete fragment root with readonly Float32, Float16 or BFloat16 host loads",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_register_loads(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_register_loads",
-            self.cute_fragment_register_load_root_ids,
-            "a supported lane-private fragment load",
-            fix_invalid=fix_invalid,
-        )
-
-    def _normalize_cute_fragment_warp_results(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_fragment_warp_results"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_fragment_warp_result_root_ids
-            and cast("int", config.get("cute_fragment_threads", 128))
-            >= self.cute_fragment_warp_result_min_threads
-            and not config.get("cute_collective_mma")
-            and not config.get("cute_register_chain")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires a supported warp-owned reduction/atomic value chain"
-        )
-
-    def _normalize_cute_fragment_threads(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        from .._compiler.autotuner_heuristics.cute_fragment_threads import THREADS
-
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_threads",
-            self.cute_fragment_thread_root_ids,
-            "a supported computed fragment root",
-            fix_invalid=fix_invalid,
-            choices=(128, *(count for count in THREADS if count != 128)),
-        )
-
-    def _normalize_cute_fragment_reduction(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_reduction",
-            self.cute_fragment_reduction_root_ids,
-            "a supported computed scalar reduction",
-            fix_invalid=fix_invalid,
-            choices=("serial", "warp"),
-        )
-
-    def _normalize_cute_fragment_scan(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        self._normalize_cute_fragment_option(
-            config,
-            "cute_fragment_scan",
-            self.cute_fragment_scan_root_ids,
-            "a supported computed additive scan",
-            fix_invalid=fix_invalid,
-            choices=("serial", "cooperative"),
-        )
-
-    def _normalize_cute_materialized_operand_schedule(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_materialized_operand_schedule"
-        value = config.get(key, "off")
-        if type(value) is str and value == "off":
-            config.pop(key, None)
-            return
-        if (
-            type(value) is str
-            and value == "warp_narrow4"
-            and self.cute_materialized_operand_schedule_available
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(f"{key}={value!r} requires a proved packed byte operand")
+        return self.search_surface.l2_evict_last_store_policy_supported(self)
 
     @property
     def cute_materialized_schedule_choices(self) -> tuple[str, ...]:
@@ -4386,653 +2742,71 @@ class ConfigSpec:
             return (*choices, "warp_rows2_matrix")
         return choices
 
-    def _normalize_cute_materialized_schedule(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_materialized_schedule"
-        value = config.get(key, "off")
-        if type(value) is str and value == "off":
-            config.pop(key, None)
-            return
-        if (
-            type(value) is str
-            and value in self.cute_materialized_schedule_choices[1:]
-            and self.cute_materialized_schedule_available
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires a proved compact row-resident pair"
+    @property
+    def cute_simt_mma_enabled(self) -> bool:
+        """Whether the exact fp32 SIMT GEMM (``cute_simt_mma``) has a target.
+
+        fp32 contractions under ``dot_precision="tf32"`` belong to the tensor
+        cores; the knob exists only when the kernel's precision keeps them
+        exact (``cute_fp32_dot_exact``, recorded by DeviceIR).
+        """
+        return self.cute_fp32_dot_exact and any(
+            fact.lhs_dtype == torch.float32 and fact.rhs_dtype == torch.float32
+            for fact in self.matmul_facts
         )
-
-    def _normalize_cute_host_paired_sum(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_host_paired_sum"
-        value = config.get(key, "off")
-        if not self.cute_host_paired_sum_available:
-            if value != "off" and not fix_invalid:
-                raise InvalidConfig(
-                    "host sums require a typed independent pair or terminal sum/cast"
-                )
-            config.pop(key, None)
-            return
-        if value not in ("off", "mapped", "narrow"):
-            if not fix_invalid:
-                raise InvalidConfig(f"unsupported paired host sum layout: {value!r}")
-            value = "off"
-        config[key] = value
-
-    def _normalize_cute_reduction_sequence(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_reduction_sequence"
-        if not self.cute_sequence_reduction_blocks:
-            if key in config and not fix_invalid:
-                raise InvalidConfig(
-                    "resident sequences require a device-tile reduction chain"
-                )
-            config.pop(key, None)
-            return
-        value = config.setdefault(key, "scalar")
-        if value not in ("scalar", "reload", "resident", "bounded", "bounded_layout"):
-            if fix_invalid:
-                config[key] = "scalar"
-            else:
-                raise InvalidConfig(f"unsupported CuTe reduction sequence: {value!r}")
-
-    def _normalize_cute_reduction_local_tree(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_reduction_local_tree"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-            return
-        if (
-            value is True
-            and self.cute_resident_reduction_blocks
-            and config.get("cute_reduction_schedule") in ("resident", "pipelined")
-        ):
-            return
-        if fix_invalid:
-            config.pop(key, None)
-        else:
-            raise InvalidConfig(
-                "cute_reduction_local_tree requires a resident FP32 sum schedule"
-            )
-
-    def _normalize_cute_reduction_row_output(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        row_key = "cute_reduction_row_schedule"
-        pack_key = "cute_reduction_pack_output"
-        row = config.get(row_key, "batched")
-        resident = bool(self.cute_resident_reduction_blocks) and config.get(
-            "cute_reduction_schedule"
-        ) in ("resident", "pipelined")
-        if row == "batched":
-            config.pop(row_key, None)
-        elif (
-            type(row) is str
-            and row in ("serial", "serial_deferred")
-            and resident
-            and (
-                row != "serial_deferred"
-                or (
-                    config.get("cute_reduction_schedule") == "pipelined"
-                    and config.get("cute_reduction_pipeline_depth", 2) == 2
-                )
-            )
-        ):
-            pass
-        elif fix_invalid:
-            config.pop(row_key, None)
-        else:
-            raise InvalidConfig(
-                f"{row_key} requires a resident schedule; deferred retirement requires a two-slot pipeline"
-            )
-        pack = config.get(pack_key, False)
-        if pack is False:
-            config.pop(pack_key, None)
-        elif (
-            pack is True
-            and resident
-            and self.target_device_capability is not None
-            and self.target_device_capability[0] == 10
-        ):
-            pass
-        elif fix_invalid:
-            config.pop(pack_key, None)
-        else:
-            raise InvalidConfig(
-                f"{pack_key} requires a Boolean and a resident FP32 output product on SM100"
-            )
-
-    def _normalize_cute_reduction_schedule(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_reduction_schedule"
-        group_key = "cute_reduction_group_rows"
-        depth_key = "cute_reduction_pipeline_depth"
-        if not self.cute_resident_reduction_blocks:
-            if (
-                any(k in config for k in (key, group_key, depth_key))
-                and not fix_invalid
-            ):
-                raise InvalidConfig(
-                    "resident CuTe reductions require static serial-row sums"
-                )
-            config.pop(key, None)
-            config.pop(group_key, None)
-            config.pop(depth_key, None)
-            return
-        value = config.setdefault(key, "scalar")
-        if value not in ("scalar", "resident", "pipelined"):
-            if fix_invalid:
-                config[key] = "scalar"
-            else:
-                raise InvalidConfig(f"unsupported CuTe reduction schedule: {value!r}")
-        group = config.setdefault(group_key, 1)
-        if type(group) is not int or group not in (1, 2, 3, 4):
-            if fix_invalid:
-                config[group_key] = 1
-            else:
-                raise InvalidConfig(f"unsupported CuTe reduction group size: {group!r}")
-        if config[key] == "scalar":
-            config[group_key] = 1
-        # An omitted depth must not add a key to old normalized configs or
-        # generated-source headers. The search fragment still defaults to 2.
-        depth = config.get(depth_key, 2)
-        if type(depth) is not int or depth not in (2, 4):
-            if fix_invalid:
-                config[depth_key] = 2
-            else:
-                raise InvalidConfig(
-                    f"unsupported CuTe reduction pipeline depth: {depth!r}"
-                )
-        if config[key] != "pipelined" and config.get(depth_key, 2) != 2:
-            if fix_invalid:
-                config[depth_key] = 2
-            else:
-                raise InvalidConfig(
-                    "CuTe reduction pipeline depth 4 requires the pipelined schedule"
-                )
-
-    def _normalize_cute_async_load_pipeline(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        keys = (
-            "cute_async_load_stages",
-            "cute_async_load_lookahead",
-            "cute_async_load_group_rows",
-            "cute_async_load_cache",
-            "cute_async_store_policy",
-        )
-        if not self.cute_async_load_pipeline_enabled:
-            supplied = [key for key in keys if key in config]
-            if supplied and not fix_invalid:
-                raise InvalidConfig(
-                    "CuTe async state-load knobs require a compatible in-place "
-                    "vector state update"
-                )
-            for key in supplied:
-                config.pop(key, None)
-            return
-
-        defaults: dict[str, object] = {
-            "cute_async_load_stages": 0,
-            "cute_async_load_lookahead": 4,
-            "cute_async_load_group_rows": 2,
-            "cute_async_load_cache": "cg",
-            "cute_async_store_policy": "default",
-        }
-        choices: dict[str, tuple[object, ...]] = {
-            "cute_async_load_stages": (0, 3, 4, 5),
-            "cute_async_load_lookahead": (2, 3, 4),
-            "cute_async_load_group_rows": (2, 4),
-            "cute_async_load_cache": ("cg", "ca"),
-            "cute_async_store_policy": ("default", "l2_evict_last"),
-        }
-        integer_keys = frozenset(
-            {
-                "cute_async_load_stages",
-                "cute_async_load_lookahead",
-                "cute_async_load_group_rows",
-            }
-        )
-        lookahead_was_supplied = "cute_async_load_lookahead" in config
-        for key in keys:
-            value = config.setdefault(key, defaults[key])
-            if value not in choices[key] or (
-                key in integer_keys and type(value) is not int
-            ):
-                if fix_invalid:
-                    config[key] = defaults[key]
-                else:
-                    raise InvalidConfig(
-                        f"{key} must be one of {choices[key]!r}, got {value!r}"
-                    )
-        if (
-            config["cute_async_store_policy"] == "l2_evict_last"
-            and not self.cute_l2_evict_last_store_policy_supported
-        ):
-            # Old pinned configs remain loadable on other targets/toolchains,
-            # where the transform has always failed closed to the default path.
-            config["cute_async_store_policy"] = "default"
-        stages = cast("int", config["cute_async_load_stages"])
-        if stages > 0 and not lookahead_was_supplied:
-            config["cute_async_load_lookahead"] = min(
-                cast("int", defaults["cute_async_load_lookahead"]), stages - 1
-            )
-        lookahead = cast("int", config["cute_async_load_lookahead"])
-        if stages == 0:
-            for key in keys[1:]:
-                config[key] = defaults[key]
-        elif lookahead >= stages:
-            if fix_invalid:
-                config["cute_async_load_lookahead"] = stages - 1
-            else:
-                raise InvalidConfig(
-                    "cute_async_load_lookahead must be smaller than "
-                    "cute_async_load_stages"
-                )
-
-    def _normalize_cute_signed_bitfield_bf16(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_signed_bitfield_bf16"
-        value = config.get(key, False)
-        if type(value) is bool and (
-            not value or self.cute_signed_bitfield_bf16_available
-        ):
-            if not value:
-                config.pop(key, None)
-            return
-        if fix_invalid:
-            config.pop(key, None)
-            return
-        raise InvalidConfig(
-            f"{key}={value!r} requires a Boolean and a signed-byte BF16 candidate on sm_100a"
-        )
-
-    def _normalize_cute_bf16x2_recurrence(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_bf16x2_recurrence"
-        if not self.cute_bf16x2_recurrence_enabled:
-            if key in config and not fix_invalid:
-                raise InvalidConfig(
-                    "cute_bf16x2_recurrence requires a compatible BF16 recurrence"
-                )
-            config.pop(key, None)
-            return
-        value = config.setdefault(key, False)
-        if not isinstance(value, bool):
-            if fix_invalid:
-                config[key] = False
-            else:
-                raise InvalidConfig(f"{key} must be a boolean, got {value!r}")
-        elif config.get("cute_async_load_stages", 0) == 0:
-            config[key] = False
-
-    def _normalize_cute_vector_reductions(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        for key in (
-            "cute_independent_reduction",
-            "cute_cluster_warp_online",
-            "cute_register_row",
-            "cute_register_row_tensor_copy",
-            "cute_scalar_epilogue",
-            "cute_scalar_epilogue_keep_inputs",
-            "cute_scalar_epilogue_owner_fold",
-            "cute_warp_fp32_redux",
-            "cute_replicated_reduction",
-            "cute_vector_packet_unroll",
-        ):
-            if key in config and type(config[key]) is not bool:
-                if fix_invalid:
-                    config[key] = False
-                else:
-                    raise InvalidConfig(f"{key} must be a boolean")
-        key = "cute_scalar_epilogue_owner_fold"
-        if config.get(key) and not config.get("cute_scalar_epilogue"):
-            if fix_invalid:
-                config[key] = False
-            else:
-                raise InvalidConfig(f"{key} requires cute_scalar_epilogue")
-        key = "cute_register_row_tensor_copy"
-        if config.get(key) and not config.get("cute_register_row"):
-            if fix_invalid:
-                config[key] = False
-            else:
-                raise InvalidConfig(f"{key} requires cute_register_row")
-
-    def _normalize_cute_warp_aggregated_atomics(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_warp_aggregated_atomics"
-        if not self.cute_warp_aggregated_atomics_enabled:
-            if key in config and not fix_invalid:
-                raise InvalidConfig(
-                    "cute_warp_aggregated_atomics requires relaxed Int32 tickets"
-                )
-            config.pop(key, None)
-            return
-        value = config.setdefault(key, False)
-        if type(value) is not bool:
-            if fix_invalid:
-                config[key] = False
-            else:
-                raise InvalidConfig(f"{key} must be a boolean, got {value!r}")
-
-    def _normalize_cute_pdl(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        """``cute_pdl`` is a boolean (programmatic dependent launch)."""
-        pdl = config.get("cute_pdl", False)
-        if type(pdl) is not bool:
-            if not fix_invalid:
-                raise InvalidConfig("cute_pdl must be a boolean")
-            pdl = False
-        if "cute_pdl" in config or pdl:
-            config["cute_pdl"] = pdl
-
-    def _normalize_cute_vloop_sink(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        """``cute_vloop_sink`` is a boolean; ``cute_lane_unroll`` applies to
-        the lane loops of a sunk vector nest or, without sinking, to the grid
-        lane loops the config forms (``cute/unroll_lane_loads.py``), and is 1
-        when the config has neither."""
-        sink = config.get("cute_vloop_sink", False)
-        if type(sink) is not bool:
-            if not fix_invalid:
-                raise InvalidConfig("cute_vloop_sink must be a boolean")
-            sink = False
-        if "cute_vloop_sink" in config or sink:
-            config["cute_vloop_sink"] = sink
-        unroll = config.get("cute_lane_unroll", 1)
-        if type(unroll) is not int or unroll not in _CUTE_LANE_UNROLL_CHOICES:
-            if not fix_invalid:
-                raise InvalidConfig(
-                    f"cute_lane_unroll must be one of {_CUTE_LANE_UNROLL_CHOICES}"
-                )
-            unroll = 1
-        if not sink and not self._cute_config_forms_grid_lane_loop(config):
-            unroll = 1
-        if "cute_lane_unroll" in config or unroll != 1:
-            config["cute_lane_unroll"] = unroll
-
-    def _cute_config_forms_grid_lane_loop(self, config: dict[str, object]) -> bool:
-        """Whether some grid tile axis gets a per-thread lane loop: an explicit
-        thread count below its static block size that divides it (the
-        condition ``PerThreadNDTileStrategy`` allocates a lane variable on)."""
-        # Runs before the sequences are normalized: a single-block kernel may
-        # still spell them as scalars.
-        nt_list = _as_sequence(config.get("num_threads"))
-        bs_list = _as_sequence(config.get("block_sizes"))
-        thread_block_ids = self.num_threads.valid_block_ids()
-        for block_id in self.grid_block_ids:
-            if block_id not in thread_block_ids:
-                continue
-            nt = self.num_threads.config_get(nt_list, block_id, 0)
-            bs = self.block_sizes.config_get(bs_list, block_id, 1)
-            if (
-                isinstance(nt, int)
-                and isinstance(bs, int)
-                and 0 < nt < bs
-                and bs % nt == 0
-            ):
-                return True
-        return False
-
-    def _normalize_cute_register_chain(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_register_chain"
-        if key not in config:
-            return
-        value = config[key]
-        supported = (
-            bool(self.matmul_facts)
-            and self.target_device_capability is not None
-            and self.target_device_capability[0] >= 8
-        )
-        if type(value) is not bool or (value and not supported):
-            if fix_invalid:
-                config[key] = False
-            else:
-                raise InvalidConfig(
-                    "cute_register_chain requires a boolean, matrix contractions, "
-                    "and CUDA compute capability >= 8.0"
-                )
-
-    def _normalize_cute_proven_bounds(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_proven_bounds"
-        if not self.cute_proven_bounds_enabled:
-            if key in config and not fix_invalid:
-                raise InvalidConfig(
-                    "cute_proven_bounds requires exact CuTe launch and tensor facts"
-                )
-            config.pop(key, None)
-            return
-        value = config.setdefault(key, False)
-        if not isinstance(value, bool):
-            if fix_invalid:
-                config[key] = False
-            else:
-                raise InvalidConfig(f"{key} must be a boolean, got {value!r}")
-
-    def _normalize_cute_affine_scan(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        fragment = self.cute_affine_scan_schedule
-        if fragment is None:
-            if CUTE_AFFINE_SCAN_SCHEDULE_KEY in config and not fix_invalid:
-                raise InvalidConfig(
-                    "CuTe affine scan schedule requires a compatible affine scan"
-                )
-            config.pop(CUTE_AFFINE_SCAN_SCHEDULE_KEY, None)
-            return
-
-        value = config.setdefault(CUTE_AFFINE_SCAN_SCHEDULE_KEY, fragment.default())
-        if type(value) is not str or value not in fragment.choices:
-            if fix_invalid:
-                config[CUTE_AFFINE_SCAN_SCHEDULE_KEY] = fragment.default()
-            else:
-                raise InvalidConfig(
-                    f"{CUTE_AFFINE_SCAN_SCHEDULE_KEY} must be one of "
-                    f"{fragment.choices!r}, got {value!r}"
-                )
-
-    def _normalize_cute_rng_packet(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_rng_packet"
-        value = config.get(key, False)
-        if not self.cute_rng_packet_enabled or type(value) is not bool:
-            if key in config and not fix_invalid:
-                raise InvalidConfig(
-                    "cute_rng_packet requires the philox4 stream and a boolean"
-                )
-            config.pop(key, None)
-            return
-        config.setdefault(key, False)
-
-    def _normalize_cute_packet_prefetch(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        key = "cute_packet_prefetch"
-        value = config.get(key, 0)
-        if type(value) is not int or value not in (0, 2, 4, 8):
-            if not fix_invalid:
-                raise InvalidConfig(f"{key} must be 0, 2, 4, or 8, got {value!r}")
-            config.pop(key, None)
-            return
-        if value == 0:
-            config.pop(key, None)
-            return
-        if (
-            not self.cute_packet_prefetch_enabled
-            or not self.cute_proven_bounds_enabled
-            or config.get("cute_proven_bounds") is not True
-        ):
-            if not fix_invalid:
-                raise InvalidConfig(
-                    "cute_packet_prefetch requires pointwise facts and cute_proven_bounds"
-                )
-            config.pop(key, None)
-
-    def _normalize_cute_topk(
-        self, config: dict[str, object], *, fix_invalid: bool
-    ) -> None:
-        for key, choices in self.cute_topk_choices.items():
-            if not self.cute_topk_search_enabled:
-                if key in config and not fix_invalid:
-                    raise InvalidConfig(f"{key} requires a compatible top-k root")
-                config.pop(key, None)
-                continue
-            value = config.setdefault(key, choices[0])
-            if type(value) is not type(choices[0]) or value not in choices:
-                if fix_invalid:
-                    config[key] = choices[0]
-                else:
-                    raise InvalidConfig(
-                        f"{key} must be one of {choices!r}, got {value!r}"
-                    )
-        if self.cute_topk_search_enabled:
-            lanes = cast("int", config["cute_topk_lanes_per_row"])
-            rows = cast("int", config["cute_topk_rows_per_block"])
-            if lanes * rows > 1024:
-                if fix_invalid:
-                    config["cute_topk_rows_per_block"] = 1024 // lanes
-                else:
-                    raise InvalidConfig(
-                        "cute_topk_lanes_per_row * cute_topk_rows_per_block "
-                        "must not exceed 1024 threads"
-                    )
-
-        key = "cute_topk_coarse_keys"
-        value = config.get(key, False)
-        if value is False:
-            config.pop(key, None)
-        elif not (
-            value is True
-            and self.cute_topk_search_enabled
-            and self.cute_topk_coarse_keys_available
-            and config.get("cute_topk_selection_layout") == "distributed"
-            and config.get("cute_topk_key_dtype") == "int64"
-        ):
-            if fix_invalid:
-                config.pop(key, None)
-            else:
-                raise InvalidConfig(
-                    f"{key} requires a complete FP32 distributed Int64-key selection"
-                )
-
-        key = "cute_topk_key_recovery"
-        value = config.get(key, "direct")
-        if value == "direct":
-            config.pop(key, None)
-        elif value != "packed" or config.get("cute_topk_coarse_keys") is not True:
-            if fix_invalid:
-                config.pop(key, None)
-            else:
-                raise InvalidConfig(
-                    f"{key} requires an enabled coarse-key selection and direct/packed mode"
-                )
 
     def supported_config_keys(self) -> frozenset[str]:
-        return frozenset(key for key in VALID_KEYS if self.supports_config_key(key))
+        return self._config_key_support()[0]
 
     def _default_num_stages(self) -> int:
         return DEFAULT_NUM_STAGES
 
     def _num_stages_fragment(self) -> ConfigSpecFragment:
         if self.backend_name == "tileir":
-            return EnumFragment(choices=tuple(range(1, 11)))
+            # 0 emits no latency hint; 1 to 10 become the latency hint. The
+            # first choice is the default. 0 is not the default: without the
+            # hint a load may move past a store through an aliasing argument,
+            # which TileIR does not order.
+            default = self._default_num_stages()
+            return EnumFragment(
+                choices=(default, *(s for s in range(11) if s != default))
+            )
         if supports_amd_cdna_tunables():
             return IntegerFragment(1, 4, self._default_num_stages())
         if self.backend_name == "metal":
             return IntegerFragment(1, 1, 1)
         return IntegerFragment(1, 8, self._default_num_stages())
 
-    def _tcgen05_optional_fragments(
-        self, *, for_search: bool = False
-    ) -> dict[str, ConfigSpecFragment]:
-        return self._cute_tcgen05_config.optional_fragments(for_search=for_search)
-
-    def _tcgen05_strategy_autotune_fragments(
-        self,
-    ) -> dict[str, ConfigSpecFragment]:
-        return self._cute_tcgen05_config.strategy_autotune_fragments()
-
-    def _tcgen05_strategy_validation_fragments(
-        self,
-    ) -> dict[str, ConfigSpecFragment]:
-        return self._cute_tcgen05_config.strategy_validation_fragments()
-
-    @staticmethod
-    def _tcgen05_strategy_field_default(key: str, *, pid_type: object = None) -> object:
-        return CuteTcgen05Config.strategy_field_default(key, pid_type=pid_type)
-
-    def _validate_tcgen05_strategy_invariants_in_normalize(
-        self,
-        config: dict[str, object],
-        *,
-        _fix_invalid: bool,
-    ) -> None:
-        self._cute_tcgen05_config.validate_strategy_invariants(
-            config,
-            fix_invalid=_fix_invalid,
-        )
-
-    @staticmethod
-    def _validate_optional_fragment_value(
-        name: str, fragment: ConfigSpecFragment, value: object
-    ) -> object:
-        return CuteTcgen05Config._validate_optional_fragment_value(
-            name,
-            fragment,
-            value,
-        )
-
-    def _clamp_tcgen05_l2_swizzle_size_to_shape(
-        self, config: dict[str, object]
-    ) -> None:
-        self._cute_tcgen05_config._clamp_l2_swizzle_size_to_shape(config)
-
     def unsupported_config_keys(self, config: Mapping[str, object]) -> list[str]:
-        return sorted(
-            key
-            for key in config
-            if key in VALID_KEYS and not self.supports_config_key(key)
-        )
+        return sorted(self._config_key_support()[1].intersection(config))
 
     def is_supported_config(self, config: Mapping[str, object]) -> bool:
         return not self.unsupported_config_keys(config)
+
+    @staticmethod
+    def _config_from_requested_values(values: dict[str, object]) -> helion.Config:
+        return helion.Config(**values)  # pyrefly: ignore[bad-argument-type]
 
     def normalized_config(
         self,
         config: helion.Config | Mapping[str, object],
         *,
         _cute_register_tiles: bool = True,
+        _override_persistence: bool = True,
+        _wide_persistent_rows: bool = True,
     ) -> helion.Config:
         """Return a normalized copy without mutating the requested config."""
         values = config.config if isinstance(config, helion.Config) else config
         copied_values = {
             key: _copy_config_structure(value) for key, value in values.items()
         }
-        normalized = helion.Config(
-            **copied_values  # pyrefly: ignore[bad-argument-type]
+        normalized = self._config_from_requested_values(copied_values)
+        self.normalize(
+            normalized,
+            _cute_register_tiles=_cute_register_tiles,
+            _override_persistence=_override_persistence,
+            _wide_persistent_rows=_wide_persistent_rows,
         )
-        self.normalize(normalized, _cute_register_tiles=_cute_register_tiles)
         return normalized
 
     def _normalize_amd_mfma(
@@ -5047,7 +2821,7 @@ class ConfigSpec:
             return
         properties = torch.cuda.get_device_properties(self.device)
         arch = properties.gcnArchName  # pyrefly: ignore [missing-attribute]
-        if arch.split(":")[0] != "gfx950":
+        if amd_base_arch(arch) != "gfx950":
             return
 
         block_sizes = cast("list[int]", config["block_sizes"])
@@ -5071,34 +2845,108 @@ class ConfigSpec:
                 "or 16, or an N tile of at least 16"
             )
 
-    def _normalize_cute_mxfp8_root_lowering(self, config: dict[str, object]) -> None:
-        """Collapse source-only choices for the proved complete native root.
-
-        This proof covers every operation in the root. The native planner
-        either replaces it completely or rejects compilation; it never falls
-        back to the displaced lowering when cute_scaled_mma is selected.
-        Scalar configurations retain their entire independent search space.
-        """
-        if (
-            self.backend_name != "cute"
-            or not self.cute_mxfp8_mma_available
-            or config.get("cute_scaled_mma") is not True
-            or self.target_device_capability is None
-            or self.target_device_capability[0] != 10
-            or config.get("pid_type", self.allowed_pid_types[0]) != "flat"
-        ):
+    def clamp_bounded_block_sizes(self, config: dict[str, Any]) -> None:
+        """Clamp inner block sizes that are bounded by an outer block (e.g.
+        ``hl.tile(outer.begin, outer.end)``) to the outer's block size in
+        ``config``, which the inner extent can never exceed, and fit the
+        ``num_threads`` entries of the clamped blocks to their new sizes.  A
+        block keeps its minimum and its structural pin, as ``_normalize``
+        does: below the minimum it stays at the minimum, wider than its
+        extent, and a pinned block stays at its pin.  ``config`` holds
+        normalized ``block_sizes`` and ``num_threads``.  A block at or above
+        its default's floor (``BlockSizeSpec.default_floor``) stays there, so
+        a default keeps its meaning where the search goes below the floor."""
+        block_sizes_list = config.get("block_sizes")
+        if not isinstance(block_sizes_list, list):
             return
-        fields = self._flat_fields()
-        for key in _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config):
-            if key in self.user_defined_tunables:
+        # The new size of each block the clamp changes, by block id.
+        clamped: dict[int, int] = {}
+        new_block_sizes = list(block_sizes_list)
+        for i, spec in enumerate(self.block_sizes):
+            bb = spec.bounded_by_block_id
+            minimum = spec.shrink_minimum
+            if (
+                bb is None
+                or minimum is None
+                or i >= len(new_block_sizes)
+                or new_block_sizes[i] is None
+            ):
                 continue
-            field = fields.get(key)
-            if field is None:
-                config.pop(key)
+            size = new_block_sizes[i]
+            if isinstance(size, int) and size >= spec.default_floor:
+                minimum = max(minimum, spec.default_floor)
+            try:
+                outer_index = self.block_sizes.block_id_to_index(bb)
+            except KeyError:
+                continue
+            outer_val = (
+                new_block_sizes[outer_index]
+                if outer_index < len(new_block_sizes)
+                else None
+            )
+            if (
+                isinstance(outer_val, int)
+                and isinstance(new_block_sizes[i], int)
+                and new_block_sizes[i] > max(outer_val, minimum)
+            ):
+                new_block_sizes[i] = clamped[spec.block_id] = max(outer_val, minimum)
+        if not clamped:
+            return
+        config["block_sizes"] = new_block_sizes
+        num_threads = config.get("num_threads")
+        if not isinstance(num_threads, list):
+            return
+        new_num_threads = list(num_threads)
+        # Fit the slots of the clamped blocks, found by block id: the two
+        # sequences need not share an order.
+        for i, nt_spec in enumerate(self.num_threads):
+            if i >= len(new_num_threads):
+                break
+            num_thread = new_num_threads[i]
+            if (
+                nt_spec.block_id not in clamped
+                or type(num_thread) is not int
+                or num_thread <= 0
+            ):
+                continue
+            new_num_threads[i] = fit_thread_count(num_thread, clamped[nt_spec.block_id])
+        config["num_threads"] = new_num_threads
+
+    def _normalize_dsmem(self, config: dict[str, object]) -> None:
+        """Refuse (``exc.InvalidConfig``) a config whose ``cross_loop_dsmem``
+        entries' slabs break a limit of the config alone (clusters of 1 to
+        ``MAX_CLUSTER_SIZE``, one size for every entry but local and replicated
+        ones, ``MAX_DSMEM_ENTRIES`` entries, ``MAX_CLUSTER_SLAB`` bytes of
+        slabs), in candidate order as codegen takes them, or a rule it breaks
+        under every config.  A candidate whose slab has no value here
+        (``DsmemSlabFacts``) keeps its entry for codegen to check, and to count
+        against the later entries' limits."""
+        flags = list(cast("list[bool]", config["cross_loop_dsmem"]))
+        # Set together from the candidates (``lower_to_device_ir``).
+        assert len(self.cross_loop_dsmem_slabs) == len(flags)
+        layout = DsmemLayout()
+        for index, (enabled, facts) in enumerate(
+            zip(flags, self.cross_loop_dsmem_slabs, strict=True)
+        ):
+            if not enabled:
+                continue
+            if facts is not None and facts.refusal is not None:
+                refusal: str | None = facts.refusal
+            elif (slab := None if facts is None else facts.evaluate(config)) is None:
+                # Codegen checks its slab; it still takes an entry, and the
+                # count's limit needs no slab.
+                refusal = None
+                if layout.entries >= MAX_DSMEM_ENTRIES:
+                    refusal = f"C1: more than {MAX_DSMEM_ENTRIES} entries"
+                else:
+                    layout.entries += 1
+            elif (refusal := layout.refusal(*slab)) is None:
+                layout.take(*slab)
             else:
-                config[key] = field._flat_config(
-                    self, lambda fragment: fragment.default()
-                )
+                refusal = f"C1: {refusal}"
+            if refusal is not None:
+                load = f"{facts.name}: " if facts is not None and facts.name else ""
+                raise InvalidConfig(f"cross_loop_dsmem[{index}]: {load}{refusal}")
 
     def normalize(
         self,
@@ -5106,6 +2954,8 @@ class ConfigSpec:
         *,
         _fix_invalid: bool = False,
         _cute_register_tiles: bool = True,
+        _override_persistence: bool = True,
+        _wide_persistent_rows: bool = True,
     ) -> None:
         """Normalize the config to match the block_sizes and validate the config.
 
@@ -5116,43 +2966,81 @@ class ConfigSpec:
             _cute_register_tiles: If False, a CuTe persistent reduction whose
                 threads cannot cover its extent is looped even when the config
                 spells out a per-thread register tile
-                (``_cute_config_forms_register_tile``).  ``generate_ast`` uses
+                (``cute_config_forms_register_tile``).  ``generate_ast`` uses
                 it to regenerate a kernel whose register tile the lowering
                 rejected as the config without the register tile.
+            _override_persistence: If False, the reductions that
+                ``autotune_config_overrides`` keeps persistent
+                (``ReductionLoopSpec.override_persistent``) normalize as
+                without the override: the thread budget rolls their None.
+                A config that keeping them makes invalid normalizes so too,
+                with a warning (``warn_override_persistence_refused``).
+            _wide_persistent_rows: If False, a persistent reduction that the
+                backend keeps on fewer threads than its elements in a layout
+                its threads hold in registers
+                (``BackendSearchSurface.keeps_wide_persistent_reduction``:
+                CuTe's unrolled masked row and wide vector row) normalizes as
+                without that layout: the thread budget rolls its None into
+                chunks.  ``BoundKernel.render_rolled_fallback`` renders a
+                config so when the backend refuses its persistent form.
         """
         if isinstance(config, helion.Config):
             self.normalize(
                 config.config,
                 _fix_invalid=_fix_invalid,
                 _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=_override_persistence,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
             return
-
-        self._normalize_cute_mxfp8_root_lowering(config)
-
-        if (
-            self.backend_name == "cute"
-            and config.get("cute_fragment_producer_cache") is True
-            and (
-                config.get("cute_fragment_register_loads") is True
-                or config.get("cute_fragment_warp_results") is True
-            )
+        if not _override_persistence or not any(
+            spec.override_persistent for spec in self.reduction_loops
         ):
-            raise InvalidConfig(
-                "shared producer caching cannot consume lane-private fragment storage"
+            self._normalize_values(
+                config,
+                _fix_invalid=_fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=False,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
-        if (
-            self.backend_name == "cute"
-            and config.get("cute_fragment_warp_results") is True
-            and config.get("cute_fragment_register_loads") is True
-        ):
-            # These modes assign different physical owners to the same logical
-            # element. Even repair-mode search must reject, not silently pick
-            # one storage policy and benchmark a different configuration.
-            raise InvalidConfig(
-                "cute_fragment_warp_results and cute_fragment_register_loads "
-                "have incompatible physical ownership"
+            return
+        given = {key: _copy_config_structure(value) for key, value in config.items()}
+        try:
+            self._normalize_values(
+                config,
+                _fix_invalid=_fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=True,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
+        except InvalidConfig as refusal:
+            # Rolled as without the override, the config may hold; if it does
+            # not either, its error is the one it raised before.
+            config.clear()
+            config.update(given)
+            self._normalize_values(
+                config,
+                _fix_invalid=_fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=False,
+                _wide_persistent_rows=_wide_persistent_rows,
+            )
+            self.warn_override_persistence_refused(refusal)
+
+    def _normalize_values(
+        self,
+        config: dict[str, object],
+        *,
+        _fix_invalid: bool,
+        _cute_register_tiles: bool,
+        _override_persistence: bool,
+        _wide_persistent_rows: bool,
+    ) -> None:
+        """``normalize`` of a config's values, keeping the reductions the
+        override marks persistent where ``_override_persistence``, and those
+        the backend holds wide in registers where ``_wide_persistent_rows``."""
+        surface = self.search_surface
+        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
 
         # ``cross_loop_schedule`` was the former public name. Accept old configs
         # only at this boundary, then keep ``cross_loop_pipeline`` as the sole
@@ -5207,6 +3095,23 @@ class ConfigSpec:
                 else:
                     config[names] = [value]
 
+        # A config saved before the kernel lost its cross-loop dependencies:
+        # its cross_loop_pipeline goes, and cross_loop_tmem_prefetch, whose
+        # candidates exist only under the pipeline (the other pipeline keys
+        # are dropped where they are normalized).
+        if self.cross_loop_pipeline_retired and (
+            saved := {
+                key: config.pop(key)
+                for key in ("cross_loop_pipeline", "cross_loop_tmem_prefetch")
+                if key in config and self.supports_config_key(key)
+            }
+        ):
+            log.warning(
+                "Ignoring %s: this kernel no longer has cross-loop dependencies "
+                "(its prefetch-only roots' loads order no later write)",
+                ", ".join(f"{key}={value!r}" for key, value in saved.items()),
+            )
+
         if (
             "cross_loop_pipeline" in config
             and self.cross_loop_pipeline is None
@@ -5220,112 +3125,16 @@ class ConfigSpec:
                     "with compiler-inferred cross-loop dependencies"
                 )
 
-        if (
-            CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY in config
-            and self.cute_chunk_recurrence_dv_partitions is None
-            and self.supports_config_key(CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY)
-        ):
-            if _fix_invalid:
-                config.pop(CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY)
-            else:
-                raise InvalidConfig(
-                    f"{CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY} is available only "
-                    "for matched BT16 chunk-recurrence kernels"
-                )
-
-        if (
-            CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY in config
-            and self.cute_chunk_recurrence_register_cap is None
-            and self.supports_config_key(CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY)
-        ):
-            if _fix_invalid:
-                config.pop(CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY)
-            else:
-                raise InvalidConfig(
-                    f"{CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY} is available only "
-                    "for matched BT16 chunk-recurrence kernels"
-                )
-
-        for gdn_key, gdn_fragment in (
-            (CUTE_GDN_RECURRENCE_STAGES_KEY, self.cute_gdn_recurrence_stages),
-            (
-                CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY,
-                self.cute_gdn_recurrence_epilogue_warps,
-            ),
-            (
-                CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY,
-                self.cute_gdn_recurrence_token_groups,
-            ),
-            (CUTE_GDN_RECURRENCE_MMA_M_KEY, self.cute_gdn_recurrence_mma_m),
-        ):
-            if (
-                gdn_key in config
-                and gdn_fragment is None
-                and self.supports_config_key(gdn_key)
-            ):
-                if _fix_invalid:
-                    config.pop(gdn_key)
-                else:
-                    raise InvalidConfig(
-                        f"{gdn_key} is available only for matched gated-delta-rule "
-                        "chunk-recurrence kernels"
-                    )
-
-        for dag_key in MMA_DAG_KEYS:
-            if (
-                dag_key in config
-                and self.cute_mma_dag is None
-                and self.supports_config_key(dag_key)
-            ):
-                if _fix_invalid:
-                    config.pop(dag_key)
-                else:
-                    raise InvalidConfig(
-                        f"{dag_key} is available only for matched warp-MMA state "
-                        "recurrence kernels"
-                    )
-
-        if (
-            CUTE_CHUNK_PREPARE_SCHEDULE_KEY in config
-            and self.cute_chunk_prepare_schedule is None
-            and self.supports_config_key(CUTE_CHUNK_PREPARE_SCHEDULE_KEY)
-        ):
-            if _fix_invalid:
-                config.pop(CUTE_CHUNK_PREPARE_SCHEDULE_KEY)
-            else:
-                raise InvalidConfig(
-                    f"{CUTE_CHUNK_PREPARE_SCHEDULE_KEY} is available only for "
-                    "matched BT16 chunk-prepare kernels"
-                )
-
-        if (
-            FLASH_KV_STAGE_KEY in config
-            and not self.cute_flash_search_enabled
-            and not self.cute_flash_gated_search_enabled
-            and self.supports_config_key(FLASH_KV_STAGE_KEY)
-        ):
-            # The KV ring depth has no consumer on the scalar path. A config
-            # pinned from a flash autotune must still run when the surface is
-            # off (another sequence length, ``HELION_CUTE_FLASH=0``, a GPU
-            # without tcgen05), so the key is dropped rather than rejected;
-            # the flash surfaces validate their own values.
-            config.pop(FLASH_KV_STAGE_KEY)
-        from .._compiler.cute.cute_flash_gated import FLASH_GATE_WARPGROUPS_KEY
-
-        if (
-            FLASH_GATE_WARPGROUPS_KEY in config
-            and not self.cute_flash_gated_search_enabled
-        ):
-            # Same rule for the gate warpgroup count: only the gated body reads it.
-            config.pop(FLASH_GATE_WARPGROUPS_KEY)
+        surface.normalize_family_gates(self, config, fix_invalid=_fix_invalid)
 
         if unsupported := self.unsupported_config_keys(config):
             # Separate backend-specific keys (e.g. AMD tunables, TileIR tunables)
             # from common keys (e.g. num_warps, num_stages, indexing).
             # Backend-specific keys should raise errors; common keys are
             # silently stripped so configs are portable across backends.
-            backend_specific = [k for k in unsupported if k in BACKEND_SPECIFIC_KEYS]
-            common = [k for k in unsupported if k not in BACKEND_SPECIFIC_KEYS]
+            specific_keys = backend_specific_keys()
+            backend_specific = [k for k in unsupported if k in specific_keys]
+            common = [k for k in unsupported if k not in specific_keys]
             for key in common:
                 config.pop(key, None)
             if backend_specific:
@@ -5336,257 +3145,9 @@ class ConfigSpec:
                     raise InvalidConfig(
                         f"Unsupported config keys for backend {self.backend_name!r}: {backend_specific}"
                     )
-        if self.backend_name == "cute":
-            normalize_cluster_schedule(
-                config,
-                available=self.cute_split_k_cluster_facts is not None,
-                fix_invalid=_fix_invalid,
-            )
-            validate_cluster_config(self, config, fix_invalid=_fix_invalid)
-            normalize_cluster_finalizer(
-                config,
-                available=self.cute_split_k_cluster_facts is not None,
-                fix_invalid=_fix_invalid,
-            )
-            normalize_workspace_config(
-                config,
-                available=self.cute_split_k_workspace_available,
-                fix_invalid=_fix_invalid,
-            )
-            normalize_grouped_rna_config(
-                config,
-                available_k=self.cute_grouped_rna_k_choices,
-                rn_two_stage_ctas=self.cute_grouped_rn_two_stage_ctas,
-                block_prefix_recipes=self.cute_grouped_block_prefix_recipes,
-                warp_raw_available=self.cute_grouped_warp_tf32_available,
-                wrapped_descriptors_available=self.cute_grouped_wrapped_descriptors_available,
-                fix_invalid=_fix_invalid,
-            )
-            self._cute_tcgen05_config.prepare_normalization(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_reduction_schedule(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_reduction_local_tree(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_reduction_row_output(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_reduction_sequence(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_host_paired_sum(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_scan(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_reduction(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_threads(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_producer_cache(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_warp_scan(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_topk_network(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_atomic_aggregation(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_integer_atomic_epochs(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_local_atomic_registers(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_integer_loop_reduction(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_register_snapshots(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_atomic_consumer_fusion(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_pure_producer_regions(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_packet_loads(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_register_loads(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_warp_results(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_private_scalar_loops(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_published_scalars(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_skip_zero_atomics(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_bounded_gather(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_register_producers(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_fragment_scan_exports(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_fragment_warp_producer_regions(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_materialized_schedule(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_materialized_operand_schedule(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_pointwise_pid_type(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_async_load_pipeline(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_bf16x2_recurrence(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_signed_bitfield_bf16(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_proven_bounds(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_affine_scan(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_topk(config, fix_invalid=_fix_invalid)
-            normalize_radix_selection(self, config, fix_invalid=_fix_invalid)
-            self._normalize_cute_rng_packet(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_vector_reductions(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_warp_aggregated_atomics(
-                config, fix_invalid=_fix_invalid
-            )
-            self._normalize_cute_vloop_sink(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_pdl(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_packet_prefetch(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_register_chain(config, fix_invalid=_fix_invalid)
-            if self.matmul_facts:
-                value = config.setdefault("cute_collective_mma", False)
-                if not isinstance(value, bool):
-                    if _fix_invalid:
-                        config["cute_collective_mma"] = False
-                    else:
-                        raise InvalidConfig("cute_collective_mma must be a boolean")
-                for key in (
-                    "cute_collective_native_seeded",
-                    "cute_collective_tmem_seed",
-                    "cute_collective_tmem_a",
-                ):
-                    seeded = config.setdefault(key, False)
-                    if not isinstance(seeded, bool):
-                        if _fix_invalid:
-                            config[key] = False
-                        else:
-                            raise InvalidConfig(f"{key} must be a boolean")
-                    if seeded is True and (
-                        self.target_device_capability is None
-                        or self.target_device_capability[0] != 10
-                    ):
-                        if _fix_invalid:
-                            config[key] = False
-                        else:
-                            raise InvalidConfig(f"{key} requires SM100-family hardware")
-                packet_key = "cute_collective_operand_packets"
-                if not isinstance(config.get(packet_key, False), bool):
-                    if _fix_invalid:
-                        config[packet_key] = False
-                    else:
-                        raise InvalidConfig(f"{packet_key} must be a boolean")
-                copy = config.setdefault("cute_collective_copy", "scalar")
-                if copy not in ("scalar", "async", "async_cached"):
-                    if _fix_invalid:
-                        config["cute_collective_copy"] = "scalar"
-                    else:
-                        raise InvalidConfig(
-                            "cute_collective_copy must be scalar, async, or async_cached"
-                        )
-                for key in ("cute_collective_recipe", "cute_collective_epilogue"):
-                    recipe = config.get(key, "scalar")
-                    if recipe not in ("scalar", "vector", "vector_unrolled"):
-                        if _fix_invalid:
-                            config[key] = "scalar"
-                        else:
-                            raise InvalidConfig(
-                                f"{key} must be scalar, vector, or vector_unrolled"
-                            )
-                compute = config.setdefault("cute_collective_compute", "warp")
-                if compute not in ("warp", "tcgen05", "tma_gather"):
-                    if _fix_invalid:
-                        config["cute_collective_compute"] = "warp"
-                    else:
-                        raise InvalidConfig(
-                            "cute_collective_compute must be warp, tcgen05, or tma_gather"
-                        )
-                if compute in ("tcgen05", "tma_gather") and (
-                    self.target_device_capability is None
-                    or self.target_device_capability[0] != 10
-                ):
-                    if _fix_invalid:
-                        config["cute_collective_compute"] = "warp"
-                    else:
-                        raise InvalidConfig(
-                            "native collective compute requires SM100-family hardware"
-                        )
-                for key, choices, default in (
-                    ("cute_collective_stages", (1, 2, 3, 4), 1),
-                    ("cute_gathered_mma_n", (128, 256, 512), 256),
-                    ("cute_gathered_mma_stages", (2, 3, 4), 3),
-                ):
-                    if key in config and (
-                        type(config[key]) is not int or config[key] not in choices
-                    ):
-                        if _fix_invalid:
-                            config[key] = default
-                        else:
-                            raise InvalidConfig(f"{key} must be one of {choices}")
-                if compute == "tma_gather":
-                    n = config.setdefault("cute_gathered_mma_n", 256)
-                    stages = config.setdefault("cute_gathered_mma_stages", 3)
-                    if n == 512 and stages != 2:
-                        if _fix_invalid:
-                            config["cute_gathered_mma_stages"] = 2
-                        else:
-                            raise InvalidConfig(
-                                "512-column gathered MMA requires two stages"
-                            )
-            elif any(
-                key in config
-                for key in (
-                    "cute_collective_mma",
-                    "cute_collective_copy",
-                    "cute_collective_recipe",
-                    "cute_collective_operand_packets",
-                    "cute_collective_epilogue",
-                    "cute_collective_stages",
-                    "cute_collective_compute",
-                    "cute_collective_native_seeded",
-                    "cute_collective_tmem_seed",
-                    "cute_collective_tmem_a",
-                    "cute_gathered_mma_n",
-                    "cute_gathered_mma_stages",
-                )
-            ):
-                if not _fix_invalid:
-                    raise InvalidConfig(
-                        "cute_collective_mma requires a matrix contraction"
-                    )
-                config.pop("cute_collective_mma", None)
-                config.pop("cute_collective_copy", None)
-                config.pop("cute_collective_recipe", None)
-                config.pop("cute_collective_operand_packets", None)
-                config.pop("cute_collective_epilogue", None)
-                config.pop("cute_collective_stages", None)
-                config.pop("cute_collective_compute", None)
-                config.pop("cute_collective_native_seeded", None)
-                config.pop("cute_collective_tmem_seed", None)
-                config.pop("cute_collective_tmem_a", None)
-                config.pop("cute_gathered_mma_n", None)
-                config.pop("cute_gathered_mma_stages", None)
-        if self.backend_name == "cute":
-            key = "cute_collective_static_layouts"
-            value = config.get(key, False)
-            if value is False:
-                config.pop(key, None)
-            elif (
-                value is True
-                and self.matmul_facts
-                and config.get("cute_collective_mma", False)
-                and config.get("cute_collective_compute", "warp") == "warp"
-            ):
-                pass
-            elif _fix_invalid:
-                config.pop(key, None)
-            else:
-                raise InvalidConfig(
-                    "cute_collective_static_layouts requires warp collective MMA"
-                )
+        surface.normalize_knobs(self, config, fix_invalid=_fix_invalid)
         provided_keys = set(config)
-        if _fix_invalid:
-            self._pre_normalize_cute_flash_block_sizes(config)
+        surface.normalize_before_sequences(self, config, fix_invalid=_fix_invalid)
 
         for name, mapping, flatten in [
             ("block_sizes", self.block_sizes, True),
@@ -5604,6 +3165,7 @@ class ConfigSpec:
             ("range_multi_buffers", self.range_multi_buffers, True),
             ("range_flattens", self.range_flattens, True),
             ("static_ranges", self.static_ranges, True),
+            ("cross_loop_tmem_prefetch", self.cross_loop_tmem_prefetch, True),
         ]:
             if not self.supports_config_key(name):
                 if name in config:
@@ -5616,81 +3178,11 @@ class ConfigSpec:
                 name, config.get(name, ()), flatten=flatten
             )
 
-        if self.backend_name == "cute":
-            # A persistent reduction with exactly one vector fragment per
-            # thread has only one physical assignment, so blocked/strided are
-            # identical.  Canonicalize the inactive choice to avoid duplicate
-            # autotuner candidates.  Looped reductions retain both layouts.
-            lane_layouts = config.get("cute_lane_layouts")
-            reduction_loops = cast(
-                "list[int | None]", config.get("reduction_loops", []) or []
-            )
-            if isinstance(lane_layouts, list):
-                canonical_layouts = list(lane_layouts)
-                for index, layout_spec in enumerate(self.cute_lane_layouts):
-                    block_id = layout_spec.block_id
-                    if (
-                        block_id in self.reduction_block_ids
-                        and self.reduction_loops.config_get(
-                            reduction_loops, block_id, None
-                        )
-                        is None
-                    ):
-                        canonical_layouts[index] = "blocked"
-                config["cute_lane_layouts"] = canonical_layouts
+        surface.normalize_after_sequences(self, config, fix_invalid=_fix_invalid)
 
-        # Clamp inner block sizes that are bounded by an outer block
-        # (e.g. ``hl.tile(outer.begin, outer.end)``): at this point the
-        # outer's concrete block size for this config is known, and the
-        # inner extent can never exceed it.
-        block_sizes_list = config.get("block_sizes")
-        if isinstance(block_sizes_list, list):
-            changed = False
-            new_block_sizes = list(block_sizes_list)
-            for i, spec in enumerate(self.block_sizes):
-                bb = spec.bounded_by_block_id
-                if (
-                    bb is None
-                    or i >= len(new_block_sizes)
-                    or new_block_sizes[i] is None
-                ):
-                    continue
-                try:
-                    outer_index = self.block_sizes.block_id_to_index(bb)
-                except KeyError:
-                    continue
-                outer_val = (
-                    new_block_sizes[outer_index]
-                    if outer_index < len(new_block_sizes)
-                    else None
-                )
-                if (
-                    isinstance(outer_val, int)
-                    and isinstance(new_block_sizes[i], int)
-                    and new_block_sizes[i] > outer_val
-                ):
-                    new_block_sizes[i] = outer_val
-                    changed = True
-            if changed:
-                config["block_sizes"] = new_block_sizes
-                num_threads = config.get("num_threads")
-                if isinstance(num_threads, list):
-                    new_num_threads = list(num_threads)
-                    for i, (block_size, num_thread) in enumerate(
-                        zip(new_block_sizes, new_num_threads, strict=False)
-                    ):
-                        if (
-                            type(block_size) is not int
-                            or type(num_thread) is not int
-                            or num_thread <= 0
-                        ):
-                            continue
-                        if num_thread > block_size:
-                            num_thread = 1 << (max(block_size, 1).bit_length() - 1)
-                        while num_thread > 1 and block_size % num_thread != 0:
-                            num_thread //= 2
-                        new_num_threads[i] = max(num_thread, 1)
-                    config["num_threads"] = new_num_threads
+        # The sequences are normalized, so each outer block's size for this
+        # config is known: clamp the inner blocks it bounds.
+        self.clamp_bounded_block_sizes(config)
 
         if self.supports_config_key("num_threads"):
             num_threads = cast("list[int]", config.get("num_threads", []))
@@ -5701,126 +3193,60 @@ class ConfigSpec:
 
         # Cap reduction loops at the backend's max loop chunk, while using the
         # live reduction thread threshold to decide when a persistent reduction
-        # must be rolled.
+        # must be rolled.  One the override keeps persistent stays so
+        # (``ReductionLoopSpec.override_persistent``), and so does one the
+        # backend holds in registers past the threshold
+        # (``keeps_wide_persistent_reduction``) unless the caller withholds
+        # that layout (``_wide_persistent_rows``).
         if self.max_reduction_threads is not None and self.reduction_loops:
-            force_threshold = self.reduction_loop_force_threshold
-            max_loop = self.max_reduction_loop
-            reduction_loops = config.get("reduction_loops", [])
-            if force_threshold is not None and isinstance(reduction_loops, list):
-                new_loops = list(reduction_loops)
-                changed = False
-                for i, spec in enumerate(self.reduction_loops):
-                    if i >= len(new_loops):
-                        break
-                    # Indexed reductions (argmin/argmax) on CuTe must keep
-                    # the persistent thread count or rolled chunk within a
-                    # single warp, since cute.arch.warp_reduction only
-                    # supports threads_in_group<=32.
-                    block_threshold = force_threshold
-                    if (
-                        self.backend_name == "cute"
-                        and spec.block_id in self.cute_indexed_reduction_block_ids
-                    ):
-                        block_threshold = min(block_threshold, 32)
-                    if new_loops[i] is None and spec.size_hint > block_threshold:
-                        new_loops[i] = min(spec.size_hint, block_threshold)
-                        changed = True
-                    elif (
-                        new_loops[i] is not None
-                        and max_loop is not None
-                        and (
-                            new_loops[i] > max_loop
-                            or (
-                                self.backend_name == "cute"
-                                and spec.block_id
-                                in self.cute_indexed_reduction_block_ids
-                                and new_loops[i] > 32
-                            )
-                        )
-                    ):
-                        new_loops[i] = min(
-                            new_loops[i] if max_loop is None else max_loop,
-                            block_threshold,
-                        )
-                        changed = True
-                if changed:
-                    config["reduction_loops"] = new_loops
-
-        # CuTe-specific: a persistent reduction whose thread count is shrunk
-        # below the reduction extent by adjust_reduction_thread_count wraps
-        # the kernel body in a synthetic lane loop.  Force a looped reduction
-        # whenever the available reduction threads (max_reduction_threads //
-        # product_of_non_reduction_thread_axes) cannot cover the full
-        # reduction extent, unless the config spells out a per-thread
-        # register tile over a reduction block that admits one
-        # (``_cute_config_forms_register_tile``): that lane loop is the
-        # requested geometry and its lane reductions are lowered by
-        # ``split_lane_loop_reductions``; a body that lowering cannot place
-        # is regenerated with ``_cute_register_tiles=False`` (the looped
-        # reduction this branch chooses without the register tile), and an
-        # unproved reordering rejects the config instead of miscompiling.
-        if (
-            self.backend_name == "cute"
-            and self.max_reduction_threads is not None
-            and self.reduction_loops
-        ):
-            nt_list = cast("list[int]", config.get("num_threads", []) or [])
-            bs_list = cast("list[int]", config.get("block_sizes", []) or [])
-            # ``num_threads`` also carries per-rolled-rdim slots (the
-            # reduction's own thread count), plus static persistent-rdim slots
-            # that have no ``reduction_loops`` entry.  Only NON-reduction tile
-            # axes consume the budget the reduction competes for.  Resolve all
-            # values by block id because the two sequences need not share an
-            # order.
-            reduction_block_ids = self.reduction_block_ids | {
-                spec.block_id for spec in self.reduction_loops
-            }
-            other_threads = 1
-            for nt_spec in self.num_threads:
-                if nt_spec.block_id in reduction_block_ids:
-                    continue
-                nt = self.num_threads.config_get(nt_list, nt_spec.block_id, 0)
-                if not isinstance(nt, int) or nt <= 0:
-                    bs = self.block_sizes.config_get(bs_list, nt_spec.block_id, 1)
-                    nt = bs if isinstance(bs, int) and bs > 1 else 1
-                if nt > 1:
-                    other_threads *= nt
-            available = max(1, self.max_reduction_threads // other_threads)
             reduction_loops = config.get("reduction_loops", [])
             if isinstance(reduction_loops, list):
                 new_loops = list(reduction_loops)
                 changed = False
+                rollable_ids = self.rollable_reduction_block_ids()
                 for i, spec in enumerate(self.reduction_loops):
                     if i >= len(new_loops):
                         break
-                    if new_loops[i] is None and spec.size_hint > available:
-                        # When other_threads consumes the entire CuTe 1024 thread
-                        # budget there is no thread budget left for the reduction
-                        # axis. A chunk of 1 is invalid (LoopedReductionStrategy
-                        # requires block_size > 1) and a persistent reduction
-                        # could not place a single reduction thread.  Reject
-                        # the config so the autotuner skips it.
-                        if available < 2:
-                            raise InvalidConfig(
-                                f"cute backend: reduction axis {i} has no thread "
-                                f"budget left (non-reduction axes use "
-                                f"{other_threads} of {self.max_reduction_threads} "
-                                f"threads)."
+                    if spec.block_id not in rollable_ids:
+                        continue
+                    block_threshold, max_chunk = spec._limits(self)
+                    if block_threshold is None:
+                        continue
+                    if (
+                        new_loops[i] is None
+                        and spec.size_hint > block_threshold
+                        and not (_override_persistence and spec.override_persistent)
+                        and not (
+                            _wide_persistent_rows
+                            and surface.keeps_wide_persistent_reduction(
+                                self, config, spec.block_id
                             )
-                        if (
-                            _cute_register_tiles
-                            and self._cute_config_forms_register_tile(
-                                config, spec, available
-                            )
-                        ):
-                            continue
-                        chunk = min(spec.size_hint, available)
-                        if self.max_reduction_loop is not None:
-                            chunk = min(chunk, self.max_reduction_loop)
-                        new_loops[i] = chunk
+                        )
+                    ):
+                        new_loops[i] = min(spec.size_hint, block_threshold)
+                        changed = True
+                    elif (
+                        new_loops[i] is not None
+                        and max_chunk is not None
+                        and new_loops[i] > max_chunk
+                    ):
+                        new_loops[i] = surface.reduction_loop_chunk_cap(
+                            self, max_chunk, block_threshold
+                        )
                         changed = True
                 if changed:
                     config["reduction_loops"] = new_loops
+        elif self._override_reference_values:
+            self._fit_override_persistence_to_tiles(config, keep=_override_persistence)
+
+        surface.normalize_reduction_threads(
+            self,
+            config,
+            fix_invalid=_fix_invalid,
+            register_tiles=_cute_register_tiles,
+            override_persistence=_override_persistence,
+            wide_persistent_rows=_wide_persistent_rows,
+        )
 
         # Disable range_* configs for static ranges
         static_range_block_ids = [
@@ -5839,9 +3265,10 @@ class ConfigSpec:
                 ("range_multi_buffers", self.range_multi_buffers),
                 ("range_flattens", self.range_flattens),
             ):
-                config[name] = mapping._reset_config_to_default(
-                    name, config.get(name, ()), block_ids=static_range_block_ids
-                )
+                if self.supports_config_key(name):
+                    config[name] = mapping._reset_config_to_default(
+                        name, config.get(name, ()), block_ids=static_range_block_ids
+                    )
 
         for name in (
             "loop_orders",
@@ -5857,15 +3284,24 @@ class ConfigSpec:
             "range_multi_buffers",
             "range_flattens",
             "static_ranges",
+            "cross_loop_tmem_prefetch",
+            "cross_loop_dsmem",
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
+            "cross_loop_inband_protocol",
             "indexing",
             "atomic_indexing",
+            "prefetch_indexing",
         ):
             value = config.get(name)
             if name == "load_eviction_policies" and value == "":
                 continue
+            # A hand-set override only (never searched): all off is no entry.
+            if name == "cross_loop_tmem_prefetch" and not any(
+                cast("list[int]", value or [])
+            ):
+                value = None
             if not value:
                 config.pop(name, None)
 
@@ -5876,9 +3312,14 @@ class ConfigSpec:
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
+            "cross_loop_dsmem",
+            "cross_loop_inband_protocol",
+            "cross_loop_claim_groups",
             "indexing",
             "atomic_indexing",
+            "prefetch_indexing",
             "pallas_load_buffer_count",
+            "pallas_worklist_buffer_count",
             "pid_type",
             "num_sm_multiplier",
             "maxnreg",
@@ -5887,9 +3328,25 @@ class ConfigSpec:
         ):
             if not self.supports_config_key(name):
                 config.pop(name, None)
+        if self.prefetch_indexing.length == 0:
+            # No prefetch here can take the box form: the entry is unused.
+            config.pop("prefetch_indexing", None)
 
         if self.supports_config_key("num_warps"):
-            config.setdefault("num_warps", DEFAULT_NUM_WARPS)
+            num_warps = config.get("num_warps")
+            try:
+                warps = (
+                    DEFAULT_NUM_WARPS
+                    if num_warps is None
+                    else operator.index(cast("SupportsIndex", num_warps))
+                )
+            except TypeError:
+                warps = 0
+            if warps <= 0:
+                raise InvalidConfig(
+                    f"num_warps must be a positive integer, got {num_warps!r}"
+                )
+            config["num_warps"] = warps
         if self.supports_config_key("num_stages"):
             config.setdefault("num_stages", self._default_num_stages())
         if self.supports_config_key("host_tensor_descriptors"):
@@ -5910,6 +3367,17 @@ class ConfigSpec:
                     config["reduction_fusion"] = False
                 else:
                     raise InvalidConfig("reduction_fusion must be a bool")
+        if self.supports_config_key("transposed_dot_loads"):
+            if self.transposed_dot_loads_available:
+                config.setdefault("transposed_dot_loads", False)
+            if (
+                "transposed_dot_loads" in config
+                and type(config["transposed_dot_loads"]) is not bool
+            ):
+                if _fix_invalid:
+                    config["transposed_dot_loads"] = False
+                else:
+                    raise InvalidConfig("transposed_dot_loads must be a bool")
         if self.supports_config_key("load_eviction_policies"):
             config.setdefault(
                 "load_eviction_policies", self.load_eviction_policies.default()
@@ -5928,10 +3396,62 @@ class ConfigSpec:
             config.setdefault(
                 "store_cache_modifiers", self.store_cache_modifiers.default()
             )
+        for key, flags, entry, candidate, valid in (
+            (
+                "cross_loop_dsmem",
+                self.cross_loop_dsmem,
+                "one bool per cluster candidate",
+                "cluster candidate",
+                lambda value: type(value) is bool,
+            ),
+            (
+                "cross_loop_inband_protocol",
+                self.cross_loop_inband_protocol,
+                '"tagged" or "lamport" per Lamport candidate',
+                "Lamport candidate",
+                lambda value: value in INBAND_PROTOCOLS,
+            ),
+        ):
+            if not (self.supports_config_key(key) and flags.length > 0):
+                requested = config.pop(key, None)
+                # A request (any value but a list of defaults: "tagged" or
+                # False asks for nothing) a kernel without candidates cannot
+                # honor refuses the config.
+                if (
+                    self.supports_config_key(key)
+                    and requested is not None
+                    and not (
+                        isinstance(requested, (list, tuple))
+                        and all(value == flags.inner.default() for value in requested)
+                    )
+                ):
+                    raise InvalidConfig(
+                        f"{key}={requested!r}: this kernel has no {candidate}"
+                    )
+                continue
+            values = config.setdefault(key, flags.default())
+            if (
+                not isinstance(values, (list, tuple))
+                or len(values) != flags.length
+                or not all(map(valid, values))
+            ):
+                if not _fix_invalid:
+                    raise InvalidConfig(
+                        f"{key} must be a list of {entry} "
+                        f"(expected {flags.length}, got {values!r})"
+                    )
+                config[key] = flags.default()
+            else:
+                config[key] = list(values)
         if self.supports_config_key("indexing"):
             config.setdefault("indexing", self.indexing.default())
         if self.supports_config_key("atomic_indexing"):
             config.setdefault("atomic_indexing", self.atomic_indexing.default())
+        if (
+            self.supports_config_key("prefetch_indexing")
+            and self.prefetch_indexing.length > 0
+        ):
+            config.setdefault("prefetch_indexing", self.prefetch_indexing.default())
         if config.get("host_tensor_descriptors"):
             indexing_values = (config.get("indexing"), config.get("atomic_indexing"))
             uses_tensor_descriptor = any(
@@ -5943,15 +3463,11 @@ class ConfigSpec:
                 config["host_tensor_descriptors"] = False
         for key, fragment in self.backend_tunable_fragments.items():
             config.setdefault(key, fragment.default())
+        for key, fragment in self.user_defined_tunables.items():
+            if key not in config:
+                config[key] = fragment.default()
         self._normalize_amd_mfma(config, fix_invalid=_fix_invalid)
-        if self.backend_name == "cute":
-            normalize_block_scaled_config(
-                config,
-                available=self.cute_scaled_mma_available,
-                capability=self.target_device_capability,
-                fix_invalid=_fix_invalid,
-                mxfp8=self.cute_mxfp8_mma_available,
-            )
+        surface.normalize_after_defaults(self, config, fix_invalid=_fix_invalid)
         cross_loop_pipeline_fragment = self.cross_loop_pipeline
         if cross_loop_pipeline_fragment is not None:
             cross_loop_pipeline = config.setdefault(
@@ -5969,162 +3485,74 @@ class ConfigSpec:
                         f"{cross_loop_pipeline_fragment.choices!r}, got "
                         f"{cross_loop_pipeline!r}"
                     )
-        recurrence_dv_fragment = self.cute_chunk_recurrence_dv_partitions
-        if recurrence_dv_fragment is not None:
-            recurrence_dv_partitions = config.setdefault(
-                CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY,
-                recurrence_dv_fragment.default(),
-            )
             if (
-                type(recurrence_dv_partitions) is not int
-                or recurrence_dv_partitions not in recurrence_dv_fragment.choices
+                self.inband_scatter
+                and config["cross_loop_pipeline"] == "dynamic"
+                and not ring_depth(config, self.backend_name)
             ):
+                # Guard-skipped tasks mark their inband scatter's done words
+                # from each worker's lanes, which static and claimed roots
+                # keep; dynamic packets have none.
                 if _fix_invalid:
-                    config[CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY] = (
-                        recurrence_dv_fragment.default()
-                    )
+                    config["cross_loop_pipeline"] = "static"
                 else:
                     raise InvalidConfig(
-                        f"{CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY} must be one of "
-                        f"{recurrence_dv_fragment.choices!r}, got "
-                        f"{recurrence_dv_partitions!r}"
+                        "inband scatters need cross_loop_pipeline='static', or "
+                        "'dynamic' with a ring (claimed roots)"
                     )
-        recurrence_register_cap_fragment = self.cute_chunk_recurrence_register_cap
-        if recurrence_register_cap_fragment is not None:
-            recurrence_register_cap = config.setdefault(
-                CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY,
-                recurrence_register_cap_fragment.default(),
-            )
-            if (
-                (
-                    recurrence_register_cap is not None
-                    and type(recurrence_register_cap) is not int
+            # Only workers that own their tasks carry a dsmem transport
+            # (cross_loop_dsmem's C2): the barrier pipeline and dynamic packets
+            # (no ring) refuse an enabled entry.
+            pipeline = config["cross_loop_pipeline"]
+            dsmem = cast("list[bool]", config.get("cross_loop_dsmem") or [])
+            if any(dsmem) and (
+                pipeline == "barrier"
+                or (pipeline == "dynamic" and not ring_depth(config, self.backend_name))
+            ):
+                reason = f"C2: cross_loop_pipeline={pipeline!r}" + (
+                    " without a Gluon ring" if pipeline == "dynamic" else ""
                 )
-                or recurrence_register_cap
-                not in recurrence_register_cap_fragment.choices
-            ):
-                if _fix_invalid:
-                    config[CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY] = (
-                        recurrence_register_cap_fragment.default()
+                names = [
+                    facts.name if facts is not None else None
+                    for facts in self.cross_loop_dsmem_slabs
+                ]
+                entries = ", ".join(
+                    f"cross_loop_dsmem[{index}]"
+                    + (
+                        f" ({names[index]})"
+                        if index < len(names) and names[index]
+                        else ""
                     )
-                else:
-                    raise InvalidConfig(
-                        f"{CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY} must be one of "
-                        f"{recurrence_register_cap_fragment.choices!r}, got "
-                        f"{recurrence_register_cap!r}"
-                    )
-            if recurrence_dv_fragment is not None and not (
-                _cute_chunk_recurrence_config_is_safe(
-                    config[CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY],
-                    config[CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY],
+                    for index, flag in enumerate(dsmem)
+                    if flag
                 )
-            ):
-                if _fix_invalid:
-                    config[CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY] = None
-                else:
-                    raise InvalidConfig(
-                        f"{CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY} must be None for "
-                        f"{CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY}=2 because the "
-                        "TMEM schedule dynamically reallocates registers"
-                    )
-        gdn_stages_supplied = CUTE_GDN_RECURRENCE_STAGES_KEY in config
-        gdn_groups_supplied = CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY in config
-        gdn_mma_m_supplied = CUTE_GDN_RECURRENCE_MMA_M_KEY in config
-        for gdn_key, gdn_fragment in (
-            (CUTE_GDN_RECURRENCE_STAGES_KEY, self.cute_gdn_recurrence_stages),
-            (
-                CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY,
-                self.cute_gdn_recurrence_epilogue_warps,
-            ),
-            (
-                CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY,
-                self.cute_gdn_recurrence_token_groups,
-            ),
-            (CUTE_GDN_RECURRENCE_MMA_M_KEY, self.cute_gdn_recurrence_mma_m),
+                raise InvalidConfig(f"{entries}: {reason}")
+        dsmem = config.get("cross_loop_dsmem")
+        if isinstance(dsmem, list) and any(dsmem):
+            self._normalize_dsmem(config)
+        # ``cross_loop_claim_groups`` (a hand override the search never
+        # proposes): consecutive claimed roots claim one ticket stream, a root's
+        # keys a wave of claims behind each earlier member it waits on key by
+        # key, after the live keys of the others it waits on and, with a dot on
+        # the ring, of the roots with one before it
+        # (cross_loop_codegen.claim_group_body).  Only claimed dispatch (dynamic
+        # workers under a ring) forms groups: elsewhere the key is no entry
+        # (and on a ring that falls back at codegen an error, ``finalize_ring``).
+        groups = config.get("cross_loop_claim_groups", False)
+        if not isinstance(groups, bool):
+            if not _fix_invalid:
+                raise InvalidConfig(
+                    f"cross_loop_claim_groups must be a bool, got {groups!r}"
+                )
+            groups = False
+        if (
+            not groups
+            or config.get("cross_loop_pipeline") != "dynamic"
+            or not ring_depth(config, self.backend_name)
         ):
-            if gdn_fragment is None:
-                continue
-            gdn_value = config.setdefault(gdn_key, gdn_fragment.default())
-            if type(gdn_value) is not int or gdn_value not in gdn_fragment.choices:
-                if _fix_invalid:
-                    config[gdn_key] = gdn_fragment.default()
-                else:
-                    raise InvalidConfig(
-                        f"{gdn_key} must be one of {gdn_fragment.choices!r}, got "
-                        f"{gdn_value!r}"
-                    )
-        # The tcgen05 M follows the tile and warps, the ring depth the tile
-        # and M, the token groups all three: validate in that order.
-        gdn_tile_mma_m_choices = self._cute_gdn_recurrence_mma_m_choices_for(config)
-        if gdn_tile_mma_m_choices is not None:
-            gdn_mma_m = config[CUTE_GDN_RECURRENCE_MMA_M_KEY]
-            if gdn_mma_m not in gdn_tile_mma_m_choices:
-                # A defaulted MMA height follows the selected tile and warps;
-                # only an explicit height they cannot take is an error.
-                if _fix_invalid or not gdn_mma_m_supplied:
-                    config[CUTE_GDN_RECURRENCE_MMA_M_KEY] = gdn_tile_mma_m_choices[0]
-                else:
-                    raise InvalidConfig(
-                        f"{CUTE_GDN_RECURRENCE_MMA_M_KEY} must be one of "
-                        f"{gdn_tile_mma_m_choices!r} for the selected dstate "
-                        f"tile and epilogue warps, got {gdn_mma_m!r}"
-                    )
-        gdn_tile_stage_choices = self._cute_gdn_recurrence_stage_choices_for(config)
-        if gdn_tile_stage_choices is not None:
-            gdn_stages = config[CUTE_GDN_RECURRENCE_STAGES_KEY]
-            if gdn_stages not in gdn_tile_stage_choices:
-                # A depth left to the default follows the selected tile; only
-                # an explicit depth the tile cannot hold is an error.
-                if _fix_invalid or not gdn_stages_supplied:
-                    config[CUTE_GDN_RECURRENCE_STAGES_KEY] = gdn_tile_stage_choices[0]
-                else:
-                    raise InvalidConfig(
-                        f"{CUTE_GDN_RECURRENCE_STAGES_KEY} must be one of "
-                        f"{gdn_tile_stage_choices!r} for the selected dstate "
-                        f"tile, got {gdn_stages!r}"
-                    )
-        gdn_tile_group_choices = self._cute_gdn_recurrence_token_group_choices_for(
-            config
-        )
-        if gdn_tile_group_choices is not None:
-            gdn_groups = config[CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY]
-            if gdn_groups not in gdn_tile_group_choices:
-                # A defaulted group count follows the selected tile and warps;
-                # only an explicit count they cannot split is an error.
-                if _fix_invalid or not gdn_groups_supplied:
-                    config[CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY] = (
-                        gdn_tile_group_choices[0]
-                    )
-                else:
-                    raise InvalidConfig(
-                        f"{CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY} must be one of "
-                        f"{gdn_tile_group_choices!r} for the selected dstate "
-                        f"tile and epilogue warps, got {gdn_groups!r}"
-                    )
-        if self.cute_mma_dag is not None:
-            self._normalize_cute_mma_dag(config, fix_invalid=_fix_invalid)
-        prepare_schedule_fragment = self.cute_chunk_prepare_schedule
-        if prepare_schedule_fragment is not None:
-            prepare_schedule = config.setdefault(
-                CUTE_CHUNK_PREPARE_SCHEDULE_KEY,
-                prepare_schedule_fragment.default(),
-            )
-            if prepare_schedule not in prepare_schedule_fragment.choices:
-                if _fix_invalid:
-                    config[CUTE_CHUNK_PREPARE_SCHEDULE_KEY] = (
-                        prepare_schedule_fragment.default()
-                    )
-                else:
-                    raise InvalidConfig(
-                        f"{CUTE_CHUNK_PREPARE_SCHEDULE_KEY} must be one of "
-                        f"{prepare_schedule_fragment.choices!r}, got "
-                        f"{prepare_schedule!r}"
-                    )
-        if self.backend_name == "cute":
-            self._cute_tcgen05_config.normalize_pre_pid_type(
-                config,
-                fix_invalid=_fix_invalid,
-            )
+            config.pop("cross_loop_claim_groups", None)
+        surface.normalize_recurrence_families(self, config, fix_invalid=_fix_invalid)
+        surface.normalize_pre_pid_type(self, config, fix_invalid=_fix_invalid)
         indirect_modes = (
             self.pallas_indirect_access_modes
             if self.supports_config_key("pallas_indirect_access_mode")
@@ -6208,6 +3636,42 @@ class ConfigSpec:
         else:
             config.pop("pallas_load_buffer_count", None)
         if (
+            self.supports_config_key("pallas_worklist_buffer_count")
+            and config.get("pallas_worklist_grouping") in (1, 2)
+            and "pallas_worklist_buffer_count" in config
+        ):
+            values = config["pallas_worklist_buffer_count"]
+            expected = self.pallas_worklist_buffer_count.length
+            if (
+                not isinstance(values, list)
+                or len(values) != expected
+                or any(
+                    type(value) is not int or not 2 <= value <= 8 for value in values
+                )
+            ):
+                raise InvalidConfig(
+                    "pallas_worklist_buffer_count must be a list containing one "
+                    "buffer count (2 to 8) per input tensor "
+                    f"(expected {expected}, got {values!r})"
+                )
+            if expected == 0:
+                config.pop("pallas_worklist_buffer_count")
+        else:
+            config.pop("pallas_worklist_buffer_count", None)
+        if (
+            self.supports_config_key("pallas_worklist_bucket_rows")
+            and config.get("pallas_worklist_grouping") == 1
+            and "pallas_worklist_bucket_rows" in config
+        ):
+            value = config["pallas_worklist_bucket_rows"]
+            if type(value) is not int or value < 0:
+                raise InvalidConfig(
+                    "pallas_worklist_bucket_rows must be a non-negative int "
+                    f"(0 for no row buckets), got {value!r}"
+                )
+        else:
+            config.pop("pallas_worklist_bucket_rows", None)
+        if (
             self.supports_config_key("pallas_pre_broadcast")
             and self.has_pallas_inner_loops
             and config.get("pallas_loop_type") not in ("fori_loop", "emit_pipeline")
@@ -6271,33 +3735,38 @@ class ConfigSpec:
         else:
             config.pop("xcd_remap", None)
 
-        if _fix_invalid and self.backend_name == "cute":
-            self._cute_tcgen05_config.fix_search_config(config)
-
-        if self.backend_name == "cute":
-            self._cute_tcgen05_config.normalize_strategy(
-                config,
-                fix_invalid=_fix_invalid,
-            )
-            self._normalize_cute_flash(config, fix_invalid=_fix_invalid)
-            self._normalize_cute_flash_gated(config, fix_invalid=_fix_invalid)
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            flatten_dot_stores = config.setdefault("flatten_dot_stores", False)
+            if not isinstance(flatten_dot_stores, bool):
+                raise InvalidConfig(
+                    "Invalid value for 'flatten_dot_stores': "
+                    f"{flatten_dot_stores!r} must be a bool"
+                )
+        else:
+            # A hint for stores of dot results: a kernel without them (or a
+            # target without the knob, under _fix_invalid) ignores it.
+            config.pop("flatten_dot_stores", None)
 
         if (
-            self.backend_name == "cute"
-            and self.multi_phase
-            and config.get("num_sm_multiplier", 1) != 1
+            self.supports_config_key("reduction_splits")
+            and self.reduction_splits
+            and all(spec.splittable for spec in self.reduction_splits)
         ):
-            # The grid barrier between the phases waits for every CTA, and the
-            # CuTe launcher has no cooperative launch to reject a grid larger
-            # than the GPU holds at once: such a launch would hang.
-            if _fix_invalid:
-                config.pop("num_sm_multiplier", None)
+            splits = self.reduction_splits._normalize(
+                "reduction_splits", config.get("reduction_splits", ()), flatten=True
+            )
+            # No split is the code of a config without the option.
+            if all(split == 1 for split in splits):
+                config.pop("reduction_splits", None)
             else:
-                raise InvalidConfig(
-                    "CuTe multi-phase kernels (hl.barrier() or a cross-loop "
-                    "dependency) require num_sm_multiplier=1: their grid "
-                    "barrier needs every CTA resident at once"
-                )
+                config["reduction_splits"] = splits
+        else:
+            # A kernel without the row reduction it splits, a binding whose
+            # extents or dtypes it cannot take (or a target without the
+            # knob, under _fix_invalid) ignores it.
+            config.pop("reduction_splits", None)
+
+        surface.normalize_strategy(self, config, fix_invalid=_fix_invalid)
 
         if self.supports_config_key("num_sm_multiplier"):
             # The default autotuning domain remains powers of two, while an
@@ -6314,7 +3783,7 @@ class ConfigSpec:
                         f"Invalid value for 'num_sm_multiplier': {val!r} must be an integer between {MIN_NUM_SM_MULTIPLIER} and {MAX_NUM_SM_MULTIPLIER}"
                     )
             else:
-                config["num_sm_multiplier"] = DEFAULT_NUM_SM_MULTIPLIER
+                config["num_sm_multiplier"] = self.default_num_sm_multiplier
 
         # Only validate maxnreg on CUDA devices (not supported on AMD and Intel GPU)
         if self.supports_config_key("maxnreg") and supports_maxnreg():
@@ -6361,9 +3830,9 @@ class ConfigSpec:
         if pid_type in ("flat", "xyz"):
             # Handle num_sm_multiplier
             num_sm_multiplier = config.get(
-                "num_sm_multiplier", DEFAULT_NUM_SM_MULTIPLIER
+                "num_sm_multiplier", self.default_num_sm_multiplier
             )
-            if num_sm_multiplier != DEFAULT_NUM_SM_MULTIPLIER:
+            if num_sm_multiplier != self.default_num_sm_multiplier:
                 if _fix_invalid:
                     # Silently fix during autotuning config generation
                     config.pop("num_sm_multiplier", None)
@@ -6404,6 +3873,22 @@ class ConfigSpec:
                 )
             config["advanced_controls_file"] = value
 
+        if "worker_registers" in config:
+            regs = config["worker_registers"]
+            if regs is None or (isinstance(regs, (list, tuple)) and not regs):
+                config.pop("worker_registers")
+            elif not isinstance(regs, (list, tuple)) or not all(
+                type(r) is int and MIN_REGISTERS <= r <= MAX_REGISTERS and r % 8 == 0
+                for r in regs
+            ):
+                raise InvalidConfig(
+                    "worker_registers must be a list of multiples of 8 in "
+                    f"[{MIN_REGISTERS}, {MAX_REGISTERS}] (setmaxnreg's range), "
+                    f"got {regs!r}"
+                )
+            else:
+                config["worker_registers"] = list(regs)
+
         if "epilogue_subtile" in config:
             val = config["epilogue_subtile"]
             # Normalize bool to int for backward compat
@@ -6442,6 +3927,8 @@ class ConfigSpec:
                 ("range_multi_buffers", self.range_multi_buffers),
                 ("range_flattens", self.range_flattens),
             ):
+                if not self.supports_config_key(name):
+                    continue
                 config[name] = mapping._reset_config_to_default(
                     name, config.get(name, ()), block_ids=self.grid_block_ids
                 )
@@ -6454,8 +3941,13 @@ class ConfigSpec:
             # Only one range_warp_specializes per loop nest, take the first one
             # Prefer warp specialize on outermost loop
             nest_starts = [0]
-            if config.get("cross_loop_pipeline") == "static":
-                # Static cross-loop roots are sequential loop nests in one kernel.
+            if config.get("cross_loop_pipeline") == "static" or ring_depth(
+                config, self.backend_name
+            ):
+                # Static cross-loop roots are sequential loop nests in one kernel;
+                # under the ring (which takes the requests in place of Triton)
+                # each root's loop nest is one even when dynamic dispatch
+                # wraps the roots.
                 grid_ids = {*self.grid_block_ids}
                 nest_starts = [
                     i
@@ -6480,27 +3972,12 @@ class ConfigSpec:
         if self.supports_config_key("range_warp_specializes"):
             config["range_warp_specializes"] = range_warp_specializes
 
-        if self.backend_name == "cute":
-            preserve_keys = self._cute_tcgen05_config.implicit_default_keys_to_preserve(
-                config
-            )
-            if "flat" not in self.allowed_pid_types:
-                # ``Config.pid_type`` falls back to ``flat`` for a missing key,
-                # so a persistent choice is not an implicit default.
-                preserve_keys = {*preserve_keys, "pid_type"}
-            for key in _CUTE_IMPLICIT_DEFAULT_KEYS - provided_keys - preserve_keys:
-                config.pop(key, None)
-
-        if self.backend_name == "cute":
-            validate_cluster_config(self, config, fix_invalid=_fix_invalid)
-            normalize_cluster_finalizer(
-                config,
-                available=self.cute_split_k_cluster_facts is not None,
-                fix_invalid=_fix_invalid,
-            )
+        surface.normalize_finalize(
+            self, config, fix_invalid=_fix_invalid, provided_keys=provided_keys
+        )
 
         # Allow tunable parameter keys in addition to backend-supported keys.
-        unknown_keys = {*config} - VALID_KEYS
+        unknown_keys = {*config} - valid_keys()
         invalid_keys = (unknown_keys | {*self.unsupported_config_keys(config)}) - {
             *self.user_defined_tunables.keys()
         }
@@ -6511,9 +3988,18 @@ class ConfigSpec:
         """Raise search floors for grid block dimensions based on problem size.
 
         Very small block sizes produce enormous grids that the autotuner
-        wastes time exploring.  This heuristic sets a floor so the total
-        number of blocks per dimension stays within a reasonable range
-        derived from ``num_compute_units``.
+        wastes time exploring.  This heuristic floors each root grid so its
+        program count (the product of its dimensions' block counts) stays
+        within a budget derived from ``num_compute_units``.
+
+        The budget is shared across the dimensions of one grid by water
+        filling: a dimension that cannot use its even share of the budget
+        (``B=4`` in a ``[B, L]`` grid) is left unfloored and hands its unused
+        share to the remaining dimensions, so ``L`` may still tile down to 1
+        when the whole grid fits the budget.  Each root grid (``KernelGridFact``
+        roots, or the fissioned pointwise launches) owns a full budget; with
+        no recorded grid topology every grid axis belongs to one grid, the
+        legacy rule.
 
         The raised minimum never exceeds the default block size that
         ``_fragment`` would compute, so memory and shared-memory
@@ -6522,33 +4008,67 @@ class ConfigSpec:
         if not self.grid_block_ids:
             return
 
-        n_cus = num_compute_units()
-        n_dims = len(self.grid_block_ids)
-        max_blocks_per_dim = math.ceil((n_cus * 64) ** (1.0 / n_dims))
-        independent_max_blocks: dict[int, int] = {
-            block_id: math.ceil((n_cus * 64) ** (1.0 / len(grid)))
-            for grid in self.cute_pointwise_region_grid_groups
-            for block_id in grid
-        }
+        budget = num_compute_units() * GRID_PROGRAMS_PER_COMPUTE_UNIT
+        for grid in self._grid_floor_groups():
+            specs: list[BlockSizeSpec] = []
+            for grid_bid in grid:
+                try:
+                    spec = self.block_sizes.block_id_lookup(grid_bid)
+                except KeyError:
+                    continue
+                if spec.size_hint > 0:
+                    specs.append(spec)
+            remaining = float(budget)
+            # Smallest dimensions first: they are the ones that may not use
+            # their even share, and the surplus flows to the larger ones.
+            # Dimensions of one extent take the same share at once, so a
+            # symmetric grid floors every axis alike (for a uniform grid this
+            # is exactly the legacy per-axis rule, ceil(budget ** (1 / n))).
+            ordered = sorted(specs, key=lambda s: s.size_hint)
+            index = 0
+            while index < len(ordered):
+                size = ordered[index].size_hint
+                tied = [spec for spec in ordered[index:] if spec.size_hint == size]
+                share = remaining ** (1.0 / (len(ordered) - index))
+                index += len(tied)
+                if size <= share:
+                    # The whole dimension fits in its share at block size 1.
+                    remaining = max(remaining / size ** len(tied), 1.0)
+                    continue
+                max_blocks = math.ceil(share)
+                remaining = max(remaining / max_blocks ** len(tied), 1.0)
+                for spec in tied:
+                    default = spec._fragment(self).default_val
+                    min_block = min(size // max_blocks, default)
+                    if min_block >= 2:
+                        min_block = 1 << (min_block.bit_length() - 1)
+                        min_block = min(min_block, spec.max_size)
+                        raised = assert_integer_power_of_two(
+                            max(min_block, spec.autotuner_min)
+                        )
+                        if raised != spec.autotuner_min:
+                            spec.occupancy_floor = (spec.autotuner_min, raised)
+                        spec.autotuner_min = raised
 
-        for grid_bid in self.grid_block_ids:
-            try:
-                spec = self.block_sizes.block_id_lookup(grid_bid)
-            except KeyError:
-                continue
-            if spec.size_hint <= 0:
-                continue
-            default = spec._fragment(self).default_val
-            min_block = spec.size_hint // independent_max_blocks.get(
-                grid_bid, max_blocks_per_dim
-            )
-            min_block = min(min_block, default)
-            if min_block >= 2:
-                min_block = 1 << (min_block.bit_length() - 1)
-                min_block = min(min_block, spec.max_size)
-                spec.autotuner_min = assert_integer_power_of_two(
-                    max(min_block, spec.autotuner_min)
-                )
+    def _grid_floor_groups(self) -> list[tuple[int, ...]]:
+        """Root grids for the occupancy floor, each owning a full budget."""
+        independent = [
+            tuple(grid) for grid in self.cute_pointwise_region_grid_groups if grid
+        ]
+        covered = {block_id for grid in independent for block_id in grid}
+        if self.kernel_grid_fact is not None:
+            roots = [
+                tuple(block_id for block_id in root if block_id not in covered)
+                for root in self.kernel_grid_fact.grid_groups
+            ]
+            known = covered | {block_id for root in roots for block_id in root}
+            # Axes added after the topology was recorded (a promoted output
+            # axis) share one grid with every other unassigned axis.
+            rest = tuple(b for b in self.grid_block_ids if b not in known)
+        else:
+            roots = []
+            rest = tuple(b for b in self.grid_block_ids if b not in covered)
+        return [grid for grid in (*independent, *roots, rest) if grid]
 
     def create_config_generation(
         self,
@@ -6560,81 +4080,9 @@ class ConfigSpec:
     ) -> ConfigGeneration:
         from .config_generation import ConfigGeneration
 
-        effective_overrides = dict(overrides) if overrides else None
-        family_override: str | None = None
-        if self.cute_flash_search_enabled and effective_overrides:
-            if FLASH_PIPELINE_FAMILY_KEY not in effective_overrides:
-                legacy = {
-                    key: effective_overrides[key]
-                    for key in FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS
-                    if effective_overrides.get(key) is not None
-                }
-                if legacy:
-                    if FLASH_PERSISTENT_KEY in effective_overrides:
-                        legacy[FLASH_PERSISTENT_KEY] = effective_overrides[
-                            FLASH_PERSISTENT_KEY
-                        ]
-                    effective_overrides[FLASH_PIPELINE_FAMILY_KEY] = (
-                        self._resolve_cute_flash_config(legacy).pipeline_family
-                    )
-
-            requested_packet = effective_overrides.get(FLASH_EXP2_PACKET_KEY)
-            if flash_exp2_packet_is_compound(requested_packet):
-                assert self._cute_flash_head_dim is not None
-                assert self._cute_flash_num_kv is not None
-                packet_requirements = _flash_compound_exp2_packet_overrides(
-                    self._cute_flash_head_dim,
-                    self._cute_flash_num_kv,
-                    {
-                        key: value
-                        for key, value in effective_overrides.items()
-                        if key != FLASH_PIPELINE_FAMILY_KEY
-                    },
-                    dtype=self._cute_flash_dtype,
-                    is_causal=self._cute_flash_is_causal,
-                    has_kv_tile_pruning=self._cute_flash_has_kv_tile_pruning,
-                    requires_ws_overlap=self._cute_flash_requires_ws_overlap,
-                    small_biased_candidate=self._cute_flash_small_biased_candidate,
-                    standard_dense_output=self._cute_flash_standard_dense_output,
-                    standard_causal_output=self._cute_flash_standard_causal_output,
-                    head_dim_v=self._cute_flash_head_dim_v,
-                    fast_math=self._cute_flash_fast_math,
-                )
-                if not packet_requirements:
-                    raise InvalidConfig(
-                        f"{FLASH_EXP2_PACKET_KEY}={requested_packet!r} is not "
-                        "effective for this kernel"
-                    )
-                for key, required_value in packet_requirements.items():
-                    if (
-                        key in effective_overrides
-                        and effective_overrides[key] != required_value
-                    ):
-                        raise InvalidConfig(
-                            f"{FLASH_EXP2_PACKET_KEY}={requested_packet!r} "
-                            f"requires {key}={required_value!r}, got "
-                            f"{effective_overrides[key]!r}"
-                        )
-                    effective_overrides[key] = required_value
-
-            exact_family = effective_overrides.get(FLASH_PIPELINE_FAMILY_KEY)
-            family_flags = _flash_pipeline_family_flags(exact_family)
-            if family_flags is not None:
-                family_override = cast("str", exact_family)
-                if family_flags.use_clc_scheduler or family_flags.local_tma_partition:
-                    if effective_overrides.get(FLASH_PERSISTENT_KEY) is False:
-                        raise InvalidConfig(
-                            f"{FLASH_PIPELINE_FAMILY_KEY}={family_override!r} "
-                            f"requires {FLASH_PERSISTENT_KEY}=True"
-                        )
-                    effective_overrides[FLASH_PERSISTENT_KEY] = True
-
-            if self._cute_flash_output_requires_tma:
-                if effective_overrides.get(FLASH_EPI_TMA_KEY) is False:
-                    raise InvalidConfig(
-                        f"{FLASH_EPI_TMA_KEY}=False is not legal for this output shape"
-                    )
-                effective_overrides[FLASH_EPI_TMA_KEY] = True
+        effective_overrides, family_override = (
+            self.search_surface.prepare_config_generation_overrides(self, overrides)
+        )
         return ConfigGeneration(
             self,
             overrides=effective_overrides,
@@ -6649,170 +4097,323 @@ class ConfigSpec:
         key: str,
         config: dict[str, object],
     ) -> tuple[bool, object]:
-        if self.backend_name == "cute":
-            if key == RADIX_ALGORITHM_KEY:
-                return True, "legacy"
-            if key == RADIX_HISTOGRAM_KEY:
-                return True, RADIX_HISTOGRAM_MODES[0]
-            if key in RADIX_GEOMETRY_CHOICES:
-                return True, RADIX_GEOMETRY_CHOICES[key][0]
-            if key == "cute_materialized_schedule":
-                return True, "off"
-            if key == "cute_materialized_operand_schedule":
-                return True, "off"
-            if key == "cute_fragment_private_scalar_loops":
-                return True, False
-            if key == "cute_fragment_producer_cache":
-                return True, False
-            if key == "cute_fragment_warp_results":
-                return True, False
-            if key in (
-                "cute_fragment_register_loads",
-                "cute_fragment_warp_scan",
-                "cute_fragment_topk_network",
-                "cute_fragment_atomic_aggregation",
-                "cute_fragment_integer_atomic_epochs",
-                "cute_topk_coarse_keys",
-                "cute_fragment_local_atomic_registers",
-                "cute_fragment_register_snapshots",
-                "cute_fragment_register_producers",
-                "cute_fragment_scan_exports",
-                "cute_fragment_warp_producer_regions",
-                "cute_fragment_bounded_gather",
-                "cute_fragment_published_scalars",
-                "cute_fragment_skip_zero_atomics",
-                "cute_fragment_atomic_consumer_fusion",
-                "cute_fragment_pure_producer_regions",
-                "cute_integer_loop_reduction",
-                "cute_fragment_packet_loads",
-            ):
-                return True, False
-            if key == "cute_topk_key_recovery":
-                return True, "direct"
-            if key == "cute_fragment_threads":
-                return True, 128
-            if key in ("cute_fragment_scan", "cute_fragment_reduction"):
-                return True, "serial"
-            if key == "cute_signed_bitfield_bf16":
-                return True, False
-            if self.cute_flash_search_enabled and key == FLASH_PIPELINE_FAMILY_KEY:
-                return True, self._resolve_cute_flash_config(config).pipeline_family
-            return self._cute_tcgen05_config.flatten_missing_field_default(key, config)
-        return False, None
+        return self.search_surface.flatten_missing_field_default(self, key, config)
 
     def prepare_override_normalization(
         self,
         config: dict[str, object],
         overrides: Mapping[str, object],
     ) -> None:
-        if self.backend_name == "cute":
-            if self.cute_flash_search_enabled:
-                # A sampled resident mode must honor fixed parent controls too.
-                # Reject incompatible samples so generation can retry another
-                # lowering instead of silently overwriting an explicit override.
-                requested_lowering = overrides.get(
-                    FLASH_SOFTMAX_LOWERING_KEY, config.get(FLASH_SOFTMAX_LOWERING_KEY)
-                )
-                requirements = _flash_resident_softmax_overrides(requested_lowering)
-                for key, required_value in requirements.items():
-                    if key in overrides and overrides[key] != required_value:
-                        raise InvalidConfig(
-                            f"{FLASH_SOFTMAX_LOWERING_KEY}={requested_lowering!r} "
-                            f"requires {key}={required_value!r}, got {overrides[key]!r}"
-                        )
-                if FLASH_SOFTMAX_LOWERING_KEY in overrides:
-                    config.update(requirements)
-                    self._resolve_cute_flash_config(config)
-            family = overrides.get(FLASH_PIPELINE_FAMILY_KEY)
-            family_flags = _flash_pipeline_family_flags(family)
-            if self.cute_flash_search_enabled and family_flags is not None:
-                effective_family = self._resolve_cute_flash_config(
-                    {FLASH_PIPELINE_FAMILY_KEY: family}
-                ).pipeline_family
-                if effective_family != family:
-                    raise InvalidConfig(
-                        f"cute_flash_pipeline_family={family!r} is not effective "
-                        f"for this kernel; it normalizes to {effective_family!r}"
-                    )
-            if self.cute_flash_search_enabled and FLASH_ROWMAX_KEY in overrides:
-                requested_rowmax = overrides[FLASH_ROWMAX_KEY]
-                effective_rowmax = self._resolve_cute_flash_config(config).rowmax
-                if effective_rowmax != requested_rowmax:
-                    raise InvalidConfig(
-                        f"cute_flash_rowmax={requested_rowmax!r} is not effective "
-                        f"for this target and score layout; it normalizes to "
-                        f"{effective_rowmax!r}"
-                    )
-            if self.cute_flash_search_enabled and FLASH_EXP2_PACKET_KEY in overrides:
-                assert self._cute_flash_head_dim is not None
-                assert self._cute_flash_num_kv is not None
-                packet_requirements = _flash_compound_exp2_packet_overrides(
-                    self._cute_flash_head_dim,
-                    self._cute_flash_num_kv,
-                    {
-                        key: value
-                        for key, value in overrides.items()
-                        if key != FLASH_PIPELINE_FAMILY_KEY
-                    },
-                    dtype=self._cute_flash_dtype,
-                    is_causal=self._cute_flash_is_causal,
-                    has_kv_tile_pruning=self._cute_flash_has_kv_tile_pruning,
-                    requires_ws_overlap=self._cute_flash_requires_ws_overlap,
-                    small_biased_candidate=self._cute_flash_small_biased_candidate,
-                    standard_dense_output=self._cute_flash_standard_dense_output,
-                    standard_causal_output=self._cute_flash_standard_causal_output,
-                    head_dim_v=self._cute_flash_head_dim_v,
-                    fast_math=self._cute_flash_fast_math,
-                )
-                requested_packet = overrides[FLASH_EXP2_PACKET_KEY]
-                for key, required_value in packet_requirements.items():
-                    if key in overrides and overrides[key] != required_value:
-                        raise InvalidConfig(
-                            f"cute_flash_exp2_packet={requested_packet!r} "
-                            f"requires {key}={required_value!r}, got "
-                            f"{overrides[key]!r}"
-                        )
-                if family_flags is not None:
-                    effective_packet = self._resolve_cute_flash_config(
-                        {
-                            FLASH_PIPELINE_FAMILY_KEY: family,
-                            FLASH_EXP2_PACKET_KEY: requested_packet,
-                        }
-                    ).exp2_packet
-                    if effective_packet != requested_packet:
-                        raise InvalidConfig(
-                            f"cute_flash_exp2_packet={requested_packet!r} is not "
-                            f"effective with cute_flash_pipeline_family={family!r}"
-                        )
-            if (
-                self.cute_flash_search_enabled
-                and family_flags is not None
-                and (family_flags.use_clc_scheduler or family_flags.local_tma_partition)
-            ):
-                if overrides.get(FLASH_PERSISTENT_KEY) is False:
-                    raise InvalidConfig(
-                        f"cute_flash_pipeline_family={family!r} requires "
-                        "cute_flash_persistent=True"
-                    )
-                config[FLASH_PERSISTENT_KEY] = True
-            self._cute_tcgen05_config.prepare_override_normalization(
-                config,
-                overrides,
+        self.search_surface.prepare_override_normalization(self, config, overrides)
+
+    def search_proposal(
+        self,
+        config: helion.Config,
+        overrides: Mapping[str, object] | StructuralConfig | None = None,
+    ) -> tuple[helion.Config, tuple[str, ...]]:
+        """``config``, a proposal that reaches a search from outside its
+        flat search space, as the search admits it, and the options the
+        backend returned to what the search proposes on its own
+        (``BackendSearchSurface.repair_search_proposal``). ``overrides``
+        are the search's ``autotune_config_overrides``: what its candidates
+        hold can depend on them. They are only read here; the search layers
+        them over the proposal it gets back, as over every candidate
+        (``ConfigGeneration.layer_overrides``).
+
+        A search draws its candidates from its flat fields. A proposal from
+        elsewhere, the configs of an LLM's reply, can name any option
+        normalization accepts, among them options the backend validates but
+        keeps out of its searches. Such an option goes back to the value a
+        candidate of the search has and the proposal is normalized again;
+        ``InvalidConfig`` rejects one that is not legal without it. Returns
+        ``config`` itself where the backend changes nothing, as on every
+        backend that keeps the hook's default. A config the user passes to
+        the kernel, a cache hit and a seed do not come through here. The
+        first two reach no search: the kernel compiles the config as written
+        and takes the hit from the cache as saved. A seed is transferred
+        onto the flat fields (``ConfigGeneration.flatten``), and a cached
+        config that seeds a search reaches it as the flat config its entry
+        holds."""
+        options = {
+            key: _copy_config_structure(value) for key, value in config.config.items()
+        }
+        returned = self.search_surface.repair_search_proposal(
+            self, options, _override_entries(overrides) or {}
+        )
+        if not returned:
+            return config, ()
+        self.normalize(options, _fix_invalid=True)
+        return helion.Config.from_dict(options), returned
+
+    def unsearched_config(
+        self,
+        config: SelectedConfig,
+        overrides: Mapping[str, object] | StructuralConfig | None,
+    ) -> SelectedConfig | helion.Config:
+        """``config`` as the kernel compiles it when it selected the config
+        without a search under ``overrides``, its settings'
+        ``autotune_config_overrides``: an autotune cache hit, AOT tuning
+        data, the default of a kernel that does not autotune.
+
+        Overrides act on a search, so such a config is compiled as it is,
+        except for the entries the backend holds every config the kernel
+        selects to (``BackendSearchSurface.overrides_without_search``).
+        Returns ``config`` itself unless the backend changes it, whatever
+        an autotuner handed back (``set_config`` reads a ``Config``, a
+        plain dict of its options and a policy envelope alike), and a
+        detached ``Config`` then: caches hand out the configs they hold.
+        Options equal to the config's change nothing, so a hook that
+        answers for its own result with a copy gets ``config`` back too. A
+        config the application passes itself is not selected by the kernel
+        and does not come through here. Neither does what a kernel
+        remembers of its own selections (a bound kernel's compiled config,
+        the configs retained for fresh bindings): those were selected under
+        the kernel's overrides, and ``Kernel.reset()`` drops them when the
+        settings change afterwards.
+
+        The backend's hook is asked only where the backend holds such a
+        config to some of the overrides
+        (``BackendSearchSurface.overrides_held_without_search``). Where it
+        holds none, ``unsearched_overrides_identity`` is ``None`` and the
+        config comes back as it is, whatever the hook would return: what
+        is generated under that identity is what a kernel without
+        overrides generates."""
+        entries, held = self._overrides_held_without_search(overrides)
+        if not held:
+            return config
+        options = config.config if isinstance(config, StructuralConfig) else config
+        changed = self.search_surface.overrides_without_search(self, options, entries)
+        if changed is None or changed == dict(options):
+            return config
+        detached = {
+            key: _copy_config_structure(value) for key, value in changed.items()
+        }
+        if isinstance(config, (helion.Config, StructuralConfig)):
+            return helion.Config.from_dict(detached)
+        # A plain dict of options, read as ``set_config`` reads one.
+        return helion.Config(**detached)  # pyrefly: ignore[bad-argument-type]
+
+    def unsearched_overrides_identity(
+        self, overrides: Mapping[str, object] | StructuralConfig | None
+    ) -> str | None:
+        """What ``unsearched_config`` reads of ``overrides`` for a config of
+        some binding of the kernel
+        (``BackendSearchSurface.overrides_held_without_search``), as one
+        canonical string; ``None`` where it applies nothing, as on every
+        backend that keeps the hook's default.
+
+        Part of the identity of whatever is generated from a config no
+        search produced, such as an AOT standalone export. The same for
+        every binding of a kernel: it depends on the backend and the
+        overrides alone."""
+        _, held = self._overrides_held_without_search(overrides)
+        if not held:
+            return None
+        return json.dumps(held, sort_keys=True, default=repr)
+
+    def _overrides_held_without_search(
+        self, overrides: Mapping[str, object] | StructuralConfig | None
+    ) -> tuple[Mapping[str, object], dict[str, object]]:
+        """The options ``overrides`` name, and what the backend holds a
+        config no search produced to among them
+        (``BackendSearchSurface.overrides_held_without_search``): nothing
+        without overrides."""
+        entries = _override_entries(overrides)
+        if not entries:
+            return {}, {}
+        return entries, self.search_surface.overrides_held_without_search(entries)
+
+    def effective_overrides(self, overrides: Mapping[str, object]) -> dict[str, object]:
+        """``overrides`` (Settings.autotune_config_overrides) as they apply to
+        this kernel.  The scalar ``reduction_loop`` becomes the
+        ``reduction_loops`` list that normalize() spreads it to, which a
+        generated config, holding that list, takes in its place.  Entries of
+        None past the kernel's reduction_loops slots go: they ask reductions
+        without a loop to roll to stay persistent, which they are.  An entry
+        of None that no persistent reduction of the backend can hold
+        (``mark_override_persistent_reductions``) becomes the slot's value in
+        the autotuning reference config, a chunk for a row that wide, so the
+        generated configs roll it too."""
+        result = dict(overrides)
+        slots = len(self.reduction_loops)
+        if "reduction_loop" in result and "reduction_loops" not in result:
+            result["reduction_loops"] = [result.pop("reduction_loop")] * max(slots, 1)
+        loops = result.get("reduction_loops")
+        if not isinstance(loops, (list, tuple)):
+            return result
+        if len(loops) > slots and all(value is None for value in loops[slots:]):
+            if not slots:
+                del result["reduction_loops"]
+                return result
+            loops = loops[:slots]
+        result["reduction_loops"] = [
+            self._override_reference_values[i]
+            if value is None
+            and i in self._override_reference_values
+            and not self.reduction_loops[i].override_persistent
+            else value
+            for i, value in enumerate(loops)
+        ]
+        return result
+
+    def mark_override_persistent_reductions(
+        self, overrides: Mapping[str, object]
+    ) -> None:
+        """Mark each rollable reduction_loops slot whose entry ``overrides``
+        (Settings.autotune_config_overrides) sets to None
+        (``ReductionLoopSpec.override_persistent``), by its position among
+        the slots as configs hold them.  The slots past the end of the
+        override's list stay unmarked: as in a config, they take their
+        defaults.  So does a reduction no persistent reduction of the
+        backend can hold: one wider than the reduction threads where its
+        persistent reductions cannot walk that far
+        (``Backend.walks_wide_persistent_reductions``), or, without a thread
+        budget, where a persistent reduction is one tile, one wider than a
+        tile (``Backend.max_tensor_numel``), a runtime extent by its size at
+        binding.  (A reduction whose tile has no size to check against that
+        limit, a runtime extent without
+        ``persistent_reduction_numel_constraints`` within the limit at
+        binding, where the reference config gives it a chunk, stays unmarked
+        too, but keeps the override's None, unchecked, in the configs that
+        hold it: the default config is the one without the override.)  Such
+        a slot rolls in the generated configs too (``effective_overrides``),
+        and a warning says so.  A config that keeping a marked slot makes the backend refuse
+        rolls it as before (``normalize``,
+        ``BoundKernel.render_rolled_fallback``)."""
+        loops = self.effective_overrides(overrides).get("reduction_loops")
+        if not isinstance(loops, (list, tuple)):
+            return
+        max_numel = self.backend.max_tensor_numel
+        rolled: list[str] = []
+        for i, (spec, value) in enumerate(
+            zip(self.reduction_loops, loops, strict=False)
+        ):
+            if value is not None or spec.persistent_reason is not None:
+                continue
+            self._override_reference_values[i] = spec._flat_config(
+                self, lambda fragment: fragment.default()
             )
+            threshold, _ = spec._limits(self)
+            if threshold is not None:
+                limit = (
+                    f"past its {threshold} reduction threads"
+                    if spec.size_hint > threshold
+                    and not self.backend.walks_wide_persistent_reductions
+                    else None
+                )
+            elif max_numel is None:
+                limit = None
+            elif spec.size_hint > max_numel:
+                limit = f"past the {max_numel} elements of its tile"
+            elif (
+                self._override_reference_values[i] is not None
+                and spec.block_id not in self.persistent_reduction_numel_constraints
+            ):
+                # Its tile has no size to check against the limit (a runtime
+                # extent, which later calls may lengthen or shorten; one past
+                # the limit at binding rolls above), where the reference
+                # config gives it a chunk: the None stands
+                # unchecked in the configs that hold it, as a None does
+                # without the override, and the slot stays unmarked, so the
+                # default config is the one without the override.
+                del self._override_reference_values[i]
+                continue
+            else:
+                limit = None
+            if limit is None:
+                spec.override_persistent = True
+                continue
+            rolled.append(f"reduction_loops[{i}] ({spec.size_hint} wide, {limit})")
+        if rolled:
+            log.warning(
+                "The %s backend cannot keep %s persistent as "
+                "autotune_config_overrides asks, so these roll into chunks as "
+                "without the override",
+                self.backend_name,
+                ", ".join(rolled),
+            )
+
+    def _fit_override_persistence_to_tiles(
+        self, config: dict[str, object], *, keep: bool
+    ) -> None:
+        """On a backend without a reduction-thread budget, where a persistent
+        reduction is one tile over its whole padded extent, fit the Nones the
+        override gives (``_override_reference_values``) to its tiles: a slot
+        no tile holds (unmarked) takes its reference value, in an explicit
+        config too, and a marked slot whose tile in ``config`` passes
+        ``Backend.max_tensor_numel`` (``persistent_reduction_numel_constraints``)
+        refuses the config, which ``normalize`` then retries with ``keep``
+        False, rolling the slot to its reference value.  A slot whose
+        reference value is None keeps its None, as without the override."""
+        loops = config.get("reduction_loops")
+        if not isinstance(loops, list):
+            return
+        block_sizes = cast("list[int]", config.get("block_sizes", []))
+        for i, reference in self._override_reference_values.items():
+            if i >= len(loops) or loops[i] is not None or reference is None:
+                continue
+            spec = self.reduction_loops[i]
+            if not keep or not spec.override_persistent:
+                loops[i] = reference
+                continue
+            for constraint in self.persistent_reduction_numel_constraints.get(
+                spec.block_id, ()
+            ):
+                if not constraint.check_fn(
+                    *(block_sizes[j] for j in constraint.block_indices)
+                ):
+                    raise InvalidConfig(
+                        f"reduction_loops[{i}]=None makes a persistent tile past "
+                        f"the {self.backend.max_tensor_numel} elements a tile of "
+                        f"the {self.backend_name} backend holds "
+                        f"({constraint.expr_str})"
+                    )
+
+    def warn_override_persistence_refused(self, refusal: Exception) -> None:
+        """Warn, once for this binding, that the backend refused a config
+        that keeps the marked reductions persistent (``refusal``), and that
+        such a config rolls them as without the override."""
+        if self._override_refusal_warned:
+            return
+        self._override_refusal_warned = True
+        lines = str(refusal).strip().splitlines()
+        log.warning(
+            "The %s backend refused a config that keeps %s persistent as "
+            "autotune_config_overrides asks (%s); such a config rolls them "
+            "into chunks as without the override",
+            self.backend_name,
+            ", ".join(
+                f"reduction_loops[{i}]"
+                for i, spec in enumerate(self.reduction_loops)
+                if spec.override_persistent
+            ),
+            lines[0] if lines else type(refusal).__name__,
+        )
+
+    def warn_wide_persistent_rows_refused(
+        self, refusal: Exception, slots: Sequence[int]
+    ) -> None:
+        """Warn, once for this binding, that the backend refused a config
+        that keeps the reductions of ``slots`` persistent on fewer threads
+        than their elements, in the layout it holds in registers
+        (``BackendSearchSurface.keeps_wide_persistent_reduction``;
+        ``refusal``), and that such a config rolls them into chunks, as
+        normalization rolled them before that layout."""
+        if self._wide_row_refusal_warned:
+            return
+        self._wide_row_refusal_warned = True
+        lines = str(refusal).strip().splitlines()
+        log.warning(
+            "The %s backend refused a config that keeps %s persistent past "
+            "its reduction threads (%s); such a config rolls them into chunks",
+            self.backend_name,
+            ", ".join(f"reduction_loops[{i}]" for i in slots),
+            lines[0] if lines else type(refusal).__name__,
+        )
 
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())
-        # The additive finalizer choice must not change existing seed configs.
-        config.config.pop(SPLIT_K_FINALIZER_KEY, None)
-        if config.get(RADIX_ALGORITHM_KEY, "legacy") == "legacy":
-            # Optional radix coverage represents these defaults in flat space.
-            # Keep the ordinary public default and seed payloads unchanged.
-            for key in RADIX_CONFIG_KEYS:
-                config.config.pop(key, None)
-        if self.cute_matmul_min_blocks_search_enabled:
-            # This optional matmul coordinate has no old default Config key.
-            # Keep the public default exact; flat search still represents zero.
-            config.config.pop("cute_min_blocks_per_mp", None)
+        self.search_surface.trim_reference_config(self, config)
         self._shrink_for_numel_constraints(config)
         return config
 
@@ -6828,16 +4429,55 @@ class ConfigSpec:
         # A promoted seed only specifies the knobs it cares about (e.g. block_sizes); layer it over
         # the full base defaults so every other key — including user register_tunable defaults — is
         # preserved rather than dropped.
-        merged = dict(self.autotune_reference_config().config)
-        merged.update(self.compiler_default_config.config)
-        config = helion.Config.from_dict(merged)
+        merged = self.promoted_default_values(self.compiler_default_config.config)
+        loops = merged.get("reduction_loops")
+        marked = [spec.override_persistent for spec in self.reduction_loops]
+        if isinstance(loops, list) and any(marked):
+            # The override's None holds over a chunk the promoted seed gives.
+            config = helion.Config.from_dict(
+                {
+                    **merged,
+                    "reduction_loops": [
+                        None if keep else value
+                        for keep, value in zip(marked, loops, strict=False)
+                    ]
+                    + loops[len(marked) :],
+                }
+            )
+        else:
+            config = helion.Config.from_dict(merged)
         # Then normalize, so a promoted compiler default has the same canonical field set as the
         # ``_base_default_config`` path: without this its ``repr``/equality differs from its own
         # flatten/unflatten round-trip, which breaks callers that key on the config identity
         # (e.g. benchmark result maps).
         self.normalize(config, _fix_invalid=True)
+        if any(
+            keep and value is not None
+            for keep, value in zip(
+                marked,
+                cast("list[int | None]", config.config.get("reduction_loops", [])),
+                strict=False,
+            )
+        ):
+            # The backend refused the override's None, which normalize rolled:
+            # the promoted seed's own chunk is the default without the override.
+            config = helion.Config.from_dict(merged)
+            self.normalize(config, _fix_invalid=True, _override_persistence=False)
+        self.search_surface.trim_default_config(self, config)
         self._shrink_for_numel_constraints(config)
         return config
+
+    def promoted_default_values(
+        self, promoted: Mapping[str, object]
+    ) -> dict[str, object]:
+        """The base default with ``promoted`` layered over it, as
+        ``default_config`` merges a compiler default: the backend first drops
+        the base keys the promoted knobs re-derive
+        (``BackendSearchSurface.overlay_promoted_default``)."""
+        merged = dict(self.autotune_reference_config().config)
+        self.search_surface.overlay_promoted_default(self, merged, promoted)
+        merged.update(promoted)
+        return merged
 
     def _shrink_for_numel_constraints(self, config: helion.Config) -> None:
         """Shrink block_sizes in *config* in-place so every tensor numel
@@ -6850,17 +4490,17 @@ class ConfigSpec:
             or not self.tensor_numel_constraints
         ):
             return
-        min_sizes = [
-            max(self.block_sizes[i].min_size, 1) for i in range(len(block_sizes))
-        ]
         shrink_block_sizes_for_numel_constraints(
-            self.tensor_numel_constraints, block_sizes, min_sizes
+            self.tensor_numel_constraints,
+            block_sizes,
+            [self.block_sizes[i].shrink_minimum for i in range(len(block_sizes))],
         )
 
     def shrink_block_sizes_once(self, config: helion.Config) -> helion.Config | None:
         """Return a copy of *config* with its largest block size halved.
 
-        ``None`` once every block size sits at its minimum.  Used to back off a
+        ``None`` once every block size sits at its minimum, or where
+        normalization restores each halved block.  Used to back off a
         config Helion chose itself after the backend compiler rejected it for a
         hardware limit Helion cannot model (scratch space, shared memory,
         register pressure).
@@ -6868,21 +4508,26 @@ class ConfigSpec:
         block_sizes = config.config.get("block_sizes")
         if not isinstance(block_sizes, list) or not block_sizes:
             return None
-        best_idx: int | None = None
-        best_val = -1
-        for i, value in enumerate(block_sizes):
-            if not isinstance(value, int):
-                continue
-            if value // 2 >= max(self.block_sizes[i].min_size, 1) and value > best_val:
-                best_val = value
-                best_idx = i
-        if best_idx is None:
-            return None
-        shrunk = [*block_sizes]
-        shrunk[best_idx] //= 2
-        new_config = helion.Config.from_dict({**config.config, "block_sizes": shrunk})
-        self.normalize(new_config, _fix_invalid=True)
-        return new_config
+        # Blocks whose halving normalization undoes (a backend's least tile
+        # for the config's other keys): the next widest is tried instead.
+        restored: set[int] = set()
+        while True:
+            best_idx = widest_halvable(
+                (i, value, self.block_sizes[i].shrink_minimum)
+                for i, value in enumerate(block_sizes)
+                if isinstance(value, int) and i not in restored
+            )
+            if best_idx is None:
+                return None
+            shrunk = [*block_sizes]
+            shrunk[best_idx] //= 2
+            new_config = helion.Config.from_dict(
+                {**config.config, "block_sizes": shrunk}
+            )
+            self.normalize(new_config, _fix_invalid=True)
+            if new_config.config.get("block_sizes") != block_sizes:
+                return new_config
+            restored.add(best_idx)
 
     def iter_search_dimensions(
         self, value_limit: int = 100
@@ -6915,6 +4560,47 @@ class ConfigSpec:
                     num_items=0,
                 )
 
+    def _own_surface_keys(self) -> frozenset[str]:
+        """Surface config keys the backend may give fragments to: not the gated
+        generic keys (e.g. ``xcd_remap``), whose fields Helion builds itself."""
+        return self.search_surface.config_keys - _BACKEND_GATED_GENERIC_KEYS
+
+    def _surface_key_fragments(self) -> dict[str, ConfigSpecFragment]:
+        """Fragments the backend returns for its own surface's config keys.
+
+        The generic table already holds every ``tunable_fragments`` entry; a
+        surface's own ``fields()`` table gets these added, replacing its
+        fragment for the same key so the search and ``normalize``'s defaults
+        agree."""
+        own_keys = self._own_surface_keys()
+        return {
+            key: fragment
+            for key, fragment in self.backend_tunable_fragments.items()
+            if key in own_keys
+        }
+
+    @property
+    def unversioned_aot_code(self) -> bool:
+        """Whether an unversioned AOT bundle may hold the binding's code: by
+        the kernel's default cache (``unversioned_aot_bundle``) or by a cache
+        that took the binding later (``unversioned_aot_owner``).  Such a
+        bundle launches the code for inputs at any base residue, so a
+        lowering that reads an input at an address the binding proved
+        aligned, where the configs loaded at any address before, stays out
+        of it.  For code generation only: the second flag can turn on under
+        a search (``unversioned_aot_owner``)."""
+        return self.unversioned_aot_bundle or self.unversioned_aot_owner
+
+    def searches_reduction_splits(self) -> bool:
+        """Whether the search offers splits of ``reduction_splits``: the
+        kernel has the row reduction it splits and the rows are worth
+        splitting (``ReductionSplitSpec.searched``)."""
+        return (
+            self.supports_config_key("reduction_splits")
+            and len(self.reduction_splits) > 0
+            and all(spec.searched(self) for spec in self.reduction_splits)
+        )
+
     def _flat_fields(
         self,
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -6928,584 +4614,14 @@ class ConfigSpec:
 
         This is the single source of truth for field ordering.
         """
+        surface_fields = self.search_surface.fields(
+            self, flash_pipeline_family=_flash_pipeline_family_override
+        )
+        if surface_fields is not None:
+            return {**surface_fields, **self._surface_key_fragments()}
         fields: dict[str, BlockIdSequence[Any] | ConfigSpecFragment] = {
             "block_sizes": self.block_sizes,
         }
-        if self.backend_name == "cute":
-            if self.cute_signed_bitfield_bf16_available:
-                fields["cute_signed_bitfield_bf16"] = BooleanFragment()
-            if self.cute_host_paired_sum_available:
-                fields["cute_host_paired_sum"] = EnumFragment(
-                    choices=("off", "mapped", "narrow")
-                )
-            if self.cute_materialized_schedule_search_enabled:
-                fields["cute_materialized_schedule"] = EnumFragment(
-                    choices=self.cute_materialized_schedule_choices
-                )
-            if self.cute_materialized_operand_schedule_search_enabled:
-                fields["cute_materialized_operand_schedule"] = EnumFragment(
-                    choices=("off", "warp_narrow4")
-                )
-            if self.cute_fragment_private_scalar_loops_search_enabled:
-                fields["cute_fragment_private_scalar_loops"] = BooleanFragment()
-            if self.cute_fragment_producer_cache_search_enabled:
-                fields["cute_fragment_producer_cache"] = BooleanFragment()
-            if self.cute_fragment_warp_results_search_enabled:
-                fields["cute_fragment_warp_results"] = BooleanFragment()
-            if self.cute_topk_coarse_keys_search_enabled:
-                fields["cute_topk_coarse_keys"] = BooleanFragment()
-            if self.cute_topk_key_recovery_search_enabled:
-                fields["cute_topk_key_recovery"] = EnumFragment(
-                    choices=("direct", "packed")
-                )
-            if self.cute_fragment_atomic_aggregation_search_enabled:
-                fields["cute_fragment_atomic_aggregation"] = BooleanFragment()
-            if self.cute_fragment_integer_atomic_epochs_search_enabled:
-                fields["cute_fragment_integer_atomic_epochs"] = BooleanFragment()
-            if self.cute_fragment_packet_loads_search_enabled:
-                fields["cute_fragment_packet_loads"] = BooleanFragment()
-            if self.cute_fragment_warp_scan_search_enabled:
-                fields["cute_fragment_warp_scan"] = BooleanFragment()
-            if self.cute_fragment_topk_network_search_enabled:
-                fields["cute_fragment_topk_network"] = BooleanFragment()
-            if self.cute_fragment_local_atomic_registers_search_enabled:
-                fields["cute_fragment_local_atomic_registers"] = BooleanFragment()
-            if self.cute_integer_loop_reduction_search_enabled:
-                fields["cute_integer_loop_reduction"] = BooleanFragment()
-            if self.cute_fragment_register_snapshots_search_enabled:
-                fields["cute_fragment_register_snapshots"] = BooleanFragment()
-            if self.cute_fragment_bounded_gather_search_enabled:
-                fields["cute_fragment_bounded_gather"] = BooleanFragment()
-            if self.cute_fragment_register_producers_search_enabled:
-                fields["cute_fragment_register_producers"] = BooleanFragment()
-            if self.cute_fragment_warp_producer_regions_search_enabled:
-                fields["cute_fragment_warp_producer_regions"] = BooleanFragment()
-            if self.cute_fragment_scan_exports_search_enabled:
-                fields["cute_fragment_scan_exports"] = BooleanFragment()
-            if self.cute_fragment_published_scalars_search_enabled:
-                fields["cute_fragment_published_scalars"] = BooleanFragment()
-            if self.cute_fragment_skip_zero_atomics_search_enabled:
-                fields["cute_fragment_skip_zero_atomics"] = BooleanFragment()
-            if self.cute_fragment_atomic_consumer_fusion_search_enabled:
-                fields["cute_fragment_atomic_consumer_fusion"] = BooleanFragment()
-            if self.cute_fragment_pure_producer_regions_search_enabled:
-                fields["cute_fragment_pure_producer_regions"] = BooleanFragment()
-            if self.cute_fragment_register_loads_search_enabled:
-                fields["cute_fragment_register_loads"] = BooleanFragment()
-            if self.cute_fragment_threads_search_enabled:
-                from .._compiler.autotuner_heuristics.cute_fragment_threads import (
-                    THREADS,
-                )
-
-                fields["cute_fragment_threads"] = EnumFragment(choices=THREADS)
-            if self.cute_fragment_scan_search_enabled:
-                fields["cute_fragment_scan"] = EnumFragment(
-                    choices=("serial", "cooperative")
-                )
-            if self.cute_fragment_reduction_search_enabled:
-                fields["cute_fragment_reduction"] = EnumFragment(
-                    choices=("serial", "warp")
-                )
-            if self.cute_pointwise_region_block_ids:
-                fields["cute_pointwise_pid_type"] = EnumFragment(
-                    choices=("inherit", "flat")
-                )
-            if self.cute_topk_search_enabled:
-                fields.update(
-                    (key, EnumFragment(choices=choices))
-                    for key, choices in self.cute_topk_choices.items()
-                )
-            elif self.cute_tcgen05_search_enabled:
-                fields.update(self._cute_tcgen05_config.flat_fields())
-                if self.cute_pointwise_region_block_ids:
-                    fields["num_threads"] = self.num_threads
-                    fields["cute_vector_widths"] = self.cute_vector_widths
-                    fields["cute_lane_layouts"] = self.cute_lane_layouts
-            elif self.cute_flash_search_enabled:
-                fields.update(
-                    self._cute_flash_autotune_fragments(
-                        pipeline_family_override=_flash_pipeline_family_override,
-                    )
-                )
-            elif self.cute_flash_gated_search_enabled:
-                from .._compiler.cute.cute_flash_gated import FLASH_GATE_WARPGROUPS_KEY
-
-                default = self._cute_flash_gated_kv_stage_default
-                fields[FLASH_KV_STAGE_KEY] = EnumFragment(
-                    choices=(
-                        default,
-                        *(
-                            choice
-                            for choice in self._cute_flash_gated_kv_stage_choices
-                            if choice != default
-                        ),
-                    )
-                )
-                wg_default = self._cute_flash_gated_gate_warpgroup_default
-                fields[FLASH_GATE_WARPGROUPS_KEY] = EnumFragment(
-                    choices=(
-                        wg_default,
-                        *(
-                            choice
-                            for choice in self._cute_flash_gated_gate_warpgroup_choices
-                            if choice != wg_default
-                        ),
-                    )
-                )
-            elif self.cute_flash_bwd_search_enabled:
-                fields["cute_flash_bwd_persistent"] = EnumFragment(choices=(0, 1))
-                fields["cute_flash_bwd_two_cta"] = EnumFragment(
-                    choices=(0, 1) if self._cute_flash_bwd_two_cta_allowed else (0,)
-                )
-                fields["cute_flash_bwd_exp2_f32"] = EnumFragment(choices=(0, 1))
-            elif self.supports_config_key("num_threads"):
-                fields["num_threads"] = self.num_threads
-                # Loop flattening is a real codegen choice on the SIMT path
-                # (flattened multi-dim tiles vectorize odd-row-length
-                # pointwise kernels via flat base pointers).  Without this
-                # entry the flat form was unreachable: seeds carrying
-                # ``flatten_loops=[True]`` silently lost the flag in the
-                # flat-config round trip and were benchmarked as their
-                # (much slower) N-D counterparts.
-                if (
-                    self.supports_config_key("flatten_loops")
-                    and len(self.flatten_loops) > 0
-                ):
-                    fields["flatten_loops"] = self.flatten_loops
-                # Rolled-reduction loop chunks are tunable on the SIMT path
-                # (LoopedReductionStrategy lane lattices).  Without this
-                # entry the chunk silently pins to its default and neither
-                # the seeds nor the search can change it.
-                if (
-                    self.supports_config_key("reduction_loops")
-                    and len(self.reduction_loops) > 0
-                ):
-                    fields["reduction_loops"] = self.reduction_loops
-                # Per-load-site L1 eviction hints (streamed rows want
-                # evict_first; re-read rows want evict_last until the
-                # final sweep).
-                if (
-                    self.supports_config_key("load_eviction_policies")
-                    and self.load_eviction_policies.length > 0
-                ):
-                    fields["load_eviction_policies"] = self.load_eviction_policies
-                # Universal pid emission honors ``loop_orders`` and the
-                # better order is shape-dependent. tcgen05 exposes the same
-                # field from CuteTcgen05Config.flat_fields().
-                if (
-                    self.supports_config_key("loop_orders")
-                    and len(self.loop_orders) > 0
-                ):
-                    fields["loop_orders"] = self.loop_orders
-                # Expose ``cute_vector_widths`` per-block so the
-                # autotuner can vary V in {1, 2, 4, 8} for lane-loop
-                # vec loads (and for ``LoopedReductionStrategy`` rolled
-                # reductions).  Without this entry, ``flatten`` strips V
-                # back to the default of 1, defeating the seed
-                # heuristics that try to bias toward LDG.128 lattices.
-                if (
-                    self.supports_config_key("cute_vector_widths")
-                    and len(self.cute_vector_widths) > 0
-                ):
-                    fields["cute_vector_widths"] = self.cute_vector_widths
-                # Per-block lane layout (blocked vs strided per-thread
-                # element assignment) for lane loops with more than one
-                # iteration; strided gives fully coalesced warp accesses.
-                if (
-                    self.supports_config_key("cute_lane_layouts")
-                    and len(self.cute_lane_layouts) > 0
-                ):
-                    fields["cute_lane_layouts"] = self.cute_lane_layouts
-                # Where multi-sweep rolled reductions keep re-read values
-                # (register fragment vs gmem/L2 reload); see
-                # ``CuteReductionReloadSpec``.
-                if (
-                    self.supports_config_key("cute_reduction_reloads")
-                    and len(self.cute_reduction_reloads) > 0
-                ):
-                    fields["cute_reduction_reloads"] = self.cute_reduction_reloads
-                if self.cute_sequence_reduction_blocks:
-                    fields["cute_reduction_sequence"] = EnumFragment(
-                        choices=(
-                            "scalar",
-                            "reload",
-                            "resident",
-                            "bounded",
-                            "bounded_layout",
-                        )
-                    )
-                if self.cute_resident_reduction_blocks:
-                    fields["cute_reduction_local_tree"] = BooleanFragment()
-                    fields["cute_reduction_schedule"] = EnumFragment(
-                        choices=("scalar", "resident", "pipelined")
-                    )
-                    fields["cute_reduction_group_rows"] = EnumFragment(
-                        choices=(1, 2, 4, 3)
-                    )
-                    fields["cute_reduction_row_schedule"] = EnumFragment(
-                        choices=("batched", "serial", "serial_deferred")
-                    )
-                    if (
-                        self.target_device_capability is not None
-                        and self.target_device_capability[0] == 10
-                    ):
-                        fields["cute_reduction_pack_output"] = BooleanFragment()
-                    fields["cute_reduction_pipeline_depth"] = EnumFragment(
-                        choices=(2, 4)
-                    )
-                if self.cute_async_load_pipeline_enabled:
-                    fields["cute_async_load_stages"] = EnumFragment(
-                        choices=(0, 3, 4, 5)
-                    )
-                    fields["cute_async_load_lookahead"] = EnumFragment(
-                        choices=(4, 2, 3)
-                    )
-                    fields["cute_async_load_group_rows"] = EnumFragment(choices=(2, 4))
-                    fields["cute_async_load_cache"] = EnumFragment(choices=("cg", "ca"))
-                    fields["cute_async_store_policy"] = EnumFragment(
-                        choices=(
-                            ("default", "l2_evict_last")
-                            if self.cute_l2_evict_last_store_policy_supported
-                            else ("default",)
-                        )
-                    )
-                if self.cute_bf16x2_recurrence_enabled:
-                    fields["cute_bf16x2_recurrence"] = BooleanFragment()
-                if self.matmul_facts:
-                    if (
-                        self.cute_grouped_rna_k_choices
-                        or self.cute_grouped_warp_tf32_available
-                    ):
-                        fields[CUTE_MMA_F32_CONVERSION_KEY] = EnumFragment(
-                            choices=(CUTE_MMA_F32_AUTO,)
-                            + (
-                                (CUTE_MMA_F32_TMA_RN,)
-                                if self.cute_grouped_rna_k_choices
-                                else ()
-                            )
-                            + (
-                                (CUTE_MMA_F32_WARP_RAW,)
-                                if self.cute_grouped_warp_tf32_available
-                                else ()
-                            )
-                        )
-                    if self.cute_grouped_rna_k_choices:
-                        fields[GROUPED_RNA_WARPS_KEY] = EnumFragment(
-                            choices=GROUPED_RNA_WARPS
-                        )
-                        fields[GROUPED_RNA_K_KEY] = EnumFragment(
-                            choices=self.cute_grouped_rna_k_choices
-                        )
-                        if self.cute_grouped_rn_two_stage_ctas:
-                            fields[GROUPED_RNA_STAGES_KEY] = EnumFragment(
-                                choices=(0, 2)
-                            )
-                            fields[GROUPED_RNA_RESIDENT_CTAS_KEY] = EnumFragment(
-                                choices=self.cute_grouped_rn_two_stage_ctas
-                            )
-                        if self.cute_grouped_wrapped_descriptors_available:
-                            fields[DESCRIPTOR_KEY] = EnumFragment(
-                                choices=(DYNAMIC, WRAPPED)
-                            )
-                        if self.cute_grouped_block_prefix_recipes:
-                            fields[GROUPED_PREFIX_SCAN_KEY] = EnumFragment(
-                                choices=GROUPED_PREFIX_SCANS
-                            )
-                    if self.cute_split_k_cluster_facts is not None:
-                        fields[SPLIT_K_SCHEDULE_KEY] = EnumFragment(SPLIT_K_SCHEDULES)
-                        fields[SPLIT_K_FINALIZER_KEY] = EnumFragment(FINALIZER_WARPS)
-                    if self.cute_split_k_workspace_available:
-                        fields[SPLIT_K_WORKSPACE_KEY] = BooleanFragment()
-                        fields[SPLIT_K_STAGES_KEY] = IntegerFragment(1, 16, 2)
-                    fields["cute_collective_mma"] = BooleanFragment()
-                    fields["cute_collective_static_layouts"] = BooleanFragment()
-                    native_collective = (
-                        self.target_device_capability is not None
-                        and self.target_device_capability[0] == 10
-                    )
-                    gathered_collective = native_collective and any(
-                        seed.config.get("cute_collective_compute") == "tma_gather"
-                        for seed in self.compiler_seed_configs
-                    )
-                    fields["cute_collective_compute"] = EnumFragment(
-                        choices=("warp", "tcgen05", "tma_gather")
-                        if native_collective
-                        else ("warp",),
-                        search_choices=("warp", "tcgen05", "tma_gather")
-                        if gathered_collective
-                        else ("warp", "tcgen05")
-                        if native_collective
-                        else ("warp",),
-                    )
-                    fields["cute_collective_native_seeded"] = (
-                        BooleanFragment()
-                        if native_collective
-                        else EnumFragment(choices=(False,))
-                    )
-                    fields["cute_collective_tmem_seed"] = (
-                        BooleanFragment()
-                        if native_collective
-                        else EnumFragment(choices=(False,))
-                    )
-                    fields["cute_collective_tmem_a"] = (
-                        BooleanFragment()
-                        if native_collective
-                        else EnumFragment(choices=(False,))
-                    )
-                    fields["cute_collective_stages"] = EnumFragment(
-                        choices=(1, 2, 3, 4)
-                    )
-                    fields["cute_collective_copy"] = EnumFragment(
-                        choices=("scalar", "async", "async_cached")
-                    )
-                    fields["cute_collective_recipe"] = EnumFragment(
-                        choices=("scalar", "vector", "vector_unrolled")
-                    )
-                    fields["cute_collective_operand_packets"] = EnumFragment(
-                        choices=(False, True),
-                        search_choices=(False, True)
-                        if any(
-                            fact.lhs_dtype == torch.float32
-                            for fact in self.matmul_facts
-                        )
-                        else (False,),
-                    )
-                    fields["cute_collective_epilogue"] = EnumFragment(
-                        choices=("scalar", "vector", "vector_unrolled")
-                    )
-                    fields["cute_gathered_mma_n"] = EnumFragment(
-                        choices=(256, 128, 512),
-                        search_choices=(256, 128, 512)
-                        if gathered_collective
-                        else (256,),
-                    )
-                    fields["cute_gathered_mma_stages"] = EnumFragment(
-                        choices=(3, 2, 4),
-                        search_choices=(3, 2, 4) if gathered_collective else (3,),
-                    )
-                if self.cute_proven_bounds_enabled:
-                    fields["cute_proven_bounds"] = BooleanFragment()
-                if self.cute_warp_aggregated_atomics_enabled:
-                    fields["cute_warp_aggregated_atomics"] = BooleanFragment()
-                if len(self.cute_lane_layouts) > 0 and not self.matmul_facts:
-                    for key in (
-                        "cute_independent_reduction",
-                        "cute_cluster_warp_online",
-                        "cute_register_row",
-                        "cute_register_row_tensor_copy",
-                        "cute_scalar_epilogue",
-                        "cute_scalar_epilogue_keep_inputs",
-                        "cute_scalar_epilogue_owner_fold",
-                        "cute_warp_fp32_redux",
-                        "cute_replicated_reduction",
-                        "cute_vector_packet_unroll",
-                    ):
-                        seeded = any(
-                            seed.config.get(key) is True
-                            for seed in self.compiler_seed_configs
-                        )
-                        fields[key] = EnumFragment(
-                            (False, True),
-                            search_choices=(False, True) if seeded else (False,),
-                        )
-                if len(self.cute_lane_layouts) > 0 and not self.matmul_facts:
-                    sink_seeded = any(
-                        seed.config.get("cute_vloop_sink") is True
-                        for seed in self.compiler_seed_configs
-                    )
-                    unroll_seeded = any(
-                        cast("int", seed.config.get("cute_lane_unroll", 1)) > 1
-                        for seed in self.compiler_seed_configs
-                    )
-                    fields["cute_vloop_sink"] = EnumFragment(
-                        (False, True),
-                        search_choices=(False, True) if sink_seeded else (False,),
-                    )
-                    fields["cute_lane_unroll"] = EnumFragment(
-                        _CUTE_LANE_UNROLL_CHOICES,
-                        search_choices=_CUTE_LANE_UNROLL_CHOICES
-                        if sink_seeded or unroll_seeded
-                        else (1,),
-                    )
-                if self.supports_config_key("cute_pdl"):
-                    # A launch attribute plus one wait, live on every kernel
-                    # of this branch (the tcgen05 and flash families, whose
-                    # own waits and plans leave it inert, build their fields
-                    # above) and searched where ``griddepcontrol`` exists,
-                    # sm_90 and up.
-                    pdl_searched = (
-                        self.target_device_capability is not None
-                        and self.target_device_capability >= (9, 0)
-                    )
-                    fields["cute_pdl"] = EnumFragment(
-                        (False, True),
-                        search_choices=(False, True) if pdl_searched else (False,),
-                    )
-                if self.cute_rng_packet_enabled:
-                    fields["cute_rng_packet"] = BooleanFragment()
-                if self.cute_packet_prefetch_enabled:
-                    fields["cute_packet_prefetch"] = EnumFragment(choices=(0, 2, 4, 8))
-                if (
-                    self.matmul_facts
-                    and self.target_device_capability is not None
-                    and self.target_device_capability[0] >= 8
-                ):
-                    chain_seeded = any(
-                        seed.config.get("cute_register_chain") is True
-                        for seed in self.compiler_seed_configs
-                    )
-                    fields["cute_register_chain"] = EnumFragment(
-                        (False, True),
-                        search_choices=(False, True) if chain_seeded else (False,),
-                    )
-                # CuTe's SIMT search normally has no pid_type coordinate.  A
-                # metadata-specialized compiler seed may nevertheless prove one
-                # exact 3-D ``xyz`` launch safe after the earlier, deliberately
-                # conservative grid-size gate rejected it.  Preserve that seed
-                # through flatten/unflatten while keeping ``xyz`` out of random
-                # search when it is absent from ``allowed_pid_types``.
-                if self.supports_config_key("pid_type") and any(
-                    seed.config.get("pid_type") == "xyz"
-                    for seed in self.compiler_seed_configs
-                ):
-                    searchable_pid_types = tuple(
-                        pid_type
-                        for pid_type in self.allowed_pid_types
-                        if pid_type in ("flat", "xyz")
-                    )
-                    if searchable_pid_types:
-                        choices = tuple(dict.fromkeys((*searchable_pid_types, "xyz")))
-                        fields["pid_type"] = EnumFragment(
-                            choices,
-                            search_choices=searchable_pid_types,
-                        )
-                # Thread-block cluster width for SIMT reduction kernels:
-                # splits a whole-extent lane-looped axis across cluster
-                # CTAs (register-resident slices) with a DSM cluster
-                # reduce.  Ignored (cluster 1) when the config shape
-                # doesn't qualify — see
-                # ``PerThreadNDTileStrategy._maybe_apply_cute_cluster``.
-                if (
-                    self.supports_config_key("cute_cluster_n")
-                    and len(self.cute_lane_layouts) > 0
-                    and not self.matmul_facts
-                ):
-                    fields["cute_cluster_n"] = EnumFragment(choices=(1, 2, 4, 8, 16))
-                # Minimum resident CTAs per SM (ptxas ``minnctapersm``):
-                # caps registers per thread so more CTAs fit, trading
-                # spills for occupancy.  0 leaves ptxas free.  6 is a
-                # hard squeeze (at 128 threads it caps registers at 85 ->
-                # 24 warps/SM); measured on B200 softmax rows, one extra
-                # resident CTA beats ~10 spilled registers.
-                if (
-                    self.supports_config_key("cute_min_blocks_per_mp")
-                    and len(self.cute_lane_layouts) > 0
-                    and not self.matmul_facts
-                ):
-                    fields["cute_min_blocks_per_mp"] = EnumFragment(
-                        choices=(0, 1, 2, 3, 4, 6)
-                    )
-            if (
-                not self.cute_flash_search_enabled
-                and self.epilogue_subtile_autotune_choices is not None
-            ):
-                fields["epilogue_subtile"] = EnumFragment(
-                    choices=self.epilogue_subtile_autotune_choices
-                )
-            if self.cute_chunk_recurrence_dv_partitions is not None:
-                fields[CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY] = (
-                    self.cute_chunk_recurrence_dv_partitions
-                )
-            if self.cute_chunk_recurrence_register_cap is not None:
-                fields[CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY] = (
-                    self.cute_chunk_recurrence_register_cap
-                )
-            if self.cute_gdn_recurrence_stages is not None:
-                fields[CUTE_GDN_RECURRENCE_STAGES_KEY] = self.cute_gdn_recurrence_stages
-            if self.cute_gdn_recurrence_epilogue_warps is not None:
-                fields[CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY] = (
-                    self.cute_gdn_recurrence_epilogue_warps
-                )
-            if self.cute_gdn_recurrence_token_groups is not None:
-                fields[CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY] = (
-                    self.cute_gdn_recurrence_token_groups
-                )
-            if self.cute_gdn_recurrence_mma_m is not None:
-                fields[CUTE_GDN_RECURRENCE_MMA_M_KEY] = self.cute_gdn_recurrence_mma_m
-            if self.cute_mma_dag is not None:
-                fields[MMA_DAG_KEY] = self.cute_mma_dag
-                assert self.cute_mma_dag_warps is not None
-                assert self.cute_mma_dag_stages is not None
-                assert self.cute_mma_dag_store is not None
-                assert self.cute_mma_dag_exchange is not None
-                assert self.cute_mma_dag_pass_warps is not None
-                assert self.cute_mma_dag_loads is not None
-                fields[MMA_DAG_WARPS_KEY] = self.cute_mma_dag_warps
-                fields[MMA_DAG_STAGES_KEY] = self.cute_mma_dag_stages
-                fields[MMA_DAG_STORE_KEY] = self.cute_mma_dag_store
-                fields[MMA_DAG_EXCHANGE_KEY] = self.cute_mma_dag_exchange
-                fields[MMA_DAG_PASS_WARPS_KEY] = self.cute_mma_dag_pass_warps
-                fields[MMA_DAG_LOADS_KEY] = self.cute_mma_dag_loads
-            if self.cute_chunk_prepare_schedule is not None:
-                fields[CUTE_CHUNK_PREPARE_SCHEDULE_KEY] = (
-                    self.cute_chunk_prepare_schedule
-                )
-            if self.cute_affine_scan_schedule is not None:
-                fields[CUTE_AFFINE_SCAN_SCHEDULE_KEY] = self.cute_affine_scan_schedule
-            if (
-                self.cute_scaled_mma_available
-                and self.target_device_capability is not None
-                and self.target_device_capability[0] == 10
-            ):
-                fields.update(
-                    (
-                        key,
-                        EnumFragment(
-                            choices=tuple(value for value in choices if value != 64)
-                            if self.cute_mxfp8_mma_available
-                            and key == "cute_scaled_tile_k"
-                            else choices
-                        ),
-                    )
-                    for key, choices in block_scaled_choices(
-                        mxfp8=self.cute_mxfp8_mma_available
-                    ).items()
-                )
-            if self.cute_matmul_min_blocks_search_enabled:
-                fields["cute_min_blocks_per_mp"] = EnumFragment(choices=(0, 1))
-            if (
-                self.supports_config_key("pid_type")
-                and "pid_type" not in fields
-                and "flat" not in self.allowed_pid_types
-            ):
-                # SIMT normally omits this coordinate and defaults to flat.
-                # Barriers require a persistent launch in the reference and in
-                # every candidate, including after a flatten/unflatten round trip.
-                fields["pid_type"] = EnumFragment(self.allowed_pid_types)
-            if self.cross_loop_pipeline is not None:
-                fields["cross_loop_pipeline"] = self.cross_loop_pipeline
-            fields.update(self.user_defined_tunables)
-            if self.cute_radix_selection_graph is not None:
-                fields[RADIX_ALGORITHM_KEY] = EnumFragment(choices=RADIX_ALGORITHMS)
-                fields.update(
-                    (key, EnumFragment(choices=choices))
-                    for key, choices in RADIX_GEOMETRY_CHOICES.items()
-                )
-                fields[RADIX_HISTOGRAM_KEY] = EnumFragment(
-                    choices=RADIX_HISTOGRAM_MODES
-                )
-                fields.update(
-                    (key, BooleanFragment())
-                    for key in RADIX_BOOLEAN_KEYS
-                    if key != "cute_radix_valid_domain"
-                    or self.cute_radix_selection_graph.largest
-                )
-                fields.update(
-                    (key, EnumFragment(choices=choices))
-                    for key, choices in RADIX_PIPELINE_CHOICES.items()
-                )
-            return fields
-
         # Only add sequence keys that the backend supports
         fields.update(
             {
@@ -7529,8 +4645,9 @@ class ConfigSpec:
         # Scalar fields (ConfigSpecFragment)
         is_tileir = self.backend_name == "tileir"
         if is_tileir:
-            # TileIR: num_warps is unused (fixed at 4), num_stages has wider range
-            num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(4, 4)
+            num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(
+                1, TILEIR_MAX_NUM_WARPS, DEFAULT_NUM_WARPS
+            )
         elif supports_amd_cdna_tunables():
             num_warps_fragment = NumWarpsFragment(1, 16, DEFAULT_NUM_WARPS)
         else:
@@ -7545,6 +4662,11 @@ class ConfigSpec:
             fields["indexing"] = self.indexing
         if self.supports_config_key("atomic_indexing"):
             fields["atomic_indexing"] = self.atomic_indexing
+        if (
+            self.supports_config_key("prefetch_indexing")
+            and self.prefetch_indexing.length > 0
+        ):
+            fields["prefetch_indexing"] = self.prefetch_indexing
         if self.supports_config_key("host_tensor_descriptors") and (
             self.indexing.length > 0 or self.atomic_indexing.length > 0
         ):
@@ -7553,6 +4675,10 @@ class ConfigSpec:
             "reduction_fusion"
         ):
             fields["reduction_fusion"] = BooleanFragment()
+        if self.transposed_dot_loads_available and self.supports_config_key(
+            "transposed_dot_loads"
+        ):
+            fields["transposed_dot_loads"] = BooleanFragment()
         if (
             self.supports_config_key("pallas_load_buffer_count")
             and self.has_pallas_inner_loops
@@ -7576,7 +4702,7 @@ class ConfigSpec:
             fields["num_sm_multiplier"] = PowerOfTwoFragment(
                 MIN_NUM_SM_MULTIPLIER,
                 self.max_num_sm_multiplier,
-                DEFAULT_NUM_SM_MULTIPLIER,
+                self.default_num_sm_multiplier,
             )
         if self.supports_config_key("load_eviction_policies"):
             fields["load_eviction_policies"] = self.load_eviction_policies
@@ -7590,6 +4716,14 @@ class ConfigSpec:
             and self.store_cache_modifiers.length > 0
         ):
             fields["store_cache_modifiers"] = self.store_cache_modifiers
+        # ``cross_loop_dsmem`` is a hand override the search never proposes:
+        # a transport is the author's structural choice, and an entry a rule
+        # rejects refuses the config.
+        if (
+            self.supports_config_key("cross_loop_inband_protocol")
+            and self.cross_loop_inband_protocol.length > 0
+        ):
+            fields["cross_loop_inband_protocol"] = self.cross_loop_inband_protocol
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:
@@ -7620,6 +4754,17 @@ class ConfigSpec:
                     fields["pallas_worklist_grouping"] = EnumFragment(
                         choices=VALID_PALLAS_WORKLIST_GROUPINGS
                     )
+                    if self.supports_config_key("pallas_worklist_bucket_rows"):
+                        fields["pallas_worklist_bucket_rows"] = EnumFragment(
+                            choices=AUTOTUNED_PALLAS_WORKLIST_BUCKET_ROWS
+                        )
+                    if (
+                        self.supports_config_key("pallas_worklist_buffer_count")
+                        and self.pallas_worklist_buffer_count.length > 0
+                    ):
+                        fields["pallas_worklist_buffer_count"] = (
+                            self.pallas_worklist_buffer_count
+                        )
             fields["pallas_loop_type"] = EnumFragment(choices=choices)
             if self.supports_config_key("pallas_emit_pipeline_group_size"):
                 fields["pallas_emit_pipeline_group_size"] = PowerOfTwoFragment(1, 16, 1)
@@ -7639,6 +4784,11 @@ class ConfigSpec:
             fields["epilogue_subtile"] = EnumFragment(
                 choices=self.epilogue_subtile_autotune_choices
             )
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            fields["flatten_dot_stores"] = BooleanFragment()
+        if self.supports_config_key("reduction_splits") and self.reduction_splits:
+            fields["reduction_splits"] = self.reduction_splits
+        fields.update(self.search_surface.extra_fields(self))
         # Add tunable parameters
         fields.update(self.user_defined_tunables)
         return fields
@@ -7707,23 +4857,43 @@ class ConfigSpec:
 
         Target lowering policy also affects generated code even when its
         promoted seed is unchanged, so include its stable identity.  Generic
-        targets with no compiler default or seed retain the historical
-        structural hash verbatim.
+        targets with no compiler default, seed, or user-declared built-in domain
+        retain the historical structural hash verbatim. Declared domains affect
+        persistent reuse but not the flat layout shared across shapes.
+
+        The seeds the compiler ranks first (``autotuner_lead_seeds``) are
+        part of that seed policy: ``HeuristicSearch`` times them before the
+        other seeds, so the ordered list is included where it is not empty.
+        A spec without lead seeds keeps the key it had.
         """
         structural_hash = self.structural_fingerprint_hash(
             advanced_controls_files=advanced_controls_files
         )
         legacy_hash = self._cache_fingerprint_from_structural_hash(structural_hash)
         policy = coverage_policy(self.compiler_coverage_groups)
-        if policy is None:
-            return legacy_hash
-        return hashlib.sha256(repr((legacy_hash, policy)).encode("utf-8")).hexdigest()
+        result = (
+            legacy_hash
+            if policy is None
+            else hashlib.sha256(repr((legacy_hash, policy)).encode("utf-8")).hexdigest()
+        )
+        if self.compiler_seed_overflow_requested and self.compiler_seed_configs:
+            result = hashlib.sha256(
+                repr((result, "compiler_seed_overflow:v1")).encode("utf-8")
+            ).hexdigest()
+        if self.autotuner_lead_seeds:
+            lead_seeds = tuple(
+                _canonical_config(config) for config in self.autotuner_lead_seeds
+            )
+            result = hashlib.sha256(
+                repr((result, "autotuner_lead_seeds:v1", lead_seeds)).encode("utf-8")
+            ).hexdigest()
+        return result
 
     def projected_cache_fingerprint_hash(
         self, *, advanced_controls_files: list[str] | None = None
     ) -> str:
         """Identity of the old layout, used only by initial warm-base decoding."""
-        owned = {group.key for group in self.compiler_coverage_groups}
+        owned = frozenset(group.key for group in self.compiler_coverage_groups)
         fingerprint = tuple(
             row
             for row in self.structural_fingerprint(
@@ -7732,20 +4902,38 @@ class ConfigSpec:
             if row[0] not in owned
         )
         structural_hash = hashlib.sha256(repr(fingerprint).encode("utf-8")).hexdigest()
-        return self._cache_fingerprint_from_structural_hash(structural_hash)
+        return self._cache_fingerprint_from_structural_hash(
+            structural_hash, excluded_tunables=owned
+        )
 
-    def _cache_fingerprint_from_structural_hash(self, structural_hash: str) -> str:
-        target_policy_identity: object | None = None
-        if self.backend_name == "cute" and self.cute_flash_search_enabled:
-            from .._compiler.cute.flash_policy import flash_target_policy_cache_identity
-
-            target_policy_identity = flash_target_policy_cache_identity(
-                self.target_device_capability,
-                head_dim=self._cute_flash_head_dim,
-                torch_dtype=str(self._cute_flash_dtype).removeprefix("torch."),
-                num_kv=self._cute_flash_num_kv,
-                is_causal=self._cute_flash_is_causal,
+    def _cache_fingerprint_from_structural_hash(
+        self,
+        structural_hash: str,
+        *,
+        excluded_tunables: frozenset[str] = frozenset(),
+    ) -> str:
+        declared_domains = tuple(
+            (
+                name,
+                type(fragment).__module__,
+                type(fragment).__qualname__,
+                _fragment_domain_fields(fragment),
             )
+            for name, fragment in sorted(self.user_defined_tunables.items())
+            if name not in excluded_tunables
+            # Enum domains already participate in structural_fingerprint();
+            # BooleanFragment has no variable domain. Preserve their old keys.
+            and isinstance(fragment, (BaseIntegerFragment, NumThreadsFragment))
+        )
+        if declared_domains:
+            # The projected warm-base layout still decodes these user slots.
+            # Both persistent keys must distinguish their declared domains.
+            structural_hash = hashlib.sha256(
+                repr(
+                    (structural_hash, "user_tunable_domains:v1", declared_domains)
+                ).encode("utf-8")
+            ).hexdigest()
+        target_policy_identity = self.search_surface.fingerprint_extra(self)
         if (
             self.compiler_default_config is None
             and not self.compiler_seed_configs
@@ -7753,18 +4941,9 @@ class ConfigSpec:
         ):
             return structural_hash
 
-        def canonical_config(config: helion.Config | None) -> str | None:
-            if config is None:
-                return None
-            return json.dumps(
-                config.config,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-
         compiler_config_identity = (
-            canonical_config(self.compiler_default_config),
-            tuple(canonical_config(config) for config in self.compiler_seed_configs),
+            _canonical_config(self.compiler_default_config),
+            tuple(_canonical_config(config) for config in self.compiler_seed_configs),
         )
         return hashlib.sha256(
             repr(
@@ -7788,17 +4967,28 @@ class ConfigSpec:
             files = [*files, ""]
         return EnumFragment(tuple(files))
 
+    def _fields_for_family(
+        self, flash_pipeline_family: str | None
+    ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
+        # ``_flat_fields`` stays the polymorphic entry point (``UserConfigSpec``
+        # overrides it and tests patch it); a pinned family bypasses it.
+        if flash_pipeline_family is None:
+            return self._flat_fields()
+        return self._flat_fields_with_flash_family(flash_pipeline_family)
+
     def flat_key_layout(
         self,
         *,
         advanced_controls_files: list[str] | None = None,
+        flash_pipeline_family: str | None = None,
     ) -> list[tuple[str, int, bool]]:
         """Return (key_name, num_flat_entries, is_sequence) for each field.
 
         is_sequence is True for BlockIdSequence keys whose list values
-        are spread across individual flat slots.
+        are spread across individual flat slots.  ``flash_pipeline_family``
+        pins the flash family whose fields the layout describes.
         """
-        fields = self._flat_fields()
+        fields = self._fields_for_family(flash_pipeline_family)
         result = [(key, *field._flat_key_info()) for key, field in fields.items()]
         if self._advanced_controls_file_fragment(advanced_controls_files) is not None:
             result.append(("advanced_controls_file", 1, False))
@@ -7810,22 +5000,22 @@ class ConfigSpec:
         advanced_controls_files: list[str] | None,
         flash_pipeline_family: str,
     ) -> list[tuple[str, int, bool]]:
-        fields = self._flat_fields_with_flash_family(flash_pipeline_family)
-        result = [(key, *field._flat_key_info()) for key, field in fields.items()]
-        if self._advanced_controls_file_fragment(advanced_controls_files) is not None:
-            result.append(("advanced_controls_file", 1, False))
-        return result
+        return self.flat_key_layout(
+            advanced_controls_files=advanced_controls_files,
+            flash_pipeline_family=flash_pipeline_family,
+        )
 
     def flat_config(
         self,
         fn: Callable[[ConfigSpecFragment], object],
         *,
         advanced_controls_files: list[str] | None = None,
+        flash_pipeline_family: str | None = None,
     ) -> helion.Config:
         """Map a flattened version of the config using the given function."""
         return self._flat_config_from_fields(
             fn,
-            self._flat_fields(),
+            self._fields_for_family(flash_pipeline_family),
             advanced_controls_files=advanced_controls_files,
         )
 
@@ -7836,10 +5026,10 @@ class ConfigSpec:
         advanced_controls_files: list[str] | None,
         flash_pipeline_family: str,
     ) -> helion.Config:
-        return self._flat_config_from_fields(
+        return self.flat_config(
             fn,
-            self._flat_fields_with_flash_family(flash_pipeline_family),
             advanced_controls_files=advanced_controls_files,
+            flash_pipeline_family=flash_pipeline_family,
         )
 
     def _flat_config_from_fields(
@@ -7854,15 +5044,7 @@ class ConfigSpec:
         for key, field in fields.items():
             config[key] = field._flat_config(self, fn)
 
-        # None is the flat representation of these absent grouped overrides.
-        # Preserve that absence before strict validation, which intentionally
-        # rejects an explicitly supplied None for either option.
-        for key in (
-            "tcgen05_grouped_mode",
-            "tcgen05_grouped_worklist_source_m_tile",
-        ):
-            if config.get(key) is None:
-                config.pop(key, None)
+        self.search_surface.prepare_flat_config(self, config)
 
         for name in (
             "loop_orders",
@@ -7876,12 +5058,16 @@ class ConfigSpec:
             "range_multi_buffers",
             "range_flattens",
             "static_ranges",
+            "cross_loop_dsmem",
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
+            "cross_loop_inband_protocol",
             "indexing",
             "atomic_indexing",
+            "prefetch_indexing",
             "pallas_load_buffer_count",
+            "pallas_worklist_buffer_count",
         ):
             if not config.get(name):
                 config.pop(name, None)
@@ -7904,9 +5090,17 @@ class LoopOrderSpec(_BlockIdItem):
         length = len(self.block_ids)
         if len(value) != length:
             raise InvalidConfig(f"{name} must be length {length}, got {len(value)}")
-        if {*value} != {*range(length)}:
+        # Indices only (an int, a bool, a numpy integer): an entry of another
+        # type is not hashable (a list), or equals an index without being
+        # one (1.0).
+        try:
+            indices = [operator.index(index) for index in value]
+        except TypeError:
+            indices = []
+        if {*indices} != {*range(length)}:
             raise InvalidConfig(f"{name} must be permutation, got {value!r}")
-        return value
+        # The plain ints, which code generation indexes and compares with.
+        return indices
 
     def _fill_missing(self) -> list[int]:
         """Provide a value when not provided by the user."""
@@ -7921,6 +5115,26 @@ class L2GroupingSpec(_PowerOfTwoBlockIdItem):
         return 1
 
 
+def generic_block_size_default(total_ndim: int, reduction_numel: int) -> int:
+    """The default size of each of ``total_ndim`` block sizes beside reduction
+    loops whose padded extents multiply to ``reduction_numel``."""
+    if total_ndim <= 2 and reduction_numel <= 128:
+        return 32
+    if total_ndim >= 3 and reduction_numel > 1:
+        # With 3+ tiled dimensions and a non-trivial reduction/full-slice
+        # dimension, the total tensor numel (default^total_ndim *
+        # reduction_numel) grows quickly and can cause Triton JIT
+        # compilation to hang or exceed shared memory limits.
+        # Compute a default that keeps total numel <= 32768 (safe for
+        # 64KB shared memory with 2-byte elements like bf16).
+        target = 32768
+        per_dim = int((target / reduction_numel) ** (1.0 / total_ndim))
+        return max(1, 1 << (per_dim.bit_length() - 1)) if per_dim >= 1 else 1
+    if reduction_numel <= 256:
+        return 16
+    return 1
+
+
 class BlockSizeSpec(_PowerOfTwoBlockIdItem):
     def __init__(
         self,
@@ -7930,6 +5144,7 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         min_size: int = 1,
         max_size: int | None = None,
         bounded_by_block_id: int | None = None,
+        data_dependent: bool = False,
     ) -> None:
         super().__init__([block_id])
         self.size_hint = size_hint
@@ -7944,13 +5159,19 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         bounded_hint = max(bounded_hint, 1)
         self.min_size: int = min_size
         self.autotuner_min: int = min_size
+        # The least block of the default config, which may sit above the
+        # search's ``min_size``: a backend that searches a matmul's blocks
+        # below ``min_dot_size`` keeps that as the default's floor
+        # (``update_default_floor``).
+        self.default_floor: int = 1
         # Largest power-of-two block that fits inside the dimension. allow_overshoot
         # may raise max_size above this for matmul dims, but the default block size
         # stays clamped to dim_max_size (see _fragment).
         self.dim_max_size: int = (
             next_power_of_2(bounded_hint) if max_size is None else max_size
         )
-        self.max_size: int = self.dim_max_size
+        self._max_size: int = self.dim_max_size
+        self._max_size_revision: int = 0
         # A search surface may pin the default (non-autotuned) block size while
         # widening the autotuner's range (see ``_fragment``).
         self.default_size: int | None = None
@@ -7960,8 +5181,30 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # (``update_hint``). Fused surfaces whose tiles overshoot the
         # dimension (ragged flash rows) check their pins against this.
         self.declared_max_size: int | None = None
+        # The (min, max) range ``hl.register_block_size`` gave this block size,
+        # or None: a search repair that may leave the compiler's own ceilings
+        # (an auxiliary kernel's validated tile) still keeps a user's range.
+        self.registered_bounds: tuple[int, int] | None = None
         # Outer block_id whose tile extent caps this block's size in normalize().
         self.bounded_by_block_id: int | None = bounded_by_block_id
+        # The one block size a fused lowering's envelope admits
+        # (``pin_structurally``): the search sees a single point and a
+        # provided config's other value is normalized onto it (see
+        # ``_normalize``). ``None`` where no surface pinned this block.
+        self.structural_pin: int | None = None
+        self.structural_pin_reason: str = ""
+        self._structural_pin_warned: set[int] = set()
+        # The search floors before and after ``ConfigSpec.raise_grid_block_minimums``
+        # raised this block's, ``None`` where it did not
+        # (``drop_occupancy_floor``).
+        self.occupancy_floor: tuple[int, int] | None = None
+        self.data_dependent: bool = data_dependent
+        # Set by a lowering whose tile overshoots an extent of one (the
+        # tcgen05 GEMM's zero-filled MMA tile over a single row): the
+        # dimension takes the configured block instead of 1
+        # (``LoopSpecBlockSizeSource.from_config``), as every dimension of a
+        # backend whose tiles may exceed their extents does.
+        self.pads_unit_extent: bool = False
         if self.max_size < self.min_size:
             self.max_size = self.min_size
         assert self.min_size <= self.max_size
@@ -7982,14 +5225,88 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
 
     def _normalize(self, name: str, value: object) -> int | None:
         result = super()._normalize(name, value)
-        if isinstance(result, int) and result < self.min_size:
+        if not isinstance(result, int):
+            return result
+        pin = self.structural_pin
+        if pin is not None and result != pin:
+            # A decorator / saved config written for another backend (the
+            # examples pin Triton-shaped 64x64 tiles) must not silently pick
+            # the scalar lowering: the fused family is the only one the
+            # surface offers, so the value is normalized onto its envelope.
+            if result not in self._structural_pin_warned:
+                self._structural_pin_warned.add(result)
+                log.warning(
+                    "%s=%d in the provided config is normalized onto %d: "
+                    "%s pins this block size",
+                    name,
+                    result,
+                    pin,
+                    self.structural_pin_reason,
+                )
+            return pin
+        if result < self.min_size:
             result = self.min_size
         return result
+
+    def drop_occupancy_floor(self) -> None:
+        """Restore the search floor ``ConfigSpec.raise_grid_block_minimums``
+        raised, unless another surface has raised it since."""
+        if (
+            self.occupancy_floor is not None
+            and self.autotuner_min == self.occupancy_floor[1]
+        ):
+            self.autotuner_min = self.occupancy_floor[0]
+
+    def pin_structurally(self, value: int, *, reason: str) -> None:
+        """Pin this block size to the one value a fused lowering admits.
+
+        The autotuner's range collapses to ``value`` and ``_normalize`` maps
+        any other provided value onto it (with a logged warning naming the
+        key and ``reason``), so a config pinned by a decorator or loaded from
+        a cache written for another backend still reaches the fused family.
+        """
+        self.autotuner_min = value
+        self.max_size = value
+        self.structural_pin = value
+        self.structural_pin_reason = reason
+
+    @property
+    def shrink_minimum(self) -> int | None:
+        """The smallest size shrinking may give this block, or ``None`` when
+        it is structurally pinned: normalization restores the pinned size, so
+        shrinking makes no progress."""
+        if self.structural_pin is not None:
+            return None
+        return max(self.min_size, 1)
 
     def update_min(self, value: int) -> None:
         self.min_size = assert_integer_power_of_two(max(value, self.min_size))
         if self.max_size < self.min_size:
             self.max_size = self.min_size
+
+    def update_default_floor(self, value: int) -> None:
+        """Keep the default config's block at least *value*, and the search's
+        ceiling with it, as ``update_min`` would, without lowering the
+        search's floor (``Backend.min_dot_search_size``)."""
+        self.default_floor = assert_integer_power_of_two(max(value, self.default_floor))
+        if self.max_size < self.default_floor:
+            self.max_size = self.default_floor
+
+    @property
+    def max_size(self) -> int:
+        return self._max_size
+
+    @max_size.setter
+    def max_size(self, value: int) -> None:
+        # Record even an equal assignment: an independent consumer or explicit
+        # user bound may impose the same ceiling as an earlier compiler cap.
+        self._max_size = value
+        self._max_size_revision += 1
+
+    @property
+    def max_size_revision(self) -> int:
+        """Mutation token for a compiler-owned ceiling that may later widen."""
+        return self._max_size_revision
 
     def update_max(self, value: int) -> None:
         clamped = max(value, 1)
@@ -8020,26 +5337,23 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         self.max_size = min(self.max_size, next_power_of_2(max(value, 1)))
 
     def _fragment(self, base: ConfigSpec) -> BlockSizeFragment:
-        total_ndim = len(base.block_sizes)
         reduction_numel = _product(
             [next_power_of_2(spec.size_hint) for spec in base.reduction_loops]
         )
-        if total_ndim <= 2 and reduction_numel <= 128:
-            default = 32
-        elif total_ndim >= 3 and reduction_numel > 1:
-            # With 3+ tiled dimensions and a non-trivial reduction/full-slice
-            # dimension, the total tensor numel (default^total_ndim *
-            # reduction_numel) grows quickly and can cause Triton JIT
-            # compilation to hang or exceed shared memory limits.
-            # Compute a default that keeps total numel <= 32768 (safe for
-            # 64KB shared memory with 2-byte elements like bf16).
-            target = 32768
-            per_dim = int((target / reduction_numel) ** (1.0 / total_ndim))
-            default = max(1, 1 << (per_dim.bit_length() - 1)) if per_dim >= 1 else 1
-        elif reduction_numel <= 256:
-            default = 16
-        else:
-            default = 1
+        return self._fragment_with_default(
+            base,
+            base.search_surface.block_size_default(
+                base,
+                self,
+                generic_block_size_default(len(base.block_sizes), reduction_numel),
+            ),
+        )
+
+    def _fragment_with_default(
+        self, base: ConfigSpec, default: int
+    ) -> BlockSizeFragment:
+        """The fragment around ``default``, the size the search surface gives
+        the block, which this fits to the block's bounds."""
         low = min(max(self.min_size, self.autotuner_min), self.max_size)
         # Clamp the default within the dimension so allow_overshoot only widens
         # the autotuner *search*, never the default (non-autotuned) block size.
@@ -8060,6 +5374,7 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             low,
             self.max_size,
             default,
+            default_floor=self.default_floor,
         )
 
 
@@ -8080,14 +5395,22 @@ class NumThreadsSpec(_PowerOfTwoBlockIdItem):
         return super()._normalize(name, value)
 
     def _fragment(self, base: ConfigSpec) -> NumThreadsFragment | EnumFragment:
-        if (
-            base.cute_tcgen05_search_enabled
-            and base.cute_pointwise_region_block_ids
-            and self.block_id not in base.cute_pointwise_region_block_ids
-        ):
+        if base.search_surface.pins_thread_knobs(base, self.block_id):
             return EnumFragment((0,))
         max_threads = min(max(self.size_hint, 1), 1024)
         default = next_power_of_2(max_threads)
+        low = base.search_surface.min_search_threads(base, self.block_id)
+        if low > 1 and low <= default:
+            assert_integer_power_of_two(low)
+            all_choices: tuple[object, ...] = (
+                0,
+                *(1 << e for e in range(default.bit_length())),
+            )
+            search_choices: tuple[object, ...] = (
+                0,
+                *(1 << e for e in range(low.bit_length() - 1, default.bit_length())),
+            )
+            return EnumFragment(all_choices, search_choices=search_choices)
         return NumThreadsFragment(default)
 
     def _fill_missing(self) -> int:
@@ -8095,19 +5418,37 @@ class NumThreadsSpec(_PowerOfTwoBlockIdItem):
 
 
 class FlattenLoopSpec(_BlockIdItem):
-    def _fragment(self, base: ConfigSpec) -> BooleanFragment:
+    # Set by ``ConfigSpec.pin_flatten_loop`` for a loop with an op along one
+    # of its tile dims (``pin_unflattened_loops``), which a flattened tile
+    # cannot express: the slot stays, so the config shape does not depend on
+    # the analysis, but its value is pinned to False.
+    pinned: bool = False
+
+    def _fragment(self, base: ConfigSpec) -> BooleanFragment | EnumFragment:
+        if self.pinned:
+            return EnumFragment((False,))
         return BooleanFragment()
 
     def _normalize(self, name: str, value: object) -> bool:
         if not isinstance(value, bool):
             raise InvalidConfig(f"{name} must be a boolean, got {value!r}") from None
-        return value
+        return value and not self.pinned
 
     def _fill_missing(self) -> bool:
         return False
 
 
 class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
+    # Set by ``ConfigSpec.mark_override_persistent_reductions`` for a rollable
+    # dim whose entry Settings.autotune_config_overrides sets to None, where
+    # the backend can keep it persistent.  The default config holds None for
+    # it, and no thread budget rolls a None it holds into chunks
+    # (``ConfigSpec.normalize``, the CuTe thread repair,
+    # ``TileStrategyDispatch``); a chunk a config gives it loops as before.
+    # Unlike ``persistent_reason``, it leaves the slot rollable to the search
+    # space, the seeds and the knobs.
+    override_persistent: bool = False
+
     def __init__(
         self,
         *,
@@ -8115,19 +5456,44 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
         size_hint: int,
         allow_non_power_of_two: bool = False,
         allow_full_extent: bool = False,
+        persistent_reason: str | None = None,
     ) -> None:
         super().__init__([block_id])
         self.size_hint = size_hint
         self.allow_non_power_of_two = allow_non_power_of_two
         self.allow_full_extent = allow_full_extent
+        # Why the dim stays persistent, for one that keeps its slot without a
+        # loop: an effectful replay, or a dim older versions offered a loop
+        # (``DeviceIR.register_rollable_reductions``).  The slot stays, so
+        # the configs they saved line up with this version's by position,
+        # but its value is pinned to None and the search space leaves it out.
+        self.persistent_reason = persistent_reason
+
+    @property
+    def pinned(self) -> bool:
+        """Whether the slot is pinned to None (``persistent_reason``)."""
+        return self.persistent_reason is not None
 
     def _full_extent_chunk(self) -> int | None:
         # A padded single iteration can preserve vector packets where an exact
         # non-power-of-two chunk leaves too few elements per thread. Keep it
         # distinct from persistent None, just like an exact full-width chunk.
-        if self.allow_full_extent and self.size_hint >= 8:
+        if (
+            self.persistent_reason is None
+            and self.allow_full_extent
+            and self.size_hint >= 8
+        ):
             return next_power_of_2(self.size_hint)
         return None
+
+    def _limits(self, base: ConfigSpec) -> tuple[int | None, int | None]:
+        """Persistent thread threshold and rolled chunk limit for this axis."""
+        return base.search_surface.reduction_loop_limits(
+            base,
+            self.block_id,
+            base.reduction_loop_force_threshold,
+            base.max_reduction_loop,
+        )
 
     def _flat_fragment(self, base: ConfigSpec) -> BlockSizeFragment:
         # Shared by both directions:
@@ -8135,13 +5501,16 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
         # - flatten: Config value -> flat integer via _encode_flat_value()
         low = 8  # TODO(jansel): is smaller needed?
         high = next_power_of_2(max(low, self.size_hint))
+        if self.persistent_reason is not None:
+            # Keep the saved-config slot but remove unsafe chunks from search.
+            return BlockSizeFragment(high, high, high)
         default = min(high, 4096)
         # Cap default at the backend's max reduction loop so that
         # large reductions default to looped rather than persistent.
-        if base.max_reduction_loop is not None:
-            force_threshold = base.reduction_loop_force_threshold
+        force_threshold, max_chunk = self._limits(base)
+        if max_chunk is not None:
             if force_threshold is not None and self.size_hint > force_threshold:
-                default = min(default, base.max_reduction_loop)
+                default = prev_power_of_2(default, max_chunk)
         if high == self._full_extent_chunk():
             # The full padded chunk now denotes an explicit rolled loop.
             # Reserve the next power of two for None, retaining the old default
@@ -8150,7 +5519,15 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
             high *= 2
             if default == old_high:
                 default = high
+        if self.override_persistent:
+            # The override's None is the default too.
+            default = high
         return BlockSizeFragment(low, high, default)
+
+    def _fragment(self, base: ConfigSpec) -> BlockSizeFragment:
+        # cardinality() reaches items through _fragment; this item's fragment is
+        # the flat one, so expose it under both names.
+        return self._flat_fragment(base)
 
     def _flat_config(
         self, base: ConfigSpec, fn: Callable[[ConfigSpecFragment], object]
@@ -8183,6 +5560,10 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
         # capped at max_reduction_loop and can fall below size_hint, which would
         # round-trip None into a slow looped config (e.g. size_hint=32000 ->
         # default 4096 -> reduction_loops=[4096]).
+        # The backend may repair search/cache/seed budgets before decoding.
+        if self.persistent_reason is not None:
+            return self._flat_fragment(base).high
+        value = base.search_surface.explicit_reduction_chunk(base, self, value)
         if value is None:
             return self._flat_fragment(base).high
         return value
@@ -8204,6 +5585,14 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
             normalized = value
         else:
             normalized = super()._normalize(name, value)
+        if self.persistent_reason is not None:
+            log.warning(
+                "%s=%s uses a persistent reduction instead: %s",
+                name,
+                normalized,
+                self.persistent_reason,
+            )
+            return None
         # A looped chunk of 1 is degenerate: "hold the whole axis" is encoded as
         # ``None`` (persistent), not 1, and ``LoopedReductionStrategy`` rejects a
         # block size <= 1.  The autotuner search never proposes < 8 (its fragment
@@ -8250,6 +5639,92 @@ _CUTE_REDUCTION_RELOAD_CHOICES: tuple[str, ...] = (
 _CUTE_LANE_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
 
 
+# The largest ``reduction_splits`` entry: the launch grid's second axis.
+MAX_REDUCTION_SPLITS = 32768
+# The search offers splits up to this many, of at least
+# ``MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS`` elements of the row per requested
+# split and at most ``MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS`` requested
+# splits per compute unit (rounded up to a power of two over the rows); the
+# programs a split launches cut the row into equal power-of-two or
+# whole-loop chunks, so the last one may hold fewer elements.
+MAX_SEARCHED_REDUCTION_SPLITS = 4096
+MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS = 256
+MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS = 8
+# The search offers splits only of rows that the kernel's loads read at least
+# this many bytes of.  A split adds host work to every call (the workspace's
+# allocation and the PyTorch reduction of the partials, about 5.5 us on an
+# MI350 host) that the ROCm autotuner does not see, since it ranks short
+# kernels by graph replay.  Called eagerly, a kernel whose unsplit program
+# reads a shorter row runs faster than that host work allows: on MI350 an
+# unsplit fp32 sum of [1, 131072] took 10.2 us a call, split 15.9 us, while
+# a row of 2 MiB ([1, 524288] fp32) broke even (16.6 us unsplit, 15.6 us
+# split) and longer rows gained.
+MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES = 1 << 21
+
+
+class ReductionSplitSpec(_PowerOfTwoBlockIdItem):
+    """The number of programs ``reduction_splits`` splits a row reduction
+    across, for the reduction dim it can split (``Config.reduction_splits``);
+    ``rows`` is the size hint of the rows the root loop tiles, ``length``
+    the row's length and ``row_bytes`` what the kernel's loads read of one
+    row. 1, the default, does not split it.  Every kernel with the row
+    reduction's structure has the field, whatever its extents and dtypes, so
+    that its search space has the same structure at every shape
+    (``structural_fingerprint``, which ``autotune_multi`` compares); a
+    binding whose extents or dtypes the split cannot take (not
+    ``splittable``) ignores the option, a config may set any split for the
+    others, and the search offers splits only where :meth:`searched` holds,
+    else 1 alone."""
+
+    def __init__(
+        self,
+        block_ids: list[int],
+        rows: int,
+        length: int,
+        row_bytes: int,
+        splittable: bool,
+    ) -> None:
+        super().__init__(block_ids)
+        self.rows = rows
+        self.length = length
+        self.row_bytes = row_bytes
+        self.splittable = splittable
+
+    def _search_high(self, base: ConfigSpec) -> int:
+        by_length = (
+            prev_power_of_2(self.length) // MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS
+        )
+        programs = MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS * base.num_sm
+        by_programs = next_power_of_2(-(-programs // max(self.rows, 1)))
+        return min(by_length, by_programs, MAX_SEARCHED_REDUCTION_SPLITS)
+
+    def searched(self, base: ConfigSpec) -> bool:
+        """Whether the search covers this split: rows of at least
+        ``MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES``, and room for two
+        programs per row within the bounds of :meth:`_search_high`."""
+        return (
+            self.splittable
+            and self.row_bytes >= MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES
+            and self._search_high(base) >= 2
+        )
+
+    def _fragment(self, base: ConfigSpec) -> PowerOfTwoFragment:
+        high = self._search_high(base) if self.searched(base) else 1
+        return PowerOfTwoFragment(1, high, 1)
+
+    def _normalize(self, name: str, value: object) -> int | None:
+        split = super()._normalize(name, value)
+        if split is None or split > MAX_REDUCTION_SPLITS:
+            raise InvalidConfig(
+                f"{name} must be a power of two from 1 to {MAX_REDUCTION_SPLITS}, "
+                f"got {value!r}"
+            )
+        return split
+
+    def _fill_missing(self) -> int:
+        return 1
+
+
 def _as_sequence(value: object) -> list[object]:
     """A config entry as a list: scalars name a single block, ``None`` is empty."""
     if value is None:
@@ -8265,12 +5740,34 @@ class CuteReductionReloadSpec(_BlockIdItem):
     Rolled or persistent LayerNorm/RMSNorm-style kernels sweep the same input
     several times (reduce, then consume).  ``"register"`` caches the earliest
     sweep's loads in a per-thread register fragment (fastest when the
-    per-thread slice is small; spills to local memory when it is not).
-    ``"gmem"`` re-loads from global memory on later sweeps (the row is usually
-    still resident in L2, and no registers are burned).  ``"auto"`` (default)
-    keeps the legacy size heuristic in ``fuse_two_pass_loads``. The optional
-    ``"register_prefetch"`` mode retains register reloads and also prefetches
-    one proven read-only consumer packet across a one-trip reduction.
+    per-thread slice is small; spills to local memory when it is not), and
+    the values that sweep computes from them with pure inline asm (the
+    Philox chain of a word0 ``hl.rand`` draw) or a transcendental (``exp``,
+    ``exp2``, ``log``, ``log2``, ``tanh``, ``erf``), which the later sweeps
+    then read instead of recomputing.  ``"gmem"`` re-loads from global memory
+    on later sweeps (the row is usually still resident in L2, and no
+    registers are burned) and recomputes those values.  ``"auto"`` (default)
+    keeps the legacy size heuristic in ``fuse_two_pass_loads`` and carries
+    the inline asm values, not the transcendentals.  The optional
+    ``"register_prefetch"`` mode carries what ``"register"`` does and also
+    prefetches one proven read-only consumer packet across a one-trip
+    reduction.
+
+    The resident reduction schedules (``cute_reduction_schedule``
+    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
+    fragment whatever the mode, but for ``"gmem"``: the row's second pass
+    then computes the first pass's values of each feature again, on the
+    row's loads, which come from the stage under ``"pipelined"`` and from
+    global memory otherwise.  Three rows keep their registers under
+    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
+    second pass reads a value computed from a carry, and a row whose
+    reloading pass fails a proof that the holding pass passes (a row group
+    runs a row's own statements again for each of its rows, which it proves
+    for statements that load nothing and compute an integer or a boolean or
+    assign a floating-point literal: a group that would run an FP16 value of
+    the row again keeps its registers).  A row that the holding pass refuses
+    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
+    reloading one computes a boolean of the feature again.
     """
 
     def __init__(self, *, block_id: int) -> None:
@@ -8313,11 +5810,7 @@ class CuteLaneLayoutSpec(_BlockIdItem):
         super().__init__([block_id])
 
     def _fragment(self, base: ConfigSpec) -> EnumFragment:
-        if (
-            base.cute_tcgen05_search_enabled
-            and base.cute_pointwise_region_block_ids
-            and self.block_id not in base.cute_pointwise_region_block_ids
-        ):
+        if base.search_surface.pins_thread_knobs(base, self.block_id):
             return EnumFragment(("blocked",))
         return EnumFragment(choices=_CUTE_LANE_LAYOUT_CHOICES)
 
@@ -8332,12 +5825,15 @@ class CuteLaneLayoutSpec(_BlockIdItem):
         return "blocked"
 
 
-class CuteVectorWidthSpec(_BlockIdItem):
-    """Per-reduction-block vector load width for the CuTe backend.
+class VectorWidthSpec(_BlockIdItem):
+    """Per-reduction-block vector load width (the ``cute_vector_widths`` key).
 
-    V=1 disables vectorization (scalar loads). V=2/4/8/16 emits
+    V=1 disables vectorization (scalar loads). On CuTe, V=2/4/8/16 emits
     ``cute.arch.load(..., ir.VectorType.get([V], elem_dtype.mlir_type))``
     for the inner reduction load. SM100+ also admits 32-byte vectors.
+    A persistent reduction row whose threads each hold a multiple of V
+    elements keeps that many V-wide packets per thread, ``threads * V``
+    elements apart (one packet when V covers the thread's slice).
     """
 
     def __init__(
@@ -8350,11 +5846,7 @@ class CuteVectorWidthSpec(_BlockIdItem):
         self.size_hint = size_hint
 
     def _fragment(self, base: ConfigSpec) -> EnumFragment:
-        if (
-            base.cute_tcgen05_search_enabled
-            and base.cute_pointwise_region_block_ids
-            and self.block_id not in base.cute_pointwise_region_block_ids
-        ):
+        if base.search_surface.pins_thread_knobs(base, self.block_id):
             return EnumFragment((1,))
         return EnumFragment(choices=_CUTE_VECTOR_WIDTH_CHOICES)
 
@@ -8369,6 +5861,11 @@ class CuteVectorWidthSpec(_BlockIdItem):
 
     def _fill_missing(self) -> int:
         return 1
+
+
+# Older name; CuTe code still uses it. Not public API (helion.backend_api
+# exports VectorWidthSpec).
+CuteVectorWidthSpec = VectorWidthSpec
 
 
 class _OptionalIntSpec(_BlockIdItem):
@@ -8402,15 +5899,34 @@ class RangeUnrollFactorSpec(_OptionalIntSpec):
 
 
 class RangeWarpSpecializeSpec(_OptionalBoolSpec):
-    pass
+    # Set by ``lower_to_device_ir`` (``intra_loop_raw_reread_block_ids``) for
+    # a loop whose region stores and then re-reads the same storage (also in a
+    # later iteration), or with ``Backend.intra_loop_barriers_order_reads``
+    # reads or stores and then overwrites it: Triton's warp specialization
+    # splits such a body across partitions and the barrier between the two
+    # accesses no longer orders them.  The slot stays, so the config shape
+    # does not depend on the analysis, but its value is pinned to None.
+    pinned: bool = False
+
+    def _fragment(self, base: ConfigSpec) -> EnumFragment:
+        if self.pinned:
+            return EnumFragment((None,))
+        return super()._fragment(base)
+
+    def _normalize(self, name: str, value: object) -> bool | None:
+        value = super()._normalize(name, value)
+        return None if self.pinned else value
 
 
 class RangeNumStagesSpec(_OptionalIntSpec):
-    # Set by ``CompileEnvironment._pin_range_num_stages_for_aliasing``
-    # (triton#8259) for a loop that reads and writes argument storage: the slot
+    # The source and traced storage checks pin a loop that reads and writes
+    # possibly overlapping argument storage (triton#8259). The slot
     # stays, so the config shape does not depend on the alias analysis, but
     # its value is pinned to 0 (no per-loop ``num_stages``).
     pinned: bool = False
+    # Extra pins from traced aliases were absent from the syntax check that
+    # omitted slots in old configs. The value at that position is still read.
+    present_in_legacy_configs: bool = False
 
     def _fragment(self, base: ConfigSpec) -> IntegerFragment:
         if self.pinned:
@@ -8423,7 +5939,7 @@ class RangeNumStagesSpec(_OptionalIntSpec):
 
     def _omitted_from_legacy_configs(self) -> bool:
         # The workaround used to remove a pinned loop's slot outright.
-        return self.pinned
+        return self.pinned and not self.present_in_legacy_configs
 
 
 class RangeMultiBufferSpec(_OptionalBoolSpec):
@@ -8434,7 +5950,7 @@ class RangeFlattenSpec(_OptionalBoolSpec):
     pass
 
 
-class StaticRangeSpec(_BlockIdItem):
+class _BoolSpec(_BlockIdItem):
     def _fragment(self, base: ConfigSpec) -> BooleanFragment:
         return BooleanFragment()
 
@@ -8448,6 +5964,102 @@ class StaticRangeSpec(_BlockIdItem):
         return False
 
 
+class StaticRangeSpec(_BoolSpec):
+    pass
+
+
+class CrossLoopTmemPrefetchSpec(_BlockIdItem):
+    """A candidate K loop (``Backend.tmem_prefetch_candidates``): how many of its
+    last steps' weight tiles stream into tensor memory (0, False or None: none).
+    Codegen takes exactly that many: a count past the loop's steps or the tensor
+    memory the CTA has beside its accumulators is an invalid config.  True, the
+    pre-count form, still loads (saved configs keep working) as a deprecated alias
+    for as many as fit, with a FutureWarning; no shipped config states it and the
+    search never proposes the key (a hand-set override)."""
+
+    def _normalize(self, name: str, value: object) -> int | bool:
+        if value is None or value is False:
+            return 0
+        if value is True:
+            warnings.warn(
+                f"{name}=True is deprecated: state the tile count (as many as fit "
+                "is the tail_buffers count in the generated code)",
+                FutureWarning,
+                stacklevel=2,
+            )
+            return True
+        if not isinstance(value, int) or value < 0:
+            raise InvalidConfig(f"{name} must be a tile count (>= 0), got {value!r}")
+        return value
+
+    def _fill_missing(self) -> int:
+        return 0
+
+
 def _product(seq: Sequence[int]) -> int:
     """Return the product of the elements in the sequence."""
     return functools.reduce(operator.mul, seq, 1)
+
+
+# The backend-specific key tables are derived from the registered backends'
+# search surfaces (``Backend.config_spec_extension``): a backend declares its
+# keys once, on its surface.  They are computed on first use and recomputed
+# when the registry changes (``registry_generation``), so a backend registered
+# after this module imported contributes its keys too.  In-package code calls
+# the accessors; the module attributes ``BACKEND_SPECIFIC_KEYS`` /
+# ``VALID_KEYS`` / ``DEBUG_KEYS`` resolve to the current tables through
+# ``__getattr__`` for callers that import them by name.
+_KEY_TABLES: tuple[int, frozenset[str], frozenset[str], frozenset[str]] | None = None
+
+
+def _key_tables() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    global _KEY_TABLES
+    generation = registry_generation()
+    cached = _KEY_TABLES
+    if cached is None or cached[0] != generation:
+        surfaces = all_search_surfaces()
+        backend_specific = (
+            BACKEND_TUNABLE_KEYS
+            | _BACKEND_GATED_GENERIC_KEYS
+            | frozenset().union(
+                *(surface.config_keys | surface.debug_keys for surface in surfaces)
+            )
+        )
+        cached = (
+            generation,
+            backend_specific,
+            GENERIC_KEYS | backend_specific,
+            frozenset().union(*(surface.debug_keys for surface in surfaces)),
+        )
+        _KEY_TABLES = cached
+    return cached[1], cached[2], cached[3]
+
+
+def backend_specific_keys() -> frozenset[str]:
+    """All config keys whose support depends on the backend.  The base Backend
+    class rejects these by default; each backend's search surface opts in
+    (``Backend.supports_config_key``: own-surface keys, or keys no backend
+    declares)."""
+    return _key_tables()[0]
+
+
+def valid_keys() -> frozenset[str]:
+    """Every config key some registered backend accepts: the generic keys and
+    :func:`backend_specific_keys`."""
+    return _key_tables()[1]
+
+
+def debug_keys() -> frozenset[str]:
+    """Diagnostic keys: accepted by ``normalize``, never searched or
+    fingerprinted."""
+    return _key_tables()[2]
+
+
+def __getattr__(name: str) -> frozenset[str]:
+    if name == "BACKEND_SPECIFIC_KEYS":
+        return backend_specific_keys()
+    if name == "VALID_KEYS":
+        return valid_keys()
+    if name == "DEBUG_KEYS":
+        return debug_keys()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

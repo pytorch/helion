@@ -12,6 +12,7 @@ import torch
 from helion.autotuner.base_search import _AutotunableKernel
 from helion.autotuner.config_spec import ConfigSpec
 from helion.runtime.config import Config
+from helion.runtime.config_cache import ConfigCache
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
@@ -33,6 +34,12 @@ class UserConfigSpec(ConfigSpec):
     defined, keeping the search space minimal and DSL-agnostic.
     """
 
+    @staticmethod
+    def _config_from_requested_values(values: dict[str, object]) -> Config:
+        # External names and values belong to the supplied fragments. They
+        # can also be Python parameter names or explicitly include None.
+        return Config.from_dict(values)
+
     def _flat_fields(
         self,
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -48,6 +55,7 @@ class UserConfigSpec(ConfigSpec):
         fn: Callable[[ConfigSpecFragment], object],
         *,
         advanced_controls_files: list[str] | None = None,
+        flash_pipeline_family: str | None = None,
     ) -> helion.Config:
         return Config.from_dict(
             {key: fn(fragment) for key, fragment in self.user_defined_tunables.items()}
@@ -59,6 +67,8 @@ class UserConfigSpec(ConfigSpec):
         *,
         _fix_invalid: bool = False,
         _cute_register_tiles: bool = True,
+        _override_persistence: bool = True,
+        _wide_persistent_rows: bool = True,
     ) -> None:
         pass
 
@@ -66,7 +76,7 @@ class UserConfigSpec(ConfigSpec):
 def create_user_config_spec(
     tunables: dict[str, ConfigSpecFragment],
 ) -> UserConfigSpec:
-    from helion._compiler.backend import TritonBackend
+    from helion._compiler.triton.backend import TritonBackend
 
     return UserConfigSpec(
         backend=TritonBackend(),
@@ -101,7 +111,7 @@ class _ExternalKernelAdapter(_AutotunableKernel):
         self._config_spec = config_spec
         self._configs: list[Config] = []
         self._compile_fn = compile_fn
-        self._compile_cache: dict[Config, Callable[..., Any]] = {}
+        self._compile_cache: ConfigCache[Callable[..., Any]] = ConfigCache()
 
         self._env = _FakeEnv(
             device

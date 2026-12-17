@@ -24,7 +24,10 @@ from .._compat import use_tileir_tunables
 from .._compiler.ast_extension import ExtendedAST
 from .._compiler.ast_extension import LoopType
 from .._compiler.ast_extension import expr_from_string
+from .._compiler.ast_extension import statement_from_string
 from .._compiler.compile_environment import CompileEnvironment
+from .._compiler.compile_environment import _to_sympy
+from .._compiler.host_function import HostFunction
 from .._compiler.type_info import GridIndexType
 from .._compiler.type_info import IterType
 from .._compiler.type_info import JaggedTileIndexType
@@ -106,7 +109,10 @@ def tile(
     through autotuning.
 
     If used at the top level of a function, this becomes the grid of the kernel.
-    Otherwise, it becomes a loop in the output kernel.
+    Otherwise, it becomes a loop in the output kernel.  A ``tile`` loop nested
+    under a top-level ``hl.grid`` loop runs sequentially inside each program;
+    if its iterations are independent that forfeits launch parallelism and
+    Helion warns with ``helion.exc.NestedTileUnderGridCollapse``.
 
     The key difference from :func:`~helion.language.grid` is that ``tile`` gives you
     ``Tile`` objects that load a slice of elements, while ``grid`` gives you scalar
@@ -204,7 +210,9 @@ def tile(
 
         Block sizes can be registered for autotuning explicitly with :func:`~helion.language.register_block_size`
         and passed as the ``block_size`` argument if one needs two loops to use the same block size.  Passing
-        ``block_size=None`` is equivalent to calling register_block_size.
+        ``block_size=None`` is equivalent to calling register_block_size.  The dimensions of one tile need a
+        block size each: ``block_size=[bs, bs]`` with one registered ``bs`` is refused when the kernel is
+        compiled, as are two nested loops over one registered block size.
 
         Use ``tile`` in most cases. Use ``grid`` when you need explicit control over the launch grid.
     """
@@ -248,29 +256,24 @@ def _check_matching(a: object, b: object) -> None:
 
 def _allow_static_range(begin: object, end: object, step: object) -> bool:
     """
-    Only enable tl.stagic_range when:
+    Only enable tl.static_range when:
     1) The ranges are statically known at compile time.
     2) The range is small enough to be unrolled without blowing up the compile time.
     """
-    if begin is None:
-        begin = 0
-    elif not isinstance(begin, int):
+    if isinstance(step, int) and step == 0:
+        raise exc.InvalidAPIUsage("range() arg 3 must not be zero")
+    begin = 0 if begin is None else begin
+    step = 1 if step is None else step
+    if (
+        not isinstance(begin, int)
+        or not isinstance(end, int)
+        or not isinstance(step, int)
+    ):
         return False
-
-    if not isinstance(end, int):
-        return False
-
-    if step is None:
-        count = end - begin
-    elif isinstance(step, int):
-        # Use integer math to avoid Triton constexpr types
-        # Compute ceil((end - begin) / step)
-        delta = end - begin
-        count = (delta + step - 1) // step
-    else:
-        return False
-    # Unrolling a long static range leads to compile timeouts
-    return count <= 8
+    # Each eligible loop owns a positional static_ranges slot in saved Triton
+    # configs. Keep the historical cutoff, including its conservative bound
+    # for negative steps. Python integer arithmetic cannot overflow here.
+    return (end - begin + step - 1) // step <= 8
 
 
 def _normalize_begin_end(
@@ -370,6 +373,17 @@ def _(
             else:
                 results.append(TileIndexType(origin=origin, block_id=index))
                 env.block_sizes[index].mark_alternate_size(size)
+        else:
+            got = "a tensor" if isinstance(bs, torch.Tensor) else repr(bs)
+            raise exc.InvalidAPIUsage(
+                "hl.tile block_size must be an int, None or a SymInt (an int "
+                "argument, hl.register_block_size(...) or a tile's block size), "
+                f"got {got}: a block size is fixed when the kernel compiles. "
+                "Pass an int, or None to let the autotuner choose."
+            )
+        CompileEnvironment.current().register_loop_start(
+            results[-1].block_id, begin_part
+        )
 
     _add_config_choices(
         [x.block_id for x in results],
@@ -556,7 +570,9 @@ def _(
     block_size: int | torch.Tensor | list[int | torch.Tensor] | None = None,
 ) -> Iterator[RefTile | tuple[RefTile, ...]]:
     begin, end = _normalize_begin_end_ref(begin_or_end, end_or_none)
-    scalar_input = not isinstance(begin, list) and not isinstance(end, list)
+    scalar_input = not isinstance(begin, (list, tuple)) and not isinstance(
+        end, (list, tuple)
+    )
     begin_list = _normalize_to_list(begin)
     end_list = _normalize_to_list(end)
 
@@ -576,8 +592,11 @@ def _(
     for b, e, bs in zip(begin_list, end_list, bs_list, strict=True):
         b_int, e_int = _to_int(b), _to_int(e)
         assert b_int is not None and e_int is not None
-        if b_int == e_int:
-            continue
+        if e_int <= b_int:
+            # An empty dimension leaves the whole loop without iterations, as
+            # it leaves the compiled kernel's grid; dropping it would yield
+            # tuples short of that dimension's tile.
+            return
         bs_int = _to_int(bs) if bs is not None else (e_int - b_int)
         assert bs_int is not None
         dim_ranges.append(
@@ -775,6 +794,7 @@ def _(
     base = TileIndexType.allocate(None, origin)
     result = JaggedTileIndexType(origin, base.block_id, parent_block_ids)
     env.register_jagged_tile(base.block_id, parent_block_ids)
+    env.register_loop_start(base.block_id, 0)
 
     _add_config_choices(
         [result.block_id],
@@ -788,6 +808,17 @@ def _(
 
 @_decorators.codegen(jagged_tile, "common")
 def _(state: CodegenState) -> ast.AST:
+    # A jagged loop is lowered with the device loop around it and has no
+    # code of its own.  The host code of the kernel holds one as the loop
+    # of a function that the kernel defines and that device code calls:
+    # the same case as in `_codegen_loop_helper`, and the same error.
+    current = ExtendedAST.current()
+    if (
+        len(current) >= 2
+        and isinstance(for_loop := current[-2], ast.For)
+        and for_loop.iter is current[-1]
+    ):
+        raise exc.NestedGridLoop
     raise exc.NotInsideKernel
 
 
@@ -810,9 +841,17 @@ def _codegen_loop_helper(
 
     if loop_type == LoopType.GRID:
         block_ids = [t.block_id for t in indices]
-        state.tile_strategy.codegen_grid(state, block_ids)
+        step = state.proxy_args[2] if isinstance(indices[0], GridIndexType) else None
+        state.tile_strategy.codegen_grid(state, block_ids, step)
         return expr_from_string("None")
-    raise AssertionError(f"Expected loop type: {loop_type}")
+    # The host code of the kernel holds this loop without its being a
+    # top-level loop of the kernel: it stands in a function that the kernel
+    # defines and that device code calls.  Device code inlines the call.
+    # The function's `def` is emitted into the wrapper as host code all the
+    # same, for host code that gets the function, and the loop has no host
+    # form.  Type propagation refuses a host call of such a function with
+    # this error.
+    raise exc.NestedGridLoop
 
 
 @overload
@@ -894,7 +933,11 @@ def grid(
             data = tensor[i]  # loads single element (0D scalar)
 
     When used at the top level of a function, this becomes the grid of the kernel.
-    Otherwise, it becomes a loop in the output kernel.
+    Otherwise, it becomes a loop in the output kernel.  Note that any ``tile``
+    loop nested inside a top-level ``grid`` loop runs sequentially inside each
+    grid program, so the launch grid covers only the ``grid`` iterations;
+    Helion warns with ``helion.exc.NestedTileUnderGridCollapse`` when that
+    happens with independent tile work.
 
     Args:
         begin_or_end: If 2+ positional args provided, the start of iteration space.
@@ -972,10 +1015,28 @@ def _(
         if isinstance(size, torch.Tensor):
             size = None  # data dependent size
             has_data_dependent_bounds = True
+        if isinstance(step_part, torch.Tensor):
+            if (
+                step_part.ndim != 0
+                or step_part.is_floating_point()
+                or step_part.is_complex()
+            ):
+                raise exc.IncorrectTileUsage("hl.grid step must be a scalar integer")
+            has_data_dependent_bounds = True
         if step_part is None:
             step_part = 1
+        # A scalar root maps one trip to one program; its logical stride is
+        # not a thread-block width (it may be live, negative, or enormous).
+        env = CompileEnvironment.current()
+        root = env.typing_root_id is None
         # pyrefly: ignore [bad-argument-type]
-        results.append(GridIndexType.allocate(size, origin, step_part))
+        axis = GridIndexType.allocate(size, origin, 1 if root else step_part)
+        if root:
+            env.config_spec.literal_root_grid_steps[axis.block_id] = (
+                step_part if isinstance(step_part, int) else None
+            )
+        results.append(axis)
+        env.register_loop_start(axis.block_id, begin_part, step_part)
 
     _add_config_choices(
         [x.block_id for x in results],
@@ -998,6 +1059,22 @@ def _(
 
 @_decorators.codegen(grid, "common")
 def _(state: CodegenState) -> ast.AST:
+    # Persistent launches use the SM count and need not evaluate a host
+    # range. Validate its live stride before submitting a device division.
+    steps = state.proxy_args[2]
+    for step in steps if isinstance(steps, (tuple, list)) else (steps,):
+        if isinstance(step, torch.SymInt):
+            host_step = state.device_function.root_grid_operand(
+                _to_sympy(step), "grid_stride"
+            )
+            error = HostFunction.current().import_from_module(
+                vars(builtins), "ValueError"
+            )
+            state.codegen.host_statements.append(
+                statement_from_string(
+                    f'if ({host_step}) == 0: raise {error.host_str()}("range() arg 3 must not be zero")'
+                )
+            )
     return _codegen_loop_helper(state)
 
 
@@ -1148,12 +1225,14 @@ def _(
 
     # Convert all arguments to SequenceType
     sequences = []
+    contents_exact = True
     for arg in args:
         if not isinstance(arg, SequenceType):
             raise exc.TypeInferenceError(
                 f"zip() argument must be a sequence, got {arg}"
             )
         sequences.append(arg.unpack())
+        contents_exact &= arg.contents_exact
 
     # Check all sequences have the same length
     length = 0
@@ -1173,7 +1252,7 @@ def _(
         tuple_type = SequenceType(GetItemOrigin(origin, i), tuple_elements)
         result_elements.append(tuple_type)
 
-    return SequenceType(origin, tuple(result_elements))
+    return SequenceType(origin, tuple(result_elements), contents_exact=contents_exact)
 
 
 @_decorators.register_to_device_ir(_zip_replacement)
@@ -1252,7 +1331,9 @@ def _(
         tuple_type = SequenceType(GetItemOrigin(origin, i), tuple_elements)
         result_elements.append(tuple_type)
 
-    return SequenceType(origin, tuple(result_elements))
+    return SequenceType(
+        origin, tuple(result_elements), contents_exact=iterable.contents_exact
+    )
 
 
 @_decorators.register_to_device_ir(_enumerate_replacement)
@@ -1372,7 +1453,11 @@ def _(
     begin_or_end: int,
     end_or_none: int | None = None,
     step: int = 1,
-) -> range:
+) -> tuple[int, ...]:
+    # The values as a tuple, which is what compiled code gets: a kernel may
+    # concatenate or repeat it.
     if end_or_none is not None:
-        return range(begin_or_end, end_or_none, step)
-    return range(begin_or_end)
+        begin, end = begin_or_end, end_or_none
+    else:
+        begin, end = 0, begin_or_end
+    return tuple(range(begin, end, step))

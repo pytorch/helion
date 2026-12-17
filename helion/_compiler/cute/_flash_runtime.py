@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import functools
 from functools import partial
 from itertools import starmap
+import math
 from typing import Any
 from typing import cast
 
@@ -24,8 +25,12 @@ from cutlass.cute.typing import Float32
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import dsl_user_op
 import cutlass.utils.blackwell_helpers as sm100_utils_flash
+from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
 from ._mlir_compat import ir
+from .device.sync import fence_release_shared_cluster as fence_release_shared_cluster
+from .device.sync import mbar_arrive_relaxed_cluster as mbar_arrive_relaxed_cluster
+from .device.sync import mbar_wait_shared_cluster as mbar_wait_shared_cluster
 from .epilogue_helpers import rcp_approx_ftz as rcp_approx_ftz
 
 
@@ -37,8 +42,16 @@ def flash_shared_storage(
     dtype: object = cutlass.Float16,
     o_stage: int = 0,
     q_rows: int = 128,
+    kv_rows: int = 128,
+    two_cta: bool = False,
+    k_stage: int | None = None,
 ) -> type:
     """Build the SharedStorage struct for a given head_dim / kv_stage / s_stage.
+    ``kv_rows`` is the per-CTA K/V tile height: 128, or 64 when the cooperative
+    two-CTA MMA splits every K/V tile across the CTA pair; ``two_cta`` adds the
+    ``tmem_dealloc_mbar`` the pair's TMEM allocator hands off through (every
+    tcgen05 instruction of a kernel shares one cta_group, so the pair's
+    allocate / free are ``cta_group::2`` and the peers release together).
 
     K and V live in SEPARATE smem (a single buffer can't guarantee QK finishes
     reading K before V overwrites it). With ``kv_stage > 1`` each is a
@@ -51,15 +64,47 @@ def flash_shared_storage(
     so the producer warpgroup runs QK(k+1) into the OTHER S buffer while the
     consumer warpgroup runs softmax(k) -- the QK MMA overlaps the softmax.
 
+    ``k_stage`` (default ``kv_stage``) is the K ring's own depth: the
+    single-tile bodies issue the K look-ahead one tile further than V's, so
+    one extra K slot keeps that acquire from waiting on the QK that frees it.
+
     ``o_stage`` adds the ``sO`` staging tile(s) of the coalesced (smem-staged)
     O epilogue; 0 keeps the direct-store struct layout. ``q_rows`` is the
     query-tile height (128, or 64 for the M=64 tcgen05 tile).
     """
 
+    k_stage = kv_stage if k_stage is None else k_stage
+    if two_cta:
+
+        @cute.struct
+        class SharedStorageTwoCta:
+            q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+            k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * k_stage]
+            v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * kv_stage]
+            mma_s_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * s_stage]
+            mma_o_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+            p_ready_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * s_stage]
+            acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+            aux_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            tmem_dealloc_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            tmem_holding_buf: cutlass.Int32
+            sQ: cute.struct.Align[cute.struct.MemRange[dtype, q_rows * head_dim], 1024]
+            sK: cute.struct.Align[
+                cute.struct.MemRange[dtype, kv_rows * head_dim * k_stage], 1024
+            ]
+            sV: cute.struct.Align[
+                cute.struct.MemRange[dtype, kv_rows * head_dim * kv_stage], 1024
+            ]
+            sO: cute.struct.Align[
+                cute.struct.MemRange[dtype, q_rows * head_dim * o_stage], 1024
+            ]
+
+        return SharedStorageTwoCta
+
     @cute.struct
     class SharedStorage:
         q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
-        k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * kv_stage]
+        k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * k_stage]
         v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * kv_stage]
         mma_s_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * s_stage]
         mma_o_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
@@ -72,10 +117,10 @@ def flash_shared_storage(
         tmem_holding_buf: cutlass.Int32
         sQ: cute.struct.Align[cute.struct.MemRange[dtype, q_rows * head_dim], 1024]
         sK: cute.struct.Align[
-            cute.struct.MemRange[dtype, 128 * head_dim * kv_stage], 1024
+            cute.struct.MemRange[dtype, kv_rows * head_dim * k_stage], 1024
         ]
         sV: cute.struct.Align[
-            cute.struct.MemRange[dtype, 128 * head_dim * kv_stage], 1024
+            cute.struct.MemRange[dtype, kv_rows * head_dim * kv_stage], 1024
         ]
         sO: cute.struct.Align[
             cute.struct.MemRange[dtype, q_rows * head_dim * o_stage], 1024
@@ -120,6 +165,29 @@ def flash_gated_shared_storage(
     return SharedStorage
 
 
+@cute.jit
+def gated_zero_v_tail(
+    value: cute.Tensor, stage: cutlass.Int32, valid_rows: cutlass.Int32
+) -> None:
+    """Honor a sequence row mask before the staged V tensor feeds PV MMA."""
+    value = transform_partitioned_tensor_layout(value)
+    # Positive zero has the same all-zero bits in every supported input dtype;
+    # use ordinary integer stores for tf32's storage-only scalar type too.
+    zero_type = cutlass.Uint16 if value.element_type.width == 16 else cutlass.Uint32
+    value = cute.make_tensor(
+        cute.recast_ptr(value.iterator, dtype=zero_type), value.layout
+    )
+    rows = cute.size(value, mode=[1])
+    columns = cute.size(value, mode=[0])
+    if valid_rows < rows:
+        lane = cute.arch.lane_idx()
+        for row in cutlass.range(cutlass.max(valid_rows, 0), rows, 1, unroll=1):
+            for column in cutlass.range(lane, columns, 32, unroll=1):
+                value[column, row, stage] = zero_type(0)
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
+
+
 @functools.cache
 def flash_fa4_shared_storage(
     head_dim: int,
@@ -137,8 +205,18 @@ def flash_fa4_shared_storage(
     uneven_kv_ring: bool = False,
     flex_aux_bytes: int = 0,
     flex_coop_bytes: int = 0,
+    o_stage: int = 2,
+    bias_elems: int = 0,
+    bias_stages: int = 0,
 ) -> type:
     """FA4-topology SharedStorage (faithful port of the spike struct).
+
+    ``bias_elems`` / ``bias_stages`` (``cute_flash_bias_stage='tma'``) add the
+    staged score-bias ring: ``sBias`` holds ``bias_elems`` elements of
+    ``dtype`` (``bias_stages`` stages of both query tiles' 128 x kv_tile_n
+    bias box, TMA-swizzled like the epilogue tile) behind the K/V ring, and
+    ``bias_mbar_ptr`` its full (TMA transaction) / empty (softmax release)
+    barriers, ``bias_stages`` of each.
 
     16-warp / 512-thread layout: 2 softmax warpgroups (128 threads each), a
     correction warpgroup, and single MMA/load/epilogue/empty warps. The raw
@@ -154,7 +232,11 @@ def flash_fa4_shared_storage(
     the load warp then issues the rest. softmax_threads is fixed at 128 (one
     warpgroup). The optional
     epi-TMA path gets a dedicated 2-stage ``sO`` buffer so persistent work-items
-    can load the next Q tile while the epilogue drains the previous O tile.
+    can load the next Q tile while the epilogue drains the previous O tile;
+    ``o_stage`` is its tile count (``cute_flash_o_stage``: 1 shares one tile
+    between the two query stages, the epilogue warp draining stage 0's store
+    before the correction warps stage stage 1, and the K/V ring takes the
+    freed tile).
 
     Cooperative two-CTA MMA partitions each K/V tile across the two CTAs.
     Allocate its per-CTA extent, matching make_smem_layout_b. Query/output
@@ -197,7 +279,7 @@ def flash_fa4_shared_storage(
         kv_ring_elems = kv_tile_n * kv_slot_dim * kv_stage // kv_cta_group_size
     clc_response_size = clc_stages * 4 if use_clc_scheduler else 0
     clc_mbar_size = clc_stages * 2 if use_clc_scheduler else 0
-    separate_o_size = 128 * head_dim_v * 2 if epi_tma else 0
+    separate_o_size = 128 * head_dim_v * o_stage if epi_tma else 0
 
     if separate_kv:
 
@@ -206,6 +288,7 @@ def flash_fa4_shared_storage(
             q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, q_stage * 2]
             k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
             v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
+            bias_mbar_ptr: cute.struct.MemRange[cutlass.Int64, bias_stages * 2]
             s_full_mbar: cute.struct.MemRange[cutlass.Int64, 2]
             pfor_mbar: cute.struct.MemRange[cutlass.Int64, 2]
             pfor2_mbar: cute.struct.MemRange[cutlass.Int64, 2]
@@ -240,6 +323,7 @@ def flash_fa4_shared_storage(
             ]
             sK: cute.struct.Align[cute.struct.MemRange[dtype, k_elements], 1024]
             sV: cute.struct.Align[cute.struct.MemRange[dtype, v_elements], 1024]
+            sBias: cute.struct.Align[cute.struct.MemRange[dtype, bias_elems], 1024]
             sO: cute.struct.Align[cute.struct.MemRange[dtype, separate_o_size], 1024]
 
         return SharedStorage
@@ -250,6 +334,7 @@ def flash_fa4_shared_storage(
         class SharedStorage:
             q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, q_stage * 2]
             kv_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
+            bias_mbar_ptr: cute.struct.MemRange[cutlass.Int64, bias_stages * 2]
             # Raw mbarriers (FA4-style). s_full / o_full are tcgen05.commit (cnt 1);
             # pfor = softmax(P[0:96]) + correction (cnt 2*128); pfor2 = softmax(P[96:128]) (cnt 128).
             s_full_mbar: cute.struct.MemRange[cutlass.Int64, 2]
@@ -288,9 +373,8 @@ def flash_fa4_shared_storage(
                 cute.struct.MemRange[dtype, 128 * head_dim * q_stage], 1024
             ]
             sK: cute.struct.Align[cute.struct.MemRange[dtype, kv_ring_elems], 1024]
-            sO: cute.struct.Align[
-                cute.struct.MemRange[dtype, 128 * head_dim_v * 2], 1024
-            ]
+            sBias: cute.struct.Align[cute.struct.MemRange[dtype, bias_elems], 1024]
+            sO: cute.struct.Align[cute.struct.MemRange[dtype, separate_o_size], 1024]
 
         return SharedStorage
 
@@ -298,6 +382,7 @@ def flash_fa4_shared_storage(
     class SharedStorage:
         q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, q_stage * 2]
         kv_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
+        bias_mbar_ptr: cute.struct.MemRange[cutlass.Int64, bias_stages * 2]
         # Raw mbarriers (FA4-style). s_full / o_full are tcgen05.commit (cnt 1);
         # pfor = softmax(P[0:96]) + correction (cnt 2*128); pfor2 = softmax(P[96:128]) (cnt 128).
         s_full_mbar: cute.struct.MemRange[cutlass.Int64, 2]
@@ -335,6 +420,7 @@ def flash_fa4_shared_storage(
             cute.struct.MemRange[dtype, 128 * head_dim * q_stage], 1024
         ]
         sK: cute.struct.Align[cute.struct.MemRange[dtype, kv_ring_elems], 1024]
+        sBias: cute.struct.Align[cute.struct.MemRange[dtype, bias_elems], 1024]
 
     return SharedStorage
 
@@ -370,6 +456,14 @@ def flash_bwd_shared_storage(
     do_stage: int,
     kv_stage: int = 1,
     dtype: object = cutlass.Float16,
+    steps: int = 0,
+    dq_boxes: int = 8,
+    aug_stages: int = 0,
+    stage_lse: bool = True,
+    stage_delta: bool = True,
+    flex_aux_bytes: int = 0,
+    head_dim_v: int | None = None,
+    flex_mbars: int = 8,
 ) -> type:
     """SharedStorage for the fused attention-BACKWARD kernel (1-CTA).
 
@@ -380,10 +474,92 @@ def flash_bwd_shared_storage(
     over the same bytes); sdQaccum stages the row-major fp32 dQ tile for the
     ``cp.reduce.async.bulk`` global add. sLSE/sDelta are parity-double-buffered
     per-warpgroup column stagings of the base-2 LSE and delta row vectors.
+    ``steps`` > 0 (the FlexAttention list walk) adds the per-CTA step table:
+    one packed int32 per Q-tile step (``q tile | q head << 16 | masked << 24``)
+    every warp role reads instead of walking the BlockMask lists itself.
+    ``dq_boxes`` is the dQ drain staging ring: 8 (32 x 32) fp32 boxes = a
+    2-deep ring per reduce warp; 4 = one box per warp (the flex list walk's
+    choice when the step table would push the storage past the SM100 budget).
+    ``aug_stages`` > 0 adds the statistics-through-the-MMA tiles of the flex
+    walk (see ``cute_flash_bwd_flex``): one (128 x 16) B-operand slice per Q
+    stage holding the bf16 split of the per-row LSE / delta terms and the two
+    constant (128 x 16) A-operand slices (-1 columns) K / V are extended
+    with, plus one full barrier per stage. ``stage_lse`` / ``stage_delta``
+    keep the sLSE / sDelta register-path stagings (dropped when the term
+    rides the MMA). ``flex_aux_bytes`` > 0 adds the flex hook's staged aux
+    tables (``sFlexAux``, see ``flex_aux_smem_layout``), declared before the
+    1024-aligned tiles so a small region lives in the alignment padding.
+    ``head_dim_v`` (default ``head_dim``) is the column count of the dO / V
+    tiles (the value head dim); Q / K use ``head_dim``. ``flex_mbars`` is the
+    flex walk's barrier block (``flex_mbar``): table_full[2] (0, 1),
+    table_empty[2] (2, 3), sds_free (4), tile_issued (5), s_read (6), then the
+    second dQ-chunk pair full (7) / empty (8) of the chunked alias_s drain.
     """
+    steps_entries = max(steps, 1)
+    head_dim_v = head_dim if head_dim_v is None else head_dim_v
+    assert dq_boxes in (4, 8), dq_boxes
+    lse_entries = 2 * 128 if stage_lse else 1
+    delta_entries = 2 * 128 if stage_delta else 1
+    flex_aux_words = max(flex_aux_bytes // 4, 1)
+    if aug_stages > 0:
+
+        @cute.struct
+        class SharedStorageAug:
+            sSteps: cute.struct.MemRange[cutlass.Int32, steps_entries]
+            q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, q_stage * 2]
+            do_mbar_ptr: cute.struct.MemRange[cutlass.Int64, do_stage * 2]
+            k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
+            v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
+            aug_full_mbar: cute.struct.MemRange[cutlass.Int64, aug_stages]
+            s_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            dp_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            p_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            ds_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            dq_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            dq_empty_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            dkv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            dv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            dk_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            # flex list walk: table_full[2], table_empty[2], sds_free, tile_issued,
+            # s_read, dQ chunk-1 full / empty (see the docstring)
+            flex_mbar: cute.struct.MemRange[cutlass.Int64, flex_mbars]
+            tmem_dealloc_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+            tmem_holding_buf: cutlass.Int32
+            mma_base: cute.struct.MemRange[cutlass.Int32, 8]
+            clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
+            clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 8], 16]
+            sLSE: cute.struct.MemRange[cutlass.Float32, lse_entries]
+            sDelta: cute.struct.MemRange[cutlass.Float32, delta_entries]
+            sFlexAux: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, flex_aux_words], 16
+            ]
+            sQ: cute.struct.Align[
+                cute.struct.MemRange[dtype, 128 * head_dim * q_stage], 1024
+            ]
+            sdO: cute.struct.Align[
+                cute.struct.MemRange[dtype, 128 * head_dim_v * do_stage], 1024
+            ]
+            sK: cute.struct.Align[
+                cute.struct.MemRange[dtype, 128 * head_dim * kv_stage], 1024
+            ]
+            sV: cute.struct.Align[
+                cute.struct.MemRange[dtype, 128 * head_dim_v * kv_stage], 1024
+            ]
+            sdS: cute.struct.Align[cute.struct.MemRange[dtype, 128 * 128], 1024]
+            sdQaccum: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float32, dq_boxes * 1024], 1024
+            ]
+            sAug: cute.struct.Align[
+                cute.struct.MemRange[dtype, 128 * 16 * aug_stages], 1024
+            ]
+            sKaug: cute.struct.Align[cute.struct.MemRange[dtype, 128 * 16], 1024]
+            sVaug: cute.struct.Align[cute.struct.MemRange[dtype, 128 * 16], 1024]
+
+        return SharedStorageAug
 
     @cute.struct
     class SharedStorage:
+        sSteps: cute.struct.MemRange[cutlass.Int32, steps_entries]
         q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, q_stage * 2]
         do_mbar_ptr: cute.struct.MemRange[cutlass.Int64, do_stage * 2]
         k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, kv_stage * 2]
@@ -397,6 +573,12 @@ def flash_bwd_shared_storage(
         dkv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
         # dV accumulation complete (before the tail dK/dQ): WG0 starts its epilogue early
         dv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        # the step's last reader of the dS staging complete (the dK MMA, or
+        # the last dQ chunk of the chunked alias_s schedule)
+        dk_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        # flex list walk: table_full[2], table_empty[2], sds_free, tile_issued,
+        # s_read, dQ chunk-1 full / empty (see the docstring)
+        flex_mbar: cute.struct.MemRange[cutlass.Int64, flex_mbars]
         tmem_dealloc_mbar: cute.struct.MemRange[cutlass.Int64, 1]
         tmem_holding_buf: cutlass.Int32
         # MMA operand start addresses, re-read with ld.volatile per iteration
@@ -404,19 +586,28 @@ def flash_bwd_shared_storage(
         # CLC tile scheduler: 2-stage response ring (16 B each) + full/empty pairs
         clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
         clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 8], 16]
-        sLSE: cute.struct.MemRange[cutlass.Float32, 2 * 128]
-        sDelta: cute.struct.MemRange[cutlass.Float32, 2 * 128]
+        # 16-byte aligned (explicitly: the compute warps read LSE / Delta as
+        # 128-bit vectors; a 4-byte-aligned start costs an extra load and a
+        # register shuffle per vector).
+        sLSE: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, lse_entries], 16]
+        sDelta: cute.struct.Align[
+            cute.struct.MemRange[cutlass.Float32, delta_entries], 16
+        ]
+        # The flex hook's staged aux tables (see the forward's sFlexAux).
+        sFlexAux: cute.struct.Align[
+            cute.struct.MemRange[cutlass.Int32, flex_aux_words], 16
+        ]
         sQ: cute.struct.Align[
             cute.struct.MemRange[dtype, 128 * head_dim * q_stage], 1024
         ]
         sdO: cute.struct.Align[
-            cute.struct.MemRange[dtype, 128 * head_dim * do_stage], 1024
+            cute.struct.MemRange[dtype, 128 * head_dim_v * do_stage], 1024
         ]
         sK: cute.struct.Align[
             cute.struct.MemRange[dtype, 128 * head_dim * kv_stage], 1024
         ]
         sV: cute.struct.Align[
-            cute.struct.MemRange[dtype, 128 * head_dim * kv_stage], 1024
+            cute.struct.MemRange[dtype, 128 * head_dim_v * kv_stage], 1024
         ]
         sdS: cute.struct.Align[cute.struct.MemRange[dtype, 128 * 128], 1024]
         # dQ drain staging for the 2D TMA tensor reduce-add: 8 x (32 x 32) fp32
@@ -425,36 +616,158 @@ def flash_bwd_shared_storage(
         # and stores a 32-column chunk as 8 x 16B; the swizzle keeps the 8
         # lanes of a quarter-warp in distinct 16B bank groups, and one
         # cp.reduce.async.bulk.tensor per box adds it into row-major dQ.
-        sdQaccum: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 8192], 1024]
+        sdQaccum: cute.struct.Align[
+            cute.struct.MemRange[cutlass.Float32, dq_boxes * 1024], 1024
+        ]
 
     return SharedStorage
 
 
-@dsl_user_op
-def cpasync_reduce_bulk_add_f32(
-    smem_ptr: cute.Pointer,
-    gmem_ptr: cute.Pointer,
-    store_bytes: object,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> None:
-    """Bulk-group async global reduce-add (f32) from a contiguous smem chunk.
+def flash_bwd_flex_pair_shared_storage(
+    dtype: object = cutlass.Float16,
+    steps: int = 0,
+    split_p: bool = True,
+) -> type:
+    """SharedStorage of the 2-CTA flex backward at head dim 256 (per CTA).
 
-    Ported from flash-attention main's ``copy_utils.cpasync_reduce_bulk_add_f32``
-    (the dQaccum accumulation primitive). Pair with
-    ``cute.arch.cp_async_bulk_commit_group`` / ``cp_async_bulk_wait_group``.
+    Both cluster roles share the buffers. dK/dV clusters (64 KV rows per CTA):
+    sQ / sdOt hold the CTA's 64 Q rows of the step (the S / dP B operands,
+    K-major, 256 wide), sdOqt its 128-column head dim half of dO^T then Q^T
+    (the dV / dK B operands, MN-major, 128 Q wide), sK / sV the CTA's 64 KV
+    rows, sP stages P (the dV A operand) and sdS stages dS (the dK A
+    operand), both K-major 64 x 128, so dS is written as soon as it is
+    computed instead of after the dV MMA read P. dQ clusters (64 Q rows per
+    CTA): Q / dO resident in sQ / sdOt (the S^T / dP^T A operands), K / V of
+    the step in sK / sV (B operands), a two-stage K^T ring in sdOqt (the dQ
+    MMA's B operand), dS in sdS; the dQ tile drains once per tile through
+    sK / sV. ``steps`` entries of the step table. With ``split_p`` the struct
+    is exactly the 227 KB a B200 CTA may claim up to 128 steps (the LSE /
+    delta staging holds one copy per parity shared by the two compute
+    warpgroups); longer step tables drop sP and stage P in sdS again (the dS
+    write then waits for the dV MMA).
     """
-    smem_ptr_i32 = smem_ptr.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [gmem_ptr.llvm_ptr, smem_ptr_i32, cutlass.Int32(store_bytes).ir_value()],
-        "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [$0], [$1], $2;",
-        "l,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
+    steps_entries = max(steps, 1)
+    p_field = (
+        cute.struct.Align[cute.struct.MemRange[dtype, 64 * 128], 1024]
+        if split_p
+        else cute.struct.MemRange[dtype, 1]
     )
+
+    @cute.struct
+    class SharedStoragePair:
+        sSteps: cute.struct.MemRange[cutlass.Int32, steps_entries]
+        # Single-stage operand rings (full / empty) and the dQ clusters'
+        # two-stage K^T ring.
+        q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        dot_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        do_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        qt_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        kt2_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
+        # S / dP of the two step parities: full (leader commits, multicast)
+        # and read by both CTAs' compute warps (arrivals on the leader).
+        stq_full_mbar: cute.struct.MemRange[cutlass.Int64, 2]
+        dptq_full_mbar: cute.struct.MemRange[cutlass.Int64, 2]
+        stq_empty_mbar: cute.struct.MemRange[cutlass.Int64, 2]
+        # dK/dV clusters: P staged (both CTAs' compute warps, on the leader),
+        # dS staged (same), the dS staging released by the pair's dK MMA
+        # (multicast), P consumed by the pair's dV MMA (multicast), the last
+        # dV MMA done (multicast).
+        p_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        ds_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        sds_free_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        pv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        # dQ clusters: dS staged (on the leader), the dS staging released by
+        # the dQ MMA (multicast); the tile's dQ complete reuses dv_done.
+        dsq_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dqq_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        tmem_dealloc_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        tmem_holding_buf: cutlass.Int32
+        mma_base: cute.struct.MemRange[cutlass.Int32, 8]
+        # dK/dV clusters: two parity slots of the step's 128 LSE / delta
+        # columns, staged by the first compute warpgroup, read by both;
+        # 16-byte aligned so the compute warps' 128-bit vector loads of their
+        # 32 columns are single LDS.128 (after mma_base they sat at a 4-byte
+        # offset: an extra LDS.128 plus shuffles per load).
+        sLSE: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * 128], 16]
+        sDelta: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * 128], 16]
+        sQ: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 256], 1024]
+        sdOt: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 256], 1024]
+        # dO^T then Q^T (the dK/dV clusters' two 32 KB head-dim-half tiles);
+        # the dQ clusters' two-stage K^T ring.
+        sdOqt: cute.struct.Align[cute.struct.MemRange[dtype, 2 * 128 * 128], 1024]
+        sK: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 256], 1024]
+        sV: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 256], 1024]
+        sdS: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 128], 1024]
+        # dK/dV clusters: the staged P (the dV A operand) when it fits.
+        sP: p_field
+
+    return SharedStoragePair
+
+
+def flash_bwd_flex_2cta_shared_storage(
+    dtype: object = cutlass.Float16,
+    steps: int = 0,
+    bit_words: int = 1,
+) -> type:
+    """SharedStorage of the 2-CTA flex backward at head dim 128 (per CTA;
+    ``cute_flash_bwd_flex_2cta``): the dense 2-CTA kernel's operand halves
+    (see ``flash_bwd_2cta_shared_storage``) plus the ``steps``-entry flex
+    step table and the merged walk's scratch (the 16 warp counts of its
+    ballot scans, the three membership bitmaps of ``bit_words`` words each);
+    the dQ drain keeps the dense kernel's four (32 x 32) fp32 boxes (one per
+    reduce warp), so the table takes what the 227 KB leave (64-128 steps)."""
+    steps_entries = max(steps, 1)
+    bits_entries = 3 * max(bit_words, 1)
+    half = 64 * 128
+
+    @cute.struct
+    class SharedStorageFlex2cta:
+        sSteps: cute.struct.MemRange[cutlass.Int32, steps_entries]
+        sScan: cute.struct.MemRange[cutlass.Int32, 16]
+        sBits: cute.struct.MemRange[cutlass.Int32, bits_entries]
+        q_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        qt_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        kt_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        k_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        v_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        do_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+        s_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dp_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        p_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        ds_tmem_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        ds_smem_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dq_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dq_empty_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dkv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        dv_done_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        ds_cluster_full_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        ds_cluster_leader_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        s_read_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        tmem_dealloc_mbar: cute.struct.MemRange[cutlass.Int64, 1]
+        tmem_holding_buf: cutlass.Int32
+        mma_base: cute.struct.MemRange[cutlass.Int32, 8]
+        # 16-byte aligned: the compute warps read LSE / Delta as 128-bit
+        # vectors (a 4-byte-aligned start costs an extra load and a register
+        # shuffle per vector).
+        sLSE: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * 128], 16]
+        sDelta: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * 128], 16]
+        sQ: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
+        sdOt: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
+        sdO: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
+        sQt: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
+        sK: cute.struct.Align[cute.struct.MemRange[dtype, 128 * 128], 1024]
+        sV: cute.struct.Align[cute.struct.MemRange[dtype, 128 * 128], 1024]
+        sKt: cute.struct.Align[cute.struct.MemRange[dtype, half * 2], 1024]
+        sdS: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 256], 1024]
+        sdSx: cute.struct.Align[cute.struct.MemRange[dtype, 64 * 128], 1024]
+        sdQaccum: cute.struct.Align[
+            cute.struct.MemRange[cutlass.Float32, 4 * 1024], 1024
+        ]
+
+    return SharedStorageFlex2cta
 
 
 def fbwd_p_pairs_packed(
@@ -466,6 +779,7 @@ def fbwd_p_pairs_packed(
     mask_lim: object = None,
     col_base: int = 0,
     exp2_f32: bool = False,
+    emu_res: int = 0,
 ) -> None:
     """In-place P = exp2(s * scale2 - lse[col]) over one chunk, packed pairs.
 
@@ -478,6 +792,9 @@ def fbwd_p_pairs_packed(
     otherwise one packed ex2.approx.f16x2 serves the pair. The f32 path is
     ~2-5% faster where the compute warps are latency-bound (causal / d64),
     the f16x2 one where the MUFU pipe is the limit (d128 non-causal).
+    ``emu_res`` (knob ``cute_flash_bwd_exp2_emu``, fast_math only) sends that
+    many of every 16 elements to the degree-2 polynomial exp2 on the FMA pipe
+    (the forward's ``e2e`` split) when the MUFU pipe bounds the P pass.
     """
     frg_any = cast("Any", frg)
     lse_any = cast("Any", lse_frg)
@@ -487,7 +804,12 @@ def fbwd_p_pairs_packed(
             (scale2, scale2),
             (-lse_any[2 * v], -lse_any[2 * v + 1]),
         )
-        if exp2_f32:
+        # The split is by the element's position in the row (``off`` + pair),
+        # so it holds for every hook group width (a 8-lane call covers half a
+        # 16-element period).
+        if emu_res > 0 and (off + 2 * v) % 16 >= 16 - emu_res:
+            a, b = ex2_emulation_deg2_2(a, b)  # pyrefly: ignore[bad-argument-type]
+        elif exp2_f32:
             a = cute.arch.exp2(a)
             b = cute.arch.exp2(b)
         else:
@@ -499,6 +821,168 @@ def fbwd_p_pairs_packed(
             b = Float32(cutlass.select_(kb, b, Float32(0.0)))
         frg_any[off + 2 * v] = a
         frg_any[off + 2 * v + 1] = b
+
+
+@dsl_user_op
+def fbwd_pin_i32(
+    value: cutlass.Int32,
+    *,
+    loc: object = None,
+    ip: object = None,
+) -> cutlass.Int32:
+    """``value`` through a volatile ``mov.b32``: an optimization barrier.
+
+    ptxas computes everything that depends only on the step's Q tile (the
+    score_mod / mask_mod hooks' coordinate terms, one per lane) as early as
+    possible -- ahead of the ``s_full`` wait -- and spills the 64 results
+    per thread to local memory. A volatile asm keeps its order with the
+    volatile mbarrier wait, so deriving the hook's tile coordinate from this
+    copy keeps the per-lane terms after the wait, interleaved with the exp2
+    pass that consumes them.
+    """
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [value.ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+def fbwd_lse_fold(lse_frg: cute.Tensor, bias_frg: cute.Tensor, factor: Float32) -> None:
+    """In-place ``lse[i] += factor * bias[i]`` over a chunk, packed pairs: an
+    additive score bias ``g`` folded into the exp2 base LSE term
+    (``exp2(c (s + g) - lse) == exp2(c s - (lse - c g))``, ``factor = -c``)."""
+    lse_any = cast("Any", lse_frg)
+    bias_any = cast("Any", bias_frg)
+    n = cute.size(lse_frg)
+    for v in range(n // 2):
+        a, b = cute.arch.fma_packed_f32x2(
+            (bias_any[2 * v], bias_any[2 * v + 1]),
+            (factor, factor),
+            (lse_any[2 * v], lse_any[2 * v + 1]),
+        )
+        lse_any[2 * v] = a
+        lse_any[2 * v + 1] = b
+
+
+def fbwd_lse_to_log2(lse_frg: cute.Tensor, factor: Float32) -> None:
+    """In-place ``lse = where(lse == -inf, 0, lse) * factor`` over a staged LSE
+    fragment: the forward's natural-log row statistic in the exp2 base, with a
+    row that saw no key (``-inf``) mapped to 0 so ``s - lse`` stays finite (its
+    P is 0 anyway: every score of such a row is masked)."""
+    lse_any = cast("Any", lse_frg)
+    n = cute.size(lse_frg)
+    for i in range(n):
+        value = Float32(lse_any[i])
+        finite = cutlass.Boolean(value != -Float32.inf)
+        lse_any[i] = Float32(cutlass.select_(finite, value, Float32(0.0))) * factor
+
+
+def fbwd_lse_scalar_to_log2(lse: Float32, log2c: Float32) -> Float32:
+    """A natural-log LSE scalar to the exp2 base; ``-inf`` (no visible key) -> 0."""
+    return Float32(cutlass.select_(lse == -Float32.inf, Float32(0.0), lse * log2c))
+
+
+def fbwd_aug_row_fill(
+    row: cute.Tensor, lse_term: Float32, delta: Float32, with_lse: bool
+) -> None:
+    """Fill one 16-column row of the statistics MMA slice (bf16).
+
+    Columns 0-2 carry the 3-way bf16 split of ``lse_term`` (``lse2 / c``, the
+    exp2-base LSE in score units; exact to ~2^-24 relative since three 8-bit
+    mantissas cover an fp32's 24), columns 8-10 the split of ``delta``; the
+    rest are zero. Paired with the -1 columns of the K / V slices the S and
+    dP MMAs then produce ``S - lse2 / c`` and ``dP - delta`` directly.
+    """
+    row_any = cast("Any", row)
+    dtype = row.element_type
+    for j in range(16):
+        row_any[j] = dtype(0.0)
+    for base, value, on in ((0, lse_term, with_lse), (8, delta, True)):
+        if not on:
+            continue
+        rem = value
+        for j in range(3):
+            part = dtype(rem)
+            row_any[base + j] = part
+            rem = rem - Float32(part)
+
+
+def fbwd_mul_pairs_packed(
+    dst_frg: cute.Tensor,
+    src_frg: cute.Tensor,
+    src_off: int,
+    cnt: int,
+) -> None:
+    """In-place ``dst[i] *= src[src_off + i]`` over one chunk, packed pairs."""
+    dst_any = cast("Any", dst_frg)
+    src_any = cast("Any", src_frg)
+    for v in range(cnt // 2):
+        a, b = cute.arch.mul_packed_f32x2(
+            (dst_any[2 * v], dst_any[2 * v + 1]),
+            (src_any[src_off + 2 * v], src_any[src_off + 2 * v + 1]),
+        )
+        dst_any[2 * v] = a
+        dst_any[2 * v + 1] = b
+
+
+# The smallest normal float32: a P below it is a masked entry's 0, or the
+# subnormal the exp2 emulation returns for -inf.
+_FLT_MIN = 1.1754943508222875e-38
+
+
+def fbwd_mul_jacobian_packed(
+    dst_frg: cute.Tensor,
+    src_frg: cute.Tensor,
+    p_frg: cute.Tensor,
+    src_off: int,
+    cnt: int,
+) -> None:
+    """In-place ``dst[i] *= src[src_off + i]``: the ``score_mod_bwd``
+    Jacobian ``src`` applied to dS ``dst``, setting dS to 0 where P
+    (``p_frg[src_off + i]``) is 0 or subnormal. At an entry the mask_mod
+    masks, P is 0 (about 2e-41 under the exp2 emulation, which clamps -inf,
+    so dS = P (dP - delta) can still be a normal float) while the Jacobian
+    of its score need not be finite (``score / (1 + q - kv)`` past the
+    diagonal), and 0 times inf is NaN in the dK and dQ MMAs, where Triton
+    and eager drop the masked entries' dS. The default exp2 paths never
+    give a positive P below FLT_MIN (``ex2.approx.ftz`` flushes it, packed
+    f16 cannot hold it), so there the rule drops exactly the entries whose
+    P is 0; under the emulation, whose P can be subnormal at an unmasked
+    entry too, it flushes those entries the same way."""
+    dst_any = cast("Any", dst_frg)
+    src_any = cast("Any", src_frg)
+    p_any = cast("Any", p_frg)
+    zero = Float32(0.0)
+    tiny = Float32(_FLT_MIN)
+    for v in range(cnt // 2):
+        a, b = cute.arch.mul_packed_f32x2(
+            (dst_any[2 * v], dst_any[2 * v + 1]),
+            (src_any[src_off + 2 * v], src_any[src_off + 2 * v + 1]),
+        )
+        drop0 = cutlass.Boolean(Float32(p_any[src_off + 2 * v]) < tiny)
+        drop1 = cutlass.Boolean(Float32(p_any[src_off + 2 * v + 1]) < tiny)
+        dst_any[2 * v] = Float32(cutlass.select_(drop0, zero, Float32(a)))
+        dst_any[2 * v + 1] = Float32(cutlass.select_(drop1, zero, Float32(b)))
+
+
+def fbwd_zero_past(frg: cute.Tensor, limit: cutlass.Int32) -> None:
+    """In-place ``frg[i] = 0`` for ``i >= limit`` over a rank-1 chunk of P:
+    the entries of a ragged tile past the sequences (``limit`` is the
+    chunk's in-sequence lane count, 0 on a row past its sequence). Their
+    operands are zero-filled, but their exp2 can still overflow (a
+    coordinate-dependent score_mod, or the score 0 against an LSE below the
+    fp32 exp range), and inf times the zero rows is NaN in the dV, dK and dQ
+    MMAs."""
+    frg_any = cast("Any", frg)
+    for i in range(cute.size(frg)):
+        keep = cutlass.Boolean(cutlass.Int32(i) < limit)
+        frg_any[i] = Float32(cutlass.select_(keep, Float32(frg_any[i]), Float32(0.0)))
 
 
 def fbwd_ds_pairs_packed(
@@ -571,8 +1055,9 @@ def flash_bwd_2cta_shared_storage(
         # CLC tile scheduler: 2-stage response ring (16 B each) + full/empty pairs
         clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
         clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 8], 16]
-        sLSE: cute.struct.MemRange[cutlass.Float32, 2 * 128]
-        sDelta: cute.struct.MemRange[cutlass.Float32, 2 * 128]
+        # 16-byte aligned (explicitly; see flash_bwd_shared_storage).
+        sLSE: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * 128], 16]
+        sDelta: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * 128], 16]
         sQ: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
         sdOt: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
         sdO: cute.struct.Align[cute.struct.MemRange[dtype, half], 1024]
@@ -745,26 +1230,6 @@ def fbwd_ds_pairs_packed_off(
         dp_any[dp_off + 2 * v + 1] = b
 
 
-@dsl_user_op
-def red_global_add_f32(
-    gmem_ptr: cute.Pointer,
-    val: object,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> None:
-    """Fire-and-forget scalar global reduce-add (no result, no scoreboard)."""
-    llvm.inline_asm(
-        None,
-        [gmem_ptr.llvm_ptr, Float32(val).ir_value(loc=loc, ip=ip)],
-        "red.global.add.f32 [$0], $1;",
-        "l,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
 def mbar_spin_wait(
     mbar_ptr: object, phase: object, wait_hint: int = 10_000_000
 ) -> None:
@@ -777,10 +1242,31 @@ def mbar_spin_wait(
     flips. ``phase`` is i32 0/1 matching mbarrier_wait's parity. Verbatim port of
     the spike helper.
     """
+    mbar_spin_wait_addr(
+        mbar_ptr.toint(),  # pyrefly: ignore[missing-attribute]
+        phase,
+        wait_hint,
+    )
+
+
+def mbar_spin_wait_addr(
+    mbar_addr: object, phase: object, wait_hint: int = 10_000_000
+) -> None:
+    """``mbar_spin_wait`` on the barrier's 32-bit shared-window address.
+
+    A role that waits on several barriers derives their pointers from the
+    shared-storage struct; ptxas keeps the per-thread pointer base in a
+    register it may spill, and every wait then reloads it (an ``LDL`` and an
+    ``R2UR`` in front of each ``SYNCS.PHASECHK ... TRYWAIT``). An emitter
+    computes each barrier's address once, warp-uniform
+    (``cute.arch.make_warp_uniform(cutlass.Int32(ptr.toint()))``), and hands
+    it (plus ``8 * stage``) to this form; the wait then addresses the barrier
+    through a uniform register. Arrives keep their pointers.
+    """
     llvm.inline_asm(
         None,
         [
-            cutlass.Int32(mbar_ptr.toint()).ir_value(),  # pyrefly: ignore[missing-attribute]
+            cutlass.Int32(mbar_addr).ir_value(),  # pyrefly: ignore[bad-argument-type]
             cutlass.Int32(phase).ir_value(),  # pyrefly: ignore[bad-argument-type]
         ],
         "{\n\t"
@@ -1012,13 +1498,13 @@ def _evaluate_polynomial_2(x: Float32, y: Float32, poly: tuple) -> tuple:
     return out
 
 
-def ex2_emulation_2(x: Float32, y: Float32) -> tuple:
-    """FA4 ex2_emulation_2: software exp2 for a pair (x, y) via FMA/ALU pipe.
+def _ex2_emulation_poly_2(x: Float32, y: Float32, poly: tuple) -> tuple:
+    """Software exp2 of the pair (x, y) on the FMA/ALU pipe with ``poly``.
 
     Fully on the FMA/ALU pipe (packed-f32x2 add/sub/mul + shl/IMAD), NO XU.
     Assumes x, y <= 127.0.  Splits each input into integer + fractional parts
-    using the round-to-int magic constant, evaluates the degree-3 poly on the
-    frac, and reconstructs 2^x = 2^int * 2^frac.
+    using the round-to-int magic constant, evaluates ``poly`` on the frac, and
+    reconstructs 2^x = 2^int * 2^frac.
     """
     xy_clamped = (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0))
     xy_rounded = cute.arch.add_packed_f32x2(
@@ -1028,14 +1514,14 @@ def ex2_emulation_2(x: Float32, y: Float32) -> tuple:
     )
     xy_rounded_back = _sub_packed_f32x2(xy_rounded, (_FP32_ROUND_INT, _FP32_ROUND_INT))
     xy_frac = _sub_packed_f32x2(xy_clamped, xy_rounded_back)
-    xy_frac_ex2 = _evaluate_polynomial_2(xy_frac[0], xy_frac[1], _POLY_EX2_DEG3)
+    xy_frac_ex2 = _evaluate_polynomial_2(xy_frac[0], xy_frac[1], poly)
     x_out = _combine_int_frac_ex2(xy_rounded[0], xy_frac_ex2[0])
     y_out = _combine_int_frac_ex2(xy_rounded[1], xy_frac_ex2[1])
     return x_out, y_out
 
 
-def ex2_emulation_batch(pairs: list[tuple]) -> list[tuple]:
-    """Level-schedule software exp2 for independent packed pairs."""
+def _ex2_emulation_poly_batch(pairs: list[tuple], poly: tuple) -> list[tuple]:
+    """Level-schedule software exp2 for independent packed pairs with ``poly``."""
     xy_clamped = [
         (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0)) for x, y in pairs
     ]
@@ -1054,11 +1540,11 @@ def ex2_emulation_batch(pairs: list[tuple]) -> list[tuple]:
     xy_frac = list(
         starmap(_sub_packed_f32x2, zip(xy_clamped, xy_rounded_back, strict=True))
     )
-    xy_frac_ex2 = [(_POLY_EX2_DEG3[-1], _POLY_EX2_DEG3[-1]) for _ in pairs]
-    for coefficient in reversed(_POLY_EX2_DEG3[:-1]):
+    xy_frac_ex2 = [(poly[-1], poly[-1]) for _ in pairs]
+    for coefficient in reversed(poly[:-1]):
         xy_frac_ex2 = [
-            _fma_packed_f32x2(poly, frac, (coefficient, coefficient))
-            for poly, frac in zip(xy_frac_ex2, xy_frac, strict=True)
+            _fma_packed_f32x2(poly_value, frac, (coefficient, coefficient))
+            for poly_value, frac in zip(xy_frac_ex2, xy_frac, strict=True)
         ]
     return [
         (
@@ -1067,57 +1553,26 @@ def ex2_emulation_batch(pairs: list[tuple]) -> list[tuple]:
         )
         for rounded, frac_ex2 in zip(xy_rounded, xy_frac_ex2, strict=True)
     ]
+
+
+def ex2_emulation_2(x: Float32, y: Float32) -> tuple:
+    """FA4 ex2_emulation_2: degree-3 software exp2 for a pair (x, y)."""
+    return _ex2_emulation_poly_2(x, y, _POLY_EX2_DEG3)
+
+
+def ex2_emulation_batch(pairs: list[tuple]) -> list[tuple]:
+    """Level-schedule degree-3 software exp2 for independent packed pairs."""
+    return _ex2_emulation_poly_batch(pairs, _POLY_EX2_DEG3)
 
 
 def ex2_emulation_deg2_2(x: Float32, y: Float32) -> tuple:
     """Packed degree-2 software exp2 with a [0, 1] minimax approximation."""
-    xy_clamped = (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0))
-    xy_rounded = cute.arch.add_packed_f32x2(
-        xy_clamped,
-        (_FP32_ROUND_INT, _FP32_ROUND_INT),
-        rnd="rm",
-    )
-    xy_rounded_back = _sub_packed_f32x2(xy_rounded, (_FP32_ROUND_INT, _FP32_ROUND_INT))
-    xy_frac = _sub_packed_f32x2(xy_clamped, xy_rounded_back)
-    xy_frac_ex2 = _evaluate_polynomial_2(xy_frac[0], xy_frac[1], _POLY_EX2_DEG2)
-    x_out = _combine_int_frac_ex2(xy_rounded[0], xy_frac_ex2[0])
-    y_out = _combine_int_frac_ex2(xy_rounded[1], xy_frac_ex2[1])
-    return x_out, y_out
+    return _ex2_emulation_poly_2(x, y, _POLY_EX2_DEG2)
 
 
 def ex2_emulation_deg2_batch(pairs: list[tuple]) -> list[tuple]:
     """Level-schedule independent packed degree-2 software exp2 pairs."""
-    xy_clamped = [
-        (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0)) for x, y in pairs
-    ]
-    xy_rounded = [
-        cute.arch.add_packed_f32x2(
-            pair,
-            (_FP32_ROUND_INT, _FP32_ROUND_INT),
-            rnd="rm",
-        )
-        for pair in xy_clamped
-    ]
-    xy_rounded_back = [
-        _sub_packed_f32x2(pair, (_FP32_ROUND_INT, _FP32_ROUND_INT))
-        for pair in xy_rounded
-    ]
-    xy_frac = list(
-        starmap(_sub_packed_f32x2, zip(xy_clamped, xy_rounded_back, strict=True))
-    )
-    xy_frac_ex2 = [(_POLY_EX2_DEG2[-1], _POLY_EX2_DEG2[-1]) for _ in pairs]
-    for coefficient in reversed(_POLY_EX2_DEG2[:-1]):
-        xy_frac_ex2 = [
-            _fma_packed_f32x2(poly, frac, (coefficient, coefficient))
-            for poly, frac in zip(xy_frac_ex2, xy_frac, strict=True)
-        ]
-    return [
-        (
-            _combine_int_frac_ex2(rounded[0], frac_ex2[0]),
-            _combine_int_frac_ex2(rounded[1], frac_ex2[1]),
-        )
-        for rounded, frac_ex2 in zip(xy_rounded, xy_frac_ex2, strict=True)
-    ]
+    return _ex2_emulation_poly_batch(pairs, _POLY_EX2_DEG2)
 
 
 def ex2_emulation_deg1_2(x: Float32, y: Float32) -> tuple:
@@ -1288,6 +1743,34 @@ def add_score_bias_t2r_contiguous(
             score[i + j] = (
                 cutlass.Float32(score[i + j]) + cutlass.Float32(bias_val) * bias_scale
             )
+
+
+def add_score_bias_smem_t2r(
+    tLDrS: cute.Tensor,
+    tLDcS: cute.Tensor,
+    sBiasBox: cute.Tensor,
+    col_in_box: int,
+    bias_scale: Float32,
+) -> None:
+    """Add a TMA-staged score bias to a loaded chunk of one score row.
+
+    ``sBiasBox`` is the (128 rows, 64 columns) swizzled shared-memory box the
+    load warp filled for this query tile and KV tile half
+    (``cute_flash_bias_stage='tma'``); the chunk's ``cute.size(tLDrS)``
+    contiguous columns start at ``col_in_box`` inside it. The thread's row is
+    the chunk coordinate's row, as on the global-memory path; the per-element
+    arithmetic (``score + f32(bias) * bias_scale``) is the same expression, so
+    the two paths round identically.
+    """
+    row = cast("Any", tLDcS)[0][0]
+    cols = cute.size(tLDrS)
+    src = cute.local_tile(sBiasBox, (128, cols), (0, col_in_box // cols))[row, None]
+    frg = cute.make_fragment_like(src)
+    cute.autovec_copy(src, frg)
+    score = cast("Any", tLDrS)
+    bias = cast("Any", frg)
+    for i in range(cols):
+        score[i] = cutlass.Float32(score[i]) + cutlass.Float32(bias[i]) * bias_scale
 
 
 def _add_affine_bias_t2r_hoisted(
@@ -1493,8 +1976,14 @@ def row_kv_begin_mask_t2r(
     table, loaded once per query tile (``row_kv_begin_row_bound``); the mask is
     the same column range form as ``sliding_window_mask_t2r``. A row whose
     bound lies past the row keeps no key at all; the consumer turns its zero
-    row sum into a 0 output (the FlexAttention / FA4 convention) where the
-    kernel source and the Triton lowering produce NaN.
+    row sum into a 0 output (the FlexAttention / FA4 convention). A row whose
+    bound lies past this tile but not past the row keeps no key of the tile
+    and sees its keys in a later one: the consumer leaves the row's statistics
+    as they are over the tile (it scales a row max that is still ``-inf`` as
+    0), so the row gets the masked softmax of the keys it sees. For both rows
+    the kernel source and the Triton lowering produce NaN when the running
+    max starts at ``-inf``: they compute ``-inf - -inf`` on a tile that holds
+    no key of a row which has seen none.
     """
     row_idx = cast("Any", tLDcS)[0][0] + m_block * 128
     block_start = n_block * 128
@@ -1895,92 +2384,25 @@ def causal_mask_t2r_chunk(
     mask_r2p_sm100_rank1(tLDrS, col_limit)
 
 
-def fa4_exp2_convert_rowsum(
-    tLDrS: cute.Tensor,
-    tSTrS_e: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    io_dtype: object = cutlass.Float16,
-) -> Float32:
-    """FUSED FA4 softmax: scale-subtract + exp2(pipe-split) + f32->f16 convert +
-    deferred packed row-sum, returning the row-sum.
-
-    Faithful port of the verified zero-spill structure:
-    ``_lean_exp_convert`` FA4_EXP=="sp"/"fa4ip" ->
-    ``_sp_exp2_convert`` + ``_row_sum_packed``. Replaces the prior 3-pass
-    [exp2_split_inplace (full-row scale-subtract THEN a full-row exp2 split) +
-    fadd_reduce_packed (a 3rd full-row sum pass) + separate frag-by-frag convert]
-    sequence whose simultaneous live set (full f32 row + the exp2-emulation temps +
-    the reduction accumulators + the fp16 buffer) overran the 200-reg grant and
-    spilled (~109 LDL/STL in the softmax region).
-
-    The fused convert pass holds only ONE 32-elem fragment's transients at a time:
-    per 32-element fragment, in order:
-      (1) packed-f32x2 scale-subtract (scale * x + minus_max_scale);
-      (2) exp2 with the FA4 per-pair pipe-split -- most pairs to the hardware XU
-          (cute.arch.exp2 = ex2.approx.ftz.f32), the e2e_res residue pairs per period
-          to the FMA-pipe poly (ex2_emulation_2); the last pair of the row is always
-          routed to the XU (FA4 e2e_frg_limit=1 guard);
-      (3) ONE 32-wide .store(.load().to(fp16)) of the fragment into tSTrS_e (frees
-          the fragment's f32 temps before the next fragment).
-    The row-sum is then a SEPARATE deferred pass (``_row_sum_packed``) over the now
-    in-place exp'd ``tLDrS`` -- exactly the spike ordering. Deferring it keeps the 4
-    packed accumulators OFF the peak during the exp2/convert burst (folding them in
-    inline re-introduced ~45 spills/softmax, the convert temps + 8 accum regs
-    coexisting); the spike measured this deferred form as STACK:0.
-
-    The pair gate matches ``exp2_split_inplace`` EXACTLY (global pair index across the
-    full row), so the numerics are byte-identical to the prior split path -- only the
-    op grouping / register lifetimes change. ``e2e_freq`` / ``e2e_res`` are codegen
-    constants so the per-pair branch is resolved statically during trace.
-    """
-    n = cute.size(tLDrS)
-    assert n % 8 == 0, "fa4_exp2_convert_rowsum requires a multiple-of-8 row"
-    frg_tile = 32
-    frg_cnt = n // frg_tile
-    last_pair_idx = n // 2 - 1
-    tLDrS_frg = cute.logical_divide(tLDrS, cute.make_layout(frg_tile))
-    tSTrS_e_frg = cute.logical_divide(tSTrS_e, cute.make_layout(frg_tile))
-    for j in range(frg_cnt):
-        base_pair = (j * frg_tile) // 2
-        for k in range(0, frg_tile, 2):
-            r0, r1 = cute.arch.fma_packed_f32x2(
-                (tLDrS_frg[k, j], tLDrS_frg[k + 1, j]),
-                (scale, scale),
-                (minus_max_scale, minus_max_scale),
-            )
-            pair_idx = base_pair + k // 2
-            is_last = pair_idx >= last_pair_idx
-            use_xu = (pair_idx % e2e_freq) < (e2e_freq - e2e_res) or is_last
-            if use_xu:
-                r0 = cute.arch.exp2(r0)
-                r1 = cute.arch.exp2(r1)
-            else:
-                r0, r1 = ex2_emulation_2(r0, r1)  # pyrefly: ignore[bad-argument-type]
-            tLDrS_frg[k, j] = r0
-            tLDrS_frg[k + 1, j] = r1
-        # ONE 32-wide convert -> staged-P fp16 chunk; frees the fragment's temps.
-        tSTrS_e_frg[None, j].store(  # pyrefly: ignore[missing-attribute]
-            tLDrS_frg[None, j].load().to(io_dtype)  # pyrefly: ignore[missing-attribute]
+def _disc_chunk_mask(
+    causal: bool,
+    frg: cute.Tensor,
+    tLDcS: cute.Tensor,
+    ci: int,
+    m_block: object,
+    n_block: object,
+) -> None:
+    """Causal-mask the loaded score chunk ``ci`` in place when ``causal`` (the
+    one step the chunked PASS2 helpers' causal body adds; a no-op for the
+    dense body)."""
+    if cutlass.const_expr(causal):
+        causal_mask_t2r_chunk(
+            frg,
+            cast("cute.Tensor", tLDcS[None, ci, None, None]),
+            cast("cutlass.Int32", m_block),
+            cast("cutlass.Int32", n_block),
+            ci,
         )
-    # DEFERRED packed row-sum (spike _row_sum_packed): 4 packed-f32x2 accumulators
-    # over the now-exp'd row, AFTER the convert burst so they never coexist with
-    # the convert temps -> off the spill peak.
-    s0 = (tLDrS[0], tLDrS[1])
-    s1 = (tLDrS[2], tLDrS[3])
-    s2 = (tLDrS[4], tLDrS[5])
-    s3 = (tLDrS[6], tLDrS[7])
-    for i in range(8, n, 8):
-        s0 = _add_packed_f32x2(s0, (tLDrS[i + 0], tLDrS[i + 1]))
-        s1 = _add_packed_f32x2(s1, (tLDrS[i + 2], tLDrS[i + 3]))
-        s2 = _add_packed_f32x2(s2, (tLDrS[i + 4], tLDrS[i + 5]))
-        s3 = _add_packed_f32x2(s3, (tLDrS[i + 6], tLDrS[i + 7]))
-    s0 = _add_packed_f32x2(s0, s1)
-    s2 = _add_packed_f32x2(s2, s3)
-    s0 = _add_packed_f32x2(s0, s2)
-    return cutlass.Float32(s0[0]) + cutlass.Float32(s0[1])  # pyrefly: ignore[bad-argument-type]
 
 
 def _fmax_reduce_chunk_balanced(frg: cute.Tensor, init_val: Float32) -> Float32:
@@ -2132,6 +2554,7 @@ def fa4_disc_rowmax_causal_store_balanced(
         cute.copy(tiled_score_st, frg, tScoreSTtS[None, ci, None, None])
     cute.arch.fence_view_async_tmem_load()
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     return row_max
 
 
@@ -2159,6 +2582,9 @@ def fa4_disc_exp_convert_store(
     pforc_ptr_stage: object = None,
     degree2: bool = False,
     *,
+    causal: bool = False,
+    m_block: object = None,
+    n_block: object = None,
     loc: object = None,
     ip: object = None,
 ) -> Float32:
@@ -2187,6 +2613,11 @@ def fa4_disc_exp_convert_store(
     XU via the e2e_frg_limit=1 guard) -- the FA4 ``apply_exp2_convert`` gate. This
     differs from the whole-row helper's global-pair gate, so the XU/poly routing
     differs slightly, but both stay within the fp16 rounding floor (~2.4e-4).
+
+    ``causal``: every loaded chunk is causal-masked in place
+    (``causal_mask_t2r_chunk`` at the query tile ``m_block`` and the key tile
+    ``n_block``) before its exp, the one step the causal body adds; the
+    chunked helpers below take the same three keywords.
     """
     p_sum = cutlass.Float32(0.0)
     # L2: the per-chunk fragment SHAPE is loop-invariant -> read once, not per chunk.
@@ -2194,6 +2625,7 @@ def fa4_disc_exp_convert_store(
     for ci in range(p_store_chunks):
         frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
         cute.copy(tiled_ld, tLDtS[None, ci, None, None], frg)
+        _disc_chunk_mask(causal, frg, tLDcS, ci, m_block, n_block)
         last_frag = ci >= p_store_chunks - 1
         _disc_chunk_exp(
             frg,
@@ -2220,6 +2652,7 @@ def fa4_disc_exp_convert_store(
             pfor_self_cta_rank,
         )
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     if cutlass.const_expr(pfor2_ptr_stage is None):
         mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     else:
@@ -2247,6 +2680,7 @@ def _disc_chunk_release(
     if cutlass.const_expr(pforc_ptr_stage is not None):
         assert p_store_chunks == 4, "the per-chunk P release is written for 4 chunks"
         cute.arch.fence_view_async_tmem_store()
+        tcgen05_fence_before_thread_sync()
         if ci == 0:
             mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
         else:
@@ -2258,70 +2692,8 @@ def _disc_chunk_release(
     if cutlass.const_expr(pforc_ptr_stage is None and pfor2_ptr_stage is not None):
         if ci == p_store_split - 1:
             cute.arch.fence_view_async_tmem_store()
+            tcgen05_fence_before_thread_sync()
             mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-
-
-def fa4_disc_exp_convert_store_causal(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    m_block: cutlass.Int32,
-    n_block: cutlass.Int32,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-) -> Float32:
-    """Causal variant of ``fa4_disc_exp_convert_store``."""
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    for ci in range(p_store_chunks):
-        frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        cute.copy(tiled_ld, tLDtS[None, ci, None, None], frg)
-        causal_mask_t2r_chunk(
-            frg,
-            cast("cute.Tensor", tLDcS[None, ci, None, None]),
-            m_block,
-            n_block,
-            ci,
-        )
-        last_frag = ci >= p_store_chunks - 1
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            last_frag,
-            pair_batch,
-            emu_batch,
-        )
-        _disc_chunk_convert_store(frg, tiled_st, tSTtS, tSTcS, ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
-        if cutlass.const_expr(pfor2_ptr_stage is not None):
-            if ci == p_store_split - 1:
-                cute.arch.fence_view_async_tmem_store()
-                mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
 
 
 def _disc_resident_exp_store_rowsum(
@@ -2438,6 +2810,7 @@ def fa4_disc_exp_convert_store_resident3_013_prefetch2(
         degree2,
     )
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor_ptr_stage)
     p_sum = p_sum + _disc_resident_exp_store_rowsum(
         frg3,
@@ -2457,6 +2830,7 @@ def fa4_disc_exp_convert_store_resident3_013_prefetch2(
         degree2,
     )
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor2_ptr_stage)
     return p_sum
 
@@ -2627,6 +3001,9 @@ def fa4_disc_exp_convert_store_rep32(
     pair_batch: int = 1,
     emu_batch: int = 1,
     *,
+    causal: bool = False,
+    m_block: object = None,
+    n_block: object = None,
     loc: object = None,
     ip: object = None,
 ) -> Float32:
@@ -2646,6 +3023,7 @@ def fa4_disc_exp_convert_store_rep32(
         half_f32 = cute.size(pchunk) // 2
         frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
         cute.copy(tiled_ld, tLDtS[None, ld_ci0, None, None], frg)
+        _disc_chunk_mask(causal, frg, tLDcS, ld_ci0, m_block, n_block)
         _disc_chunk_exp(
             frg,
             scale,
@@ -2664,6 +3042,7 @@ def fa4_disc_exp_convert_store_rep32(
         p_sum = p_sum + _disc_chunk_rowsum(frg)
         frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
         cute.copy(tiled_ld, tLDtS[None, ld_ci1, None, None], frg)
+        _disc_chunk_mask(causal, frg, tLDcS, ld_ci1, m_block, n_block)
         _disc_chunk_exp(
             frg,
             scale,
@@ -2684,8 +3063,10 @@ def fa4_disc_exp_convert_store_rep32(
         if cutlass.const_expr(pfor2_ptr_stage is not None):
             if ci == p_store_split - 1:
                 cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence_before_thread_sync()
                 mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     if cutlass.const_expr(pfor2_ptr_stage is None):
         mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     else:
@@ -2716,6 +3097,10 @@ def fa4_disc_exp_convert_store_rep32_split(
     pfor_self_cta_rank: object = None,
     pair_batch: int = 1,
     emu_batch: int = 1,
+    *,
+    causal: bool = False,
+    m_block: object = None,
+    n_block: object = None,
 ) -> Float32:
     """Rep32 P store while preserving the 3/4 staged-P release.
 
@@ -2733,6 +3118,8 @@ def fa4_disc_exp_convert_store_rep32_split(
         frg1 = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
         cute.copy(tiled_ld, tLDtS[None, ld_ci0, None, None], frg0)
         cute.copy(tiled_ld, tLDtS[None, ld_ci1, None, None], frg1)
+        _disc_chunk_mask(causal, frg0, tLDcS, ld_ci0, m_block, n_block)
+        _disc_chunk_mask(causal, frg1, tLDcS, ld_ci1, m_block, n_block)
         _disc_chunk_exp(
             frg0,
             scale,
@@ -2763,6 +3150,7 @@ def fa4_disc_exp_convert_store_rep32_split(
     if cutlass.const_expr(split_ld_chunks % 2 != 0):
         frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
         cute.copy(tiled_ld, tLDtS[None, ld_ci, None, None], frg)
+        _disc_chunk_mask(causal, frg, tLDcS, ld_ci, m_block, n_block)
         _disc_chunk_exp(
             frg,
             scale,
@@ -2778,10 +3166,12 @@ def fa4_disc_exp_convert_store_rep32_split(
         p_sum = p_sum + _disc_chunk_rowsum(frg)
         ld_ci += 1
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     for ci in range(ld_ci, ld_chunks):
         frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
         cute.copy(tiled_ld, tLDtS[None, ci, None, None], frg)
+        _disc_chunk_mask(causal, frg, tLDcS, ci, m_block, n_block)
         _disc_chunk_exp(
             frg,
             scale,
@@ -2796,6 +3186,7 @@ def fa4_disc_exp_convert_store_rep32_split(
         _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ci, io_dtype)
         p_sum = p_sum + _disc_chunk_rowsum(frg)
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     return p_sum
 
@@ -2822,13 +3213,23 @@ def fa4_disc_exp_convert_store_rep32_pipe(
     pfor_self_cta_rank: object = None,
     pair_batch: int = 1,
     emu_batch: int = 1,
+    *,
+    causal: bool = False,
+    m_block: object = None,
+    n_block: object = None,
 ) -> Float32:
-    """Software-pipelined Rep32 PASS2.
+    """Software-pipelined PASS2 over paired load chunks (Rep32, or Rep16 S-loads
+    paired into the Rep16 P-store).
 
     The LD stream is still 32-column chunks, while the R2T stream stores two
     converted chunks at a time. This keeps one score fragment live at the
     conversion point, unlike the serial Rep32 helper's original two-fragment
     pack, while letting ``disc_pipe_depth`` overlap upcoming TMEM reads.
+
+    The emitter selects this body for ``Ld32x32bOp(Repetition(16))`` S-loads
+    too: the eight 16-column load chunks pair into the four 32-column fp16
+    P-store chunks, so every score column is consumed without changing the
+    PV-side layout; the pairing lives entirely in the tiled-copy arguments.
     """
     p_sum = cutlass.Float32(0.0)
     ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
@@ -2854,6 +3255,7 @@ def fa4_disc_exp_convert_store_rep32_pipe(
                 _prefetch(nxt % n_buf, nxt)
                 _disc_pin_frag(frgs[nxt % n_buf])
             cute.arch.fence_view_async_tmem_load()
+            _disc_chunk_mask(causal, cur, tLDcS, ld_ci, m_block, n_block)
             _disc_chunk_exp(
                 cur,
                 scale,
@@ -2875,8 +3277,10 @@ def fa4_disc_exp_convert_store_rep32_pipe(
         if cutlass.const_expr(pfor2_ptr_stage is not None):
             if pair_ci == p_store_split - 1:
                 cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence_before_thread_sync()
                 mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     if cutlass.const_expr(pfor2_ptr_stage is None):
         mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     else:
@@ -2906,7 +3310,7 @@ def fa4_disc_exp_convert_store_resident_rep32(
 ) -> Float32:
     """Rep32 PASS2 over the score chunks PASS1 left resident in registers
     (``cute_flash_s_resident``) without the split P arrival (with it the
-    Rep32 stores take ``fa4_disc_exp_convert_store_resident_rep32_split``):
+    Rep32 stores take the per-pair ``fa4_disc_resident_pair32`` regions):
     no TMEM reload, the same per-chunk numerics and P-store pairing as
     ``fa4_disc_exp_convert_store_rep32_pipe`` and one release after the
     last pair.  ``frgs`` are the ``2 * p_store_chunks`` 32-column fragments
@@ -2942,120 +3346,13 @@ def fa4_disc_exp_convert_store_resident_rep32(
             p_sum = p_sum + _disc_chunk_rowsum(cur)
         cute.copy(tiled_st, pchunk, tSTtS[None, None, pair_ci])
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     return p_sum
 
 
-def fa4_disc_exp_convert_store_resident_rep32_split(
-    frgs: tuple,
-    tiled_st32: object,
-    tST32tS: cute.Tensor,
-    tST32cS: cute.Tensor,
-    tiled_st16: object,
-    tST16tS: cute.Tensor,
-    tST16cS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    ld_chunks: int,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    degree2: bool = False,
-    degree1: bool = False,
-) -> Float32:
-    """``fa4_disc_exp_convert_store_rep32_split`` over the score chunks PASS1
-    left resident in registers (``cute_flash_s_resident``): Rep32 stores of
-    the chunk pairs below the 3/4 split, a Rep16 store of the odd chunk,
-    the staged-P release at 96 columns, the last Rep16 chunk and the final
-    release; no TMEM reload."""
-    p_sum = cutlass.Float32(0.0)
-    split_ld_chunks = ld_chunks * 3 // 4
-    pair_chunks = split_ld_chunks // 2
-    for pair_ci in range(pair_chunks):
-        frg0 = frgs[pair_ci * 2]
-        frg1 = frgs[pair_ci * 2 + 1]
-        _disc_chunk_exp(
-            frg0,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            False,
-            pair_batch,
-            emu_batch,
-            degree2,
-            degree1,
-        )
-        _disc_chunk_exp(
-            frg1,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            pair_ci * 2 + 1 >= ld_chunks - 1,
-            pair_batch,
-            emu_batch,
-            degree2,
-            degree1,
-        )
-        _disc_chunk_pair_convert_store(
-            frg0, frg1, tiled_st32, tST32tS, tST32cS, pair_ci, io_dtype
-        )
-        p_sum = p_sum + _disc_chunk_rowsum(frg0) + _disc_chunk_rowsum(frg1)
-    ld_ci = pair_chunks * 2
-    if cutlass.const_expr(split_ld_chunks % 2 != 0):
-        frg = frgs[ld_ci]
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ld_ci >= ld_chunks - 1,
-            pair_batch,
-            emu_batch,
-            degree2,
-            degree1,
-        )
-        _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ld_ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
-        ld_ci += 1
-    cute.arch.fence_view_async_tmem_store()
-    mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    for ci in range(ld_ci, ld_chunks):
-        frg = frgs[ci]
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ci >= ld_chunks - 1,
-            pair_batch,
-            emu_batch,
-            degree2,
-            degree1,
-        )
-        _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
-    cute.arch.fence_view_async_tmem_store()
-    mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
-
-
-def fa4_disc_exp_convert_store_resident_rep16(
-    frgs: tuple,
+def fa4_disc_resident_chunk16(
+    frg: cute.Tensor,
     tiled_st: object,
     tSTtS: cute.Tensor,
     tSTcS: cute.Tensor,
@@ -3064,421 +3361,119 @@ def fa4_disc_exp_convert_store_resident_rep16(
     e2e_freq: int,
     e2e_res: int,
     e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
+    ci: int,
     p_store_split: int,
     p_store_chunks: int,
+    pfor_ptr_stage: object,
+    pfor2_ptr_stage: object,
     io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    degree2: bool = False,
-    degree1: bool = False,
     pforc_ptr_stage: object = None,
-) -> Float32:
-    """Rep16 PASS2 over the score chunks PASS1 left resident in registers
-    (``cute_flash_s_resident`` with Rep16 P stores): one store chunk per
-    32-column score chunk and the staged-P releases of
-    ``fa4_disc_exp_convert_store_pipe`` (the 3/4 + 1/4 split or the per-chunk
-    arrivals), without the TMEM reload."""
-    p_sum = cutlass.Float32(0.0)
-    for ci in range(p_store_chunks):
-        cur = frgs[ci]
-        _disc_chunk_exp(
-            cur,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ci >= p_store_chunks - 1,
-            pair_batch,
-            emu_batch,
-            degree2,
-            degree1,
-        )
-        _disc_chunk_convert_store(cur, tiled_st, tSTtS, tSTcS, ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(cur)
-        _disc_chunk_release(
-            ci,
-            p_store_split,
-            p_store_chunks,
-            pfor_ptr_stage,
-            pfor2_ptr_stage,
-            pforc_ptr_stage,
-            pfor_peer_cta_rank,
-            pfor_self_cta_rank,
-        )
-    cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
-
-
-def fa4_disc_exp_convert_store_sload16_pair_pipe(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    pipe_depth: int,
-    io_dtype: object = cutlass.Float16,
     pfor_peer_cta_rank: object = None,
     pfor_self_cta_rank: object = None,
     pair_batch: int = 1,
     emu_batch: int = 1,
+    degree2: bool = False,
+    degree1: bool = False,
 ) -> Float32:
-    """PASS2 for Rep16 S-loads paired into the regular Rep16 P-store.
-
-    ``Ld32x32bOp(Repetition(16))`` splits the 128 score columns into eight
-    16-column load chunks, while the fp16 P layout still uses four 32-column
-    store chunks. Pack two loaded score fragments into each P-store fragment so
-    all score columns are consumed without changing the PV-side layout.
-    """
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    st_shape = tSTcS[None, None, 0].shape  # pyrefly: ignore[missing-attribute]
-    ld_chunks = p_store_chunks * 2
-    n_buf = pipe_depth + 1
-    frgs = [cute.make_rmem_tensor(ld_shape, cutlass.Float32) for _ in range(n_buf)]
-
-    def _prefetch(slot: int, idx: int) -> None:
-        cute.copy(tiled_ld, tLDtS[None, idx, None, None], frgs[slot])
-
-    for j in range(min(pipe_depth, ld_chunks)):
-        _prefetch(j % n_buf, j)
-        _disc_pin_frag(frgs[j % n_buf])
-    for pair_ci in range(p_store_chunks):
-        pchunk = cute.make_rmem_tensor(st_shape, cutlass.Float32)
-        half_f32 = cute.size(pchunk) // 2
-        for half in range(2):
-            ld_ci = pair_ci * 2 + half
-            nxt = ld_ci + pipe_depth
-            cur = frgs[ld_ci % n_buf]
-            if nxt < ld_chunks:
-                _prefetch(nxt % n_buf, nxt)
-                _disc_pin_frag(frgs[nxt % n_buf])
-            cute.arch.fence_view_async_tmem_load()
-            _disc_chunk_exp(
-                cur,
-                scale,
-                minus_max_scale,
-                e2e_freq,
-                e2e_res,
-                e2e_offset,
-                ld_ci >= ld_chunks - 1,
-                pair_batch,
-                emu_batch,
-            )
-            pchunk_half = cute.make_tensor(
-                cute.recast_ptr(pchunk.iterator + half * half_f32, dtype=io_dtype),
-                cur.layout,
-            )
-            pchunk_half.store(cur.load().to(io_dtype))  # pyrefly: ignore[missing-attribute]
-            p_sum = p_sum + _disc_chunk_rowsum(cur)
-        cute.copy(tiled_st, pchunk, tSTtS[None, None, pair_ci])
-        if cutlass.const_expr(pfor2_ptr_stage is not None):
-            if pair_ci == p_store_split - 1:
-                cute.arch.fence_view_async_tmem_store()
-                mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
+    """One chunk of the Rep16 resident PASS2 (``cute_flash_s_resident`` with
+    Rep16 P stores): the exp, the convert and in-place store, the row-sum
+    fold and the staged-P release of ``fa4_disc_exp_convert_store_pipe``
+    (the 3/4 + 1/4 split or the per-chunk arrivals), without the TMEM
+    reload; the same per-chunk numerics as the reload form.  The kernel
+    body calls it per resident chunk inside a region of its own: with the
+    row resident nothing ties chunk ``c + 1``'s exps to chunk ``c``'s
+    ``tcgen05.st``, and ptxas sank every store (with the 3/4 release) below
+    the whole row's exps, so the PV MMA started a softmax later than on
+    the reload form; a region boundary per chunk keeps them in order."""
+    _disc_chunk_exp(
+        frg,
+        scale,
+        minus_max_scale,
+        e2e_freq,
+        e2e_res,
+        e2e_offset,
+        ci >= p_store_chunks - 1,
+        pair_batch,
+        emu_batch,
+        degree2,
+        degree1,
+    )
+    _disc_chunk_convert_store(frg, tiled_st, tSTtS, tSTcS, ci, io_dtype)
+    p_sum = _disc_chunk_rowsum(frg)
+    _disc_chunk_release(
+        ci,
+        p_store_split,
+        p_store_chunks,
+        pfor_ptr_stage,
+        pfor2_ptr_stage,
+        pforc_ptr_stage,
+        pfor_peer_cta_rank,
+        pfor_self_cta_rank,
+    )
     return p_sum
 
 
-def fa4_disc_exp_convert_store_rep32_causal(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    m_block: cutlass.Int32,
-    n_block: cutlass.Int32,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-) -> Float32:
-    """Causal Rep32 PASS2 variant."""
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    st_shape = tSTcS[None, None, 0].shape  # pyrefly: ignore[missing-attribute]
-    for ci in range(p_store_chunks):
-        ld_ci0 = ci * 2
-        ld_ci1 = ld_ci0 + 1
-        pchunk = cute.make_rmem_tensor(st_shape, cutlass.Float32)
-        half_f32 = cute.size(pchunk) // 2
-        frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        cute.copy(tiled_ld, tLDtS[None, ld_ci0, None, None], frg)
-        causal_mask_t2r_chunk(
-            frg,
-            cast("cute.Tensor", tLDcS[None, ld_ci0, None, None]),
-            m_block,
-            n_block,
-            ld_ci0,
-        )
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            False,
-            pair_batch,
-            emu_batch,
-        )
-        pchunk0 = cute.make_tensor(
-            cute.recast_ptr(pchunk.iterator, dtype=io_dtype), frg.layout
-        )
-        pchunk0.store(frg.load().to(io_dtype))  # pyrefly: ignore[missing-attribute]
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
-        frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        cute.copy(tiled_ld, tLDtS[None, ld_ci1, None, None], frg)
-        causal_mask_t2r_chunk(
-            frg,
-            cast("cute.Tensor", tLDcS[None, ld_ci1, None, None]),
-            m_block,
-            n_block,
-            ld_ci1,
-        )
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ci >= p_store_chunks - 1,
-            pair_batch,
-            emu_batch,
-        )
-        pchunk1 = cute.make_tensor(
-            cute.recast_ptr(pchunk.iterator + half_f32, dtype=io_dtype), frg.layout
-        )
-        pchunk1.store(frg.load().to(io_dtype))  # pyrefly: ignore[missing-attribute]
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
-        cute.copy(tiled_st, pchunk, tSTtS[None, None, ci])
-        if cutlass.const_expr(pfor2_ptr_stage is not None):
-            if ci == p_store_split - 1:
-                cute.arch.fence_view_async_tmem_store()
-                mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
-
-
-def fa4_disc_exp_convert_store_rep32_pipe_causal(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    pipe_depth: int,
-    m_block: cutlass.Int32,
-    n_block: cutlass.Int32,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-) -> Float32:
-    """Causal variant of ``fa4_disc_exp_convert_store_rep32_pipe``."""
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    st_shape = tSTcS[None, None, 0].shape  # pyrefly: ignore[missing-attribute]
-    ld_chunks = p_store_chunks * 2
-    n_buf = pipe_depth + 1
-    frgs = [cute.make_rmem_tensor(ld_shape, cutlass.Float32) for _ in range(n_buf)]
-
-    def _prefetch(slot: int, idx: int) -> None:
-        cute.copy(tiled_ld, tLDtS[None, idx, None, None], frgs[slot])
-
-    for j in range(min(pipe_depth, ld_chunks)):
-        _prefetch(j % n_buf, j)
-        _disc_pin_frag(frgs[j % n_buf])
-    for pair_ci in range(p_store_chunks):
-        pchunk = cute.make_rmem_tensor(st_shape, cutlass.Float32)
-        half_f32 = cute.size(pchunk) // 2
-        for half in range(2):
-            ld_ci = pair_ci * 2 + half
-            nxt = ld_ci + pipe_depth
-            cur = frgs[ld_ci % n_buf]
-            if nxt < ld_chunks:
-                _prefetch(nxt % n_buf, nxt)
-                _disc_pin_frag(frgs[nxt % n_buf])
-            cute.arch.fence_view_async_tmem_load()
-            causal_mask_t2r_chunk(
-                cur,
-                cast("cute.Tensor", tLDcS[None, ld_ci, None, None]),
-                m_block,
-                n_block,
-                ld_ci,
-            )
-            _disc_chunk_exp(
-                cur,
-                scale,
-                minus_max_scale,
-                e2e_freq,
-                e2e_res,
-                e2e_offset,
-                ld_ci >= ld_chunks - 1,
-                pair_batch,
-                emu_batch,
-            )
-            pchunk_half = cute.make_tensor(
-                cute.recast_ptr(pchunk.iterator + half * half_f32, dtype=io_dtype),
-                cur.layout,
-            )
-            pchunk_half.store(cur.load().to(io_dtype))  # pyrefly: ignore[missing-attribute]
-            p_sum = p_sum + _disc_chunk_rowsum(cur)
-        cute.copy(tiled_st, pchunk, tSTtS[None, None, pair_ci])
-        if cutlass.const_expr(pfor2_ptr_stage is not None):
-            if pair_ci == p_store_split - 1:
-                cute.arch.fence_view_async_tmem_store()
-                mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
-
-
-def fa4_disc_exp_convert_store_sload16_pair_pipe_causal(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    pipe_depth: int,
-    m_block: cutlass.Int32,
-    n_block: cutlass.Int32,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-) -> Float32:
-    """Causal variant of ``fa4_disc_exp_convert_store_sload16_pair_pipe``."""
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    st_shape = tSTcS[None, None, 0].shape  # pyrefly: ignore[missing-attribute]
-    ld_chunks = p_store_chunks * 2
-    n_buf = pipe_depth + 1
-    frgs = [cute.make_rmem_tensor(ld_shape, cutlass.Float32) for _ in range(n_buf)]
-
-    def _prefetch(slot: int, idx: int) -> None:
-        cute.copy(tiled_ld, tLDtS[None, idx, None, None], frgs[slot])
-
-    for j in range(min(pipe_depth, ld_chunks)):
-        _prefetch(j % n_buf, j)
-        _disc_pin_frag(frgs[j % n_buf])
-    for pair_ci in range(p_store_chunks):
-        pchunk = cute.make_rmem_tensor(st_shape, cutlass.Float32)
-        half_f32 = cute.size(pchunk) // 2
-        for half in range(2):
-            ld_ci = pair_ci * 2 + half
-            nxt = ld_ci + pipe_depth
-            cur = frgs[ld_ci % n_buf]
-            if nxt < ld_chunks:
-                _prefetch(nxt % n_buf, nxt)
-                _disc_pin_frag(frgs[nxt % n_buf])
-            cute.arch.fence_view_async_tmem_load()
-            causal_mask_t2r_chunk(
-                cur,
-                cast("cute.Tensor", tLDcS[None, ld_ci, None, None]),
-                m_block,
-                n_block,
-                ld_ci,
-            )
-            _disc_chunk_exp(
-                cur,
-                scale,
-                minus_max_scale,
-                e2e_freq,
-                e2e_res,
-                e2e_offset,
-                ld_ci >= ld_chunks - 1,
-                pair_batch,
-                emu_batch,
-            )
-            pchunk_half = cute.make_tensor(
-                cute.recast_ptr(pchunk.iterator + half * half_f32, dtype=io_dtype),
-                cur.layout,
-            )
-            pchunk_half.store(cur.load().to(io_dtype))  # pyrefly: ignore[missing-attribute]
-            p_sum = p_sum + _disc_chunk_rowsum(cur)
-        cute.copy(tiled_st, pchunk, tSTtS[None, None, pair_ci])
-        if cutlass.const_expr(pfor2_ptr_stage is not None):
-            if pair_ci == p_store_split - 1:
-                cute.arch.fence_view_async_tmem_store()
-                mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
-
-
-def fa4_disc_exp_convert_store_rep32_split_causal(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
+def fa4_disc_resident_pair32(
+    p_sum: Float32,
+    frg0: cute.Tensor,
+    frg1: cute.Tensor,
     tiled_st32: object,
     tST32tS: cute.Tensor,
     tST32cS: cute.Tensor,
+    scale: Float32,
+    minus_max_scale: Float32,
+    e2e_freq: int,
+    e2e_res: int,
+    e2e_offset: int,
+    pair_ci: int,
+    ld_chunks: int,
+    io_dtype: object = cutlass.Float16,
+    pair_batch: int = 1,
+    emu_batch: int = 1,
+    degree2: bool = False,
+    degree1: bool = False,
+) -> Float32:
+    """One chunk pair of the mixed Rep32/Rep16 resident PASS2
+    (``cute_flash_s_resident`` with Rep32 P stores and the split P arrival):
+    the two chunks' exps and one Rep32 store, and the row sum carried in:
+    ``(p_sum + chunk 0) + chunk 1``, the reload form's fold order (bitwise
+    with it past one pair, kv tiles of 192 columns and more); the kernel
+    body calls it per pair inside a region of its own (see
+    ``fa4_disc_resident_chunk16``)."""
+    _disc_chunk_exp(
+        frg0,
+        scale,
+        minus_max_scale,
+        e2e_freq,
+        e2e_res,
+        e2e_offset,
+        False,
+        pair_batch,
+        emu_batch,
+        degree2,
+        degree1,
+    )
+    _disc_chunk_exp(
+        frg1,
+        scale,
+        minus_max_scale,
+        e2e_freq,
+        e2e_res,
+        e2e_offset,
+        pair_ci * 2 + 1 >= ld_chunks - 1,
+        pair_batch,
+        emu_batch,
+        degree2,
+        degree1,
+    )
+    _disc_chunk_pair_convert_store(
+        frg0, frg1, tiled_st32, tST32tS, tST32cS, pair_ci, io_dtype
+    )
+    return p_sum + _disc_chunk_rowsum(frg0) + _disc_chunk_rowsum(frg1)
+
+
+def fa4_disc_resident_chunk16_store(
+    frg: cute.Tensor,
     tiled_st16: object,
     tST16tS: cute.Tensor,
     tST16cS: cute.Tensor,
@@ -3487,122 +3482,60 @@ def fa4_disc_exp_convert_store_rep32_split_causal(
     e2e_freq: int,
     e2e_res: int,
     e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
+    ci: int,
     ld_chunks: int,
-    m_block: cutlass.Int32,
-    n_block: cutlass.Int32,
     io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
     pair_batch: int = 1,
     emu_batch: int = 1,
+    degree2: bool = False,
+    degree1: bool = False,
 ) -> Float32:
-    """Causal Rep32 staged-P variant."""
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    split_ld_chunks = ld_chunks * 3 // 4
-    pair_chunks = split_ld_chunks // 2
-    for pair_ci in range(pair_chunks):
-        ld_ci0 = pair_ci * 2
-        ld_ci1 = ld_ci0 + 1
-        frg0 = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        frg1 = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        cute.copy(tiled_ld, tLDtS[None, ld_ci0, None, None], frg0)
-        cute.copy(tiled_ld, tLDtS[None, ld_ci1, None, None], frg1)
-        causal_mask_t2r_chunk(
-            frg0,
-            cast("cute.Tensor", tLDcS[None, ld_ci0, None, None]),
-            m_block,
-            n_block,
-            ld_ci0,
-        )
-        causal_mask_t2r_chunk(
-            frg1,
-            cast("cute.Tensor", tLDcS[None, ld_ci1, None, None]),
-            m_block,
-            n_block,
-            ld_ci1,
-        )
-        _disc_chunk_exp(
-            frg0,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            False,
-            pair_batch,
-            emu_batch,
-        )
-        _disc_chunk_exp(
-            frg1,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ld_ci1 >= ld_chunks - 1,
-            pair_batch,
-            emu_batch,
-        )
-        _disc_chunk_pair_convert_store(
-            frg0, frg1, tiled_st32, tST32tS, tST32cS, pair_ci, io_dtype
-        )
-        p_sum = p_sum + _disc_chunk_rowsum(frg0) + _disc_chunk_rowsum(frg1)
-    ld_ci = pair_chunks * 2
-    if cutlass.const_expr(split_ld_chunks % 2 != 0):
-        frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        cute.copy(tiled_ld, tLDtS[None, ld_ci, None, None], frg)
-        causal_mask_t2r_chunk(
-            frg,
-            cast("cute.Tensor", tLDcS[None, ld_ci, None, None]),
-            m_block,
-            n_block,
-            ld_ci,
-        )
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ld_ci >= ld_chunks - 1,
-            pair_batch,
-            emu_batch,
-        )
-        _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ld_ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
-        ld_ci += 1
+    """One Rep16-stored chunk of the mixed resident PASS2 (the odd chunk at
+    the 3/4 split and the chunks past it): the exp, the convert and store
+    and the row-sum fold; the releases are the caller's
+    (``fa4_disc_resident_release``)."""
+    _disc_chunk_exp(
+        frg,
+        scale,
+        minus_max_scale,
+        e2e_freq,
+        e2e_res,
+        e2e_offset,
+        ci >= ld_chunks - 1,
+        pair_batch,
+        emu_batch,
+        degree2,
+        degree1,
+    )
+    _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ci, io_dtype)
+    return _disc_chunk_rowsum(frg)
+
+
+def fa4_disc_resident_release(
+    pfor_ptr_stage: object,
+    pfor_peer_cta_rank: object = None,
+    pfor_self_cta_rank: object = None,
+) -> None:
+    """A staged-P release of the mixed resident PASS2 (the fence and one
+    arrival): at the 3/4 split on ``pfor``, after the last chunk on ``pfor2``."""
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    for ci in range(ld_ci, ld_chunks):
-        frg = cute.make_rmem_tensor(ld_shape, cutlass.Float32)
-        cute.copy(tiled_ld, tLDtS[None, ci, None, None], frg)
-        causal_mask_t2r_chunk(
-            frg,
-            cast("cute.Tensor", tLDcS[None, ci, None, None]),
-            m_block,
-            n_block,
-            ci,
-        )
-        _disc_chunk_exp(
-            frg,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            ci >= ld_chunks - 1,
-            pair_batch,
-            emu_batch,
-        )
-        _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(frg)
+
+
+def fa4_disc_resident_finish16(
+    pfor_ptr_stage: object,
+    pfor2_ptr_stage: object,
+    pfor_peer_cta_rank: object = None,
+    pfor_self_cta_rank: object = None,
+) -> None:
+    """The last chunk's staged-P release of ``fa4_disc_resident_chunk16``."""
     cute.arch.fence_view_async_tmem_store()
-    mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
+    tcgen05_fence_before_thread_sync()
+    if cutlass.const_expr(pfor2_ptr_stage is None):
+        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
+    else:
+        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
 
 
 def fa4_disc_zero_store(
@@ -3626,8 +3559,10 @@ def fa4_disc_zero_store(
         if cutlass.const_expr(pfor2_ptr_stage is not None):
             if ci == p_store_split - 1:
                 cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence_before_thread_sync()
                 mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     if cutlass.const_expr(pfor2_ptr_stage is None):
         mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     else:
@@ -3814,6 +3749,31 @@ def gated_round_vec(x: cute.TensorSSA, dtype: type[Numeric]) -> cute.TensorSSA:
     for k in range(n):
         dst[k] = _cvt_rn_bf16_hi(src[k])
     return dst.load()
+
+
+def gated_mul_ftz_vec(a: cute.TensorSSA, b: cute.TensorSSA) -> cute.TensorSSA:
+    """``a * b`` per element with the flush-to-zero multiply.
+
+    ``mul.rn.ftz`` reads a subnormal operand as zero and flushes a subnormal
+    product; the TensorSSA ``*`` keeps both.  With ``b`` the
+    ``rcp.approx.ftz`` of a divisor this is the pointwise lowering's
+    ``fast_math`` division, ``div.approx.ftz.f32``, bit for bit: ptxas lowers
+    that division to the same ``MUFU.RCP`` and ``FMUL.FTZ``, and the DSL's
+    ``div(approx=True)`` takes scalars only.  The gate vectors have an even
+    width, and their pairs multiply as ``mul.rn.ftz.f32x2`` (every gated body
+    targets sm_100): as many ``FMUL2`` as the TensorSSA product.
+    """
+    n = cute.size(a.shape)
+    lhs = cute.make_rmem_tensor((n,), cutlass.Float32)
+    rhs = cute.make_rmem_tensor((n,), cutlass.Float32)
+    out = cute.make_rmem_tensor((n,), cutlass.Float32)
+    lhs.store(a)
+    rhs.store(b)
+    for k in range(0, n, 2):
+        out[k], out[k + 1] = cute.arch.mul_packed_f32x2(
+            (lhs[k], lhs[k + 1]), (rhs[k], rhs[k + 1]), ftz=True
+        )
+    return out.load()
 
 
 def tcgen05_fence_before_thread_sync() -> None:
@@ -4060,40 +4020,26 @@ def fa4_correction_epilogue_to_smem_scoped(
     corr_tile_size: int,
     o_dtype: object,
     relu_output: bool = False,
+    use_2cta_instrs: bool = False,
     *,
     loc: object = None,
     ip: object = None,
 ) -> None:
-    """FA4 correction epilogue with copy-view lifetimes scoped to the copy body."""
-    o_layout = cutlass.utils.layout.LayoutEnum.ROW_MAJOR
-    epi_subtile = (128, corr_tile_size)
-    tmem_atom = sm100_utils_flash.get_tmem_load_op(
-        (128, head_dim),
-        o_layout,
-        o_dtype,
-        cutlass.Float32,
-        epi_subtile,
-        use_2cta_instrs=False,
+    """FA4 correction epilogue with copy-view lifetimes scoped to the copy body
+    (``use_2cta_instrs``: the pair's 256-row accumulator, staged in CTA-local
+    shared memory)."""
+    tiled_t2r, tiled_r2s, tOtO_t2r, tOsO_r2s, tOcO_t2r = (
+        fa4_correction_epilogue_partitions(
+            flash_pvt,
+            tOtO,
+            sO,
+            tidx,
+            head_dim,
+            corr_tile_size,
+            o_dtype,
+            use_2cta_instrs=use_2cta_instrs,
+        )
     )
-    cO = cute.make_identity_tensor((128, head_dim))
-    flash_pvt_copy = cast("Any", flash_pvt)
-    tOcO = flash_pvt_copy.partition_C(cO)
-    tOtO_i = cute.logical_divide(tOtO, cute.make_layout((128, corr_tile_size)))
-    tOcO_i = cute.logical_divide(tOcO, cute.make_layout((128, corr_tile_size)))
-    # sO is per CTA, so both CTAs use the rank-zero SMEM mapping.
-    tOsO = flash_pvt_copy.get_slice(0).partition_C(sO)
-    tOsO_i = cute.logical_divide(tOsO, cute.make_layout((128, corr_tile_size)))
-
-    tiled_t2r = tcgen05.make_tmem_copy(tmem_atom, tOtO_i[(None, None), 0])
-    smem_atom = sm100_utils_flash.get_smem_store_op(
-        o_layout, o_dtype, cutlass.Float32, tiled_t2r
-    )
-    tiled_r2s = cute.make_tiled_copy_D(smem_atom, tiled_t2r)
-    thr_t2r = tiled_t2r.get_slice(tidx)
-    tOcO_t2r = thr_t2r.partition_D(tOcO_i[(None, None), None])
-    tOtO_t2r = thr_t2r.partition_S(tOtO_i[(None, None), None])
-    tOsO_r2s = partition_D_position_independent(thr_t2r, tOsO_i[(None, None), None])
-
     for i in range(head_dim // corr_tile_size):
         reg_src = cast("cute.Tensor", tOcO_t2r[None, 0, 0, i])
         reg = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
@@ -4239,17 +4185,28 @@ def fa4_split_partial_store(
             .get_slice(tidx)
             .partition_S(tOtO1_i[(None, None), None])
         )
-    for i in range(head_dim // corr_tile_size):
-        reg_src = cast("cute.Tensor", tOcO_t2r[None, 0, 0, i])
-        reg0 = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
-        cute.copy(tiled_t2r, tOtO0_t2r[None, 0, 0, i], reg0)
-        if tOtO1_t2r is not None:
-            reg1 = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
-            cute.copy(tiled_t2r, tOtO1_t2r[None, 0, 0, i], reg1)
-            reg0.store(reg0.load() * w0 + reg1.load() * w1)
-        elif w0 is not None:
-            reg0.store(reg0.load() * w0)
-        cute.autovec_copy(reg0, tOgP_t2r[None, 0, 0, i])
+    # The TMEM loads of a batch of chunks go out before the batch's global
+    # stores (the stores would otherwise serialize the next chunk's load
+    # behind them); at most 64 fp32 registers of fragments per batch.
+    chunks = head_dim // corr_tile_size
+    batch = max(1, min(chunks, 64 // (corr_tile_size * (2 if tOtO1_t2r else 1))))
+    for first in range(0, chunks, batch):
+        loaded = []
+        for i in range(first, min(chunks, first + batch)):
+            reg_src = cast("cute.Tensor", tOcO_t2r[None, 0, 0, i])
+            reg0 = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
+            cute.copy(tiled_t2r, tOtO0_t2r[None, 0, 0, i], reg0)
+            reg1 = None
+            if tOtO1_t2r is not None:
+                reg1 = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
+                cute.copy(tiled_t2r, tOtO1_t2r[None, 0, 0, i], reg1)
+            loaded.append((i, reg0, reg1))
+        for i, reg0, reg1 in loaded:
+            if reg1 is not None:
+                reg0.store(reg0.load() * w0 + reg1.load() * w1)
+            elif w0 is not None:
+                reg0.store(reg0.load() * w0)
+            cute.autovec_copy(reg0, tOgP_t2r[None, 0, 0, i])
 
 
 @dsl_user_op
@@ -4276,72 +4233,191 @@ def fa4_split_merge_store(
         flash_pvt, tOtO, (gO, *partials), tidx, head_dim, corr_tile_size, o_dtype
     )
     tOgO_t2r, *tOgP_t2r = gmem
-    for i in range(head_dim // corr_tile_size):
-        reg_src = cast("cute.Tensor", tOcO_t2r[None, 0, 0, i])
-        acc = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
-        cute.autovec_copy(tOgP_t2r[0][None, 0, 0, i], acc)
-        acc.store(acc.load() * weights[0])
-        for j in range(1, len(partials)):
-            part = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
-            cute.autovec_copy(tOgP_t2r[j][None, 0, 0, i], part)
-            acc.store(acc.load() + part.load() * weights[j])
-        out = cute.make_rmem_tensor(reg_src.shape, o_dtype)
-        out.store(acc.load().to(o_dtype))
-        cute.autovec_copy(out, tOgO_t2r[None, 0, 0, i])
+    # Every partial's loads of a batch of chunks go out before the batch's
+    # arithmetic and output stores: the loads of one chunk are independent,
+    # and a store to the output (whose aliasing with the workspace the
+    # compiler cannot rule out) would otherwise hold the next chunk's loads
+    # back, one L2 round trip per chunk. At most 64 fp32 registers of
+    # fragments per batch; the per-element sum order is the split order.
+    chunks = head_dim // corr_tile_size
+    batch = max(1, min(chunks, 64 // (corr_tile_size * len(partials))))
+    for first in range(0, chunks, batch):
+        loaded = []
+        for i in range(first, min(chunks, first + batch)):
+            reg_src = cast("cute.Tensor", tOcO_t2r[None, 0, 0, i])
+            parts = []
+            for j in range(len(partials)):
+                part = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
+                cute.autovec_copy(tOgP_t2r[j][None, 0, 0, i], part)
+                parts.append(part)
+            loaded.append((i, reg_src, parts))
+        for i, reg_src, parts in loaded:
+            acc = parts[0]
+            acc.store(acc.load() * weights[0])
+            for j in range(1, len(partials)):
+                acc.store(acc.load() + parts[j].load() * weights[j])
+            out = cute.make_rmem_tensor(reg_src.shape, o_dtype)
+            out.store(acc.load().to(o_dtype))
+            cute.autovec_copy(out, tOgO_t2r[None, 0, 0, i])
 
 
 @dsl_user_op
-def fa4_correction_epilogue_to_smem_scoped_2cta(
-    flash_pvt: object,
-    tOtO: cute.Tensor,
-    sO: cute.Tensor,
-    tidx: object,
-    inv_sum: object,
+def fa4_split_merge_rows(
+    ws: cute.Tensor,
+    stages: Sequence[
+        tuple[
+            cutlass.Int32,
+            cutlass.Int32,
+            cute.Tensor,
+            cutlass.Int32,
+            cutlass.Int32 | None,
+        ]
+    ],
+    o_row_stride: int,
+    lse: cute.Tensor | None,
+    lse_bh: cutlass.Int32,
+    tidx: cutlass.Int32,
+    split_id: cutlass.Int32,
+    splits: int,
     head_dim: int,
     corr_tile_size: int,
     o_dtype: object,
-    relu_output: bool = False,
+    scale_log2: cutlass.Float32,
+    lse_scale: float,
+    tile_elems: int,
     *,
+    row_max_out: cute.Tensor | None = None,
+    row_max_scale: float = 1.0,
     loc: object = None,
     ip: object = None,
 ) -> None:
-    """Two-CTA correction epilogue with a CTA-local shared-memory destination."""
-    o_layout = cutlass.utils.layout.LayoutEnum.ROW_MAJOR
-    epi_subtile = (128, corr_tile_size)
-    tmem_atom = sm100_utils_flash.get_tmem_load_op(
-        (256, head_dim),
-        o_layout,
-        o_dtype,
-        cutlass.Float32,
-        epi_subtile,
-        use_2cta_instrs=True,
-    )
-    cO = cute.make_identity_tensor((256, head_dim))
-    flash_pvt_copy = cast("Any", flash_pvt)
-    tOcO = flash_pvt_copy.partition_C(cO)
-    tOtO_i = cute.logical_divide(tOtO, cute.make_layout((128, corr_tile_size)))
-    tOcO_i = cute.logical_divide(tOcO, cute.make_layout((128, corr_tile_size)))
-    tOsO = flash_pvt_copy.get_slice(0).partition_C(sO)
-    tOsO_i = cute.logical_divide(tOsO, cute.make_layout((128, corr_tile_size)))
+    """The tail split's shared merge (``cute_flash_flex_tail_split``): every
+    split CTA of a work item merges its own ``32 / splits`` rows of each
+    32-row warp group once all ``splits`` partials of the item's stages are
+    in the workspace.  Lane ``l`` of warp ``w`` owns row ``w * 32 + split_id
+    * (32 / splits) + l % (32 / splits)`` and the chunks ``(l // (32 /
+    splits)) * chunks_per_lane ...`` of ``head_dim / corr_tile_size``.
+    ``stages`` lists per output stage the first split's chunk-major partial
+    tile offset (``2 * tile_elems`` per split), the first split's row-0
+    statistics offset (``512`` per split), the (128, head_dim) output tile,
+    the tile's first LSE row and the live row count (None: all rows).  The
+    loads of every stage go out first (one round trip), then per stage the
+    merged normalizer and the split weights exactly as the last-arriver merge
+    forms them, the sum in split order, the cast rows (``o_row_stride``
+    elements per row of the tile) and, from the chunk-0 lane, the row's LSE;
+    rows at or past the stage's live count store nothing (their loads read
+    the workspace's stale rows, harmlessly).  ``row_max_out`` (the flex
+    row-max store, LSE geometry) takes the merged statistics' row max
+    beside the LSE, in log2 units times ``row_max_scale``."""
+    assert row_max_out is None or lse is not None
+    rows_per_cta = 32 // splits
+    chunks = head_dim // corr_tile_size
+    chunks_per_lane = chunks // splits
+    assert rows_per_cta * splits == 32 and chunks_per_lane * splits == chunks
+    lane = tidx % 32
+    row_local = lane % rows_per_cta
+    chunk_group = lane // rows_per_cta
+    row = (tidx // 32) * 32 + split_id * rows_per_cta + row_local
+    chunk_layout = cute.make_layout((corr_tile_size,), stride=(1,))
+    loaded = []
+    for partial_offset, _stats_offset, _gO, _lse_row_base, _live_rows in stages:
+        per_chunk = []
+        for i in range(chunks_per_lane):
+            chunk = chunk_group * chunks_per_lane + i
+            parts = []
+            for j in range(splits):
+                offset = (
+                    partial_offset
+                    + j * 2 * tile_elems
+                    + (chunk * 128 + row) * corr_tile_size
+                )
+                src = cute.make_tensor(
+                    ws.iterator + cute.assume(offset, divby=corr_tile_size),
+                    chunk_layout,
+                )
+                part = cute.make_rmem_tensor((corr_tile_size,), cutlass.Float32)
+                cute.autovec_copy(src, part)
+                parts.append(part)
+            per_chunk.append((chunk, parts))
+        loaded.append(per_chunk)
+    stats = []
+    for _partial_offset, stats_offset, _gO, _lse_row_base, _live_rows in stages:
+        per_split = []
+        for j in range(splits):
+            base = stats_offset + j * 512 + row * 2
+            per_split.append((cutlass.Float32(ws[base]), cutlass.Float32(ws[base + 1])))
+        stats.append(per_split)
+    for index, (
+        _partial_offset,
+        _stats_offset,
+        gO,
+        lse_row_base,
+        live_rows,
+    ) in enumerate(stages):
+        per_split = stats[index]
+        per_chunk = loaded[index]
 
-    tiled_t2r = tcgen05.make_tmem_copy(tmem_atom, tOtO_i[(None, None), 0])
-    smem_atom = sm100_utils_flash.get_smem_store_op(
-        o_layout, o_dtype, cutlass.Float32, tiled_t2r
-    )
-    tiled_r2s = cute.make_tiled_copy_D(smem_atom, tiled_t2r)
-    thr_t2r = tiled_t2r.get_slice(tidx)
-    tOcO_t2r = thr_t2r.partition_D(tOcO_i[(None, None), None])
-    tOtO_t2r = thr_t2r.partition_S(tOtO_i[(None, None), None])
-    tOsO_r2s = partition_D_position_independent(thr_t2r, tOsO_i[(None, None), None])
+        def _merge(
+            per_split: list[tuple[cutlass.Float32, cutlass.Float32]] = per_split,
+            per_chunk: list[tuple[int, list[cute.Tensor]]] = per_chunk,
+            gO: cute.Tensor = gO,
+            lse_row_base: cutlass.Int32 = lse_row_base,
+        ) -> None:
+            row_max = per_split[0][0]
+            for j in range(1, splits):
+                row_max = cutlass.max(row_max, per_split[j][0])
+            safe_max = cutlass.Float32(
+                cutlass.select_(
+                    row_max == -cutlass.Float32.inf, cutlass.Float32(0.0), row_max
+                )
+            )
+            scales = [
+                cute.math.exp2(scale_log2 * (per_split[j][0] - safe_max), fastmath=True)
+                for j in range(splits)
+            ]
+            total = per_split[0][1] * scales[0]
+            for j in range(1, splits):
+                total = total + per_split[j][1] * scales[j]
+            inv_total = rcp_approx_ftz_or_zero(total)
+            weights = [scales[j] * inv_total for j in range(splits)]
+            for chunk, parts in per_chunk:
+                acc = parts[0]
+                acc.store(acc.load() * weights[0])
+                for j in range(1, splits):
+                    acc.store(acc.load() + parts[j].load() * weights[j])
+                out = cute.make_rmem_tensor((corr_tile_size,), o_dtype)
+                out.store(acc.load().to(o_dtype))
+                dst = cute.make_tensor(
+                    gO.iterator
+                    + cute.assume(row * o_row_stride + chunk * corr_tile_size, divby=8),
+                    chunk_layout,
+                )
+                cute.autovec_copy(out, dst)
+            if lse is not None:
+                value = row_max * scale_log2 + cute.math.log2(total)
+                if not math.isclose(lse_scale, 1.0, rel_tol=1e-6, abs_tol=1e-7):
+                    value = value * cutlass.Float32(lse_scale)
+                max_value = None
+                if row_max_out is not None:
+                    max_value = row_max * scale_log2
+                    if not math.isclose(row_max_scale, 1.0, rel_tol=1e-6, abs_tol=1e-7):
+                        max_value = max_value * cutlass.Float32(row_max_scale)
 
-    for i in range(head_dim // corr_tile_size):
-        reg_src = cast("cute.Tensor", tOcO_t2r[None, 0, 0, i])
-        reg = cute.make_rmem_tensor(reg_src.shape, cutlass.Float32)
-        cute.copy(tiled_t2r, tOtO_t2r[None, 0, 0, i], reg)
-        reg.store(reg.load() * inv_sum)
-        if cutlass.const_expr(relu_output):
-            relu_fragment_inplace(reg)
-        cvt_copy(tiled_r2s, reg, tOsO_r2s[None, 0, 0, i])
+                def _store_lse() -> None:
+                    lse[lse_row_base + row, lse_bh] = value
+                    if row_max_out is not None:
+                        row_max_out[lse_row_base + row, lse_bh] = max_value
+
+                cutlass.cutlass_dsl.if_generate(
+                    chunk_group == 0, _store_lse, lambda: None, [], []
+                )
+
+        if live_rows is None:
+            _merge()
+        else:
+            cutlass.cutlass_dsl.if_generate(
+                row < live_rows, _merge, lambda: None, [], []
+            )
 
 
 def fa4_correction_epilogue_partitions(
@@ -4354,12 +4430,12 @@ def fa4_correction_epilogue_partitions(
     o_dtype: object,
     use_2cta_instrs: bool = False,
 ) -> tuple[object, object, cute.Tensor, cute.Tensor, cute.Tensor]:
-    """Copy views of the chunked FA4 correction epilogue for inline programs.
+    """Copy views of the chunked FA4 correction epilogue.
 
-    Mirrors ``fa4_correction_epilogue_to_smem_scoped[_2cta]`` but returns the
-    tiled copies and per-thread partitions instead of running the identity
-    epilogue, so a fused row epilogue can walk the chunks itself.  Returns
-    ``(tiled_t2r, tiled_r2s, tOtO_t2r, tOsO_r2s, tOcO_t2r)``.
+    The tiled copies and per-thread partitions
+    ``fa4_correction_epilogue_to_smem_scoped`` walks, for the identity
+    epilogue and for a fused row epilogue that walks the chunks itself.
+    Returns ``(tiled_t2r, tiled_r2s, tOtO_t2r, tOsO_r2s, tOcO_t2r)``.
     """
     o_layout = cutlass.utils.layout.LayoutEnum.ROW_MAJOR
     epi_subtile = (128, corr_tile_size)
@@ -4426,6 +4502,7 @@ def fa4_correction_epilogue_handoff_to_smem_scoped(
     o_dtype: object,
     wait_hint: int = 10_000_000,
     relu_output: bool = False,
+    use_2cta_instrs: bool = False,
 ) -> None:
     """Wait for O/epilogue handoff, scope copy views, then publish staged O."""
     mbar_spin_wait(o_full_ptr_stage, o_full_phase, wait_hint)
@@ -4440,41 +4517,7 @@ def fa4_correction_epilogue_handoff_to_smem_scoped(
         corr_tile_size,
         o_dtype,
         relu_output=relu_output,
-    )
-    cute.arch.fence_view_async_shared()
-    cute.arch.mbarrier_arrive(corr_epi_full_ptr_stage)
-
-
-def fa4_correction_epilogue_handoff_to_smem_scoped_2cta(
-    o_full_ptr_stage: object,
-    o_full_phase: object,
-    corr_epi_empty_ptr_stage: object,
-    corr_epi_empty_phase: object,
-    corr_epi_full_ptr_stage: object,
-    flash_pvt: object,
-    tOtO: cute.Tensor,
-    sO: cute.Tensor,
-    tidx: object,
-    inv_sum: object,
-    head_dim: int,
-    corr_tile_size: int,
-    o_dtype: object,
-    wait_hint: int = 10_000_000,
-    relu_output: bool = False,
-) -> None:
-    """Wait for handoff and stage a two-CTA output in CTA-local shared memory."""
-    mbar_spin_wait(o_full_ptr_stage, o_full_phase, wait_hint)
-    mbar_spin_wait(corr_epi_empty_ptr_stage, corr_epi_empty_phase, wait_hint)
-    fa4_correction_epilogue_to_smem_scoped_2cta(
-        flash_pvt,
-        tOtO,
-        sO,
-        tidx,
-        inv_sum,
-        head_dim,
-        corr_tile_size,
-        o_dtype,
-        relu_output=relu_output,
+        use_2cta_instrs=use_2cta_instrs,
     )
     cute.arch.fence_view_async_shared()
     cute.arch.mbarrier_arrive(corr_epi_full_ptr_stage)
@@ -4542,14 +4585,17 @@ def resident_softmax_value_graph(
         cute.copy(tiled_st, tSTrS[None, None, ci], tSTtS[None, None, ci])
         if ci == p_store_split - 1:
             cute.arch.fence_view_async_tmem_store()
+            tcgen05_fence_before_thread_sync()
             mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     mbar_spin_wait(stats_empty_ptr_stage, stats_empty_phase, wait_hint)
     return fadd_reduce_packed(tLDrS, row_sum_init)
 
 
-def _fa4_sp_exp_convert_store_impl(
+@dsl_user_op
+def fa4_sp_exp_convert_store(
     tLDrS: cute.Tensor,
     tiled_st: object,
     tSTtS: cute.Tensor,
@@ -4566,17 +4612,20 @@ def _fa4_sp_exp_convert_store_impl(
     io_dtype: object = cutlass.Float16,
     pfor_peer_cta_rank: object = None,
     pfor_self_cta_rank: object = None,
-    whole_row_sum: bool = False,
     early_split_publish: bool = False,
     pair_batch: int = 1,
     emu_batch: int = 1,
     degree2: bool = False,
     degree1: bool = False,
     f16x2_xu: bool = False,
+    whole_row_sum: bool = False,
     *,
     loc: object = None,
     ip: object = None,
 ) -> Float32:
+    """Whole-row PASS2 with fused exp2, row-sum, convert, and P-store
+    (``whole_row_sum``: one packed row-sum over the full row instead of the
+    per-fragment folds)."""
     tSTrS = cute.make_rmem_tensor(tSTcS.shape, cutlass.Float32)
     tSTrS_e = cute.make_tensor(
         cute.recast_ptr(tSTrS.iterator, dtype=io_dtype), tLDrS.layout
@@ -4605,6 +4654,7 @@ def _fa4_sp_exp_convert_store_impl(
         for ci in range(p_store_split):
             cute.copy(tiled_st, tSTrS[None, None, ci], tSTtS[None, None, ci])
         cute.arch.fence_view_async_tmem_store()
+        tcgen05_fence_before_thread_sync()
         mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
         for ci in range(p_store_split, frag_count):
             frg = cast("cute.Tensor", src[None, ci])
@@ -4626,6 +4676,7 @@ def _fa4_sp_exp_convert_store_impl(
         for ci in range(p_store_split, p_store_chunks):
             cute.copy(tiled_st, tSTrS[None, None, ci], tSTtS[None, None, ci])
         cute.arch.fence_view_async_tmem_store()
+        tcgen05_fence_before_thread_sync()
         mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     else:
         for ci in range(frag_count):
@@ -4650,10 +4701,12 @@ def _fa4_sp_exp_convert_store_impl(
             if cutlass.const_expr(pfor2_ptr_stage is not None):
                 if ci == p_store_split - 1:
                     cute.arch.fence_view_async_tmem_store()
+                    tcgen05_fence_before_thread_sync()
                     mbarrier_arrive(
                         pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank
                     )
         cute.arch.fence_view_async_tmem_store()
+        tcgen05_fence_before_thread_sync()
         if cutlass.const_expr(pfor2_ptr_stage is None):
             mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
         else:
@@ -4666,119 +4719,7 @@ def _fa4_sp_exp_convert_store_impl(
     return p_sum
 
 
-@dsl_user_op
-def fa4_sp_exp_convert_store(
-    tLDrS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    early_split_publish: bool = False,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    degree2: bool = False,
-    degree1: bool = False,
-    f16x2_xu: bool = False,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> Float32:
-    """Whole-row PASS2 with fused exp2, row-sum, convert, and P-store."""
-    return _fa4_sp_exp_convert_store_impl(
-        tLDrS,
-        tiled_st,
-        tSTtS,
-        tSTcS,
-        scale,
-        minus_max_scale,
-        e2e_freq,
-        e2e_res,
-        e2e_offset,
-        pfor_ptr_stage,
-        pfor2_ptr_stage,
-        p_store_split,
-        p_store_chunks,
-        io_dtype,
-        pfor_peer_cta_rank,
-        pfor_self_cta_rank,
-        False,
-        early_split_publish,
-        pair_batch,
-        emu_batch,
-        degree2,
-        degree1,
-        f16x2_xu,
-    )
-
-
-@dsl_user_op
-def fa4_sp_exp_convert_store_whole_rowsum(
-    tLDrS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    early_split_publish: bool = False,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    degree2: bool = False,
-    degree1: bool = False,
-    f16x2_xu: bool = False,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> Float32:
-    """Whole-row PASS2 with a single packed row-sum over the full row."""
-    return _fa4_sp_exp_convert_store_impl(
-        tLDrS,
-        tiled_st,
-        tSTtS,
-        tSTcS,
-        scale,
-        minus_max_scale,
-        e2e_freq,
-        e2e_res,
-        e2e_offset,
-        pfor_ptr_stage,
-        pfor2_ptr_stage,
-        p_store_split,
-        p_store_chunks,
-        io_dtype,
-        pfor_peer_cta_rank,
-        pfor_self_cta_rank,
-        True,
-        early_split_publish,
-        pair_batch,
-        emu_batch,
-        degree2,
-        degree1,
-        f16x2_xu,
-    )
-
-
-def _fa4_sp_exp_convert_store_rep32_split_impl(
+def fa4_sp_exp_convert_store_rep32_split(
     tLDrS: cute.Tensor,
     tiled_st32: object,
     tST32tS: cute.Tensor,
@@ -4796,13 +4737,15 @@ def _fa4_sp_exp_convert_store_rep32_split_impl(
     io_dtype: object = cutlass.Float16,
     pfor_peer_cta_rank: object = None,
     pfor_self_cta_rank: object = None,
-    whole_row_sum: bool = False,
     pair_batch: int = 1,
     emu_batch: int = 1,
+    whole_row_sum: bool = False,
     *,
     loc: object = None,
     ip: object = None,
 ) -> Float32:
+    """Whole-row PASS2 with Rep32 stores before the staged-P split boundary
+    (``whole_row_sum`` as on ``fa4_sp_exp_convert_store``)."""
     src = cute.logical_divide(tLDrS, cute.make_layout(32))
     frag_count = cute.size(tLDrS) // 32
     for ci in range(frag_count):
@@ -4842,6 +4785,7 @@ def _fa4_sp_exp_convert_store_rep32_split_impl(
         )
         ld_ci += 1
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     for ci in range(ld_ci, frag_count):
         _disc_chunk_convert_store(
@@ -4853,6 +4797,7 @@ def _fa4_sp_exp_convert_store_rep32_split_impl(
             io_dtype,
         )
     cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     if cutlass.const_expr(whole_row_sum):
         return fadd_reduce_packed(tLDrS)
@@ -4860,104 +4805,6 @@ def _fa4_sp_exp_convert_store_rep32_split_impl(
     for ci in range(frag_count):
         p_sum = p_sum + _disc_chunk_rowsum(cast("cute.Tensor", src[None, ci]))
     return p_sum
-
-
-def fa4_sp_exp_convert_store_rep32_split(
-    tLDrS: cute.Tensor,
-    tiled_st32: object,
-    tST32tS: cute.Tensor,
-    tST32cS: cute.Tensor,
-    tiled_st16: object,
-    tST16tS: cute.Tensor,
-    tST16cS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> Float32:
-    """Whole-row PASS2 with Rep32 stores before the staged-P split boundary."""
-    return _fa4_sp_exp_convert_store_rep32_split_impl(
-        tLDrS,
-        tiled_st32,
-        tST32tS,
-        tST32cS,
-        tiled_st16,
-        tST16tS,
-        tST16cS,
-        scale,
-        minus_max_scale,
-        e2e_freq,
-        e2e_res,
-        e2e_offset,
-        pfor_ptr_stage,
-        pfor2_ptr_stage,
-        io_dtype,
-        pfor_peer_cta_rank,
-        pfor_self_cta_rank,
-        False,
-        pair_batch,
-        emu_batch,
-    )
-
-
-def fa4_sp_exp_convert_store_rep32_split_whole_rowsum(
-    tLDrS: cute.Tensor,
-    tiled_st32: object,
-    tST32tS: cute.Tensor,
-    tST32cS: cute.Tensor,
-    tiled_st16: object,
-    tST16tS: cute.Tensor,
-    tST16cS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    *,
-    loc: object = None,
-    ip: object = None,
-) -> Float32:
-    """Whole-row PASS2 with Rep32 stores and one packed full-row sum."""
-    return _fa4_sp_exp_convert_store_rep32_split_impl(
-        tLDrS,
-        tiled_st32,
-        tST32tS,
-        tST32cS,
-        tiled_st16,
-        tST16tS,
-        tST16cS,
-        scale,
-        minus_max_scale,
-        e2e_freq,
-        e2e_res,
-        e2e_offset,
-        pfor_ptr_stage,
-        pfor2_ptr_stage,
-        io_dtype,
-        pfor_peer_cta_rank,
-        pfor_self_cta_rank,
-        True,
-        pair_batch,
-        emu_batch,
-    )
 
 
 def _disc_chunk_rowsum(frg: cute.Tensor) -> Float32:
@@ -5025,6 +4872,10 @@ def fa4_disc_exp_convert_store_pipe(
     degree1: bool = False,
     f16x2_xu: bool = False,
     pforc_ptr_stage: object = None,
+    *,
+    causal: bool = False,
+    m_block: object = None,
+    n_block: object = None,
 ) -> Float32:
     """SOFTWARE-PIPELINED chunked-t2r PASS 2 (the L1 lever). Same numerics + staged-P
     handshake + zero-spill peak (ONE chunk + a bounded pipeline window) as the serial
@@ -5079,6 +4930,7 @@ def fa4_disc_exp_convert_store_pipe(
         # wait does NOT re-drain the just-issued prefetch onto the critical path
         # because the pin keeps it live above this fence in the IR.
         cute.arch.fence_view_async_tmem_load()
+        _disc_chunk_mask(causal, cur, tLDcS, ci, m_block, n_block)
         last_frag = ci >= p_store_chunks - 1
         _disc_chunk_exp(
             cur,
@@ -5107,89 +4959,7 @@ def fa4_disc_exp_convert_store_pipe(
             pfor_self_cta_rank,
         )
     cute.arch.fence_view_async_tmem_store()
-    if cutlass.const_expr(pfor2_ptr_stage is None):
-        mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    else:
-        mbarrier_arrive(pfor2_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    return p_sum
-
-
-def fa4_disc_exp_convert_store_pipe_causal(
-    tiled_ld: object,
-    tLDtS: cute.Tensor,
-    tLDcS: cute.Tensor,
-    tiled_st: object,
-    tSTtS: cute.Tensor,
-    tSTcS: cute.Tensor,
-    scale: Float32,
-    minus_max_scale: Float32,
-    e2e_freq: int,
-    e2e_res: int,
-    e2e_offset: int,
-    pfor_ptr_stage: object,
-    pfor2_ptr_stage: object,
-    p_store_split: int,
-    p_store_chunks: int,
-    pipe_depth: int,
-    m_block: cutlass.Int32,
-    n_block: cutlass.Int32,
-    io_dtype: object = cutlass.Float16,
-    pfor_peer_cta_rank: object = None,
-    pfor_self_cta_rank: object = None,
-    pair_batch: int = 1,
-    emu_batch: int = 1,
-    degree2: bool = False,
-    degree1: bool = False,
-    f16x2_xu: bool = False,
-) -> Float32:
-    """Causal variant of ``fa4_disc_exp_convert_store_pipe``."""
-    p_sum = cutlass.Float32(0.0)
-    ld_shape = tLDcS[None, 0, None, None].shape  # pyrefly: ignore[missing-attribute]
-    n_buf = pipe_depth + 1
-    frgs = [cute.make_rmem_tensor(ld_shape, cutlass.Float32) for _ in range(n_buf)]
-
-    def _prefetch(slot: int, idx: int) -> None:
-        cute.copy(tiled_ld, tLDtS[None, idx, None, None], frgs[slot])
-
-    for j in range(min(pipe_depth, p_store_chunks)):
-        _prefetch(j % n_buf, j)
-        _disc_pin_frag(frgs[j % n_buf])
-    for ci in range(p_store_chunks):
-        nxt = ci + pipe_depth
-        cur = frgs[ci % n_buf]
-        if nxt < p_store_chunks:
-            _prefetch(nxt % n_buf, nxt)
-            _disc_pin_frag(frgs[nxt % n_buf])
-        cute.arch.fence_view_async_tmem_load()
-        causal_mask_t2r_chunk(
-            cur,
-            cast("cute.Tensor", tLDcS[None, ci, None, None]),
-            m_block,
-            n_block,
-            ci,
-        )
-        last_frag = ci >= p_store_chunks - 1
-        _disc_chunk_exp(
-            cur,
-            scale,
-            minus_max_scale,
-            e2e_freq,
-            e2e_res,
-            e2e_offset,
-            last_frag,
-            pair_batch,
-            emu_batch,
-            degree2,
-            degree1,
-            f16x2_xu,
-        )
-        _disc_chunk_convert_store(cur, tiled_st, tSTtS, tSTcS, ci, io_dtype)
-        p_sum = p_sum + _disc_chunk_rowsum(cur)
-        if cutlass.const_expr(pfor2_ptr_stage is not None):
-            if ci == p_store_split - 1:
-                cute.arch.fence_view_async_tmem_store()
-                mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
-    cute.arch.fence_view_async_tmem_store()
+    tcgen05_fence_before_thread_sync()
     if cutlass.const_expr(pfor2_ptr_stage is None):
         mbarrier_arrive(pfor_ptr_stage, pfor_peer_cta_rank, pfor_self_cta_rank)
     else:

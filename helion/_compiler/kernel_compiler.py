@@ -77,15 +77,24 @@ class KernelCompiler:
         ``rewrite_ast=False`` skips the backend AST customizations and traces
         the kernel as written.
         """
-        hf = self.parse(fn, fake_args, constexpr_args)
-        with hf, self._compilation_context():
-            self.unroll(hf)
-            if rewrite_ast:
-                hf.backend_rewrote_ast = self.customize_ast(hf)
-            self.propagate_types(hf)
-            self.finalize_config()
-            self.lower(hf)
-        return hf
+        try:
+            hf = self.parse(fn, fake_args, constexpr_args)
+            with hf, self._compilation_context():
+                self.unroll(hf)
+                if rewrite_ast:
+                    hf.backend_rewrote_ast = self.customize_ast(hf)
+                self.propagate_types(hf)
+                self.find_kernel_local_scratch(hf)
+                self.env.check_config_values_unspecialized()
+                self.finalize_config()
+                from .host_tensor_aliases import resolve_stable_tensor_aliases
+
+                resolve_stable_tensor_aliases(hf)
+                self.lower(hf)
+                self.env.check_config_values_unspecialized()
+            return hf
+        finally:
+            self.env.clear_container_identities()
 
     def parse(
         self,
@@ -141,6 +150,12 @@ class KernelCompiler:
         with measure("HostFunction.customize_ast"):
             return self.backend.customize_ast(hf)
 
+    def find_kernel_local_scratch(self, hf: HostFunction) -> None:
+        from .scratch_tensors import find_kernel_local_scratch
+
+        with measure("HostFunction.find_kernel_local_scratch"):
+            find_kernel_local_scratch(hf)
+
     def propagate_types(self, hf: HostFunction) -> None:
         from .type_propagation import propagate_types
 
@@ -166,6 +181,39 @@ class KernelCompiler:
             factory_padding,
         ):
             hf.device_ir = lower_to_device_ir(hf)
+        self.emit_collapse_warnings(hf)
+
+    def emit_collapse_warnings(self, hf: HostFunction) -> None:
+        """Warn about tile loops collapsed under a root ``hl.grid``.
+
+        Deferred from type propagation (see ``CollapseCandidate``): by now
+        device IR lowering is final, so ``grid_block_ids`` shows whether a
+        backend pass (e.g. CuTe's ``promote_partitioned_output_axis``) put
+        the loop's blocks into the launch grid after all.  A loop whose
+        blocks are all in the grid did not collapse; the warning's claim
+        about the launch grid would be false for it.
+        """
+        if not hf.collapse_candidates:
+            return
+        from .compile_environment import warning
+
+        grid_ids = [set(ids) for ids in hf.device_ir.grid_block_ids]
+        for candidate in hf.collapse_candidates:
+            promoted = (
+                grid_ids[candidate.root_id]
+                if candidate.root_id < len(grid_ids)
+                else set()
+            )
+            if candidate.block_ids and candidate.block_ids <= promoted:
+                continue
+            # Re-enter the loop's AST node so BaseWarning's
+            # "While processing:" trailer carries its source location.
+            # The assert narrows the node to ExtendedAST for the type
+            # checker, matching ast_extension.NodeVisitor.visit.
+            node = candidate.node
+            assert isinstance(node, ast_extension.ExtendedAST)
+            with node:
+                warning(exc.NestedTileUnderGridCollapse())
 
     @contextlib.contextmanager
     def _compilation_context(self) -> typing.Generator[None, None, None]:

@@ -22,6 +22,7 @@ dependencies = [
     "psutil",
     "rich",
     "numpy",
+    "packaging",
     "scikit-learn>=1.3.0",
 ]
 
@@ -34,6 +35,8 @@ dev = [
     "pre-commit",
     "hypothesis",
     "tabulate",
+    # torch.fx takes tqdm's lock; test_autotuner_render_pool covers it
+    "tqdm",
 ]
 # Helion integrates tightly with the cutlass DSL's internal APIs; each
 # upstream release tends to break the cute backend. The pin tracked in
@@ -41,7 +44,9 @@ dev = [
 # truth — keep these extras in sync with that pin, and prefer
 # scripts/install_cute.sh in CI/dev environments.
 cute = [
-    "nvidia-cutlass-dsl[cu13]==4.7.0",
+    "nvidia-cutlass-dsl[cu13]==4.8.1",
+    # SASS validation needs nvdisasm, now optional in the DSL libraries.
+    "nvidia-cutlass-dsl-libs-base[sass]==4.8.1",
     "apache-tvm-ffi",
 ]
 pallas-tpu = [
@@ -53,39 +58,63 @@ pallas-cpu = [
     "absl-py",
 ]
 docs = [
-    "docutils==0.18.1,<0.21",
-    "linkify-it-py",
-    "myst-parser",
-    "pillow",
-    "pytorch_sphinx_theme2==0.2.0",
+    # Keep this toolchain compatible with pytorch_sphinx_theme2, which caps
+    # Sphinx at 7.2.6 (and consequently Docutils, MyST and autodoc-typehints).
+    # Documentation builds require Python 3.11+; CI uses Python 3.14.
+    "docutils==0.20.1",
+    "linkify-it-py==2.2.0",
+    "myst-parser==4.0.1",
+    "pillow==13.0.0",
+    "pytorch_sphinx_theme2==0.4.13",
     "sphinx==7.2.6",
-    "sphinx-autobuild",
-    "sphinx-autodoc-typehints",
-    "sphinx-design==0.6.1",
-    "sphinx-gallery==0.14.0",
-    "sphinx-sitemap==2.7.1",
-    "sphinxcontrib-mermaid==1.0.0",
-    "sphinxcontrib.katex==0.9.10",
-    "sphinxext-opengraph",
-    "torch"
+    "sphinx-autobuild==2025.8.25",
+    "sphinx-autodoc-typehints==2.0.1",
+    "sphinx-design==0.8.0",
+    "sphinx-gallery==0.22.1",
+    "sphinx-sitemap==2.9.0",
+    "sphinxcontrib-mermaid==2.1.1",
+    "sphinxcontrib.katex==0.9.11",
+    "sphinxext-opengraph==0.13.0",
+    "torch>=2.9"
 ]
 
 [project.urls]
 Homepage = "https://github.com/pytorch/helion"
 Issues = "https://github.com/pytorch/helion/issues"
 
+# torch.compile(backend="helion"): Dynamo looks a backend name it does not know
+# up in this group (torch._dynamo.backends.registry), which imports
+# helion.inductor for it, so torch.compile needs no import of helion.inductor.
+[project.entry-points."torch_dynamo_backends"]
+helion = "helion.inductor:dynamo_backend"
+
 [tool.ruff]
 target-version = "py310"
 line-length = 88
 src = ["helion"]
-extend-exclude = ["**/_helion_aot_*.py"]
+# inductor_pretuned/ holds Inductor's generated output modules, written by
+# inductor_pretuned.py and regenerated rather than edited.
+extend-exclude = [
+  "**/_helion_aot_*.py",
+  "benchmarks/cute/better_benchmark/inductor_pretuned/*.py",
+]
 force-exclude = true
 
 [tool.ruff.format]
 docstring-code-format = true
 quote-style = "double"
 line-ending = "lf"
-exclude = [".github/*", "notebooks/**/*.ipynb"]
+# The Dist-MoE kernels are copied verbatim: the store that tuned them keys
+# each binding by its kernel function's source hash, and a reformat changes
+# the function text (and so the binding keys).
+exclude = [
+  ".github/*",
+  "notebooks/**/*.ipynb",
+  "pretuned_kernels/dist_moe/kernels/*.py",
+  # Likewise the Metal campaign's Track 2 kernels: Helion's autotune cache
+  # keys each kernel by its source text, which a reformat would change.
+  "benchmarks/metal/campaign/t2src/*_kernels.py",
+]
 
 [tool.ruff.lint]
 select = [
@@ -98,7 +127,7 @@ select = [
     "RUF015", "RUF016", "RUF017", "RUF018", "RUF019", "RUF020", "RUF022", "RUF024",
     "RUF026", "RUF030", "RUF034", "RUF036", "RUF037", "RUF041", "RUF047", "RUF051",
     "RUF056", "RUF100", "RUF200", "S324", "SIM", "SLOT", "TCH", "TD001", "TD002",
-    "TD004", "TRY002", "TRY203", "TRY401", "UP", "W", "YTT",
+    "TD004", "TID251", "TRY002", "TRY203", "TRY401", "UP", "W", "YTT",
 ]
 ignore = [
     "C409", "C419", "COM812", "E501", "ERA001", "FURB189", "G004", "PERF203", "PERF401",
@@ -107,6 +136,12 @@ ignore = [
 extend-safe-fixes = ["TC", "UP045", "RUF013", "RSE102"]
 preview = true
 exclude = ["test/data/*", ".github/*", "notebooks/**/*.ipynb", "_helion_aot_*.py"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# examples/ is a directory of standalone scripts, not a package; a bare
+# ``import examples`` finds whichever ``examples`` directory is first on
+# sys.path.  Load an example by path instead.
+"examples".msg = "load example modules with helion._testing.import_example"
 
 [tool.ruff.lint.per-file-ignores]
 "test/*" = ["ANN"]
@@ -118,6 +153,7 @@ exclude = ["test/data/*", ".github/*", "notebooks/**/*.ipynb", "_helion_aot_*.py
 "helion/_compiler/cute/_flash_row_mma_runtime.py" = ["I002"]
 "helion/_compiler/cute/_warp_mma_runtime.py" = ["I002"]
 "helion/_compiler/cute/_flash_alt_runtime.py" = ["I002"]
+"helion/_compiler/cute/_ragged_k_sm100_runtime.py" = ["I002"]
 "helion/_compiler/cute/flex_score_mod_runtime.py" = ["I002"]
 # Same: the vendored @cute.jit gemm_ptx_partial here must NOT have its annotations
 # stringified by `from __future__ import annotations`. Imported by generated
@@ -128,6 +164,14 @@ exclude = ["test/data/*", ".github/*", "notebooks/**/*.ipynb", "_helion_aot_*.py
 # compressed-transpose kernel (tallax/tax/bitonic/*); its helpers are kept untyped
 # for diff fidelity, so exempt the ANN nits (like the vendored file above).
 "helion/_compiler/pallas/topk_impl.py" = ["ANN001", "ANN202", "ANN003"]
+# Dist-MoE's kernels, kept verbatim: Dist-MoE's tuning store keys each binding
+# by its kernel function's source hash, so annotations and literal or
+# else-after-return rewrites would change the binding keys (ANN, C408,
+# RET505). I001: the import blocks stay as in the Dist-MoE files they come from.
+"pretuned_kernels/dist_moe/kernels/*.py" = ["ANN", "C408", "I001", "RET505"]
+# The Metal campaign's Track 2 kernels, kept as the published measurement
+# compiled them (unformatted, single-letter shape names included).
+"benchmarks/metal/campaign/t2src/*_kernels.py" = ["E741"]
 # Keep the attributed TileGym Triton kernel close to its upstream source. Normal
 # Python annotations and style rewrites are inappropriate for several @triton.jit
 # functions and would make future source comparisons needlessly difficult.
@@ -151,19 +195,29 @@ required-imports = ["from __future__ import annotations"]
 force-single-line = true  # better merge conflicts
 force-sort-within-sections = true
 
+# Publish the checked-in Dist-MoE kernels and presets under their public
+# import name. The benchmark driver and its eager references are checkout tools.
 [tool.hatch.build.targets.wheel]
-packages = ["helion"]
+only-include = ["helion", "pretuned_kernels/dist_moe"]
+
+[tool.hatch.build.targets.wheel.sources]
+"pretuned_kernels/dist_moe" = "helion/dist_moe"
 
 [tool.hatch.build]
+dev-mode-dirs = ["."]
 include = [
   "helion/**/*.py",
   "helion/**/*.pyi",
   "helion/**/*.json",
-  "helion/_compiler/cute/sorting_networks.LICENSE",
+  "helion/**/*.md",
+  "helion/_compiler/cute/selection/sorting_networks.LICENSE",
+  "pretuned_kernels/dist_moe",
   "LICENSE",
 ]
 exclude = [
   "test/**/*",
+  "pretuned_kernels/dist_moe/dist_moe.py",
+  "pretuned_kernels/dist_moe/_dist_moe_*.py",
 ]
 
 [tool.hatch.metadata]
@@ -173,10 +227,39 @@ allow-direct-references = true
 source = "vcs"
 
 [tool.pytest.ini_options]
-markers = ["cuda: requires an explicitly assigned CUDA device"]
-# artifacts/ holds gitignored benchmark and probe outputs, some of them named
-# test_*.py with import-time side effects; pytest must never collect them
-# (pytest's built-in defaults plus artifacts and the docs build).
+markers = [
+  # Also routes the item to the GPU lane when its module is ``cpu_only``.
+  "cuda: requires an explicitly assigned CUDA device",
+  # Selected by the CPU lane (`-m cpu_only`, no accelerator) and deselected by
+  # the GPU jobs. Apply at module level only when every test in the module
+  # passes with CUDA_VISIBLE_DEVICES="".
+  "cpu_only: passes without an accelerator",
+  # Fresh-interpreter replays, real autotune searches, and stress tests.
+  # Pull requests run `-m 'not slow'`; pushes to main run everything.
+  "slow: spawns interpreters or runs a real autotune search",
+  # Runs the test under helion._testing.cpu_render_target(**kwargs): CPU code
+  # generation against a fake B200 with CUDA and native compilation forbidden.
+  "cpu_render: run under cpu_render_target (CPU CuTe source generation, fake B200)",
+]
+# The CuTe DSL deprecates names the generated code and the vendored tile
+# schedulers still use; every tcgen05 compile emits them (about 249K records
+# per cute suite run before this filter).  Each entry matches one message.
+filterwarnings = [
+  "ignore:tcgen05.OperandMajorMode is deprecated:DeprecationWarning",
+  "ignore:cute.arch.exp2 is deprecated:DeprecationWarning",
+  "ignore:FastDivmodDivisor is deprecated:DeprecationWarning",
+  "ignore:Migrated to examples/CuTeDSL/helpers:DeprecationWarning",
+  'ignore:cutlass\.utils(\.[a-z_]+)?\.SmemAllocator is deprecated:DeprecationWarning',
+  'ignore:cutlass\.utils(\.[a-z_]+)?\.TmemAllocator is deprecated:DeprecationWarning',
+  'ignore:cutlass\.utils(\.[a-z_]+)?\.TensorMapManager is deprecated:DeprecationWarning',
+  'ignore:cutlass\.utils(\.[a-z_]+)?\.get_num_tmem_alloc_cols is deprecated:DeprecationWarning',
+  'ignore:cutlass\.utils(\.[a-z_]+)?\.LayoutEnum is deprecated:DeprecationWarning',
+  'ignore:cutlass\.utils(\.[a-z_]+)?\.TensorMapUpdateMode is deprecated:DeprecationWarning',
+]
+# artifacts/ and inductor_artifacts/ (the hillclimb skills' scratch) hold
+# gitignored benchmark and probe outputs, some of them named test_*.py with
+# import-time side effects; pytest must never collect them (pytest's built-in
+# defaults plus those two and the docs build).
 norecursedirs = [
   "*.egg",
   ".*",
@@ -188,6 +271,7 @@ norecursedirs = [
   "venv",
   "{arch}",
   "artifacts",
+  "inductor_artifacts",
   "site",
 ]
 
@@ -207,9 +291,28 @@ project-excludes = [
   "helion/_compiler/cute/_flash_gemm_ptx.py",
   "helion/_compiler/pallas/topk_impl.py",
   "benchmarks/cute/tilegym_attention.py",
+  # Hand ports of better-benchmark repros: Pyrefly cannot type arithmetic on
+  # hl.constexpr kernel arguments (Tensor + ConstExpr, int // ConstExpr) in
+  # the device code; check_port.py checks every port on both backends.
+  "benchmarks/cute/better_benchmark/kernels",
+  # Inductor's generated output modules (inductor_pretuned.py), which import
+  # names the stubs do not export and call their kernels untyped.
+  "benchmarks/cute/better_benchmark/inductor_pretuned",
+  # The Metal campaign's Track 2 kernels: hl.constexpr arithmetic in device
+  # code, as for the ports above; track2.py checks them against references.
+  "benchmarks/metal/campaign/t2src",
+  # Dist-MoE's kernels, verbatim (their source hash keys their tuning entries):
+  # untyped helper arguments, checked by test/test_cute_dist_moe_kernels.py.
+  "pretuned_kernels/dist_moe/kernels",
 ]
 python-version = "3.10"
 search-path = ["../pytorch"]
+# CuTe 4.8 generates this module's Array-aware math wrappers through globals();
+# its runtime exports have no static declarations, like its MLIR bindings.
+replace-imports-with-any = ["cutlass.cute.math"]
+# MLX and mlx-lm only install on macOS; benchmarks/metal imports MLX as an
+# optional baseline provider, and the Metal campaign's Track 2 imports mlx-lm.
+ignore-missing-imports = ["mlx", "mlx.*", "mlx_lm", "mlx_lm.*"]
 
 [tool.codespell]
 ignore-words = "scripts/dictionary.txt"

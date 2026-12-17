@@ -21,10 +21,16 @@ from benchmarks.cute import compare_attention_backends
 import pytest
 import torch
 
+from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
+from helion._testing import EXAMPLES_PACKAGE
+from helion._testing import import_example
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessCuteAvailable
 import helion.autotuner.benchmarking as benchmarking
 import helion.autotuner.metrics as autotune_metrics
 from helion.runtime.settings import default_autotuner_fn
+
+pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(autouse=True)
@@ -36,23 +42,25 @@ def _clear_process_local_cute_library_override(monkeypatch):
 
 @pytest.fixture(scope="module", autouse=True)
 def _share_flash_coverage_across_instances():
-    # _flash_deterministic_coverage_flats costs seconds per ConfigGeneration
-    # instance, and the validator canonicalizes the same fixture configs on
-    # every call; both are deterministic given the spec and override state.
-    # Product paths exercised here build many instances from one spec, so share
-    # the computed results across instances with identical inputs. Keys hold a
-    # strong spec reference so id() values cannot be recycled.
-    from helion._compiler.cute import cute_flash
+    # The flash coverage design costs seconds per ConfigGeneration instance,
+    # and the validator canonicalizes the same fixture configs on every call;
+    # both are deterministic given the spec and override state. Product paths
+    # exercised here build many instances from one spec, so share the computed
+    # results across instances with identical inputs (the design is a frozen
+    # value every accessor copies from). Keys hold a strong spec reference so
+    # id() values cannot be recycled.
+    from helion._compiler.cute.autotune.config_generation_ext import (
+        CuteConfigGenerationExtension,
+    )
+    from helion._testing.cute_flash import memoized_flash_fragments
     from helion.autotuner.config_generation import ConfigGeneration
 
-    original_coverage = ConfigGeneration._flash_deterministic_coverage_flats
+    original_design = CuteConfigGenerationExtension._flash_coverage_design
     original_canonicalize = ConfigGeneration.canonicalize_flat
     original_flatten = ConfigGeneration.flatten
-    original_fragments = cute_flash.flash_autotune_fragments
-    prototypes: dict[tuple[object, ...], tuple[object, dict[str, object]]] = {}
+    designs: dict[tuple[object, ...], tuple[object, object]] = {}
     canonicalize_memo: dict[tuple[object, ...], tuple[object, object]] = {}
     flatten_memo: dict[tuple[object, ...], tuple[object, object]] = {}
-    fragments_memo: dict[tuple[object, ...], list[object]] = {}
 
     def generation_key(self):
         return (
@@ -62,20 +70,17 @@ def _share_flash_coverage_across_instances():
             repr(self._advanced_controls_files),
         )
 
-    def shared_coverage(self):
-        if self._flash_coverage_cache is not None:
-            return original_coverage(self)
-        cached = prototypes.get(generation_key(self))
-        if cached is None:
-            result = original_coverage(self)
-            prototypes[generation_key(self)] = (
-                self.config_spec,
-                {attr: getattr(self, attr) for attr in _FLASH_COVERAGE_CACHE_ATTRS},
-            )
-            return result
-        for attr, value in cached[1].items():
-            setattr(self, attr, copy.deepcopy(value))
-        return original_coverage(self)
+    def shared_design(self):
+        if self._flash_coverage_design_cache is None:
+            cached = designs.get(generation_key(self.generation))
+            if cached is None:
+                designs[generation_key(self.generation)] = (
+                    self.generation.config_spec,
+                    original_design(self),
+                )
+            else:
+                self._flash_coverage_design_cache = cached[1]
+        return original_design(self)
 
     def shared_canonicalize_flat(self, flat_values):
         key = (generation_key(self), repr(flat_values))
@@ -95,29 +100,14 @@ def _share_flash_coverage_across_instances():
             return copy.deepcopy(result)
         return copy.deepcopy(cached[1])
 
-    def shared_fragments(head_dim, num_kv, **kwargs):
-        key = (head_dim, num_kv, tuple(sorted(kwargs.items())))
-        cached = fragments_memo.get(key)
-        if cached is None:
-            result = original_fragments(head_dim, num_kv, **kwargs)
-            fragments_memo[key] = [result, False]
-            return dict(result)
-        if not cached[1]:
-            # Re-verify the first repeat of each key so a nondeterministic
-            # fragment surface still fails instead of being masked.
-            assert original_fragments(head_dim, num_kv, **kwargs) == cached[0]
-            cached[1] = True
-        return dict(cached[0])
-
-    ConfigGeneration._flash_deterministic_coverage_flats = shared_coverage
+    CuteConfigGenerationExtension._flash_coverage_design = shared_design
     ConfigGeneration.canonicalize_flat = shared_canonicalize_flat
     ConfigGeneration.flatten = shared_flatten
-    cute_flash.flash_autotune_fragments = shared_fragments
-    yield
-    ConfigGeneration._flash_deterministic_coverage_flats = original_coverage
+    with memoized_flash_fragments():
+        yield
+    CuteConfigGenerationExtension._flash_coverage_design = original_design
     ConfigGeneration.canonicalize_flat = original_canonicalize
     ConfigGeneration.flatten = original_flatten
-    cute_flash.flash_autotune_fragments = original_fragments
 
 
 def test_mirrored_bench_generic_rotates_balanced_pairs(monkeypatch) -> None:
@@ -290,13 +280,13 @@ class _FakeCuda:
     def is_current_stream_capturing(self):
         return self.capturing
 
-    def Stream(self):
+    def Stream(self, device=None):
         return _FakeStream()
 
     def stream(self, stream):
         return _FakeStreamContext()
 
-    def current_stream(self):
+    def current_stream(self, device=None):
         return self.current_stream_obj
 
     def synchronize(self):
@@ -1584,7 +1574,7 @@ def test_attention_source_copy_cannot_inherit_parent_git_provenance(
     monkeypatch.setattr(compare_attention_backends, "REPO_ROOT", copied)
     module_paths = {
         "helion": package / "__init__.py",
-        "examples.attention": example,
+        f"{EXAMPLES_PACKAGE}.attention": example,
     }
     monkeypatch.setattr(
         compare_attention_backends, "_module_source_path", module_paths.__getitem__
@@ -1611,6 +1601,7 @@ def test_attention_source_copy_cannot_inherit_parent_git_provenance(
         compare_attention_backends._validate_helion_source_checkout(provenance)
 
 
+@pytest.mark.slow
 def test_attention_direct_script_pins_helion_to_benchmark_checkout(tmp_path):
     foreign_package = tmp_path / "helion"
     foreign_package.mkdir()
@@ -1636,7 +1627,11 @@ def test_attention_direct_script_pins_helion_to_benchmark_checkout(tmp_path):
         f"pathlib.Path({str(result_path)!r}).write_text(payload, encoding='utf-8')"
     )
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(tmp_path)
+    # Keep dependency overlays while the foreign checkout remains first.
+    paths = [str(tmp_path)]
+    if inherited := env.get("PYTHONPATH"):
+        paths.append(inherited)
+    env["PYTHONPATH"] = os.pathsep.join(paths)
 
     subprocess.run(
         [sys.executable, "-c", child_code],
@@ -1660,40 +1655,21 @@ def test_attention_direct_script_pins_helion_to_benchmark_checkout(tmp_path):
     )
 
 
-# Instance caches populated by ConfigGeneration._flash_deterministic_coverage_flats.
-_FLASH_COVERAGE_CACHE_ATTRS = (
-    "_flash_coverage_cache",
-    "_flash_coverage_active_values_cache",
-    "_flash_coverage_uncovered_cache",
-    "_flash_coverage_underqualified_cache",
-    "_flash_structural_leaf_catalog_cache",
-    "_flash_pipeline_lane_catalog_cache",
-    "_flash_pipeline_lane_witness_cache",
-    "_flash_clc_lane_catalog_cache",
-    "_flash_clc_lane_witness_cache",
-    "_flash_structural_underqualified_leaves_cache",
-    "_flash_coverage_uncovered_interactions_cache",
-    "_flash_coverage_active_interactions_cache",
-    "_flash_parent_coverage_prefix_count_cache",
-    "_flash_qualification_prefix_count_cache",
-)
-
-
 def _fresh_full_autotune_config_generation():
-    """ConfigGeneration for the canonical fixture spec with warm coverage caches.
+    """ConfigGeneration for the canonical fixture spec with a warm coverage design.
 
     The deterministic coverage design costs several seconds per instance and is
     identical for every instance built from _full_autotune_config_spec(), so
-    compute it once on the shared prototype and copy the caches onto each new
-    instance.
+    compute it once on the shared prototype and share the frozen design with
+    each new instance (every accessor copies from it).
     """
     from helion.autotuner.config_generation import ConfigGeneration
 
     generation = ConfigGeneration(_full_autotune_config_spec())
     prototype = _cached_full_autotune_config_generation()
-    prototype._flash_deterministic_coverage_flats()
-    for attr in _FLASH_COVERAGE_CACHE_ATTRS:
-        setattr(generation, attr, copy.deepcopy(getattr(prototype, attr)))
+    generation.extension._flash_coverage_design_cache = (
+        prototype.extension._flash_coverage_design()
+    )
     return generation
 
 
@@ -1717,7 +1693,7 @@ def _full_autotune_trial_configs():
         leaf,
         key,
         value,
-    ), witness in witness_generation.flash_pipeline_lane_witnesses().items():
+    ), witness in witness_generation.extension.flash_pipeline_lane_witnesses().items():
         if (
             leaf.pipeline_family != "fa4_2cta"
             or leaf.compound_exp2_packet is not None
@@ -1918,7 +1894,7 @@ def _full_autotune_terminal_fixture():
 def _full_autotune_terminal_surface_catalog():
     return (
         _fresh_full_autotune_config_generation()
-    ).flash_terminal_coordinate_surface_catalog(radius=2)
+    ).extension.flash_terminal_coordinate_surface_catalog(radius=2)
 
 
 def _synchronize_full_autotune_terminal_boundary(trial):
@@ -2731,7 +2707,7 @@ def _cached_full_autotune_trial_with_complete_schedule_anchors():
     provenance = _full_autotune_trial_provenance()
     phase = cast("dict[str, Any]", trial["search_phase_metrics"])
     generation = _fresh_full_autotune_config_generation()
-    anchors = generation.flash_low_confound_schedule_anchor_configs()
+    anchors = generation.extension.flash_low_confound_schedule_anchor_configs()
     assert len(anchors) == 131
 
     def config_id(config):
@@ -3213,7 +3189,7 @@ def _cached_full_autotune_trial_with_pipeline_repair():
     witness_config = next(
         config
         for (witness_leaf, key, value), config in (
-            witness_generation.flash_pipeline_lane_witnesses().items()
+            witness_generation.extension.flash_pipeline_lane_witnesses().items()
         )
         if witness_leaf.pipeline_family == "fa4_2cta"
         and witness_leaf.compound_exp2_packet is None
@@ -3747,14 +3723,15 @@ def _full_autotune_trial_with_compound_transfer():
 
 
 def _full_autotune_config_spec():
-    from helion._compiler.backend import CuteBackend
+    from helion._compiler.cute.backend import CuteBackend
     from helion.autotuner.config_spec import BlockSizeSpec
     from helion.autotuner.config_spec import ConfigSpec
 
     spec = ConfigSpec(backend=CuteBackend(), target_device_capability=(10, 0))
     for block_id, target in enumerate((1, 128, 128)):
         spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-    spec.enable_cute_flash_search(
+    enable_cute_flash_search(
+        spec,
         head_dim=64,
         num_kv=512,
         num_bh=2,
@@ -3804,10 +3781,10 @@ def test_attention_strict_schedule_anchor_enumerator_rejects_producer_omission(
 ):
 
     generation = _fresh_full_autotune_config_generation()
-    produced = generation.flash_low_confound_schedule_anchor_configs()
+    produced = generation.extension.flash_low_confound_schedule_anchor_configs()
     assert produced
     monkeypatch.setattr(
-        generation,
+        generation.extension,
         "flash_low_confound_schedule_anchor_configs",
         lambda: produced[:-1],
     )
@@ -3852,6 +3829,7 @@ class _FixtureConfigGeneration:
             # Compact legacy fixtures deliberately model a surface without the
             # required protocol axis. Production receives the real layout.
             self._key_to_flat_indices.pop("cute_flash_softmax_disc", None)
+        self.extension = _FixtureGenerationExtension(self)
 
     def __getattr__(self, name):
         return getattr(self.delegate, name)
@@ -3865,20 +3843,31 @@ class _FixtureConfigGeneration:
             for config in self.initial_population_configs
         ]
 
-    def flash_deterministic_population_configs(self):
+
+class _FixtureGenerationExtension:
+    """The fixture generation's flash coverage accessors, replayed from the
+    recorded provenance; everything else is the real CuTe extension's."""
+
+    def __init__(self, fixture):
+        self.fixture = fixture
+
+    def __getattr__(self, name):
+        return getattr(self.fixture.delegate.extension, name)
+
+    def deterministic_population_configs(self):
         return [
-            self.Config.from_dict(item["config"])
-            for item in self.provenance["flash_structural_coverage_design"]
+            self.fixture.Config.from_dict(item["config"])
+            for item in self.fixture.provenance["flash_structural_coverage_design"]
         ]
 
     def flash_low_confound_schedule_anchor_configs(self):
-        return list(self.schedule_anchor_configs)
+        return list(self.fixture.schedule_anchor_configs)
 
     def flash_structural_leaf_catalog(self):
-        return list(self.leaves)
+        return list(self.fixture.leaves)
 
     def flash_pipeline_lane_catalog(self):
-        entries = self.provenance["flash_pipeline_lane_catalog"]
+        entries = self.fixture.provenance["flash_pipeline_lane_catalog"]
         return {
             leaf: tuple(
                 (lane["key"], lane["value"])
@@ -3890,25 +3879,29 @@ class _FixtureConfigGeneration:
                     and entry["softmax_disc"] == leaf.softmax_disc
                 )["pipeline_lanes"]
             )
-            for leaf in self.leaves
+            for leaf in self.fixture.leaves
         }
 
     def flash_structural_coverage_active_values(self):
         return [
             (item["key"], item["value"])
-            for item in self.provenance["flash_structural_coverage_active_values"]
+            for item in self.fixture.provenance[
+                "flash_structural_coverage_active_values"
+            ]
         ]
 
     def flash_structural_coverage_uncovered_values(self):
         return [
             (item["key"], item["value"])
-            for item in self.provenance["flash_structural_coverage_uncovered_values"]
+            for item in self.fixture.provenance[
+                "flash_structural_coverage_uncovered_values"
+            ]
         ]
 
     def flash_structural_coverage_underqualified_values(self):
         return [
             (item["key"], item["value"], item["witness_count"])
-            for item in self.provenance[
+            for item in self.fixture.provenance[
                 "flash_structural_coverage_underqualified_values"
             ]
         ]
@@ -3920,7 +3913,7 @@ class _FixtureConfigGeneration:
                 leaf.compound_exp2_packet,
                 leaf.softmax_disc,
             ): leaf
-            for leaf in self.leaves
+            for leaf in self.fixture.leaves
         }
         return [
             (
@@ -3933,7 +3926,7 @@ class _FixtureConfigGeneration:
                 ],
                 item["witness_count"],
             )
-            for item in self.provenance[
+            for item in self.fixture.provenance[
                 "flash_structural_coverage_underqualified_leaves"
             ]
         ]
@@ -3941,25 +3934,27 @@ class _FixtureConfigGeneration:
     def flash_structural_coverage_active_interactions(self):
         return [
             (tuple(item["keys"]), tuple(item["values"]))
-            for item in self.provenance["flash_structural_coverage_active_interactions"]
+            for item in self.fixture.provenance[
+                "flash_structural_coverage_active_interactions"
+            ]
         ]
 
     def flash_structural_coverage_uncovered_interactions(self):
         return [
             (tuple(item["keys"]), tuple(item["values"]))
-            for item in self.provenance[
+            for item in self.fixture.provenance[
                 "flash_structural_coverage_uncovered_interactions"
             ]
         ]
 
     def flash_structural_parent_coverage_prefix_count(self):
-        return self.provenance["flash_structural_parent_coverage_prefix_count"]
+        return self.fixture.provenance["flash_structural_parent_coverage_prefix_count"]
 
-    def flash_structural_qualification_prefix_count(self):
-        return self.provenance["flash_structural_qualification_prefix_count"]
+    def structural_qualification_prefix_count(self):
+        return self.fixture.provenance["flash_structural_qualification_prefix_count"]
 
-    def flash_structural_population_budget(self, initial_population_size):
-        return self.provenance["flash_structural_population_budget"]
+    def structural_population_budget(self, initial_population_size):
+        return self.fixture.provenance["flash_structural_population_budget"]
 
     def flash_clc_lane_catalog(self):
         by_key = {
@@ -3968,7 +3963,7 @@ class _FixtureConfigGeneration:
                 leaf.compound_exp2_packet,
                 leaf.softmax_disc,
             ): leaf
-            for leaf in self.leaves
+            for leaf in self.fixture.leaves
         }
         return {
             by_key[(item["family"], item["compound_packet"], item["softmax_disc"])]: {
@@ -3978,7 +3973,7 @@ class _FixtureConfigGeneration:
                 "refinement_values": tuple(item["refinement_values"]),
                 "attempted_values": tuple(item["planned_values"]),
             }
-            for item in self.provenance["flash_clc_lane_catalog"]
+            for item in self.fixture.provenance["flash_clc_lane_catalog"]
         }
 
     def flash_clc_lane_witnesses(self):
@@ -3988,9 +3983,9 @@ class _FixtureConfigGeneration:
                 leaf.compound_exp2_packet,
                 leaf.softmax_disc,
             ): leaf
-            for leaf in self.leaves
+            for leaf in self.fixture.leaves
         }
-        manifest = self.trial["search_phase_metrics"]["config_manifest"]
+        manifest = self.fixture.trial["search_phase_metrics"]["config_manifest"]
         return {
             (
                 by_key[
@@ -4001,18 +3996,18 @@ class _FixtureConfigGeneration:
                     )
                 ],
                 int(value),
-            ): (self.Config.from_dict(manifest[config_id]["config"]))
-            for item in self.provenance["flash_clc_lane_catalog"]
+            ): (self.fixture.Config.from_dict(manifest[config_id]["config"]))
+            for item in self.fixture.provenance["flash_clc_lane_catalog"]
             for value, config_id in item["witness_config_ids"].items()
         }
 
-    def flash_exact_effective_search_space_configs(self, initial_population_size):
-        phase = self.trial["search_phase_metrics"]
+    def exact_effective_search_space_configs(self, initial_population_size):
+        phase = self.fixture.trial["search_phase_metrics"]
         if not phase["exact_space_enumerated"]:
             return None
         manifest = phase["config_manifest"]
         return [
-            self.Config.from_dict(manifest[config_id]["config"])
+            self.fixture.Config.from_dict(manifest[config_id]["config"])
             for config_id in phase["exact_space_config_ids"]
         ]
 
@@ -4333,7 +4328,7 @@ def test_attention_compiler_seed_policy_rejects_extra_alias_and_invalid_seed():
 def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
     causal, seq_len
 ):
-    from helion._compiler.backend import CuteBackend
+    from helion._compiler.cute.backend import CuteBackend
     from helion.autotuner.config_generation import ConfigGeneration
     from helion.autotuner.config_spec import BlockSizeSpec
     from helion.autotuner.config_spec import ConfigSpec
@@ -4345,7 +4340,8 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
     )
     for block_id, target in enumerate((1, 128, 128)):
         spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-    spec.enable_cute_flash_search(
+    enable_cute_flash_search(
+        spec,
         head_dim=64,
         num_kv=seq_len // 128,
         num_bh=64,
@@ -4370,7 +4366,10 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
 
     assert policy["kind"] == "canonical_cute_flash"
     # Dense populations retain the explicit standard/resident choices; every
-    # surface also seeds upstream's distinct flat ws_overlap grid, the dense
+    # surface also seeds upstream's distinct flat ws_overlap grid and the
+    # single-tile issue-stream body on it (the TMA ring on its own warp, one
+    # extra K slot, the two-stage stat ring: ``cute_flash_ws_loader_warp``),
+    # the dense
     # hd64 surface the two measured wide fa4_local_tma packets and the causal
     # hd64 surface the three measured causal bodies (the paired 16-column
     # score-load body at s2048 and s8192 and the hybrid s4096 body) and the
@@ -4379,8 +4378,14 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
     # The examples run without the fast_math setting, so no seed carries a
     # polynomial exp2 packet: each such seed keeps its structure on the exact
     # default packet instead (the same raw and effective counts).
-    assert policy["raw_config_count"] == (14 if causal else 33)
-    assert len(policy["effective_config_ids"]) == (14 if causal else 32)
+    # The causal surface also seeds the persistent causal pair under both
+    # loop forms (the CLC scheduler, and the static loop at the whole-grid
+    # launch group) on the fragment defaults and on each of its five
+    # one-item bodies: the three measured bodies and the two polynomial
+    # packets' own, on the exact default packet like their seeds (twelve
+    # seeds).
+    assert policy["raw_config_count"] == (27 if causal else 34)
+    assert len(policy["effective_config_ids"]) == (27 if causal else 33)
     # Generation zero retains every seed and every structural coverage row;
     # their union may exceed the nominal 100 rows (the dense hd64 surface's
     # resident lowerings widen the design and it seeds the two fa4_local_tma
@@ -4389,7 +4394,7 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
 
     coverage_ids = {
         canonical_config_id(config)
-        for config in generation.flash_deterministic_population_configs()
+        for config in generation.extension.deterministic_population_configs()
     }
     assert len(generation_zero_ids) == max(
         100, len(coverage_ids | set(policy["effective_config_ids"]))
@@ -4404,26 +4409,32 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
         # D128 batched exp2 packets and alternating-warpgroup family; the
         # dense hd64 surface also seeds the two wide fa4_local_tma packets and
         # the causal hd64 surface the three measured causal bodies.
-        ("attention_output", (2, 32, 262144, 128), 18, 18),
+        ("attention_output", (2, 32, 262144, 128), 19, 19),
         # The causal hd128 surface seeds the hardware-only resident cadence
         # packet (the three polynomial cadences are fast_math-only and fold
         # onto it without the setting) and the staggered descending split
         # walk at ring 5 with the output in the Q stages (one seed: the
         # target seed's and the fragment defaults' parents produce the same
-        # structure).
-        ("causal_attention_output", (2, 32, 524288, 128), 8, 8),
-        ("attention_output", (1, 32, 524288, 64), 23, 22),
+        # structure), and the persistent causal pair under both loop forms
+        # on the fragment defaults and on the resident packet's body (four
+        # seeds).
+        ("causal_attention_output", (2, 32, 524288, 128), 12, 12),
+        ("attention_output", (1, 32, 524288, 64), 24, 23),
         # Every plain causal hd64 surface seeds the staggered walk at ring 4
-        # once on top of its measured bodies.
-        ("causal_attention_output", (1, 32, 1048576, 64), 17, 17),
+        # once on top of its measured bodies, and the persistent causal pair
+        # under both loop forms on the fragment defaults, on each measured
+        # body and on the body of the hybrid packet, which keeps its
+        # structure on the exact default packet (ten seeds).
+        ("causal_attention_output", (1, 32, 1048576, 64), 28, 28),
         ("attention_output", (8, 32, 524288, 64), 1, 1),
-        ("causal_attention_output", (8, 32, 786432, 64), 15, 15),
-        ("attention_relu_output", (2, 32, 524288, 64), 23, 22),
-        ("causal_attention_relu_output", (2, 32, 1048576, 64), 15, 15),
-        ("causal_attention_output", (2, 32, 65536, 64), 19, 19),
+        ("causal_attention_output", (8, 32, 786432, 64), 25, 25),
+        ("attention_relu_output", (2, 32, 524288, 64), 24, 23),
+        ("causal_attention_relu_output", (2, 32, 1048576, 64), 25, 25),
+        ("causal_attention_output", (2, 32, 65536, 64), 30, 30),
     ),
 )
 @skipUnlessCuteAvailable("binding a cute-backend kernel requires the CuTe DSL")
+@skipIfRefEager("reads the compiler's seeds, which ref mode does not compute")
 def test_attention_bound_varied_b200_compiler_seed_order_and_population(
     monkeypatch,
     kernel_name,
@@ -4441,7 +4452,7 @@ def test_attention_bound_varied_b200_compiler_seed_order_and_population(
     from helion._hardware import HardwareInfo
     from helion._testing import patch_cute_mma_support
 
-    attention_example = importlib.import_module("examples.attention")
+    attention_example = import_example("attention")
     compat_module = importlib.import_module("helion._compat")
     compile_environment = importlib.import_module(
         "helion._compiler.compile_environment"
@@ -4520,7 +4531,7 @@ def test_attention_bound_varied_b200_compiler_seed_order_and_population(
     assert len(generation_zero_ids) == 100
     assert set(policy["effective_config_ids"]) <= set(generation_zero_ids)
 
-    base = generation.flash_deterministic_population_configs()[0]
+    base = generation.extension.deterministic_population_configs()[0]
     leaf = flash_structural_leaf_from_config(base.config)
     assert leaf is not None
     overrides = {
@@ -4698,8 +4709,8 @@ def test_attention_required_full_autotune_rejects_default_name_spoof():
 
 
 def test_attention_autotune_provenance_records_effective_search(monkeypatch):
-    from helion._compiler.backend import CuteBackend
     from helion._compiler.cute import cute_flash
+    from helion._compiler.cute.backend import CuteBackend
     from helion.autotuner.config_generation import ConfigGeneration
     from helion.autotuner.config_spec import BlockSizeSpec
     from helion.autotuner.config_spec import ConfigSpec
@@ -4718,7 +4729,8 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
         spec = ConfigSpec(backend=CuteBackend())
         for block_id, target in enumerate((1, 128, 128)):
             spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-        spec.enable_cute_flash_search(
+        enable_cute_flash_search(
+            spec,
             head_dim=64,
             num_kv=256,
             num_bh=64,
@@ -4868,19 +4880,19 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
             json.dumps(terminal_policy, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
     )
-    terminal_surface = config_generation.flash_terminal_coordinate_surface_catalog(
-        radius=2
+    terminal_surface = (
+        config_generation.extension.flash_terminal_coordinate_surface_catalog(radius=2)
     )
     assert provenance["flash_terminal_coordinate_surface_catalog"] == terminal_surface
     assert len(terminal_surface["leaves"]) == len(
-        config_generation.flash_structural_leaf_catalog()
+        config_generation.extension.flash_structural_leaf_catalog()
     )
     assert provenance["flash_terminal_coordinate_surface_catalog_sha256"] == (
         hashlib.sha256(
             json.dumps(terminal_surface, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
     )
-    lane_catalog = config_generation.flash_pipeline_lane_catalog()
+    lane_catalog = config_generation.extension.flash_pipeline_lane_catalog()
     assert provenance["flash_pipeline_lane_catalog"] == [
         {
             "family": leaf.pipeline_family,
@@ -4890,7 +4902,7 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
                 {"key": key, "value": value} for key, value in lane_catalog[leaf]
             ],
         }
-        for leaf in config_generation.flash_structural_leaf_catalog()
+        for leaf in config_generation.extension.flash_structural_leaf_catalog()
     ]
     assert provenance["flash_structural_coverage_active_interactions"]
     assert provenance["flash_structural_coverage_uncovered_interactions"] == []
@@ -4907,7 +4919,7 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
     assert provenance["flash_structural_family_probe_candidates_per_path"] == 20
     assert provenance["flash_structural_retained_family_cap"] == 4
     expected_retained_family_limit = (
-        config_generation.flash_structural_effective_family_limit(4)
+        config_generation.extension.flash_structural_effective_family_limit(4)
     )
     assert (
         provenance["flash_structural_retained_family_limit"]
@@ -4915,7 +4927,7 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
     )
     assert provenance["flash_structural_retained_family_slowdown_limit"] == 2.0
     expected_starting_path_limit = (
-        config_generation.flash_structural_starting_path_limit(
+        config_generation.extension.flash_structural_starting_path_limit(
             minimum=14,
             retained_families=4,
             retained_candidates_per_leaf=2,
@@ -4927,7 +4939,7 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
         == expected_starting_path_limit
     )
     expected_probe_path_limit = (
-        config_generation.flash_structural_family_probe_path_limit(4, 1)
+        config_generation.extension.flash_structural_family_probe_path_limit(4, 1)
     )
     assert (
         provenance["flash_structural_family_probe_path_limit"]
@@ -4991,7 +5003,7 @@ def test_attention_autotune_provenance_records_effective_search(monkeypatch):
 
 def test_attention_autotune_provenance_supports_triton_config_spec():
     import helion
-    from helion._compiler.backend import TritonBackend
+    from helion._compiler.triton.backend import TritonBackend
     from helion.autotuner.config_spec import ConfigSpec
 
     baseline = lambda *_args: None  # noqa: E731
@@ -5064,7 +5076,7 @@ def test_attention_autotune_provenance_supports_triton_config_spec():
 def test_attention_compound_projection_uses_shape_config_generation(
     causal, packet, expected_fields
 ):
-    from helion._compiler.backend import CuteBackend
+    from helion._compiler.cute.backend import CuteBackend
     from helion._compiler.cute.cute_flash import flash_structural_leaf_from_config
     from helion.autotuner.config_generation import ConfigGeneration
     from helion.autotuner.config_spec import BlockSizeSpec
@@ -5073,7 +5085,8 @@ def test_attention_compound_projection_uses_shape_config_generation(
     spec = ConfigSpec(backend=CuteBackend())
     for block_id, target in enumerate((1, 128, 128)):
         spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=target))
-    spec.enable_cute_flash_search(
+    enable_cute_flash_search(
+        spec,
         head_dim=128,
         num_kv=256,
         num_bh=64,
@@ -5090,7 +5103,7 @@ def test_attention_compound_projection_uses_shape_config_generation(
     source_family = "fa4" if causal else "fa4_2cta"
     source = next(
         config.config
-        for config in generation.flash_deterministic_population_configs()
+        for config in generation.extension.deterministic_population_configs()
         if (
             (leaf := flash_structural_leaf_from_config(config.config)) is not None
             and leaf.pipeline_family == source_family
@@ -5292,7 +5305,7 @@ def test_attention_required_full_autotune_rejects_schedule_anchor_producer_omiss
         _full_autotune_trial_with_complete_schedule_anchors()
     )
     monkeypatch.setattr(
-        _FixtureConfigGeneration,
+        _FixtureGenerationExtension,
         "flash_low_confound_schedule_anchor_configs",
         lambda _self: [],
     )
@@ -6564,7 +6577,11 @@ def test_attention_structural_retention_mirror_matches_live_capacity_selector():
     assert policy is not None
     search = LFBOPatternSearch.__new__(LFBOPatternSearch)
     search.config_spec = SimpleNamespace(cute_flash_search_enabled=True)
-    search.config_gen = SimpleNamespace(flash_pipeline_lane_catalog=dict)
+    search.config_gen = SimpleNamespace(
+        extension=SimpleNamespace(
+            flash_pipeline_lane_catalog=dict,
+        ),
+    )
     search.flash_structural_search = policy
     search._autotune_metrics = SimpleNamespace(search_phase_metrics={})
     search.population = population
@@ -6969,7 +6986,10 @@ def _cached_exact_small_space_trial_with_exhausted_clc():
         hashlib.sha256(
             json.dumps(config.config, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()[:16]: dict(config.config)
-        for (leaf, _value), config in generation.flash_clc_lane_witnesses().items()
+        for (
+            leaf,
+            _value,
+        ), config in generation.extension.flash_clc_lane_witnesses().items()
         if leaf.pipeline_family == "fa4_clc"
     }
     clc_configs = [witness_by_id[witness] for witness in witnesses]
@@ -7337,7 +7357,7 @@ def _cached_full_autotune_trial_with_reused_clc_combination():
     witness_configs = {
         config_id(dict(config.config)): dict(config.config)
         for (witness_leaf, _value), config in (
-            generation.flash_clc_lane_witnesses().items()
+            generation.extension.flash_clc_lane_witnesses().items()
         )
         if witness_leaf.pipeline_family == "fa4_clc"
     }
@@ -8223,14 +8243,14 @@ def test_attention_strict_initial_population_replay_uses_seed_without_rng_leak()
     generation = _fresh_full_autotune_config_generation()
     original_state = random.getstate()
     try:
-        required_configs = set(generation.flash_deterministic_population_configs())
+        required_configs = set(generation.extension.deterministic_population_configs())
         required_configs.update(
             config for _flat, config in generation.seed_flat_config_pairs()
         )
         required_ids = {canonical_config_id(config) for config in required_configs}
         initial_population_size = max(100, len(required_ids) + 1)
         assert (
-            generation.flash_exact_effective_search_space_configs(
+            generation.extension.exact_effective_search_space_configs(
                 initial_population_size
             )
             is None
@@ -8570,6 +8590,8 @@ def test_attention_capture_autotune_metrics_records_search_counts():
         num_compile_failures=1,
         num_worker_failures=2,
         num_isolated_rebenchmark_timeouts=4,
+        num_worker_job_exceptions=7,
+        num_isolated_rebenchmark_exceptions=5,
         num_accuracy_failures=3,
         num_successful_candidate_measurements=9,
         num_unique_sources=11,
@@ -8592,6 +8614,8 @@ def test_attention_capture_autotune_metrics_records_search_counts():
             "num_compile_failures": 1,
             "num_worker_failures": 2,
             "num_isolated_rebenchmark_timeouts": 4,
+            "num_worker_job_exceptions": 7,
+            "num_isolated_rebenchmark_exceptions": 5,
             "num_accuracy_failures": 3,
             "num_successful_candidate_measurements": 9,
             "num_unique_sources": 11,
@@ -8686,7 +8710,7 @@ def test_attention_output_epilogue_semantics() -> None:
 
 
 def test_attention_relu_example_baselines_match_relu_sdpa() -> None:
-    attention_example = importlib.import_module("examples.attention")
+    attention_example = import_example("attention")
     q = torch.randn(1, 1, 4, 4)
     k = torch.randn_like(q)
     v = torch.randn_like(q)
@@ -10965,11 +10989,13 @@ def test_cudagraph_replay_wraps_callable(monkeypatch):
 
     fake_cuda = _FakeCuda()
     monkeypatch.setattr(benchmarking, "torch", _fake_torch(fake_cuda))
-    monkeypatch.setattr(
-        helion_runtime,
-        "cute_cuda_graph",
-        lambda: _FakeCuteGraphContext(fake_cuda),
-    )
+    capture_streams = []
+
+    def cute_cuda_graph(*, stream):
+        capture_streams.append(stream)
+        return _FakeCuteGraphContext(fake_cuda)
+
+    monkeypatch.setattr(helion_runtime, "cute_cuda_graph", cute_cuda_graph)
     monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
     calls = []
 
@@ -10982,6 +11008,12 @@ def test_cudagraph_replay_wraps_callable(monkeypatch):
     assert replay() == 2
     assert calls == ["call", "call"]
     assert fake_cuda.graph_obj.replay_count == 1
+    # The capture names its own stream (not the process-wide default of
+    # ``torch.cuda.graph``), which waited for what the caller had queued,
+    # and the caller's stream waited for the warm-up call on it.
+    (stream,) = capture_streams
+    assert stream.waited_stream is fake_cuda.current_stream_obj
+    assert fake_cuda.current_stream_obj.waited_stream is stream
 
 
 def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):
@@ -10994,8 +11026,10 @@ def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):
         seen.append(("compute_repeat", default_cudagraph))
         return 1
 
-    def interleaved_bench(fns, *, repeat, desc=None, default_cudagraph=False):
-        seen.append(("interleaved_bench", default_cudagraph))
+    def interleaved_bench(
+        fns, *, repeat, desc=None, default_cudagraph=False, process_group_name=None
+    ):
+        seen.append(("interleaved_bench", default_cudagraph, process_group_name))
         return [1.0, 2.0]
 
     monkeypatch.setattr(testing, "compute_repeat", compute_repeat)
@@ -11003,8 +11037,86 @@ def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):
 
     testing.run_example(lambda x: x + 1, lambda x: x + 1, (torch.ones(1),))
 
-    assert seen == [("compute_repeat", True), ("interleaved_bench", True)]
+    assert seen == [("compute_repeat", True), ("interleaved_bench", True, None)]
     assert "HELION_BENCHMARK_CUDAGRAPH" not in os.environ
+    # The interleaved pass runs in the example's group, as do_bench does: its
+    # ranks agree on captures and batch sizes, so a kernel that holds a
+    # collective is launched as often on every rank.
+    seen.clear()
+    monkeypatch.setattr(
+        testing, "_clone_args", lambda args, process_group_name=None: args
+    )
+    testing.run_example(
+        lambda x: x + 1, lambda x: x + 1, (torch.ones(1),), process_group_name="pg"
+    )
+    assert seen == [("compute_repeat", True), ("interleaved_bench", True, "pg")]
+
+
+def test_generic_interleaved_bench_agrees_its_cap_across_ranks(monkeypatch):
+    """The wall-clock interleaved bench captures nothing, so its ranks run
+    each function as often as its repeat says: under ``max_total_ms`` each
+    rank sizes the cap from its own sweep, and they take one count."""
+    synced: list[tuple[object, str | None]] = []
+
+    def sync_object(obj, process_group_name=None):
+        synced.append((obj, process_group_name))
+        return 2
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        benchmarking, "_interleaved_repeat_cap", lambda fns, clear, max_total_ms: 5
+    )
+    monkeypatch.setattr(benchmarking, "sync_object", sync_object)
+    timings = benchmarking.interleaved_bench_generic(
+        [lambda: calls.append(1)], repeat=10, max_total_ms=1.0, process_group_name="pg"
+    )
+    assert synced == [(5, "pg")]
+    assert len(timings) == 1
+    # one warm-up call and the agreed two
+    assert len(calls) == 3
+
+
+def test_ranks_agree_on_each_graph_capture(monkeypatch):
+    """A capture that fails on one rank of a process group leaves every
+    rank's call eager: the timers size batches and repetitions from whether
+    a call is a replay, and a collective launched a different number of
+    times on each rank hangs."""
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    replay = object()
+    asked: list[tuple[bool, str | None]] = []
+    agree = [True]
+
+    def all_ranks_agree(flag, process_group_name=None):
+        asked.append((flag, process_group_name))
+        return flag and agree[0]
+
+    def fn() -> None:
+        pass
+
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", lambda fn: replay)
+    monkeypatch.setattr(benchmarking, "all_ranks_agree", all_ranks_agree)
+    got = benchmarking._maybe_cudagraph_replay(
+        fn, default_enabled=True, process_group_name="pg"
+    )
+    assert got is replay
+    agree[0] = False
+    got = benchmarking._maybe_cudagraph_replay(
+        fn, default_enabled=True, process_group_name="pg"
+    )
+    assert got is fn
+
+    def fails(fn):
+        raise RuntimeError("operation not permitted when stream is capturing")
+
+    agree[0] = True
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", fails)
+    got = benchmarking._maybe_cudagraph_replay(
+        fn, default_enabled=True, process_group_name="pg"
+    )
+    assert got is fn
+    # (each rank says whether its capture worked, the failed one included)
+    assert asked == [(True, "pg"), (True, "pg"), (False, "pg")]
 
 
 def test_cudagraph_auto_falls_back_when_unavailable(monkeypatch):
@@ -11027,3 +11139,81 @@ def test_cudagraph_auto_skips_nested_capture(monkeypatch):
         return "nested"
 
     assert benchmarking._maybe_cudagraph_replay(fn) is fn
+
+
+def _two_launch_host(a: object) -> object:
+    return a
+
+
+_two_launch_host._helion_cute_kernels = (object(), object())  # pyrefly: ignore [missing-attribute]
+_two_launch_host._helion_cute_launches = 2  # pyrefly: ignore [missing-attribute]
+
+
+def _two_variant_host(a: object) -> object:
+    return a
+
+
+# A bounded cache declares two kernels and launches one of them.
+_two_variant_host._helion_cute_kernels = (object(), object())  # pyrefly: ignore [missing-attribute]
+
+
+def _one_launch_host(a: object) -> object:
+    return a
+
+
+_one_launch_host._helion_cute_kernels = (object(),)  # pyrefly: ignore [missing-attribute]
+
+
+def test_multi_launch_calls_are_timed_as_graph_replays(monkeypatch) -> None:
+    # A generated host function that launches two kernels on every call (the
+    # split-K workspace schedule's producer and reducer) is timed as a CUDA
+    # graph replay where the caller's window asks for it, so its host launch
+    # gap stays out of the reading; one launch keeps the eager call (a bounded
+    # cache declares two kernels and launches one), and
+    # HELION_BENCHMARK_CUDAGRAPH=0 still opts out.
+    two = functools.partial(_two_launch_host, 1)
+    one = functools.partial(_one_launch_host, 1)
+    variants = functools.partial(_two_variant_host, 1)
+    assert benchmarking._launches_several_kernels(two)
+    assert not benchmarking._launches_several_kernels(one)
+    assert not benchmarking._launches_several_kernels(variants)
+    assert not benchmarking._launches_several_kernels(lambda: None)
+    captured = []
+
+    def replay_of(fn):
+        captured.append(fn)
+        return lambda: "replayed"
+
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", replay_of)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    assert (
+        benchmarking._maybe_cudagraph_replay(two, replay_launches=True)() == "replayed"
+    )
+    assert captured == [two]
+    # only a window that reads the replay like its rivals asks for it
+    assert benchmarking._maybe_cudagraph_replay(two) is two
+    assert benchmarking._maybe_cudagraph_replay(one, replay_launches=True) is one
+    assert (
+        benchmarking._maybe_cudagraph_replay(variants, replay_launches=True) is variants
+    )
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "0")
+    assert benchmarking._maybe_cudagraph_replay(two, replay_launches=True) is two
+
+
+def test_search_trace_reads_only_the_replays_several_kernels_ask_for(
+    monkeypatch,
+) -> None:
+    # do_bench reads a search's candidate from the trace when its replay is
+    # one the call's several kernels asked for, as it reads the eager calls
+    # of the candidate's one-kernel rivals; a replay the caller or
+    # HELION_BENCHMARK_CUDAGRAPH=1 asked for keeps the batched event timer.
+    two = functools.partial(_two_launch_host, 1)
+    one = functools.partial(_one_launch_host, 1)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    assert benchmarking._replays_for_launches(two, default_cudagraph=False)
+    assert not benchmarking._replays_for_launches(one, default_cudagraph=False)
+    assert not benchmarking._replays_for_launches(two, default_cudagraph=True)
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    assert not benchmarking._replays_for_launches(two, default_cudagraph=False)

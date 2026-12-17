@@ -14,6 +14,8 @@ from test.test_cute_rolled_online_epilogue import _program
 from helion._compiler.cute import register_row_reduction
 from helion._compiler.cute import scalar_epilogue
 
+pytestmark = pytest.mark.cpu_only
+
 if TYPE_CHECKING:
     from helion._compiler.device_function import DeviceFunction
 
@@ -133,16 +135,19 @@ def test_register_row_loop_indices_do_not_capture_an_existing_name() -> None:
     witnesses: dict[str, list[ast.stmt]] = {}
 
     def intercept(
-        body: list[ast.stmt], constants: dict[str, int] | None
+        body: list[ast.stmt],
+        constants: dict[str, int] | None,
+        *,
+        rename_groups: dict[str, str] | None,
     ) -> list[ast.stmt]:
         synthetic = [
             *ast.parse("_register_index_0 = cutlass.Int32(123)").body,
             *ast.parse(ast.unparse(ast.Module(body=body, type_ignores=[]))).body,
             *ast.parse("saved_index = _register_index_0").body,
         ]
-        changed = original(synthetic, constants)
+        changed = original(synthetic, constants, rename_groups=rename_groups)
         witnesses["body"] = changed
-        return original(body, constants)
+        return original(body, constants, rename_groups=rename_groups)
 
     config = _config(epilogue=False)
     config.config["cute_register_row"] = True

@@ -5,26 +5,32 @@ from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
 
-from examples.softmax import softmax_bwd
 import pytest
 import torch
 
-from test._cute_binding import _cpu_bind
-from test._cute_binding import _mock_cuda_unavailable
+from test.cute_population_contracts import checked_initial_population
 
 import helion
-from helion._compiler.autotuner_heuristics.cute_resident_sequence import (
+from helion._compiler.cute.autotune.heuristics.cute_resident_sequence import (
     CuteResidentSequenceHeuristic,
 )
+from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.softmax_bwd_kernels import softmax_bwd_rounded_tile_sums
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.pattern_search import PatternSearch
+import helion.language as hl
 
-pytestmark = skipUnlessBackends(["cute"])
+softmax_bwd = import_example("softmax").softmax_bwd
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
 
     from helion.runtime.kernel import BoundKernel
@@ -33,10 +39,10 @@ if TYPE_CHECKING:
 @pytest.fixture(scope="module", autouse=True)
 def _forbid_cuda() -> Iterator[None]:
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
         patch(
-            "helion._compiler.reduction_strategy._cute_shared_memory_budget_bytes",
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
             return_value=232448,
         ),
     ):
@@ -44,10 +50,15 @@ def _forbid_cuda() -> Iterator[None]:
 
 
 def _bind(
-    rows: int, columns: int, *, static: bool = True, flags: bool = True
+    rows: int,
+    columns: int,
+    *,
+    static: bool = True,
+    flags: bool = True,
+    fn: Callable[..., torch.Tensor] = softmax_bwd_rounded_tile_sums,
 ) -> tuple[BoundKernel, tuple[torch.Tensor, torch.Tensor]]:
     kernel = helion.kernel(
-        softmax_bwd.fn,
+        fn,
         backend="cute",
         static_shapes=static,
         autotune_effort="none",
@@ -61,7 +72,7 @@ def _bind(
         torch.empty((rows, columns), dtype=torch.float16),
         torch.empty((rows, columns), dtype=torch.float16),
     )
-    return _cpu_bind(kernel, args), args
+    return cpu_bind(kernel, args), args
 
 
 def _seeds(bound: BoundKernel) -> list[helion.Config]:
@@ -95,7 +106,8 @@ def _initial_population(
             initial_population=profile.initial_population if count is None else count,
             initial_population_strategy=InitialPopulationStrategy.FROM_RANDOM,
         )
-        flats = search._generate_initial_population_flat()
+        # The budgeted rows; compiler coverage witnesses follow them.
+        flats = checked_initial_population(search)[: search.initial_population]
         configs = [search.config_gen.unflatten(flat) for flat in flats]
         assert [search.config_gen.flatten(config) for config in configs] == flats
         assert configs[0] == search.config_gen.unflatten(
@@ -174,6 +186,29 @@ def test_wide_reload_seed_finishes_one_reduction_per_original_tile(
                 and node.target.id.startswith(("lane_", "vec_lane_"))
             ):
                 assert not any(reduction in ast.walk(node) for reduction in reductions)
+
+
+def test_example_keeps_its_wide_reload_seed() -> None:
+    # The other tests bind a copy of the example's earlier form, whose rounded
+    # tile sums they read. The example keeps its tile sums in FP32, and its
+    # wide reload seed still finishes one reduction per original tile.
+    bound, _args = _bind(4096, 4096, fn=softmax_bwd.fn)
+    seeds = [
+        seed
+        for seed in _seeds(bound)
+        if seed.num_threads[1] >= 512 and seed["cute_reduction_sequence"] == "reload"
+    ]
+    assert seeds
+    source = bound.to_code(seeds[0])
+    assert "sequence_acc" in source
+    assert "sequence_values" not in source
+    reductions = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cute.arch.warp_reduction_sum"
+    ]
+    assert len(reductions) == 1
 
 
 def test_existing_seed_prefix_and_primary_remain_stable(
@@ -256,7 +291,10 @@ def test_wide_seeds_keep_owned_lane_and_tile_constraints(
         assert seed.block_sizes[1] >= 2 * seed.num_threads[1] * vector
         assert seed.block_sizes[1] // seed.num_threads[1] <= 128
         assert seed.num_threads[0] * seed.num_threads[1] <= 1024
-    with patch.object(bound.config_spec.block_sizes[1], "max_size", columns // 2):
+    block = bound.config_spec.block_sizes[1]
+    original_max = block.max_size
+    try:
+        block.max_size = columns // 2
         assert bound.host_function is not None
         with bound.env:
             assert (
@@ -265,6 +303,8 @@ def test_wide_seeds_keep_owned_lane_and_tile_constraints(
                 )
                 is None
             )
+    finally:
+        block.max_size = original_max
 
 
 def test_full_population_reaches_two_level_cache_reload_seed() -> None:
@@ -286,3 +326,147 @@ def test_full_population_reaches_two_level_cache_reload_seed() -> None:
     assert "sequence_acc" in code
     assert "_cute_load_l1_l2_evict_last" in code
     assert "_cute_load_l1_l2_evict_first" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows(x: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
+    # A row sum, its statistic stored, the row re-read and centered: two
+    # sibling loops over the row, as a looped BatchNorm's.
+    out = torch.empty_like(x)
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            acc = acc + torch.sum(x[tile_m, tile_n].to(torch.float32), -1)
+        stats[tile_m] = acc
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = (
+                x[tile_m, tile_n].to(torch.float32) - acc[:, None]
+            ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _running_rows(x: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
+    # The same with the statistic updated in place between the loops, as a
+    # BatchNorm in training updates its running statistics.
+    out = torch.empty_like(x)
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            acc = acc + torch.sum(x[tile_m, tile_n].to(torch.float32), -1)
+        stats[tile_m] = stats[tile_m] * 0.9 + acc * 0.1
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = (
+                x[tile_m, tile_n].to(torch.float32) - acc[:, None]
+            ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rewritten_rows(x: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
+    # The row itself centered in place.
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            acc = acc + torch.sum(x[tile_m, tile_n].to(torch.float32), -1)
+        stats[tile_m] = acc
+        for tile_n in hl.tile(n):
+            x[tile_m, tile_n] = (x[tile_m, tile_n].to(torch.float32) - acc[:, None]).to(
+                x.dtype
+            )
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _counted_rows(x: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
+    # A per-row count updated in place before the loops, apart from the
+    # reduction.
+    out = torch.empty_like(x)
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        stats[tile_m] = stats[tile_m] + 1
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            acc = acc + torch.sum(x[tile_m, tile_n].to(torch.float32), -1)
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = (
+                x[tile_m, tile_n].to(torch.float32) - acc[:, None]
+            ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _doubled_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    # A second tensor doubled in place, element by element, in a third
+    # loop that no reduction feeds.
+    out = torch.empty_like(x)
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            acc = acc + torch.sum(x[tile_m, tile_n].to(torch.float32), -1)
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = (
+                x[tile_m, tile_n].to(torch.float32) - acc[:, None]
+            ).to(x.dtype)
+        for tile_n in hl.tile(n):
+            y[tile_m, tile_n] = y[tile_m, tile_n] * 2
+    return out
+
+
+def _rows_args() -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty(256, 4096, dtype=torch.bfloat16), torch.zeros(256)
+
+
+def test_a_kernel_that_writes_a_tensor_it_reads_gets_no_resident_seeds() -> None:
+    # The resident and reload schedules refuse every layout of a kernel
+    # that stores into a tensor it also loads, wherever the two accesses
+    # are (between the loops, before them apart from the reduction, a row
+    # rewritten in place, a tensor doubled in a loop no reduction feeds):
+    # with the filter off, a resident and a reload seed of each raise; with
+    # it on, the family plants none. A kernel that only stores its
+    # statistic keeps them, and they compile.
+    plain = cpu_bind(_centered_rows, _rows_args())
+    seeds = _seeds(plain)
+    assert {seed["cute_reduction_sequence"] for seed in seeds} == {
+        "resident",
+        "reload",
+    }
+    plain.to_code(seeds[0])
+    second = torch.empty(256, 4096, dtype=torch.bfloat16)
+    for kernel, args in (
+        (_running_rows, _rows_args()),
+        (_rewritten_rows, _rows_args()),
+        (_counted_rows, _rows_args()),
+        (_doubled_rows, (_rows_args()[0], second)),
+    ):
+        bound = cpu_bind(kernel, args)
+        assert bound.host_function is not None
+        with bound.env:
+            assert (
+                CuteResidentSequenceHeuristic.get_seed_configs(
+                    bound.env, bound.host_function.device_ir
+                )
+                is None
+            )
+            with patch.object(
+                CuteResidentSequenceHeuristic,
+                "_writes_what_it_reads",
+                return_value=False,
+            ):
+                unfiltered = CuteResidentSequenceHeuristic.get_seed_configs(
+                    bound.env, bound.host_function.device_ir
+                )
+        assert unfiltered
+        for schedule in ("resident", "reload"):
+            seed = next(
+                s for s in unfiltered if s["cute_reduction_sequence"] == schedule
+            )
+            with pytest.raises(
+                helion.exc.BackendUnsupported,
+                match="race on a tensor|reduction sequence proof declined",
+            ):
+                bound.to_code(seed)

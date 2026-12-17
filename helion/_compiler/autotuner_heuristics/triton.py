@@ -12,8 +12,11 @@ from typing import cast
 
 import torch
 
+from ..._compat import get_triton_version
+from ..._utils import next_power_of_2
 from ..._utils import prev_power_of_2
 from ...autotuner.config_fragment import EnumFragment
+from ...autotuner.config_fragment import PowerOfTwoFragment
 from ...autotuner.config_spec import FULL_EXTENT_CATEGORIES
 from ...autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from ...autotuner.config_spec import DotAxes
@@ -25,7 +28,9 @@ from ...autotuner.config_spec import LoopAxisFact
 from ...autotuner.config_spec import ReductionCategory
 from ...exc import InvalidConfig
 from ...runtime.config import Config
-from ..compile_environment import _symint_sympy_expr
+from ..mxfp8 import find_packed_mxfp8
+from ..mxfp8 import native_packed_mxfp8_target
+from ..variable_origin import GridOrigin
 from .common import clamp_block_size_targets
 from .common import dedupe_configs
 from .common import matches_hardware
@@ -37,11 +42,15 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
 
+    import sympy
+
+    from ...autotuner.block_id_sequence import BlockIdSequence
     from ...autotuner.config_spec import BlockSizeSpec
     from ...autotuner.config_spec import ConfigSpec
     from ...autotuner.config_spec import MatmulFact
     from ...autotuner.config_spec import PointwiseElementwiseFact
     from ...autotuner.config_spec import ReductionDescriptor
+    from ...autotuner.config_spec import ReductionOperand
     from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
     from .common import HardwareTarget
@@ -113,6 +122,12 @@ class TritonSkinnyGemmHeuristic(AutotunerHeuristic):
             or fact.k_block_id is None
         ):
             return False
+        # The seed sizes M, N and K, each in a slot of its own; a spec with
+        # another tunable axis would not take it.
+        mnk = {fact.m_block_id, fact.n_block_id, fact.k_block_id}
+        slots = {block_spec.block_id for block_spec in env.config_spec.block_sizes}
+        if len(mnk) != 3 or slots != mnk:
+            return False
         if max(fact.static_m, fact.static_n) < cls.MIN_ASPECT_RATIO * min(
             fact.static_m, fact.static_n
         ):
@@ -148,13 +163,267 @@ class TritonSkinnyGemmHeuristic(AutotunerHeuristic):
             ],
         )
         assert block_sizes is not None
-        return Config(block_sizes=block_sizes)
+        # The sizes come in M, N, K order; a config lists its block sizes in
+        # the order of the spec's slots (an [n, m] tile loop puts N first),
+        # which are those three (``is_eligible``).
+        by_block_id = dict(
+            zip(
+                (fact.m_block_id, fact.n_block_id, fact.k_block_id),
+                block_sizes,
+                strict=True,
+            )
+        )
+        return Config(
+            block_sizes=[
+                by_block_id[block_spec.block_id]
+                for block_spec in env.config_spec.block_sizes
+            ]
+        )
+
+
+class TritonAmdCdnaMatmulHeuristic(AutotunerHeuristic):
+    """Search seeds for a kernel that is one GEMM tile loop, on AMD gfx950
+    (MI350): one matmul of fp16, bf16 or fp8 (e4m3fn, e5m2) operands
+    (``_batched_static_matmul_fact``) whose result a store writes, in a
+    kernel whose only root loop tiles its M and N axes and, besides them,
+    only tunable axes other than the matmul's K block (batch axes), every
+    one of them and the K loop of int extent (not symbolic).
+
+    A full-effort search of such a GEMM starts from random configs whose
+    best, on MI350, runs several times slower than the config the search
+    ends on, and a quick search starts from the default and the compiler's
+    seeds alone; so where a search settles depends on which tiles it finds
+    early. These seeds are the MFMA tile families that searches on MI350
+    selected for fp16, bf16 and fp8 GEMMs (256x256, 128x256, 256x128 and
+    128x128 output tiles over 128 bytes of K), with the epilogue those
+    searches paired them with: 16x16 MFMA, two waves per EU and flat
+    non-temporal stores of the dot result, with L2 grouping along the
+    longer output axis where the tile loop is over the two output axes. A
+    family is offered only where the problem has at least
+    ``MIN_WAVE_FRACTION`` of a wave of its output tiles, so that no seed
+    leaves most compute units idle.
+
+    The seeds are search candidates only: they never become the
+    autotune-off default (``promote_seed_to_default`` stays False). Each
+    one is normalized by the kernel's own spec, and a seed the spec rejects
+    is left out.
+    """
+
+    name = "triton_amd_cdna_matmul"
+    backend = "triton"
+    HARDWARE_TARGETS: ClassVar[tuple[HardwareTarget, ...]] = (("rocm", "gfx950"),)
+    # The tiles offered depend on how many of them fill the device
+    # (``ConfigSpec.num_sm``).
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+    # (block_m, block_n, num_warps, num_stages) of each family, best first;
+    # block_k is K_BYTES of the operand dtype.
+    TILES: ClassVar[tuple[tuple[int, int, int, int], ...]] = (
+        (256, 256, 8, 2),
+        (128, 256, 16, 3),
+        (256, 128, 16, 3),
+        (128, 128, 4, 2),
+    )
+    # The operand dtypes (both operands alike) the families were chosen for.
+    # Packed fp4 and the e8m0 scale type are 1-byte floats as well, and not
+    # these.
+    DTYPES: ClassVar[frozenset[torch.dtype]] = frozenset(
+        {torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2}
+    )
+    # Bytes of K per tile: 64 bf16/fp16 or 128 fp8 elements.
+    K_BYTES = 128
+    # A family is offered when its output tiles cover at least this share of
+    # the device's compute units.
+    MIN_WAVE_FRACTION = 0.75
+    L2_GROUPING = 4
+    WAVES_PER_EU = 2
+    MATRIX_INSTR_NONKDIM = 16
+
+    @classmethod
+    def _eligible_fact(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> MatmulFact | None:
+        spec = env.config_spec
+        if not spec.has_dot_stores or not matches_hardware(env, cls.HARDWARE_TARGETS):
+            return None
+        fact = _batched_static_matmul_fact(spec)
+        if (
+            fact is None
+            or fact.lhs_dtype != fact.rhs_dtype
+            or fact.lhs_dtype not in cls.DTYPES
+        ):
+            return None
+        # The kernel's one root loop tiles the GEMM's M and N, and besides
+        # them only tunable axes other than the matmul's K block: batch axes,
+        # which ``_seeds`` counts. With another root loop, the K block or a
+        # fixed tile in it, the programs of the grid are no longer the GEMM's
+        # output tiles alone. (A partition of K that the kernel indexes
+        # itself, with a chunk of int extent, is a batch axis of a batched
+        # GEMM over the chunk.)
+        roots = device_ir.grid_block_ids
+        tunable = {block_spec.block_id for block_spec in spec.block_sizes}
+        if len(roots) != 1 or not (
+            {fact.m_block_id, fact.n_block_id}
+            <= {*roots[0]}
+            <= tunable - {fact.k_block_id}
+        ):
+            return None
+        if not all(
+            block_id is not None and isinstance(env.block_sizes[block_id].size, int)
+            for block_id in (*roots[0], fact.k_block_id)
+        ):
+            # A symbolic extent of an axis the seeds size or count (a
+            # ``static_shapes=False`` kernel, an int argument, a split-K
+            # kernel's K loop over the range of an outer tile) leaves a size
+            # hint (``MatmulFact``, ``BlockSizeSpec.size_hint``) in place of
+            # the extent that every call of the bound kernel has.
+            return None
+        return fact
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return bool(cls._seeds(env, device_ir))
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls._seeds(env, device_ir)
+        return seeds[0] if seeds else None
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        return cls._seeds(env, device_ir) or None
+
+    @classmethod
+    def _seeds(cls, env: CompileEnvironment, device_ir: DeviceIR) -> list[Config]:
+        fact = cls._eligible_fact(env, device_ir)
+        if fact is None:
+            return []
+        assert fact.static_m is not None
+        assert fact.static_n is not None
+        assert fact.static_k is not None
+        spec = env.config_spec
+        num_sm = max(1, spec.num_sm)
+        block_k = cls.K_BYTES // fact.lhs_dtype.itemsize
+        # Programs along the batch axes, which the seeds tile one at a time
+        # (``_seed``). Every tunable axis besides M/N/K is a root-loop axis
+        # (``_batched_static_matmul_fact``), and the GEMM's tile loop is the
+        # only root loop (``_eligible_fact``).
+        batch = math.prod(
+            math.ceil(block_spec.size_hint / cls._batch_block(block_spec))
+            for block_spec in spec.block_sizes
+            if block_spec.block_id
+            not in (fact.m_block_id, fact.n_block_id, fact.k_block_id)
+        )
+        seeds: list[Config] = []
+        for block_m, block_n, num_warps, num_stages in cls.TILES:
+            tiles = (
+                math.ceil(fact.static_m / block_m)
+                * math.ceil(fact.static_n / block_n)
+                * batch
+            )
+            if tiles < cls.MIN_WAVE_FRACTION * num_sm:
+                continue
+            seed = cls._seed(
+                env, fact, (block_m, block_n, block_k), num_warps, num_stages
+            )
+            if seed is not None:
+                seeds.append(seed)
+        return dedupe_configs(seeds)
+
+    @staticmethod
+    def _batch_block(block_spec: BlockSizeSpec) -> int:
+        """The block size of a batch axis in a seed: its least."""
+        return max(1, block_spec.min_size, block_spec.autotuner_min)
+
+    @staticmethod
+    def _loop_order(block_ids: list[int], output_sizes: dict[int, int]) -> list[int]:
+        """The order of one loop in a seed. A group holds L2_GROUPING tiles of
+        the tile loop's first axis and every tile of its second
+        (``L2GroupingProgramIDs``): in a loop over just the two output axes,
+        written either way round, the longer goes first, so that the programs
+        running together cover a squarer block of the output. Any other loop
+        keeps its written order."""
+        if len(block_ids) == 2 and {*block_ids} == {*output_sizes}:
+            first, second = block_ids
+            if output_sizes[first] < output_sizes[second]:
+                return [1, 0]
+        return [*range(len(block_ids))]
+
+    @classmethod
+    def _seed(
+        cls,
+        env: CompileEnvironment,
+        fact: MatmulFact,
+        targets: tuple[int, int, int],
+        num_warps: int,
+        num_stages: int,
+    ) -> Config | None:
+        spec = env.config_spec
+        assert fact.static_m is not None
+        assert fact.static_n is not None
+        assert fact.static_k is not None
+        assert fact.m_block_id is not None
+        assert fact.n_block_id is not None
+        assert fact.k_block_id is not None
+        mnk = clamp_block_size_targets(
+            env,
+            [
+                (fact.m_block_id, fact.static_m, targets[0]),
+                (fact.n_block_id, fact.static_n, targets[1]),
+                (fact.k_block_id, fact.static_k, targets[2]),
+            ],
+        )
+        if mnk is None or tuple(mnk[:2]) != targets[:2]:
+            # A tile the problem cannot hold is no member of the family.
+            return None
+        by_block_id = dict(
+            zip((fact.m_block_id, fact.n_block_id, fact.k_block_id), mnk, strict=True)
+        )
+        raw: dict[str, Any] = {
+            # Every other tunable axis is a batch axis of the tile loop
+            # (``_seeds``): one tile of it a program.
+            "block_sizes": [
+                by_block_id.get(block_spec.block_id, cls._batch_block(block_spec))
+                for block_spec in spec.block_sizes
+            ],
+            "num_warps": num_warps,
+            "num_stages": num_stages,
+        }
+        if spec.l2_groupings:
+            raw["l2_groupings"] = [cls.L2_GROUPING] * len(spec.l2_groupings)
+            output_sizes = {
+                fact.m_block_id: fact.static_m,
+                fact.n_block_id: fact.static_n,
+            }
+            raw["loop_orders"] = [
+                cls._loop_order(order.block_ids, output_sizes)
+                for order in spec.loop_orders
+            ]
+        if spec.supports_config_key("waves_per_eu"):
+            raw["waves_per_eu"] = cls.WAVES_PER_EU
+        if spec.supports_config_key("matrix_instr_nonkdim"):
+            raw["matrix_instr_nonkdim"] = cls.MATRIX_INSTR_NONKDIM
+        if spec.supports_config_key("flatten_dot_stores"):
+            raw["flatten_dot_stores"] = True
+            if len(spec.store_indices) == 1 and spec.store_cache_modifiers.length == 1:
+                # The kernel's one store writes the dot result: non-temporal,
+                # which only pays off with the flat form.
+                raw["store_cache_modifiers"] = [".cs"]
+        try:
+            spec.normalize(raw)
+        except InvalidConfig:
+            return None
+        return Config(**raw)
 
 
 def _is_fp8_matmul_fact(fact: MatmulFact) -> bool:
-    """True when BOTH dot operands are fp8 (a 1-byte floating dtype). A 1-byte float is fp8
-    by construction (int8/uint8/bool are not ``is_floating_point``), so this needs no explicit
-    enum of the fp8 variants. The budget seed deliberately declines this case — see
+    """True when BOTH dot operands have a 1-byte floating dtype (int8/uint8/bool are
+    not ``is_floating_point``): the fp8 operand formats, but also the e8m0 scale
+    format (``float8_e8m0fnu``) and packed fp4 (``float4_e2m1fn_x2``), which PyTorch
+    counts as floating point too. The budget seed deliberately declines this case — see
     ``TritonH100MatmulHeuristic.is_eligible`` for the (Triton fp8-accumulator) reason."""
     return all(
         d.is_floating_point and d.itemsize == 1
@@ -321,6 +590,401 @@ def _h100_build_block_sizes(
         v = min(v, bs_spec.max_size)
         out.append(v)
     return out
+
+
+def _grid_partition_tunable(
+    env: CompileEnvironment, device_ir: DeviceIR, k_block_id: int
+) -> str | None:
+    """The power-of-two user tunable that sizes a root-grid axis the K loop's
+    bounds use: a split-K kernel's partition count, whatever the kernel
+    names it."""
+    k_bounds = _device_loop_bounds(device_ir, k_block_id) or ()
+    host_function = device_ir.host_function
+    origins = {} if host_function is None else host_function.expr_to_origin
+    k_axes = {
+        origin.origin.block_id
+        for value in k_bounds
+        if isinstance(value, torch.SymInt)
+        for symbol in value._sympy_().free_symbols
+        if (origin := origins.get(cast("sympy.Symbol", symbol))) is not None
+        and isinstance(origin.origin, GridOrigin)
+    }
+    keys = set()
+    for grid_ids in device_ir.grid_block_ids:
+        for block_id in grid_ids:
+            size = env.block_sizes[block_id].size
+            if block_id not in k_axes or not isinstance(size, torch.SymInt):
+                continue
+            expression = env.config_value_expressions.get(
+                cast("sympy.Expr", size._sympy_())
+            )
+            if (
+                expression is None
+                or expression.operation != "config"
+                or len(expression.arguments) != 1
+                or not isinstance(expression.arguments[0], str)
+            ):
+                continue
+            key = expression.arguments[0]
+            if isinstance(
+                env.config_spec.user_defined_tunables.get(key), PowerOfTwoFragment
+            ):
+                keys.add(key)
+    return keys.pop() if len(keys) == 1 else None
+
+
+def _device_loop_bounds(
+    device_ir: DeviceIR, block_id: int
+) -> tuple[object, object] | None:
+    """The traced begin and end of the device loop over ``block_id``."""
+    # device_ir imports the heuristic registry; import it on use.
+    from ..device_ir import control_flow_parent_entries
+    from ..device_ir import device_loop_bounds
+
+    parents = {
+        child: node
+        for child, (node, _slot) in control_flow_parent_entries(
+            device_ir.graphs
+        ).items()
+    }
+    return next(
+        (
+            bounds
+            for info in device_ir.graphs
+            if (bounds := device_loop_bounds(info, parents, block_id)) is not None
+        ),
+        None,
+    )
+
+
+def _static_loop_bounds(device_ir: DeviceIR, block_id: int) -> bool:
+    """Whether the device loop over ``block_id`` has integer begin and end."""
+    bounds = _device_loop_bounds(device_ir, block_id)
+    return bounds is not None and all(type(value) is int for value in bounds)
+
+
+def _per_block(
+    sequence: BlockIdSequence[Any], values: Mapping[int, object], default: object
+) -> list[object]:
+    """One value per entry of a per-loop config sequence, keyed by block id."""
+    result = []
+    for item in sequence:
+        matched = [values[block] for block in item.block_ids if block in values]
+        result.append(matched[0] if matched else default)
+    return result
+
+
+def _packed_mxfp8_split_k(
+    m: int,
+    n: int,
+    k: int,
+    num_sm: int,
+    choices: Collection[int],
+    *,
+    block_m: int = 128,
+    block_n: int = 256,
+    block_groups: int = 4,
+    compact_swap: bool = False,
+) -> int:
+    """A split of K that fills about half an SM wave for a small output grid.
+
+    Only splits whose partitions hold whole packed scale words (a multiple
+    of 4 groups) and whole K tiles of ``block_groups`` groups are chosen, so
+    no tile crosses a partition's end and the native Triton lowering still
+    applies.
+    """
+    if k < 2048:
+        return 1
+    tiles = math.ceil(m / block_m) * math.ceil(n / block_n)
+    target_tiles = max(1, math.ceil(num_sm / 2))
+    if compact_swap and tiles >= math.ceil(num_sm / 4):
+        return 1
+    valid = sorted(
+        split
+        for split in choices
+        if type(split) is int
+        and split >= 1
+        and (k // 32) % split == 0
+        and (k // 32 // split) % max(4, block_groups) == 0
+    )
+    if not valid or tiles >= target_tiles:
+        return 1
+    return next(
+        (split for split in valid if tiles * split >= target_tiles),
+        valid[-1],
+    )
+
+
+# Shared memory a packed MXFP8 seed leaves beside its operand ring for the
+# barriers and scratch Triton allocates.  (A TMA store's staging tile is
+# budgeted where codegen takes the store: ``flat_output_descriptor_store``.)
+_PACKED_MXFP8_RING_RESERVE_BYTES = 24 * 1024
+
+
+class TritonB200PackedMXFP8Heuristic(AutotunerHeuristic):
+    """sm100/sm103 seed for a packed MXFP8 GEMM (``triton/packed_mxfp8.py``).
+
+    Large outputs get a persistent, warp-specialized 128x256 tile.  An output
+    of at most 32 rows gets the 16- or 32-row tile the lowering issues as a
+    transposed MMA.  The promoted seed leaves a split-K partition tunable (a
+    power-of-two user tunable sizing a grid axis) at its declared default;
+    when the grid is too small for the GPU, a second seed sets it to fill
+    about half a wave, for the autotuner to start from.
+    """
+
+    name = "triton_b200_packed_mxfp8"
+    backend = "triton"
+    promote_seed_to_default = True
+    # Eligibility follows the lowering's target (``native_packed_mxfp8_target``:
+    # CUDA sm100/sm103), which ``_fact`` checks, so no HARDWARE_TARGETS.
+    # The split-K partition fills ``spec.num_sm``, the SMs the config keeps.
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+
+    @classmethod
+    def _fact(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[MatmulFact, int, int] | None:
+        """The matmul fact with the kernel's static M/N/K, the K block id
+        and the outer (persistent) grid block id."""
+        # device_ir imports this backend's codegen modules; import on use.
+        from ..triton.packed_mxfp8 import static_extent
+        from ..triton.packed_mxfp8 import without_cross_thread_sync
+
+        # The seed is built around the native lowering, which only the
+        # Triton backend (not a subclass such as Gluon) takes.
+        if not native_packed_mxfp8_target(env):
+            return None
+
+        found = find_packed_mxfp8(device_ir.graphs)
+        operands = None if found is None else found[1]
+        facts = env.config_spec.matmul_facts
+        grid_ids = env.config_spec.grid_block_ids
+        # A cross-thread sync cannot drain a warp-specialized TMA store
+        # (``DeviceFunction.async_store_drain``): seed plain GEMMs only.
+        if (
+            operands is None
+            or len(facts) != 1
+            or not grid_ids
+            or not without_cross_thread_sync(device_ir)
+        ):
+            return None
+        fact = facts[0]
+        lhs, rhs = operands
+        scale = lhs.scale_value
+        if (
+            not _is_fp8_matmul_fact(fact)
+            or fact.m_block_id is None
+            or fact.n_block_id is None
+            or "persistent_blocked" not in env.config_spec.allowed_pid_types
+        ):
+            return None
+        k_block_id = next(
+            (
+                info.block_id
+                for info in env.block_sizes
+                if env.known_equal(info.var, scale.shape[1])
+            ),
+            None,
+        )
+        outer_block_id = grid_ids[0]
+        if (
+            k_block_id is None
+            or not {fact.m_block_id, fact.n_block_id}
+            <= set(env.config_spec.block_sizes.valid_block_ids())
+            or not all(
+                {outer_block_id, k_block_id} <= set(sequence.valid_block_ids())
+                for sequence in (
+                    env.config_spec.range_warp_specialize,
+                    env.config_spec.range_num_stages,
+                    env.config_spec.range_multi_buffers,
+                    env.config_spec.range_flattens,
+                )
+            )
+        ):
+            return None
+        # The seed is sized for M, N and K: every call of the bound kernel
+        # must share them (``hl.specialize`` or static shapes).
+        m, n, k = (
+            static_extent(size)
+            for size in (lhs.tensor.shape[0], rhs.tensor.shape[0], lhs.tensor.shape[1])
+        )
+        if m is None or n is None or k is None:
+            return None
+        fact = fact._replace(k_block_id=k_block_id, static_m=m, static_n=n, static_k=k)
+        return fact, k_block_id, outer_block_id
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return cls._fact(env, device_ir) is not None
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls.get_seed_configs(env, device_ir)
+        return seeds[0] if seeds else None
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        """The promoted seed, which leaves the split-K partition tunable at
+        its declared default (a user tunable's default keeps its meaning with
+        autotuning off), then, for a grid too small for the GPU, the same
+        seed with the split that fills it, as a starting point for search."""
+        matched = cls._fact(env, device_ir)
+        if matched is None:
+            return None
+        primary = cls._seed(env, device_ir, matched, split=False)
+        if primary is None:
+            return None
+        seeds = [primary]
+        split = cls._seed(env, device_ir, matched, split=True)
+        if split is not None and split.config != primary.config:
+            seeds.append(split)
+        return seeds
+
+    @classmethod
+    def _seed(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        matched: tuple[MatmulFact, int, int],
+        *,
+        split: bool,
+    ) -> Config | None:
+        fact, k_block_id, outer_block_id = matched
+        assert fact.static_m is not None and fact.static_n is not None
+        assert fact.static_k is not None
+        assert fact.m_block_id is not None and fact.n_block_id is not None
+        spec = env.config_spec
+        block_sizes = _h100_build_block_sizes(
+            spec, fact, 16 if fact.static_m <= 16 else 32, 128, 4
+        )
+        m_index = spec.block_sizes.block_id_to_index(fact.m_block_id)
+        n_index = spec.block_sizes.block_id_to_index(fact.n_block_id)
+        block_m, block_n = block_sizes[m_index], block_sizes[n_index]
+        compact_swap = fact.static_m <= 32 and block_m in (16, 32) and block_n >= 128
+        if not compact_swap:
+            # The block sizes as built: each is clamped to its block's range.
+            block_sizes = _h100_build_block_sizes(spec, fact, 128, 256, 4)
+            block_m, block_n = block_sizes[m_index], block_sizes[n_index]
+        # The K tile's groups: asked for 4, but a tunable is clamped to its
+        # range and a fixed tile keeps its size.
+        k_groups = (
+            block_sizes[spec.block_sizes.block_id_to_index(k_block_id)]
+            if k_block_id in spec.block_sizes.valid_block_ids()
+            else env.block_sizes[k_block_id].size
+        )
+        if type(k_groups) is not int:
+            return None
+        # The pipelined operand ring must fit an sm100 block's shared memory
+        # beside the kernel's other buffers.
+        from ..triton.packed_mxfp8 import SM100_SHARED_MEMORY_BYTES
+        from ..triton.packed_mxfp8 import operand_ring_stage_bytes
+
+        stages = min(
+            5 if compact_swap else 3,
+            (SM100_SHARED_MEMORY_BYTES - _PACKED_MXFP8_RING_RESERVE_BYTES)
+            // operand_ring_stage_bytes(((block_m, k_groups), (block_n, k_groups))),
+        )
+        if stages < 2:
+            return None
+        raw: dict[str, object] = {}
+        partition_key = _grid_partition_tunable(env, device_ir, k_block_id)
+        split_k = (
+            1
+            if partition_key is None
+            else cast("int", spec.user_defined_tunables[partition_key].default())
+        )
+        if partition_key is not None and split:
+            split_k = _packed_mxfp8_split_k(
+                fact.static_m,
+                fact.static_n,
+                fact.static_k,
+                spec.num_sm,
+                cast(
+                    "Collection[int]",
+                    spec.user_defined_tunables[partition_key].search_values(),
+                ),
+                block_m=block_m,
+                block_n=block_n,
+                block_groups=k_groups,
+                compact_swap=compact_swap,
+            )
+            raw[partition_key] = split_k
+        # Triton 3.8's automatic warp specialization rejects a K loop whose
+        # bounds depend on the persistent tile (a split-K partition).
+        warp_specialize = (
+            split_k == 1
+            and not compact_swap
+            and fact.static_k % 128 == 0
+            and (
+                _static_loop_bounds(device_ir, k_block_id)
+                or get_triton_version().release[:2] >= (3, 9)
+            )
+        )
+        loops = (outer_block_id, k_block_id)
+
+        def warp_specializes(enabled: bool) -> list[object]:
+            return _per_block(
+                spec.range_warp_specialize,
+                {outer_block_id: enabled, k_block_id: False},
+                False,
+            )
+
+        raw |= {
+            "block_sizes": block_sizes,
+            "num_warps": 4,
+            "num_stages": stages,
+            "pid_type": "persistent_blocked",
+            "num_sm_multiplier": 1,
+            "l2_groupings": _per_block(spec.l2_groupings, {outer_block_id: 8}, 1),
+            "range_warp_specializes": warp_specializes(warp_specialize),
+            "range_num_stages": _per_block(
+                spec.range_num_stages, {outer_block_id: stages, k_block_id: 0}, 0
+            ),
+            "range_multi_buffers": _per_block(
+                spec.range_multi_buffers, dict.fromkeys(loops, False), None
+            ),
+            "range_flattens": _per_block(
+                spec.range_flattens, dict.fromkeys(loops, False), None
+            ),
+        }
+        config = _materialize_config(raw, config_spec=spec)
+        # A warp-specialized loop takes the dot natively only as a whole
+        # (``triton/packed_mxfp8.py``); check that this config's does.
+        from ..triton.packed_mxfp8 import lowers_whole
+
+        if warp_specialize and not lowers_whole(device_ir, config):
+            raw["range_warp_specializes"] = warp_specializes(False)
+            config = _materialize_config(raw, config_spec=spec)
+        return config
+
+
+def tmem_columns(tiles: Sequence[tuple[int, int]]) -> int:
+    """Tensor-memory columns of allocations live together (``(rows, columns)``
+    each), placed as Triton's allocator does: in order, each at the lowest free
+    column range; a 64-row one takes half of every lane quadrant (row offset 0,
+    else 16), so 64-row ones share columns."""
+    halves: tuple[list[range], list[range]] = ([], [])
+    for rows, columns in tiles:
+        width = columns * -(-rows // 128)
+        options = [halves] if rows > 64 else [(half,) for half in halves]
+        start, i = min((_first_fit(o, width), i) for i, o in enumerate(options))
+        for half in options[i]:
+            half.append(range(start, start + width))
+    return max((r.stop for half in halves for r in half), default=0)
+
+
+def _first_fit(taken: tuple[list[range], ...], width: int) -> int:
+    """The lowest column with ``width`` free columns in each of ``taken``."""
+    starts = sorted({0, *(r.stop for half in taken for r in half)})
+    return next(
+        s
+        for s in starts
+        if all(r.stop <= s or s + width <= r.start for half in taken for r in half)
+    )
 
 
 class TritonH100MatmulHeuristic(AutotunerHeuristic):
@@ -613,7 +1277,9 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
         128 rows costs the SAME as a full-lane one. A byte model divides that by the lanes
         it does not use, so it under-charges every ``bm < 128`` accumulator.
 
-        Columns from separate live accumulators ADD. That is the term whose absence lets a
+        Columns from separate live accumulators ADD, placed as Triton's allocator
+        places them (``tmem_columns``: two 64-row ones share columns, one in each
+        half of the lanes). That is the term whose absence lets a
         seed size a tile off ONE matmul while three are resident: measured, a three-dot
         chunked kernel at chunk 256 emits a config that dies with
         ``OutOfResources: tensor memory, Required: 768, limit 512`` -- exactly
@@ -632,10 +1298,9 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
         """
         if cls.TMEM_COLUMN_BUDGET is None:
             return 0
-        total = 0
-        for bm, bn in accumulator_tiles:
-            if bm >= cls.TCGEN05_MIN_BM:
-                total += max(1, -(-bm // cls.TMEM_LANES)) * bn
+        total = tmem_columns(
+            [(bm, bn) for bm, bn in accumulator_tiles if bm >= cls.TCGEN05_MIN_BM]
+        )
         for bm, bk, itemsize in lhs_scratch_tiles:
             if bm < cls.TCGEN05_MIN_BM:
                 continue
@@ -927,9 +1592,9 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
             info = env.block_sizes[bid]
             value = info.block_size_source.from_config(candidate, info)
             if isinstance(value, torch.SymInt):
-                expression = env.config_value_expressions.get(_symint_sympy_expr(value))
-                if expression is not None:
-                    value = expression.evaluate(candidate)
+                configured = env.config_value(value, candidate)
+                if configured is not None:
+                    value = configured
             assert isinstance(value, (int, torch.SymInt))
             out[bid] = max(1, env.size_hint(value))
         return out
@@ -4056,12 +4721,18 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
     CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm"})
     # Fires arch-agnostically (is_eligible keys only on the pointwise fact), but
     # its byte/register constants were hill-climbed and validated on H100 (sm90).
-    # Promote to the autotune-off default ONLY on the arches the correctness hunt
-    # has cleared — sm90 (H100) and sm100 (B200) — so a non-validated arch keeps
-    # the conservative base default while still getting the seed as a search
-    # candidate. The seed keeps firing everywhere; only PROMOTION is gated.
+    # Promote to the autotune-off default ONLY on the arches below, so an
+    # unchecked arch keeps the conservative base default while still getting
+    # the seed as a search candidate. The seed keeps firing everywhere; only
+    # PROMOTION is gated.
+    # - sm90 (H100) and sm100 (B200): cleared by the correctness hunt (#3053).
+    # - sm120: every sm120 part (RTX 50-series, RTX PRO Blackwell), not one
+    #   product. Checked on an RTX 5080 only, with the Triton test lane and
+    #   targeted pointwise checks with autotuning off. sm120 is not in
+    #   TUNED_TARGETS, so the seed uses the sm90 constants and sizes its grid
+    #   from the device SM count.
     promote_seed_to_default = True
-    PROMOTE_TARGETS = (("cuda", "sm90"), ("cuda", "sm100"))
+    PROMOTE_TARGETS = (("cuda", "sm90"), ("cuda", "sm100"), ("cuda", "sm120"))
 
     # Arches whose pointwise constants have been measured. An allow-list, not a
     # ``>= sm100`` compare: an unmeasured arch (including a same-generation consumer
@@ -4234,9 +4905,24 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         that is ``occ_cap`` in ``get_seed_config``, and shrinking the tile instead
         measured worse on every cell tried. The SFU ramp is kept as a floor, since
         transcendental latency is independent of byte traffic.
+
+        The lanes term does not apply to a kernel that loads rows behind a loaded
+        index (``fact.row_gather``: ``table[ids[tile], tile_d]``, however the row is
+        written): the row's address waits on the ``ids`` load and every warp of the
+        program waits with it, so more warps than the default only take resident
+        slots from other programs. It is capped at the default for such a kernel.
+        Measured on B200 against sequential ids (the same), a copy (indifferent)
+        and other ways to write the row (the same); a loaded index on the
+        contiguous dim fetches element by element and keeps its warps. The
+        residency term still applies: on a grid too small to fill the device there
+        are no other programs to take slots from, and the extra warps hide the
+        wait (whole-row lookups over a few dozen tokens are fastest at 16).
         """
         per_thread = cls._elems_per_thread(fact.gather_stride)
         work = cls._pow2_floor(max(1, tile_numel // (32 * per_thread)))
+        # Tile lanes do not pay for a row lookup's warps (see the docstring).
+        if fact.row_gather:
+            work = min(work, cls.DEFAULT_WARPS)
         programs = max(1, fact.total_numel // max(1, tile_numel))
         wave_slots = (
             warp_slots * cls.WAVE_TARGET_NUMERATOR // cls.WAVE_TARGET_DENOMINATOR
@@ -4424,6 +5110,8 @@ class _ReductionResources(NamedTuple):
     peak_live_bytes: int
     num_warps: int
     launch_waves: tuple[float | None, ...]
+    max_threads_per_sm: int
+    max_ctas_per_sm: int
 
 
 class _LivenessTileAllocation(NamedTuple):
@@ -4436,15 +5124,18 @@ class _LivenessTileAllocation(NamedTuple):
 
 
 class TritonReductionHeuristic(AutotunerHeuristic):
-    """Candidate-resolved Triton reduction seed for H100 and B200.
+    """Candidate-resolved Triton reduction seed, tuned on H100 and B200.
 
     One allocator resolves every sized reduction and ordinary block axis against the kernel's
     live-step timeline. The primary reduction category affects only final config routing:
     compiler-rolled reductions emit through ``reduction_loops``, while user-written mutable
     ``hl.tile`` reductions emit through ``block_sizes`` and fixed tiles emit no size knob.
 
-    The conservative fallback for other hardware remains the standalone
-    :class:`TritonNarrowReductionHeuristic`.
+    The conservative fallback for a standard reduction on other hardware remains the
+    standalone :class:`TritonNarrowReductionHeuristic`. A user-tiled reduction has no such
+    fallback, so on any other CUDA arch this class still seeds it as a search candidate,
+    but does not promote it there. The occupancy model reads that arch's own thread and
+    CTA residency limits (see ``occupancy_limits_for``).
     """
 
     name = "triton_reduction"
@@ -4454,6 +5145,10 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         ("cuda", "sm90"),
         ("cuda", "sm100"),
     )
+    # Where the user-tiled track seeds without a tuned target: the narrow fallback claims only
+    # standard reductions. ROCm is left out: its wavefront is 64 lanes, and the occupancy model
+    # below counts 32-lane warps against CUDA residency limits.
+    USER_TILE_SEED_TARGETS: ClassVar[tuple[HardwareTarget, ...]] = (("cuda", None),)
     # Promote the tuned reduction seed to the compiler default (autotune off) on H100 and B200.
     # The narrow fallback is a separate class and stays unpromoted.
     # This is safe because the seed only emits valid configs: it materializes through
@@ -4461,6 +5156,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     # ``ReductionLoopSpec._normalize`` floors a degenerate looped chunk of 1, and the reduction
     # roller refuses to roll a scan-containing reduction (which would drop the scan's chunk carry).
     promote_seed_to_default = True
+    PROMOTE_TARGETS = HARDWARE_TARGETS
 
     # Candidate capacity, occupancy, and work-exchange policy.
     NORMAL_LIVE_BUDGET = 240 * 1024
@@ -4476,14 +5172,46 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     WARP_DESCENT_MIN_LIVE_BYTES = 8 * 1024
     WARP_DESCENT_CALIBRATION_MAX_SPILL = 0.50
     REGISTER_FILE_REGISTERS_PER_SM = 65536
+    # Resident threads and CTAs per SM. The defaults are the sm80/sm90/sm100/sm103 limits.
     MAX_THREADS_PER_SM = 2048
     MAX_CTAS_PER_SM = 32
+    # Arches with lower limits, as (max resident threads, max resident CTAs) per SM, from the
+    # table "Device and Streaming Multiprocessor (SM) Information per Compute Capability" in
+    # the CUDA Programming Guide (appendix "Compute Capabilities"). 12.x covers sm120 and
+    # sm121; the RTX 5080 driver also reports 1536 threads and 24 CTAs per SM.
+    OCCUPANCY_LIMITS_BY_ARCH: ClassVar[dict[str, tuple[int, int]]] = {
+        "sm75": (1024, 16),
+        "sm86": (1536, 16),
+        "sm87": (1536, 16),
+        "sm89": (1536, 24),
+        "sm110": (1536, 24),
+        "sm120": (1536, 24),
+        "sm121": (1536, 24),
+    }
     GRID_RESIDENCY_GAIN_THRESHOLD = 1.5
     FULL_GRID_SPLIT_GAIN_THRESHOLD = 2.0
     SERIAL_LOOP_COST_ALPHA = 1.1
     MAX_BLOCK_ADJUSTMENT_PASSES = 20
     ROW_PACK_WORKING_SET = 4096
     MIN_ROW_PACK_WAVES = 8
+    # Grow a small grid tile until a reduction segment fits one warp (see
+    # ``_pack_segments_into_warps``), while every load that grows averages at
+    # most this many bytes a thread. Measured on H100 and B200 with a load that
+    # grows and reads no reduced axis: four rows were faster than one at 32
+    # bytes a thread, and up to 6% slower at 64 (H100, 16 rows).
+    PACKED_LOAD_BYTES_PER_THREAD = 32
+
+    @classmethod
+    def occupancy_limits_for(cls, env: CompileEnvironment) -> tuple[int, int]:
+        """(max resident threads, max resident CTAs) per SM for this device.
+
+        Arch-keyed, like ``TritonPointwiseSeedHeuristic.tile_bytes_for``: the user-tiled track
+        also seeds consumer arches, whose SMs hold fewer threads and CTAs than sm90/sm100.
+        """
+        for arch, limits in cls.OCCUPANCY_LIMITS_BY_ARCH.items():
+            if matches_hardware(env, (("cuda", arch),)):
+                return limits
+        return cls.MAX_THREADS_PER_SM, cls.MAX_CTAS_PER_SM
 
     # Structural fact accessors.
     @classmethod
@@ -4519,9 +5247,9 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             info = env.block_sizes[block_id]
             value = info.block_size_source.from_config(default, info)
             if isinstance(value, torch.SymInt):
-                expression = env.config_value_expressions.get(_symint_sympy_expr(value))
-                if expression is not None:
-                    value = expression.evaluate(default)
+                configured = env.config_value(value, default)
+                if configured is not None:
+                    value = configured
             if isinstance(value, (int, torch.SymInt)) and env.size_hint(value) > 1:
                 return True
         return False
@@ -4547,15 +5275,31 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     @staticmethod
     def _reread_eviction_policies(
         env: CompileEnvironment,
+        device_ir: DeviceIR,
+        seed: dict[str, Any],
         reread_slot: int | None,
     ) -> list[str] | None:
-        """Keep one re-read input in L2 and evict the other load slots first."""
+        """Keep one re-read input in L2 and evict the other load slots first.
+
+        ``reread_slot`` is the input's slot in ``memory_op_facts``, the order
+        of the configs that roll no reduction.  A seed that rolls the
+        reduction lowers the input in each loop that reads it, in an order of
+        its own (``DeviceIR.config_memory_op_fact_pairs``, which pairs each
+        copy with the input's slot): its first read keeps the lines, and the
+        later reads evict them like the other loads.
+        """
         n = env.config_spec.load_eviction_policies.length
         if reread_slot is None or not 0 <= reread_slot < n:
             return None
-        policy = ["first"] * n
-        policy[reread_slot] = "last"
-        return policy
+        pairs = device_ir.config_memory_op_fact_pairs(Config.from_dict(seed))
+        for persistent, fact in pairs:
+            # The seed's first copy of the input.
+            if persistent.eviction_index == reread_slot:
+                assert fact.eviction_index is not None
+                policy = ["first"] * n
+                policy[fact.eviction_index] = "last"
+                return policy
+        return None
 
     # ======================= candidate-resolved liveness allocator ====================== #
     @classmethod
@@ -4633,10 +5377,13 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         """Resolve the independent resource inputs for one candidate."""
         peak_bytes = cls._reduction_peak_live_bytes(env, candidate)
         warps = max(cls.MIN_NUM_WARPS, min(cls.MAX_NUM_WARPS, num_warps))
+        max_threads_per_sm, max_ctas_per_sm = cls.occupancy_limits_for(env)
         return _ReductionResources(
             peak_live_bytes=peak_bytes,
             num_warps=warps,
             launch_waves=cls._reduction_launch_waves(env, candidate, num_sm),
+            max_threads_per_sm=max_threads_per_sm,
+            max_ctas_per_sm=max_ctas_per_sm,
         )
 
     @classmethod
@@ -4693,8 +5440,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         return max(
             1,
             min(
-                cls.MAX_CTAS_PER_SM,
-                cls.MAX_THREADS_PER_SM // threads,
+                resources.max_ctas_per_sm,
+                resources.max_threads_per_sm // threads,
                 register_limit,
             ),
         )
@@ -4804,7 +5551,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         register_estimate_scale: float = 1.0,
     ) -> float:
         """Conservative resident-warp score across independently executing roots."""
-        hardware_warp_slots = cls.MAX_THREADS_PER_SM // 32
+        hardware_warp_slots = resources.max_threads_per_sm // 32
         return min(
             min(float(hardware_warp_slots), value * resources.num_warps)
             for value in cls._reduction_effective_resident_ctas_per_sm(
@@ -4812,6 +5559,181 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 register_estimate_scale=register_estimate_scale,
             )
         )
+
+    @classmethod
+    def _pack_segments_into_warps(
+        cls,
+        env: CompileEnvironment,
+        candidate: _ReductionCandidate,
+        num_warps: int,
+        num_sm: int,
+        *,
+        grid_ids: Sequence[int],
+        reductions: Sequence[ReductionDescriptor],
+        slot_of: Mapping[int, int],
+        maximums: Mapping[int, int],
+        with_axis: Callable[[_ReductionCandidate, int, int], _ReductionCandidate],
+    ) -> _ReductionCandidate:
+        """``candidate`` with its reductions grown to ``num_warps`` segments each.
+
+        Each sized reduction node reads an input tile and leaves an output tile
+        (``ReductionKernelFact.reduction_operands``): under a candidate, the
+        output's elements are the segments one program reduces and the input's
+        over the output's are the elements of one segment. A segment wider than
+        one warp's 32 lanes, with fewer than ``num_warps`` segments a program,
+        spreads over several warps.
+
+        Grow the tunable grid axes of the input tiles until every such
+        reduction that can reach ``num_warps`` segments (within each axis's
+        maximum: ``max_size`` and the padded extent) has them; one that cannot
+        keeps its cross-warp reduction and does not hold the others back. Each
+        step doubles the axis read by the most short reductions (ties:
+        ``grid_ids`` order), so the result does not depend on the order the
+        reductions were recorded.
+
+        Keep the result only within the live budget, without spilling at
+        ``num_warps`` where ``candidate`` did not, and if every load that grew
+        still reads at most ``PACKED_LOAD_BYTES_PER_THREAD`` bytes per thread.
+        That is a byte bound on the loaded tile, not a count of vector
+        accesses; values computed in registers, such as an fp32 upcast, are
+        not counted. Return
+        ``candidate`` instead when a check fails, and when the kernel accesses
+        global memory of no recorded size (``has_unsized_value_or_access``: a
+        value of unknown extent, inline asm, an API other than load, store and
+        prefetch that may take a host tensor), or when a reduction to pack has
+        no load whose value feeds it and that reads its axis across every grid
+        axis of its input that grew, or has such a load that reads the axis in
+        a way that keeps warps on each segment however many rows a program has
+        (not as its last dimension, or with fewer than a segment's elements
+        covered by 32 lanes of one access each: a strided, gathered or
+        misaligned read; ``ReductionKernelFact.load_vectors``), or when a load
+        that grows reads a reduced axis that way. The checks
+        cover the whole result: a reduction whose growth breaks one cancels the
+        packing of the others too.
+        """
+        kf = env.config_spec.reduction_kernel_fact
+        assert kf is not None
+        if kf.has_unsized_value_or_access:
+            # The bounds below cannot size such a value or access.
+            return candidate
+        sized = {(d.graph_id, d.block_id) for d in reductions}
+        # An axis that bounds an inner tile (hl.tile(outer.begin, outer.end))
+        # also grows that tile when normalized, which the bound below cannot
+        # see: it does not grow here.
+        bounding = {block.bounded_by_block_id for block in env.config_spec.block_sizes}
+        grid_ids = [b for b in grid_ids if b not in bounding]
+        operands = [
+            operand
+            for operand in kf.reduction_operands
+            if (operand.graph_id, operand.block_id) in sized
+            and any(b in grid_ids for b in operand.input_tile.dim_block_ids)
+        ]
+        if not operands:
+            return candidate
+
+        resolve_bytes = TritonH100MatmulHeuristic._resolve_tile_bytes
+
+        def numel(tile: LiveTile | None, block_of: dict[int, int]) -> int:
+            return 1 if tile is None else resolve_bytes(tile, block_of) // tile.itemsize
+
+        def short(current: _ReductionCandidate) -> list[ReductionOperand]:
+            block_of = cls._reduction_candidate_block_map(env, current)
+            pending = []
+            for operand in operands:
+                segments = numel(operand.output_tile, block_of)
+                if numel(operand.input_tile, block_of) <= 32 * segments:
+                    continue
+                if segments >= num_warps:
+                    continue
+                reach = math.prod(
+                    maximums[b] // current.block_sizes[slot_of[b]]
+                    for b in operand.input_tile.dim_block_ids
+                    if b is not None and b in grid_ids
+                )
+                if segments * reach >= num_warps:
+                    pending.append(operand)
+            return pending
+
+        packed = short(candidate)
+        grown = candidate
+        while pending := short(grown):
+            counts = {
+                b: sum(b in operand.input_tile.dim_block_ids for operand in pending)
+                for b in grid_ids
+                if grown.block_sizes[slot_of[b]] < maximums[b]
+            }
+            axis = max(counts, key=lambda b: (counts[b], -grid_ids.index(b)))
+            grown = with_axis(
+                grown,
+                axis,
+                min(maximums[axis], grown.block_sizes[slot_of[axis]] * 2),
+            )
+        if grown is candidate or cls._reduction_peak_live_bytes(env, grown) > max(
+            cls.NORMAL_LIVE_BUDGET, cls._reduction_peak_live_bytes(env, candidate)
+        ):
+            return candidate
+        # ``num_warps`` was chosen for ``candidate``'s registers: the grown tile
+        # must not spill at that count where ``candidate`` did not.
+        if cls._reduction_spill_pressure(
+            cls._reduction_resources(env, grown, num_warps, num_sm)
+        ) > max(
+            cls.SPILL_PRESSURE_THRESHOLD,
+            cls._reduction_spill_pressure(
+                cls._reduction_resources(env, candidate, num_warps, num_sm)
+            ),
+        ):
+            return candidate
+        before = cls._reduction_candidate_block_map(env, candidate)
+        after = cls._reduction_candidate_block_map(env, grown)
+        budget = cls.PACKED_LOAD_BYTES_PER_THREAD * 32 * num_warps
+        # Triton hands a tile's lanes, then its warps, to the contiguous last
+        # dimension first: a warp holds whole segments only when its 32 lanes,
+        # each reading one vector, cover a segment. A load reads a segment that
+        # way when the reduced axis is its last dimension and its only reduced
+        # one, and 32 lanes of its vector cover it; read otherwise (strided,
+        # gathered, misaligned, transposed) every warp stays on each segment
+        # however many rows a program has.
+        reduced_ids = {d.block_id for d in reductions}
+        grid_set = set(grid_ids)
+
+        def lanes_cover(tile: LiveTile, vector: int) -> bool:
+            last = tile.dim_block_ids[-1]
+            return (
+                reduced_ids.intersection(tile.dim_block_ids) == {last}
+                and after[cast("int", last)] <= 32 * vector
+            )
+
+        # Each reduction packing serves needs that evidence: a load whose value
+        # feeds it across the rows packing added (spanning its axis and every
+        # grid axis of its input that grew). Such a load grows and reads a
+        # reduced axis, so the loop below holds it to reading segments that way.
+        for operand in packed:
+            grew = {
+                b
+                for b in operand.input_tile.dim_block_ids
+                if b is not None and b in grid_set and after[b] > before[b]
+            }
+            if not any(
+                graph_id == operand.graph_id
+                and operand.index in fed
+                and operand.block_id in tile.dim_block_ids
+                and grew.issubset(tile.dim_block_ids)
+                for graph_id, tile, _vector, fed in kf.load_vectors
+            ):
+                return candidate
+        # Every load packing grows stays within the byte bound, and one that
+        # reads a reduced axis must read segments that way.
+        for _graph_id, tile, vector, _fed in kf.load_vectors:
+            grown_bytes = resolve_bytes(tile, after)
+            if grown_bytes <= resolve_bytes(tile, before):
+                continue
+            if grown_bytes > budget:
+                return candidate
+            if reduced_ids.intersection(tile.dim_block_ids) and not lanes_cover(
+                tile, vector
+            ):
+                return candidate
+        return grown
 
     @classmethod
     def size_reduction_tiles_liveness(
@@ -4848,9 +5770,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 descriptors_by_block.setdefault(descriptor.block_id, []).append(
                     descriptor
                 )
-        rolled_ids = {
-            reduction_loop.block_ids[0] for reduction_loop in spec.reduction_loops
-        }
+        rolled_ids = spec.rollable_reduction_block_ids()
         raw_reduction_extents = {
             block_id: max(descriptor.size_hint for descriptor in descriptors)
             for block_id, descriptors in descriptors_by_block.items()
@@ -5164,11 +6084,39 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 candidate = persistent_trial
 
         final_warps = cls._choose_reduction_num_warps(env, candidate, pd, num_sm)
+
+        # A grid tile sized for parallelism alone shrinks to one row when the grid
+        # is small (decode-sized M), spreading each reduction segment (a row, a
+        # quantization group) over every warp of the program. Each segment then
+        # pays a shared-memory round trip and a barrier on top of the in-warp
+        # shuffles, which dominate with one or two elements per thread. Grow the
+        # grid axes each reduction reads until ``final_warps`` segments share a
+        # program, one per warp, when every load that grows averages at most
+        # ``PACKED_LOAD_BYTES_PER_THREAD`` a thread. A reduction that cannot reach
+        # the target keeps its cross-warp reduction and its tile.
+        if matches_hardware(env, cls.HARDWARE_TARGETS):
+            candidate = cls._pack_segments_into_warps(
+                env,
+                candidate,
+                final_warps,
+                num_sm,
+                grid_ids=grid_ids,
+                reductions=[
+                    descriptor
+                    for descriptors in descriptors_by_block.values()
+                    for descriptor in descriptors
+                ],
+                slot_of=slot_of,
+                maximums=maximums,
+                with_axis=with_axis,
+            )
         final_widths = dict(candidate.reduction_widths)
+        # A rollable axis that no sized reduction reads (a copied full slice)
+        # has no width to choose.
         rolled_loop_sizes = {
             block_id: final_widths[block_id]
             for block_id in rolled_ids
-            if block_id != primary_block_id
+            if block_id != primary_block_id and block_id in final_widths
         }
         return _LivenessTileAllocation(
             block_sizes=list(candidate.block_sizes),
@@ -5179,11 +6127,16 @@ class TritonReductionHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        if not matches_hardware(env, cls.HARDWARE_TARGETS):
-            return False
         if not _triton_reduction_eligible(env, device_ir):
             return False
-        return _primary_descriptor_selected(env) is not None
+        pd = _primary_descriptor_selected(env)
+        if pd is None:
+            return False
+        if matches_hardware(env, cls.HARDWARE_TARGETS):
+            return True
+        return not _is_standard_reduction(pd) and matches_hardware(
+            env, cls.USER_TILE_SEED_TARGETS
+        )
 
     @classmethod
     def get_seed_config(
@@ -5203,37 +6156,48 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             "num_stages": 1,
             "pid_type": "flat",
         }
-        if _is_standard_reduction(pd):
-            # Compiler-rolled reductions have no block_sizes slot. Full width is encoded as
-            # ``None``; a materialized full reduction has no reduction_loops knob at all.
-            if pd.block_id not in spec.reduction_loops.valid_block_ids():
-                reduction_loops: list[int | None] = []
-            elif len(spec.reduction_loops) <= 1:
-                reduction_loops = [
-                    None
-                    if alloc.primary_r_block >= pd.size_hint
-                    else alloc.primary_r_block
-                ]
+        # Compiler-rolled reductions have no block_sizes slot. Full width is encoded as
+        # ``None``; a materialized full reduction has no reduction_loops knob at all.
+        # Every rolled reduction keeps the chunk the allocator chose for it, whatever
+        # the primary's category: a user-tiled primary emits its own width through
+        # block_sizes, but a rolled reduction beside it still needs its chunk.
+        rollable_ids = spec.rollable_reduction_block_ids()
+        reduction_loops: list[int | None] = []
+        for rl_spec in spec.reduction_loops:
+            block_id = rl_spec.block_id
+            if block_id not in rollable_ids:
+                # Preserve the saved-config slot without proposing a chunk
+                # that normalization would repair with a warning.
+                reduction_loops.append(None)
+                continue
+            if block_id == pd.block_id:
+                width = alloc.primary_r_block
+            elif block_id in alloc.rolled_loop_sizes:
+                width = alloc.rolled_loop_sizes[block_id]
             else:
-                reduction_loops = []
-                for rl_spec in spec.reduction_loops:
-                    block_id = rl_spec.block_ids[0]
-                    width = (
-                        alloc.primary_r_block
-                        if block_id == pd.block_id
-                        else alloc.rolled_loop_sizes[block_id]
-                    )
-                    reduction_loops.append(
-                        None if width >= rl_spec.size_hint else width
-                    )
+                # Rollable but read by no sized reduction (a copied full
+                # slice): keep the default chunk the allocator budgeted for it.
+                reduction_loops.append(
+                    rl_spec._flat_config(spec, lambda fragment: fragment.default())
+                )
+                continue
+            reduction_loops.append(None if width >= rl_spec.size_hint else width)
+        if _is_standard_reduction(pd) or any(
+            width is not None for width in reduction_loops
+        ):
             seed["reduction_loops"] = reduction_loops
+        if _is_standard_reduction(pd):
             if pd.row_reread and cls._has_floor_batched_nonresident_grid(env):
-                evict = cls._reread_eviction_policies(env, pd.reread_eviction_index)
+                evict = cls._reread_eviction_policies(
+                    env, device_ir, seed, pd.reread_eviction_index
+                )
                 if evict is not None:
                     seed["load_eviction_policies"] = evict
         elif kf.non_reduction_loop_block_ids or pd.row_reread:
             # A user-written reduction already emits its mutable width through block_sizes.
-            evict = cls._reread_eviction_policies(env, pd.reread_eviction_index)
+            evict = cls._reread_eviction_policies(
+                env, device_ir, seed, pd.reread_eviction_index
+            )
             if evict is not None:
                 seed["load_eviction_policies"] = evict
 
@@ -5248,9 +6212,10 @@ class TritonNarrowReductionHeuristic(AutotunerHeuristic):
     """Conservative upstream reduction fallback for hardware WITHOUT a tuned track (anything
     other than sm90/sm100): one row/program, single persistent pass, ``['last']`` eviction where
     supported. Fires only for a STANDARD (Helion-rolled) reduction — the user-tiled track had no
-    upstream seed, so it stays unclaimed on non-sm90/sm100. Not promoted (the un-tuned baseline
-    should not override the compiler default). This is the verbatim pre-sm100 behavior, now its own
-    class rather than an off-target branch inside the sm90 heuristic.
+    upstream seed, and :class:`TritonReductionHeuristic` seeds it on other CUDA arches. Not
+    promoted (the un-tuned baseline should not override the compiler default). This is the
+    verbatim pre-sm100 behavior, now its own class rather than an off-target branch inside the
+    sm90 heuristic.
     """
 
     name = "triton_reduction_narrow"
@@ -5285,6 +6250,88 @@ class TritonNarrowReductionHeuristic(AutotunerHeuristic):
         ):
             seed["load_eviction_policies"] = ["last"] * eviction.length
         return Config(**seed)
+
+
+class TritonReductionSplitHeuristic(AutotunerHeuristic):
+    """Seeds for ``reduction_splits`` (``helion/_compiler/triton/reduction_split.py``):
+    a row reduction the search splits (``ConfigSpec.searches_reduction_splits``)
+    whose rows launch fewer programs than the GPU has compute units, with
+    static extents, split so that about twice as many programs as compute
+    units run, each reducing at least ``MIN_CHUNK`` elements of its row, plus
+    a split a quarter of that.  Not promoted: the default config keeps the
+    unsplit code."""
+
+    name = "triton_reduction_split"
+    backend = "triton"
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+    PROGRAMS_PER_COMPUTE_UNIT = 2
+    MIN_CHUNK = 1024
+    # A chunk up to this many elements is reduced in one pass (persistent).
+    PERSISTENT_CHUNK = 16384
+    LOOP_CHUNK = 4096
+
+    @classmethod
+    def _extents(cls, env: CompileEnvironment) -> tuple[int, int, int] | None:
+        """The rows, the row length and the reduced dim's block id, when the
+        kernel has a row reduction to split with static extents."""
+        from ..triton.reduction_split import reduction_split_plan
+
+        spec = env.config_spec
+        if not spec.searches_reduction_splits():
+            return None
+        plan = reduction_split_plan()
+        if plan is None:
+            return None
+        rows = env.block_sizes[plan.root_block].size
+        length = env.block_sizes[plan.rdim].size
+        if type(rows) is not int or type(length) is not int:
+            return None
+        return rows, length, plan.rdim
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        extents = cls._extents(env)
+        if extents is None:
+            return False
+        rows, length, _ = extents
+        return rows < env.config_spec.num_sm and length >= 2 * cls.MIN_CHUNK
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        from ...autotuner.config_spec import MAX_SEARCHED_REDUCTION_SPLITS
+
+        extents = cls._extents(env)
+        assert extents is not None
+        rows, length, rdim = extents
+        spec = env.config_spec
+        target = cls.PROGRAMS_PER_COMPUTE_UNIT * spec.num_sm // max(rows, 1)
+        split = min(
+            next_power_of_2(max(target, 2)),
+            prev_power_of_2(length // cls.MIN_CHUNK),
+            MAX_SEARCHED_REDUCTION_SPLITS,
+        )
+        seeds: list[Config] = []
+        for candidate in dict.fromkeys((split, max(split // 4, 2))):
+            seed: dict[str, Any] = {
+                "block_sizes": [1] * len(spec.block_sizes),
+                "reduction_splits": [candidate],
+            }
+            if rdim in spec.reduction_loops.valid_block_ids():
+                chunk = -(-length // candidate)
+                seed["reduction_loops"] = [
+                    None if chunk <= cls.PERSISTENT_CHUNK else cls.LOOP_CHUNK
+                ]
+            seeds.append(Config(**seed))
+        return seeds
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls.get_seed_configs(env, device_ir)
+        return seeds[0] if seeds else None
 
 
 class TritonMatmulReductionEpilogueHeuristic(AutotunerHeuristic):
@@ -5411,3 +6458,27 @@ class TritonMatmulReductionEpilogueHeuristic(AutotunerHeuristic):
             "num_stages": num_stages,
         }
         return Config(**seed)
+
+
+# Ranked registry (``TritonBackend.autotuner_heuristics``).
+TRITON_HEURISTICS: tuple[type[AutotunerHeuristic], ...] = (
+    # The two sm90 front ends are disjoint and share the B200 decision flow,
+    # with WGMMA/register-resident resource policy.
+    TritonH100FormulaMatmulHeuristic,
+    TritonH100MultiMatmulHeuristic,
+    TritonSkinnyGemmHeuristic,
+    # gfx950 only: search seeds, no default.
+    TritonAmdCdnaMatmulHeuristic,
+    # The three sm100 heuristics are disjoint and all provide fast
+    # autotune-off defaults as well as autotuner seeds.  The last seed that
+    # promotes is the default (``compiler_seed_configs``): the packed MXFP8
+    # seed keeps it because the two matmul front ends after it decline fp8.
+    TritonB200PackedMXFP8Heuristic,
+    TritonB200FormulaMatmulHeuristic,
+    TritonB200MultiMatmulHeuristic,
+    TritonMatmulReductionEpilogueHeuristic,
+    TritonReductionHeuristic,
+    TritonNarrowReductionHeuristic,
+    TritonReductionSplitHeuristic,
+    TritonPointwiseSeedHeuristic,
+)

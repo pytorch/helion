@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from helion._testing import skipUnlessCuteAvailable
+
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
@@ -21,18 +23,14 @@ from cutlass.pipeline import helpers as pipeline_helpers
 from cutlass.utils import blackwell_helpers as sm100
 
 from test.cute_population_contracts import with_flat_min_blocks_default
-from test.test_cute_flat_grouped_ir import _host
-from test.test_cute_flat_grouped_ir import cuda_binding
-from test.test_cute_flat_grouped_public import _native_source
-from test.test_cute_flat_grouped_public import _source
 from test.test_cute_tma_rn import rn_config
 from test.test_cute_tma_rn import schedule
 
 import helion
-from helion._compiler.autotuner_heuristics.cute_grouped_rna import (
+from helion._compiler.cute import tcgen05_flattened_prefix as prefix_module
+from helion._compiler.cute.autotune.heuristics.cute_grouped_rna import (
     CuteGroupedRnaHeuristic,
 )
-from helion._compiler.cute import tcgen05_flattened_prefix as prefix_module
 from helion._compiler.cute.tcgen05_flat_grouped_codegen import (
     flat_grouped_kernel_module,
 )
@@ -52,7 +50,13 @@ from helion._compiler.cute.tcgen05_operand_transform import prove_operand_stage_
 from helion._compiler.cute.tcgen05_tma_rn import CONVERSION_KEY
 from helion._compiler.cute.tcgen05_tma_rn import TMA_RN
 from helion._compiler.cute.tcgen05_tma_rn import WARP_RAW
+from helion._testing.cute_flat_grouped import bound_host_function as _host
+from helion._testing.cute_flat_grouped import compiled_source as _source
+from helion._testing.cute_flat_grouped import cuda_binding
+from helion._testing.cute_flat_grouped import native_kernel_source as _native_source
 from helion.autotuner.config_generation import ConfigGeneration
+
+pytestmark = pytest.mark.cpu_only
 
 
 def low_config(bound, ctas=1, wrapped=True):
@@ -81,6 +85,7 @@ def low_schedule(bound, ctas=1, **changes):
     return flat_grouped_rna_schedule(bound.env, proof, **kwargs)
 
 
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
 @pytest.mark.parametrize("operand", ["A", "B"])
 def test_actual_SDK_two_stage_layout_and_TMA_bytes(operand):
     with ir.Context(), ir.Location.unknown():
@@ -517,8 +522,14 @@ def test_actual_SDK_state_wrap_delayed_UMMA_release_and_multi_tile_tail():
             for n in fn.decorator_list
             if isinstance(n, ast.Name) and n.id == "property"
         ]
+
+    class ScalarInt32(int):
+        def __new__(cls, value, **kw):
+            return super().__new__(cls, value)
+
     ns = {
-        "Int32": lambda value, **kw: int(value),
+        "Int32": ScalarInt32,
+        "cutlass": SimpleNamespace(const_expr=bool),
         "if_generate": lambda condition, yes, no, values, types, **kw: (
             yes if condition else no
         )(*values),

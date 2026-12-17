@@ -8,12 +8,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.decomposition import select_decomp_table
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from test._cute_binding import _cpu_bind
-from test._cute_binding import _forbid_native_compile
-from test._cute_binding import _mock_cuda_unavailable
 from test.cute_population_contracts import _target
 
 import helion
@@ -25,13 +24,17 @@ from helion._compat import supports_tensor_descriptor
 from helion._compat import use_tileir_tunables
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.backend import validate_thread_axis_accesses
+from helion._compiler.cute.bounded_gather import integer_bounds
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import index_tensor_kernels
 from helion._testing import onlyBackends
+from helion._testing import output_only
+from helion._testing import pairwise
 from helion._testing import skipIfCute
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfRefEager
@@ -42,6 +45,16 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessBlockPtr
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
+from helion._testing import zero_dim_index_kernels
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_fragment_models import _simulate_fragment_warp_reduction
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
+from helion._testing.new_axis_kernels import indices_new_axes
+from helion._testing.new_axis_kernels import indices_reference
+from helion._testing.new_axis_kernels import tiles_new_axes
+from helion._testing.new_axis_kernels import tiles_reference
 import helion.language as hl
 
 _LARGE_BF16_SHAPE = (51200, 51200)
@@ -97,11 +110,30 @@ def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return prefix, reused
 
 
+def _gathered_rows(table: torch.Tensor, rows: hl.Tile) -> torch.Tensor:
+    """``table[rows, :]`` read with an index written in a helper function: ``rows.index[:, None]`` traces through
+    dispatch, as a full ``aten.slice`` of the tile index and an ``unsqueeze``."""
+    r = rows.index[:, None]
+    c = hl.arange(table.size(1))[None, :]
+    return hl.load(table, [r, c])
+
+
 @onlyBackends(["triton", "cute"])
 class TestIndexing(RefEagerTestBase, TestCase):
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
+    def test_host_row_index_writes_the_selected_row_each_call(self) -> None:
+        @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[]))
+        def update(x: torch.Tensor, at: int) -> torch.Tensor:
+            row = x[at]
+            for tile in hl.tile(row.size(0), block_size=4):
+                row[tile] += 3
+            return x
+
+        for at in (0, 2, -1):
+            x = torch.arange(24, dtype=torch.int32, device=DEVICE).reshape(3, 8)
+            expected = x.clone()
+            expected[at] += 3
+            torch.testing.assert_close(update(x, at), expected)
+
     def test_tile_count_top_level(self):
         @helion.kernel
         def fn(n: int, device: torch.device) -> torch.Tensor:
@@ -113,24 +145,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         n = 100
         code, result = code_and_output(fn, (n, DEVICE))
         expected = torch.full([n], (n + 64 - 1) // 64, dtype=torch.int32, device=DEVICE)
-        torch.testing.assert_close(result, expected)
-
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
-    def test_tile_count_with_begin_end(self):
-        @helion.kernel
-        def fn(begin: int, end: int, device: torch.device) -> torch.Tensor:
-            out = torch.zeros([1], dtype=torch.int32, device=device)
-            for tile in hl.tile(begin, end, block_size=32):
-                out[0] = tile.count
-            return out
-
-        begin, end = 10, 97
-        code, result = code_and_output(fn, (begin, end, DEVICE))
-        expected = torch.tensor(
-            [(end - begin + 32 - 1) // 32], dtype=torch.int32, device=DEVICE
-        )
         torch.testing.assert_close(result, expected)
 
     @skipIfRefEager(
@@ -184,6 +198,40 @@ class TestIndexing(RefEagerTestBase, TestCase):
             _, result = code_and_output(tile_meta_1d, (x1, begin, end), block_sizes=[8])
             torch.testing.assert_close(result, expected[:, 0])
 
+    @skipUnlessBackends(["triton"])
+    @skipIfRefEager("eager has no uint64 arange implementation")
+    @patch("triton.knobs.runtime.debug", True)
+    @patch.dict("os.environ", {"TRITON_DEBUG": "1"})
+    def test_affine_iota_keeps_wider_values_and_unsigned_strides(self) -> None:
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4]))
+        def make(out: torch.Tensor, start: hl.constexpr, step: hl.constexpr):
+            for tile in hl.tile(4):
+                out[tile] = torch.ops.prims.iota.default(
+                    4,
+                    start=start,
+                    step=step,
+                    dtype=out.dtype,
+                    device=out.device,
+                    requires_grad=False,
+                )
+            return out
+
+        for dtype, start, step in (
+            (torch.int64, 2**31 - 1, 1),
+            (torch.int64, 0, 2**30),
+            (torch.uint64, 0, 2**30),
+            (torch.uint64, 6, -2),
+            (torch.uint64, -2, 1),
+            (torch.uint32, 2**31 + 1, 1),
+            (torch.uint32, 6, -2),
+            (torch.uint32, -2, 1),
+        ):
+            out = torch.empty(4, device=DEVICE, dtype=dtype)
+            expected = [start + step * i for i in range(4)]
+            if dtype in (torch.uint32, torch.uint64):
+                expected = [v % (torch.iinfo(dtype).max + 1) for v in expected]
+            self.assertEqual(make(out, start, step).tolist(), expected)
+
     def test_arange(self):
         @helion.kernel
         def arange(length: int, device: torch.device) -> torch.Tensor:
@@ -201,8 +249,29 @@ class TestIndexing(RefEagerTestBase, TestCase):
             result, torch.arange(0, 100, device=DEVICE, dtype=torch.int32)
         )
 
+    @skipIfRefEager("checks the kernels compiled at their default configs")
+    def test_new_axes_in_subscripts_match_eager(self):
+        """A new axis takes a position of a subscript and indexes no dim of
+        the tensor: first, last, ahead of an integer and behind one, beside
+        an ellipsis (``tiles_new_axes``), and two of them around the row of
+        a store and of its loads through a tile, a scaled and a shifted
+        index and an index tensor (``indices_new_axes``).  The default
+        config follows the dims the tiles index."""
+        x = torch.randn(16, 256, device=DEVICE)
+        wide = torch.randn(16, 512, device=DEVICE)
+        bias = torch.randn(256, device=DEVICE)
+        col = torch.randn(16, device=DEVICE)
+        table = torch.randn(4, 256, device=DEVICE)
+        rows = torch.randint(0, 16, (16,), device=DEVICE)
+        for fn, args, reference in (
+            (tiles_new_axes, (x, bias, col, table), tiles_reference),
+            (indices_new_axes, (x, wide, rows), indices_reference),
+        ):
+            kernel = helion.kernel(fn, static_shapes=True)
+            _code, result = code_and_output(kernel, args)
+            torch.testing.assert_close(result, reference(*args))
+
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_swizzle_gather(self):
         # Allowlist: swizzled 1-D gathers with four-element contiguous runs.
@@ -237,7 +306,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_ignores_outer_axis_modulus(self):
         # Allowlist: outer-axis modulo is constant along the inner run axis.
@@ -266,7 +334,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, scale[(c // 4) * 512 + (r % 8) * 16 + c % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_allows_scalar_outer_terms(self):
         # Allowlist: scalar row swizzle terms are uniform across the inner run.
@@ -304,7 +371,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_outside_swizzle(self):
         # Blocklist: plain loads, data gathers, permutations, and non-vectorizable widths.
@@ -394,7 +460,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         self.assertNotIn("tl.max_contiguous", code)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_on_shifted_tile(self):
         # Blocklist: begin=1 breaks the four-element swizzle run.
@@ -417,7 +482,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result[1:], scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_aligned_begin(self):
         # Allowlist: begin=4 keeps the four-element swizzle run aligned.
@@ -563,7 +627,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected = x[1:-2] + x[3:]
         torch.testing.assert_close(result, expected)
 
-    @skipIfRefEager("ref-mode hl.store with an extra_mask takes no slice entries")
     def test_store_full_slice(self):
         # ``hl.store`` with a ``:`` entry and no other slice of that width
         # allocates its reduction dim as ``out[tile, :] = v`` does.
@@ -748,7 +811,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             result, torch.where(torch.arange(200, device=DEVICE) % 2 == 0, x, 0)
         )
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_extra_mask_load(self):
         """Verify extra_mask loads produce correct results with block_ptr
         and tensor_descriptor backends.
@@ -836,7 +898,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected[0, 0] = x[0, 0]
         torch.testing.assert_close(out, expected)
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfRefEager("test checks generated Triton code")
     def test_mask_store_falls_back_to_pointer(self):
         @helion.kernel
@@ -1899,7 +1960,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_broadcasting_block_ptr_indexing(self):
         x = torch.randn([16, 24, 32], device=DEVICE)
         bias1 = torch.randn([1, 24, 32], device=DEVICE)
@@ -2041,7 +2101,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton"])
     @skipUnlessTensorDescriptor("TensorDescriptor not supported")
-    @skipIfTileIR("block-size overshoot is gated to the triton backend")
     def test_tensor_descriptor_rejects_overshoot_dynamic_dim(self):
         # Matmul block-size overshoot lets the autotuner pick an M/N block
         # larger than a small dimension. When that dimension is dynamic (here M
@@ -2494,6 +2553,90 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 for actual, expected in zip(result, scan_expected, strict=True):
                     torch.testing.assert_close(actual, expected)
 
+    @skipIfRefEager("eager's unstable sort and top-k order ties their own way")
+    @skipIfXPU("XPU returns wrong values for these slice sorts and top-ks")
+    def test_sort_and_topk_of_a_slice_order_nans_zeros_and_ties(self):
+        """A sort and a top-k of a slice order as eager's stable sort does: a
+        NaN above every number, the infinities included (last ascending,
+        first descending), the two zeros equal, equal elements by position;
+        the values are the selected elements' bits.
+
+        On CuTe a slice takes the rank sort, whose compares are false for a
+        NaN: it took the first rank beside the row's true first element and
+        the last ranks went to no element.
+        """
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def order_slices(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            m, n = x.shape
+            up = torch.zeros(m, n // 2, device=x.device, dtype=x.dtype)
+            up_index = torch.zeros(m, n // 2, device=x.device, dtype=torch.int64)
+            down = torch.zeros(m, n // 2, device=x.device, dtype=x.dtype)
+            down_index = torch.zeros(m, n // 2, device=x.device, dtype=torch.int64)
+            low = torch.zeros(m, 3, device=x.device, dtype=x.dtype)
+            low_index = torch.zeros(m, 3, device=x.device, dtype=torch.int64)
+            high = torch.zeros(m, 3, device=x.device, dtype=x.dtype)
+            high_index = torch.zeros(m, 3, device=x.device, dtype=torch.int64)
+            for tile in hl.tile(m):
+                values, index = torch.sort(x[tile, 1::2], dim=-1)
+                up[tile, :] = values
+                up_index[tile, :] = index
+                values, index = torch.sort(x[tile, 1::2], dim=-1, descending=True)
+                down[tile, :] = values
+                down_index[tile, :] = index
+                values, index = torch.topk(x[tile, 1::2], 3, dim=-1, largest=False)
+                low[tile, :] = values
+                low_index[tile, :] = index
+                values, index = torch.topk(x[tile, 1::2], 3, dim=-1)
+                high[tile, :] = values
+                high_index[tile, :] = index
+            return up, up_index, down, down_index, low, low_index, high, high_index
+
+        nan, inf = float("nan"), float("inf")
+        x = (torch.arange(12 * 32).reshape(12, 32) * 7 % 13 - 6).to(torch.float32)
+        x[1, [3, 21]] = nan  # two NaNs, one of them the slice's first element
+        x[1, 1] = nan
+        x[2, [5, 9, 13, 17]] = torch.tensor([0.0, -0.0, -0.0, 0.0])
+        x[3, [7, 11]] = torch.tensor([inf, -inf])
+        x[3, 15] = nan
+        x[4, 1::2] = nan  # every element
+        x[5, 1::2] = 2.5  # all equal
+        x[6, 1::4] = nan
+        x[6, [3, 7]] = torch.tensor([-0.0, 0.0])
+        x = x.to(DEVICE)
+        row = x[:, 1::2]
+        ascending = torch.sort(row, dim=-1, stable=True)
+        descending = torch.sort(row, dim=-1, descending=True, stable=True)
+        expected = (
+            *ascending,
+            *descending,
+            ascending.values[:, :3],
+            ascending.indices[:, :3],
+            descending.values[:, :3],
+            descending.indices[:, :3],
+        )
+        configs: list[dict[str, object]] = [{"block_sizes": [4]}]
+        if _get_backend() == "cute":
+            # Lane loops and vector widths rank through the same re-reads.
+            configs += [
+                {"block_sizes": [8], "num_threads": [4, 8]},
+                {
+                    "block_sizes": [8],
+                    "num_threads": [4, 8],
+                    "cute_vector_widths": [2, 1],
+                },
+            ]
+        for config in configs:
+            with self.subTest(**config):
+                _code, result = code_and_output(order_slices, (x,), **config)
+                for actual, reference in zip(result, expected, strict=True):
+                    if actual.dtype.is_floating_point:
+                        actual, reference = (
+                            actual.view(torch.int32),
+                            reference.view(torch.int32),
+                        )
+                    self.assertTrue(torch.equal(actual, reference))
+
     @skipIfRefEager("the tile a sort ranks within follows block_sizes")
     def test_tile_sort_with_a_partial_row_block(self):
         """A sort over a tiled dim ranks within each tile, not the whole row."""
@@ -2559,11 +2702,11 @@ class TestIndexing(RefEagerTestBase, TestCase):
         _code, result = code_and_output(bounded_tiles, (x, 40))
         torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
-    @onlyBackends(["cute"])
     @skipIfRefEager(
         "the tiles kernel sorts and scans each 32-wide tile, so the result depends"
         " on block_sizes, which ref mode does not apply"
     )
+    @skipIfXPU("XPU returns wrong values for these slice sorts")
     def test_sort_and_scan_skip_the_padded_positions(self):
         """Positions past the end of a tile hold no element: a 24-long slice
         on 32 lanes (dynamic shapes) or the 16-element last tile of a 48-wide
@@ -2632,13 +2775,23 @@ class TestIndexing(RefEagerTestBase, TestCase):
             return out
 
         x = torch.randn([40, 64], device=DEVICE)
+        # A sort along a tile dim pins the loop unflattened; the refusal backs
+        # that up for a flattened tile that still reaches it.
+        (spec,) = sort_tiles.bind((x,)).config_spec.flatten_loops
+        self.assertTrue(spec.pinned)
+        flattened = helion.kernel(
+            sort_tiles.fn, autotune_effort="none", static_shapes=True
+        )
         for loop_order in ([1, 0], [0, 1]):
             with (
                 self.subTest(loop_order=loop_order),
+                patch(
+                    "helion._compiler.compile_environment.BlockSizeInfo.pin_unflattened"
+                ),
                 self.assertRaisesRegex(exc.BackendUnsupported, "flattened multi-dim"),
             ):
                 code_and_output(
-                    sort_tiles,
+                    flattened,
                     (x,),
                     block_sizes=[16, 4],
                     flatten_loops=[True],
@@ -2689,6 +2842,576 @@ class TestIndexing(RefEagerTestBase, TestCase):
             expected = x.clone()
             expected[:, -2] = expected[:, -1] + 1.0
             torch.testing.assert_close(kernel(x), expected)
+
+    def test_negative_indexing_dynamic_leading_dim(self):
+        """A negative index into a dynamic dim whose stride is not 1 counts
+        back from its size: the offset scales the whole index."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            (cols,) = x.shape[1:]
+            for tile_c in hl.tile(cols):
+                x[-2, tile_c] = x[-1, tile_c] + 1.0
+            return x
+
+        for shape in ([64, 128], [33, 50]):
+            x = torch.randn(shape, device=DEVICE)
+            expected = x.clone()
+            expected[-2] = expected[-1] + 1.0
+            torch.testing.assert_close(kernel(x), expected)
+
+    def test_negative_int_argument_index(self):
+        """An int that the kernel takes as an argument, and one that a host
+        statement computes from it, count from the end of their dim where
+        they are negative, as a literal does: their sign is known only when
+        the kernel runs.  Every value here is inside its dim."""
+
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor, i: int) -> torch.Tensor:
+            j = i - 1
+            for tile_c in hl.tile(x.size(1)):
+                y[j, tile_c] = x[i, tile_c] + 1.0
+            return y
+
+        x = torch.randn([33, 50], device=DEVICE)
+        for i in (-1, -32, 5):
+            y = torch.zeros_like(x)
+            expected = torch.zeros_like(x)
+            expected[i - 1] = x[i] + 1.0
+            torch.testing.assert_close(kernel(x, y, i), expected)
+
+    @onlyBackends(["triton", "cute"])
+    def test_loop_coordinate_index_under_dynamic_shapes(self):
+        """A loop's coordinate, or an expression of one, as an index entry
+        whose sign the compiler does not know gets the select that counts a
+        negative index from the end.  Compiled for a device under dynamic
+        shapes: the CuTe DSL takes a conditional expression only with
+        branches of one type, and a coordinate is an ``Int32`` there beside
+        the ``Int64`` of a dynamic size (it refused these kernels:
+        "TYPE_CONDITIONAL_BRANCH_MISMATCH").  The first two kernels index
+        inside their dim; the third runs a loop below zero and above it."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def last_of_each_tile(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(1)):
+                for own in hl.tile(x.size(0), block_size=2):
+                    out[own.begin, tile] = x[own.end - 1, tile]
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def row_above(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(1)):
+                for k in hl.grid(1, x.size(0)):
+                    out[k, tile] = x[k - 1, tile]
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def first_of_each_tile(
+            x: torch.Tensor, out: torch.Tensor, begin: int, end: int
+        ) -> torch.Tensor:
+            for tile in hl.tile(x.size(1)):
+                for own in hl.tile(begin, end, block_size=2):
+                    out[own.begin - begin, tile] = x[own.begin, tile]
+            return out
+
+        x = torch.randn([8, 50], device=DEVICE)
+        expected = torch.zeros_like(x)
+        expected[0::2] = x[1::2]
+        torch.testing.assert_close(last_of_each_tile(x, torch.zeros_like(x)), expected)
+        expected = torch.zeros_like(x)
+        expected[1:] = x[:-1]
+        torch.testing.assert_close(row_above(x, torch.zeros_like(x)), expected)
+        for begin, end in ((-4, 0), (2, 6)):
+            expected = torch.zeros_like(x)
+            expected[0] = x[begin]
+            expected[2] = x[begin + 2]
+            out = first_of_each_tile(x, torch.zeros_like(x), begin, end)
+            torch.testing.assert_close(out, expected)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager(
+        "reference mode reads a 0-d index tensor beside index tensors as an "
+        "integer in hl.store and has no layout for a new axis beside them in an "
+        "atomic: KNOWN_GAPS.md, zero-dim-index-counts-among-index-tensors"
+    )
+    def test_one_tiles_index_tensors_beside_a_zero_dim_index(self):
+        """The index tensors of one tile pair lane by lane beside a 0-d index
+        tensor, the same elements at every block size, which is eager
+        PyTorch's result; also where the value has a new axis.  (The index
+        tensors of two tiles there pair by the block, and are refused by
+        name.)  Fifty elements in blocks of 16 and of 64: both have padding
+        lanes."""
+
+        def paired(added, stored, rows, r, r2):
+            for tile in hl.tile(r.size(0)):
+                row = rows[0]
+                c = r[tile]
+                b = r2[tile]
+                hl.atomic_add(added, [None, row, c, b], 1.0)
+                hl.store(stored, [row, c, c, None], 2.0)
+            return added
+
+        generator = torch.Generator().manual_seed(0)
+        r = torch.randperm(50, generator=generator).to(DEVICE)
+        r2 = torch.randperm(50, generator=generator).to(DEVICE)
+        rows = torch.tensor([1, 0], device=DEVICE)
+        added = torch.zeros([3, 50, 50], device=DEVICE)
+        added[1].index_put_((r, r2), torch.ones([], device=DEVICE), accumulate=True)
+        stored = torch.zeros([3, 50, 50], device=DEVICE)
+        stored[1, r, r] = 2.0
+        for block in (16, 64):
+            args = (torch.zeros_like(added), torch.zeros_like(stored), rows, r, r2)
+            kernel = helion.kernel(paired, autotune_effort="none")
+            _code, out = code_and_output(kernel, args, block_sizes=[block])
+            torch.testing.assert_close(out, added, msg=f"block {block}")
+            torch.testing.assert_close(args[1], stored, msg=f"block {block}")
+
+    @onlyBackends(["triton"])
+    def test_operand_with_leading_dims_of_one_element_at_a_tile(self):
+        """A value or a ``bool`` mask with dims of one element ahead of its
+        region's: eager drops them in an assignment and broadcasts a mask the
+        same way, and Triton refuses an operand of more dims than its pointer
+        ("Expected pointer argument to have shape ...", when it compiles for
+        a device).  The value is a block of ``[1, B]`` in the code, or of
+        ``[B]`` beside a load through scalars; either is reshaped to the
+        region's dims."""
+
+        def stored(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile][None, :]
+            return out
+
+        def stored_by_hl_store(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                hl.store(out, [tile], x[tile][None, :])
+            return out
+
+        def added(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_add(out, [tile], x[tile][None, :])
+            return out
+
+        def stored_under_a_mask(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                hl.store(out, [tile], x[tile], extra_mask=(x[tile] > 0)[None, :])
+            return out
+
+        def loaded_under_a_mask(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.load(x, [tile], extra_mask=(x[tile] > 0)[None, :])
+            return out
+
+        def stored_along_two_tiles(x, w, out, out2):
+            for tile_m, tile_n in hl.tile(w.size()):
+                out2[tile_m, tile_n] = w[tile_m, tile_n][None, :, :]
+            return out2
+
+        def stored_beside_a_load_through_scalars(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + x[3, None, None]
+            return out
+
+        def stored_under_a_mask_of_such_a_load(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                mask = (x[3, None, None] > 0) & (x[tile] > 0)
+                hl.store(out, [tile], x[tile], extra_mask=mask)
+            return out
+
+        x = torch.randn([48], device=DEVICE)
+        x[3] = 1.5
+        w = torch.randn([24, 40], device=DEVICE)
+        positive = torch.where(x > 0, x, 0.0)
+        cases = [
+            (stored, x),
+            (stored_by_hl_store, x),
+            (added, x),
+            (stored_under_a_mask, positive),
+            (loaded_under_a_mask, positive),
+            (stored_along_two_tiles, w),
+            (stored_beside_a_load_through_scalars, x + 1.5),
+            (stored_under_a_mask_of_such_a_load, positive),
+        ]
+        for fn, expected in cases:
+            kernel = helion.kernel(fn, autotune_effort="none")
+            args = (x, w, torch.zeros_like(x), torch.zeros_like(w))
+            torch.testing.assert_close(kernel(*args), expected, msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_operand_with_leading_dims_of_one_element_at_a_tile(self):
+        """``hl.atomic_cas`` broadcasts its expected and its new value to the
+        region itself, and Triton's broadcast refuses another rank than the
+        region's ("Cannot broadcast, rank mismatch"): the dims of one element
+        that either operand has ahead of the region's are dropped, as from a
+        stored value."""
+
+        def new_value(x, e, out):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(out, [tile], 0, x[tile][None, :])
+            return out
+
+        def expected_value(x, e, out):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(out, [tile], e[tile][None, :], 9)
+            return out
+
+        def both(x, e, out):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(out, [tile], e[tile][None, None, :], x[tile][None, :])
+            return out
+
+        x = torch.arange(1, 49, dtype=torch.int32, device=DEVICE)
+        e = x + 100
+        even = torch.arange(48, device=DEVICE) % 2 == 0
+        # Every second element holds the value the swap expects.
+        zeros = torch.where(even, 0, 5).to(torch.int32)
+        expected_ones = torch.where(even, e, -3)
+        cases = [
+            (new_value, zeros, torch.where(even, x, 5)),
+            (expected_value, expected_ones, torch.where(even, 9, -3)),
+            (both, expected_ones, torch.where(even, x, -3)),
+        ]
+        for fn, start, result in cases:
+            kernel = helion.kernel(fn, autotune_effort="none")
+            out = kernel(x, e, start.clone())
+            torch.testing.assert_close(out, result.to(torch.int32), msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_over_a_dim_of_one_element(self):
+        """A subscript over a dim of one element (``out[row, :]`` on an
+        ``[N, 1]`` tensor) leaves the pointer of ``hl.atomic_cas`` a scalar
+        beside operands that are broadcast to the region's dims, which
+        failed in Triton's MLIR parser ("error encountered during
+        parsing"): the pointer takes the region's dims, and the swap's
+        result has them."""
+
+        @helion.kernel(static_shapes=True)
+        def swap_rows(
+            out: torch.Tensor, table: torch.Tensor, seen: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_cas(out, [row, slice(None)], table[row, :], 7)
+                seen[row, :] = old + 1
+            return out, seen
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        # Every second row holds the value its swap expects.
+        start = torch.where(table % 2 == 0, table, -3)
+        zeros = torch.zeros_like(table)
+        _, (result, seen) = code_and_output(swap_rows, (start.clone(), table, zeros))
+        swapped = torch.where(table % 2 == 0, 7, -3).to(torch.int32)
+        torch.testing.assert_close(result, swapped)
+        torch.testing.assert_close(seen, start + 1)
+
+    @onlyBackends(["triton"])
+    def test_subscript_of_a_value_of_one_element(self):
+        """A value that is typed with one element is a scalar or a block in
+        Triton's code: a load and an atomic through scalars and slices of
+        one element are scalars, of which Triton takes no subscript by the
+        typed dims ("too many indices for tensor of rank 0"), and
+        ``hl.full`` builds a block.  A subscript and an ``unsqueeze`` that
+        the kernel writes give a block of the result's dims from either."""
+
+        @helion.kernel(static_shapes=True)
+        def seen_rows(
+            out: torch.Tensor,
+            x: torch.Tensor,
+            seen: torch.Tensor,
+            loaded: torch.Tensor,
+            unsqueezed: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_add(out, [row, slice(None)], 1)
+                seen[row, :, :] = old[None, :]
+                loaded[row, :, :] = x[row, None][:, None]
+                unsqueezed[row, :, :] = x[row, None].unsqueeze(0)
+            return out, seen, loaded, unsqueezed
+
+        @helion.kernel(static_shapes=True)
+        def beside_tiles(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                scalar = x[3, None]
+                block = hl.full([1], 2.0, dtype=torch.float32)
+                out[tile_m, tile_n] = (
+                    w[tile_m, tile_n]
+                    + scalar[None, :]
+                    + scalar.unsqueeze(1)
+                    + block[:, None]
+                )
+            return out
+
+        rows = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        x = torch.arange(10, 18, device=DEVICE, dtype=torch.int32)
+        zeros = torch.zeros(8, 1, 1, device=DEVICE, dtype=torch.int32)
+        _, (result, seen, loaded, unsqueezed) = code_and_output(
+            seen_rows, (rows.clone(), x, zeros, zeros.clone(), zeros.clone())
+        )
+        torch.testing.assert_close(result, rows + 1)
+        torch.testing.assert_close(seen, rows[:, :, None])
+        torch.testing.assert_close(loaded, x[:, None, None])
+        torch.testing.assert_close(unsqueezed, x[:, None, None])
+        values = torch.arange(1, 9, device=DEVICE, dtype=torch.float32)
+        w = torch.randn(16, 16, device=DEVICE)
+        # The tiles keep a dim each: a block of two dims beside tiles that
+        # ``flatten_loops`` made one dim is one dim too many (KNOWN_GAPS.md,
+        # load-through-scalars-is-rank-0).
+        _, result = code_and_output(
+            beside_tiles,
+            (values, w, torch.zeros_like(w)),
+            block_sizes=[4, 4],
+            flatten_loops=[False],
+        )
+        torch.testing.assert_close(result, w + 2 * values[3] + 2)
+
+    @onlyBackends(["triton"])
+    def test_operand_that_broadcasts_over_flattened_tiles(self):
+        """Where ``flatten_loops`` makes two tiles one dim of the pointer, an
+        operand with one element along each of them holds a dim of one
+        element for each in the code, one too many for the pointer ("Expected
+        pointer argument to have shape ...", "Cannot broadcast, rank
+        mismatch"), with or without a dim of one element ahead of the
+        region's.  It gets one such dim for the pair."""
+
+        def stored(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    out[tile_m, tile_n, tile_k] = w[tile_k][None, None, :]
+            return out
+
+        def stored_with_a_dim_ahead(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    out[tile_m, tile_n, tile_k] = w[tile_k][None, None, None, :]
+            return out
+
+        def added(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_add(
+                        out, [tile_m, tile_n, tile_k], w[tile_k][None, None, :]
+                    )
+            return out
+
+        def swapped(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    value = w[tile_k].to(torch.int32)[None, None, :]
+                    hl.atomic_cas(out_int, [tile_m, tile_n, tile_k], 0, value)
+            return out_int
+
+        def stored_under_a_mask(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.store(
+                        out,
+                        [tile_m, tile_n, tile_k],
+                        y[tile_m, tile_n, tile_k],
+                        extra_mask=(w[tile_k] > 3)[None, None, :],
+                    )
+            return out
+
+        w = torch.arange(1, 7, dtype=torch.float32, device=DEVICE)
+        y = torch.randn([4, 8, 6], device=DEVICE)
+        spread = w.expand(4, 8, 6)
+        cases = [
+            (stored, spread),
+            (stored_with_a_dim_ahead, spread),
+            (added, spread),
+            (swapped, spread.to(torch.int32)),
+            (stored_under_a_mask, torch.where(spread > 3, y, 0.0)),
+        ]
+        for fn, expected in cases:
+            args = (w, y, torch.zeros_like(y), torch.zeros_like(y, dtype=torch.int32))
+            # The pair of tiles as one dim, and the third tile its own.
+            kernel = helion.kernel(fn, autotune_effort="none")
+            _code, out = code_and_output(
+                kernel, args, block_sizes=[2, 4, 2], flatten_loops=[True]
+            )
+            torch.testing.assert_close(out, expected, msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_operand_of_fewer_dims_than_flattened_tiles(self):
+        """``hl.atomic_cas`` broadcasts each operand to the region itself, so
+        one of fewer dims gets a dim of one element for each dim ahead of
+        its own.  Those are the pointer's dims: where ``flatten_loops``
+        makes two tiles one dim of the pointer, an operand along the third
+        tile got one such dim for each tile of the pair, one more than the
+        shape it is broadcast to has ("Cannot broadcast, rank mismatch").
+        The new value, the expected value, and both, one of them with a dim
+        of one element of its own."""
+
+        def new_value(w, e, out):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_cas(out, [tile_m, tile_n, tile_k], 0, w[tile_k])
+            return out
+
+        def expected_value(w, e, out):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_cas(out, [tile_m, tile_n, tile_k], e[tile_k], 9)
+            return out
+
+        def both(w, e, out):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_cas(
+                        out, [tile_m, tile_n, tile_k], e[tile_k][None, :], w[tile_k]
+                    )
+            return out
+
+        w = torch.arange(1, 7, dtype=torch.int32, device=DEVICE)
+        e = w + 100
+        # Every second element along the third dim holds the value the swap
+        # expects.
+        even = (torch.arange(6, device=DEVICE) % 2 == 0).expand(4, 8, 6)
+        zeros = torch.where(even, 0, 5).to(torch.int32)
+        expected_ones = torch.where(even, e, -3)
+        cases = [
+            (new_value, zeros, torch.where(even, w, 5)),
+            (expected_value, expected_ones, torch.where(even, 9, -3)),
+            (both, expected_ones, torch.where(even, w, -3)),
+        ]
+        for fn, start, result in cases:
+            # The pair of tiles as one dim, and the third tile its own.
+            kernel = helion.kernel(fn, autotune_effort="none")
+            _code, out = code_and_output(
+                kernel,
+                (w, e, start.clone()),
+                block_sizes=[2, 4, 2],
+                flatten_loops=[True],
+            )
+            torch.testing.assert_close(out, result.to(torch.int32), msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_operand_of_fewer_dims_with_ones_along_flattened_tiles(self):
+        """An operand of fewer dims than the region that has one element
+        along each of two flattened tiles kept a dim for each, where the
+        pointer has one for the pair.  Along the tile behind the pair
+        (``w[tile_k][None, None, :]``) an operand of ``hl.atomic_cas`` had
+        one dim more than the shape it is broadcast to ("Cannot broadcast,
+        rank mismatch").  Along a tile ahead of the pair
+        (``v[tile_j][:, None, None]``) a value stood one dim off, on the
+        dim of ``tile_i``: with the two blocks equal a store, an add and a
+        mask ran along the wrong tile, and with other blocks Triton refused
+        the shapes.  ``test_index_tensor_broadcast.py`` runs the same
+        kernels in Triton's interpreter."""
+
+        def swapped_behind(new, expected, w, e):
+            for tile_j in hl.tile(new.size(0)):
+                for tile_m, tile_n in hl.tile([new.size(1), new.size(2)]):
+                    for tile_k in hl.tile(new.size(3)):
+                        hl.atomic_cas(
+                            new,
+                            [tile_j, tile_m, tile_n, tile_k],
+                            0,
+                            w[tile_k][None, None, :],
+                        )
+                        hl.atomic_cas(
+                            expected,
+                            [tile_j, tile_m, tile_n, tile_k],
+                            e[tile_k][None, None, :],
+                            9,
+                        )
+            return new, expected
+
+        def ahead(stored, added, masked, swapped, v):
+            for tile_i in hl.tile(stored.size(0)):
+                for tile_j in hl.tile(stored.size(1)):
+                    for tile_m, tile_n in hl.tile([stored.size(2), stored.size(3)]):
+                        value = v[tile_j][:, None, None]
+                        hl.store(stored, [tile_i, tile_j, tile_m, tile_n], value)
+                        hl.atomic_add(added, [tile_i, tile_j, tile_m, tile_n], value)
+                        hl.store(
+                            masked,
+                            [tile_i, tile_j, tile_m, tile_n],
+                            7,
+                            extra_mask=value % 2 == 0,
+                        )
+                        hl.atomic_cas(
+                            swapped, [tile_i, tile_j, tile_m, tile_n], 0, value
+                        )
+            return stored, added, masked, swapped
+
+        w = torch.arange(1, 7, dtype=torch.int32, device=DEVICE)
+        e = w + 100
+        even = (torch.arange(6, device=DEVICE) % 2 == 0).expand(2, 4, 8, 6)
+        _code, (new, expected) = code_and_output(
+            helion.kernel(swapped_behind, autotune_effort="none"),
+            (
+                torch.where(even, 0, 5).to(torch.int32),
+                torch.where(even, e, -3).to(torch.int32),
+                w,
+                e,
+            ),
+            block_sizes=[2, 2, 4, 2],
+            flatten_loops=[True],
+        )
+        torch.testing.assert_close(new, torch.where(even, w, 5).to(torch.int32))
+        torch.testing.assert_close(expected, torch.where(even, 9, -3).to(torch.int32))
+
+        # Four elements a dim in blocks of 2: the blocks of the two tiles
+        # ahead of the pair are equal.
+        v = torch.tensor([3, 4, 6, 9], dtype=torch.int32, device=DEVICE)
+        along_j = v[None, :, None, None].expand(4, 4, 4, 4)
+        zeros = [
+            torch.zeros(4, 4, 4, 4, dtype=torch.int32, device=DEVICE) for _ in range(4)
+        ]
+        _code, (stored, added, masked, swapped) = code_and_output(
+            helion.kernel(ahead, autotune_effort="none"),
+            (*zeros, v),
+            block_sizes=[2, 2, 2, 2],
+            flatten_loops=[True],
+        )
+        torch.testing.assert_close(stored, along_j, msg="stored")
+        torch.testing.assert_close(added, along_j, msg="added")
+        torch.testing.assert_close(
+            masked, torch.where(along_j % 2 == 0, 7, 0).to(torch.int32), msg="masked"
+        )
+        torch.testing.assert_close(swapped, along_j, msg="swapped")
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("asserts on generated Triton code")
+    def test_operand_held_at_its_regions_dims_or_as_a_scalar_at_a_tile(self):
+        """The operands that compiled before the reshape of the test above.
+        ``torch.where`` of a load through scalars and a tile's block is typed
+        ``[1, B]`` and is a ``[B]`` block in the code: its reshape to ``[B]``
+        changes nothing.  An operand of one element (a load through scalars
+        and new axes) is a scalar in the code, which Triton splats: it is
+        passed as it is, a reshape of a scalar to ``[1]`` being an error of
+        Triton's (``KNOWN_GAPS.md``, ``load-through-scalars-is-rank-0``)."""
+
+        def stored_where(x, out):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.where(x[3, None, None] > 0, x[tile], 0.0)
+            return out
+
+        def added_where(x, out):
+            for tile in hl.tile(x.size(0)):
+                value = torch.where(x[3, None, None] > 0, x[tile], 0.0)
+                hl.atomic_add(out, [tile], value)
+            return out
+
+        def stored_one_element(x, out):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[3, None, None]
+            return out
+
+        x = torch.randn([48], device=DEVICE)
+        x[3] = 1.5
+        for fn, access, reshaped, expected in (
+            (stored_where, "tl.store(out", True, x),
+            (added_where, "tl.atomic_add(out", True, x),
+            (stored_one_element, "tl.store(out", False, x[3].expand(48)),
+        ):
+            kernel = helion.kernel(fn, autotune_effort="none")
+            code, out = code_and_output(kernel, (x, torch.zeros_like(x)))
+            (line,) = [text for text in code.splitlines() if access in text]
+            assert ("tl.reshape(" in line) == reshaped, line
+            torch.testing.assert_close(out, expected, msg=fn.__name__)
 
     def test_negative_indexing_multidim(self):
         """Test negative indexing on multiple dimensions: x[-1, -1]"""
@@ -3358,7 +4081,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x[10:])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_tile_with_offset_block_ptr(self):
         """Test Tile+offset with block_ptr indexing"""
 
@@ -3877,6 +4599,20 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
 
+    def test_tile_index_subscript_in_a_helper_function(self):
+        # The full slice of ``_gathered_rows`` lowers as a no-op view; Inductor's slice lowering returned a view the
+        # Triton device code could not hold (InductorLoweringError).
+        @helion.kernel(static_shapes=True)
+        def gather(table: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(table)
+            for rows in hl.tile(table.size(0)):
+                out[rows, :] = _gathered_rows(table, rows)
+            return out
+
+        table = torch.randn((64, 16), device=DEVICE, dtype=torch.float32)
+        _, result = code_and_output(gather, (table,), block_size=[16])
+        torch.testing.assert_close(result, table, rtol=0, atol=0)
+
     def test_tile_index_floor_div_block_larger_than_dim(self):
         """Test tile.index // divisor when block_size > actual dimension.
 
@@ -3929,7 +4665,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
 
-    @skipIfRefEager("Test requires dynamic shapes masking")
     def test_indexed_store_mask_propagation(self):
         """Test that indexed stores with broadcast tensor subscripts propagate masks correctly.
 
@@ -4421,10 +5156,8 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 )
 
     @onlyBackends(["cute"])
-    def test_topk_feeding_a_computation_is_refused(self):
-        """Top-k output sits on the lanes of the sorted input dim, which only
-        a store addresses; a reduction of it would fold the wrong lanes, and a
-        store index other than a slice or an affine arange cannot address it."""
+    def test_topk_values_feed_a_row_reduction(self):
+        """A complete row owner can reduce selected values into fresh storage."""
 
         @helion.kernel(autotune_effort="none", static_shapes=True)
         def topk_sum(x: torch.Tensor) -> torch.Tensor:
@@ -4435,6 +5168,15 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 out[tile] = top_vals.sum(-1)
             return out
 
+        x = torch.randn([40, 64], device=DEVICE)
+        _code, result = code_and_output(topk_sum, (x,), block_sizes=[8])
+        expected = torch.topk(x, 4, dim=-1).values.sum(-1)
+        torch.testing.assert_close(result, expected)
+
+    @onlyBackends(["cute"])
+    def test_topk_gathered_store_is_refused(self):
+        """A gathered store index cannot address the selected values' lanes."""
+
         @helion.kernel(autotune_effort="none", static_shapes=True)
         def topk_gathered(x: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
             out = torch.zeros([x.size(0), 8], dtype=x.dtype, device=x.device)
@@ -4444,12 +5186,63 @@ class TestIndexing(RefEagerTestBase, TestCase):
             return out
 
         x = torch.randn([40, 64], device=DEVICE)
-        with self.assertRaisesRegex(exc.BackendUnsupported, "torch.topk output"):
-            code_and_output(topk_sum, (x,), block_sizes=[8])
-        # A gathered store index is no affine arange of the output position.
         cols = torch.tensor([7, 2, 5, 0], device=DEVICE)
         with self.assertRaisesRegex(exc.BackendUnsupported, "affine hl.arange"):
             code_and_output(topk_gathered, (x, cols), block_sizes=[8])
+
+    @onlyBackends(["cute"])
+    def test_topk_stored_under_a_column_mask(self):
+        """Flag ``j`` of a top-k store's ``extra_mask`` keeps or drops column
+        ``j``, whichever lanes hold the flags and the selected values."""
+
+        def topk_flagged(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 6], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                hl.store(
+                    out, [tile, slice(1, 5)], top_vals, extra_mask=flags[tile, :] > 0
+                )
+            return out
+
+        def topk_first_two(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 4], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                first_two = hl.arange(4)[None, :] < 2
+                hl.store(out, [tile, slice(None)], top_vals, extra_mask=first_two)
+            return out
+
+        def topk_from_first_step(x: torch.Tensor, steps: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 4], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                stepped = torch.cumsum(steps[tile, :], dim=-1) > 0
+                hl.store(out, [tile, slice(None)], top_vals, extra_mask=stepped)
+            return out
+
+        x = torch.randn([37, 50], device=DEVICE)
+        flags = torch.randn([37, 4], device=DEVICE)
+        # Whole numbers: their running sums are exact in any order.
+        steps = torch.randint(-1, 2, [37, 4], device=DEVICE).to(torch.float32)
+        top_vals = torch.topk(x, 4, dim=-1).values
+        flagged = torch.full((37, 6), 7.0, device=DEVICE)
+        flagged[:, 1:5] = torch.where(flags > 0, top_vals, 7.0)
+        first_two = torch.full((37, 4), 7.0, device=DEVICE)
+        first_two[:, :2] = top_vals[:, :2]
+        stepped = torch.where(torch.cumsum(steps, dim=-1) > 0, top_vals, 7.0)
+        lanes: dict[str, object] = {"block_sizes": [8], "num_threads": [0, 4, 4]}
+        for fn, static_shapes, config, mask_input, expected in (
+            (topk_flagged, True, {"block_sizes": [4]}, flags, flagged),
+            (topk_flagged, False, lanes, flags, flagged),
+            (topk_first_two, True, {"block_sizes": [4]}, flags, first_two),
+            (topk_from_first_step, True, {"block_sizes": [4]}, steps, stepped),
+        ):
+            with self.subTest(fn=fn.__name__, static_shapes=static_shapes):
+                kernel = helion.kernel(
+                    fn, autotune_effort="none", static_shapes=static_shapes
+                )
+                _code, result = code_and_output(kernel, (x, mask_input), **config)
+                torch.testing.assert_close(result, expected)
 
     @onlyBackends(["cute"])
     def test_free_arange_beside_a_one_thread_vector_lane_tile(self):
@@ -4957,6 +5750,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
 
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize("mode", ["serial", "cooperative"])
 def test_computed_tile_grid_ownership_codegen(mode):
     kernel = helion.kernel(
@@ -4966,12 +5760,12 @@ def test_computed_tile_grid_ownership_codegen(mode):
         autotune_effort="none",
     )
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
     ):
-        bound = _cpu_bind(kernel, (torch.zeros(5, 65),))
+        bound = cpu_bind(kernel, (torch.zeros(5, 65),))
         config = bound.config_spec.default_config()
         config.config["cute_fragment_scan"] = mode
         code = bound.to_code(config)
@@ -4981,6 +5775,7 @@ def test_computed_tile_grid_ownership_codegen(mode):
     assert "thread_idx()[3]" not in code
 
 
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize(
     "source,valid",
     [
@@ -5004,6 +5799,7 @@ def test_cute_final_thread_axis_validation(source, valid):
             validate_thread_axis_accesses(ast.parse(source).body)
 
 
+@skipUnlessBackends(["cute"])
 def test_cute_live_invalid_grid_axis_rejected_after_codegen():
     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
     def add_one(x: torch.Tensor):
@@ -5018,13 +5814,13 @@ def test_cute_live_invalid_grid_axis_rejected_after_codegen():
         return original_grid_index(self, offset_var, block_size_var, dtype, axis=3)
 
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
         patch.object(CuteBackend, "grid_index_expr", invalid_grid_index),
     ):
-        bound = _cpu_bind(add_one, (torch.zeros(5, 65),))
+        bound = cpu_bind(add_one, (torch.zeros(5, 65),))
         with pytest.raises(exc.BackendUnsupported, match="thread axis 3"):
             bound.to_code(bound.config_spec.default_config())
 
@@ -5061,16 +5857,16 @@ def test_partition_allocation_slices_preserve_configured_extent(backend, stepped
         autotune_effort="none",
     )
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
         patch(
-            "helion._compiler.reduction_strategy._cute_shared_memory_budget_bytes",
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
             return_value=232448,
         ),
     ):
-        bound = _cpu_bind(kernel, (torch.ones(3, 65), stepped))
+        bound = cpu_bind(kernel, (torch.ones(3, 65), stepped))
         loads = [
             node
             for graph in bound.host_function.device_ir.graphs
@@ -5206,125 +6002,21 @@ def _broadcast_coordinate_pad_3d(x: torch.Tensor, width: int):
     return out
 
 
-def _execute_pointwise_thread_program(source, inputs):
-    """Execute the actual scalar program for every launched CTA/thread on CPU."""
-    import itertools
-    import operator
-    from types import SimpleNamespace
-
-    writes = {}
-
-    class Pointer:
-        def __init__(self, tensor, offset=0):
-            self.tensor, self.offset = tensor, int(offset)
-
-        def __add__(self, offset):
-            return Pointer(self.tensor, self.offset + int(offset))
-
-        def load(self):
-            storage = self.tensor.as_strided(
-                (self.tensor.untyped_storage().nbytes() // self.tensor.element_size(),),
-                (1,),
-                storage_offset=0,
-            )
-            offset = self.tensor.storage_offset() + self.offset
-            assert 0 <= offset < storage.numel()
-            return storage[offset].item()
-
-        def store(self, value):
-            storage = self.tensor.as_strided(
-                (self.tensor.untyped_storage().nbytes() // self.tensor.element_size(),),
-                (1,),
-                storage_offset=0,
-            )
-            offset = self.tensor.storage_offset() + self.offset
-            assert 0 <= offset < storage.numel()
-            key = (self.tensor.untyped_storage().data_ptr(), offset)
-            writes[key] = writes.get(key, 0) + 1
-            storage[offset] = value
-
-    current = {"block": (0, 0, 0), "thread": (0, 0, 0)}
-    launches = []
-
-    def launcher(function, grid, *arguments, block):
-        launches.append(block)
-        args = [
-            SimpleNamespace(
-                iterator=Pointer(arg), layout=SimpleNamespace(stride=arg.stride())
-            )
-            if isinstance(arg, torch.Tensor)
-            else arg
-            for arg in arguments
-        ]
-        for cta in itertools.product(*(range(size) for size in grid)):
-            current["block"] = (*cta, *((0,) * (3 - len(cta))))
-            for thread in itertools.product(*(range(size) for size in block)):
-                current["thread"] = thread
-                function(*args)
-
-    tree = ast.parse(source)
-    body = []
-    for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
-        if isinstance(node, ast.FunctionDef):
-            node.decorator_list = []
-        body.append(node)
-    namespace = {
-        "torch": torch,
-        "operator": operator,
-        "_cute_python_mod": operator.mod,
-        "cutlass": SimpleNamespace(Int32=int, Int64=int, Float32=float, Boolean=bool),
-        "cute": SimpleNamespace(
-            arch=SimpleNamespace(
-                block_idx=lambda: current["block"], thread_idx=lambda: current["thread"]
-            )
-        ),
-        "_default_cute_launcher": launcher,
-        "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
-    }
-    exec(
-        compile(
-            ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
-            "<pointwise-thread-model>",
-            "exec",
-        ),
-        namespace,
-    )
-    wrapper = next(
-        node.name for node in reversed(body) if isinstance(node, ast.FunctionDef)
-    )
-    result = namespace[wrapper](*inputs)
-    assert len(writes) == result.numel()
-    assert set(writes.values()) == {1}, "duplicate or missing output ownership"
-    return result, launches
-
-
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize(
     "shape,width,tiles",
     [((3, 67), 73, [4, 32]), ((5, 9), 17, [4, 8]), ((3, 5, 9), 17, [2, 4, 8])],
 )
 @pytest.mark.parametrize("reverse", [False, True])
-def test_cute_inactive_broadcast_axes_generated_values(shape, width, tiles, reverse):
-    from helion._compiler.tile_dispatch import TileStrategyDispatch
-
+def test_cute_broadcast_coordinates_generated_values(shape, width, tiles, reverse):
     inputs = (torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape), width)
-    aliases = []
-    original = TileStrategyDispatch._inactive_cute_broadcast_aliases
-
-    def observe(dispatch, function):
-        result = original(dispatch, function)
-        aliases.append(result)
-        return result
-
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU only")),
-        patch.object(TileStrategyDispatch, "_inactive_cute_broadcast_aliases", observe),
     ):
-        bound = _cpu_bind(
+        bound = cpu_bind(
             _broadcast_coordinate_pad_2d
             if len(shape) == 2
             else _broadcast_coordinate_pad_3d,
@@ -5336,15 +6028,18 @@ def test_cute_inactive_broadcast_axes_generated_values(shape, width, tiles, reve
             list(reversed(range(len(shape)))) if reverse else list(range(len(shape)))
         ]
         source = bound.to_code(config)
-    assert any(aliases)
+    # The broadcast coordinates keep their tiles' blocks: no reduction dim
+    # (and so no thread axis) is allocated for them.
+    assert not any(block.reduction for block in bound.env.block_sizes)
     validate_thread_axis_accesses(ast.parse(source).body)
-    actual, launches = _execute_pointwise_thread_program(source, inputs)
+    actual, launches = execute_pointwise_thread_program(source, inputs)
     expected = torch.full((*shape[:-1], width), -7.0)
     expected[..., : shape[-1]] = inputs[0] + 1
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert all(len(block) == 3 for block in launches)
 
 
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize("axis", [-1, 3, 4])
 def test_cute_pointwise_invalid_axis_rejects_structurally(axis):
     from helion._compiler.cute.backend import _pointwise_grid_thread_dims
@@ -5361,15 +6056,6 @@ def test_cute_pointwise_invalid_axis_rejects_structurally(axis):
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _broadcast_axis_free_iota(x: torch.Tensor):
-    out = torch.empty_like(x)
-    for row in hl.tile(x.size(0)):
-        index = hl.arange(x.size(1))
-        out[row, :] = x[row, :] + index[None, :]
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _broadcast_axis_nested(x: torch.Tensor):
     out = torch.empty_like(x)
     for row in hl.tile(x.size(0)):
@@ -5378,71 +6064,11 @@ def _broadcast_axis_nested(x: torch.Tensor):
     return out
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _broadcast_axis_matmul(x: torch.Tensor, y: torch.Tensor):
-    out = torch.empty((x.size(0), y.size(1)), dtype=x.dtype, device=x.device)
-    for row, col in hl.tile(out.shape):
-        out[row, col] = hl.dot(x[row, :], y[:, col])
-    return out
-
-
-@pytest.mark.parametrize("kind", ["reduction", "free_iota", "matmul"])
-def test_cute_inactive_broadcast_axes_preserve_other_owners(kind):
-    from helion._compiler.tile_dispatch import TileStrategyDispatch
-
-    cases = {
-        "reduction": (
-            helion.kernel(
-                reduction_sum.fn,
-                backend="cute",
-                static_shapes=True,
-                autotune_effort="none",
-            ),
-            (torch.ones(3, 8),),
-        ),
-        "free_iota": (_broadcast_axis_free_iota, (torch.ones(3, 8),)),
-        "matmul": (
-            _broadcast_axis_matmul,
-            (
-                torch.ones(16, 16, dtype=torch.float16),
-                torch.ones(16, 16, dtype=torch.float16),
-            ),
-        ),
-    }
-    kernel, inputs = cases[kind]
-    aliases = []
-    original = TileStrategyDispatch._inactive_cute_broadcast_aliases
-
-    def observe(dispatch, function):
-        result = original(dispatch, function)
-        aliases.append(result)
-        return result
-
-    with (
-        _mock_cuda_unavailable(),
-        _target(),
-        _forbid_native_compile(),
-        patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU only")),
-    ):
-        bound = _cpu_bind(kernel, inputs)
-        config = bound.config_spec.default_config()
-        with patch.object(
-            TileStrategyDispatch, "_inactive_cute_broadcast_aliases", observe
-        ):
-            actual = bound.to_code(config)
-        with patch.object(
-            TileStrategyDispatch, "_inactive_cute_broadcast_aliases", return_value=set()
-        ):
-            previous = bound.to_code(config)
-    assert aliases and not any(aliases)
-    assert ast.dump(ast.parse(actual)) == ast.dump(ast.parse(previous))
-
-
 @skipUnlessBackends(["cute"])
 @pytest.mark.parametrize(
     "shape,width,tiles", [((3, 67), 73, [4, 32]), ((3, 5, 9), 17, [2, 4, 8])]
 )
-def test_cute_inactive_broadcast_axes_native(shape, width, tiles):
+def test_cute_broadcast_coordinates_native(shape, width, tiles):
     x = torch.arange(math.prod(shape), device=DEVICE, dtype=torch.float32).reshape(
         shape
     )
@@ -5498,12 +6124,12 @@ def test_scaled_tile_slices_preserve_shape_algebra(backend, divide, factor):
         autotune_effort="none",
     )
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
     ):
-        bound = _cpu_bind(kernel, (torch.ones(3, 64), divide, factor))
+        bound = cpu_bind(kernel, (torch.ones(3, 64), divide, factor))
         loads = [
             node
             for graph in bound.host_function.device_ir.graphs
@@ -5545,6 +6171,59 @@ def test_scaled_tile_slice_values(factor, block):
     torch.testing.assert_close(x, before, rtol=0, atol=0)
 
 
+@skipUnlessBackends(["cute", "triton"])
+# 60 elements under a block of 16 mask the last tile of each dim.
+@pytest.mark.parametrize(("n", "block"), [(64, None), (60, 16)])
+def test_index_tensors_that_broadcast_match_eager(n: int, block: int | None):
+    """Index tensors of one subscript that broadcast, in loads, stores and
+    an atomic: a 1-D one beside one of two dims (Triton laid the two out
+    like two vectors, each on a dim of its own), two of two dims in either
+    order, behind an int and a 0-d index tensor, with a slice between, and
+    one tensor standing twice (which counted the broadcast's dims twice)."""
+    for kernel, args, expected, tiles in index_tensor_kernels.cases(DEVICE, n):
+        blocks = {} if block is None else {"block_sizes": [block] * tiles}
+        actual = output_only(kernel, args, **blocks)
+        actual = actual if isinstance(actual, tuple) else (actual,)
+        assert len(actual) == len(expected)
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@skipUnlessBackends(["cute", "triton"])
+@pytest.mark.parametrize(("columns", "block"), [(64, None), (60, 16)])
+def test_a_zero_dim_index_matches_eager(columns: int, block: int | None):
+    """A 0-d index tensor beside the dims of the value and in a broadcast
+    with index tensors that have dims, in loads, stores, atomics and
+    prefetches, with whole column tiles and (60 columns under a block of
+    16) a masked one.  On Triton the index was expanded along a dim of the
+    value, which a rank-0 value has none of (``load_1[None, :]``: a
+    CompilationError), it failed an assertion behind the value's dims, and
+    it took the mask of a tile it has no lanes of."""
+    t = zero_dim_index_kernels.inputs(DEVICE, columns)
+    config = {} if block is None else {"block_sizes": [block]}
+
+    loads = [t[name] for name in ("x", "idx", "idx2", "cols", "w", "col", "cube")]
+    loaded = output_only(zero_dim_index_kernels.rows_loaded, (*loads,), **config)
+    expected = zero_dim_index_kernels.loaded_reference(*loads)
+    torch.testing.assert_close(loaded, expected, rtol=0, atol=0)
+
+    stores = (t["x"], t["perm"], t["cols"])
+    expected_stores = zero_dim_index_kernels.stored_reference(*stores)
+    for kernel in (
+        zero_dim_index_kernels.rows_stored,
+        zero_dim_index_kernels.rows_accumulated,
+    ):
+        stored = output_only(kernel, stores, **config)
+        assert len(stored) == len(expected_stores)
+        for actual, wanted in zip(stored, expected_stores, strict=True):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+    prefetched = output_only(
+        zero_dim_index_kernels.rows_prefetched, (t["x"], t["idx"]), **config
+    )
+    torch.testing.assert_close(prefetched, t["x"] * 2, rtol=0, atol=0)
+
+
 @helion.kernel(backend="cute", static_shapes=False, disable_autotuner_heuristics=True)
 def _singleton_cache_copy(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty((x.size(0), x.size(1)), device=x.device, dtype=x.dtype)
@@ -5553,6 +6232,7 @@ def _singleton_cache_copy(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize("widths", [(1, 5, 1, 9), (5, 1, 5, 1)])
 @pytest.mark.parametrize("block", [2, 4])
 def test_backed_singleton_slice_binding_cache(widths, block):
@@ -5568,9 +6248,9 @@ def test_backed_singleton_slice_binding_cache(widths, block):
     before = storage.clone()
     bound_by_width = {}
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU only")),
     ):
         for width in widths:
@@ -5581,7 +6261,7 @@ def test_backed_singleton_slice_binding_cache(widths, block):
             bound_by_width[width] = bound
             config = bound.config_spec.default_config()
             config.config["block_sizes"] = [block]
-            actual, _ = _execute_pointwise_thread_program(bound.to_code(config), (x,))
+            actual, _ = execute_pointwise_thread_program(bound.to_code(config), (x,))
             torch.testing.assert_close(actual, x + 1, rtol=0, atol=0)
             torch.testing.assert_close(storage, before, rtol=0, atol=0)
         if widths[0] == 1:
@@ -5611,13 +6291,14 @@ def test_backed_singleton_slice_binding_values(widths, block):
         torch.testing.assert_close(storage, before, rtol=0, atol=0)
 
 
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize("hint", [1, 5])
 def test_singleton_guard_only_specializes_true_backed_size(hint):
     from torch._dynamo.source import LocalSource
 
     from helion._compiler.compile_environment import CompileEnvironment
 
-    with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
         env = CompileEnvironment(
             torch.device("cpu"), helion.Settings(backend="cute", static_shapes=False)
         )
@@ -5629,11 +6310,12 @@ def test_singleton_guard_only_specializes_true_backed_size(hint):
             assert env.specialized_vars == (symbols if hint == 1 else set())
 
 
+@skipUnlessBackends(["cute"])
 @pytest.mark.parametrize("derived", [False, True])
 def test_singleton_guard_does_not_specialize_configured_hint_one(derived):
     from helion._compiler.compile_environment import CompileEnvironment
 
-    with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
         env = CompileEnvironment(
             torch.device("cpu"), helion.Settings(backend="cute", static_shapes=False)
         )
@@ -5678,38 +6360,33 @@ def _nested_broadcast_gather(col, val, table, flat: hl.constexpr):
     return out
 
 
-@pytest.mark.parametrize("shape", [(3, 5, 7, 9, 11), (4, 3, 8, 5, 6)])
-@pytest.mark.parametrize("flat", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("static_shapes", [False, True])
-def test_cute_nested_broadcast_alias_values(shape, flat, reverse, static_shapes):
-    from helion._compiler.compile_environment import CompileEnvironment
-    from helion._compiler.tile_dispatch import TileStrategyDispatch
-
+# The first shape leaves a masked tail on every extent, the second mixes exact
+# and ragged ones; ``flat`` gathers through ``hl.load`` on the flattened table
+# instead of a 3-D subscript; ``reverse`` reverses the order of the four grid
+# axes; ``static_shapes`` bakes the extents in.  They are independent knobs, so
+# all pairs of them (six cases) replace the full product of sixteen.
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize(
+    ("shape", "flat", "reverse", "static_shapes"),
+    pairwise(
+        shape=[(3, 5, 7, 9, 11), (4, 3, 8, 5, 6)],
+        flat=[False, True],
+        reverse=[False, True],
+        static_shapes=[False, True],
+    ),
+)
+def test_cute_nested_broadcast_coordinates_values(shape, flat, reverse, static_shapes):
     m, n, k, p, q = shape
     column = torch.arange(m * n * k).reshape(m, n, k) % k
     # Small integer-valued FP32 data makes every modeled add/multiply exact.
     values = (torch.arange(m * n * k).reshape(m, n, k) % 5).float()
     table = (torch.arange(k * p * q).reshape(k, p, q) % 7).float()
     inputs = column, values, table, flat
-    aliases = []
-    original = TileStrategyDispatch._inactive_cute_broadcast_aliases
-
-    def observe(dispatch, function):
-        result = original(dispatch, function)
-        env = CompileEnvironment.current()
-        outer = set(function.codegen.host_function.device_ir.grid_block_ids[0])
-        assert result.isdisjoint(env.config_spec.reduction_loops.valid_block_ids())
-        assert all(env.canonical_block_id(block) in outer for block in result)
-        aliases.append(result)
-        return result
-
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU only")),
-        patch.object(TileStrategyDispatch, "_inactive_cute_broadcast_aliases", observe),
     ):
         kernel = helion.kernel(
             _nested_broadcast_gather.fn,
@@ -5717,105 +6394,35 @@ def test_cute_nested_broadcast_alias_values(shape, flat, reverse, static_shapes)
             static_shapes=static_shapes,
             autotune_effort="none",
         )
-        bound = _cpu_bind(kernel, inputs)
+        bound = cpu_bind(kernel, inputs)
         config = bound.config_spec.default_config()
         config.config["block_sizes"] = [2, 2, 4, 4, 4]
         config.config["loop_orders"] = [[3, 2, 1, 0] if reverse else [0, 1, 2, 3]]
         source = bound.to_code(config)
-    assert any(aliases)
-    actual, launches = _execute_pointwise_thread_program(source, inputs)
+    # The outer tiles' broadcast coordinates allocate no reduction dim.
+    assert not any(block.reduction for block in bound.env.block_sizes)
+    actual, launches = execute_pointwise_thread_program(source, inputs)
     expected = (values[..., None, None] * table[column]).sum(2)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert all(len(block) == 3 and math.prod(block) <= 1024 for block in launches)
 
 
-def test_cute_nested_pointwise_outer_alias_values():
+@skipUnlessBackends(["cute"])
+def test_cute_nested_pointwise_outer_index_values():
     inputs = (torch.arange(3 * 17, dtype=torch.float32).reshape(3, 17),)
-    with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-        bound = _cpu_bind(_broadcast_axis_nested, inputs)
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(_broadcast_axis_nested, inputs)
         source = bound.to_code(helion.Config(block_sizes=[2, 8]))
-    actual, _ = _execute_pointwise_thread_program(source, inputs)
+    actual, _ = execute_pointwise_thread_program(source, inputs)
     torch.testing.assert_close(
         actual, inputs[0] + torch.arange(3)[:, None], rtol=0, atol=0
     )
 
 
-@pytest.mark.parametrize(
-    "guard", ["second_root", "scalar_loop", "child_owner", "executable", "free_iota"]
-)
-def test_cute_nested_broadcast_alias_scope_guards(guard):
-    import dataclasses
-
-    from helion._compiler.device_ir import ForLoopGraphInfo
-    from helion._compiler.device_ir import RootGraphInfo
-    from helion._compiler.tile_dispatch import TileStrategyDispatch
-
-    column = torch.arange(3 * 5 * 7).reshape(3, 5, 7) % 7
-    inputs = (
-        column,
-        torch.ones_like(column, dtype=torch.float32),
-        torch.ones(7, 9, 11),
-        False,
-    )
-    original = TileStrategyDispatch._inactive_cute_broadcast_aliases
-    checked = []
-
-    def observe(dispatch, function):
-        result = original(dispatch, function)
-        assert result
-        graphs = function.codegen.codegen_graphs
-        child = next(graph for graph in graphs if type(graph) is ForLoopGraphInfo)
-        root = next(graph for graph in graphs if isinstance(graph, RootGraphInfo))
-        if guard == "second_root":
-            replacement = [*graphs, root.copy()]
-            context = patch.object(function.codegen, "codegen_graphs", replacement)
-        elif guard == "scalar_loop":
-            replacement = [
-                dataclasses.replace(graph, block_ids=[]) if graph is child else graph
-                for graph in graphs
-            ]
-            context = patch.object(function.codegen, "codegen_graphs", replacement)
-        elif guard == "child_owner":
-            context = patch.object(
-                function.codegen.host_function.device_ir,
-                "grid_block_ids",
-                [child.block_ids],
-            )
-        elif guard == "executable":
-            context = patch.object(
-                bound.env.config_spec.reduction_loops,
-                "valid_block_ids",
-                return_value=[
-                    *bound.env.config_spec.reduction_loops.valid_block_ids(),
-                    *result,
-                ],
-            )
-        else:
-            changed_root = root.copy()
-            changed_root.graph.call_function(torch.ops.aten.arange.default, (4,))
-            replacement = [changed_root if graph is root else graph for graph in graphs]
-            context = patch.object(function.codegen, "codegen_graphs", replacement)
-        with context:
-            assert not original(dispatch, function)
-        checked.append(guard)
-        return result
-
-    with (
-        _mock_cuda_unavailable(),
-        _target(),
-        _forbid_native_compile(),
-        patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU only")),
-        patch.object(TileStrategyDispatch, "_inactive_cute_broadcast_aliases", observe),
-    ):
-        bound = _cpu_bind(_nested_broadcast_gather, inputs)
-        bound.to_code(helion.Config(block_sizes=[2, 2, 4, 4, 4]))
-    assert checked == [guard]
-
-
 @skipUnlessBackends(["cute"])
 @pytest.mark.parametrize("flat", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_cute_nested_broadcast_alias_native(flat, reverse):
+def test_cute_nested_broadcast_coordinates_native(flat, reverse):
     m, n, k, p, q = 3, 5, 7, 9, 11
     column = torch.arange(m * n * k, device=DEVICE).reshape(m, n, k) % k
     values = (torch.arange(m * n * k, device=DEVICE).reshape(m, n, k) % 5).float()
@@ -5951,7 +6558,16 @@ def _execute_integer_modulo_ir(
     return signed_value(values[output], widths[output]) if signed else values[output]
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+# The four remainder kernels below are compiled in every lane
+# (``ref_mode=helion.RefMode.OFF``): ``TestCuteIntegerModuloCPU`` runs under
+# every backend and reads their generated text, which a kernel that
+# ``HELION_INTERPRET=1`` puts into reference mode does not have.
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_integer_remainders(left, right, c_style: hl.constexpr):
     result = torch.empty_like(left)
     for tile in hl.tile(left.size(0)):
@@ -5962,7 +6578,12 @@ def _cute_integer_remainders(left, right, c_style: hl.constexpr):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_integer_modulo_offsets(values):
     result = torch.zeros_like(values)
     for row in hl.grid(values.size(0)):
@@ -5974,7 +6595,12 @@ def _cute_integer_modulo_offsets(values):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_wrapped_remainder(left, divisor: hl.constexpr):
     result = torch.empty_like(left)
     for tile in hl.tile(left.size(0)):
@@ -5982,7 +6608,12 @@ def _cute_wrapped_remainder(left, divisor: hl.constexpr):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_promoted_remainder(left, right, output_dtype: hl.constexpr):
     result = torch.empty(left.shape, dtype=output_dtype, device=left.device)
     for rows, columns in hl.tile(left.shape):
@@ -6118,10 +6749,11 @@ class TestCuteIntegerModuloCPU(unittest.TestCase):
 
         import cutlass
 
-        from test._cute_binding import _cpu_bind
-        from test._cute_binding import _forbid_native_compile
-        from test._cute_binding import _mock_cuda_unavailable
         from test.cute_population_contracts import _target
+
+        from helion._testing.cute_codegen import cpu_bind
+        from helion._testing.cute_codegen import forbid_native_compile
+        from helion._testing.cute_codegen import mock_cuda_unavailable
 
         for torch_dtype, sdk_dtype in (
             (torch.int8, cutlass.Int8),
@@ -6144,8 +6776,8 @@ class TestCuteIntegerModuloCPU(unittest.TestCase):
                         for value in values
                     ]
                     self.assertEqual(actual, torch.remainder(values, scalar).tolist())
-                    with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-                        bound = _cpu_bind(_cute_wrapped_remainder, (values, scalar))
+                    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+                        bound = cpu_bind(_cute_wrapped_remainder, (values, scalar))
                         source = bound.to_code(bound.config_spec.default_config())
                     calls = [
                         n
@@ -6167,8 +6799,8 @@ class TestCuteIntegerModuloCPU(unittest.TestCase):
         ):
             expected = torch.remainder(left, right)
             sdk_dtype = cutlass.Int8 if expected.dtype == torch.int8 else cutlass.Int32
-            with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-                bound = _cpu_bind(
+            with mock_cuda_unavailable(), _target(), forbid_native_compile():
+                bound = cpu_bind(
                     # The scalar operand is a rank-zero device value loaded
                     # from a rank-one host tensor, independent of scalar I/O.
                     _cute_promoted_remainder,
@@ -6205,18 +6837,19 @@ class TestCuteIntegerModuloCPU(unittest.TestCase):
     def test_codegen_distinguishes_python_remainder_and_c_style_mod(self):
         import ast
 
-        from test._cute_binding import _cpu_bind
-        from test._cute_binding import _forbid_native_compile
-        from test._cute_binding import _mock_cuda_unavailable
         from test.cute_population_contracts import _target
 
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
+        from helion._testing.cute_codegen import cpu_bind
+        from helion._testing.cute_codegen import forbid_native_compile
+        from helion._testing.cute_codegen import mock_cuda_unavailable
+
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
             for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
                 for c_style in (False, True):
                     with self.subTest(dtype=dtype, c_style=c_style):
                         left = torch.tensor([-7, -1, 0, 1, 7], dtype=dtype)
                         right = torch.tensor([3, -3, 3, -3, 3], dtype=dtype)
-                        bound = _cpu_bind(
+                        bound = cpu_bind(
                             _cute_integer_remainders, (left, right, c_style)
                         )
                         source = bound.to_code(bound.config_spec.default_config())
@@ -6229,7 +6862,7 @@ class TestCuteIntegerModuloCPU(unittest.TestCase):
                         ]
                         self.assertEqual(len(calls), int(not c_style))
             values = torch.arange(3 * 17, dtype=torch.int32).reshape(3, 17)
-            bound = _cpu_bind(_cute_integer_modulo_offsets, (values,))
+            bound = cpu_bind(_cute_integer_modulo_offsets, (values,))
             config = bound.config_spec.default_config()
             config.config["block_sizes"] = [16]
             source = bound.to_code(config)
@@ -6403,18 +7036,34 @@ def _bounded_gather_maps(x: torch.Tensor, mode: hl.constexpr, offset: hl.constex
 
 def _bounded_gather_codegen(kernel, args):
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         _target(),
-        _forbid_native_compile(),
+        forbid_native_compile(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU only")),
     ):
-        bound = _cpu_bind(kernel, args)
+        bound = cpu_bind(kernel, args)
         config = bound.config_spec.default_config()
         config.config["cute_fragment_bounded_gather"] = True
         source = bound.to_code(config)
     return bound, source
 
 
+def _wide_divisor() -> torch.Tensor:
+    """A 0-dim int64 divisor int32 cannot hold (it wraps to 1)."""
+    return torch.full((), 4294967297, dtype=torch.int64)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _clamped_index_gather(x: torch.Tensor, low: hl.constexpr, high: hl.constexpr):
+    """Gathers each row at ``lane + 3`` clamped into ``[low, high]``."""
+    out = torch.empty_like(x)
+    for row in hl.grid(x.size(0)):
+        index = (hl.arange(x.size(1)).long() + 3).clamp(low, high)
+        out[row, :] = torch.gather(x[row, :], -1, index)
+    return out
+
+
+@onlyBackends(["cute"])
 class TestCuteBoundedGatherCPU(TestCase):
     def test_logical_exchange_maps_and_exact_float_payloads(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -6466,8 +7115,6 @@ class TestCuteBoundedGatherCPU(TestCase):
                 )
 
     def test_all_exchange_index_range_proofs(self):
-        from helion._compiler.cute.bounded_gather import integer_bounds
-
         graph = torch.fx.Graph()
         fake = torch.empty(1024, dtype=torch.int64)
 
@@ -6609,8 +7256,6 @@ class TestCuteBoundedGatherCPU(TestCase):
                 _bounded_gather_codegen(_bounded_gather_bad, (torch.ones(2, 17), mode))
 
     def test_integer_range_wrap_and_modulo_proofs(self):
-        from helion._compiler.cute.bounded_gather import integer_bounds
-
         for dtype in (torch.int32, torch.int64):
             graph = torch.fx.Graph()
             raw = graph.placeholder("raw")
@@ -6626,6 +7271,75 @@ class TestCuteBoundedGatherCPU(TestCase):
             shift = graph.call_function(torch.ops.aten.sub.Scalar, (modulo, 1))
             shift.meta["val"] = torch.empty(17, dtype=dtype)
             self.assertEqual(integer_bounds(shift), (-1, 15))
+
+    @pytest.mark.cpu_only
+    def test_integer_range_clamp_alpha_and_wrapping_scalar_proofs(self):
+        """The forms tracing with the decompositions leaves: clamp_min /
+        clamp_max for a clamp (``hi`` wins when ``hi < lo``, as in
+        torch.clamp; an unknown value keeps its dtype's range, int16 too),
+        sub.Scalar with its alpha positional, add.Tensor with a keyword
+        alpha; and a divisor int32 cannot hold, a Python int or a
+        0-dim int64 tensor, which eager wraps (int32 q // 4294967297 divides
+        by 1), so it proves nothing (a clamp above it keeps the dtype's
+        range)."""
+        int32_max = torch.iinfo(torch.int32).max
+        cases = [
+            (lambda q, kv, raw: (q - kv).clamp(0, 255), (0, 255)),
+            (lambda q, kv, raw: (q - kv).clamp(0, -1), (-1, -1)),
+            (lambda q, kv, raw: raw.clamp(min=3), (3, int32_max)),
+            (lambda q, kv, raw: raw.to(torch.int16).clamp(min=3), (3, 32767)),
+            (lambda q, kv, raw: q.clamp(max=100), (0, 100)),
+            (lambda q, kv, raw: torch.clamp(q - kv, q, kv), (0, 4095)),
+            (lambda q, kv, raw: torch.ops.aten.sub.Scalar(q, 1, 3), (-3, 4092)),
+            (lambda q, kv, raw: torch.add(q, kv, alpha=-1), (-4095, 4095)),
+            (lambda q, kv, raw: kv // 64, (0, 63)),
+            (
+                lambda q, kv, raw: torch.div(q, 4294967297, rounding_mode="floor"),
+                None,
+            ),
+            (lambda q, kv, raw: q // _wide_divisor(), None),
+            # 128 wraps to -128 in int8, so the remainder is not in [0, 127].
+            (lambda q, kv, raw: raw.to(torch.int8) % 128, None),
+            # Unproved, the quotient keeps int32's range under the clamp.
+            (
+                lambda q, kv, raw: (q // _wide_divisor()).clamp(min=0),
+                (0, int32_max),
+            ),
+        ]
+        for fn, expected in cases:
+            # Three distinct 1-D tensors: make_fx gives one placeholder to a
+            # tensor passed twice, and a 0-dim int32 operand would let the
+            # 0-dim int64 divisor promote the result.
+            gm = make_fx(fn, decomposition_table=select_decomp_table())(
+                *(torch.full((4,), i, dtype=torch.int32) for i in range(3))
+            )
+            q, kv, _ = gm.graph.find_nodes(op="placeholder")
+            index = gm.graph.output_node().args[0]
+            with self.subTest(index=index.format_node()):
+                self.assertEqual(
+                    integer_bounds(
+                        index, captured_bounds={q: (0, 4095), kv: (0, 4095)}
+                    ),
+                    expected,
+                )
+
+    @pytest.mark.cpu_only
+    def test_clamped_index_takes_the_bounded_gather(self):
+        """A gather index clamped into the row is proved bounded, also with
+        hi < lo, where the clamp gives hi everywhere: the gather takes the
+        bounded-gather fragment."""
+        from test.test_atomic_ops import _simulate_register_load_program
+
+        x = torch.arange(128).reshape(2, 64).int()
+        for low, high in ((0, 63), (0, 2), (5, 2)):
+            with self.subTest(low=low, high=high):
+                _bound, code = _bounded_gather_codegen(
+                    _clamped_index_gather, (x, low, high)
+                )
+                out = torch.empty_like(x)
+                _simulate_register_load_program(code, x, 128, host_tensors={"out": out})
+                index = (torch.arange(64) + 3).clamp(low, high)
+                torch.testing.assert_close(out, x[:, index], rtol=0, atol=0)
 
     def test_strided_inputs_and_empty_or_unproved_domains(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -6652,7 +7366,7 @@ class TestCuteBoundedGatherCPU(TestCase):
 
         from test.cute_population_contracts import checked_initial_population
 
-        from helion._compiler import autotuner_heuristics
+        from helion._compiler.cute.autotune import heuristics as cute_heuristics
         from helion.autotuner.pattern_search import InitialPopulationStrategy
         from helion.autotuner.pattern_search import PatternSearch
 
@@ -6661,14 +7375,14 @@ class TestCuteBoundedGatherCPU(TestCase):
 
         def capture(enabled):
             with patch(
-                "helion._compiler.autotuner_heuristics.register_fragment_bounded_gather_coverage",
-                wraps=autotuner_heuristics.register_fragment_bounded_gather_coverage
+                "helion._compiler.cute.autotune.heuristics.register_fragment_bounded_gather_coverage",
+                wraps=cute_heuristics.register_fragment_bounded_gather_coverage
                 if enabled
                 else None,
             ) as hook:
                 if not enabled:
                     hook.return_value = None
-                bound = _cpu_bind(_bounded_gather_rows, args)
+                bound = cpu_bind(_bounded_gather_rows, args)
             spec = bound.config_spec
             default = spec.default_config()
             self.assertNotIn(key, default)
@@ -6705,7 +7419,7 @@ class TestCuteBoundedGatherCPU(TestCase):
                 self.assertIn("fragment_buffer", bound.to_code(requested))
             return records
 
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
             previous, current = capture(False), capture(True)
         for (old, old_rng), (new, new_rng) in zip(previous, current, strict=True):
             self.assertEqual(old, new[: len(old)])
@@ -6834,6 +7548,7 @@ def _indexed_bounded_expected(x, mode):
     return first
 
 
+@onlyBackends(["cute"])
 class TestCuteIndexedGatherCPU(TestCase):
     def test_indexed_masked_tail_and_repeated_producers(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -7042,6 +7757,7 @@ def _loop_bounded_index_drift(x: torch.Tensor, clamp: hl.constexpr):
     return out
 
 
+@onlyBackends(["cute"])
 class TestCuteLoopGatherDomainsCPU(TestCase):
     def test_simultaneous_carries_keep_parallel_assignment(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -7348,13 +8064,13 @@ def _asm_gather_model_source(code):
     return ast.unparse(ast.fix_missing_locations(Model().visit(ast.parse(code))))
 
 
+@onlyBackends(["cute"])
 class TestCuteInlineAsmGatherCPU(TestCase):
     def test_exact_contract_and_opaque_range_declines(self):
         import operator
 
         import sympy
 
-        from helion._compiler.cute.bounded_gather import integer_bounds
         from helion._compiler.cute.computed_fragment import _fragment_logical_shape
         from helion.language import creation_ops
         from helion.language import inline_asm_ops
@@ -7567,16 +8283,15 @@ def _bounded_gather_mixed_scan(x: torch.Tensor, unsafe: hl.constexpr):
     return out
 
 
+@onlyBackends(["cute"])
 class TestCuteGatherWarpScanCPU(TestCase):
     def test_explicit_options_and_wide_generated_model(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         for dtype in (torch.int32, torch.int64):
             for reverse in (False, True):
                 with self.subTest(dtype=dtype, reverse=reverse):
                     x = (torch.arange(2 * 2049).reshape(2, 2049) % 29 - 14).to(dtype)
-                    with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-                        bound = _cpu_bind(_bounded_gather_warp_scan, (x, reverse))
+                    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+                        bound = cpu_bind(_bounded_gather_warp_scan, (x, reverse))
                         for gather in (False, True):
                             for scan in (False, True):
                                 config = bound.config_spec.default_config()
@@ -7613,12 +8328,12 @@ class TestCuteGatherWarpScanCPU(TestCase):
                                 self.assertEqual("shuffle_sync_up" in code, scan)
 
     def test_dependent_carrier_and_strict_mutation(self):
-        from helion._compiler.autotuner_heuristics.cute_fragment_warp_scan import (
+        from helion._compiler.cute.autotune.heuristics.cute_fragment_warp_scan import (
             register_gather_warp_scan_coverage,
         )
 
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-            bound = _cpu_bind(
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
+            bound = cpu_bind(
                 _bounded_gather_warp_scan, (torch.ones(2, 2049).int(), False)
             )
             spec = bound.config_spec
@@ -7650,14 +8365,14 @@ class TestCuteGatherWarpScanCPU(TestCase):
             self.assertEqual(spec.compiler_coverage_groups, groups)
 
     def test_mixed_roots_and_unsupported_gather(self):
-        from helion._compiler.autotuner_heuristics.cute_fragment_warp_scan import (
+        from helion._compiler.cute.autotune.heuristics.cute_fragment_warp_scan import (
             active_warp_scan_roots,
         )
 
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
             for unsafe in (False, True):
                 with self.subTest(unsafe=unsafe):
-                    bound = _cpu_bind(
+                    bound = cpu_bind(
                         _bounded_gather_mixed_scan, (torch.ones(2, 65).int(), unsafe)
                     )
                     spec = bound.config_spec
@@ -7707,11 +8422,9 @@ class TestCuteGatherWarpScanCPU(TestCase):
                         )
 
     def test_mixed_phases_execute_and_keep_publication(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         x = (torch.arange(130).reshape(2, 65) % 11 - 5).int()
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-            bound = _cpu_bind(_bounded_gather_mixed_scan, (x, False))
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
+            bound = cpu_bind(_bounded_gather_mixed_scan, (x, False))
             for scan in (False, True):
                 with self.subTest(scan=scan):
                     config = bound.config_spec.default_config()
@@ -7748,14 +8461,14 @@ class TestCuteGatherWarpScanCPU(TestCase):
                     self.assertTrue(torch.equal(out, expected))
 
     def test_unsupported_capacity_and_resource_decline(self):
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
             for width, dtype in (
                 (0, torch.int32),
                 (2049, torch.float32),
                 (65537, torch.int64),
             ):
                 with self.subTest(width=width, dtype=dtype):
-                    bound = _cpu_bind(
+                    bound = cpu_bind(
                         _bounded_gather_warp_scan,
                         (torch.empty(1, width, dtype=dtype), False),
                     )
@@ -7875,6 +8588,7 @@ def _all_axis_bounded_loop(x: torch.Tensor, steps: int):
     return out
 
 
+@onlyBackends(["cute"])
 class TestCuteAllAxisGatherCPU(TestCase):
     def test_canonical_dims_keepdim_and_promotion(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -8024,13 +8738,11 @@ class TestCuteAllAxisGatherCPU(TestCase):
                         )
                     )
             self.assertEqual(prove(), ())
-        # The unchanged lowerer rejects truly multiple reduction dimensions.
+        # Implicit full reductions still report unsupported multiple axes.
         for op, mode, keep in (("min", "empty", True), ("max", "none", False)):
             with (
                 self.subTest(op=op),
-                self.assertRaisesRegex(
-                    NotImplementedError, "multiple reduction dimensions"
-                ),
+                self.assertRaises(exc.MultipleReductionDims),
             ):
                 _bounded_gather_codegen(
                     _all_axis_bounded_gather, (torch.ones(2, 4, 8), op, mode, keep)
@@ -8164,6 +8876,7 @@ def _nested_bounded_swapped_index(x: torch.Tensor, clamp: hl.constexpr):
     return out
 
 
+@onlyBackends(["cute"])
 class TestCuteNestedForGatherCPU(TestCase):
     def test_nested_scalar_vector_carries_and_zero_trips(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -8525,6 +9238,7 @@ def _nested_bounded_pure_asm(x: torch.Tensor, outer_steps: int, inner_steps: int
     return out
 
 
+@onlyBackends(["cute"])
 class TestCuteNestedAsmGatherCPU(TestCase):
     def test_actual_normalized_pure_assembly_and_tails(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -8552,16 +9266,16 @@ class TestCuteNestedAsmGatherCPU(TestCase):
                     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     def test_normalized_abi_effect_and_ambiguity_declines(self):
-        from test._cute_binding import _cpu_bind
-        from test._cute_binding import _forbid_native_compile
-        from test._cute_binding import _mock_cuda_unavailable
         from test.cute_population_contracts import _target
 
         from helion._compiler.cute.gather_domains import loop_domain_facts
+        from helion._testing.cute_codegen import cpu_bind
+        from helion._testing.cute_codegen import forbid_native_compile
+        from helion._testing.cute_codegen import mock_cuda_unavailable
         from helion.language import inline_asm_ops
 
-        with _mock_cuda_unavailable(), _target(), _forbid_native_compile():
-            bound = _cpu_bind(_nested_bounded_pure_asm, (torch.ones(2, 32).int(), 2, 2))
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
+            bound = cpu_bind(_nested_bounded_pure_asm, (torch.ones(2, 32).int(), 2, 2))
             graphs = bound.host_function.device_ir.graphs
             node = next(
                 node

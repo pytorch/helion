@@ -22,6 +22,8 @@ from .. import exc
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .._compiler.inductor_lowering import CodegenState
     from .._compiler.type_info import TypeInfo
@@ -78,31 +80,45 @@ def _register_codegen_handler(
     implementations[backend] = handler
 
 
-class CodegenDict(dict[str, "Callable[[CodegenState], object]"]):
-    """A dict subclass that falls back to the 'common' key when a backend key is missing."""
+class BackendDispatchTable(dict[str, _CodegenT]):
+    """Codegen handlers keyed by a backend's ``codegen_name``, with the
+    ``"common"`` fallback.
 
-    def __getitem__(self, key: str) -> Callable[[CodegenState], object]:
+    ``table[name]`` first lets ``repair_backend_codegen`` re-register a
+    backend whose codegen modules a reload dropped (on a hit too: a partial
+    module may have registered a handler before defining helpers it calls),
+    then returns the backend's handler or the ``"common"`` one; a miss is a
+    ``KeyError`` (``lookup`` raises ``BackendImplementationMissing`` instead).
+    Both codegen registries -- ``APIFunc._codegen`` and
+    ``AtenLowering.codegen_impls`` -- are one of these.
+    """
+
+    def __getitem__(self, key: str) -> _CodegenT:
         if key != "common":
             from .._compiler.backend_registry import repair_backend_codegen
 
-            # Exact hits also wait: a partial module may have registered a
-            # handler before defining helpers that it calls.
             repair_backend_codegen(key)
         return dict.__getitem__(self, key)
 
-    def __missing__(self, key: str) -> Callable[[CodegenState], object]:
+    def __missing__(self, key: str) -> _CodegenT:
         if key != "common" and "common" in self:
             return dict.__getitem__(self, "common")
         raise KeyError(key)
 
     # pyrefly: ignore[bad-override]
-    def get(
-        self, key: str, default: Callable[[CodegenState], object] | None = None
-    ) -> Callable[[CodegenState], object] | None:
+    def get(self, key: str, default: _CodegenT | None = None) -> _CodegenT | None:
         try:
             return self[key]
         except KeyError:
             return default
+
+    def lookup(self, codegen_name: str, *, backend_name: str, what: str) -> _CodegenT:
+        """The handler for ``codegen_name``; ``BackendImplementationMissing``
+        naming ``backend_name`` and ``what`` when there is none."""
+        try:
+            return self[codegen_name]
+        except KeyError:
+            raise exc.BackendImplementationMissing(backend_name, what) from None
 
 
 class APIFunc(Protocol):
@@ -115,6 +131,9 @@ class APIFunc(Protocol):
     Attributes:
         __qualname__: The qualified name of the function.
         _helion_api: A literal True marker indicating this is a Helion API function.
+        _helion_api_function: The function itself. ``functools.wraps`` copies these
+            attributes to a wrapper, where this one still names the API function
+            (``is_api_func_itself``).
         _is_device_loop: Whether this API function can transition between host and device code.
             When True, the function can contain both host and device code sections.
         _is_device_only: Whether this API function is intended for device code only.
@@ -135,15 +154,17 @@ class APIFunc(Protocol):
         _signature: The function signature for binding and validating arguments.
     """
 
+    __name__: str
     __qualname__: str
     _helion_api: Literal[True]
+    _helion_api_function: APIFunc
     # a device loop can transition between host and device code
     _is_device_loop: bool
     _is_device_only: bool
     _tiles_as_sizes: bool
     _cache_type: bool
     _type_function: Callable[..., TypeInfo] | None
-    _codegen: CodegenDict
+    _codegen: BackendDispatchTable[Callable[[CodegenState], object]]
     _fake_fn: Callable[..., object] | None
     _prepare_args: Callable[[tuple[object, ...]], tuple[object, ...]]
     _post_create_proxy: Callable[..., None] | None
@@ -164,8 +185,18 @@ def is_api_func(fn: object) -> TypeGuard[APIFunc]:
     return getattr(fn, "_helion_api", False)
 
 
+def is_api_func_itself(fn: object) -> TypeGuard[APIFunc]:
+    """Whether ``fn`` is a function that ``api`` made. ``is_api_func`` is
+    also true of a user's function that carries one's attributes, which
+    ``functools.wraps`` copies with the rest of ``__dict__``: such a wrapper
+    has a body and closure cells of its own. The mark read here is the
+    function itself, and a copy of it names the function it was copied
+    from."""
+    return fn is not None and getattr(fn, "_helion_api_function", None) is fn
+
+
 def args_to_proxies(
-    tracer: proxy_tensor.PythonKeyTracer,
+    tracer: proxy_tensor.PythonKeyTracer | proxy_tensor._GraphAppendingTracerEx,
     args: _T,
     kwargs: dict[str, object] | None = None,
 ) -> tuple[_T, dict[str, object]]:
@@ -195,6 +226,20 @@ def tiles_as_sizes_prepare_args(*args: object) -> tuple[object, ...]:
 
 def no_op_prepare_args(*args: object) -> tuple[object, ...]:
     return args
+
+
+def bind_compiler_api_call(
+    fn: APIFunc, args: Sequence[object], kwargs: Mapping[str, object]
+) -> inspect.BoundArguments:
+    """Bind a user call before passing internal metadata to the type function."""
+    if "origin" in kwargs:
+        raise exc.TypeInferenceError(
+            f"hl.{fn.__name__}() got an unexpected keyword argument 'origin'"
+        )
+    try:
+        return fn._signature.bind(*args, **kwargs)
+    except TypeError as error:
+        raise exc.TypeInferenceError(f"hl.{fn.__name__}(): {error}") from None
 
 
 def api(
@@ -259,6 +304,7 @@ def api(
 
         api: APIFunc = cast("APIFunc", wrapper)
         api._helion_api = True
+        api._helion_api_function = api
         api._is_device_loop = is_device_loop
         api._is_device_only = is_device_only
         api._tiles_as_sizes = tiles_as_sizes
@@ -268,7 +314,7 @@ def api(
             api._prepare_args = no_op_prepare_args
         api._cache_type = cache_type
         api._type_function = None
-        api._codegen = CodegenDict()
+        api._codegen = BackendDispatchTable()
         api._fake_fn = None
         api._post_create_proxy = None
         api._get_masked_value = None

@@ -124,8 +124,19 @@ class BarrierOnlyAllowedAtTopLevel(BaseError):
 
 class PdlPlacement(BaseError):
     message = (
-        "PDL ops run on the host before the first top level loop (entry) or after "
-        "the last one (exit); hl.pdl_wait() only at entry."
+        "PDL ops run on the host before the first top level device loop (entry) "
+        "or after the last one (exit); hl.pdl_wait() only at entry, hl.prefetch_code() "
+        "before a top level device loop, and at most one hl.pdl_launch_dependents() "
+        "between device loops in a kernel. Top level loops before hl.pdl_wait() "
+        "may only prefetch, and a loop must follow it."
+    )
+
+
+class PdlPreWaitLoop(PdlPlacement):
+    message = (
+        "A top level loop before hl.pdl_wait() runs before the wait, so it may "
+        "only prefetch (hl.prefetch at indices from kernel arguments, constexprs "
+        "and config values): {0}"
     )
 
 
@@ -259,7 +270,7 @@ class StackTensorDevPtrOnHost(BaseError):
 
 class StackTensorDevPtrDtype(BaseError):
     message = (
-        "StackTensor must be created from a dev_ptr tensor of dtype int64. Got: {0!s}"
+        "StackTensor must be created from a dev_ptr tensor of dtype uint64. Got: {0!s}"
     )
 
 
@@ -277,6 +288,16 @@ class RegisterTunableArgTypes(BaseError):
 
 class TunableTypeNotSupported(BaseError):
     message = "hl.register_tunable() only supports integer, float, and boolean types, got {0!s}."
+
+
+class TunableSpecialized(BaseError):
+    message = (
+        "hl.register_tunable({0!r}) is evaluated at its hint {1} here{2}, so "
+        "every config would compute with {1}: use the tunable in arithmetic and "
+        "in helion helpers (helion.next_power_of_2, helion.cdiv) over config "
+        "values only, called in the kernel with positional arguments, or size "
+        "the dim with hl.register_block_size."
+    )
 
 
 class TunableNameConflict(BaseError):
@@ -358,7 +379,7 @@ class MissingEnableTile(BaseError):
 class CuteBackendUnavailable(BaseError):
     message = (
         "The 'cute' backend cannot run in this environment: {0}\n"
-        "The cute backend requires nvidia-cutlass-dsl >= 4.7.0, the "
+        "The cute backend requires nvidia-cutlass-dsl >= 4.8.1, the "
         "apache-tvm-ffi package, and CUDA >= 13."
     )
 
@@ -396,7 +417,10 @@ class NotEnoughConfigs(BaseError):
 
 
 class NoConfigFound(BaseError):
-    message = "No working config found from autotuning"
+    message = "No working config found from autotuning{0}"
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(detail)
 
 
 class ReductionOnNonTile(BaseError):
@@ -408,7 +432,10 @@ class InvalidReductionDim(BaseError):
 
 
 class MultipleReductionDims(BaseError):
-    message = "Multiple reduction dims are not supported."
+    message = (
+        "Only sum, mean, amax and amin over explicit, distinct dims can reduce "
+        "multiple dims at once."
+    )
 
 
 class ReductionDimInvalidForShape(BaseError):
@@ -416,7 +443,10 @@ class ReductionDimInvalidForShape(BaseError):
 
 
 class CantCombineTypesInControlFlow(BaseError):
-    message = "Cannot combine types for {0!r} in control flow: {1} and {2}"
+    message = "Cannot combine types for {0!r} in control flow: {1} and {2}{hint}"
+
+    def __init__(self, name: object, lhs: object, rhs: object, hint: str = "") -> None:
+        super().__init__(name, lhs, rhs, hint=f"\nHint: {hint}" if hint else "")
 
 
 class ErrorCompilingKernel(BaseError):
@@ -427,11 +457,19 @@ class NoTensorArgs(BaseError):
     message = "Kernel took no tensor or device args, unclear what device to use."
 
 
+class CuteSassCheckFailed(BaseError):
+    message = (
+        "The SASS check {1} refused kernel {0!r}: {2}. "
+        "The kernel never launched; the autotuner drops the config (plain "
+        "packets are unaffected)."
+    )
+
+
 class _WrapException(BaseError):
     message = "{name}: {msg}"
 
-    def __init__(self, e: Exception) -> None:
-        super().__init__(name=type(e).__name__, msg=str(e))
+    def __init__(self, e: Exception, note: str = "") -> None:
+        super().__init__(name=type(e).__name__, msg=f"{e}{note}")
 
 
 class InvalidConfig(BaseError):
@@ -480,11 +518,11 @@ Set autotune_ignore_errors=True or HELION_AUTOTUNE_IGNORE_ERRORS=1 to ignore Tri
 
 class TritonUnrecoverableRuntimeError(BaseError):
     message = """\
-An unrecoverable Triton runtime error occurred: {reason}.
-This likely indicates a bug in Triton and cannot be recovered from.
+An unrecoverable device-side error occurred while running a candidate in the autotuning process: {reason}.
+The error is sticky: the CUDA context is poisoned and tuning cannot continue.
 {decorator}
 Original error: {error}
-Set HELION_AUTOTUNE_PRECOMPILE="spawn" to isolate these errors in a subprocess so tuning can continue."""
+Candidates run in this process, not in the killable benchmark worker that would have isolated the fault, because {isolation}."""
 
 
 class BaseWarning(_FixedMessage):
@@ -496,8 +534,29 @@ class BaseWarning(_FixedMessage):
 
 class BlockPtrIndexingUnavailable(BaseWarning):
     message = (
-        "indexing='block_ptr' was requested, but this Triton build has no block "
-        "pointers (removed in Triton 3.9); using pointer indexing instead."
+        "indexing='block_ptr' was requested, but this backend has no block pointers "
+        "(the gluon backend, or Triton >= 3.9); using pointer indexing instead."
+    )
+
+
+class TritonOptionUnavailable(BaseWarning):
+    message = (
+        "The config asks for the Triton option {0!r}, which this Triton build "
+        "does not accept; the kernel runs without it."
+    )
+
+
+class ConfigRequestDropped(BaseWarning):
+    message = "The config asks for {0}, which this kernel drops: {1}."
+
+
+class RemoteReadWithoutProducer(BaseWarning):
+    message = (
+        "{0} reads another rank's copy of an allocation that no root of this "
+        "kernel stores ({1}): nothing orders the read after that rank's write, so "
+        "it may see the data before the write lands or after the next launch "
+        "overwrote it. Store the data in an earlier root of this kernel, e.g. a "
+        "publish root, or synchronize the ranks before the launch."
     )
 
 
@@ -527,6 +586,47 @@ class WrongDevice(BaseWarning):
 
 class BlockSizeIgnoredInInterpretMode(BaseWarning):
     message = "block_size is specified to be {0}, but in interpret mode, the full dimension size is always used."
+
+
+class FastMathUnused(BaseWarning):
+    message = (
+        "This kernel computes {0}, which the fast_math setting lowers to faster "
+        "approximate forms (div.approx fp32 division, ex2.approx exponentials, on "
+        "CuTe also div.approx reciprocal and approximate erf, rsqrt, sqrt, log, "
+        "log2, sin, cos and tanh, and on Triton approximate sigmoid, max/min "
+        "without NaN propagation and, under reduction_fusion, a looped max and its "
+        "exp-sum in one online-softmax loop) that typically change results by a few "
+        "ulp, flush denormals or drop NaNs; without it the more accurate forms are "
+        "used (fp32 division is then within 2 ulp). If the kernel's consumers "
+        "tolerate that, set @helion.kernel(fast_math=True) or HELION_FAST_MATH=1. "
+        "Silence with ignore_warnings=[helion.exc.FastMathUnused]."
+    )
+
+
+class NestedTileUnderGridCollapse(BaseWarning):
+    message = (
+        "An `hl.tile` loop nested under a root `hl.grid` loop collapses to a "
+        "sequential in-kernel loop: the launch grid does not cover all "
+        "`hl.tile` iterations, and the tile iterations it misses run serially "
+        "inside each program. This forfeits parallelism when the grid "
+        "launches few programs that each run many tile iterations. If the "
+        "tile iterations are independent, flattening the iteration space "
+        "into one top-level `hl.tile` carrying the group axis as a size-one "
+        "dimension recovers it — at the cost of a mask on partially-filled "
+        "groups and a retune of the merged dimensions: `hl.tile([num_groups, "
+        "capacity, N], block_size=[1, None, None])` with the group index "
+        "from `tile_g.begin` (see examples/flex_attention.py, "
+        "examples/paged_attention.py, and examples/grouped_gemm_capacity.py "
+        "with its guide in docs/grouped_gemm_capacity.md). Silence with "
+        "ignore_warnings=[helion.exc.NestedTileUnderGridCollapse]."
+    )
+
+
+class LaunchShapeMismatch(BaseWarning):
+    message = (
+        "The structural launch shape {0} disagrees with the launch block {1} "
+        "derived from the kernel text (CuTe launch-shape check mode)."
+    )
 
 
 class TiledKMatmulAccumulationWarning(BaseWarning):

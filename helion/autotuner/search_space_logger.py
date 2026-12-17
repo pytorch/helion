@@ -140,6 +140,10 @@ class SearchSpaceReport:
     configs_tested: int = 0
     explored_valid: int = 0
     explored_invalid: int = 0
+    # "ok", "failed" (no config selected), or "handoff" (stopped early for
+    # source optimization); ``error_type`` names the failure's exception.
+    outcome: str = "ok"
+    error_type: str | None = None
 
     @property
     def enabled_features(self) -> list[str]:
@@ -182,6 +186,8 @@ class SearchSpaceReport:
                 else "unknown"
             ),
             "search_algorithm": self.search_algorithm,
+            "outcome": self.outcome,
+            "error_type": self.error_type,
             "elapsed_seconds": self.elapsed_seconds,
             "configs_tested": self.configs_tested,
             "explored_valid": self.explored_valid,
@@ -255,6 +261,13 @@ class SearchSpaceReport:
 
         # Exploration outcome.
         logger.log(level, f"  Search algorithm: {self.search_algorithm}")
+        if self.outcome != "ok":
+            detail = f" ({self.error_type})" if self.error_type else ""
+            logger.log(
+                level,
+                f"  Outcome: {self.outcome}{detail}; no config was selected, "
+                "coverage reflects the search up to this point",
+            )
         logger.log(
             level,
             f"  Time: {self.elapsed_seconds:.1f}s, "
@@ -333,7 +346,11 @@ class SearchSpaceTracker:
         self._seen_keys.add(canonical_config_id(config))
         for name, dim in self._dimensions.items():
             value = _extract_feature_value(config, name)
-            if value is not None:
+            # None is "not applicable", except where it is one of the
+            # dimension's choices (maxnreg: no limit).
+            if value is not None or (
+                dim.possible_values is not None and None in dim.possible_values
+            ):
                 dim.observe(value)
 
     def record_invalid(self, count: int = 1) -> None:
@@ -342,11 +359,18 @@ class SearchSpaceTracker:
             self.invalid_config_count += count
 
     def finish(
-        self, search_algorithm: str, elapsed_seconds: float
+        self,
+        search_algorithm: str,
+        elapsed_seconds: float,
+        *,
+        outcome: str = "ok",
+        error_type: str | None = None,
     ) -> SearchSpaceReport:
         """Populate the report's exploration outcome and return it."""
         self.report.search_algorithm = search_algorithm
         self.report.elapsed_seconds = elapsed_seconds
+        self.report.outcome = outcome
+        self.report.error_type = error_type
         # configs_tested = distinct configs (coverage denominator);
         # explored_valid/invalid = raw attempt counts (validity breakdown).
         self.report.configs_tested = len(self._seen_keys)
@@ -360,11 +384,14 @@ def _extract_feature_value(config: Config, feature_name: str) -> object:
     # List-valued config attributes are coerced to a hashable tuple.
     if feature_name in ("block_sizes", "loop_orders", "l2_groupings", "flatten_loops"):
         return tuple(getattr(config, feature_name))
-    # ``pallas_loop_type`` is stored in the config dict, not as an attribute.
-    if feature_name == "pallas_loop_type":
-        return config.get("pallas_loop_type")
-    # Generic scalar tunables (pid_type, num_warps, num_stages, maxnreg, ...).
-    return getattr(config, feature_name, None)
+    # Generic tunables (pid_type, num_warps, num_stages, maxnreg, ...).
+    value = getattr(config, feature_name, None)
+    if value is None:
+        # A backend's own keys (per-block lists among them) have no
+        # attribute on Config: they are only in its dict, and would
+        # otherwise count as never tested.
+        value = config.get(feature_name)
+    return value
 
 
 def analyze_search_space(
@@ -400,8 +427,8 @@ def analyze_search_space(
     Returns:
         A SearchSpaceReport describing the valid search space
     """
-    from ..autotuner.config_spec import VALID_KEYS
     from ..autotuner.config_spec import VALID_PID_TYPES
+    from ..autotuner.config_spec import valid_keys
 
     overrides = dict(config_overrides or {})
     dimensions: list[DimensionStats] = []
@@ -426,7 +453,7 @@ def analyze_search_space(
             _apply_override(acf_dim, overrides["advanced_controls_file"])
         dimensions.append(acf_dim)
 
-    for key in sorted(VALID_KEYS):
+    for key in sorted(valid_keys()):
         if key in flat_fields:
             continue
         if config_spec.supports_config_key(key):
@@ -584,7 +611,7 @@ def _get_disable_reason(config_spec: ConfigSpec, key: str) -> str:
         if key in ("num_warps", "num_stages"):
             return "Pallas backend (handled by XLA)"
 
-    elif backend_name == "triton":
+    elif config_spec.backend.uses_triton_compiler:
         if key == "pallas_loop_type":
             return "Triton backend (no Pallas loops)"
         if key == "pallas_pre_broadcast":
@@ -592,9 +619,12 @@ def _get_disable_reason(config_spec: ConfigSpec, key: str) -> str:
         if key == "num_threads":
             return "Triton backend (uses num_warps)"
 
-    elif backend_name == "cute":
-        if key == "num_threads" and not config_spec.target_device_capability:
-            return "CuTe requires CUDA target"
+    else:
+        reason = config_spec.backend.config_spec_extension().explain_unavailable_key(
+            key, config_spec
+        )
+        if reason is not None:
+            return reason
 
     if key == "epilogue_subtile":
         if not config_spec.epilogue_subtile_candidate_enabled:

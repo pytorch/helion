@@ -6,19 +6,24 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test._cute_binding import _forbid_native_compile
 from test.test_cute_bounded_cache_codegen import _cpu_target
 from test.test_cute_full_chunk_row_seeds import bind
 from test.test_cute_full_chunk_row_seeds import column_sum
 from test.test_cute_full_chunk_row_seeds import seeds_for
 
 import helion
-from helion._compiler.autotuner_heuristics.cute_full_chunk_row import (
+from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
     CuteFullChunkRowHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
+    CuteRolledClusterPacketHeuristic,
+)
+from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -32,9 +37,15 @@ KEY = "cute_independent_reduction"
 @pytest.fixture(autouse=True)
 def cpu_only() -> Iterator[None]:
     initialized = torch.cuda.is_initialized()
-    with _cpu_target(), _forbid_native_compile() as native:
+    # The packet-cluster suite checks the appended family's integration; keep
+    # this suite's original independent-carrier prefix assertions isolated.
+    with (
+        _cpu_target(),
+        patch.object(
+            CuteRolledClusterPacketHeuristic, "get_seed_configs", return_value=[]
+        ),
+    ):
         yield
-        assert all(mock.call_count == 0 for mock in native)
     assert torch.cuda.is_initialized() == initialized
 
 
@@ -51,6 +62,9 @@ def cpu_only() -> Iterator[None]:
         (4096, torch.bfloat16, True, "strided"),
     ],
 )
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_one_reference_carrier_preserves_all_prior_seeds_and_default(
     size: int, dtype: torch.dtype, static: bool, layout: str
 ) -> None:

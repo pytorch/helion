@@ -10,6 +10,44 @@ The `helion.exc` module provides an exception hierarchy for error handling and d
 
 Helion's exception system provides detailed error messages with automatic source location tracking. All exceptions inherit from `Base` and provide formatted error reports that help identify exactly where and why compilation failed.
 
+CuTe can lower `torch._assert_async(predicate)` and
+`torch._assert_async(predicate, message)` for a computed rank-zero Boolean
+in supported device fragments. An unsupported CuTe assertion, or a traced
+assertion on a backend without this lowering, raises
+`helion.exc.BackendUnsupported`. The error can name `aten._assert_async.msg`
+for either spelling, because Helion traces the effect using the message
+overload. A predicate whose element count is known at trace time and is not one raises
+`helion.exc.TorchOpTracingError` during tracing, before backend lowering.
+If the CuTe launch configuration cannot keep the check in its producing
+thread block, compilation raises `helion.exc.InvalidConfig`.
+
+A false predicate triggers a CUDA device assertion at execution, which may
+first be reported at the next synchronization. The assertion only tests
+its predicate: CuTe must prove that unmasked reads in the checked fragment
+stay in bounds, but stores keep their normal upper-bound mask. Skipping an
+out-of-bounds store lane does not itself trigger a device assertion.
+When a checked scalar expression depends on a runtime Python float, CuTe
+declines it because the launcher passes that argument at Float32 precision.
+A Float64 tensor input retains its precision.
+CuTe also declines a checked fragment when a nested loop reuses a block
+size registered by an enclosing active tile: the two tile bounds must
+remain distinguishable for the assertion to be reliable.
+
+CuTe embeds the UTF-8 message and its terminating null byte in the
+generated device code. It accepts at most 254 bytes of message text;
+a longer message raises `helion.exc.InvalidAPIUsage` at compile time.
+
+Device assertions are also unsupported in the combine functions passed to
+`hl.reduce` or `hl.associative_scan`: the compiler may discard an unused
+reduction or scan along with its callback. Effectful Helion calls, such as
+`hl.device_print` or `hl.inline_asm_elementwise(..., is_pure=False)`, raise
+`helion.exc.NotAllowedInHelperFunction` in either combine function, even
+when the result is discarded.
+
+A traced `aten._validate_compressed_sparse_indices` also has no return
+value. Backends without a lowering reject the operation instead of
+compiling a kernel that omits the validation.
+
 ## Exception Hierarchy
 
 ### Base Classes
@@ -245,7 +283,10 @@ These exceptions occur when Helion language functions are used incorrectly with 
 
 .. autoclass:: ConfigSpecFragmentWithSymInt
 
-   Raised for ConfigSpecFragment with SymInt.
+   Legacy exception retained for import compatibility; it is no longer raised.
+   Symbolic fragment domains instead emit a ``FutureWarning``. Legacy fixed
+   configurations remain supported when the selected/default scalar can be typed;
+   autotuning may still fail while evaluating a symbolic domain.
 
 .. autoclass:: AutotuningDisallowedInEnvironment
 
@@ -266,6 +307,12 @@ These exceptions occur when Helion language functions are used incorrectly with 
 .. autoclass:: TunableNameConflict
 
    Raised for duplicate tunable parameter names.
+
+.. autoclass:: TunableSpecialized
+
+   Raised when a tunable, or a value a helper computes from it, would be
+   evaluated at its hint while the kernel is traced, so every config would
+   compute with the hint.
 ```
 
 ## Language and Syntax Errors
@@ -335,7 +382,13 @@ These exceptions occur when Helion language functions are used incorrectly with 
 
 ## Warning Classes
 
-Warnings can be suppressed by including them in the `ignore_warnings` setting:
+The `ignore_warnings` setting controls compiler warning classes. Backend maturity
+warnings and hardware recommendations (such as selecting CuTe on B200/B300)
+are once-per-process Python `UserWarning`s, controlled by Python's warning
+filters instead.
+
+Suppress any of the compiler warning classes below by including it in
+`ignore_warnings`:
 
 ```{eval-rst}
 .. autoclass:: TensorOperationInWrapper
@@ -354,6 +407,27 @@ Warnings can be suppressed by including them in the `ignore_warnings` setting:
 
    Warns when ``acc += lhs @ rhs`` pattern is used inside tiled device loops.
 
+.. autoclass:: FastMathUnused
+
+   Warns when a kernel uses operations (fp32 division, exp, on CuTe also
+   reciprocal, rsqrt, erf, sqrt, log, log2, sin, cos and tanh, and on Triton
+   sigmoid and max/min, ...)
+   that the ``fast_math`` setting would lower to faster approximate forms, but
+   the setting is off. Enable it with ``@helion.kernel(fast_math=True)`` or
+   ``HELION_FAST_MATH=1`` when the kernel's consumers tolerate the approximations.
+
+.. autoclass:: NestedTileUnderGridCollapse
+
+   Warns when an ``hl.tile`` loop nested under a root ``hl.grid`` loop has
+   independent iterations and collapses to a sequential in-kernel loop,
+   leaving the launch grid sized only by the ``hl.grid`` iterations.  The
+   decision is made after device IR lowering, so a loop whose blocks a
+   backend promoted into the launch grid (CuTe's
+   ``promote_partitioned_output_axis``) does not warn.  Not flagged when
+   every enclosing ``hl.grid`` is a literal ``hl.grid(1)`` (a single
+   program is the intent there), for loops with a loop-carried accumulator,
+   or when the outermost device loop is a tile root.
+
 ```
 
 ### Warning Suppression
@@ -367,10 +441,10 @@ def my_kernel(x):
         pass
 
 
-# Suppress ALL warnings by using BaseWarning
+# Suppress all compiler warning classes by using BaseWarning
 @helion.kernel(ignore_warnings=[helion.exc.BaseWarning])
 def quiet_kernel(x):
-    # This kernel will suppress all Helion warnings
+    # This kernel will suppress Helion's compiler warning classes
     pass
 ```
 

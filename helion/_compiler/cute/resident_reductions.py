@@ -10,18 +10,26 @@ from typing import cast
 
 import sympy
 import torch
-from torch._subclasses import FakeTensor
 
 from ... import exc
-from .. import tile_strategy
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import ast_rename
+from ..compile_environment import CompileEnvironment
+from ..device_function import TensorArg
+from ..device_function import TensorSizeArg
+from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import call_path_str
 from .affine_vector_io import _i32_offset
 from .interchanged_store_dce import _known_statements
 from .interchanged_store_dce import _known_subscript
 from .interchanged_store_dce import _live_in
 from .interchanged_store_dce import _single_store
+from .lane_loops.markers import HELION_FINALIZED
+from .lane_loops.markers import _ascending_lane_loop_form
+from .lane_loops.markers import _is_lane_reduce_marker_assign
+from .lane_loops.markers import _LaneReduceMarker
+from .lane_loops.markers import _static_lane_loop_extent
 from .persistent_branch_vec import _binding_write_roots
 from .persistent_branch_vec import _freeze_definition
 from .persistent_branch_vec import _memory_load_calls
@@ -30,11 +38,16 @@ from .persistent_branch_vec import _plain_scalar_store_pointer
 from .persistent_branch_vec import _pointer_integer_affine_form
 from .persistent_branch_vec import _scalar_pointer_calls_are_known
 from .scalar_recipe import build_recipe
+from .tile_bounds import clipped_tile_width
+from .tile_bounds import minimum_terms
+from .unpadded_rows import resident_row_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
+    from ...runtime.config import Config
     from ..device_function import DeviceFunction
 
 
@@ -50,7 +63,6 @@ class ResidentReductionLayout:
 
 def supports_resident_threads(fn: DeviceFunction, block_id: int) -> bool:
     """Admit whole-CTA sums only for an unbranched serial row-loop tree."""
-    from ..compile_environment import CompileEnvironment
     from ..device_ir import ForLoopGraphInfo
     from ..device_ir import RootGraphInfo
     from ..reduction_strategy import ReductionStrategy
@@ -78,9 +90,6 @@ def supports_resident_threads(fn: DeviceFunction, block_id: int) -> bool:
 
 def proven_resident_tensor_strides(fn: DeviceFunction) -> dict[tuple[str, int], int]:
     """Combine guarded input strides with static fresh-allocation strides."""
-    from ..compile_environment import CompileEnvironment
-    from ..device_function import TensorArg
-
     env = CompileEnvironment.current()
     result = fn.proven_tensor_stride_values()
     constants = _guarded_metadata_constants(fn)
@@ -99,44 +108,35 @@ def proven_resident_tensor_strides(fn: DeviceFunction) -> dict[tuple[str, int], 
 
 
 def _guarded_metadata_constants(fn: DeviceFunction) -> dict[sympy.Expr, sympy.Integer]:
-    from ..compile_environment import CompileEnvironment
-    from ..device_function import TensorArg
+    """The value of each symbolic input size and stride.
 
+    The ``input_tensor_metadata`` fact keys the bound kernel on exact input
+    sizes and strides, so the traced hint is the value every call it serves
+    has (``CompileEnvironment.keyed_hint``).
+    """
     env = CompileEnvironment.current()
-    if "input_tensor_metadata" not in env.compiler_fact_specialization_facts:
+    if not env.exact_input_metadata_holds():
         return {}
-    values: dict[sympy.Expr, set[int]] = {}
+    values: dict[sympy.Expr, sympy.Integer] = {}
     for argument in fn.arguments:
         if not isinstance(argument, TensorArg):
             continue
         fake = argument.fake_value
-        runtime = env.runtime_value_for_tensor(fake)
-        if (
-            env.tensor_input_source(fake) is None
-            or not isinstance(runtime, torch.Tensor)
-            or isinstance(runtime, FakeTensor)
-        ):
+        if env.tensor_input_source(fake) is None:
             continue
-        for symbolic, actual in zip(
-            (*fake.shape, *fake.stride()),
-            (*runtime.shape, *runtime.stride()),
-            strict=True,
-        ):
-            if isinstance(symbolic, torch.SymInt):
+        for symbolic in (*fake.shape, *fake.stride()):
+            if not isinstance(symbolic, torch.SymInt):
+                continue
+            value = env.keyed_hint(symbolic)
+            if value is not None:
                 expression = env.shape_env.replace(symbolic._sympy_())
-                values.setdefault(expression, set()).add(int(actual))
-    return {
-        expression: sympy.Integer(next(iter(results)))
-        for expression, results in values.items()
-        if len(results) == 1
-    }
+                values[expression] = sympy.Integer(value)
+    return values
 
 
 def _resolved_integer(
     value: int | torch.SymInt, constants: Mapping[sympy.Expr, sympy.Integer]
 ) -> int | None:
-    from ..compile_environment import CompileEnvironment
-
     if isinstance(value, int):
         return value
     env = CompileEnvironment.current()
@@ -147,8 +147,6 @@ def _resolved_integer(
 
 
 def proven_resident_tensor_alignments(fn: DeviceFunction) -> dict[str, int]:
-    from ..compile_environment import CompileEnvironment
-    from ..device_function import TensorArg
     from .memory_ops import tensor_has_specialized_base_alignment
 
     env = CompileEnvironment.current()
@@ -169,6 +167,107 @@ def proven_resident_tensor_alignments(fn: DeviceFunction) -> dict[str, int]:
                 result[argument.name] = alignment
                 break
     return result
+
+
+@dataclasses.dataclass(frozen=True)
+class ResidentPassContext:
+    """Facts about one device function that both resident passes read.
+
+    Built once per device function by ``for_device_function`` (including the
+    constexpr block sizes); the reduction pass adds the stride / alignment
+    proofs through ``with_reduction_facts`` so the sequence-only path never
+    computes them.
+    """
+
+    tensor_dtypes: Mapping[str, str]
+    rename_groups: dict[str, str]
+    disjoint_pairs: set[frozenset[str]]
+    uniform_names: set[str]
+    new_var: Callable[[str], str]
+    tensor_strides: Mapping[tuple[str, int], int] = dataclasses.field(
+        default_factory=dict
+    )
+    tensor_alignments: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    constexpr_values: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    tensor_size_names: frozenset[str] = frozenset()
+
+    @classmethod
+    def for_device_function(
+        cls,
+        fn: DeviceFunction,
+        *,
+        extra_params: Iterable[str],
+        disjoint_pairs: set[frozenset[str]],
+    ) -> ResidentPassContext:
+        """The kernel arguments and ``extra_params`` are uniform across the CTA;
+        ``disjoint_pairs`` is ``fn.proven_disjoint_tensor_pairs()``, computed
+        once by the caller and shared with the lane passes."""
+        env = CompileEnvironment.current()
+        return cls(
+            tensor_dtypes={
+                argument.name: env.backend.dtype_str(argument.fake_value.dtype)
+                for argument in fn.arguments
+                if isinstance(argument, TensorArg)
+            },
+            rename_groups={
+                name: aliases[0] for name, aliases in fn._variable_renames.items()
+            },
+            disjoint_pairs=disjoint_pairs,
+            uniform_names={argument.name for argument in fn.arguments}
+            | set(extra_params),
+            new_var=fn.new_var,
+            constexpr_values={
+                name: size
+                for block_ids, name in fn.block_size_var_cache.items()
+                if len(block_ids) == 1
+                and isinstance(size := fn.resolved_block_size(block_ids[0]), int)
+            },
+            tensor_size_names=frozenset(
+                arg.name for arg in fn.arguments if isinstance(arg, TensorSizeArg)
+            ),
+        )
+
+    def with_reduction_facts(self, fn: DeviceFunction) -> ResidentPassContext:
+        return dataclasses.replace(
+            self,
+            tensor_strides=proven_resident_tensor_strides(fn),
+            tensor_alignments=proven_resident_tensor_alignments(fn),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class ResidentReductionOptions:
+    """The ``cute_reduction_*`` knobs of one config, read once.
+
+    ``shared_memory_budget`` is supplied by the caller (only a pipelined
+    schedule prices shared memory, and the budget is a patched test seam), and
+    so is ``reload_blocks``: the reduction blocks whose
+    ``cute_reduction_reloads`` entry is ``"gmem"``, a per-block knob that the
+    config spec resolves.
+    """
+
+    group_rows: int = 1
+    pipelined: bool = False
+    pipeline_depth: int = 2
+    row_schedule: str = "batched"
+    pack_output: bool = False
+    local_tree: bool = False
+    shared_memory_budget: int = 0
+    reload_blocks: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_config(cls, config: Config) -> ResidentReductionOptions:
+        knobs = config.config
+        return cls(
+            group_rows=cast("int", knobs.get("cute_reduction_group_rows", 1)),
+            pipelined=knobs.get("cute_reduction_schedule") == "pipelined",
+            pipeline_depth=config.cute_reduction_pipeline_depth,
+            row_schedule=cast(
+                "str", knobs.get("cute_reduction_row_schedule", "batched")
+            ),
+            pack_output=cast("bool", knobs.get("cute_reduction_pack_output", False)),
+            local_tree=cast("bool", knobs.get("cute_reduction_local_tree", False)),
+        )
 
 
 def feature_index_expression(layout: ResidentReductionLayout, lane: str) -> str:
@@ -192,7 +291,7 @@ def _reads(node: ast.AST) -> set[str]:
 
 
 def _assignment(statement: ast.AST) -> str | None:
-    return tile_strategy._plain_assignment_name(statement)
+    return assigned_name(statement)
 
 
 def _dtype(
@@ -235,7 +334,7 @@ def _dtype(
             return right
         return None
     if isinstance(expression, ast.Call):
-        name = tile_strategy._qualified_name(expression.func)
+        name = call_path_str(expression.func)
         if (
             name
             in {
@@ -327,7 +426,7 @@ def _tainted(statements: list[ast.stmt], initial: set[str]) -> set[str]:
     for statement in statements:
         name = _assignment(statement)
         if name is not None:
-            if tile_strategy._is_lane_reduce_marker_assign(statement) is not None:
+            if _is_lane_reduce_marker_assign(statement) is not None:
                 continue
             if _reads(statement) & result:
                 result.add(name)
@@ -347,7 +446,7 @@ def _known_region(statements: list[ast.stmt]) -> bool:
                 and node.slice.value >= 0
             ):
                 return False
-        if tile_strategy._is_lane_reduce_marker_assign(statement) is not None:
+        if _is_lane_reduce_marker_assign(statement) is not None:
             continue
         store = _single_store(statement)
         values: list[ast.expr] = []
@@ -370,10 +469,11 @@ def _row_count_bound(
     definitions: dict[str, ast.expr],
     mutable_names: set[str],
     uniform_names: set[str],
+    tensor_size_names: frozenset[str],
 ) -> tuple[int, bool] | None:
     if not (
         isinstance(iterator, ast.Call)
-        and tile_strategy._qualified_name(iterator.func) == "range"
+        and call_path_str(iterator.func) == "range"
         and not iterator.keywords
         and 1 <= len(iterator.args) <= 3
     ):
@@ -390,7 +490,7 @@ def _row_count_bound(
     if any(
         not (
             isinstance(value, ast.Call)
-            and tile_strategy._qualified_name(value.func) == "cutlass.Int32"
+            and call_path_str(value.func) == "cutlass.Int32"
             and len(value.args) == 1
             and not value.keywords
             or isinstance(value, ast.Constant)
@@ -408,7 +508,7 @@ def _row_count_bound(
             or _reads(value) - (uniform_names | {"cutlass", "cute"})
             or any(
                 isinstance(node, ast.Call)
-                and tile_strategy._qualified_name(node.func)
+                and call_path_str(node.func)
                 in {"cute.arch.thread_idx", "cute.arch.warp_idx"}
                 or isinstance(node, ast.Subscript)
                 and not _known_subscript(node)
@@ -416,11 +516,13 @@ def _row_count_bound(
             )
         ):
             return None
+    if (width := clipped_tile_width(start, end, tensor_size_names)) is not None:
+        return width, False
     candidates = [(end, True)]
     unwrapped = end
     while (
         isinstance(unwrapped, ast.Call)
-        and tile_strategy._qualified_name(unwrapped.func) == "cutlass.Int32"
+        and call_path_str(unwrapped.func) == "cutlass.Int32"
         and len(unwrapped.args) == 1
         and (
             _i32_offset(unwrapped.args[0])
@@ -430,19 +532,11 @@ def _row_count_bound(
         )
     ):
         unwrapped = unwrapped.args[0]
-    if (
-        isinstance(unwrapped, ast.IfExp)
-        and isinstance(unwrapped.test, ast.Compare)
-        and len(unwrapped.test.ops) == len(unwrapped.test.comparators) == 1
-        and isinstance(unwrapped.test.ops[0], (ast.Lt, ast.LtE))
-        and ast.dump(unwrapped.test.left) == ast.dump(unwrapped.body)
-        and ast.dump(unwrapped.test.comparators[0]) == ast.dump(unwrapped.orelse)
-        and _i32_offset(unwrapped.body)
-        and _i32_offset(unwrapped.orelse)
-    ):
+    upper = minimum_terms(unwrapped)
+    if upper is not None and all(_i32_offset(term) for term in upper):
         # min(start + coarse_extent, runtime_end) has a bounded trip count,
         # but its last group may be partial. Do not narrow Int64 operands.
-        candidates.extend([(unwrapped.body, False), (unwrapped.orelse, False)])
+        candidates.extend((term, False) for term in upper)
     for candidate, exact in candidates:
         difference = _pointer_integer_affine_form(
             ast.BinOp(left=candidate, op=ast.Sub(), right=start), "", {}, set(), ""
@@ -515,7 +609,7 @@ def _vector_accesses(
             continue
         if any(
             isinstance(node, ast.Call)
-            and tile_strategy._qualified_name(node.func)
+            and call_path_str(node.func)
             in {"cute.arch.thread_idx", "cute.arch.lane_idx", "cute.arch.warp_idx"}
             for node in ast.walk(offset)
         ):
@@ -536,6 +630,23 @@ def _vector_accesses(
 
 
 @dataclasses.dataclass
+class _Passes:
+    """A row's statements as its two passes run them (``_plan``): each pass's
+    statements of a feature and of the row, the values of the first pass
+    that the second reads (of a feature, of the row) and the statements of
+    the row that a later row of the group runs again."""
+
+    producer: list[ast.stmt]
+    consumer: list[ast.stmt]
+    invariant_producer: list[ast.stmt]
+    invariant_consumer: list[ast.stmt]
+    stash: set[str]
+    row_stash: set[str]
+    replay_row: list[ast.stmt]
+    terminal_product: str | None
+
+
+@dataclasses.dataclass
 class _Plan:
     layout: ResidentReductionLayout
     lane_name: str
@@ -552,7 +663,7 @@ class _Plan:
     stash_names: list[str]
     row_stash_names: list[str]
     replay_prefix: list[ast.stmt]
-    markers: list[tile_strategy._LaneReduceMarker]
+    markers: list[_LaneReduceMarker]
     vector_accesses: dict[str, _VectorAccess]
     group_rows: int
     replay_row: list[ast.stmt]
@@ -565,36 +676,38 @@ class _Plan:
 def _plan(
     loop: ast.For,
     layout: ResidentReductionLayout,
-    tensor_dtypes: Mapping[str, str],
-    tensor_strides: Mapping[tuple[str, int], int],
-    disjoint_pairs: set[frozenset[str]],
+    context: ResidentPassContext,
     enclosing_definitions: Mapping[str, ast.expr],
-    uniform_names: set[str],
-    alignments: Mapping[str, int],
-    group_rows: int,
-    pipelined: bool,
-    pipeline_depth: int,
-    shared_memory_budget: int,
-    row_schedule: str,
-    pack_output: bool,
+    options: ResidentReductionOptions,
 ) -> _Plan | None:
     if (
         not isinstance(loop.target, ast.Name)
         or loop.orelse
-        or tile_strategy._static_lane_loop_extent(loop) != layout.lane_extent
+        or _static_lane_loop_extent(loop) != layout.lane_extent
+        # The schedule re-emits the feature lanes ascending, inside the row
+        # loop: a reverse scan's descending lane loop would lose its order.
+        or _ascending_lane_loop_form(loop) is None
         or layout.feature_extent != layout.threads * layout.lane_extent
         or layout.feature_extent <= 0
-        or layout.feature_extent & (layout.feature_extent - 1)
+        # The row's sum over the CTA combines whole warps, or one
+        # power-of-two subgroup of a warp (``_cute_resident_sums``).
+        or not resident_row_layout(layout.threads, layout.feature_extent)
+        # The local tree pairs complete subtrees of each thread's lanes.
+        or (options.local_tree and layout.lane_extent & (layout.lane_extent - 1))
         or layout.vector_width not in (1, 2, 4, 8)
         or layout.lane_extent % layout.vector_width
-        or group_rows not in (1, 2, 3, 4)
-        or type(pipeline_depth) is not int
-        or pipeline_depth not in (2, 4)
-        or (pipeline_depth != 2 and not pipelined)
-        or row_schedule not in ("batched", "serial", "serial_deferred")
+        or options.group_rows not in (1, 2, 3, 4)
+        or type(options.pipeline_depth) is not int
+        or options.pipeline_depth not in (2, 4)
+        or (options.pipeline_depth != 2 and not options.pipelined)
+        or options.row_schedule not in ("batched", "serial", "serial_deferred")
         or (
-            row_schedule == "serial_deferred"
-            and (not pipelined or pipeline_depth != 2 or layout.threads <= 32)
+            options.row_schedule == "serial_deferred"
+            and (
+                not options.pipelined
+                or options.pipeline_depth != 2
+                or layout.threads <= 32
+            )
         )
     ):
         return None
@@ -638,7 +751,7 @@ def _plan(
     if suffix_names & (prefix_names | row_names):
         return None
     mutable_names = _binding_write_roots(loop)
-    if mutable_names & set(tensor_dtypes):
+    if mutable_names & set(context.tensor_dtypes):
         return None
     if (
         layout.index_name in row_names
@@ -666,13 +779,12 @@ def _plan(
     markers = [
         marker
         for statement in row_body
-        if (marker := tile_strategy._is_lane_reduce_marker_assign(statement))
-        is not None
+        if (marker := _is_lane_reduce_marker_assign(statement)) is not None
     ]
     if not markers or any(
         marker.reduction_type != "sum"
         or marker.identity_expr != "cutlass.Float32(0)"
-        or marker.wrap_template != "cutlass.Float32(__HELION_FINALIZED__)"
+        or marker.wrap_template != f"cutlass.Float32({HELION_FINALIZED})"
         or marker.threads_in_group != layout.threads
         or marker.group_pre != 1
         or marker.group_span not in (0, layout.threads)
@@ -686,8 +798,20 @@ def _plan(
     # Never reorder an online reduction or a reduction feeding the row carry.
     if dependent & carries or any(marker.input_name in dependent for marker in markers):
         return None
+    # The rewrite sums a marker's input when the row's other statements have
+    # run for the feature, so the name has to hold then what the marker read.
+    # A row assigns a name once, and only a carry is read ahead of its
+    # assignment: a marker above ``carry = old_carry + increment`` sums the
+    # carry the row started with, where the rewrite would sum the updated one.
+    for position, statement in enumerate(row_body):
+        marker = _is_lane_reduce_marker_assign(statement)
+        if marker is not None and any(
+            _assignment(later) == marker.input_name
+            for later in row_body[position + 1 :]
+        ):
+            return None
     if any(
-        tile_strategy._is_lane_reduce_marker_assign(statement) is not None
+        _is_lane_reduce_marker_assign(statement) is not None
         for statement in [*prefix, *suffix]
     ):
         return None
@@ -700,7 +824,7 @@ def _plan(
         if name is None:
             continue
         assert isinstance(statement, ast.Assign)
-        dtype = _dtype(statement.value, types, tensor_dtypes)
+        dtype = _dtype(statement.value, types, context.tensor_dtypes)
         if dtype is not None:
             types[name] = dtype
         else:
@@ -762,7 +886,11 @@ def _plan(
     if definitions is None:
         return None
     row_domain = _row_count_bound(
-        row_loop.iter, definitions, mutable_names, uniform_names | set(tensor_dtypes)
+        row_loop.iter,
+        definitions,
+        mutable_names,
+        context.uniform_names | set(context.tensor_dtypes),
+        context.tensor_size_names,
     )
     if row_domain is None:
         return None
@@ -776,7 +904,7 @@ def _plan(
                 return None
             expanded = _freeze_definition(pointer, definitions)
             parts = _pointer_parts(expanded) if expanded is not None else None
-            if parts is None or parts[0] not in tensor_dtypes:
+            if parts is None or parts[0] not in context.tensor_dtypes:
                 return None
             read_roots.add(parts[0])
     for store in writes:
@@ -791,26 +919,26 @@ def _plan(
         if _reads(parts[1]) & (state | marker_names | {lane_name}):
             return None
         if _reads(parts[1]) - (
-            uniform_names
-            | set(tensor_dtypes)
+            context.uniform_names
+            | set(context.tensor_dtypes)
             | {"cutlass", "cute", layout.index_name, row_name}
         ):
             return None
         if any(
             isinstance(node, ast.Call)
-            and tile_strategy._qualified_name(node.func)
+            and call_path_str(node.func)
             in {"cute.arch.thread_idx", "cute.arch.lane_idx", "cute.arch.warp_idx"}
             for node in ast.walk(parts[1])
         ):
             return None
         feature_form = _pointer_integer_affine_form(
-            parts[1], layout.index_name, tensor_strides, set(), ""
+            parts[1], layout.index_name, context.tensor_strides, set(), ""
         )
         if feature_form is None or feature_form[0] != 1:
             return None
         if store is row_stores[0]:
             row_form = _pointer_integer_affine_form(
-                parts[1], row_name, tensor_strides, set(), ""
+                parts[1], row_name, context.tensor_strides, set(), ""
             )
             if (
                 row_form is None
@@ -823,11 +951,22 @@ def _plan(
             period = (1 << 32) // math.gcd(row_form[0], 1 << 32)
             if row_count > period:
                 return None
+            # Their feature spans stay apart as well when the span divides
+            # 2**32: the wrapped difference of two rows is then a multiple
+            # of it.  A span that is no power of two has no such multiples
+            # (96 features at a stride of 2**32 + 32: rows 0 and 1 share 64
+            # elements), so no difference of two rows may come within a span
+            # of 2**32.
+            if (
+                layout.feature_extent & (layout.feature_extent - 1)
+                and (row_count - 1) * row_form[0] + layout.feature_extent > 1 << 32
+            ):
+                return None
         elif row_name in _reads(parts[1]):
             return None
         write_roots.append(parts[0])
     if len(write_roots) != len(set(write_roots)) or any(
-        left == right or frozenset((left, right)) not in disjoint_pairs
+        left == right or frozenset((left, right)) not in context.disjoint_pairs
         for index, left in enumerate(write_roots)
         for right in [*read_roots, *write_roots[index + 1 :]]
     ):
@@ -853,86 +992,162 @@ def _plan(
     varying = _tainted(
         [*replay, *producer, *consumer], {lane_name, layout.index_name, *state}
     )
+    # Each feature keeps its own carry, which the feature loop loads and
+    # stores around the row's statements.  An update that reads nothing of
+    # its feature (``carry = cutlass.Float32(row)``) would run once for the
+    # row, ahead of that loop, which then stores the carry's old value back.
+    if not carries <= varying:
+        return None
     producer_names = {
         name for stmt in producer if (name := _assignment(stmt)) is not None
     }
-    live = _live_in(consumer) & producer_names
-    stash = live & varying
-    row_stash = {
-        name for name in live - varying if types.get(name) == "cutlass.Float32"
-    }
-    if any(types.get(name) != "cutlass.Float32" for name in stash):
-        return None
-    invariant_producer = [
-        statement for statement in producer if _assignment(statement) not in varying
-    ]
-    invariant_consumer = [
-        statement
-        for statement in consumer
-        if _assignment(statement) is not None and _assignment(statement) not in varying
-    ]
-    producer = [
-        statement for statement in producer if statement not in invariant_producer
-    ]
-    consumer = [
-        statement for statement in consumer if statement not in invariant_consumer
-    ]
-    replay_row = _slice(
-        [stmt for stmt in invariant_producer if _assignment(stmt) not in row_stash],
-        _live_in([*invariant_consumer, *consumer]),
-    )
-    if group_rows > 1 and any(
-        _memory_load_calls(stmt)
-        or (
-            types.get(_assignment(stmt) or "")
-            not in {"int", "bool", "cutlass.Int32", "cutlass.Int64", "cutlass.Boolean"}
-            # CUDA decomposition can replace division by a constant with a
-            # reciprocal literal. Re-emitting that same literal is exact and
-            # preserves the original consumer arithmetic, including its type.
-            and not (isinstance(stmt, ast.Assign) and _floating_literal(stmt.value))
+    first_pass = producer
+
+    def passes(second_pass: list[ast.stmt]) -> _Passes | None:
+        """The row's two passes when the second runs ``second_pass``, or
+        ``None`` when a proof of the values it reads fails."""
+        live = _live_in(second_pass) & producer_names
+        stash = live & varying
+        row_stash = {
+            name for name in live - varying if types.get(name) == "cutlass.Float32"
+        }
+        if any(types.get(name) != "cutlass.Float32" for name in stash):
+            return None
+        invariant_producer = [
+            statement
+            for statement in first_pass
+            if _assignment(statement) not in varying
+        ]
+        invariant_consumer = [
+            statement
+            for statement in second_pass
+            if _assignment(statement) is not None
+            and _assignment(statement) not in varying
+        ]
+        producer = [
+            statement for statement in first_pass if statement not in invariant_producer
+        ]
+        consumer = [
+            statement
+            for statement in second_pass
+            if statement not in invariant_consumer
+        ]
+        replay_row = _slice(
+            [stmt for stmt in invariant_producer if _assignment(stmt) not in row_stash],
+            _live_in([*invariant_consumer, *consumer]),
         )
-        for stmt in replay_row
+        if options.group_rows > 1 and any(
+            _memory_load_calls(stmt)
+            or (
+                types.get(_assignment(stmt) or "")
+                not in {
+                    "int",
+                    "bool",
+                    "cutlass.Int32",
+                    "cutlass.Int64",
+                    "cutlass.Boolean",
+                }
+                # CUDA decomposition can replace division by a constant with a
+                # reciprocal literal. Re-emitting that same literal is exact and
+                # preserves the original consumer arithmetic, including its type.
+                and not (isinstance(stmt, ast.Assign) and _floating_literal(stmt.value))
+            )
+            for stmt in replay_row
+        ):
+            return None
+        terminal_product = (
+            _terminal_output_product(consumer, types, context.tensor_dtypes)
+            if options.pack_output
+            else None
+        )
+        if options.pack_output and (
+            layout.vector_width not in (2, 4, 8) or terminal_product is None
+        ):
+            return None
+        return _Passes(
+            producer,
+            consumer,
+            invariant_producer,
+            invariant_consumer,
+            stash,
+            row_stash,
+            replay_row,
+            terminal_product,
+        )
+
+    # The second pass as the loop has it: it holds the values it reads of
+    # the first pass in registers.
+    split = passes(consumer)
+    # ``cute_reduction_reloads`` "gmem": the second pass holds none of the
+    # first pass's values in registers.  It runs the statements that computed
+    # them again, on the row's loads: from the stage under a pipelined
+    # schedule, from global memory (the row is still in L2) otherwise.  Three
+    # rows keep their registers.  Deferred retirement has no barrier after
+    # the second pass: the next group's copies would land in the slot it
+    # still reads.  A value computed from a carry cannot be computed again,
+    # because the carry holds the next row's value by then.  And the
+    # statements that run again bring what they read into the second pass:
+    # where that fails a proof the holding pass passes (a row group replays
+    # a value of the row that is no integer), the holding pass stays, so
+    # every config that compiled before compiles now.
+    held = _live_in(consumer) & producer_names & varying
+    if (
+        layout.block_id in options.reload_blocks
+        and held
+        and options.row_schedule != "serial_deferred"
     ):
+        recompute = _slice(
+            [stmt for stmt in first_pass if _assignment(stmt) in varying], held
+        )
+        if not _live_in(recompute) & carries:
+            split = passes([*recompute, *consumer]) or split
+    if split is None:
         return None
-    terminal_product = (
-        _terminal_output_product(consumer, types, tensor_dtypes)
-        if pack_output
-        else None
-    )
-    if pack_output and (
-        layout.vector_width not in (2, 4, 8) or terminal_product is None
-    ):
-        return None
+    producer, consumer = split.producer, split.consumer
+    invariant_producer = split.invariant_producer
+    invariant_consumer = split.invariant_consumer
+    stash, row_stash = split.stash, split.row_stash
+    replay_row, terminal_product = split.replay_row, split.terminal_product
     staged_loads = {}
-    if pipelined:
+    if options.pipelined:
         candidates = _vector_accesses(
             row_body,
             definitions,
             layout,
             row_name,
-            tensor_dtypes,
-            tensor_strides,
-            alignments,
-            uniform_names,
+            context.tensor_dtypes,
+            context.tensor_strides,
+            context.tensor_alignments,
+            context.uniform_names,
             include_broadcast=True,
         )
         for key, access in candidates.items():
             row_form = _pointer_integer_affine_form(
-                access.offset, row_name, tensor_strides, set(), ""
+                access.offset, row_name, context.tensor_strides, set(), ""
             )
             if (
                 not access.write
                 and row_form is not None
                 and row_form[0] != 0
-                and alignments.get(access.tensor, 1)
+                and context.tensor_alignments.get(access.tensor, 1)
                 >= (16 if access.feature_stride else 4)
             ):
                 staged_loads[key] = access
         if not any(access.feature_stride for access in staged_loads.values()):
             return None
+        # A row is staged in copies of one width (``_stage_width``): a row
+        # that is no whole number of them would copy past its end, into the
+        # next row's slot.
+        if any(
+            access.feature_stride
+            and layout.feature_extent
+            % _stage_width(layout.feature_extent, access.dtype)
+            for access in staged_loads.values()
+        ):
+            return None
         shared_bytes = sum(
-            pipeline_depth
-            * group_rows
+            options.pipeline_depth
+            * options.group_rows
             * (layout.feature_extent if access.feature_stride else 1)
             * (4 if access.dtype == "cutlass.Float32" else 2)
             for access in staged_loads.values()
@@ -940,9 +1155,9 @@ def _plan(
         # Each allocation is aligned to 16 bytes; fused reduction scratch
         # needs one FP32 scalar per participating warp and per row/sum.
         shared_bytes += 16 * len(staged_loads) + (
-            group_rows * len(markers) * max(1, layout.threads // 32) * 4
+            options.group_rows * len(markers) * max(1, layout.threads // 32) * 4
         )
-        if shared_bytes > shared_memory_budget:
+        if shared_bytes > options.shared_memory_budget:
             return None
     return _Plan(
         layout,
@@ -966,16 +1181,16 @@ def _plan(
             definitions,
             layout,
             row_name,
-            tensor_dtypes,
-            tensor_strides,
-            alignments,
-            uniform_names,
+            context.tensor_dtypes,
+            context.tensor_strides,
+            context.tensor_alignments,
+            context.uniform_names,
         ),
-        group_rows,
+        options.group_rows,
         replay_row,
         staged_loads,
-        not exact_row_count or row_count % group_rows != 0,
-        pipeline_depth,
+        not exact_row_count or row_count % options.group_rows != 0,
+        options.pipeline_depth,
         terminal_product,
     )
 
@@ -1011,7 +1226,7 @@ def _terminal_output_product(
     def strip_casts(node: ast.expr) -> ast.expr:
         while (
             isinstance(node, ast.Call)
-            and tile_strategy._qualified_name(node.func) in allowed_casts
+            and call_path_str(node.func) in allowed_casts
             and len(node.args) == 1
             and not node.keywords
         ):
@@ -1202,6 +1417,12 @@ def _feature_loop(
     )
 
 
+def _stage_width(span: int, dtype: str) -> int:
+    """The elements one staged copy moves: 16 bytes of them, or the whole of
+    a shorter row."""
+    return min(span, 4 if dtype == "cutlass.Float32" else 8)
+
+
 def _stage_group(
     plan: _Plan,
     shared: Mapping[str, str],
@@ -1217,7 +1438,7 @@ def _stage_group(
     for key, access in plan.staged_loads.items():
         relative = new_var("resident_stage_row")
         span = plan.layout.feature_extent if access.feature_stride else 1
-        width = min(span, 4 if access.dtype == "cutlass.Float32" else 8)
+        width = _stage_width(span, access.dtype)
         column = new_var("resident_stage_column") if access.feature_stride else "0"
         offset = _freeze_definition(
             access.offset,
@@ -1341,16 +1562,13 @@ def _local_tree_update(
 def _emit(
     plan: _Plan,
     new_var: Callable[[str], str],
-    *,
-    local_tree: bool = False,
-    row_schedule: str = "batched",
-    pack_output: bool = False,
+    options: ResidentReductionOptions,
 ) -> list[ast.stmt]:
     lane = plan.lane_name
     extent = plan.layout.lane_extent
     rows = plan.group_rows
-    serial = row_schedule != "batched"
-    deferred = row_schedule == "serial_deferred"
+    serial = options.row_schedule != "batched"
+    deferred = options.row_schedule == "serial_deferred"
     stored_rows = 1 if serial else rows
     depth = plan.pipeline_depth
     marker_count = len(plan.markers)
@@ -1413,7 +1631,7 @@ def _emit(
     }
     tree_fragments = (
         {marker.result_var: new_var("resident_tree") for marker in plan.markers}
-        if local_tree and extent > 1
+        if options.local_tree and extent > 1
         else {}
     )
     declarations.extend(
@@ -1442,7 +1660,7 @@ def _emit(
     )
     for marker in plan.markers:
         accumulator = accumulators[marker.result_var]
-        if local_tree:
+        if options.local_tree:
             value = new_var("resident_tree_value")
             producer.append(statement_from_string(f"{value} = {marker.input_name}"))
             producer.extend(
@@ -1490,8 +1708,11 @@ def _emit(
         statement_from_string(f"{name} = {fragment}[{row_index}]")
         for name, fragment in stash.items()
     )
-    consumer.extend(map(_clone, plan.consumer))
-    consumer_row.append(_feature_loop(plan, consumer, new_var, pack_output=pack_output))
+    # A second pass that reloads the row (``reload_blocks``) reads the stage.
+    consumer.extend(_shared_loads(plan, plan.consumer, shared, slot, relative))
+    consumer_row.append(
+        _feature_loop(plan, consumer, new_var, pack_output=options.pack_output)
+    )
     row_loop = _clone(plan.row_loop)
     assert isinstance(row_loop, ast.For) and isinstance(row_loop.iter, ast.Call)
     row_loop.target = ast.Name(id=group, ctx=ast.Store())
@@ -1633,23 +1854,11 @@ def materialize_resident_reductions(
     body: list[ast.AST],
     *,
     layouts: Mapping[str, ResidentReductionLayout],
-    tensor_dtypes: Mapping[str, str],
-    tensor_strides: Mapping[tuple[str, int], int],
-    disjoint_pairs: set[frozenset[str]],
-    rename_groups: dict[str, str],
-    new_var: Callable[[str], str],
-    constexpr_values: Mapping[str, int],
-    uniform_names: set[str],
-    tensor_alignments: Mapping[str, int] | None = None,
-    group_rows: int = 1,
-    pipelined: bool = False,
-    pipeline_depth: int = 2,
-    local_tree: bool = False,
-    row_schedule: str = "batched",
-    pack_output: bool = False,
-    shared_memory_budget: int = 0,
+    context: ResidentPassContext,
+    options: ResidentReductionOptions,
     require_proof: bool = False,
 ) -> list[ast.AST]:
+    rename_groups = context.rename_groups
     result: list[ast.AST] = []
     materialized: set[str] = set()
     for index, statement in enumerate(body):
@@ -1671,7 +1880,7 @@ def materialize_resident_reductions(
         if (
             not _known_region(prelude)
             or len(names) != len(set(names))
-            or set(names) & set(tensor_dtypes)
+            or set(names) & set(context.tensor_dtypes)
         ):
             result.append(statement)
             continue
@@ -1680,28 +1889,13 @@ def materialize_resident_reductions(
             set(),
             {
                 name: ast.Constant(value=value)
-                for name, value in constexpr_values.items()
+                for name, value in context.constexpr_values.items()
             },
         )
         if definitions is None:
             result.append(statement)
             continue
-        plan = _plan(
-            cloned,
-            layout,
-            tensor_dtypes,
-            tensor_strides,
-            disjoint_pairs,
-            definitions,
-            uniform_names,
-            tensor_alignments or {},
-            group_rows,
-            pipelined,
-            pipeline_depth,
-            shared_memory_budget,
-            row_schedule,
-            pack_output,
-        )
+        plan = _plan(cloned, layout, context, definitions, options)
         escapes = {
             rename_groups.get(name, name)
             for later in body[index + 1 :]
@@ -1710,15 +1904,7 @@ def materialize_resident_reductions(
         if plan is None or escapes:
             result.append(statement)
         else:
-            result.extend(
-                _emit(
-                    plan,
-                    new_var,
-                    local_tree=local_tree,
-                    row_schedule=row_schedule,
-                    pack_output=pack_output,
-                )
-            )
+            result.extend(_emit(plan, context.new_var, options))
             materialized.add(plan.lane_name)
     if require_proof and materialized != layouts.keys():
         raise exc.BackendUnsupported(

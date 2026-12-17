@@ -161,6 +161,13 @@ def _current_device_index(device_type: str) -> int:
     )
 
 
+def _follows_current_device(device: torch.device) -> bool:
+    """Whether ``device`` is an accelerator without an index, which
+    ``_canonicalize_argument_device`` resolves against the device that is
+    current when it is asked."""
+    return device.index is None and device.type not in ("cpu", "meta", "mps")
+
+
 @overload
 def _canonicalize_argument_device(device: None) -> None: ...
 
@@ -175,7 +182,7 @@ def _canonicalize_argument_device(
     """Resolve an indexless accelerator while preserving discovery fallback."""
     if device is None:
         return None
-    if device.index is not None or device.type in ("cpu", "meta", "mps"):
+    if not _follows_current_device(device):
         return device
     try:
         index = _current_device_index(device.type)

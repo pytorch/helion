@@ -6,6 +6,7 @@ from typing import Any
 from typing import cast
 import unittest
 
+import pytest
 import torch
 
 import helion
@@ -18,11 +19,18 @@ from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing import skipIfCute
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessBlockPtr
+from helion._testing import slowIfBackends
+from helion._testing.tensor_container_guards import TensorField
+from helion._testing.tensor_container_guards import TensorTuple
+from helion._testing.tensor_container_guards import container_bias_case
+from helion._testing.tensor_container_guards import field_increment
+from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 from helion.autotuner.benchmark_provider import _searching_candidates
 from helion.exc import ShapeSpecializingAllocation
 import helion.language as hl
@@ -31,6 +39,39 @@ import helion.language as hl
 @dataclasses.dataclass
 class TensorContainer:
     x: torch.Tensor
+
+
+@helion.kernel(backend="triton", static_shapes=False, autotune_effort="none")
+def device_size_read(x: torch.Tensor, read: hl.constexpr) -> torch.Tensor:
+    """Row sums over K tiles whose loop bound is a specialized size read in
+    device code."""
+    hl.specialize(x.size())
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        if read == "size":
+            k = x.size(1)
+        else:
+            k = x.shape[1]
+        for tile_k in hl.tile(k):
+            acc = acc + x[tile_m, tile_k].sum(-1)
+        out[tile_m] = acc
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("checks generated code")
+@pytest.mark.parametrize("read", ["size", "shape"])
+def test_specialized_size_read_on_device_is_a_constant(
+    cpu_codegen: None, read: str
+) -> None:
+    """A specialized size read inside a device loop is the constant a host read
+    is: the inner loop's bound is a literal, not a symbolic size."""
+    bound = device_size_read.bind((torch.zeros(64, 96), read))
+    code = bound.to_triton_code(helion.Config(block_sizes=[16, 32]))
+    assert "tl.range(0, 96, _BLOCK_SIZE_1)" in code
+    assert "symnode" not in code
 
 
 @onlyBackends(["triton", "cute"])
@@ -365,20 +406,42 @@ class TestSpecialize(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x + x.stride(0))
         self.assertIn("stride = x.stride(0)", code)
 
-        # CuTe guards the unit-stride axes and byte-alignment class needed by
-        # vector copies. Exact stride values within that class stay dynamic.
+        # empty_like separates canonical and noncanonical input layouts.
+        # Exact strides within the noncanonical class remain runtime values.
         padded = torch.empty_strided(
             x.size(), (2 * x.stride(0), 1), dtype=x.dtype, device=x.device
         )
         padded.copy_(x)
-        self.assertIs(fn.bind((x,)), fn.bind((padded,)))
+        self.assertIsNot(fn.bind((x,)), fn.bind((padded,)))
         torch.testing.assert_close(fn(padded), padded + padded.stride(0))
+        more_padded = torch.empty_strided(
+            x.size(), (3 * x.stride(0), 1), dtype=x.dtype, device=x.device
+        )
+        more_padded.copy_(x)
+        self.assertIs(fn.bind((padded,)), fn.bind((more_padded,)))
+        torch.testing.assert_close(fn(more_padded), more_padded + more_padded.stride(0))
         transposed = x.T
         if fn.settings.backend == "cute":
-            self.assertIsNot(fn.bind((x,)), fn.bind((transposed,)))
+            self.assertIsNot(fn.bind((padded,)), fn.bind((transposed,)))
         else:
-            self.assertIs(fn.bind((x,)), fn.bind((transposed,)))
+            self.assertIs(fn.bind((padded,)), fn.bind((transposed,)))
         torch.testing.assert_close(fn(transposed), transposed + transposed.stride(0))
+
+    def test_unspecialized_device_stride_uses_current_layout(self):
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for row, column in hl.tile(x.shape):
+                out[row, column] = x[row, column] + x.stride(0) + x.stride(-1)
+            return out
+
+        x = torch.randn((8, 8), device=DEVICE)
+        padded = torch.empty_strided(x.shape, (16, 1), device=DEVICE)
+        padded.copy_(x)
+        for tensor in (x, padded, x.T):
+            torch.testing.assert_close(
+                fn(tensor), tensor + tensor.stride(0) + tensor.stride(-1)
+            )
 
     def test_unspecialized_stride_host_control_flow(self):
         """Host control flow reads an unspecialized stride at runtime."""
@@ -406,12 +469,18 @@ class TestSpecialize(RefEagerTestBase, TestCase):
             x.size(), (2 * x.stride(0), 1), dtype=x.dtype, device=x.device
         )
         padded.copy_(x)
-        self.assertIs(fn.bind((x,)), fn.bind((padded,)))
+        self.assertIsNot(fn.bind((x,)), fn.bind((padded,)))
         torch.testing.assert_close(fn(padded), padded + 3)
+        more_padded = torch.empty_strided(
+            x.size(), (3 * x.stride(0), 1), dtype=x.dtype, device=x.device
+        )
+        more_padded.copy_(x)
+        self.assertIs(fn.bind((padded,)), fn.bind((more_padded,)))
+        torch.testing.assert_close(fn(more_padded), more_padded + 3)
         if fn.settings.backend == "cute":
-            self.assertIsNot(fn.bind((x,)), fn.bind((transposed,)))
+            self.assertIsNot(fn.bind((padded,)), fn.bind((transposed,)))
         else:
-            self.assertIs(fn.bind((x,)), fn.bind((transposed,)))
+            self.assertIs(fn.bind((padded,)), fn.bind((transposed,)))
         torch.testing.assert_close(fn(transposed), transposed + 1)
 
     def test_specialize_stride_basic(self):
@@ -575,6 +644,31 @@ class TestSpecialize(RefEagerTestBase, TestCase):
                 torch.testing.assert_close(fn(*contiguous_args), x + 1)
                 torch.testing.assert_close(fn(*transposed_args), transposed + 64)
 
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_record_tensor_assignment_matches_local_alias(self):
+        for holder_type in (TensorField, TensorTuple):
+            for direct in (False, True):
+                with self.subTest(holder_type=holder_type.__name__, direct=direct):
+                    backing = torch.full((43,), -101.0, device=DEVICE)
+                    values = backing[1:39:2]
+                    values.copy_(torch.arange(values.numel(), device=DEVICE))
+                    holder = holder_type(values)
+                    args = (holder, direct, values.device)
+                    kernel = helion.kernel(
+                        field_increment.fn,
+                        static_shapes=False,
+                        autotune_effort="none",
+                    )
+                    bound = kernel.bind(args)
+                    bound.set_config(helion.Config(block_sizes=[32]))
+                    expected = backing.clone()
+                    for _call in range(2):
+                        result = bound(*args)
+                        expected[1:39:2].add_(2)
+                        self.assertIs(result, values)
+                        self.assertIs(holder.weight, values)
+                        torch.testing.assert_close(backing, expected, rtol=0, atol=0)
+
     def test_specialize_concrete_stride_dataclass(self):
         """Attribute-like container fields retain their input source path."""
 
@@ -714,6 +808,8 @@ class TestSpecialize(RefEagerTestBase, TestCase):
             # Otherwise the bound kernel is keyed on the exact input metadata.
             self.assertIs(row_sum.bind((y,)), bound)
 
+    # A real search at four extents (CuTe compiles each candidate cold).
+    @slowIfBackends(["cute"])
     def test_looped_winner_autotunes_once_across_extent_buckets(self):
         """The autotuner's reference baseline at n=1024 is a persistent row
         reduction; compiling it must not key the extent bucket, so the looped
@@ -846,11 +942,13 @@ class TestSpecialize(RefEagerTestBase, TestCase):
                 y = torch.randn(shape, device=DEVICE)
                 torch.testing.assert_close(compiled(y), y * 2, rtol=0, atol=0)
         for shape in ((48, 4, 32), (48, 8, 16)):
-            with (
-                self.subTest(shape=shape),
-                self.assertRaisesRegex(RuntimeError, "larger bucket"),
-            ):
-                compiled(torch.randn(shape, device=DEVICE))
+            with self.subTest(shape=shape):
+                y = torch.randn(shape, device=DEVICE)
+                if _get_backend() == "cute":
+                    with self.assertRaisesRegex(RuntimeError, "larger bucket"):
+                        compiled(y)
+                else:
+                    torch.testing.assert_close(compiled(y), y * 2, rtol=0, atol=0)
 
         x = torch.randn(64, 1024, device=DEVICE)
         bound = row_sum.bind((x,))
@@ -1003,6 +1101,125 @@ class TestSpecialize(RefEagerTestBase, TestCase):
                     torch.testing.assert_close(
                         masked_copy(x, mask), torch.where(mask, x, 0.0)
                     )
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_container_broadcast_transitions_use_current_shape(self):
+        # Direct fields and composed dict/list/namedtuple projections exercise
+        # generated argument replay. The CPU module covers every container kind.
+        for kind in ("dataclass", "nested"):
+            for first_size in (1, 4):
+                with self.subTest(kind=kind, first_size=first_size):
+                    x = torch.arange(32, device=DEVICE).reshape(4, 8).float()
+                    first_bias = (
+                        torch.arange(first_size * 8, device=DEVICE)
+                        .reshape(first_size, 8)
+                        .float()
+                    )
+                    second_size = 5 - first_size
+                    second_bias = (
+                        torch.arange(second_size * 8, device=DEVICE)
+                        .reshape(second_size, 8)
+                        .float()
+                    )
+                    kernel, original = container_bias_case(kind, x, first_bias)
+                    _, changed = container_bias_case(kind, x, second_bias)
+                    kernel.reset()
+                    bound = kernel.bind(original)
+                    bound.set_config(helion.Config(block_sizes=[4, 8]))
+                    torch.testing.assert_close(kernel(*original), x + first_bias)
+                    replacement = kernel.bind(changed)
+                    self.assertIsNot(replacement, bound)
+                    replacement.set_config(helion.Config(block_sizes=[4, 8]))
+                    for args, bias in ((changed, second_bias), (original, first_bias)):
+                        torch.testing.assert_close(kernel(*args), x + bias)
+                    self.assertIs(kernel.bind(original), bound)
+
+    def test_size_one_broadcast_dim_is_keyed_with_omitted_default(self):
+        """A call omitting a default binds through an alias of the full-args
+        signature.  Code generation publishes the broadcast guard to that
+        signature after the alias was published with no canonical extractor;
+        the alias must key the guard too, or the other bias shape reuses a
+        kernel compiled for the wrong broadcast."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def add_bias(
+            x: torch.Tensor, bias: torch.Tensor, scale: float = 1.0
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + bias[tile] * scale
+            return out
+
+        full, broadcast = (4, 8, 16), (1, 8, 16)
+        for shapes in ((full, broadcast), (broadcast, full)):
+            add_bias.reset()
+            for bias_shape in (*shapes, *shapes):
+                with self.subTest(shapes=shapes, bias_shape=bias_shape):
+                    x = torch.randn(4, 8, 16, device=DEVICE)
+                    bias = torch.randn(bias_shape, device=DEVICE)
+                    torch.testing.assert_close(add_bias(x, bias), x + bias)
+
+    def test_value_specialized_by_a_later_binding_is_keyed(self):
+        """The first binding of the signature specializes ``i`` and ``a``;
+        the binding of the other ``i`` specializes ``b``, which must then key
+        its signature too, or a call with another ``b`` adds the first one."""
+
+        @helion.kernel(autotune_effort="none")
+        def add_selected(x: torch.Tensor, i: int, a: int, b: int) -> torch.Tensor:
+            value = hl.specialize((a, b)[hl.specialize(i)])
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel()):
+                out[tile] = x[tile] + value
+            return out
+
+        x = torch.randn(64, device=DEVICE)
+        calls = ((0, 10, 20), (1, 10, 20), (1, 10, 30), (0, 40, 30), (1, 10, 20))
+        for i, a, b in calls:
+            with self.subTest(i=i, a=a, b=b):
+                torch.testing.assert_close(add_selected(x, i, a, b), x + (a, b)[i])
+
+    def test_call_leaves_out_its_only_tensor(self):
+        """The tensor of the call is a default that the call leaves out. The
+        device of the binding, and with it the SM count that a binding's
+        seeds can depend on, is read from the arguments with their defaults,
+        by the kernel and by a binding that is called directly."""
+        default = torch.randn(64, device=DEVICE)
+
+        @helion.kernel(autotune_effort="none")
+        def add_to_default(value: int, x: torch.Tensor = default) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel()):
+                out[tile] = x[tile] + value
+            return out
+
+        for value in (3, 3, 5):
+            with self.subTest(value=value):
+                torch.testing.assert_close(add_to_default(value), default + value)
+        bound = add_to_default.bind((7,))
+        torch.testing.assert_close(bound(7), default + 7)
+
+    def test_call_leaves_out_a_tensor_that_is_resized_in_place(self):
+        """The call leaves out a tensor, a default, that grows in place
+        between two calls. The second call must run code for the tensor as
+        it is: the code of the first, compiled for its eight elements,
+        leaves the rest of the result unwritten."""
+        default = torch.randn(8, device=DEVICE)
+
+        @helion.kernel(autotune_effort="none")
+        def add_one(anchor: torch.Tensor, x: torch.Tensor = default) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        anchor = torch.empty(4, device=DEVICE)
+        for size in (8, 8, 8, 4096, 4096, 8):
+            with self.subTest(size=size):
+                if default.size(0) != size:
+                    default.resize_(size).normal_()
+                result = add_one(anchor)
+                self.assertEqual(result.shape, default.shape)
+                torch.testing.assert_close(result, default + 1)
 
     def test_store_target_dims_record_no_broadcast_guard(self):
         """A store target never needs to broadcast: ``out.size(0)`` is its
@@ -1497,15 +1714,18 @@ class TestMarkStatic(RefEagerTestBase, TestCase):
         x = torch.randn([320, 640], device=DEVICE)
         torch._dynamo.mark_static(x, -1)
 
-        code, result = code_and_output(fn, (x,), block_sizes=[16, 16])
+        result = output_only(fn, (x,), block_sizes=[16, 16])
         torch.testing.assert_close(result, x * 2)
-        self.assertIn("320", code)  # dim 0 from hl.specialize
-        self.assertIn("640", code)  # dim 1 from mark_static
-
-        # Cache miss: changing externally-specialized dim
-        x2 = torch.randn([320, 128], device=DEVICE)
-        torch._dynamo.mark_static(x2, -1)
-        self.assertIsNot(fn.bind((x,)), fn.bind((x2,)))
+        # The launch may fold both static dimensions into one grid size.
+        # Changing either alone must select a different specialization.
+        bound = fn.bind((x,))
+        for shape in ((160, 640), (320, 128), (320, 640)):
+            other = torch.empty(shape, device=DEVICE)
+            torch._dynamo.mark_static(other, -1)
+            if shape == tuple(x.shape):
+                self.assertIs(fn.bind((other,)), bound)
+            else:
+                self.assertIsNot(fn.bind((other,)), bound)
 
     @skipIfRefEager("specialization_key is not used in ref eager mode")
     def test_specialization_key_includes_hl_specialize(self):

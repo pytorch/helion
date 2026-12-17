@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from test._cute_binding import _cpu_bind
 from test.test_cute_collective_register_chain import _chain
 from test.test_cute_collective_register_chain import _fresh
 
@@ -17,7 +16,10 @@ from helion._compiler.cute.collective_epilogue import _scalar_epilogue
 from helion._compiler.cute.collective_register_chain import emit_register_chain
 from helion._compiler.cute.collective_register_chain import plan_register_chain
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -89,7 +91,7 @@ def test_collective_template_names_preserve_tensor_arguments(
         torch.empty((64, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
         torch.empty((32, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
     )
-    bound = _cpu_bind(kernel, inputs)
+    bound = cpu_bind(kernel, inputs)
     config = helion.Config(
         block_sizes=[64, 32, 32, 32],
         num_threads=[4, 32, 1, 1],
@@ -137,7 +139,7 @@ def test_register_chain_epilogue_keeps_scalar_argument_values(
         torch.empty((32, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
         value,
     )
-    bound = _cpu_bind(kernel, inputs)
+    bound = cpu_bind(kernel, inputs)
     config = helion.Config(
         block_sizes=[16, 16, 32, 32],
         num_threads=[4, 16, 1, 1],
@@ -171,6 +173,43 @@ def test_register_chain_epilogue_keeps_scalar_argument_values(
     )
     assert actual == 2.0 + value
     assert source == bound.to_code(config)
+
+
+@skipUnlessBackends(["cute"])
+def test_register_chain_alignment_guard_is_one_flat_conjunction(
+    tmp_path: Path,
+) -> None:
+    # The guard of the epilogue's packet stores is written as one conjunction:
+    # the address check of the output, then one comparison per stride.  The
+    # pass that nests long conjunctions of pure scalars leaves it so: the
+    # address of a tensor's iterator is no pure scalar to it.
+    kernel = _named_kernel(tmp_path, "normal_bias", scalar=True)
+    inputs = (
+        torch.empty((32, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((32, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
+        0.75,
+    )
+    source = cpu_bind(kernel, inputs).to_code(
+        helion.Config(
+            block_sizes=[16, 16, 32, 32],
+            num_threads=[4, 16, 1, 1],
+            cute_vector_widths=[1, 1, 1, 1],
+            cute_register_chain=True,
+        )
+    )
+    guards = [
+        node.test
+        for node in ast.walk(_device_function(source))
+        if isinstance(node, ast.If) and ".toint()" in ast.unparse(node.test)
+    ]
+    assert guards
+    for guard in guards:
+        assert isinstance(guard, ast.BoolOp)
+        assert [ast.unparse(term) for term in guard.values] == [
+            "out.iterator.toint() % 8 == 0",
+            "out.layout.stride[0] == 32",
+            "out.layout.stride[1] == 1",
+        ]
 
 
 @pytest.mark.parametrize("take_branch", [False, True])

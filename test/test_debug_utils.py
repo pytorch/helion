@@ -152,6 +152,25 @@ class TestDebugUtils(RefEagerTestDisabled, TestCase):
 
             linecache.cache.pop(filename, None)
 
+    def test_print_repro_first_call_without_a_default(self):
+        """The first call of a bound kernel may leave out an argument that
+        has a default. The script has the argument with its default."""
+        with self._with_print_repro_enabled():
+
+            @helion.kernel(autotune_effort="none")
+            def scaled(x: torch.Tensor, scale: float = 2.0) -> torch.Tensor:
+                out = torch.empty_like(x)
+                for tile in hl.tile(x.shape[0]):
+                    out[tile] = x[tile] * scale
+                return out
+
+            x = torch.randn([128], dtype=torch.float32, device=DEVICE)
+            with self.capture_logs() as log_capture:
+                bound = scaled.bind((x,))
+                torch.testing.assert_close(bound(x), x * 2.0)
+                repro_script = self._extract_repro_script(log_capture)
+            self.assertIn("    scale = 2.0\n", repro_script)
+
     def test_print_repro_on_autotune_error(self):
         """Ensure HELION_PRINT_REPRO=1 prints repro when configs fail during autotuning.
 

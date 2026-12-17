@@ -12,17 +12,15 @@ from torch.fx import Node
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
-from test._cute_aux import _config
-from test._cute_aux import _cpu_codegen
-
 import helion
-from helion import exc
 from helion._compiler.cute import cute_epilogue as epilogue
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_aux import aux_config as _config
+from helion._testing.cute_aux import cpu_codegen
 import helion.language as hl
 from helion.language import memory_ops
 
-pytestmark = skipUnlessBackends(["cute"])
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
 class _AuxGraph:
@@ -97,14 +95,21 @@ def test_aux_cast_roundtrip_ir_render_and_hoist(
     bindings = dict(zip(reversed(step.operands), ("b", "a"), strict=True))
     prelude, result = step.render_prelude_and_expr("acc", bindings, _names(), "")
     hoisted, aux = step.render_hoistable_aux_prelude_and_expr(bindings, _names(), "")
-    narrow = "BFloat16" if dtype == torch.bfloat16 else "Float16"
     # Each explicit conversion converts through its requested type and back
     # to the FP32 compute type, so both rounding boundaries stay separate.
+    if dtype == torch.bfloat16:
+        round_stmt = (
+            "tcgen05_aux_expr_1 = _cute_bf16_roundtrip_f32x2(tcgen05_aux_product_0)\n"
+        )
+    else:
+        round_stmt = (
+            "tcgen05_aux_expr_1 = (tcgen05_aux_product_0)"
+            ".to(cutlass.Float16).to(cutlass.Float32)\n"
+        )
     assert hoisted == (
         "tcgen05_aux_product_0 = a * b\n"
-        "tcgen05_aux_expr_1 = (tcgen05_aux_product_0)"
-        f".to(cutlass.{narrow}).to(cutlass.Float32)\n"
-        "tcgen05_aux_expr_2 = tcgen05_aux_expr_1.to(cutlass.Float32)\n"
+        + round_stmt
+        + "tcgen05_aux_expr_2 = tcgen05_aux_expr_1.to(cutlass.Float32)\n"
     )
     assert prelude == hoisted + (
         f"tcgen05_chain_step_3 = {step.render_with_hoisted_aux('acc', aux)}\n"
@@ -136,6 +141,7 @@ def test_aux_cast_roundtrip_ir_render_and_hoist(
         "a": values,
         "b": torch.ones_like(values),
         "acc": torch.ones_like(values),
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
         "cutlass": SimpleNamespace(
             Float32=torch.float32, Float16=torch.float16, BFloat16=torch.bfloat16
         ),
@@ -319,7 +325,7 @@ def test_computed_aux_cast_codegen_keeps_both_rounding_boundaries(
         torch.empty((256, 512), dtype=dtype),
         torch.empty((256, 512), dtype=dtype),
     )
-    with _cpu_codegen():
+    with cpu_codegen():
         code = _computed_cast_aux._bind_isolated(args).to_code(
             _config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode=mode)
         )
@@ -339,26 +345,36 @@ def test_computed_aux_cast_codegen_keeps_both_rounding_boundaries(
                 and isinstance(call.func, ast.Attribute)
                 and call.func.attr == "to"
             )
-    narrow = "cutlass.BFloat16" if dtype == torch.bfloat16 else "cutlass.Float16"
-    assert narrow in cast_targets and "cutlass.Float32" in cast_targets
+    if dtype == torch.bfloat16:
+        assert (
+            "_cute_bf16_roundtrip_f32x2(" in code and "cutlass.Float32" in cast_targets
+        )
+    else:
+        assert "cutlass.Float16" in cast_targets and "cutlass.Float32" in cast_targets
     assert "tcgen05_aux_product" in code
     assert "cute.arch.fence_acq_rel_cta()" in code
 
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
-def test_aux_cast_does_not_widen_tma_transport_dtype_admission(
-    dtype: torch.dtype,
-) -> None:
+def test_aux_cast_does_not_narrow_tma_transport_dtype(dtype: torch.dtype) -> None:
+    """A computed cast of FP32 operands to the output's dtype does not narrow
+    their TMA transport: each ring stages its operand in its own dtype (the
+    rings take exact-shape operands of any dtype) and both rounding
+    boundaries run in registers."""
     args = (
         torch.empty((256, 128), dtype=dtype),
         torch.empty((128, 512), dtype=dtype),
         torch.empty((256, 512), dtype=torch.float32),
         torch.empty((256, 512), dtype=torch.float32),
     )
-    with (
-        _cpu_codegen(),
-        pytest.raises(exc.BackendUnsupported, match="auxiliary tensor dtype to match"),
-    ):
-        _computed_cast_aux._bind_isolated(args).to_code(
+    with cpu_codegen():
+        code = _computed_cast_aux._bind_isolated(args).to_code(
             _config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="tma")
         )
+    for index in (0, 1):
+        assert (
+            f"tcgen05_aux_smem_layout_{index} = cutlass.utils.blackwell_helpers."
+            "make_smem_layout_epi(cutlass.Float32,"
+        ) in code
+    narrow = "cutlass.BFloat16" if dtype == torch.bfloat16 else "cutlass.Float16"
+    assert f".to({narrow})" in code

@@ -20,18 +20,22 @@ from torch._inductor.codecache import torch_key
 
 from .. import exc
 from .._utils import counters
+from ..runtime.structural_policy import StructuralConfig
 from .base_search import BaseAutotuner
+from .base_search import BaseSearch
+from .base_search import _worker_replays_stand_in_for_the_trace
+from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import _format_selected_multi_shape_measurement
 from .benchmark_provider import _has_valid_multi_shape_measurement
 from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
+from .benchmarking import l2_flush_sweep
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
-    from .base_search import BaseSearch
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -45,8 +49,24 @@ def should_skip_cache() -> bool:
     }
 
 
+def _requires_uncached_tuning(kernel: object, args: object = None) -> bool:
+    # Import after runtime.kernel initialization; that module imports autotuners.
+    from ..runtime.kernel import BoundKernel
+
+    return isinstance(kernel, BoundKernel) and (
+        kernel.env.requires_fresh_binding
+        or (
+            isinstance(args, _MultiShapeAutotuneArgs)
+            and any(bound.env.requires_fresh_binding for bound, _ in args.cases)
+        )
+    )
+
+
 class AutotuneCacheMeta(abc.ABCMeta):
     """Metaclass that enables the Cache[Search] syntax for autotuner cache classes."""
+
+    # Defined by AutotuneCache on the class object received as cls.
+    _supports_fresh_bindings: bool
 
     def __getitem__(
         cls, search_cls: type[BaseSearch]
@@ -61,15 +81,20 @@ class AutotuneCacheMeta(abc.ABCMeta):
         """
 
         def factory(kernel: BoundKernel, args: Sequence[Any]) -> BaseAutotuner:
-            if not kernel.is_cacheable():
+            def autotuner_factory() -> BaseSearch:
+                return search_cls(kernel, args)
+
+            fresh = _requires_uncached_tuning(kernel, args)
+            if fresh and not cls._supports_fresh_bindings:
+                return _UncachedAutotuneCache(
+                    autotuner_factory(), autotuner_factory=autotuner_factory
+                )
+            if not fresh and not kernel.is_cacheable():
                 raise TypeError(
                     f"Autotune caches require a cacheable kernel "
                     f"(e.g. BoundKernel); got {type(kernel).__name__}. "
                     f"External kernels are not cacheable."
                 )
-
-            def autotuner_factory() -> BaseSearch:
-                return search_cls(kernel, args)
 
             return cls(autotuner_factory(), autotuner_factory=autotuner_factory)  # type: ignore[misc]
 
@@ -99,13 +124,35 @@ def triton_key_wrapper() -> str:
     return hashlib.sha256(full_key.encode("utf-8")).hexdigest()
 
 
+def _field_text(value: object) -> str:
+    """The str of a cache key's field as a cache writes it beside its entry
+    and compares it with what another process wrote: as ``stable_hash``
+    reads the field (``_persistent_key_text``)."""
+    from ..runtime.kernel import _persistent_key_text
+
+    return _persistent_key_text(str(value), value)
+
+
 class CacheKeyBase:
     """
     Base class to provide utility functions to all cache key dataclasses
     """
 
     def stable_hash(self) -> str:
-        return hashlib.sha256(repr(self).encode("utf-8")).hexdigest()
+        """SHA-256 of the key's repr, with each object that prints its
+        address but that another process has as well (the code object of a
+        function argument) printed by what the two share
+        (``_persistent_key_text``), so the key hashes alike in every
+        process. A key without such an object hashes its repr as it is."""
+        from ..runtime.kernel import _persistent_key_text
+
+        text = _persistent_key_text(repr(self), self)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def field_text(self, name: str) -> str:
+        """The str of field ``name`` as a cache writes it beside its entry
+        (``_field_text``)."""
+        return _field_text(getattr(self, name))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,8 +165,9 @@ class BoundKernelInMemoryCacheKey(CacheKeyBase):
     specialization_key: Information about all kernel inputs.
                         For tensors this means their device, shape, size etc.
     extra_results: Information regarding `hl.specialize` decisions
-    compiler_seed_results: Device facts consumed by compiler seed heuristics
-                           that fired for this bound kernel.
+    compiler_seed_results: The compiler facts (SM counts, the exact metadata
+                           of the inputs) that the seeds or the code of a
+                           binding of this signature depend on.
     """
 
     specialization_key: tuple[Hashable, ...]
@@ -162,8 +210,11 @@ class LooseAutotuneCacheKey(BoundKernelInMemoryCacheKey):
         winning config across trials is the one cached. Default ``1`` (the
         historical single-trial path) is hidden from ``repr`` so K=1 cache
         hashes stay byte-identical to entries written before this field existed.
-    search_policy_hash: Hash of the effective CuTe-flash search policy. Empty
-        for every other search so their historical cache hashes stay unchanged.
+    search_policy_hash: Hash of the input-cloning, accuracy, search and timing
+        policy. Current searches include the clone version on every backend,
+        including ordinary one-bank searches, and enabled AccuracyCheck policy.
+        The empty default remains readable for historical keys, but those keys
+        do not match newly constructed searches.
     """
 
     kernel_source_hash: str
@@ -214,10 +265,17 @@ class StrictAutotuneCacheKey(LooseAutotuneCacheKey):
 
 class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     """
+
     Abstract base class that all autotune caches need to implement.
     Any user defined cache will need to extend this class, and
     provide implementations for get and put methods.
     """
+
+    _supports_fresh_bindings = False
+    # Whether a best-of-K trial ranked its config on batched graph replays
+    # (``BaseSearch.ranks_by_graph_replays``), which the round that picks
+    # among the trials then reads on ROCm (``_run_rebench_round``).
+    _best_of_k_trials_read_replays: bool = False
 
     def __init__(
         self,
@@ -237,7 +295,15 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         self.autotuner = autotuner
         self._autotuner_factory = autotuner_factory
         kernel = self.autotuner.kernel
-        if not kernel.is_cacheable():
+        fresh = _requires_uncached_tuning(kernel, autotuner.args)
+        if fresh:
+            if not self._supports_fresh_bindings:
+                raise TypeError(
+                    "This binding requires a fresh trace and cannot use an explicit "
+                    "cache constructor; use Cache[Search] or the default autotuner "
+                    "to preserve search without persistent cache I/O."
+                )
+        elif not kernel.is_cacheable():
             raise TypeError(
                 f"Autotune caches require a cacheable kernel "
                 f"(e.g. BoundKernel); got {type(kernel).__name__}. "
@@ -269,6 +335,26 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     @abc.abstractmethod
     def get(self) -> Config | None:
         raise NotImplementedError
+
+    def _can_reuse(self, config: Config) -> bool:
+        """A saved search result may depend on host compiler capabilities.
+
+        Asked about the entry as stored, ahead of the backend's hook for
+        unsearched configs (``autotune``): an entry that is unusable on this
+        host is not offered to the hook."""
+        spec = self.autotuner.config_spec
+        # A cache of the application's own may hand back a policy envelope:
+        # the backend answers for its options here, and the envelope for its
+        # policy where the kernel reads the entry (``autotune``).
+        options = config.config if isinstance(config, StructuralConfig) else config
+        return spec.backend.can_reuse_autotune_result(spec, options)
+
+    def _get_usable_config(self) -> Config | None:
+        config = self.get()
+        if config is not None and not self._can_reuse(config):
+            log.info("Ignoring a cached schedule that is unusable on this host")
+            return None
+        return config
 
     @abc.abstractmethod
     def put(self, config: Config) -> None:
@@ -309,23 +395,59 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         skip_cache_env = should_skip_cache()
         search_policy_cacheable = self._search_policy_allows_cache_io()
         skip_read = skip_cache or skip_cache_env or not search_policy_cacheable
+        if (
+            not search_policy_cacheable
+            and not skip_cache
+            and not skip_cache_env
+            and os.environ.get("HELION_ASSERT_CACHE_HIT") == "1"
+        ):
+            # There is intentionally no persistent key to print or enumerate.
+            log.error(
+                "Search policy for %s cannot read an autotune cache",
+                self.kernel.kernel.name,
+            )
+            raise exc.CacheAssertionError(self.kernel.kernel.name)
 
         if not skip_read:
-            if (config := self.get()) is not None:
+            if (config := self._get_usable_config()) is not None:
                 counters["autotune"]["cache_hit"] += 1
                 log.debug("cache hit: %s", str(config))
+                # No search under the kernel's overrides need have written
+                # the entry, and a backend may hold every config the kernel
+                # selects to some of them: this autotuner returns what the
+                # kernel compiles, on a hit as on a miss. ``get`` returns
+                # the entry as stored, and so does a hit for
+                # ``Kernel.autotune_multi``, which asks the hook of each of
+                # its bindings itself.
+                selected = config
+                if not isinstance(self.args, _MultiShapeAutotuneArgs):
+                    selected = self.autotuner.config_spec.unsearched_config(
+                        config, self.autotuner.settings.autotune_config_overrides
+                    )
+                if selected is not config:
+                    # ``set_config`` would have read the entry, where a
+                    # policy envelope answers for its policy; the
+                    # replacement carries none
+                    # (``BoundKernel._unsearched_config``).
+                    self.kernel._normalize_config(config)
                 if self._should_report_cache_hit():
                     kernel_decorator = self.kernel.format_kernel_decorator(
-                        config, self.autotuner.settings
+                        selected, self.autotuner.settings
+                    )
+                    changed = (
+                        ""
+                        if selected is config
+                        else ", as autotune_config_overrides change it"
                     )
                     print(
-                        f"Using cached config:\n\t{kernel_decorator}", file=sys.stderr
+                        f"Using cached config{changed}:\n\t{kernel_decorator}",
+                        file=sys.stderr,
                     )
                     cache_info = self._get_cache_info_message()
                     self.autotuner.log(
                         f"Found cached config for {self.kernel.kernel.name}, skipping autotuning.\n{cache_info}"
                     )
-                return config
+                return selected
 
         counters["autotune"]["cache_miss"] += 1
         log.debug("cache miss")
@@ -348,8 +470,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                     print(f"\n[Entry {i}] {desc}", file=sys.stderr)
                     print("  Key differences:", file=sys.stderr)
                     has_diff = False
-                    for field_name in vars(current_key):
-                        current_val = str(getattr(current_key, field_name))
+                    for field_name, value in vars(current_key).items():
+                        current_val = _field_text(value)
                         cached_val = str(getattr(cached_key, field_name, "<missing>"))
                         if current_val != cached_val:
                             has_diff = True
@@ -358,7 +480,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                             print(f"      Cached:   {cached_val}", file=sys.stderr)
                     if not has_diff:
                         print(
-                            "    (no differences found, likely a hash collision)",
+                            "    (no key differences; the stored result may be unusable on this host)",
                             file=sys.stderr,
                         )
             else:
@@ -434,6 +556,12 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         self.autotuner.log(f"Best-of-K trial {i + 1}/{k} starting (seed={trial_seed})")
         trial_config = trial_autotuner.autotune(skip_cache=skip_cache)
         trial_low_water_perf = trial_autotuner.best_perf_so_far
+        if (
+            # (a custom autotuner need not be a search)
+            isinstance(trial_autotuner, BaseSearch)
+            and trial_autotuner.ranks_by_graph_replays
+        ):
+            self._best_of_k_trials_read_replays = True
         self.autotuner.log(
             f"Best-of-K trial {i + 1}/{k} complete: "
             f"low-water perf={self._format_performance(trial_low_water_perf)} "
@@ -487,10 +615,11 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             )
 
         base_seed = settings.autotune_random_seed
-        # Snapshot any settings the autotuner mutates inside ``_prepare`` /
-        # ``set_adaptive_compile_timeout`` so trial N+1 starts with the same
-        # values trial 1 saw. Without this, trial 1's adaptive-timeout
-        # narrowing leaks into later trials and they are not independent.
+        # Each trial starts from the compile timeout trial 1 saw.
+        # BaseSearch.autotune puts back the timeout set_adaptive_compile_timeout
+        # narrowed; this reset remains for custom ``autotuner_fn`` searches
+        # that are not BaseSearch subclasses, whose narrowing would otherwise
+        # leak into later trials.
         base_compile_timeout = settings.autotune_compile_timeout
         original_autotuner = self.autotuner
 
@@ -500,6 +629,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         )
 
         trial_results: list[tuple[int, Config, float]] = []
+        self._best_of_k_trials_read_replays = False
         is_multi_shape = isinstance(self.args, _MultiShapeAutotuneArgs)
         cute_flash_search = bool(
             getattr(
@@ -637,13 +767,57 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         rebench_autotuner = self._autotuner_factory()
         # ``_prepare`` constructs the ``benchmark_provider``; ``setup`` /
         # ``cleanup`` bracket the provider's lifetime. Mirror the lifecycle
-        # ``BaseSearch.autotune`` runs internally.
-        rebench_autotuner._prepare()
-        rebench_autotuner.benchmark_provider.setup()
-        try:
-            results = rebench_autotuner.benchmark_batch(
-                configs, desc="Best-of-K rebench"
-            )
-        finally:
-            rebench_autotuner.benchmark_provider.cleanup()
+        # ``BaseSearch.autotune`` runs internally, its timers' L2 flush
+        # sweep included (``autotune_l2_flush_sweep``).
+        with l2_flush_sweep(rebench_autotuner.settings.autotune_l2_flush_sweep):
+            try:
+                rebench_autotuner._prepare()
+                provider = rebench_autotuner.benchmark_provider
+                if (
+                    self._best_of_k_trials_read_replays
+                    and _worker_replays_stand_in_for_the_trace()
+                    and isinstance(provider, LocalBenchmarkProvider)
+                ):
+                    # On ROCm the trials ranked their candidates on batched
+                    # graph replays (``_settle_on_graph_replays``), whose
+                    # order CUDA events, which read every short kernel at
+                    # one floor there, cannot reproduce: the round reads
+                    # the trials' configs on the same replays, where the
+                    # trials read them (a config that cannot be captured is
+                    # read with events, above them). A CuTe search's trials
+                    # on NVIDIA are read with events still (KNOWN_GAPS.md,
+                    # best-of-k-picks-by-cuda-events).
+                    provider.replay_search_candidates = True
+                provider.setup()
+                try:
+                    results = rebench_autotuner.benchmark_batch(
+                        configs, desc="Best-of-K rebench"
+                    )
+                finally:
+                    provider.cleanup()
+            finally:
+                # (``_prepare`` seeded the global RNG; also when the setup or
+                # the cleanup raised)
+                rebench_autotuner._restore_caller_random_state()
         return [r.perf for r in results]
+
+
+class _UncachedAutotuneCache(AutotuneCacheBase):
+    """Keep trial orchestration for bindings that cannot persist tuning results."""
+
+    _supports_fresh_bindings = True
+
+    def _search_policy_allows_cache_io(self) -> bool:
+        return False
+
+    def get(self) -> Config | None:
+        raise AssertionError("uncached tuning must not read a cache")
+
+    def put(self, config: Config) -> None:
+        raise AssertionError("uncached tuning must not write a cache")
+
+    def _get_cache_key(self) -> CacheKeyBase:
+        raise AssertionError("uncached tuning must not construct a cache key")
+
+    def _list_cache_entries(self) -> Sequence[tuple[str, CacheKeyBase]]:
+        raise AssertionError("uncached tuning must not list cache entries")

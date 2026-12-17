@@ -72,10 +72,18 @@ import torch
 from ... import exc
 from ...language import _decorators
 from ...language.scan_ops import _associative_scan
+from .dtypes import CUTLASS_DTYPE_NAME
+from .dtypes import CUTLASS_RESPELLED_DTYPES
+from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_buffer_read
+from .dtypes import cute_unsigned_read
+from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from ..device_ir import DeviceIR
     from ..device_ir import HelperFunctionGraphInfo
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceGridState
@@ -346,11 +354,12 @@ def cute_serial_axis(
     state: CodegenState, value: torch.Tensor, dim: int, what: str
 ) -> CuteSerialAxis:
     """The serial walk of dim ``dim`` of ``value`` in the current scope."""
-    from ...language.memory_ops import _cute_active_index_var
     from ..compile_environment import CompileEnvironment
     from ..tile_strategy import PerThreadFlattenedTileStrategy
     from .cute_reshape import _get_dim_local_coord
     from .cute_reshape import _resolve_dim_block_id
+    from .emitters.memory_access import _cute_active_index_var
+    from .iota_utils import cute_padded_range_length
     from .tile_ops import cute_masked_block_end
 
     env = CompileEnvironment.current()
@@ -408,14 +417,22 @@ def cute_serial_axis(
             )
         position = _get_dim_local_coord(state.codegen, value, dim)
         tile_base = f"({index_var}) - ({position})"
-    return CuteSerialAxis(
-        block_id,
-        extent,
-        position,
-        tile_base,
-        index_var,
-        cute_masked_block_end(state.codegen, block_id, what),
-    )
+    end = cute_masked_block_end(state.codegen, block_id, what)
+    # A padded ``hl.arange`` on the lanes of this reduction dim of its padded
+    # size (``cute_padded_range_reduction_block``) holds elements in its first
+    # ``length`` lanes only, and the dim has no mask that says so: a sort over
+    # ``hl.load(x, [i, hl.arange(5)])`` on 8 lanes must not rank the 3 past
+    # it.  The walked value's own inputs name the range; a full row sorted
+    # beside it walks all 8.
+    assert state.fx_node is not None
+    length = cute_padded_range_length(state.codegen, state.fx_node, block_id)
+    if length is not None:
+        if end is not None:
+            raise exc.BackendUnsupported(
+                "cute", f"{what} along a padded hl.arange on a masked dim"
+            )
+        end = str(length)
+    return CuteSerialAxis(block_id, extent, position, tile_base, index_var, end)
 
 
 def cute_reread_index(
@@ -436,9 +453,9 @@ def cute_reread_index(
     lane-validity bounds, but not for an ``extra_mask`` that varies along
     the walked dim: such a load is refused.
     """
-    from ...language.memory_ops import _cute_tensor_dim_size_expr
     from ..compile_environment import CompileEnvironment
     from .cute_reshape import _resolve_dim_block_id
+    from .emitters.memory_access import _cute_tensor_dim_size_expr
 
     pattern = re.compile(rf"\b{re.escape(axis.index_var)}\b")
     positions = [
@@ -486,6 +503,29 @@ def cute_reread_index(
         if non_axis_mask is not None:
             mask_terms.append(non_axis_mask)
     return index_exprs, mask_terms
+
+
+# The extrema among the calls of a combine function that the combine
+# emitter knows.
+_COMBINE_MIN_OPS = (torch.minimum, torch.ops.aten.minimum.default)
+_COMBINE_MAX_OPS = (torch.maximum, torch.ops.aten.maximum.default)
+
+
+def _cute_combine_result_dtypes(helper_graph_info: object) -> list[torch.dtype | None]:
+    """The dtype of each result of a scan's combine function, in the order of
+    its streams (None for a result that is no tensor)."""
+    from ..device_ir import HelperFunctionGraphInfo
+
+    assert isinstance(helper_graph_info, HelperFunctionGraphInfo)
+    output = next(n for n in helper_graph_info.graph.nodes if n.op == "output")
+    results = output.args[0]
+    if not isinstance(results, (tuple, list)):
+        results = [results]
+    dtypes: list[torch.dtype | None] = []
+    for result in results:
+        value = result.meta.get("val") if isinstance(result, torch.fx.Node) else None
+        dtypes.append(value.dtype if isinstance(value, torch.Tensor) else None)
+    return dtypes
 
 
 def _cute_inline_combine_graph(
@@ -547,8 +587,8 @@ def _cute_inline_combine_graph(
         torch.ops.aten.ge.Tensor: ">=",
         torch.ops.aten.ge.Scalar: ">=",
     }
-    min_ops = (torch.minimum, torch.ops.aten.minimum.default)
-    max_ops = (torch.maximum, torch.ops.aten.maximum.default)
+    min_ops = _COMBINE_MIN_OPS
+    max_ops = _COMBINE_MAX_OPS
     where_ops = (torch.where, torch.ops.aten.where.self)
 
     env_map: dict[object, str] = dict(zip(placeholders, arg_vars, strict=True))
@@ -598,9 +638,26 @@ def _cute_inline_combine_graph(
             rhs = operand(node.args[1])
             emit(node, f"({lhs}) if ({lhs}) > ({rhs}) else ({rhs})")
         elif target is torch.ops.prims.convert_element_type.default:
-            # Per-lane scalars are already in their storage dtype; treat the
-            # cast as a pass-through (matches the load/store scalar pipeline).
-            env_map[node] = operand(node.args[0])
+            # A cast the combine function writes, or type promotion adds:
+            # ``right.float() > left.float()`` of int64 operands compares
+            # their fp32 roundings, which values 1 apart above 2**24 share.
+            # The operand's dtype goes with it: a signed value narrower than
+            # an unsigned target is widened in its own signedness first
+            # (``cute_cast_text``).
+            dtype = node.args[1]
+            assert isinstance(dtype, torch.dtype)
+            source = node.args[0]
+            converted = (
+                source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+            )
+            emit(
+                node,
+                cute_cast_text(
+                    operand(source),
+                    env.backend.dtype_str(dtype),
+                    converted.dtype if isinstance(converted, torch.Tensor) else None,
+                ),
+            )
         else:
             raise exc.BackendUnsupported(
                 "cute", f"associative_scan combine function: {target}"
@@ -734,17 +791,26 @@ def _cute_codegen_serial_scan(
     # Cast each loaded scalar to the *scanned* element dtype (``vals[i].dtype``):
     # the recovered load may have a different storage dtype than the value
     # entering the scan (e.g. the index stream is ``indices`` int64 but scanned
-    # as float32 after ``idxs.float()``).  Each load is guarded so an
+    # as float32 after ``idxs.float()``).  That conversion is the load's dtype
+    # to the scanned one, as ``.to`` writes it (``cute_cast_text``): a signed
+    # element that is narrower than an unsigned scanned dtype is not
+    # zero-extended.  Each load is guarded so an
     # out-of-range position (partial final tile) reads 0 instead of faulting.
     value_lines: list[str] = []
     for val_var, load, val in zip(value_vars, loads, vals, strict=True):
         scan_dtype_str = env.backend.dtype_str(val.dtype)
         load_dtype_str = env.backend.dtype_str(load.dtype)
         index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        load_expr = f"{load.tensor_name}[{', '.join(index_exprs)}]"
+        load_expr = cute_unsigned_read(
+            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+        )
         mask_expr = " and ".join(f"({term})" for term in mask_terms)
         load_expr = f"({load_expr} if {mask_expr} else {load_dtype_str}(0))"
-        value_lines.append(f"    {val_var} = {scan_dtype_str}({load_expr})")
+        if load.dtype == val.dtype:
+            scanned = f"{scan_dtype_str}({load_expr})"
+        else:
+            scanned = cute_cast_text(load_expr, scan_dtype_str, load.dtype)
+        value_lines.append(f"    {val_var} = {scanned}")
 
     include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
 
@@ -753,6 +819,21 @@ def _cute_codegen_serial_scan(
     combine_lines, combine_exprs = _cute_inline_combine_graph(
         state, helper_graph_info, acc_vars, value_vars
     )
+    # A combine that returns another dtype than its stream's (`l.float() +
+    # r.float()` of fp16 values) casts back, as the parallel scan's merge
+    # does: the loop carries each stream in its own dtype.  The cast is the
+    # result's dtype to the stream's, as ``.to`` writes it.
+    combine_exprs = [
+        cute_cast_text(expr, env.backend.dtype_str(val.dtype), result)
+        if result is not None and result != val.dtype
+        else expr
+        for expr, result, val in zip(
+            combine_exprs,
+            _cute_combine_result_dtypes(helper_graph_info),
+            vals,
+            strict=True,
+        )
+    ]
     # Fold: when this position is included and we already have a running prefix,
     # combine; on the first included element seed the accumulator with the
     # value.  Stage combined results so reads of the old accumulator inside the
@@ -844,6 +925,54 @@ def _scan_combine_operator(helper_graph_info: HelperFunctionGraphInfo) -> str:
     raise exc.BackendUnsupported("cute", "associative_scan combine graph")
 
 
+def _combine_regroups_exactly(helper_graph_info: HelperFunctionGraphInfo) -> bool:
+    """Whether a scan may combine its elements in another grouping without
+    changing a bit of the result: every value of its combine graph is an
+    integer or a boolean.
+
+    The values are the streams (the graph's inputs), what the combine
+    function computes between them, and the literals it names.  An
+    associative combine of integers is associative exactly; one that rounds
+    on the way, such as ``(a.float() + b.float()).int()``, is associative
+    only up to its rounding, like a floating-point sum, although its streams
+    are integers.
+    """
+    for node in helper_graph_info.graph.nodes:
+        value = node.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            if value.dtype.is_floating_point or value.dtype.is_complex:
+                return False
+        elif isinstance(value, (float, complex)):
+            return False
+        if node.op == "call_function" and any(
+            isinstance(arg, (float, complex)) for arg in node.args
+        ):
+            return False
+    return True
+
+
+def _combine_emitted_as_written(helper_graph_info: HelperFunctionGraphInfo) -> bool:
+    """Whether the combine emitter writes a scan's combine function as the
+    kernel wrote it, by the five facts of ``_unsigned_warp_scan_refusal``:
+    no call passes a keyword, no operand is a Python number, no call takes
+    the maximum or the minimum of floating-point values, no call takes
+    tensor operands of different element types, and no value, a stream of
+    the scan or one the function computes, has an element type that
+    generated code spells as another type.  The facts are read from the
+    combine graph: ``torch.add(a, b, alpha=1)`` leaves no keyword there
+    (the argument is the call's default) and is the plain sum.
+
+    With one of them the function the kernel runs is another one than the
+    kernel wrote (``torch.add(a, b, alpha=2)`` is emitted as ``a + b``; an
+    emitted floating-point maximum drops a NaN on its left; operands of two
+    element types are promoted by the DSL's rule, not PyTorch's; what is
+    computed from a packed fp4 value is computed on its raw byte), and
+    nothing says that one is
+    associative: only the grouping a scan has gives the values it gave.
+    """
+    return _unsigned_warp_scan_refusal(helper_graph_info) is None
+
+
 def cute_rank_sort_lines(
     state: CodegenState,
     load: CuteSortableLoad,
@@ -859,6 +988,13 @@ def cute_rank_sort_lines(
     re-read load (``cute_reread_index``); returns the statements (two
     initializations, then the candidate loop), the selected value and the
     selected position (0 where ``select_if`` is false).
+
+    The order is the one ``selection.ordered_selection`` states: a NaN is
+    above every number (last ascending, first descending), the two zeros
+    are equal, and equal elements, two NaNs among them, keep their
+    positions' order. A NaN compares false with everything, so a float rank
+    takes two terms of its own: without them a NaN ranked first next to the
+    true first element and the last ranks went to no element.
     """
     from ..compile_environment import CompileEnvironment
 
@@ -878,11 +1014,38 @@ def cute_rank_sort_lines(
 
     def reread(position: str) -> str:
         index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        expr = f"{load.tensor_name}[{', '.join(index_exprs)}]"
+        expr = cute_unsigned_read(
+            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+        )
         mask_expr = " and ".join(f"({term})" for term in mask_terms)
         return f"({expr} if {mask_expr} else {dtype_str}(0))"
 
     cmp_op = ">" if descending else "<"
+    # The probe orders first, or orders equal and sits earlier.
+    first = f"({probe_value} {cmp_op} {candidate_value})"
+    tied = f"({probe_value} == {candidate_value})"
+    candidate_lines: list[str] = []
+    probe_lines: list[str] = []
+    if load.dtype.is_floating_point:
+        candidate_nan = new_var("sort_candidate_nan")
+        probe_nan = new_var("sort_probe_nan")
+        # Ascending, a number is before a NaN; descending, a NaN before a number.
+        number, nan = (
+            (candidate_nan, probe_nan) if descending else (probe_nan, candidate_nan)
+        )
+        candidate_lines = [
+            f"    {candidate_nan} = {candidate_value} != {candidate_value}"
+        ]
+        # One statement per term: the DSL's rewrite of ``and`` / ``or``
+        # repeats a nested operand.
+        first_var = new_var("sort_first")
+        tied_var = new_var("sort_tied")
+        probe_lines = [
+            f"        {probe_nan} = {probe_value} != {probe_value}",
+            f"        {first_var} = {first} or ({nan} and not {number})",
+            f"        {tied_var} = {tied} or ({probe_nan} and {candidate_nan})",
+        ]
+        first, tied = first_var, tied_var
     # Positions past a masked block's end hold no element: they neither rank
     # before a candidate nor take a rank (``x[t, n]`` of a partial tile).
     probe_valid = "" if (valid := axis.valid(probe)) is None else f"({valid}) and "
@@ -893,10 +1056,12 @@ def cute_rank_sort_lines(
     loop_lines = [
         f"for {candidate} in {loop}:",
         f"    {candidate_value} = {reread(candidate)}",
+        *candidate_lines,
         f"    {candidate_rank} = {index_dtype}(0)",
         f"    for {probe} in {loop}:",
         f"        {probe_value} = {reread(probe)}",
-        f"        {before} = {probe_valid}(({probe_value} {cmp_op} {candidate_value}) or (({probe_value} == {candidate_value}) and ({probe} < {candidate})))",
+        *probe_lines,
+        f"        {before} = {probe_valid}({first} or ({tied} and ({probe} < {candidate})))",
         f"        {candidate_rank} = {candidate_rank} + ({index_dtype}(1) if {before} else {index_dtype}(0))",
         f"    {selected} = {candidate_valid}{candidate_rank} == {out_pos}"
         + ("" if select_if is None else f" and {select_if}"),
@@ -998,6 +1163,138 @@ class _CuteScanCarry:
     slot: str | None
 
 
+def _cute_warp_total(stream: _CuteScanStream, slot: str) -> str:
+    """A warp total of ``stream`` read back from ``slot`` of its
+    shared-memory buffer.  A scan of unsigned elements compiles across warps
+    only since this.
+
+    The DSL types a read through a pointer to an unsigned integer as the
+    signed integer of its width, from shared memory as from global memory
+    (where ``_cute_scalar_load_expr`` restores the type), so the total takes
+    its stream's type back before a combine reads it: one that joins the
+    reloaded total with an unsigned value, as ``torch.maximum`` selects one
+    of the two, is refused when the kernel is first launched.  Every unsigned
+    type is (``cute_unsigned_buffer_read``): a uint64 value is a
+    ``cutlass.Uint64``."""
+    return cute_unsigned_buffer_read(slot, stream.dtype_str)
+
+
+def _combine_keywords(helper_graph_info: HelperFunctionGraphInfo) -> list[str]:
+    """The keyword arguments the calls of a combine function pass (``alpha``
+    of ``torch.add`` and ``torch.sub``).
+
+    The combine emitter reads the positional operands of a call and none of
+    its keywords, so a combine function with one is not emitted as written:
+    ``torch.sub(a, b, alpha=-1)`` becomes ``a - b``."""
+    return sorted(
+        {
+            keyword
+            for node in helper_graph_info.graph.nodes
+            if node.op == "call_function"
+            for keyword in node.kwargs
+        }
+    )
+
+
+def _combine_respelled_dtypes(
+    helper_graph_info: HelperFunctionGraphInfo,
+) -> list[str]:
+    """The element types among the values of a combine function (its
+    streams and what it computes between them) that generated code spells
+    as another type (``CUTLASS_RESPELLED_DTYPES``), each with its spelling.
+
+    The combine emitter computes such a value in the spelled type, so a
+    combine function with one is not emitted as written: a packed
+    ``float4_e2m1fn_x2`` value is its raw byte, a ``cutlass.Uint8``."""
+    return sorted(
+        {
+            f"{value.dtype} as {CUTLASS_DTYPE_NAME[value.dtype]}"
+            for node in helper_graph_info.graph.nodes
+            if isinstance(value := node.meta.get("val"), torch.Tensor)
+            and value.dtype in CUTLASS_RESPELLED_DTYPES
+        }
+    )
+
+
+def _unsigned_warp_scan_refusal(
+    helper_graph_info: HelperFunctionGraphInfo,
+) -> str | None:
+    """Why a scan of unsigned elements across warps is not taken with this
+    combine function, or None where it is.
+
+    Such a scan compiles only since its totals take their type back
+    (``_cute_warp_total``), so it is taken only where the combine emitter
+    emits the function as the kernel wrote it:
+
+    - no call passes a keyword (``_combine_keywords``);
+    - no operand is a Python number: the DSL gives ``a * 4`` of ``Uint8``
+      elements the type of the number, ``Int32``, where PyTorch keeps the
+      element's, so a comparison of it sees a value that PyTorch has wrapped;
+    - no call takes the maximum or the minimum of floating-point values (in
+      another stream of a tuple scan): the emitted ``lhs if lhs > rhs else
+      rhs`` drops a NaN on its left;
+    - no call takes tensor operands of different element types: the emitted
+      expression has no cast to the type PyTorch promotes the two to
+      (``int16`` for a ``uint8`` and an ``int8``) and leaves them to the
+      DSL's own rule (the condition of ``torch.where`` is no operand of
+      this kind);
+    - no value has an element type that generated code spells as another
+      type (``_combine_respelled_dtypes``): what the function computes
+      from a packed fp4 value it computes on its raw byte.
+
+    The first two leave an unsigned scan across warps no way to write a
+    factor: the refusals say what is not taken and advise nothing.
+    """
+    keywords = _combine_keywords(helper_graph_info)
+    if keywords:
+        return (
+            f"passes a keyword argument ({', '.join(keywords)}): the combine "
+            "is emitted from the positional operands of its calls, without "
+            "the keyword"
+        )
+    where_ops = (torch.where, torch.ops.aten.where.self)
+    for node in helper_graph_info.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if any(isinstance(arg, (bool, int, float)) for arg in node.args):
+            return (
+                "takes a Python number: the number gives the emitted "
+                "expression its own type, where PyTorch keeps the type of "
+                "the elements"
+            )
+        operands = [
+            arg.meta["val"].dtype
+            for arg in (node.args[1:] if node.target in where_ops else node.args)
+            if isinstance(arg, torch.fx.Node)
+            and isinstance(arg.meta.get("val"), torch.Tensor)
+        ]
+        if len(set(operands)) > 1:
+            names = " and ".join(sorted({str(dtype) for dtype in operands}))
+            return (
+                f"takes operands of different element types ({names}): the "
+                "emitted expression leaves their promotion to the DSL, "
+                "where PyTorch has its own"
+            )
+        value = node.meta.get("val")
+        if (
+            node.target in (*_COMBINE_MIN_OPS, *_COMBINE_MAX_OPS)
+            and isinstance(value, torch.Tensor)
+            and value.dtype.is_floating_point
+        ):
+            return (
+                "takes the maximum or the minimum of floating-point values: "
+                "the emitted comparison drops a NaN on its left"
+            )
+    respelled = _combine_respelled_dtypes(helper_graph_info)
+    if respelled:
+        return (
+            "holds a value of an element type that generated code spells as "
+            f"another type ({', '.join(respelled)}): the emitted expression "
+            "computes in that type, where PyTorch computes in the value's own"
+        )
+    return None
+
+
 def _cute_scan_input_is_sorted(node: object) -> bool:
     from torch.fx.node import Node
 
@@ -1036,7 +1333,7 @@ def _cute_scan_inner_lanes(
     """
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import PerThreadNDTileStrategy
-    from ..tile_strategy import _static_lane_loop_extent
+    from .lane_loops.markers import _static_lane_loop_extent
 
     lanes: list[_CuteScanInnerLane] = []
     if isinstance(owner, DeviceGridState):
@@ -1069,11 +1366,11 @@ def _cute_scan_inner_lanes(
         extent = strategy._elements_per_thread_for_block(other)
         if extent <= 1:
             continue
-        vec_lane_var = strategy._cute_vec_lane_var_by_block.get(other)
+        vec_lane_var = strategy.lane_context(other).vec_lane_var
         if vec_lane_var is None:
             lanes.append(_CuteScanInnerLane(f"cutlass.Int32({var})", extent))
             continue
-        width = strategy._cute_lane_vec_width_by_block.get(other, 1)
+        width = strategy.lane_context(other).vec_width
         if extent % width:
             return None
         lanes.append(_cute_scan_lane_slot(var, vec_lane_var, extent, width))
@@ -1255,12 +1552,16 @@ def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
 
 
 def _cute_scan_prepare_lane_direction(
-    state: CodegenState, geometry: _CuteScanGeometry, reverse: bool
+    geometry: _CuteScanGeometry, reverse: bool
 ) -> bool:
     """Claim the scan lane loop's traversal direction; reverse it if needed.
 
     Every parallel scan carried across a lane loop records the direction it
     needs; a later scan over the same lane loop must agree or it falls back.
+    The record belongs to the loop's owner
+    (``DeviceLoopOrGridState.scan_lane_directions``): a later loop over the
+    same block has the same lane variable, and lane loops of its own to
+    claim and reverse.
     Grid lane loops are reversed when ``wrap_body`` materializes them; device
     loop lane loops already exist and are rewritten in place.  The rewrite is
     transactional: every loop is checked first and nothing is mutated or
@@ -1269,13 +1570,13 @@ def _cute_scan_prepare_lane_direction(
     """
     from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
     from ..tile_strategy import DeviceGridState
-    from ..tile_strategy import _lane_loop_reversible
-    from ..tile_strategy import _reverse_lane_loop_iter
+    from .lane_loops.markers import _lane_loop_reversible
+    from .lane_loops.markers import _reverse_lane_loop_iter
 
     lane_var = geometry.lane_var
     if lane_var is None or geometry.lane_steps * geometry.vec_width <= 1:
         return True
-    directions = state.device_function.cute_state.scan_lane_directions
+    directions = geometry.owner.scan_lane_directions
     previous = directions.get(lane_var)
     if previous is not None:
         return previous == reverse
@@ -1414,11 +1715,19 @@ class _CuteScanEmitter:
             use = self.new_var("scan_use")
             self.emit(f"{use} = ({take}) and ({left_valid})")
         outs: list[str] = []
-        for stream, left_var, right_var, expr in zip(
-            streams, left, right, exprs, strict=True
+        results = _cute_combine_result_dtypes(self.helper_graph_info)
+        for stream, left_var, right_var, expr, result in zip(
+            streams, left, right, exprs, results, strict=True
         ):
             out = self.new_var("scan_out")
-            merged = f"{stream.dtype_str}({expr})"
+            if result is None or self.env.backend.dtype_str(result) == stream.dtype_str:
+                merged = f"{stream.dtype_str}({expr})"
+            else:
+                # The function returned another dtype than its stream's: its
+                # result is converted as ``.to`` converts it (a signed result
+                # that is narrower than an unsigned stream is not
+                # zero-extended).
+                merged = cute_cast_text(expr, stream.dtype_str, result)
             if right_valid is None:
                 self.emit(f"{out} = ({merged}) if ({use}) else ({right_var})")
             else:
@@ -1638,10 +1947,33 @@ class _CuteScanEmitter:
         """Exchange per-warp totals through shared memory.
 
         Each warp publishes its inclusive total (its last lane in scan order);
-        every thread then folds the totals of the warps preceding its own in
-        scan order into an exclusive prefix and, separately, all of the group's
-        warps into the chunk total used for the lane-step carry.
+        every thread then needs the fold of the totals of the warps preceding
+        its own in scan order (an exclusive prefix) and, separately, of all of
+        the group's warps (the chunk total used for the lane-step carry).  It
+        folds them itself, one shared-memory read per warp of the group
+        (``fold_warp_totals``), or its warp scans them once
+        (``scan_warp_totals``): ``cute_scan_warp_totals`` says which, and a
+        config without it takes the warp scan for a scan that computes in
+        integers and the fold for one with a floating-point value
+        (``_combine_regroups_exactly``).  A kernel without static shapes
+        folds in every case, and so does a scan whose combine function the
+        emitter does not write as the kernel wrote it
+        (``_combine_emitted_as_written``).
         """
+        if any(stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES for stream in streams):
+            # This scan compiles only since its totals take their type back,
+            # so it is not let into what the combine emitter does not emit
+            # as written: it would run another function than the kernel's.
+            refusal = _unsigned_warp_scan_refusal(self.helper_graph_info)
+            if refusal is not None:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a scan of unsigned elements across warps whose combine "
+                    f"function {refusal}",
+                )
+            # Nor into a kernel that holds anything but the forms listed for
+            # it (``view_ops.first_unlisted_form``).
+            refuse_unlisted_forms(self.state.codegen, scans=True)
         geometry = self.geometry
         warps = geometry.threads // _CUTE_WARP_SIZE
         buffers: list[str] = []
@@ -1681,6 +2013,47 @@ class _CuteScanEmitter:
                     f"if ({inclusive_valid}) else cutlass.Int32(0)"
                 )
         self.emit("cute.arch.sync_threads()")
+        # A config names the exchange or leaves it to the scan.  Left to it,
+        # a scan that computes in integers takes the warp scan, which the
+        # default config and the configs a search decodes name: it combines
+        # the totals in another grouping and gives the fold's values bit for
+        # bit.  A scan with a floating-point value keeps the fold, whose
+        # left-to-right rounding a config written without the knob was run
+        # with.  The warp scan is for a kernel with static shapes and for a
+        # combine function that is emitted as the kernel wrote it, which
+        # another grouping leaves associative: without either every scan
+        # folds, whatever a config names.
+        named = self.state.device_function.config.cute_scan_warp_totals
+        if not self.env.settings.static_shapes or not _combine_emitted_as_written(
+            self.helper_graph_info
+        ):
+            named = False
+        elif named is None:
+            named = _combine_regroups_exactly(self.helper_graph_info)
+        exchange = self.scan_warp_totals if named is True else self.fold_warp_totals
+        prefix, prefix_valid, total, total_valid = exchange(
+            streams, lane, buffers, valid_buffer, warp_in_group, group_warp, warps
+        )
+        # Every thread has read the totals before the next chunk overwrites them.
+        self.emit("cute.arch.sync_threads()")
+        outs, out_valid = self.merge(
+            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
+        )
+        return outs, out_valid, (total, total_valid if self.track_valid else None)
+
+    def fold_warp_totals(
+        self,
+        streams: list[_CuteScanStream],
+        lane: str,
+        buffers: list[str],
+        valid_buffer: str | None,
+        warp_in_group: str,
+        group_warp: str,
+        warps: int,
+    ) -> tuple[list[str], str, list[str], str]:
+        """Every thread folds the group's warp totals itself, in scan order:
+        those of the warps before its own into the prefix, all of them into
+        the total.  ``warps`` shared-memory reads and merges per thread."""
         prefix = [self.new_var("scan_pre") for _ in streams]
         total = [self.new_var("scan_total") for _ in streams]
         for stream, pre_var, total_var in zip(streams, prefix, total, strict=True):
@@ -1701,9 +2074,10 @@ class _CuteScanEmitter:
                 else f"{order} = {step}"
             )
             warp_totals: list[str] = []
-            for buffer in buffers:
+            for stream, buffer in zip(streams, buffers, strict=True):
                 warp_total = self.new_var("scan_warp_total")
-                self.emit(f"{warp_total} = {buffer}[{group_warp} + {order}]")
+                slot = f"{buffer}[{group_warp} + {order}]"
+                self.emit(f"{warp_total} = {_cute_warp_total(stream, slot)}")
                 warp_totals.append(warp_total)
             warp_total_valid: str | None = None
             if valid_buffer is not None:
@@ -1742,12 +2116,130 @@ class _CuteScanEmitter:
             self.emit(
                 f"{prefix_valid} = ({merged_prefix_valid}) if {before} else ({prefix_valid})"
             )
-        # Every thread has read the totals before the next chunk overwrites them.
-        self.emit("cute.arch.sync_threads()")
-        outs, out_valid = self.merge(
-            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
+        return prefix, prefix_valid, total, total_valid
+
+    def scan_warp_totals(
+        self,
+        streams: list[_CuteScanStream],
+        lane: str,
+        buffers: list[str],
+        valid_buffer: str | None,
+        warp_in_group: str,
+        group_warp: str,
+        warps: int,
+    ) -> tuple[list[str], str, list[str], str]:
+        """Each warp scans the group's warp totals once (``cute_scan_warp_totals``).
+
+        Lane ``p`` of every warp reads the total of the ``p``-th warp in scan
+        order, the lanes scan them with shuffles (Kogge-Stone, as the warp's
+        own elements), and each thread takes the prefix of the warps before
+        its own and the group total from the lanes that hold them: one read
+        and ``log2(warps)`` merges per thread where the fold makes ``warps``
+        of each.  Every merge keeps the earlier operand on its left, as the
+        fold's.
+        """
+        slot = lane
+        if warps < _CUTE_WARP_SIZE:
+            slot = self.new_var("scan_tot_slot")
+            self.emit(
+                f"{slot} = {lane} if {lane} < {warps} else cutlass.Int32({warps - 1})"
+            )
+        source = self.new_var("scan_tot_warp")
+        self.emit(
+            f"{source} = cutlass.Int32({warps - 1}) - {slot}"
+            if self.reverse
+            else f"{source} = {slot}"
         )
-        return outs, out_valid, (total, total_valid if self.track_valid else None)
+        values: list[str] = []
+        for stream, buffer in zip(streams, buffers, strict=True):
+            value = self.new_var("scan_tot")
+            slot = f"{buffer}[{group_warp} + {source}]"
+            self.emit(f"{value} = {_cute_warp_total(stream, slot)}")
+            values.append(value)
+        # A lane past the group's warps holds no total; it is never read
+        # back, and no lane that holds one takes a value from it.
+        valid: str | None = None
+        if valid_buffer is not None:
+            valid = self.new_var("scan_tot_valid")
+            held = f"{valid_buffer}[{group_warp} + {source}] != cutlass.Int32(0)"
+            self.emit(
+                f"{valid} = ({held}) and ({lane} < {warps})"
+                if warps < _CUTE_WARP_SIZE
+                else f"{valid} = {held}"
+            )
+        distance = 1
+        while distance < warps:
+            peers: list[str] = []
+            for stream, value in zip(streams, values, strict=True):
+                peer = self.new_var("scan_tot_peer")
+                self.emit(
+                    f"{peer} = {self.shuffle('up', value, str(distance), stream.is_bool)}"
+                )
+                peers.append(peer)
+            peer_valid: str | None = None
+            if valid is not None:
+                peer_valid = self.new_var("scan_tot_peer_valid")
+                self.emit(
+                    f"{peer_valid} = {self.shuffle('up', valid, str(distance), True)}"
+                )
+            values, valid = self.merge(
+                streams,
+                peers,
+                values,
+                f"{lane} >= {distance}",
+                left_valid=peer_valid,
+                right_valid=valid,
+            )
+            distance *= 2
+        position = self.new_var("scan_tot_position")
+        self.emit(
+            f"{position} = cutlass.Int32({warps - 1}) - {warp_in_group}"
+            if self.reverse
+            else f"{position} = {warp_in_group}"
+        )
+        before = self.new_var("scan_tot_before")
+        self.emit(
+            f"{before} = ({position} - cutlass.Int32(1)) if {position} > 0 "
+            f"else cutlass.Int32(0)"
+        )
+        prefix: list[str] = []
+        total: list[str] = []
+        for stream, value in zip(streams, values, strict=True):
+            pre_var = self.new_var("scan_pre")
+            self.emit(
+                f"{pre_var} = {self.shuffle('idx', value, before, stream.is_bool)}"
+            )
+            prefix.append(pre_var)
+            total_var = self.new_var("scan_total")
+            self.emit(
+                f"{total_var} = "
+                f"{self.shuffle('idx', value, str(warps - 1), stream.is_bool)}"
+            )
+            total.append(total_var)
+        prefix_valid = self.new_var("scan_pre_valid")
+        total_valid = self.new_var("scan_total_valid")
+        if valid is None:
+            self.emit(f"{prefix_valid} = {position} > 0")
+            self.emit(f"{total_valid} = cutlass.Boolean(True)")
+        else:
+            self.emit(
+                f"{prefix_valid} = ({position} > 0) and "
+                f"{self.shuffle('idx', valid, before, True)}"
+            )
+            self.emit(
+                f"{total_valid} = {self.shuffle('idx', valid, str(warps - 1), True)}"
+            )
+        return prefix, prefix_valid, total, total_valid
+
+
+def has_associative_scan(device_ir: DeviceIR) -> bool:
+    """Whether the kernel scans (``torch.cumsum``, ``hl.associative_scan``).
+    Structure only: whether a scan spans more than one warp, where
+    ``cute_scan_warp_totals`` changes its code, is the config's to decide."""
+    return any(
+        info.graph.find_nodes(op="call_function", target=_associative_scan)
+        for info in device_ir.graphs
+    )
 
 
 def _cute_scan_axis_is_unit(size: object) -> bool:
@@ -1778,6 +2270,7 @@ def _cute_try_parallel_scan(
 
     from ..ast_extension import expr_from_string
     from .cute_reshape import _resolve_dim_block_id
+    from .iota_utils import cute_padded_range_length
 
     if not input_nodes or not all(isinstance(node, Node) for node in input_nodes):
         return "an input is not a traced tile"
@@ -1805,6 +2298,15 @@ def _cute_try_parallel_scan(
     block_id = _resolve_dim_block_id(state.codegen, first, dim)
     if block_id is None:
         return "the scan dim has no block"
+    if reverse and (
+        cute_padded_range_length(state.codegen, cast("Node", state.fx_node), block_id)
+        is not None
+    ):
+        # The lanes past a padded ``hl.arange`` on the dim's lanes hold the
+        # zeros its loads fill in, which a reverse scan would fold into every
+        # element, and the shuffles carry no flag for them; the serial walk
+        # ends at the range's length (``cute_serial_axis``).
+        return "a reverse scan reads the padding lanes of an hl.arange"
     geometry = _cute_scan_geometry(state, block_id)
     if geometry is None:
         return (
@@ -1827,7 +2329,7 @@ def _cute_try_parallel_scan(
             "block, whose two-pass split cannot carry the scan prefix (a "
             "config that puts the reduced block on threads avoids the lane loop)"
         )
-    if not _cute_scan_prepare_lane_direction(state, geometry, reverse):
+    if not _cute_scan_prepare_lane_direction(geometry, reverse):
         return "the lane loop cannot be visited in scan order"
     emitter = _CuteScanEmitter(state, geometry, helper_graph_info, reverse)
     streams = [

@@ -9,6 +9,8 @@ import torch
 
 import helion
 from helion._testing import DEVICE
+from helion._testing import _has_cute_dsl
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 from helion.autotuner import FiniteSearch
 from helion.autotuner import HandoffPolicy
@@ -21,15 +23,15 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
 @pytest.mark.parametrize("backend", ["triton", "cute"])
 @pytest.mark.parametrize("multi_shape", [False, True])
 def test_handoff_validates_generated_kernels(
     backend: str, multi_shape: bool, tmp_path: Path
 ) -> None:
-    if backend == "cute":
-        pytest.importorskip("cutlass.cute")
+    if backend == "cute" and not _has_cute_dsl():
+        pytest.skip("requires the supported CuTe DSL")
 
     @helion.kernel(
         backend=backend,

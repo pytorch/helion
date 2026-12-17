@@ -1,6 +1,17 @@
+"""``CuteDeviceFunctionState``: the per-``DeviceFunction`` state of the CuTe backend.
+
+Role: state.  ``Backend.new_device_state(config)`` builds one per kernel
+render (``state.new_device_state``); the fields are grouped into the
+namespaces defined in ``state.py`` (``tcgen05``, ``flash``, ``lanes``,
+``root_plans``); every reader names the namespace through
+``DeviceFunction.cute_state`` (the core object carries no flat names).  The
+tcgen05 plan records the pipeline emitters read live here too:
+``CuteTcgen05MatmulPlan`` (the kernel-wide collective contract),
+``CuteTcgen05GroupedPlan``, ``CuteTcgen05StoreValue`` and the vloop-sink facts.
+"""
+
 from __future__ import annotations
 
-import ast
 import dataclasses
 import enum
 from typing import TYPE_CHECKING
@@ -8,53 +19,44 @@ from typing import Literal
 from typing import Protocol
 from typing import cast
 
-import torch
-
 from ... import exc
+from .state import CuteFlashState
+from .state import CuteLaneState
+from .state import CuteRootPlans
+from .state import CuteTcgen05State
+from .tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 
 if TYPE_CHECKING:
+    import ast
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     import torch
     from torch.fx.node import Node
 
-    from ..tile_strategy import DeviceLoopState
-    from .attention_plan import AttentionScorePlan
+    from ..device_ir import GraphInfo
     from .aux_tensor import Tcgen05AuxTensorDescriptor
-    from .block_scaled_mma import BlockScaledMmaPlan
-    from .chunk_prepare import CuteChunkPreparePlan
-    from .chunk_recurrence import CuteChunkRecurrencePlan
-    from .collective_matmul import CollectiveMmaSite
-    from .completed_matmul_sum import CompletedMatmulSum
+    from .cache_policy_loads import CachePolicy
     from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
-    from .cute_flash_bwd import AttentionBwdMatch
-    from .cute_flash_gated import GatedAttentionMatch
-    from .cute_flash_gated import GatedAttentionPlan
     from .cute_mma import _Tcgen05AuxPipelinePlan
     from .cute_mma import _Tcgen05SchedPipelinePlan
-    from .cute_mma_dag import MmaDagPlan
-    from .cute_warp_mma_gemm import CuteWarpMmaGemmMatch
-    from .direct_affine_candidate import DirectAffineCandidate
-    from .direct_affine_plan import DirectAffinePlan
     from .epilogue_fanout import FanoutStore
-    from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
-    from .flex_match import FlexMatch
+    from .fragment_epilogue import Tcgen05EpilogueDecline
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
-    from .gdn_recurrence import CuteGdnRecurrencePlan
+    from .fragment_shared_arena import SharedArenaRequest
+    from .grouped_balanced_workers import GroupedBalancedWorkersPlan
     from .grouped_full_coverage import Tcgen05GroupedFullCoveragePlan
+    from .grouped_row_placement import GroupedRowPlacement
     from .grouped_row_union import GroupedRowUnionPlan
     from .published_scalars import PublishedScalarRequest
-    from .radix_selection import RadixSelectionPlan
     from .register_producers import RegisterProducerRequest
-    from .register_region import RegisterRegionPlan
-    from .resident_reductions import ResidentReductionLayout
-    from .resident_sequence import SequenceRegion
     from .signed_bitfield import SignedBytePacket
-    from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
-    from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
+    from .tcgen05.grouped_a_producer import GroupedAProducerPlan
+    from .tcgen05.grouped_epilogue import GroupedWorklistEpiloguePlan
+    from .tcgen05.row_reduction import Tcgen05RowReductionSink
+    from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .tcgen05_lifecycle import Tcgen05LifecycleContext
-    from .tcgen05_pure_matmul import Tcgen05PureMatmulObjectModel
-    from .topk import CuteTopKPlan
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,21 +144,67 @@ class CuteTcgen05GroupedPlan:
     # values on the host.
     source_m_tile: int | None = None
     m_size: int | None = None
+    # The typed device-layout initializer writes this guarded input feature
+    # extent into every group's N column. None keeps the generic panel decoder.
+    device_n_size: int | None = None
     device_layout_kind: Literal["split_sizes", "offsets"] | None = None
     # The source program drops negative-address rows before applying its
     # static M cap; its original signed offset difference remains unchanged.
     clipped_negative_start: bool = False
+    # Unpadded cumulative offsets of length G (no leading zero entry): group 0
+    # starts at 0 and group g > 0 starts at ``offsets[g - 1]`` with end
+    # ``offsets[g]``.
+    offsets_implicit_zero: bool = False
+    # A fixed rank-3 S2G descriptor encodes the clipped row interval through
+    # coordinates. It retains ALL_TILES tail semantics without a mutable map.
+    bounded_output_shift: bool = False
+    worker_balance: GroupedBalancedWorkersPlan | None = None
+    # A worklist whose program stores into rows of a flat buffer keeps every
+    # row of the source's row loop, the rows ahead of the packed operand and
+    # behind it among them (``worklist_program_store``).  The kernel's name
+    # of a second SMEM table beside ``starts``: the source's first row of
+    # each group, a 64-bit integer, which the prologue writes once.  The
+    # schedule's own start of a group is where its tiles read the operand.
+    source_starts: str | None = None
     full_coverage: Tcgen05GroupedFullCoveragePlan | None = None
+    # Hardware CLC work stealing over the device-offset scheduler mailbox
+    # (``SchedulerFamily.GROUPED_MAILBOX`` with ``is_clc_persistent=True``).
+    mailbox_clc: bool = False
+    # Optional gathered-A or pointwise-prologue producer plan (``cpasync``,
+    # ``gather4``, or ``ldst``) for grouped worklists.
+    a_producer_kind: str | None = None
+    a_producer_plan: GroupedAProducerPlan | None = None
 
     def __post_init__(self) -> None:
         assert (self.valid_m is None) == (self.store_m is None)
         assert (self.orientation is Tcgen05Orientation.NM) == (self.valid_m is not None)
-        assert (self.orientation is Tcgen05Orientation.NM) == (
-            self.source_m_tile is not None
-        )
+        assert (
+            self.orientation is Tcgen05Orientation.NM or self.device_split_sizes
+        ) == (self.source_m_tile is not None)
         assert (self.direct_pointers is None) == (self.direct_strides is None)
-        assert (self.d_mode is Tcgen05GroupedDMode.NONE) == (self.d_tensormap is None)
-        assert not self.device_split_sizes or self.orientation is Tcgen05Orientation.NM
+        assert (
+            self.d_mode is Tcgen05GroupedDMode.NONE or self.bounded_output_shift
+        ) == (self.d_tensormap is None)
+        if self.bounded_output_shift:
+            assert self.device_split_sizes
+            assert self.d_mode is Tcgen05GroupedDMode.ALL_TILES
+            assert not self.fixed_tensormaps
+            assert self.direct_pointers is None
+        if self.worker_balance is not None:
+            assert (
+                self.orientation is Tcgen05Orientation.NM
+            ) == self.worker_balance.retire_idle
+            assert self.device_split_sizes
+            assert (
+                self.scheduler_mode is Tcgen05GroupedSchedulerMode.DEVICE_GROUP_SEARCH
+            )
+            assert self.direct_pointers is None
+            assert not self.fixed_tensormaps
+            assert self.full_coverage is None
+        assert not self.device_split_sizes or self.source_m_tile is not None
+        assert self.device_n_size is None or (
+            self.device_split_sizes and self.device_n_size > 0
+        )
         assert self.device_layout_kind in (None, "split_sizes", "offsets")
         assert not self.clipped_negative_start or self.device_layout_kind == "offsets"
         assert (self.device_layout_kind is not None) == self.device_split_sizes
@@ -274,18 +322,29 @@ class _CuteTcgen05OrientationMixin:
 class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     lifecycle_context: Tcgen05LifecycleContext
     output_block_ids: tuple[int, ...]
-    pure_matmul_object: Tcgen05PureMatmulObjectModel | None = None
     output_stores: tuple[Node, ...] | None = None
     bm: int = 0
     bn: int = 0
     bk: int = 0
+    tiled_mma: str = ""
     thr_mma: str = ""
+    # Epilogue warps per warp group (the four TMEM datapath warps the CUTLASS
+    # partition helpers address through ``epi_tidx``).
     epi_warp_count: int = 0
+    # Epilogue warp groups (``tcgen05_epi_warp_groups``): ``epi_group`` /
+    # ``epi_leader`` are the per-warp group index and leader-warp predicate
+    # the role prefix defines when there are several groups ("" otherwise).
+    epi_warp_groups: int = 1
+    epi_group: str = ""
+    epi_leader: str = ""
     epi_acc_frag_base: str = ""
     epi_tidx: str = ""
     warp_idx: str = ""
     epi_tile: str = ""
+    # Stages of each output's TMA-store C ring: ``c_stages_per_group`` per
+    # epilogue warp group, ``c_stage_count`` in total.
     c_stage_count: int = 0
+    c_stages_per_group: int = 0
     epilog_sync_barrier_id: int = 0
     tmem_load_atom: str = ""
     epilogue_rest_mode: str = ""
@@ -294,13 +353,44 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     tail_tma_store_atom: str = ""
     tail_tma_store_tensor: str = ""
     role_local_tile_counter: str = ""
+    # The CTA's last output tile stages its subtiles in the drained A ring
+    # (``cute_mma``'s ``tcgen05_last_tile_staging``): the A ring's SMEM pointer
+    # and the work tile one step ahead of the epilogue role's, which the
+    # role's scheduler lookahead binds (the tile is the last when that one is
+    # not valid); "" on every other store.
+    last_tile_smem: str = ""
+    # Second drained staging ring (``smem_b``) for N-paired last-tile staging
+    # (subtile 0 stages in ``smem_a``, subtile 1 in ``smem_b``); "" otherwise.
+    last_tile_smem_sub1: str = ""
+    last_tile_next_work: str = ""
+    # The K-split cluster's partial exchange (``tcgen05_cluster_split_k``):
+    # the pair's split index, the receive buffer and its transaction mbarrier
+    # (``split_k_exchange.render_split_k_cluster_exchange``); "" on every other
+    # store. The buffer holds fp32 partials, or the 16-bit output dtype's
+    # (``split_k_cluster_exchange_dtype``, ``tcgen05_split_k_exchange="output"``).
+    split_k_cluster_idx: str = ""
+    split_k_cluster_recv: str = ""
+    split_k_cluster_recv_bar: str = ""
+    split_k_cluster_exchange_dtype: torch.dtype | None = None
+    # The cluster's K splits (lanes) and whether they are the CTAs of a
+    # one-CTA tile's ``(1, S, 1)`` cluster (``tcgen05_split_k_cluster``)
+    # rather than the 4-CTA cluster's two pairs.
+    split_k_cluster_splits: int = 2
+    split_k_cluster_one_cta: bool = False
     use_role_local_epi: bool = False
     use_tma_store_epilogue: bool = False
     tma_store_full_tiles_only: bool = False
     partial_output_tma_store: bool = False
-    # Output element dtype (cutlass type string, e.g. "cutlass.BFloat16")
-    # used when computing the tcgen05 epilogue tile.
-    epi_elem_dtype_str: str = ""
+    # The partial-output store's staged rows load one tile ahead
+    # (``cute_mma``'s ``tcgen05_partial_output_row_lookahead``).
+    partial_output_row_lookahead: bool = False
+    partial_output_row_lookahead_promote_f32: bool = False
+    # The epilogue-issued aux ring refills across the role's tiles
+    # (``cute_mma``'s ``tcgen05_epi_tma_cross_tile``).
+    epi_tma_cross_tile: bool = False
+    # Element dtype the tcgen05 epilogue tile is sized by (the matmul plan's:
+    # the widest output store's); ``None`` sizes it by the store's own dtype.
+    epi_elem_dtype: torch.dtype | None = None
     explicit_epi_tile_m: int | None = None
     explicit_epi_tile_n: int | None = None
     explicit_d_store_box_n: int | None = None
@@ -314,6 +404,97 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     orientation: Tcgen05Orientation = Tcgen05Orientation.MN
     output_column_major: bool = False
     row_union: GroupedRowUnionPlan | None = None
+    # The worklist's rows go to table-read destinations
+    # (``grouped_row_placement``): the epilogue stores each row itself
+    # (``tcgen05/row_placement_store.py``) and no TMA store is issued.
+    row_placement: GroupedRowPlacement | None = None
+    # ``tcgen05_split_k``: CTA-uniform predicate naming the tile's last
+    # arriving split (the only CTA that runs the output stores).
+    split_k_last: str = ""
+    # A members loop's store (``cute_mma._mma_member_chains``): the member
+    # whose columns it drains, the member count and the member tile's N.
+    # The accumulator holds ``member_count * member_bn`` columns (``bn``).
+    member_index: int = 0
+    member_count: int = 1
+    member_bn: int = 0
+    # Whether a CTA pair splits every member's rows in halves, one per CTA
+    # (the accumulator's columns then run half 0 of each member, then half 1).
+    member_halves: bool = False
+    # Member-major tiles (``cute_mma._tcgen05_member_major_tiles``: required,
+    # ``cute_mma.tcgen05_member_major``, or picked by the
+    # ``tcgen05_member_major`` knob): the accumulator is one member's tile,
+    # and only the store of the tile's member runs
+    # (``if <member_index_var> == member_index``).
+    member_major: bool = False
+    member_index_var: str | None = None
+    # The accumulator is the program's output tile transposed (a swapped
+    # GEMM, ``cute_mma._MmaOperandAnalysis.swapped``): the epilogue stores
+    # it through the destination's transposed view, whose (rows, columns)
+    # are the MMA's (M, N), the program's (N, M).
+    transposed_output: bool = False
+    # Number of leading passthrough (block_size=1) batch axes on the output
+    # store (0 for rank-2, 1 for rank-3, 2 for rank-4 nested [1, 1] batches).
+    leading_passthrough_count: int = 0
+    # Row-group factor ``g > 1`` when ``tma_shifted`` groups contiguous odd-K
+    # rows of A as ``(M // g, g * K)`` and stores D as ``(M // g, N, g)``.
+    tma_shifted_row_group: int = 1
+    tma_shifted_m_size: int | None = None
+    # Hybrid ``(128, 32) x 2 + (128, 16) x 1`` column-major TMA-store epilogue
+    # for 16-bit CtaGroup.TWO tiles with ``bn % 32 == 16`` (``bn >= 48``).
+    col_major_hybrid_32_16: bool = False
+    mma_slice_tidx: str = ""
+
+    @property
+    def source_tile_n(self) -> int:
+        # a member store's or grouped dual-B store's destination tile is its logical N
+        if self.member_count > 1 or self.grouped_dual_b:
+            return self.member_bn
+        return super().source_tile_n
+
+    def member_acc_subtile(self, subtile: str, count: str) -> str:
+        """The accumulator subtile that destination subtile ``subtile`` of a
+        member store reads, of the ``count`` its member owns (a members
+        loop, ``cute_mma._mma_member_chains``); ``subtile`` itself
+        otherwise. On a CTA pair each CTA's B stage stacks half of every
+        member, so member ``g``'s columns are ``[v * G * h + g * h, ... + h)``
+        for halves ``v = 0, 1`` of ``h = count // 2`` subtiles each.
+        """
+        if self.member_count <= 1 or self.member_major:
+            return f"cutlass.Int32({subtile})"
+        g, members = self.member_index, self.member_count
+        if self.member_halves:
+            half = f"({count} // 2)"
+            return (
+                f"cutlass.Int32(({subtile} // {half}) * ({members} * {half}) "
+                f"+ {g} * {half} + {subtile} % {half})"
+            )
+        return f"cutlass.Int32({g} * {count} + {subtile})"
+
+    # The persistent split's partial exchange (rendered source,
+    # ``split_k_exchange.render_split_k_exchange_persistent``): the epilogue
+    # role runs it ahead of each unit's store, which it then guards with
+    # ``split_k_last``.  Empty on the flat split, whose exchange the
+    # pipeline emits in the shared tile body.
+    split_k_exchange: str = ""
+    # The reducer's sum of the other splits' slabs into each subtile's
+    # TMEM read (``split_k_exchange.render_split_k_store_addend``, with its
+    # subtile and fragment placeholders), which the store renders after the
+    # read; empty without a persistent split.
+    split_k_addend: str = ""
+    # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): two contractions
+    # sharing A lowered into one ``2 * dual_b_source_bn``-wide UMMA, or
+    # swapped 1-CTA dual-A (``dual_b_swapped=True``) sharing B.
+    dual_b: bool = False
+    dual_b_source_bn: int = 0
+    dual_b_swapped: bool = False
+    # Grouped worklist pointwise epilogue (store or D-less scatter-add sink)
+    # composed directly over ``lower_fx_dag_to_tensorssa`` / ``emit_fx_dag``.
+    grouped_epilogue: GroupedWorklistEpiloguePlan | None = None
+    # Grouped dual-B shared-A worklist: TMEM holds ``[acc_0 | acc_1]`` across
+    # ``2 * source_tile_n`` columns while the single output store writes
+    # ``source_tile_n`` columns via ``grouped_epilogue``.
+    grouped_dual_b: bool = False
+    grouped_dual_b_tiled_mma: str = ""
 
     @property
     def d_store_layout(self) -> str:
@@ -322,8 +503,6 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
         return super().d_store_layout
 
     def __post_init__(self) -> None:
-        if self.pure_matmul_object is not None:
-            assert self.pure_matmul_object.lifecycle_context is self.lifecycle_context
         explicit_tile_values = (
             self.explicit_epi_tile_m,
             self.explicit_epi_tile_n,
@@ -334,14 +513,24 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
         )
         if self.explicit_d_store_box_n is not None:
             assert self.explicit_epi_tile_n == self.explicit_d_store_box_n
+        if self.c_stages_per_group == 0:
+            object.__setattr__(self, "c_stages_per_group", self.c_stage_count)
+        assert self.epi_warp_groups >= 1
+        assert self.c_stage_count == self.c_stages_per_group * self.epi_warp_groups
+        assert (
+            (self.epi_warp_groups > 1) == bool(self.epi_group) == bool(self.epi_leader)
+        )
 
     @property
     def has_explicit_epilogue_tile(self) -> bool:
         return self.explicit_epi_tile_m is not None
 
-    @property
-    def pure_matmul_role_lifecycle(self) -> bool:
-        return self.pure_matmul_object is not None
+
+def tcgen05_store_site_key(value: CuteTcgen05StoreValue) -> int:
+    """The key of an accumulator's store sites: its pipeline's lifecycle,
+    which the store values of one accumulator share (the members loop's
+    per-member values, ``cute_mma._mma_member_chains``)."""
+    return id(value.lifecycle_context)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -362,7 +551,6 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     cluster_m: int
     is_two_cta: bool
     uses_role_local_persistent_body: bool
-    uses_cluster_m2_one_cta_role_local_bridge: bool
     cta_thread_count: int
     physical_m_threads: int
     acc_stage_count: int
@@ -374,6 +562,11 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # with the MMA and epilogue roles after PID remapping.
     output_offsets: tuple[str, str] | None = None
     ab_load_warp_count: int = 1
+    # Operand element size in bytes (1 for FP8, 2 for FP16/BF16, 4 for TF32).
+    input_dtype_bytes: int = 2
+    # The K tiles the role-local pair runs (``tcgen05_two_cta_max_k_tiles`` of
+    # the operand dtype).
+    max_two_cta_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES
     one_shot_role_scheduler: bool = False
     # Dedicated scheduler warp count for ROLE_LOCAL_WITH_SCHEDULER. Default
     # zero keeps MONOLITHIC's historical role IDs; one adds a scheduler warp
@@ -396,14 +589,64 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # the warp-id order (after the C-input warp) so existing warp ids do not
     # shift.
     store_warp_count: int = 0
+    # Warpgroup-aligned grouped A-producer warps (4, 8, or 16) at warp 8+ so
+    # ``setmaxregister`` stays warpgroup-uniform across epi / ctrl / a_producer.
+    grouped_a_producer_warp_count: int = 0
+    # Cooperative N-cluster A-sharing factor for grouped ldst prologues (1 =
+    # per-CTA, 2 = cluster_n=2 half-row split + DSMEM peer broadcast with warp 7
+    # forwarding a_coop_rx -> M-pair leader a_full).
+    grouped_a_coop_n: int = 1
+    # Dedicated transform warps (4 or 8, starting at warp 8) for unified
+    # operand-A / operand-B prologues, plus optional cooperative N-cluster
+    # DSMEM A-sharing (``prologue_coop_n == 2``) using an idle control warp.
+    prologue_xform_warp_count: int = 0
+    prologue_coop_n: int = 1
+    # True when a 1-CTA TMEM-A launch allocates 256 TMEM columns and runs
+    # without ``setmaxregister`` so 2 CTAs co-reside per SM.
+    tmem_a_two_cta_per_sm: bool = False
+    has_side_k_reduction: bool = False
     persistence_model: str = "static_persistent"
     cluster_n: int = 1
+    # K splits per output tile on the cluster's N lanes
+    # (``tcgen05_cluster_split_k``): 2 makes the two CTA pairs of a
+    # ``cluster_n=2`` cluster split one tile's K instead of taking two N
+    # tiles; the scheduler then counts ``cluster_split_k`` virtual N tiles
+    # per output tile.
+    cluster_split_k: int = 1
+    # ``tcgen05_split_k`` on the persistent role-local pipeline: the
+    # scheduler's dim 2 (the L extent of an unbatched kernel) carries
+    # ``persistent_split_k`` K splits per output tile, so each split is a
+    # work unit of its own.  Every role decodes the unit's split index from
+    # its work tile and walks that split's K range
+    # (``split_k_exchange.render_split_k_prologue_persistent`` over
+    # ``persistent_split_k_names``: split index, K-tile begin / end, K begin /
+    # end; ``persistent_split_k_geometry``: K tiles, block K, K extent); the
+    # epilogue role exchanges the partials (``render_split_k_exchange_persistent``).
+    persistent_split_k: int = 1
+    persistent_split_k_names: tuple[str, ...] = ()
+    persistent_split_k_geometry: tuple[int, int, int] | None = None
+    # ``tcgen05_split_k_cluster`` on a one-CTA tile: the ``cluster_split_k``
+    # splits run on a ``(1, S, 1)`` cluster of CTA-local pipelines, whose N
+    # extent the scheduler reads (``_tcgen05_cluster_n``).
+    cluster_split_k_one_cta: bool = False
+    # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
+    # as the fallback; both bodies walk this (2, 2, 1) schedule, and a
+    # static grid launches a slot per four SMs instead of per co-resident
+    # 4-CTA cluster.
+    fallback_cluster: bool = False
     l2_swizzle_size: int = 1
     tma_store_full_tiles_only: bool = False
     # M-paired tiles: number of 256-row UMMA subtiles per work tile along M
     # (block_m // mma tile M). 2 stages B once per K stage and shares it
     # across both subtiles, with one TMEM accumulator stage per subtile.
     m_subtile_count: int = 1
+    # N-paired tiles: number of UMMA subtiles per work tile along N
+    # (block_n // mma tile N). 2 stages A once per K stage and shares it
+    # across both subtiles, with one TMEM accumulator stage per subtile.
+    n_subtile_count: int = 1
+    # Swapped operand orientation (``tcgen05_swap_ab=True``): logical N is the
+    # MMA's physical M axis and logical M is its physical N axis.
+    swap_ab: bool = False
     flat_role_launch_warp_count: int | None = None
     grouped: CuteTcgen05GroupedPlan | None = None
     row_union: GroupedRowUnionPlan | None = None
@@ -416,6 +659,7 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     aux_tensor_descriptors: tuple[Tcgen05AuxTensorDescriptor, ...] = dataclasses.field(
         default=(), compare=False
     )
+    allow_c_input_aux: bool = True
 
     def __post_init__(self) -> None:
         if self.row_union is not None:
@@ -449,6 +693,13 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
             return
         scheduler_mode = self.grouped.scheduler_mode
         if scheduler_mode is Tcgen05GroupedSchedulerMode.DEVICE_GROUP_SEARCH:
+            if self.grouped.mailbox_clc:
+                assert self.uses_role_local_persistent_body
+                assert self.has_scheduler_warp
+                assert self.is_clc_persistent
+                assert self.grouped.device_split_sizes
+                assert self.grouped.device_layout_kind == "offsets"
+                return
             if self.grouped.orientation is Tcgen05Orientation.NM:
                 assert self.uses_role_local_persistent_body
                 assert self.has_scheduler_warp
@@ -474,16 +725,26 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
 
     @property
     def c_input_aux_tensor_descriptors(self) -> tuple[Tcgen05AuxTensorDescriptor, ...]:
-        """Aux descriptors staged by the C-input warp.
+        """Aux descriptors staged by the C-input warp
+        (``Tcgen05AuxTensorDescriptor.stages_through_smem_ring``).
 
-        Exact-shape rank-2 MxN aux tensors use the SMEM-ring producer.
-        Broadcast row vectors and leading-passthrough rank-3 residuals stay on
-        the direct per-thread load path; the producer scheduler is 2-D only.
+        The producer scheduler is 2-D only: broadcast row vectors,
+        leading-passthrough rank-3 residuals, boolean masks, multi-member
+        loops, and swapped plans stay on the direct per-thread load path.
         """
+        if not self.allow_c_input_aux:
+            return ()
         return tuple(
-            d
-            for d in self.aux_tensor_descriptors
-            if d.broadcast_axis is None and d.host_tensor_val.ndim == 2
+            d for d in self.aux_tensor_descriptors if d.stages_through_smem_ring
+        )
+
+    @property
+    def epi_tma_aux_tensor_descriptors(self) -> tuple[Tcgen05AuxTensorDescriptor, ...]:
+        """Aux descriptors staged by the epilogue-issued ``epi_tma`` ring
+        (``Tcgen05AuxTensorDescriptor.stages_through_epi_tma_ring``):
+        exact-shape rank-2 or rank-3 non-bool operands."""
+        return tuple(
+            d for d in self.aux_tensor_descriptors if d.stages_through_epi_tma_ring
         )
 
     @property
@@ -566,7 +827,44 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         )
 
     @property
-    def role_warp_count(self) -> int:
+    def has_grouped_a_coop_fwd_warp(self) -> bool:
+        return self.grouped_a_coop_n > 1
+
+    @property
+    def grouped_a_coop_fwd_warp_id(self) -> int:
+        assert self.has_grouped_a_coop_fwd_warp
+        assert (
+            self.epi_warp_count == 4
+            and self.ab_load_warp_count == 1
+            and self.scheduler_warp_count <= 1
+            and self.c_input_warp_count == 0
+            and self.store_warp_count == 0
+        )
+        return 7
+
+    @property
+    def has_grouped_a_producer_warps(self) -> bool:
+        return self.grouped_a_producer_warp_count > 0
+
+    @property
+    def grouped_a_producer_warp_begin(self) -> int:
+        base_warps = (
+            self.epi_warp_count
+            + 1
+            + self.ab_load_warp_count
+            + self.scheduler_warp_count
+            + self.c_input_warp_count
+            + self.store_warp_count
+            + (1 if self.has_grouped_a_coop_fwd_warp else 0)
+        )
+        return ((base_warps + 3) // 4) * 4
+
+    @property
+    def grouped_a_producer_warp_end(self) -> int:
+        return self.grouped_a_producer_warp_begin + self.grouped_a_producer_warp_count
+
+    @property
+    def _base_ctrl_warp_end(self) -> int:
         return (
             self.epi_warp_count
             + 1
@@ -577,7 +875,49 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         )
 
     @property
+    def has_prologue_coop_fwd_warp(self) -> bool:
+        return self.prologue_coop_n > 1
+
+    @property
+    def prologue_coop_fwd_warp_id(self) -> int:
+        assert self.has_prologue_coop_fwd_warp, (
+            "prologue_coop_fwd_warp_id requires prologue_coop_n > 1"
+        )
+        ctrl_end = self._base_ctrl_warp_end
+        assert ctrl_end < self.epi_warp_count + 4, (
+            "prologue_coop_fwd_warp_id requires a free slot in the control warpgroup"
+        )
+        return ctrl_end
+
+    @property
+    def has_prologue_xform_warps(self) -> bool:
+        return self.prologue_xform_warp_count > 0
+
+    @property
+    def prologue_xform_warp_begin(self) -> int:
+        base_ctrl = self._base_ctrl_warp_end + (
+            1 if self.has_prologue_coop_fwd_warp else 0
+        )
+        return ((base_ctrl + 3) // 4) * 4
+
+    @property
+    def prologue_xform_warp_end(self) -> int:
+        return self.prologue_xform_warp_begin + self.prologue_xform_warp_count
+
+    @property
+    def role_warp_count(self) -> int:
+        return (
+            self._base_ctrl_warp_end
+            + (1 if self.has_grouped_a_coop_fwd_warp else 0)
+            + self.grouped_a_producer_warp_count
+            + (1 if self.has_prologue_coop_fwd_warp else 0)
+            + self.prologue_xform_warp_count
+        )
+
+    @property
     def launched_warp_count(self) -> int:
+        if self.has_prologue_xform_warps:
+            return self.prologue_xform_warp_end
         # ``setmaxregister`` is warpgroup-uniform on Blackwell: all 4 warps in a
         # warpgroup must request a compatible register budget. Scheduler-backed
         # kernels therefore round the role count up to a full warpgroup. With
@@ -586,6 +926,8 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         # warp occupies the former padding slot and the launch stays at 8.
         # MONOLITHIC keeps its historical 6-warp launch because generated-code
         # golden pins and validated runtime behavior depend on that shape.
+        if self.has_grouped_a_producer_warps:
+            return self.grouped_a_producer_warp_end
         if self.has_scheduler_warp:
             warpgroup = 4
             return (self.role_warp_count + warpgroup - 1) // warpgroup * warpgroup
@@ -597,6 +939,50 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
             assert self.flat_role_launch_warp_count >= self.role_warp_count
             return (self.physical_m_threads * self.flat_role_launch_warp_count, 1, 1)
         return (self.physical_m_threads, self.launched_warp_count, 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05EpiRowPrefetch:
+    """A staged row-vector operand the epilogue role loads one tile ahead.
+
+    ``program_id``'s static role-local while renders ``issue(translate,
+    slot, suffix)`` ahead of its loop for the role's first tile and at the
+    top of every iteration for the next one, on a lookahead copy of the
+    role's tile scheduler: ``translate`` maps each of ``coordinates`` (the
+    store lowering's expressions over the current tile's coordinates) onto
+    the lookahead tile's, ``slot`` is the SMEM row slot the asynchronous copy
+    fills and ``suffix`` keeps the two renderings' locals apart. The store
+    lowering then waits for the current tile's copy (``cp.async.wait_group
+    1``) where it used to copy the row synchronously.
+    """
+
+    coordinates: tuple[str, ...]
+    issue: Callable[[Callable[[str], str], str, str], str]
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05EpiAuxLookahead:
+    """The next tile's partition of the epilogue-issued aux ring.
+
+    ``scheduler_pids`` renders this at the top of each iteration — from a
+    lookahead copy of the tile scheduler one step ahead on the static
+    role-local walk, or by peeking the next scheduler-mailbox entry after
+    releasing the current tile on the scheduler-warp and CLC role-local walks
+    (``_build_role_local_while_with_scheduler``) — setting
+    ``valid = <the next work tile is a logical tile>`` and emitting
+    ``bind(translate)``: the next tile's TMA partitions of the staged
+    operands, ``translate`` mapping each of ``coordinates`` (the store
+    lowering's expressions over the current tile's coordinates) onto the next
+    tile's. The tile's own epilogue issues the next tile's first ring stages
+    in its last subtiles' refills when ``valid``; the loop then sets
+    ``issued = valid`` behind the tile's body (``issued`` starts False), and
+    the next tile skips the prefetch those stages replaced.
+    """
+
+    coordinates: tuple[str, ...]
+    valid: str
+    issued: str
+    bind: Callable[[Callable[[str], str]], str]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -622,6 +1008,10 @@ class CuteVloopWrapperFact:
     # outside the extent: a bound on the per-element index is equivalent to
     # the same bound on the chunk base.
     uniform_vector_mask: bool
+    # The tile starts at zero with a unit step, so every per-thread chunk
+    # base is a multiple of ``vec_width`` (the extent may still be dynamic:
+    # a jagged tile's chunks can straddle it).
+    chunk_base_aligned: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -640,77 +1030,122 @@ class CuteVloopLoadFact:
     dtype: torch.dtype
     # The site's cache-policy marker, applied to the vector form of the load.
     eviction_suffix: str
+    # Every V-aligned chunk whose first element the program reads lies
+    # inside the tensor (its extent along the lane dim is a multiple of V
+    # and the chunk bases are V-aligned), so a chunk straddling a dynamic
+    # tile extent may be loaded whenever its first lane is in bounds.
+    whole_chunks_in_tensor: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class CuteVloopStoreFact:
+    """A scalar tile store that a sunk V-loop may turn into one vector store.
+
+    The store-side twin of ``CuteVloopLoadFact``: recorded by the store
+    lowering (keyed by the scalar pointer expression) when the site
+    addresses the vectorized axis at its stride-1 dim with the plain
+    per-element index inside loops nested in the V-loop.  The sink pass
+    collects the V per-lane values and flushes them after the V-loop with
+    one ``_cute_store_u32_vec`` / ``_cute_store_u16_vec``.
+    """
+
+    vec_lane_var: str
+    tensor_name: str
+    vec_width: int
+    dtype: torch.dtype
+
+
+# Stand-in codegen result for a node the tcgen05 fragment epilogue emits later
+# (``Backend.deferred_node_codegen``); the committed store checks for it.
+DEFERRED_TCGEN05_FRAGMENT_EPILOGUE = object()
+
+
+def is_deferred_tcgen05_fragment_epilogue(value: object) -> bool:
+    return value is DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
+
+
+# Stand-in codegen result for a node of a tcgen05 row-reduction sink, which
+# the sink's store emits (``tcgen05.row_reduction``).
+DEFERRED_TCGEN05_ROW_REDUCTION = object()
+
+# Stand-in codegen result for a node of a tcgen05 row-scatter sink, which the
+# sink's store or atomic emits (``tcgen05.row_scatter``).
+DEFERRED_TCGEN05_ROW_SCATTER = object()
 
 
 class CuteDeviceFunctionState:
-    """CuTe-owned state for one DeviceFunction codegen instance."""
+    """CuTe-owned state for one DeviceFunction codegen instance.
+
+    The fields are grouped by the emitter family that owns them
+    (``cute/state.py``): ``tcgen05`` (the GEMM pipeline), ``flash`` (the
+    attention bodies), ``lanes`` (lane loops, thread axes, the launch shape)
+    and ``root_plans`` (the whole-root plan slots); a few kernel-wide node
+    facts stay flat.
+    """
 
     def __init__(self) -> None:
-        # Physical (axis, thread extent) for grid index/base assignments.
-        # The launcher consults only names that survive final AST lowering;
-        # this does not depend on blocked/strided index-expression spelling.
-        self.grid_thread_extents: dict[str, tuple[int, int]] = {}
-        # Grid V-loop wrappers (by constexpr lane variable) and sinkable scalar
-        # loads (by pointer expression) for ``cute/sink_vector_loops.py``.
-        self.vloop_sink_wrappers: dict[str, CuteVloopWrapperFact] = {}
-        self.vloop_sink_loads: dict[str, CuteVloopLoadFact] = {}
-        # ``cute_vloop_sink`` kept the vectorized grid axis on thread x; when
-        # no V-loop is sunk after all, codegen restarts with the knob off.
-        self.vloop_sink_layout_applied = False
-        # ``(subject, per-axis thread extents)`` a cross-lane reduce (a staged
-        # matmul product sum or a lane-loop reduction marker) assumed for the
-        # launch of an ``hl.barrier()`` kernel.  The launcher rejects a final
-        # block shape that differs from them on any axis.
-        self.multi_phase_lane_reduce_layouts: list[tuple[str, dict[int, int]]] = []
-        self.explicit_rng_seed_names: set[str] = set()
+        self.private_grid_init_arg: str | None = None
+        self.split_store_owners: dict[Node, int] = {}
+        self.tcgen05 = CuteTcgen05State()
+        self.flash = CuteFlashState()
+        self.lanes = CuteLaneState()
+        self.root_plans = CuteRootPlans()
+        self.installed_staged_roots: set[int] = set()
+        self.staged_indexed_block: tuple[int, int, int] | None = None
+        # Kernel-wide per-node lowering facts.
+        self.explicit_rng_seed_exprs: set[str] = set()
         self.uniform_comparison_marker: str | None = None
+        # The DSL type of each name a hoisted uniform cutoff binds
+        # (``lower_uniform_comparisons``), which its tuple assignment does not
+        # show: ``sweep_values`` types a carried dropout mask from them.
+        self.uniform_cutoff_dtypes: dict[str, str] = {}
+        # Variable name -> ``max`` / ``min``: the variables that hold the
+        # result of an elementwise maximum or minimum, recorded as each is
+        # emitted (``handler_ops._nan_extremum``), and their plain copies
+        # (``tracing_ops``).  An extremum that reads one of its own kind
+        # chains with it.
+        self.extremum_results: dict[str, str] = {}
+        # Variables holding a universal or warp MMA's accumulator read after
+        # its K loop (``cute_mma``): the MMA lowering types them (fp32, or
+        # int32 for int8 operands), so a K-loop carry keeps them as emitted.
+        self.mma_result_vars: set[str] = set()
+        # A constant of the config and the float dtype it is rounded to
+        # (``e_fp16``) -> the name that the kernel's preamble binds to the
+        # rounded number (``handler_ops.config_constant_in_dtype``).
+        self.rounded_constants: dict[str, str] = {}
+        # A node of the device graphs -> whether everything that it reads
+        # is a number when the kernel is traced
+        # (``handler_ops.reads_numbers_alone``): each node is asked once.
+        self.numbers_alone: dict[Node, bool] = {}
+        # A node -> whether a reciprocal root of a number in a power is
+        # among the numbers that it is computed from, and the numbers of
+        # the device function's graphs in an expression with such a root,
+        # which are left as the DSL computes them
+        # (``handler_ops.keeps_the_dsls_doubles``).
+        self.holds_a_root: dict[Node, bool] = {}
+        self.root_expressions: frozenset[Node] | None = None
         self.signed_byte_packets: dict[Node, SignedBytePacket] = {}
-        # SIMT reduction-kernel thread-block cluster width (from the
-        # ``cute_cluster_n`` config knob, applied by
-        # ``PerThreadNDTileStrategy`` when a lane-looped axis is split
-        # across cluster CTAs).  1 = no cluster.
-        self.simt_cluster_n: int = 1
-        # Lane loops claimed by a register/shuffle ``hl.associative_scan``
-        # lowering, mapped to the direction (``True`` = reverse) their lanes
-        # are visited in.  A second scan over the same lane loop must agree
-        # or it falls back to the serial lowering (see ``cute/scan_ops.py``).
-        self.scan_lane_directions: dict[str, bool] = {}
-        # Constexpr V-loop variables that enclose a reduction over ANOTHER block
-        # (``s[tile] = x[tile, :].sum(-1)`` with a vector width on ``tile``):
-        # each V lane is a different output element, so
-        # ``cute/hoist_warp_reduce.py`` must not fold the lanes into one
-        # accumulator before the cross-thread reduce.
-        self.unfoldable_vec_lanes: set[str] = set()
-        # Matmul ``dot_acc`` running sums whose K-loop carry is only exact
-        # once ``hoist_lane_invariant_chunk_recurrence`` restructures it to
-        # update once per tile (``cute/matmul_fallback.py``); a nest the pass
-        # does not recognize is rejected rather than summed across tiles.
-        self.chunk_recurrence_running_sums: set[str] = set()
-        # Rolled reductions over a symbolic extent expose their trip count as
-        # a host-computed ``cutlass.Constexpr`` kernel parameter so the
-        # two-pass load fuser can size a per-thread register cache that is
-        # exact for every runtime extent.  Keyed by the roll's offset variable
-        # (``roffset_N``), the loop target the AST passes see: (size-hint trip
-        # count used for profitability decisions, constexpr parameter name).
-        self.dynamic_reduction_trips: dict[str, tuple[int, str]] = {}
-        self.resident_reduction_layouts: dict[str, ResidentReductionLayout] = {}
-        # A reshape can reuse source lanes and leave its synthetic loop dead.
-        # Resolve this recorded alternative only after actual loop pruning.
-        self.reshape_lane_fallbacks: dict[str, tuple[str, int, int, str]] = {}
-        self.reshape_physical_fallbacks: dict[str, tuple[int, int, str]] = {}
-        self.resident_sequence_regions: dict[int, SequenceRegion] = {}
-        self.completed_matmul_sums: dict[Node, CompletedMatmulSum] = {}
-        # ``hl.atomic_add`` nodes that receive the per-K-lane partial sums of a
-        # scalar matmul whose K axis is split across a serial lane loop
-        # (``cute/matmul_fallback.py``), mapped to the lane variables of those
-        # loops.  Such an atomic varies along the loop although its index does
-        # not cover the loop's block, so the atomic lowering does not record
-        # it as uniform along the loop (``atomic_ops._cute_uniform_lane_vars``).
-        self.per_lane_atomic_lane_vars: dict[Node, set[str]] = {}
         # The load_eviction_policies slot each load node took
         # (``memory_ops._cute_load_eviction_slot``): a load lowered again (a
         # matmul operand re-lowered under a block remap) keeps its slot.
         self.load_eviction_slots: dict[Node, int] = {}
+        # Tensor name -> (cutlass type of its elements, policy): the cache
+        # policy the tensor's plain element loads take at the end of the
+        # pipeline under ``cute_scalar_load_hints`` or
+        # ``cute_narrow_load_hints``
+        # (``scalar_policy_loads.hint_element_loads``).  The first load slot
+        # of the tensor, in lowering order, that names such a policy sets it
+        # (``cache_policy_loads.element_load_hint``).  None for a tensor that
+        # takes no hint: one of its 2-byte element loads spells out a policy
+        # of its own (``spelled_hint_excludes_element_hints``).
+        self.element_load_hints: dict[str, tuple[str, str] | None] = {}
+        # Tensor name -> the cache policy every load of a bf16, fp16 or int16
+        # tensor names, or None once two of its loads name different ones
+        # (``cache_policy_loads.record_element_packet_policy``), under any
+        # config: the packets that load such a tensor's elements in place of
+        # its element loads after lowering take it, as those element loads
+        # have no placeholder to carry it.
+        self.element_packet_policies: dict[str, CachePolicy | None] = {}
         # Merging / splitting reshapes lowered so far: True when each thread
         # holds the element at its own coordinates (proven by
         # ``cute_reshape._chain_keeps_thread_elements``), False when the
@@ -718,280 +1153,176 @@ class CuteDeviceFunctionState:
         # where they sit may store such a value, the generic store refuses
         # (``cute_reshape.is_cute_thread_moving_reshape_value``).
         self.reshape_elements_in_place: dict[Node, bool] = {}
-        # Number of DSM cluster-reduce call sites emitted; > 0 makes the
-        # device function emit one mbarrier fence + cluster arrive/wait
-        # after the preamble (covering every site's mbarrier init).
-        self.simt_cluster_reduce_sites: int = 0
-        self._tcgen05_store_values: dict[str, CuteTcgen05StoreValue] = {}
-        self._tcgen05_grouped_tail_proofs: dict[
-            torch.fx.Node, Tcgen05GroupedTailEpilogueMatch
-        ] = {}
-        self._tcgen05_consumed_store_value_ids: set[int] = set()
-        # A same-graph fanout shares one accumulator pipeline transaction.
-        # The first store waits; the final store releases/advances only after
-        # every output has read TMEM. Each TMA store gets separate descriptors.
-        self._tcgen05_emitted_store_nodes: dict[int, set[Node | None]] = {}
-        self._tcgen05_pending_paired_stores: dict[Node, FanoutStore] = {}
-        # FX matmul / hl.dot / addmm nodes lowered through tcgen05. The store
-        # path uses this to recognize fused epilogue chains that must use the
-        # tcgen05 store splice instead of falling through to SIMT store codegen.
-        self.matmul_fx_nodes: set[torch.fx.Node] = set()
-        # Pointwise ops on a tcgen05 epilogue chain whose block-id re-binding
-        # check waits for the store's epilogue classifier
-        # (``cute_reshape.check_pointwise_rebound_block_ids``).
-        self.deferred_rebound_pointwise_nodes: list[torch.fx.Node] = []
-        # ``build_inner_outputs_index_from_graphs`` of the codegen graphs,
-        # built once for those checks (the graphs are fixed per codegen).
-        self.rebound_inner_outputs_index: (
-            dict[int, tuple[torch.fx.Node | None, ...]] | None
-        ) = None
-        # tcgen05 matmul anchor -> registered result var. Fused epilogue walks
-        # from a store value back to the anchor and reuses the store value
-        # registered under this result var, even when user-visible names were
-        # renamed through casts or epilogue nodes.
-        self.matmul_fx_node_result_vars: dict[torch.fx.Node, str] = {}
-        self._fragment_epilogue_plan: Tcgen05FragmentEpiloguePlan | None = None
-        # Rejected proofs are stable for this per-config codegen state. Keep
-        # the tile shape in the key so callers cannot accidentally reuse a
-        # verdict if this helper is ever exercised with multiple shapes.
-        self._rejected_fragment_epilogue_plans: set[
-            tuple[torch.fx.Node, int, int, int]
-        ] = set()
-        self._collective_lane_loop_suppression_vetoed = False
-        self.matmul_plan: CuteTcgen05MatmulPlan | None = None
-        # Variable-name containers allocated in cute_mma and consumed by
-        # program_id / memory_ops role builders. They live here so CuTe pipeline
-        # ownership does not leak into the generic DeviceFunction body.
-        self.sched_pipeline_plan: _Tcgen05SchedPipelinePlan | None = None
-        self.aux_pipeline_plan: _Tcgen05AuxPipelinePlan | None = None
-        self.ab_startup_prefill: Tcgen05AbStartupPrefill | None = None
-        # The materialized-operand dependency wait was emitted inside the
-        # initial AB prefetch (independent operand first); the role-local
-        # prelude must not wait again ahead of those loads.
-        self.tcgen05_pdl_wait_in_prefetch: bool = False
-        # One-shot clustered tcgen05 kernels: the cluster ``pipeline_init_arrive``
-        # statement after which ``program_id`` re-emits the TMA-load warp's
-        # role block (see ``cute_mma`` ``tcgen05_hoist_tma_role``).
-        self.tcgen05_tma_role_hoist_anchor: ast.stmt | None = None
-        self._per_tile_stmt_ids: set[int] = set()
-        self._post_loop_stmt_ids: set[int] = set()
-        self._tma_load_role_stmt_ids: set[int] = set()
-        self._mma_exec_role_stmt_ids: set[int] = set()
-        self._epi_role_stmt_ids: set[int] = set()
-        self._epi_role_prelude_stmt_ids: set[int] = set()
-        self._epi_role_full_tile_stmt_ids: set[int] = set()
-        self._epi_role_edge_tile_stmt_ids: set[int] = set()
-        self._tcgen05_kloop_owned_stmt_ids_by_loop: dict[int, set[int]] = {}
-        self._tcgen05_kloop_cleanup_requested_loop_ids: set[int] = set()
-        self._tcgen05_pure_lifecycle_pending_store_loops: dict[
-            int, DeviceLoopState
-        ] = {}
-        self.epi_role_tile_counter_var: str | None = None
-        self.epi_role_tile_counter_increment_per_tile: bool = True
-        self._collective_handled_loads: set[Node] = set()
-        self._collective_handled_load_or_dependency_node_ids: set[int] = set()
-        self.cluster_shape: tuple[int, int, int] | None = None
-        self.block_shape: tuple[int, int, int] | None = None
-        self.suppress_root_lane_loops = False
-        # Active block-id remapping for matmul operand re-materialization.
-        # Maps a source block_id (e.g. the rhs operand's loop-invariant
-        # contraction index) to the active contraction block_id so a
-        # re-lowered operand load reads ``rhs[..., k, ...]`` per contraction
-        # step instead of the loop-invariant ``rhs[..., m, ...]``.  Empty
-        # except while re-materializing a matmul operand load.
-        self.matmul_operand_block_remap: dict[int, int] = {}
-        # Active block-id -> raw index-expression override for matmul operand
-        # re-materialization.  Used by the static-MN-collapse baddbmm path: the
-        # rhs free (N) axis shares a block_id with the lhs M (output) axis, so
-        # the standard resolver would index the rhs at the M thread index
-        # (computing only the diagonal).  Re-lowering the rhs with this override
-        # makes its N axis read a serial N-loop variable instead, and suppresses
-        # masking for that axis (the serial loop already covers exactly [0, C)).
-        # Empty except while re-materializing such an operand load.
-        self.matmul_operand_index_override: dict[int, str] = {}
-        self.collective_mma_sites: list[CollectiveMmaSite] = []
-        self.collective_mma_static_layouts = False
-        # Late scalar-recipe staging may compose several contractions. These
-        # statements access only fresh compiler-owned shared buffers, so later
-        # sites can keep proving effects against the original global accesses.
-        self.collective_mma_emitted_stmt_ids: set[int] = set()
-        self.collective_mma_shared_results: set[str] = set()
-        self.collective_mma_pure_stmt_ids: set[int] = set()
-        # Grouped two-phase lowering for structurally proven fixed-token,
-        # split-input BF16 rank-1 recurrences.
-        self.fixed_token_rank1_plan: CuteFixedTokenRank1Plan | None = None
-        # Names-agnostic affine regions awaiting late address and ownership
-        # proofs. Discovery alone never changes the ordinary lowering.
-        self.direct_affine_candidates: tuple[DirectAffineCandidate, ...] = ()
-        # Installed only after late generated-address and effect proofs succeed.
-        # Its CTA shape is authoritative because the direct lowering replaces
-        # the ordinary lane topology.
-        self.direct_affine_plan: DirectAffinePlan | None = None
-        self.topk_plan: CuteTopKPlan | None = None
-        self.radix_selection_plan: RadixSelectionPlan | None = None
-        self.register_region_plan: RegisterRegionPlan | None = None
-        # Packed one-warp lowering for structurally proven split-input T=1
-        # BF16 rank-1 recurrences.  It precedes the grouped fixed-token path.
-        self.split_single_token_rank1_plan: CuteSplitSingleTokenRank1Plan | None = None
-        # Whole-body packed lowering for a structurally proven single-token
-        # BF16 rank-1 state recurrence. The plan is absent by default and is
-        # additionally gated by the user-facing fast_math setting.
-        self.single_token_rank1_plan: CuteSingleTokenRank1Plan | None = None
-        self.collective_register_chain_lowered = False
-        self.collective_register_chain_block_dims: tuple[int, int, int] | None = None
-        # Launch shape ``finalize_shared_reduce_groups`` sized the shared
-        # cross-warp reductions for (None when it rewrote nothing); the
-        # launcher refuses to emit a different ``block=`` for such a body.
-        self.shared_reduce_launch_block: tuple[int, int, int] | None = None
-        self.owned_root_block_dims: tuple[int, int, int] | None = None
         self.published_scalar_requests: list[PublishedScalarRequest] = []
         self.register_producer_requests: list[RegisterProducerRequest] = []
-        # Whole-root BT16 five-factor prepare schedule.  This is installed only
-        # after the complete semantic graph and packed workspace ABI match.
-        self.chunk_prepare_plan: CuteChunkPreparePlan | None = None
-        self.block_scaled_plan: BlockScaledMmaPlan | None = None
-        # Whole-root BT16 KDA recurrence/output schedule. Like the
-        # prepare plan, this exists only after the complete semantic graph and
-        # packed workspace ABI have matched.
-        self.chunk_recurrence_plan: CuteChunkRecurrencePlan | None = None
-        # Whole-root gated-delta-rule (gdn_fwd_h) chunk recurrence.  Installed
-        # only after the semantic two-contraction graph match and the shape
-        # admission limits of the SM100 tcgen05 schedule both hold.
-        self.gdn_recurrence_plan: CuteGdnRecurrencePlan | None = None
-        # Set by the backend's flash-attention detector when the fused
-        # tcgen05 QK->softmax->PV path is active (HELION_CUTE_FLASH). Holds the
-        # tile_n device-loop block ids. The dedicated flash codegen emits the
-        # whole device body and host launch, mirroring
-        # ``.notes/spikes/fa_tcgen05_spike.py``.
-        self.attention_flash_block_ids: list[int] | None = None
-        self.attention_flash_score_plan: AttentionScorePlan | None = None
-        # Set by the flex-envelope matcher (``flex_match.py``): the
-        # whole-graph-set match, probed once per device function. Every
-        # device loop of the two BlockMask list walks answers ``mma_mode``
-        # from it, and the flash codegen reads its operands from it.
-        self.attention_flex_match: FlexMatch | None = None
-        self.attention_flex_probed: bool = False
-        # Launch block thread count for the flash path: 128 (single-warpgroup
-        # Stage-3) or 256 (Stage-4 warp-spec, double-buffered-S overlap).
-        self.attention_flash_threads: int = 128
-        # Set by the gated (softmax-free) attention detector: the matched
-        # kernel facts plus the config-selected KV tile / TMA ring depth.
-        self.attention_flash_gated_match: GatedAttentionPlan | None = None
-        # Config-independent gated match, probed once per device function
-        # (``attention_flash_gated_probed`` records that the probe ran).
-        self.attention_flash_gated_probe: GatedAttentionMatch | None = None
-        self.attention_flash_gated_probed: bool = False
-        # The fused body may run one CTA per (grid index, lane): the launch
-        # grid is the PID strategy's grid times this factor.
-        self.launch_grid_multiplier: int = 1
-        # Set by the backward-attention detector (cute_flash_bwd.py): the
-        # matched kernel facts and the inner Q-loop block ids.
-        self.attention_flash_bwd_match: AttentionBwdMatch | None = None
-        self.attention_flash_bwd_block_ids: list[int] | None = None
-        # Set by the register-MMA GEMM detector (``cute_matmul_family=
-        # "warp_mma"``, cute_warp_mma_gemm.py): the matched plain GEMM and
-        # its tile; the dedicated codegen emits the whole device body and
-        # the launch runs ``32 * warps`` threads per CTA.
-        self.warp_mma_gemm_plan: CuteWarpMmaGemmMatch | None = None
-        # Set by ``plan_mma_dag`` (``cute_mma_dag="warp"``, cute_mma_dag.py):
-        # the matched serial MMA state recurrence and its tile / warp /
-        # stage selection; the dedicated codegen owns the matched root and
-        # the launch runs ``32 * warps`` threads per CTA.
-        self.mma_dag_plan: MmaDagPlan | None = None
+        self.shared_arena_requests: list[SharedArenaRequest] = []
+        # The storages whose atomics ``cute_privatize_atomics`` redirects
+        # (``atomic_privatization.privatized_storages``), once computed.
+        self.privatized_storages: frozenset[int] | None = None
+
+    # -- tcgen05 registries -----------------------------------------------------
 
     def register_tcgen05_fragment_epilogue_plan(
         self, plan: Tcgen05FragmentEpiloguePlan
     ) -> None:
         """Atomically commit one fully validated live-FX fragment plan."""
-        if self._fragment_epilogue_plan is not None:
+        if self.tcgen05.fragment_epilogue_plan is not None:
             raise exc.BackendUnsupported(
                 "cute", "tcgen05 fragment epilogue plan must be unique"
             )
-        self._fragment_epilogue_plan = plan
+        self.tcgen05.fragment_epilogue_plan = plan
 
     def reject_tcgen05_fragment_epilogue_plan(
-        self, anchor: Node, *, bm: int, bn: int, bk: int
+        self,
+        anchor: Node,
+        *,
+        bm: int,
+        bn: int,
+        bk: int,
+        decline: Tcgen05EpilogueDecline | None = None,
     ) -> None:
-        """Memoize a failed thread-locality proof for this config."""
-        self._rejected_fragment_epilogue_plans.add((anchor, bm, bn, bk))
+        """Memoize a failed thread-locality proof for this config, and the
+        first reason one was refused."""
+        self.tcgen05.rejected_fragment_epilogue_plans.add((anchor, bm, bn, bk))
+        if self.tcgen05.fragment_epilogue_decline is None:
+            self.tcgen05.fragment_epilogue_decline = decline
+
+    def tcgen05_fragment_epilogue_decline(self) -> Tcgen05EpilogueDecline | None:
+        """Why this config's thread-local epilogue plan was refused, if known."""
+        return self.tcgen05.fragment_epilogue_decline
 
     def tcgen05_fragment_epilogue_plan_was_rejected(
         self, anchor: Node, *, bm: int, bn: int, bk: int
     ) -> bool:
-        return (anchor, bm, bn, bk) in self._rejected_fragment_epilogue_plans
+        return (anchor, bm, bn, bk) in self.tcgen05.rejected_fragment_epilogue_plans
 
     @property
     def has_tcgen05_fragment_epilogue_plan(self) -> bool:
-        return self._fragment_epilogue_plan is not None
+        return self.tcgen05.fragment_epilogue_plan is not None
 
     def tcgen05_fragment_epilogue_plan_for_anchor(
         self, anchor: Node
     ) -> Tcgen05FragmentEpiloguePlan | None:
-        plan = self._fragment_epilogue_plan
+        plan = self.tcgen05.fragment_epilogue_plan
         return plan if plan is not None and plan.anchor is anchor else None
 
     def tcgen05_fragment_epilogue_plan_for_store(
         self, store: Node | None
     ) -> Tcgen05FragmentEpiloguePlan | None:
-        plan = self._fragment_epilogue_plan
-        return plan if plan is not None and plan.store_node is store else None
+        plan = self.tcgen05.fragment_epilogue_plan
+        if plan is None or not (
+            plan.store_node is store
+            or any(peer.store_node is store for peer in plan.worklist_peers)
+        ):
+            return None
+        return plan
 
     def is_deferred_tcgen05_fragment_epilogue_node(self, node: Node) -> bool:
-        plan = self._fragment_epilogue_plan
+        plan = self.tcgen05.fragment_epilogue_plan
         return plan is not None and node in plan.owned_nodes
 
+    def tcgen05_staged_epilogue(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05StagedEpilogue | None:
+        """The unified staged/sub-group epilogue plan of a registered tcgen05
+        matmul whose store or owned node ``node`` is."""
+        from .tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.staged_epilogues.keys():
+            plan = analyze_tcgen05_staged_epilogue(graphs, anchor)
+            tcgen05.staged_epilogues[anchor] = plan
+            if plan is not None:
+                for owned in (*plan.all_store_nodes, *plan.owned_nodes):
+                    tcgen05.staged_epilogue_of[owned] = plan
+        return tcgen05.staged_epilogue_of.get(node)
+
+    def tcgen05_row_reduction_sink(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05RowReductionSink | None:
+        """The row-reduction sink of a registered tcgen05 matmul whose store
+        or owned node ``node`` is. A matmul registers before its epilogue
+        lowers, so the sinks of each are analyzed once, when first asked."""
+        from .cute_mma import _trace_mma_tile_stores
+        from .tcgen05.row_reduction import tcgen05_row_reduction_rides
+        from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.row_reduction_sinks.keys():
+            sinks = tcgen05_row_reduction_sinks(graphs, anchor)
+            tcgen05.row_reduction_sinks[anchor] = sinks
+            for sink in sinks:
+                for owned in (sink.store, *sink.owned):
+                    tcgen05.row_reduction_sink_of[owned] = sink
+            if sinks:
+                rides = tcgen05_row_reduction_rides(
+                    sinks, tuple(_trace_mma_tile_stores(anchor, list(graphs)) or ())
+                )
+                tcgen05.row_reduction_rides.update(rides)
+                for sink in sinks:
+                    if (ride := rides.get(sink.store)) is not None:
+                        tcgen05.row_reduction_riders.setdefault(ride.store, []).append(
+                            sink
+                        )
+        return tcgen05.row_reduction_sink_of.get(node)
+
+    def tcgen05_row_reduction_riders(
+        self, graphs: Sequence[GraphInfo], store: Node
+    ) -> tuple[Tcgen05RowReductionSink, ...]:
+        """The sinks that ride the tile store ``store``'s subtile walk."""
+        self.tcgen05_row_reduction_sink(graphs, store)
+        return tuple(self.tcgen05.row_reduction_riders.get(store, ()))
+
+    def tcgen05_row_scatter_sink(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05RowScatterSink | None:
+        """The row-scatter sink of a registered tcgen05 matmul whose store or
+        owned node ``node`` is (``tcgen05.row_scatter``)."""
+        from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.row_scatter_sinks.keys():
+            sinks = tcgen05_row_scatter_sinks(graphs, anchor)
+            tcgen05.row_scatter_sinks[anchor] = sinks
+            for sink in sinks:
+                for owned in (sink.store, *sink.owned):
+                    tcgen05.row_scatter_sink_of[owned] = sink
+        return tcgen05.row_scatter_sink_of.get(node)
+
     def veto_collective_lane_loop_suppression(self) -> None:
-        self._collective_lane_loop_suppression_vetoed = True
+        self.lanes.collective_lane_loop_suppression_vetoed = True
 
     def collective_lane_loop_suppression_is_vetoed(self) -> bool:
-        return self._collective_lane_loop_suppression_vetoed
+        return self.lanes.collective_lane_loop_suppression_vetoed
 
     def register_tcgen05_store_value(
         self, name: str, value: CuteTcgen05StoreValue
     ) -> None:
-        self._tcgen05_store_values[name] = value
+        self.tcgen05.store_values[name] = value
 
     def register_tcgen05_grouped_tail_proof(
         self, proof: Tcgen05GroupedTailEpilogueMatch
     ) -> None:
-        if proof.store_node in self._tcgen05_grouped_tail_proofs:
+        if proof.store_node in self.tcgen05.grouped_tail_proofs:
             raise exc.BackendUnsupported(
                 "cute",
                 "tcgen05 grouped tail proof must be unique per store node",
             )
-        self._tcgen05_grouped_tail_proofs[proof.store_node] = proof
+        self.tcgen05.grouped_tail_proofs[proof.store_node] = proof
 
     def grouped_tail_proof_for_store(
         self, store_node: Node
     ) -> Tcgen05GroupedTailEpilogueMatch | None:
-        return self._tcgen05_grouped_tail_proofs.get(store_node)
+        return self.tcgen05.grouped_tail_proofs.get(store_node)
 
     def get_tcgen05_store_value(
         self,
         candidate_names: Sequence[str],
     ) -> CuteTcgen05StoreValue | None:
+        store_values = self.tcgen05.store_values
         for candidate_name in candidate_names:
-            if (value := self._tcgen05_store_values.get(candidate_name)) is not None:
+            if (value := store_values.get(candidate_name)) is not None:
                 return value
-        return None
-
-    def consume_tcgen05_store_value(
-        self,
-        candidate_names: Sequence[str],
-    ) -> CuteTcgen05StoreValue | None:
-        for candidate_name in candidate_names:
-            if (value := self._tcgen05_store_values.get(candidate_name)) is None:
-                continue
-            value_id = id(value)
-            if value_id in self._tcgen05_consumed_store_value_ids:
-                raise exc.BackendUnsupported(
-                    "cute",
-                    "tcgen05 pure role-lifecycle store supports exactly one "
-                    f"store of {candidate_name!r}; multi-store fan-out must use "
-                    "the standard store path",
-                )
-            self._tcgen05_consumed_store_value_ids.add(value_id)
-            return value
         return None
 
     def claim_tcgen05_store_site(
@@ -1004,8 +1335,9 @@ class CuteDeviceFunctionState:
         scope. Releasing before its final store would let an independent MMA
         role reuse TMEM while a later epilogue still reads the old tile.
         """
-        value_id = id(value)
-        emitted = self._tcgen05_emitted_store_nodes.setdefault(value_id, set())
+        emitted = self.tcgen05.emitted_store_nodes.setdefault(
+            tcgen05_store_site_key(value), set()
+        )
         expected = value.output_stores
         if expected is None:
             if emitted:
@@ -1027,65 +1359,100 @@ class CuteDeviceFunctionState:
         emitted.add(store_node)
         return is_secondary, len(emitted) == len(expected)
 
-    def register_tcgen05_matmul_plan(self, plan: CuteTcgen05MatmulPlan) -> None:
-        if self.matmul_plan is not None:
-            if self.matmul_plan != plan:
+    def register_tcgen05_matmul_plan(
+        self, plan: CuteTcgen05MatmulPlan, *, graph: torch.fx.Graph
+    ) -> None:
+        """Record the kernel-wide plan of a tcgen05 product of the K loop
+        ``graph``: every product of the kernel shares one plan."""
+        tcgen05 = self.tcgen05
+        if tcgen05.matmul_plan is not None:
+            if tcgen05.matmul_plan != plan:
                 raise exc.BackendUnsupported(
                     "cute", "mixed tcgen05 matmul collective plans in one kernel"
                 )
+            if plan.uses_role_local_persistent_body and graph is not (
+                tcgen05.matmul_plan_graph
+            ):
+                # The warp roles walk the tiles once, the MMA warp issuing
+                # one K loop's products and the epilogue role storing them;
+                # a second loop's products would need a second walk.
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a role-local persistent tcgen05 kernel runs the products "
+                    "of one K loop; this kernel has them in two",
+                )
             return
-        self.matmul_plan = plan
+        tcgen05.matmul_plan = plan
+        tcgen05.matmul_plan_graph = graph
 
     def register_paired_fanout_store(
         self, store: FanoutStore, post_loop_stmts: Sequence[ast.AST]
     ) -> bool:
-        """Keep the first marked body alive until its complete second store."""
+        """Collect all N fanout stores in graph order and splice once complete.
+
+        Returns ``False`` for store 0 (whose marked body receives the fused
+        loop) and ``True`` for every subsequent store (whose standalone body
+        and post-loop teardown are folded into store 0).
+        """
         from .epilogue_fanout import combine_stores
 
-        first, second = store.plan.stores
+        tcgen05 = self.tcgen05
+        first = store.plan.stores[0]
         if store.site is first:
-            if first in self._tcgen05_pending_paired_stores:
+            if first in tcgen05.pending_paired_stores:
                 raise exc.BackendUnsupported("cute", "duplicate paired fanout store")
-            self._tcgen05_pending_paired_stores[first] = store
+            tcgen05.pending_paired_stores[first] = [store]
             return False
-        if store.site is not second or first not in self._tcgen05_pending_paired_stores:
+        pending = tcgen05.pending_paired_stores.get(first)
+        if pending is None:
             raise exc.BackendUnsupported("cute", "unordered paired fanout stores")
-        combine_stores(self._tcgen05_pending_paired_stores.pop(first), store)
-        self._per_tile_stmt_ids.remove(id(store.main))
-        self._epi_role_stmt_ids.remove(id(store.main))
-        self._post_loop_stmt_ids.difference_update(id(stmt) for stmt in post_loop_stmts)
+        expected_index = len(pending)
+        if (
+            expected_index >= len(store.plan.stores)
+            or store.site is not store.plan.stores[expected_index]
+        ):
+            raise exc.BackendUnsupported("cute", "unordered paired fanout stores")
+        pending.append(store)
+        tcgen05.per_tile_stmt_ids.remove(id(store.main))
+        tcgen05.epi_role_stmt_ids.remove(id(store.main))
+        tcgen05.post_loop_stmt_ids.difference_update(
+            id(stmt) for stmt in post_loop_stmts
+        )
+        if len(pending) == len(store.plan.stores):
+            combine_stores(*tcgen05.pending_paired_stores.pop(first))
+            tcgen05.fanout_shared_rings.pop(first, None)
         return True
 
     def register_tcgen05_sched_pipeline_plan(
         self, plan: _Tcgen05SchedPipelinePlan
     ) -> None:
-        self.sched_pipeline_plan = plan
+        self.tcgen05.sched_pipeline_plan = plan
 
     def register_tcgen05_aux_pipeline_plan(self, plan: _Tcgen05AuxPipelinePlan) -> None:
-        self.aux_pipeline_plan = plan
+        self.tcgen05.aux_pipeline_plan = plan
 
-    def register_tcgen05_per_tile_stmts(self, stmts: list[ast.AST]) -> None:
+    def register_tcgen05_per_tile_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Keep per-tile setup inside the persistent work-tile loop.
 
         The splitter hoists everything else to once-per-CTA setup, so
         statements that read per-tile coordinates or advance per-tile pipeline
         state must be marked here.
         """
-        self._per_tile_stmt_ids.update(id(stmt) for stmt in stmts)
+        self.tcgen05.per_tile_stmt_ids.update(id(stmt) for stmt in stmts)
 
     def is_tcgen05_per_tile(self, stmt: ast.stmt) -> bool:
-        return id(stmt) in self._per_tile_stmt_ids
+        return id(stmt) in self.tcgen05.per_tile_stmt_ids
 
     @property
     def has_tcgen05_per_tile_marks(self) -> bool:
-        return bool(self._per_tile_stmt_ids)
+        return bool(self.tcgen05.per_tile_stmt_ids)
 
     def register_tcgen05_post_loop_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Move one-shot drains and teardown after the persistent tile loop."""
-        self._post_loop_stmt_ids.update(id(stmt) for stmt in stmts)
+        self.tcgen05.post_loop_stmt_ids.update(id(stmt) for stmt in stmts)
 
     def is_tcgen05_post_loop(self, stmt: ast.stmt) -> bool:
-        return id(stmt) in self._post_loop_stmt_ids
+        return id(stmt) in self.tcgen05.post_loop_stmt_ids
 
     def move_tcgen05_post_loop_stmts_to_end(self, body: list[ast.AST]) -> list[ast.AST]:
         """Reorder ``body`` so post-loop-tagged statements run last.
@@ -1099,12 +1466,13 @@ class CuteDeviceFunctionState:
         tagged statements to the end (preserving relative order) keeps the
         single-store case a no-op while fixing the fan-out ordering.
         """
-        if not self._post_loop_stmt_ids:
+        post_loop_stmt_ids = self.tcgen05.post_loop_stmt_ids
+        if not post_loop_stmt_ids:
             return body
         remaining: list[ast.AST] = []
         post_loop: list[ast.AST] = []
         for stmt in body:
-            if id(stmt) in self._post_loop_stmt_ids:
+            if id(stmt) in post_loop_stmt_ids:
                 post_loop.append(stmt)
             else:
                 remaining.append(stmt)
@@ -1112,7 +1480,7 @@ class CuteDeviceFunctionState:
 
     @property
     def has_tcgen05_post_loop_marks(self) -> bool:
-        return bool(self._post_loop_stmt_ids)
+        return bool(self.tcgen05.post_loop_stmt_ids)
 
     def register_tcgen05_tma_load_role_stmts(self, stmts: list[ast.AST]) -> None:
         """Mark work owned by the TMA-load warp role.
@@ -1121,236 +1489,158 @@ class CuteDeviceFunctionState:
         invariant hoisting. Nested role statements are found by the role
         partitioner's one-level loop recursion.
         """
-        self._tma_load_role_stmt_ids.update(id(stmt) for stmt in stmts)
+        self.tcgen05.tma_load_role_stmt_ids.update(id(stmt) for stmt in stmts)
 
     @property
     def tcgen05_tma_load_role_stmt_ids(self) -> frozenset[int]:
-        return frozenset(self._tma_load_role_stmt_ids)
+        return frozenset(self.tcgen05.tma_load_role_stmt_ids)
 
     def register_tcgen05_mma_exec_role_stmts(self, stmts: list[ast.AST]) -> None:
         """Mark AB consumer / UMMA / acc producer work for the MMA-exec warp."""
-        self._mma_exec_role_stmt_ids.update(id(stmt) for stmt in stmts)
+        self.tcgen05.mma_exec_role_stmt_ids.update(id(stmt) for stmt in stmts)
 
     @property
     def tcgen05_mma_exec_role_stmt_ids(self) -> frozenset[int]:
-        return frozenset(self._mma_exec_role_stmt_ids)
+        return frozenset(self.tcgen05.mma_exec_role_stmt_ids)
 
-    def register_tcgen05_epi_role_stmts(self, stmts: list[ast.AST]) -> None:
+    def register_tcgen05_grouped_a_producer_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark gathered/transformed operand-A producer work for warps 8+."""
+        self.tcgen05.grouped_a_producer_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    def register_tcgen05_grouped_a_producer_role_tail_stmts(
+        self, stmts: Sequence[ast.stmt]
+    ) -> None:
+        """Register once-after-loop tail statements for grouped A-producer warps."""
+        self.tcgen05.grouped_a_producer_role_tail_stmts.extend(stmts)
+
+    def consume_tcgen05_grouped_a_producer_role_tail_stmts(
+        self,
+    ) -> tuple[ast.stmt, ...]:
+        """Take and clear once-after-loop tail statements for grouped A-producer warps."""
+        stmts = tuple(self.tcgen05.grouped_a_producer_role_tail_stmts)
+        self.tcgen05.grouped_a_producer_role_tail_stmts.clear()
+        return stmts
+
+    def register_tcgen05_grouped_a_coop_fwd_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark cooperative N-cluster A-forwarder work for warp 7."""
+        self.tcgen05.grouped_a_coop_fwd_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    @property
+    def tcgen05_grouped_a_coop_fwd_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.grouped_a_coop_fwd_role_stmt_ids)
+
+    @property
+    def tcgen05_grouped_a_producer_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.grouped_a_producer_role_stmt_ids)
+
+    def register_tcgen05_prologue_xform_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark unified operand-A / operand-B prologue transform-warp work."""
+        self.tcgen05.prologue_xform_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    @property
+    def tcgen05_prologue_xform_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.prologue_xform_role_stmt_ids)
+
+    def register_tcgen05_prologue_coop_fwd_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark cooperative N-cluster DSMEM A-forwarding warp work."""
+        self.tcgen05.prologue_coop_fwd_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    @property
+    def tcgen05_prologue_coop_fwd_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.prologue_coop_fwd_role_stmt_ids)
+
+    def register_tcgen05_epi_role_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Mark acc consumer and TMEM-to-GMEM store work for epilogue warps."""
-        self._epi_role_stmt_ids.update(id(stmt) for stmt in stmts)
+        self.tcgen05.epi_role_stmt_ids.update(id(stmt) for stmt in stmts)
 
     def register_tcgen05_epi_role_prelude_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Mark one-shot epilogue setup that must stay inside the epi role."""
-        self._epi_role_prelude_stmt_ids.update(id(stmt) for stmt in stmts)
+        self.tcgen05.epi_role_prelude_stmt_ids.update(id(stmt) for stmt in stmts)
 
     def register_tcgen05_epi_role_full_edge_stmts(
         self, *, full_tile_stmts: list[ast.AST], edge_tile_stmts: list[ast.AST]
     ) -> None:
         """Mark scheduler-split epilogue work for full vs fringe tiles."""
         self.register_tcgen05_epi_role_stmts([*full_tile_stmts, *edge_tile_stmts])
-        self._epi_role_full_tile_stmt_ids.update(id(stmt) for stmt in full_tile_stmts)
-        self._epi_role_edge_tile_stmt_ids.update(id(stmt) for stmt in edge_tile_stmts)
+        self.tcgen05.epi_role_full_tile_stmt_ids.update(
+            id(stmt) for stmt in full_tile_stmts
+        )
+        self.tcgen05.epi_role_edge_tile_stmt_ids.update(
+            id(stmt) for stmt in edge_tile_stmts
+        )
 
     def register_tcgen05_epi_role_tile_counter(
         self, name: str, *, increment_per_tile: bool = True
     ) -> None:
         """Publish the role-local epilogue tile counter used by TMA stores."""
-        if self.epi_role_tile_counter_var is None:
-            self.epi_role_tile_counter_var = name
-            self.epi_role_tile_counter_increment_per_tile = increment_per_tile
+        tcgen05 = self.tcgen05
+        if tcgen05.epi_role_tile_counter_var is None:
+            tcgen05.epi_role_tile_counter_var = name
+            tcgen05.epi_role_tile_counter_increment_per_tile = increment_per_tile
             return
-        assert self.epi_role_tile_counter_var == name
-        assert self.epi_role_tile_counter_increment_per_tile == increment_per_tile
+        assert tcgen05.epi_role_tile_counter_var == name
+        assert tcgen05.epi_role_tile_counter_increment_per_tile == increment_per_tile
 
     def is_tcgen05_epi_role(self, stmt: ast.stmt) -> bool:
-        return id(stmt) in self._epi_role_stmt_ids
+        return id(stmt) in self.tcgen05.epi_role_stmt_ids
 
     def is_tcgen05_epi_role_prelude(self, stmt: ast.stmt) -> bool:
-        return id(stmt) in self._epi_role_prelude_stmt_ids
+        return id(stmt) in self.tcgen05.epi_role_prelude_stmt_ids
+
+    def register_tcgen05_tma_role_prelude_stmts(self, stmts: Sequence[ast.AST]) -> None:
+        """Mark one-shot TMA-load role setup that must stay inside the role,
+        ahead of its persistent loop and its cluster join."""
+        self.tcgen05.tma_role_prelude_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    def is_tcgen05_tma_role_prelude(self, stmt: ast.stmt) -> bool:
+        return id(stmt) in self.tcgen05.tma_role_prelude_stmt_ids
 
     def is_tcgen05_epi_role_full_tile(self, stmt: ast.stmt) -> bool:
-        return id(stmt) in self._epi_role_full_tile_stmt_ids
+        return id(stmt) in self.tcgen05.epi_role_full_tile_stmt_ids
 
     def is_tcgen05_epi_role_edge_tile(self, stmt: ast.stmt) -> bool:
-        return id(stmt) in self._epi_role_edge_tile_stmt_ids
+        return id(stmt) in self.tcgen05.epi_role_edge_tile_stmt_ids
 
     @property
     def has_tcgen05_epi_role_full_edge_split(self) -> bool:
         return bool(
-            self._epi_role_full_tile_stmt_ids or self._epi_role_edge_tile_stmt_ids
+            self.tcgen05.epi_role_full_tile_stmt_ids
+            or self.tcgen05.epi_role_edge_tile_stmt_ids
         )
 
     @property
     def tcgen05_epi_role_stmt_ids(self) -> frozenset[int]:
-        return frozenset(self._epi_role_stmt_ids)
+        return frozenset(self.tcgen05.epi_role_stmt_ids)
 
-    def register_collective_handled_load(
-        self,
-        load_node: Node,
-        *,
-        dependency_nodes: Sequence[Node] = (),
-    ) -> None:
-        """Register collective operand-load state for later codegen decisions.
-
-        FX node object identities drive both regular load suppression and
-        statement-ownership marking for load/dependency scaffolding; this is
-        scoped to one codegen pass where the FX graph and AST lists retain the
-        same objects.  Node names are only unique within one graph: the root
-        graph's first load is ``load`` like the K loop's operand load.
-        """
-        self._collective_handled_loads.add(load_node)
-        self._collective_handled_load_or_dependency_node_ids.update(
-            id(node) for node in dependency_nodes
-        )
+    def register_collective_handled_load(self, load_node: Node) -> None:
+        """Register a collective operand load for later codegen decisions
+        (``CuteLaneState.collective_handled_loads``)."""
+        self.lanes.collective_handled_loads.add(load_node)
 
     def is_collective_handled_load(self, load_node: Node) -> bool:
-        return load_node in self._collective_handled_loads
+        return load_node in self.lanes.collective_handled_loads
 
     @property
     def collective_handled_loads(self) -> frozenset[Node]:
-        return frozenset(self._collective_handled_loads)
+        return frozenset(self.lanes.collective_handled_loads)
 
-    def is_collective_handled_load_or_dependency_node(self, node: Node) -> bool:
-        return id(node) in self._collective_handled_load_or_dependency_node_ids
-
-    def register_tcgen05_kloop_owned_stmts(
-        self, device_loop: DeviceLoopState, stmts: Sequence[ast.AST]
-    ) -> None:
-        """Record exact K-loop statements emitted by tcgen05 matmul lowering.
-
-        Future role-lifecycle cleanup must remove only statements registered by
-        object identity here. This deliberately does not infer ownership from
-        variable names or statement shapes.
-        """
-        if not stmts:
-            return
-        owned_ids = self._tcgen05_kloop_owned_stmt_ids_by_loop.setdefault(
-            id(device_loop), set()
-        )
-        owned_ids.update(id(stmt) for stmt in stmts)
-
-    def register_tcgen05_pure_lifecycle_pending_store(
-        self, device_loop: DeviceLoopState
-    ) -> None:
-        loop_id = id(device_loop)
-        if loop_id in self._tcgen05_pure_lifecycle_pending_store_loops:
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05 pure role-lifecycle supports only one pending "
-                "matmul/store pair per K loop",
-            )
-        self._tcgen05_pure_lifecycle_pending_store_loops[loop_id] = device_loop
-
-    def request_tcgen05_owned_kloop_cleanup(self, device_loop: DeviceLoopState) -> None:
-        loop_id = id(device_loop)
-        if loop_id not in self._tcgen05_pure_lifecycle_pending_store_loops:
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05 role-lifecycle K-loop cleanup was requested without a "
-                "matching pending pure-matmul store",
-            )
-        self._tcgen05_pure_lifecycle_pending_store_loops.pop(loop_id)
-        self._tcgen05_kloop_cleanup_requested_loop_ids.add(loop_id)
-
-    def is_tcgen05_kloop_owned_stmt(
-        self, device_loop: DeviceLoopState, stmt: ast.AST
-    ) -> bool:
-        return id(stmt) in self._tcgen05_kloop_owned_stmt_ids_by_loop.get(
-            id(device_loop), set()
-        )
-
-    def tcgen05_unowned_kloop_stmts(
-        self, device_loop: DeviceLoopState, stmts: Sequence[ast.AST]
-    ) -> list[ast.AST]:
-        owned_ids = self._tcgen05_kloop_owned_stmt_ids_by_loop.get(
-            id(device_loop), set()
-        )
-        return [stmt for stmt in stmts if id(stmt) not in owned_ids]
-
-    def replace_tcgen05_owned_kloop_stmts_with_pass(
-        self, device_loop: DeviceLoopState, stmts: Sequence[ast.AST]
-    ) -> None:
-        """Fail closed unless the requested cleanup slice is tcgen05-owned.
-
-        Real K-loop bodies may contain prelude/scaffold statements before the
-        tcgen05 matmul-owned region. Consumers must pass the exact contiguous
-        region they intend to remove so unrelated prelude/suffix statements are
-        preserved and never classified by name or statement shape.
-        """
-        if not stmts:
-            return
-        inner_stmts = device_loop.inner_statements
-        slice_start = next(
-            (
-                start
-                for start in range(len(inner_stmts) - len(stmts) + 1)
-                if all(
-                    inner_stmts[start + index] is stmt
-                    for index, stmt in enumerate(stmts)
-                )
-            ),
-            None,
-        )
-        if slice_start is None:
-            first_stmt = ast.unparse(stmts[0])
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05 role-lifecycle K-loop cleanup requires an exact "
-                f"contiguous statement slice; first requested statement: {first_stmt}",
-            )
-        unowned_stmts = self.tcgen05_unowned_kloop_stmts(device_loop, stmts)
-        if unowned_stmts:
-            first_unowned = ast.unparse(unowned_stmts[0])
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05 role-lifecycle K-loop cleanup requires exact ownership "
-                f"of every cleanup-region statement; first unowned statement: "
-                f"{first_unowned}",
-            )
-        inner_stmts[slice_start : slice_start + len(stmts)] = [ast.Pass()]
-
-    def finalize_tcgen05_owned_kloop_cleanup(
-        self, device_loop: DeviceLoopState
-    ) -> None:
-        loop_id = id(device_loop)
-        if loop_id not in self._tcgen05_kloop_cleanup_requested_loop_ids:
-            return
-
-        inner_stmts = device_loop.inner_statements
-        owned_ids = self._tcgen05_kloop_owned_stmt_ids_by_loop.get(loop_id, set())
-        owned_positions = [
-            index for index, stmt in enumerate(inner_stmts) if id(stmt) in owned_ids
-        ]
-        if not owned_positions:
-            raise exc.BackendUnsupported(
-                "cute",
-                "tcgen05 role-lifecycle K-loop cleanup found no exactly owned "
-                "statements to consume",
-            )
-        cleanup_stmts = inner_stmts[min(owned_positions) :]
-        self.replace_tcgen05_owned_kloop_stmts_with_pass(device_loop, cleanup_stmts)
-        self._tcgen05_kloop_cleanup_requested_loop_ids.remove(loop_id)
-
-    def consume_tcgen05_owned_kloop_cleanup(self, device_loop: DeviceLoopState) -> None:
-        self.request_tcgen05_owned_kloop_cleanup(device_loop)
-        self.finalize_tcgen05_owned_kloop_cleanup(device_loop)
-
-    def finalize_tcgen05_pure_lifecycle_stores(self) -> None:
-        if self._tcgen05_pending_paired_stores:
+    def finalize_tcgen05_paired_fanout_stores(self) -> None:
+        if self.tcgen05.pending_paired_stores:
             raise exc.BackendUnsupported("cute", "incomplete paired fanout stores")
-        if not self._tcgen05_pure_lifecycle_pending_store_loops:
-            return
-        raise exc.BackendUnsupported(
-            "cute",
-            "tcgen05 pure role-lifecycle requires exactly one store consuming "
-            "the matmul result before function codegen finishes",
-        )
 
     def request_root_lane_loop_suppression(self) -> None:
-        self.suppress_root_lane_loops = True
+        self.lanes.suppress_root_lane_loops = True
 
     def consume_root_lane_loop_suppression(self) -> bool:
         """Return and clear the one-shot root lane-loop suppression request."""
-        suppress = self.suppress_root_lane_loops
-        self.suppress_root_lane_loops = False
+        suppress = self.lanes.suppress_root_lane_loops
+        self.lanes.suppress_root_lane_loops = False
         return suppress

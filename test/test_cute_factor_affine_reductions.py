@@ -3,21 +3,31 @@
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
+from typing import Any
 from typing import cast
 
+import pytest
 import torch
 
 from helion._compiler.ast_extension import ExtendedAST
 from helion._compiler.ast_extension import convert
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from helion._compiler.cute._ast_pass_utils import names_read
+from helion._compiler.cute.factor_affine_reductions import _live_before_block
+from helion._compiler.cute.factor_affine_reductions import _live_before_suffixes
+from helion._compiler.cute.factor_affine_reductions import _names_read_suffixes
 from helion._compiler.cute.factor_affine_reductions import factor_affine_reductions
 from helion._compiler.cute.factor_affine_reductions import hoist_factored_reductions
 from helion._compiler.cute.factor_affine_reductions import (
     hoist_packed_factored_reductions,
 )
 from helion._compiler.cute.factor_affine_reductions import pack_fp32_constexpr_loops
+from helion._compiler.cute.passes.pipeline import DEVICE_BODY_PASSES
 from helion.language import _tracing_ops
 from helion.language import view_ops
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _add_node(
@@ -102,7 +112,7 @@ def _affine_sum_graph(
 def test_factors_affine_sum_when_fast_math_is_enabled() -> None:
     graph, original_reduction = _affine_sum_graph()
 
-    assert factor_affine_reductions(graph, fast_math=True) == 1
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 1
 
     output = next(node for node in graph.nodes if node.op == "output")
     factored = output.args[0]
@@ -123,7 +133,7 @@ def test_factors_affine_sum_when_fast_math_is_enabled() -> None:
 def test_does_not_factor_without_fast_math() -> None:
     graph, original_reduction = _affine_sum_graph()
 
-    assert factor_affine_reductions(graph, fast_math=False) == 0
+    assert len(factor_affine_reductions(graph, fast_math=False)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -131,7 +141,7 @@ def test_does_not_factor_without_fast_math() -> None:
 def test_requires_direct_prelowering_sum_input() -> None:
     graph, original_reduction = _affine_sum_graph(mask_value=0)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -139,7 +149,7 @@ def test_requires_direct_prelowering_sum_input() -> None:
 def test_requires_fp32_arithmetic() -> None:
     graph, original_reduction = _affine_sum_graph(dtype=torch.float16)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -149,7 +159,7 @@ def test_rejects_sum_dtype_override() -> None:
     original_reduction.kwargs = {"dtype": torch.float64}
     original_reduction.meta["val"] = torch.empty(4, dtype=torch.float64)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -166,7 +176,7 @@ def test_scalar_sum_does_not_crash_dimension_normalization() -> None:
     )
     graph.output(reduction)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
 
 def test_requires_direction_invariant_over_retained_dims() -> None:
@@ -181,7 +191,7 @@ def test_requires_direction_invariant_over_retained_dims() -> None:
     assert isinstance(direction_view, torch.fx.Node)
     direction_view.args = (direction_view.args[0], [slice(None), slice(None)])
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -347,9 +357,8 @@ def _assert_factored_ast_unchanged(source: str) -> None:
     assert ast.unparse(ast.Module(body=rewritten, type_ignores=[])) == before
 
 
-def test_rejected_fusion_does_not_mutate_second_lane_name() -> None:
-    _assert_factored_ast_unchanged(
-        """
+_UNCHANGED_FACTORED_SOURCES = {
+    "rejected_fusion_does_not_mutate_second_lane_name": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 for row_lane in range(16):
     first_acc = cutlass.Float32(0)
@@ -365,13 +374,8 @@ for row_lane in range(16):
     _helion_factored_base_sum = cutlass.Float32(
         cute.arch.warp_reduction_sum(second_acc)
     )
-"""
-    )
-
-
-def test_does_not_fuse_when_second_initializer_crosses_a_read() -> None:
-    _assert_factored_ast_unchanged(
-        """
+""",
+    "does_not_fuse_when_second_initializer_crosses_a_read": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 second_acc = cutlass.Float32(7)
 for row_lane in range(16):
@@ -389,13 +393,8 @@ for row_lane in range(16):
     _helion_factored_base_sum = cutlass.Float32(
         cute.arch.warp_reduction_sum(second_acc)
     )
-"""
-    )
-
-
-def test_does_not_fuse_cross_loop_scalar_dataflow() -> None:
-    _assert_factored_ast_unchanged(
-        """
+""",
+    "does_not_fuse_cross_loop_scalar_dataflow": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 for row_lane in range(16):
     first_acc = cutlass.Float32(0)
@@ -411,13 +410,8 @@ for row_lane in range(16):
     _helion_factored_base_sum = cutlass.Float32(
         cute.arch.warp_reduction_sum(second_acc)
     )
-"""
-    )
-
-
-def test_does_not_fuse_second_loop_across_first_reduction_dependency() -> None:
-    _assert_factored_ast_unchanged(
-        """
+""",
+    "does_not_fuse_second_loop_across_first_reduction_dependency": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 for row_lane in range(16):
     first_acc = cutlass.Float32(0)
@@ -433,13 +427,8 @@ for row_lane in range(16):
     _helion_factored_base_sum = cutlass.Float32(
         cute.arch.warp_reduction_sum(second_acc)
     )
-"""
-    )
-
-
-def test_does_not_fuse_second_loop_overwriting_first_reduction() -> None:
-    _assert_factored_ast_unchanged(
-        """
+""",
+    "does_not_fuse_second_loop_overwriting_first_reduction": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 for row_lane in range(16):
     first_acc = cutlass.Float32(0)
@@ -456,8 +445,43 @@ for row_lane in range(16):
     _helion_factored_base_sum = cutlass.Float32(
         cute.arch.warp_reduction_sum(second_acc)
     )
-"""
+""",
+    "does_not_fuse_aliased_register_fragment": """
+cache = cute.make_rmem_tensor(8, cutlass.Float32)
+alias = cache
+for row_lane in range(16):
+    first_acc = cutlass.Float32(0)
+    for lane in cutlass.range_constexpr(8):
+        value = source[lane]
+        cache[lane] = value
+        first_acc = first_acc + cutlass.Float32(value)
+    first = cutlass.Float32(cute.arch.warp_reduction_sum(first_acc))
+    second_acc = cutlass.Float32(0)
+    for lane in cutlass.range_constexpr(8):
+        value = alias[lane]
+        second_acc = second_acc + cutlass.Float32(value)
+    _helion_factored_base_sum = cutlass.Float32(
+        cute.arch.warp_reduction_sum(second_acc)
     )
+""",
+    "does_not_hoist_untracked_arch_load": """
+for row_lane in range(16):
+    dot_acc = cutlass.Float32(0)
+    for k_lane in cutlass.range_constexpr(8):
+        value = cute.arch.load(pointer + k_lane, cutlass.Float32)
+        dot_acc = dot_acc + cutlass.Float32(value)
+    _helion_factored_dot_sum = cutlass.Float32(
+        cute.arch.warp_reduction_sum(dot_acc)
+    )
+    output = scalar[row_lane] * _helion_factored_dot_sum
+""",
+}
+
+
+@pytest.mark.parametrize("case", list(_UNCHANGED_FACTORED_SOURCES))
+def test_factored_ast_unchanged(case: str) -> None:
+    source = _UNCHANGED_FACTORED_SOURCES[case]
+    _assert_factored_ast_unchanged(source)
 
 
 def test_does_not_fuse_cache_read_after_write_or_noninjective_stores() -> None:
@@ -481,29 +505,6 @@ for row_lane in range(16):
     )
 """
         )
-
-
-def test_does_not_fuse_aliased_register_fragment() -> None:
-    _assert_factored_ast_unchanged(
-        """
-cache = cute.make_rmem_tensor(8, cutlass.Float32)
-alias = cache
-for row_lane in range(16):
-    first_acc = cutlass.Float32(0)
-    for lane in cutlass.range_constexpr(8):
-        value = source[lane]
-        cache[lane] = value
-        first_acc = first_acc + cutlass.Float32(value)
-    first = cutlass.Float32(cute.arch.warp_reduction_sum(first_acc))
-    second_acc = cutlass.Float32(0)
-    for lane in cutlass.range_constexpr(8):
-        value = alias[lane]
-        second_acc = second_acc + cutlass.Float32(value)
-    _helion_factored_base_sum = cutlass.Float32(
-        cute.arch.warp_reduction_sum(second_acc)
-    )
-"""
-    )
 
 
 def test_does_not_hoist_unused_effect_or_forward_dependency() -> None:
@@ -549,28 +550,13 @@ consume(dot_acc)
         _assert_factored_ast_unchanged(source)
 
 
-def test_does_not_hoist_untracked_arch_load() -> None:
-    _assert_factored_ast_unchanged(
-        """
-for row_lane in range(16):
-    dot_acc = cutlass.Float32(0)
-    for k_lane in cutlass.range_constexpr(8):
-        value = cute.arch.load(pointer + k_lane, cutlass.Float32)
-        dot_acc = dot_acc + cutlass.Float32(value)
-    _helion_factored_dot_sum = cutlass.Float32(
-        cute.arch.warp_reduction_sum(dot_acc)
-    )
-    output = scalar[row_lane] * _helion_factored_dot_sum
-"""
-    )
-
-
 def _packed_code(
     source: str,
     *,
     fast_math: bool = True,
     target_device_capability: tuple[int, int] | None = (10, 0),
     float_scalar_names: set[str] | frozenset[str] = frozenset(),
+    rename_groups: dict[str, str] | None = None,
 ) -> str:
     body = ast.parse(source).body
     rewritten = pack_fp32_constexpr_loops(
@@ -578,6 +564,7 @@ def _packed_code(
         fast_math=fast_math,
         target_device_capability=target_device_capability,
         float_scalar_names=float_scalar_names,
+        rename_groups=rename_groups,
     )
     return ast.unparse(ast.Module(body=rewritten, type_ignores=[]))
 
@@ -928,6 +915,163 @@ def test_packs_even_fp32_reduction_on_blackwell() -> None:
     assert "acc = cutlass.Float32(_acc_lo_0) + cutlass.Float32(_acc_hi_0)" in code
 
 
+# A loop that overwrites a carried value binds another name of its variable
+# and reads none: by name nothing touches ``acc`` between its zero and the
+# lane loop, and the sum starts at what the loop left.
+_FP32_REDUCTION_BEHIND_A_LOOP = _FP32_REDUCTION.replace(
+    "acc = cutlass.Float32(0)\n",
+    "acc = cutlass.Float32(0)\n"
+    "for step in range(3):\n    acc_1 = cutlass.Float32(start[step])\n",
+)
+
+
+_FP32_APPEND = """
+cache = cute.make_rmem_tensor(8, cutlass.BFloat16)
+values = []
+for lane in cutlass.range_constexpr(8):
+    state = cutlass.Float32(cache[lane]) * cutlass.Float32(decay[lane])
+    product = cutlass.Float32(query[lane]) * scale
+    update = state + product
+    values.append(cutlass.BFloat16(update))
+consume(values)
+"""
+
+
+# The loop of ``_FP32_APPEND`` as a lane loop of the lane carry nest is: it
+# reloads a carried value from its lane tuple and binds the value's next
+# one, two names of one variable.
+_FP32_RELOAD = _FP32_APPEND.replace(
+    "    state = cutlass.Float32(cache[lane]) * cutlass.Float32(decay[lane])\n",
+    "    carried = (carried_lane0, carried_lane1, carried_lane2, carried_lane3,"
+    " carried_lane4, carried_lane5, carried_lane6, carried_lane7)[lane]\n"
+    "    state = cutlass.Float32(cache[lane]) * carried\n",
+)
+_FP32_STALE_READ = """
+values = []
+for lane in cutlass.range_constexpr(8):
+    carried = cutlass.Float32(inputs[lane])
+    update = carried * cutlass.Float32(2)
+    values.append(cutlass.BFloat16(update + carried))
+consume(values)
+"""
+_FP32_SHIFTED_STORE = """
+cache = cute.make_rmem_tensor(9, cutlass.Float32)
+values = []
+for lane in cutlass.range_constexpr(8):
+    state = cutlass.Float32(previous[lane]) * cutlass.Float32(decay[lane])
+    cache[lane + 1] = state
+    values.append(cutlass.BFloat16(state))
+consume(values)
+"""
+# (statements, the names the rename merges, whether the loop is paired).  The
+# names whose start the pass looks up (an accumulator's zero, a list's empty
+# literal) and the tensors it subscripts must not be names of a merged
+# variable, and what reads a loop's other names is asked of their variables.
+_MERGED_NAMES = {
+    "sum_into_a_merged_variable": (
+        _FP32_REDUCTION_BEHIND_A_LOOP,
+        {"acc": "acc", "acc_1": "acc"},
+        False,
+    ),
+    "sum_beside_a_merged_variable": (
+        _FP32_REDUCTION_BEHIND_A_LOOP,
+        {"value": "value", "v_0": "value"},
+        True,
+    ),
+    "sum_without_merged_names": (_FP32_REDUCTION_BEHIND_A_LOOP, {}, True),
+    "append_to_a_merged_list": (
+        _FP32_APPEND,
+        {"values": "values", "values_1": "values"},
+        False,
+    ),
+    "append_beside_a_merged_variable": (
+        _FP32_APPEND,
+        {"update": "update", "v_0": "update"},
+        True,
+    ),
+    # By name nothing reads ``update`` behind the loop.
+    "local_read_behind_the_loop_under_another_name": (
+        _FP32_APPEND + "observe(last)\n",
+        {"last": "last", "update": "last"},
+        False,
+    ),
+    # Each lane reads what the lane before bound.
+    "local_carried_from_lane_to_lane_under_another_name": (
+        _FP32_APPEND.replace("cutlass.Float32(decay[lane])", "prev"),
+        {"prev": "prev", "update": "prev"},
+        False,
+    ),
+    "the_same_without_merged_names": (
+        _FP32_APPEND.replace("cutlass.Float32(decay[lane])", "prev")
+        + "observe(last)\n",
+        {},
+        True,
+    ),
+    "two_names_local_to_one_lane": (
+        _FP32_RELOAD,
+        {"carried": "carried", "update": "carried"},
+        True,
+    ),
+    # Once renamed, the last statement reads ``update`` twice.
+    "earlier_name_read_behind_a_later_one": (
+        _FP32_STALE_READ,
+        {"carried": "carried", "update": "carried"},
+        False,
+    ),
+    "earlier_name_read_without_merged_names": (_FP32_STALE_READ, {}, True),
+    "lane_index_read_behind_the_loop_under_another_name": (
+        _FP32_APPEND + "observe(lane_0)\n",
+        {"lane_0": "lane_0", "lane": "lane_0"},
+        False,
+    ),
+    # Once renamed, each lane loads what the lane before stored.
+    "store_through_another_name_of_a_loaded_tensor": (
+        _FP32_SHIFTED_STORE,
+        {"previous": "previous", "cache": "previous"},
+        False,
+    ),
+    "store_beside_a_merged_variable": (
+        _FP32_SHIFTED_STORE,
+        {"state": "state", "v_0": "state"},
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _MERGED_NAMES)
+def test_an_fp32_loop_asks_of_variables_what_reads_its_names(name: str) -> None:
+    source, rename_groups, paired = _MERGED_NAMES[name]
+    code = _packed_code(
+        source,
+        float_scalar_names={"scale", "prev", *(f"carried_lane{i}" for i in range(8))},
+        rename_groups=rename_groups,
+    )
+
+    assert ("cutlass.range_constexpr(4)" in code) == paired
+    if not paired:
+        assert code == ast.unparse(ast.parse(source))
+
+
+def test_the_fp32_pair_step_hands_the_rename_groups_to_the_pass() -> None:
+    step = next(e for e in DEVICE_BODY_PASSES if e.name == "pack_fp32_constexpr_loops")
+
+    def run(rename_groups: dict[str, str]) -> str:
+        state = SimpleNamespace(
+            kernel_body=ast.parse(_FP32_REDUCTION_BEHIND_A_LOOP).body,
+            ctx=SimpleNamespace(
+                fast_math=True,
+                target_device_capability=(10, 0),
+                float_scalar_names=frozenset(),
+                rename_groups=rename_groups,
+            ),
+        )
+        step.run(cast("Any", state))
+        return ast.unparse(ast.Module(body=state.kernel_body, type_ignores=[]))
+
+    assert "cute.arch.fma_packed_f32x2" in run({})
+    assert "cute.arch.fma_packed_f32x2" not in run({"acc": "acc", "acc_1": "acc"})
+
+
 def test_packs_fused_fp32_reductions_and_lane_local_store() -> None:
     code = _packed_code(
         """
@@ -955,19 +1099,7 @@ second = cute.arch.warp_reduction_sum(second_acc)
 
 
 def test_packs_fp32_update_ending_in_append() -> None:
-    code = _packed_code(
-        """
-cache = cute.make_rmem_tensor(8, cutlass.BFloat16)
-values = []
-for lane in cutlass.range_constexpr(8):
-    state = cutlass.Float32(cache[lane]) * cutlass.Float32(decay[lane])
-    product = cutlass.Float32(query[lane]) * scale
-    update = state + product
-    values.append(cutlass.BFloat16(update))
-consume(values)
-""",
-        float_scalar_names={"scale"},
-    )
+    code = _packed_code(_FP32_APPEND, float_scalar_names={"scale"})
 
     assert "cutlass.range_constexpr(4)" in code
     assert "cute.arch.fma_packed_f32x2" in code
@@ -991,8 +1123,8 @@ def test_does_not_pack_odd_width_fp32_loop() -> None:
     assert _packed_code(source) == ast.unparse(ast.parse(source))
 
 
-def test_does_not_pack_loop_with_unknown_effect() -> None:
-    source = """
+_UNPACKED_LOOPS = {
+    "loop_with_unknown_effect": """
 cache = cute.make_rmem_tensor(8, cutlass.BFloat16)
 acc = cutlass.Float32(0)
 for lane in cutlass.range_constexpr(8):
@@ -1000,13 +1132,8 @@ for lane in cutlass.range_constexpr(8):
     observe(value)
     acc = acc + value
 result = cute.arch.warp_reduction_sum(acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_store_through_aliased_fragment() -> None:
-    source = """
+""",
+    "store_through_aliased_fragment": """
 cache = cute.make_rmem_tensor(8, cutlass.BFloat16)
 alias = cache
 acc = cutlass.Float32(0)
@@ -1015,13 +1142,8 @@ for lane in cutlass.range_constexpr(8):
     cache[lane] = value
     acc = acc + value
 result = cute.arch.warp_reduction_sum(acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_store_with_noninjective_lane_index() -> None:
-    source = """
+""",
+    "store_with_noninjective_lane_index": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 acc = cutlass.Float32(0)
 for lane in cutlass.range_constexpr(8):
@@ -1029,13 +1151,8 @@ for lane in cutlass.range_constexpr(8):
     cache[lane % 2] = value
     acc = acc + value
 result = cute.arch.warp_reduction_sum(acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_overlapping_affine_store_mappings() -> None:
-    source = """
+""",
+    "overlapping_affine_store_mappings": """
 cache = cute.make_rmem_tensor(9, cutlass.Float32)
 first_acc = cutlass.Float32(0)
 second_acc = cutlass.Float32(0)
@@ -1047,13 +1164,8 @@ for lane in cutlass.range_constexpr(8):
     first_acc = first_acc + first
     second_acc = second_acc + second
 consume(first_acc, second_acc, cache)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_assume_loop_local_index_component_is_invariant() -> None:
-    source = """
+""",
+    "does_not_assume_loop_local_index_component_is_invariant": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 acc = cutlass.Float32(0)
 for lane in cutlass.range_constexpr(8):
@@ -1062,13 +1174,8 @@ for lane in cutlass.range_constexpr(8):
     cache[lane + offset] = value
     acc = acc + value
 result = cute.arch.warp_reduction_sum(acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_cross_lane_fragment_dependency() -> None:
-    source = """
+""",
+    "cross_lane_fragment_dependency": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 acc = cutlass.Float32(0)
 for lane in cutlass.range_constexpr(8):
@@ -1076,26 +1183,16 @@ for lane in cutlass.range_constexpr(8):
     value = cache[lane - 1]
     acc = acc + value
 result = cute.arch.warp_reduction_sum(acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_loop_local_value_used_after_loop() -> None:
-    source = """
+""",
+    "loop_local_value_used_after_loop": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 acc = cutlass.Float32(0)
 for lane in cutlass.range_constexpr(8):
     value = cache[lane]
     acc = acc + value
 result = value + cute.arch.warp_reduction_sum(acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_conditionally_overwritten_loop_local() -> None:
-    source = """
+""",
+    "conditionally_overwritten_loop_local": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 acc = cutlass.Float32(0)
 for lane in cutlass.range_constexpr(8):
@@ -1104,13 +1201,8 @@ for lane in cutlass.range_constexpr(8):
 if condition:
     value = cutlass.Float32(0)
 consume(value, acc)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_loop_local_escaping_enclosing_branch() -> None:
-    source = """
+""",
+    "loop_local_escaping_enclosing_branch": """
 cache = cute.make_rmem_tensor(8, cutlass.Float32)
 if condition:
     acc = cutlass.Float32(0)
@@ -1120,13 +1212,8 @@ if condition:
 else:
     value = cutlass.Float32(0)
 consume(value)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_loop_local_used_on_enclosing_loop_backedge() -> None:
-    source = """
+""",
+    "loop_local_used_on_enclosing_loop_backedge": """
 value = cutlass.Float32(7)
 for outer in range(4):
     consume(value)
@@ -1135,13 +1222,8 @@ for outer in range(4):
     for lane in cutlass.range_constexpr(8):
         value = cache[lane]
         acc = acc + value
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
-def test_does_not_pack_mixed_fp32_float64_expression() -> None:
-    source = """
+""",
+    "mixed_fp32_float64_expression": """
 left = cute.make_rmem_tensor(8, cutlass.Float32)
 right = cute.make_rmem_tensor(8, cutlass.Float64)
 acc = cutlass.Float32(0)
@@ -1149,8 +1231,21 @@ for lane in cutlass.range_constexpr(8):
     product = left[lane] * right[lane]
     acc = acc + product
 consume(acc)
-"""
+""",
+    "append_with_nested_effect": """
+cache = cute.make_rmem_tensor(8, cutlass.Float32)
+values = []
+for lane in cutlass.range_constexpr(8):
+    value = cache[lane] * scale
+    values.append(convert_and_record(value))
+consume(values)
+""",
+}
 
+
+@pytest.mark.parametrize("case", list(_UNPACKED_LOOPS))
+def test_does_not_pack(case: str) -> None:
+    source = _UNPACKED_LOOPS[case]
     assert _packed_code(source) == ast.unparse(ast.parse(source))
 
 
@@ -1189,19 +1284,6 @@ consume(values)
     )
 
 
-def test_does_not_pack_append_with_nested_effect() -> None:
-    source = """
-cache = cute.make_rmem_tensor(8, cutlass.Float32)
-values = []
-for lane in cutlass.range_constexpr(8):
-    value = cache[lane] * scale
-    values.append(convert_and_record(value))
-consume(values)
-"""
-
-    assert _packed_code(source) == ast.unparse(ast.parse(source))
-
-
 def test_packed_fp32_loop_is_idempotent() -> None:
     body = ast.parse(_FP32_REDUCTION).body
     once = pack_fp32_constexpr_loops(
@@ -1218,3 +1300,30 @@ def test_packed_fp32_loop_is_idempotent() -> None:
     )
 
     assert ast.unparse(ast.Module(body=twice, type_ignores=[])) == once_code
+
+
+def test_block_suffix_liveness_matches_per_suffix_walks() -> None:
+    body = ast.parse(
+        """
+a = f(x)
+if a > 0:
+    b = g(a)
+else:
+    b = h(y)
+    c = b
+for i in cutlass.range_constexpr(4):
+    acc = acc + b * i
+    d = acc
+while d < lim:
+    d = d + c
+e = d + c + z
+"""
+    ).body
+    live_out = {"e", "q"}
+    suffixes = range(len(body) + 1)
+    assert _live_before_suffixes(body, live_out) == [
+        _live_before_block(body[index:], live_out=live_out) for index in suffixes
+    ]
+    assert _names_read_suffixes(body) == [
+        names_read(ast.Module(body=body[index:], type_ignores=[])) for index in suffixes
+    ]

@@ -57,7 +57,6 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import inspect
 import math
 import operator
 import re
@@ -69,9 +68,7 @@ from typing import cast
 from unittest.mock import patch
 
 import torch
-from torch._inductor.virtualized import V
 from torch.fx import Node
-from torch.fx import map_arg
 from torch.fx.experimental import proxy_tensor
 from torch.fx.traceback import preserve_node_meta
 
@@ -83,10 +80,12 @@ from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..source_location import SourceLocation
+from ._ast_pass_utils import rename_names
 from .attention_plan import FlexAuxBuffer
 from .attention_plan import FlexRegion
 from .flex_coop_layout import COOP_WIDTHS
 from .flex_coop_layout import coop_pitch
+from .math_templates import float_literal
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -119,7 +118,7 @@ class FlexHookCode(NamedTuple):
     prefetch_depth: int = 0
     # The warp-cooperative table stream (``render_flex_hook(coalesce=...,
     # coop_slots=S)``): ``chunk_issue`` copies chunk ``flash_flex_pc`` of
-    # KV tile ``flash_flex_pkv`` into staging slot ``flash_flex_ps`` (Python
+    # KV tile ``flash_flex_ikv`` into staging slot ``flash_flex_ps`` (Python
     # ints the emitter binds) with ``cp.async`` and commits the group;
     # ``chunk_consume`` waits for chunk ``flash_ci``'s group (``S - 1``
     # newer groups may stay in flight), reads the lane's staged rows of
@@ -128,10 +127,21 @@ class FlexHookCode(NamedTuple):
     # the top of every PASS1 iteration ahead of the t2r copy and the issue
     # block right after it for chunk ``ci + S`` (the walk's next tile once
     # past the chunk count), issues chunks ``0 .. S - 1`` of the first tile
-    # before the KV loop and of the next tile at an absent step.
+    # before the KV loop and of the next tile at an absent step, and
+    # re-issues them with the masked hook's block for a partial tile that
+    # follows a full one (whose PASS1 issued fewer runs or none).
     chunk_issue: str = ""
     chunk_consume: str = ""
     coop_slots: int = 0
+    # ``render_flex_hook(fast_full=True)`` on a mask-only hook in the bitmask
+    # form without chunk loads: ``chunk_words`` are the chunk-class lines
+    # that build the mask region's keep word (lane-uniform index math, no
+    # score reads) and ``mask_word`` its name, so the emitter can run them
+    # ahead of the tile over every chunk index and vote once per tile
+    # whether the warp's rows keep the whole tile (the dense PASS1 then
+    # serves it: same scores, no selects, no store-back).  Empty otherwise.
+    chunk_words: str = ""
+    mask_word: str = ""
 
 
 # Item-invariant values held in registers across the KV loop.
@@ -148,7 +158,7 @@ _ELEMENT = 4
 _PCHUNK = 5
 _PGROUP = 6
 # The cooperative stream's issue block (chunk ``flash_flex_pc`` of tile
-# ``flash_flex_pkv`` into slot ``flash_flex_ps``) and its consume block (the
+# ``flash_flex_ikv`` into slot ``flash_flex_ps``) and its consume block (the
 # staged rows of chunk ``flash_ci``).
 _PISSUE = 7
 _PCONSUME = 8
@@ -162,6 +172,12 @@ _PREFETCH_INIT = "flash_flex_pf_init"
 # The KV tile the prefetch block loads from (the current tile for the
 # in-tile chunks, the walk's next tile for the cross-tile fill).
 _PREFETCH_TILE = "flash_flex_pkv"
+# The KV tile the cooperative issue block copies from.  A name apart from
+# the prefetch's: the emitter binds the prefetch's tile once ahead of
+# PASS1's chunk loop, while the stream rebinds its own per chunk (the walk's
+# next tile for its last ``coop_slots`` issues), ahead of prefetches that
+# may still load the current tile.
+_ISSUE_TILE = "flash_flex_ikv"
 
 # Dependence tokens.
 _T_B = "b"
@@ -255,16 +271,8 @@ _BOOL_NOT_TARGETS = frozenset(
     {torch.ops.aten.bitwise_not.default, torch.ops.aten.logical_not.default}
 )
 _ABS_TARGET = torch.ops.aten.abs.default
-# ``a cmp b`` as ``b cmp' a`` and as ``not (a cmp b)``.
+# ``a cmp b`` as ``b cmp' a``.
 _FLIP_COMPARE = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
-_NEGATE_COMPARE = {
-    "lt": "ge",
-    "le": "gt",
-    "gt": "le",
-    "ge": "lt",
-    "eq": "ne",
-    "ne": "eq",
-}
 # Mask forms of ``render_flex_hook``: the per-chunk keep word applied through
 # the R2P select chain, or the per-element predicate.
 
@@ -287,8 +295,6 @@ _INT_DTYPES = frozenset(
     {torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64}
 )
 
-# Natural 16-byte vector width per element size.
-_VECTOR_WIDTH = {1: 16, 2: 8, 4: 4}
 _VECTOR_BYTES = 16
 # Lanes of one window vector (``load_window``): a lane-affine gather
 # ``table[.., a*kv_idx + rest]`` with ``a = +-1`` reads ``chunk_cols``
@@ -310,11 +316,7 @@ def _py_literal(value: object) -> str:
     if isinstance(value, bool):
         return repr(value)
     if isinstance(value, float):
-        if math.isinf(value):
-            return "float('inf')" if value > 0 else "float('-inf')"
-        if math.isnan(value):
-            return "float('nan')"
-        return repr(value)
+        return float_literal(value)
     if isinstance(value, int):
         return repr(value)
     raise _unsupported(f"unsupported literal {value!r}")
@@ -573,19 +575,6 @@ def _floordiv_operands(node: Node) -> tuple[Node, object] | None:
     return x, node.args[1]
 
 
-def _lowering_inputs(node: Node) -> list[Node]:
-    """The node's lowering inputs in ``InductorLowering.input_asts`` order."""
-    inputs: list[Node] = []
-
-    def visit(value: Node) -> Node:
-        if value not in inputs:
-            inputs.append(value)
-        return value
-
-    map_arg((node.args, {**node.kwargs, "_extra_deps": None}), visit)
-    return inputs
-
-
 class _Analyzer:
     """Dependence / affine analysis of one region."""
 
@@ -648,8 +637,11 @@ class _Analyzer:
         return _NodeInfo("hs", frozenset(), None, scalar_index=slot - 5 - self.num_aux)
 
     def _input_deps(self, node: Node, nodes: dict[Node, _NodeInfo]) -> frozenset[str]:
+        # This module is also imported during ConfigSpec bootstrap.
+        from ..inductor_lowering import lowering_input_nodes
+
         deps: set[str] = set()
-        for value in _lowering_inputs(node):
+        for value in lowering_input_nodes(node):
             info = nodes.get(value)
             if info is None:
                 raise _unsupported(
@@ -1085,9 +1077,14 @@ class _HookEmitter:
         chunk_cols: int,
         row_coord_expr: str,
         device_function: DeviceFunction,
+        stage_expr: str | None = None,
     ) -> None:
         self.plan = plan
         self.stage = stage
+        # The stage as a device expression where the hook addresses the
+        # stage's warpgroup (the cooperative staging ring): the digit, or
+        # the shared softmax region's warp-uniform ``flash_stage``.
+        self.stage_expr = str(stage) if stage_expr is None else stage_expr
         self.score_tensor = score_tensor
         self.coord_tensor = coord_tensor
         self.m_tile_expr = m_tile_expr
@@ -1097,6 +1094,9 @@ class _HookEmitter:
         self.row_coord_expr = row_coord_expr
         self.device_function = device_function
         self.codegen = device_function.codegen
+        # The mask region's final keep word (``render_region(keep_word=True)``
+        # through the peephole), for the all-kept fast path.
+        self.final_mask_word: str | None = None
         self.env = CompileEnvironment.current()
         self.blocks: dict[int, list[str]] = {
             _ITEM: [],
@@ -1235,9 +1235,14 @@ class _HookEmitter:
             # stage's warpgroup holds warps ``4 stage .. 4 stage + 3`` of the
             # eight softmax warps.
             assert self.coop_warp_bytes
+            warp_base = (
+                f"cutlass.Int32({self.stage * 4})"
+                if self.stage_expr == str(self.stage)
+                else f"cutlass.Int32({self.stage_expr}) * cutlass.Int32(4)"
+            )
             self.emit(
                 _ITEM,
-                f"{var} = _flash_flex_coop_smem + (cutlass.Int32({self.stage * 4}) + "
+                f"{var} = _flash_flex_coop_smem + ({warp_base} + "
                 f"cutlass.Int32({self.row_coord_expr}) // cutlass.Int32(32)) * "
                 f"cutlass.Int32({self.coop_slots * self.coop_warp_bytes})",
             )
@@ -1245,7 +1250,7 @@ class _HookEmitter:
             # The issued tile's first column (the emitter binds the tile).
             self.emit(
                 _PISSUE,
-                f"{var} = cutlass.Int32({_PREFETCH_TILE}) * cutlass.Int32(128)",
+                f"{var} = cutlass.Int32({_ISSUE_TILE}) * cutlass.Int32(128)",
             )
         elif name == "icbase":
             # The issued chunk's first column.
@@ -1933,8 +1938,9 @@ class _HookEmitter:
     def _pointwise(
         self, info: _RegionInfo, node: Node, meta: _NodeInfo, name: str
     ) -> None:
-        from ..aten_lowering import LoweringContext
         from ..inductor_lowering import PointwiseLowering
+        from ..inductor_lowering import lowering_input_nodes
+        from .scalar_lowering import lower_pointwise_scalar
 
         lowering = node.meta.get("lowering")
         if not isinstance(lowering, PointwiseLowering):
@@ -1950,19 +1956,12 @@ class _HookEmitter:
                 f"{node.name} ({node.target}) has no pointwise lowering "
                 f"({type(lowering).__name__})"
             )
-        inputs = _lowering_inputs(node)
-        if len(inputs) != len(lowering.input_names):
-            raise _unsupported(
-                f"{node.name}: {len(inputs)} inputs for lowering names "
-                f"{lowering.input_names}"
-            )
+        inputs = lowering_input_nodes(node)
         input_asts = [expr_from_string(self.value(info, value)) for value in inputs]
-        ctx = LoweringContext.__new__(LoweringContext)
-        ctx.cg = self.codegen
-        ctx.env = {}
         statements: list[ast.AST] = []
-        with self.codegen.set_statements(statements), V.set_current_node(node):
-            result = lowering.codegen_from_input_asts(ctx, node, input_asts)
+        result = lower_pointwise_scalar(
+            self.codegen, node, lowering, input_asts, env={}, statements=statements
+        )
         if not isinstance(result, ast.AST):
             raise _unsupported(f"{node.name}: invalid pointwise result {result!r}")
         statements, result = _rename_temporaries(statements, result, name)
@@ -1993,6 +1992,12 @@ class _HookEmitter:
             if staged
             else f"_flash_aux{meta.aux_index}.iterator"
         )
+        # The vector forms' base alignment (bytes, a trace-time int): the
+        # launcher passes each tensor with the alignment it proves from the
+        # argument (at most 16) and keys the compiled kernel on it, so a
+        # table starting inside its storage is read in narrower pieces.  The
+        # staged shared-memory copy is aligned.
+        align = "" if staged else f", align={pointer_base}.alignment"
         t = self.dtype_str(buffer.dtype)
         zero = f"{t}(False)" if buffer.dtype is torch.bool else f"{t}(0)"
         indices = cast("Sequence[object]", node.args[1])
@@ -2109,6 +2114,7 @@ class _HookEmitter:
             self._window_load(
                 name,
                 pointer,
+                align,
                 affine,
                 sign=meta.window_sign,
                 lanes=window,
@@ -2140,6 +2146,7 @@ class _HookEmitter:
                 name,
                 buffer=buffer,
                 pointer_base=pointer_base,
+                align=align,
                 offsets=offsets,
                 affine=affine,
                 lane_dim=lane_dim,
@@ -2183,12 +2190,13 @@ class _HookEmitter:
             scaled = lo if stride == 1 else f"({lo}) * cutlass.Int32({stride})"
             if vectors == 1:
                 load = (
-                    f"_cute_flex_load_vec({pointer} + {scaled}, {per_vector}, {vec_t})"
+                    f"_cute_flex_load_vec({pointer} + {scaled}, {per_vector}, "
+                    f"{vec_t}{align})"
                 )
             else:
                 load = (
                     f"_cute_flex_load_run({pointer} + {scaled}, {vectors}, "
-                    f"{per_vector}, {vec_t})"
+                    f"{per_vector}, {vec_t}{align})"
                 )
             if prefetch:
                 self.prefetch_slots(f"{run}_pf")
@@ -2226,6 +2234,7 @@ class _HookEmitter:
         *,
         buffer: FlexAuxBuffer,
         pointer_base: str,
+        align: str,
         offsets: Sequence[str],
         affine: _Affine,
         lane_dim: int,
@@ -2298,7 +2307,8 @@ class _HookEmitter:
             _PISSUE,
             f"_cute_flex_coop_issue({pointer_base} + {cb}, {scaled}, {slot}, "
             f"{meta.coop_step}, {request}, {units}, {per_vector}, {vec_t}, "
-            f"{stage} + {_PREFETCH_SLOT} * {slot_elems}, {lane}, {pitch_elems}{limit})",
+            f"{stage} + {_PREFETCH_SLOT} * {slot_elems}, {lane}, {pitch_elems}{limit}"
+            f"{align})",
         )
         run = f"{name}_run"
         vectors = self.chunk_cols * stride * itemsize // _VECTOR_BYTES
@@ -2313,6 +2323,7 @@ class _HookEmitter:
         self,
         name: str,
         pointer: str,
+        align: str,
         affine: _Affine,
         *,
         sign: int,
@@ -2360,7 +2371,7 @@ class _HookEmitter:
         last = f"cutlass.min({base} + cutlass.Int32({self.chunk_cols}), cutlass.Int32({size - lanes}))"
         window_load = (
             f"_cute_flex_load_window({pointer} + {base}, "
-            f"{pointer} + {last}, {count}, {lanes}, {vec_t})"
+            f"{pointer} + {last}, {count}, {lanes}, {vec_t}{align})"
         )
         # Prefetched: the window and its misalignment bits are computed for
         # the next chunk into the parity slots; the chunk block reads them.
@@ -2406,6 +2417,7 @@ class _HookEmitter:
         if keep_word:
             word = self.mask_word(info, info.output)
             if word is not None and word.expr is not None:
+                self.final_mask_word = word.expr
                 return self.lane_bit(word.expr)
             return self.value(info, info.output)
         for node in info.region.graph.nodes:
@@ -2429,18 +2441,6 @@ def _join_lines(lines: list[str]) -> str:
     return "".join(f"{line}\n" for line in lines)
 
 
-class _RenameNames(ast.NodeTransformer):
-    def __init__(self, mapping: dict[str, str]) -> None:
-        super().__init__()
-        self.mapping = mapping
-
-    def visit_Name(self, node: ast.Name) -> ast.AST:
-        renamed = self.mapping.get(node.id)
-        if renamed is None:
-            return node
-        return ast.copy_location(ast.Name(id=renamed, ctx=node.ctx), node)
-
-
 def _rename_temporaries(
     statements: list[ast.AST], result: ast.AST, prefix: str
 ) -> tuple[list[ast.AST], ast.AST]:
@@ -2458,9 +2458,8 @@ def _rename_temporaries(
                     mapping[target.id] = f"{prefix}_t{len(mapping)}"
     if not mapping:
         return statements, result
-    transformer = _RenameNames(mapping)
-    return [transformer.visit(statement) for statement in statements], (
-        transformer.visit(result)
+    return [rename_names(statement, mapping) for statement in statements], (
+        rename_names(result, mapping)
     )
 
 
@@ -2488,8 +2487,19 @@ def render_flex_hook(
     prefetch_regs: int = 0,
     coalesce: int = 0,
     coop_slots: int = 1,
+    aux_smem_staged: frozenset[int] | None = None,
+    stage_expr: str | None = None,
+    fast_full: bool = False,
 ) -> FlexHookCode:
     """Render the flex hook of ``stage`` for one PASS1 chunk.
+
+    ``fast_full`` (a mask-only hook in the bitmask form whose predicate
+    folds into a keep word built without chunk loads): the hook also returns
+    the keep word's chunk-class lines and name (``FlexHookCode.chunk_words``
+    / ``mask_word``), with which the emitter votes once per tile whether the
+    warp's rows keep the whole tile (a tile torch marked partial only for
+    the rows past a ragged query length, the kept side of a window edge)
+    and serves it with the dense PASS1.
 
     ``mask_form`` selects how the mask region's predicate reaches the
     ``-inf`` select: ``"bitmask"`` folds it into a per-chunk keep word where
@@ -2500,6 +2510,9 @@ def render_flex_hook(
     shared-memory copy (``flex_aux_smem_layout``: the data-dependent-gather
     candidates in plan order while the padded total fits); their loads read
     the ``_flash_aux{i}_smem`` pointers the emitter binds and fills.
+    ``aux_smem_staged`` names that set directly (an emitter rendering several
+    hooks from sub-plans of one fill passes the fill's set, so no hook reads
+    a pointer the fill did not bind).
 
     ``prefetch_regs`` (32-bit registers per thread) selects the per-chunk
     table loads (vector / run groups, windows) issued ahead and how many
@@ -2531,7 +2544,10 @@ def render_flex_hook(
     element) is decided over all of the plan's regions regardless of the
     flags, so the two hooks of a stage (masked and unmasked) emit identical
     prelude / prologue lines for shared values and the emitter can
-    deduplicate them by exact text.
+    deduplicate them by exact text.  So are the group width, the staging
+    layout and the prefetch plan: the two hooks' register rings and staging
+    slots of a shared load have one shape, and the emitter's fills serve
+    both.
     """
     if device_function is None:
         device_function = DeviceFunction.current()
@@ -2544,9 +2560,9 @@ def render_flex_hook(
     for _tag, region in regions:
         _ensure_lowerings(region.graph)
     analyzer = _Analyzer(plan, chunk_cols, coord_bounds)
-    infos = [analyzer.analyze(region, tag) for tag, region in regions]
-    _demote_item_values(infos, ITEM_LIVE_CAP)
-    infos = [info for info in infos if info.tag in emit_tags]
+    plan_infos = [analyzer.analyze(region, tag) for tag, region in regions]
+    _demote_item_values(plan_infos, ITEM_LIVE_CAP)
+    infos = [info for info in plan_infos if info.tag in emit_tags]
     if row_coord_expr is None:
         base = re.sub(rf"\b{re.escape(chunk_expr)}\b", "0", coord_tensor)
         row_coord_expr = f"{base}[0][0]"
@@ -2561,20 +2577,34 @@ def render_flex_hook(
         chunk_cols=chunk_cols,
         row_coord_expr=row_coord_expr,
         device_function=device_function,
+        stage_expr=stage_expr,
     )
-    emitter.staged = frozenset(
-        entry.aux_index for entry in flex_aux_smem_layout(plan, aux_smem_budget)
+    emitter.staged = (
+        aux_smem_staged
+        if aux_smem_staged is not None
+        else frozenset(
+            entry.aux_index for entry in flex_aux_smem_layout(plan, aux_smem_budget)
+        )
     )
-    # The natural lane counts are powers of two dividing the chunk: the
-    # largest covers every run in whole vectors.
-    emitter.vector_width = _group_width(infos)
+    # The group width, the staging layout and the prefetch plan are decided
+    # over all of the plan's regions regardless of the flags, like
+    # placement: the two hooks of a stage share their register rings by
+    # name and the warp's staging ring (the emitter's fills run both hooks'
+    # prefetch / issue blocks into them, and a step's hook reads what the
+    # previous step's hook issued), so a ring has one shape in both: its
+    # slots (the lead), entries per slot (the groups) and staging stride.
+    # Planned from its own regions, the unmasked hook of a plan with a mask
+    # region took a deeper lead, narrower groups and a smaller staging
+    # stride than the masked hook.  The natural lane counts are powers of
+    # two dividing the chunk: the largest covers every run in whole vectors.
+    emitter.vector_width = _group_width(plan_infos)
     emitter.coop_layout, emitter.coop_warp_bytes = _coop_layout(
-        _coop_runs(plan, infos), coalesce, chunk_cols
+        _coop_runs(plan, plan_infos), coalesce, chunk_cols
     )
     emitter.coop_slots = coop_slots
     emitter.prefetched, emitter.prefetch_depth = _prefetch_plan(
         plan,
-        infos,
+        plan_infos,
         chunk_cols,
         emitter.vector_width,
         prefetch_regs,
@@ -2614,6 +2644,24 @@ def render_flex_hook(
     element_lines = list(emitter.blocks[_ELEMENT])
     if store is not None:
         element_lines.append(store)
+    chunk_words = ""
+    mask_word = ""
+    if (
+        fast_full
+        and keep is not None
+        and score_out is None
+        and emitter.final_mask_word is not None
+        and not any(
+            meta.role == "load"
+            for info in infos
+            if info.tag == "m"
+            for meta in info.nodes.values()
+        )
+    ):
+        # The keep word's chunk-class lines (index math only), for the
+        # emitter's per-tile all-kept vote ahead of the loads.
+        chunk_words = _join_lines(list(emitter.blocks[_CHUNK]))
+        mask_word = emitter.final_mask_word
     if element_lines or emitter.blocks[_GROUP]:
         if emitter.vector_width:
             width = emitter.vector_width
@@ -2672,6 +2720,8 @@ def render_flex_hook(
         _join_lines(_indent_lines(issue_lines, indent)),
         _join_lines(_indent_lines(consume_lines, indent)),
         coop_slots if issue_lines else 0,
+        chunk_words,
+        mask_word,
     )
 
 
@@ -3255,14 +3305,16 @@ def build_flex_region(
         aux_tensors.append(tensor)
     scalars: list[object] = []
     scalar_names: list[str] = []
-    for name, kind in host_scalar_specs:
-        scalar_names.append(name)
-        if kind is float:
-            scalars.append(env.shape_env.create_unbacked_symfloat())
-        elif kind is int:
-            scalars.append(env.shape_env.create_unbacked_symint())
-        else:
-            raise _unsupported(f"host scalar {name}: unsupported kind {kind!r}")
+    # These symbols represent caller inputs, not data-dependent results of fn.
+    with env.shape_env.ignore_fresh_unbacked_symbols():
+        for name, kind in host_scalar_specs:
+            scalar_names.append(name)
+            if kind is float:
+                scalars.append(env.shape_env.create_unbacked_symfloat())
+            elif kind is int:
+                scalars.append(env.shape_env.create_unbacked_symint())
+            else:
+                raise _unsupported(f"host scalar {name}: unsupported kind {kind!r}")
     score = torch.empty(128, 128, dtype=torch.float32)
     b = torch.empty(1, 1, dtype=torch.int32)
     h = torch.empty(1, 1, dtype=torch.int32)
@@ -3304,8 +3356,3 @@ def build_flex_region(
         for buffer, index_class in zip(buffers, classes, strict=True)
     )
     return region, classified, tuple(scalar_names)
-
-
-def region_signature(fn: Callable[..., object]) -> list[str]:
-    """Parameter names of a region function (for harness plumbing)."""
-    return list(inspect.signature(fn).parameters)

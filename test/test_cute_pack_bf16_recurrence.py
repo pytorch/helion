@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import ast
 import textwrap
+from types import SimpleNamespace
+from typing import Any
+from typing import cast
 
 import pytest
 
 from helion._compiler.ast_extension import ExtendedAST
 from helion._compiler.ast_extension import convert
 from helion._compiler.cute.pack_bf16_recurrence import pack_bf16_recurrences
+from helion._compiler.cute.passes.pipeline import DEVICE_BODY_PASSES
+
+pytestmark = pytest.mark.cpu_only
 
 SOURCE = """
 key_fragment = cute.make_rmem_tensor(8, cutlass.Float32)
@@ -243,14 +249,9 @@ for expanded_lane in cutlass.range_constexpr(8):
     return source.replace(separate, producers, 1)
 
 
-def _transform(
-    source: str = SOURCE,
-    *,
-    enabled: bool = True,
-    fast_math: bool = True,
-    capability: tuple[int, int] | None = (10, 0),
-    thread_block_dims: tuple[int, int, int] | None = None,
-) -> tuple[str, bool]:
+def _tagged_body(source: str) -> list[ast.stmt]:
+    """``source``'s statements with the row loop tagged as the async state
+    ring tags it."""
     body = ast.parse(source).body
     row = next(
         node
@@ -263,6 +264,19 @@ def _transform(
     row.__dict__["_helion_async_state_vector"] = "state_values"
     row.__dict__["_helion_async_state_vector_width"] = 8
     row.__dict__["_helion_async_state_valid_predicate"] = None
+    return body
+
+
+def _transform(
+    source: str = SOURCE,
+    *,
+    enabled: bool = True,
+    fast_math: bool = True,
+    capability: tuple[int, int] | None = (10, 0),
+    thread_block_dims: tuple[int, int, int] | None = None,
+    rename_groups: dict[str, str] | None = None,
+) -> tuple[str, bool]:
+    body = _tagged_body(source)
     result = pack_bf16_recurrences(
         body,
         enabled=enabled,
@@ -270,6 +284,7 @@ def _transform(
         target_device_capability=capability,
         uniform_names=frozenset(("key_norm", "query_norm", "scale")),
         thread_block_dims=thread_block_dims,
+        rename_groups=rename_groups,
     )
     return (
         ast.unparse(
@@ -492,13 +507,47 @@ def test_policy_gates_fail_closed(
     assert result == ast.unparse(ast.parse(SOURCE))
 
 
-def test_incomplete_graph_fails_closed() -> None:
-    source = SOURCE.replace(
+_FAIL_CLOSED_SOURCES = {
+    "incomplete_graph_fails_closed": SOURCE.replace(
         "(key_fragment[lo], key_fragment[hi]),\n            (decayed_lo, decayed_hi),",
         "(unrelated[lo], unrelated[hi]),\n            (decayed_lo, decayed_hi),",
         1,
-    )
+    ),
+    "effect_inside_replaced_qdot_loop_fails_closed": SOURCE.replace(
+        "        (kq_acc_lo, kq_acc_hi),\n    )\n",
+        "        (kq_acc_lo, kq_acc_hi),\n    )\n    observe(kq_acc_lo)\n",
+        1,
+    ),
+    "non_bf16_output_fails_closed": SOURCE.replace(
+        "cutlass.BFloat16(base + delta * kq)", "base + delta * kq", 1
+    ),
+    "fp16_rounded_output_fails_closed": SOURCE.replace(
+        "cutlass.BFloat16(base + delta * kq)",
+        "cutlass.BFloat16(cutlass.Float16(base + delta * kq))",
+        1,
+    ),
+    "fp16_cache_value_fails_closed": SOURCE.replace(
+        "key_fragment[expanded_lane] = key_value * key_norm",
+        "key_fragment[expanded_lane] = cutlass.Float16(key_value * key_norm)",
+        1,
+    ),
+    "noncanonical_shuffle_lane_fails_closed": SOURCE.replace(
+        "shuffle_sync(key_source[source_element], source_lane)",
+        "shuffle_sync(key_source[source_element], source_lane + 1)",
+        1,
+    ),
+    "reassigned_nonuniform_scale_fails_closed": SOURCE.replace(
+        "for expanded_lane in cutlass.range_constexpr(8):",
+        "key_norm = cute.arch.thread_idx()[0]\n"
+        "for expanded_lane in cutlass.range_constexpr(8):",
+        1,
+    ),
+}
 
+
+@pytest.mark.parametrize("case", list(_FAIL_CLOSED_SOURCES))
+def test_fails_closed(case: str) -> None:
+    source = _FAIL_CLOSED_SOURCES[case]
     result, changed = _transform(source)
 
     assert not changed
@@ -592,19 +641,6 @@ def test_recurrence_caches_must_be_distinct(source: str) -> None:
     assert result == ast.unparse(ast.parse(source))
 
 
-def test_effect_inside_replaced_qdot_loop_fails_closed() -> None:
-    source = SOURCE.replace(
-        "        (kq_acc_lo, kq_acc_hi),\n    )\n",
-        "        (kq_acc_lo, kq_acc_hi),\n    )\n    observe(kq_acc_lo)\n",
-        1,
-    )
-
-    result, changed = _transform(source)
-
-    assert not changed
-    assert result == ast.unparse(ast.parse(source))
-
-
 @pytest.mark.parametrize("name", ("kq_acc_lo", "kq_lane"))
 def test_replaced_qdot_temporaries_cannot_escape(name: str) -> None:
     source = SOURCE + f"\nconsumer = consume({name})\n"
@@ -645,30 +681,6 @@ def test_replaced_qdot_temporaries_cannot_escape(name: str) -> None:
     ),
 )
 def test_changed_output_algebra_fails_closed(source: str) -> None:
-    result, changed = _transform(source)
-
-    assert not changed
-    assert result == ast.unparse(ast.parse(source))
-
-
-def test_non_bf16_output_fails_closed() -> None:
-    source = SOURCE.replace(
-        "cutlass.BFloat16(base + delta * kq)", "base + delta * kq", 1
-    )
-
-    result, changed = _transform(source)
-
-    assert not changed
-    assert result == ast.unparse(ast.parse(source))
-
-
-def test_fp16_rounded_output_fails_closed() -> None:
-    source = SOURCE.replace(
-        "cutlass.BFloat16(base + delta * kq)",
-        "cutlass.BFloat16(cutlass.Float16(base + delta * kq))",
-        1,
-    )
-
     result, changed = _transform(source)
 
     assert not changed
@@ -736,19 +748,6 @@ def test_bf16_source_cache_allocation_is_supported(cache: str) -> None:
     _result, changed = _transform(source)
 
     assert changed
-
-
-def test_fp16_cache_value_fails_closed() -> None:
-    source = SOURCE.replace(
-        "key_fragment[expanded_lane] = key_value * key_norm",
-        "key_fragment[expanded_lane] = cutlass.Float16(key_value * key_norm)",
-        1,
-    )
-
-    result, changed = _transform(source)
-
-    assert not changed
-    assert result == ast.unparse(ast.parse(source))
 
 
 def test_fp16_separate_cache_expression_fails_closed() -> None:
@@ -865,19 +864,6 @@ def test_combined_expansion_rejects_extra_consumer_scale() -> None:
     assert result == ast.unparse(ast.parse(source))
 
 
-def test_noncanonical_shuffle_lane_fails_closed() -> None:
-    source = SOURCE.replace(
-        "shuffle_sync(key_source[source_element], source_lane)",
-        "shuffle_sync(key_source[source_element], source_lane + 1)",
-        1,
-    )
-
-    result, changed = _transform(source)
-
-    assert not changed
-    assert result == ast.unparse(ast.parse(source))
-
-
 @pytest.mark.parametrize(
     "source",
     (
@@ -897,20 +883,6 @@ def test_noncanonical_shuffle_lane_fails_closed() -> None:
 def test_replaced_cache_expansion_effects_and_escapes_fail_closed(
     source: str,
 ) -> None:
-    result, changed = _transform(source)
-
-    assert not changed
-    assert result == ast.unparse(ast.parse(source))
-
-
-def test_reassigned_nonuniform_scale_fails_closed() -> None:
-    source = SOURCE.replace(
-        "for expanded_lane in cutlass.range_constexpr(8):",
-        "key_norm = cute.arch.thread_idx()[0]\n"
-        "for expanded_lane in cutlass.range_constexpr(8):",
-        1,
-    )
-
     result, changed = _transform(source)
 
     assert not changed
@@ -1029,3 +1001,63 @@ def test_pipeline_vector_cannot_escape_or_have_an_unrelated_load(suffix: str) ->
 
     assert not changed
     assert result == ast.unparse(ast.parse(source))
+
+
+# The recurrence in a branch, as a join leaves it ahead of ``ast_rename``:
+# the branch binds the dot under one name (``kq_1``), the other branch and
+# the read behind the join use another (``kq``), and the rename makes one
+# variable of the two.  By name nothing reads ``kq_1`` behind the row loop.
+_JOINED_SOURCE = (
+    "if slot_invalid:\n    kq = cutlass.Float32(0)\nelse:\n"
+    + textwrap.indent(SOURCE.replace("kq", "kq_1").strip("\n"), "    ")
+    + "\ntail = kq\nlater = cutlass.Float32(0)\nlater_1 = later + tail\n"
+    + "other = base_1\n"
+)
+
+
+# (the names the rename merges, whether the recurrence is packed)
+_MERGED_NAMES = {
+    # A value that the row loop binds, and the pass's rewrite of it drops.
+    "in_the_row_loop": ({"base": "base", "base_1": "base"}, False),
+    # The dot that the pass replaces, with its partial sums ahead of the loop.
+    "in_the_row_loop_and_ahead_of_it": ({"kq": "kq", "kq_1": "kq"}, False),
+    # A scale that the cache expansion reads.
+    "ahead_of_the_row_loop": ({"key_norm": "key_norm", "v_0": "key_norm"}, False),
+    # No name the pass counts.
+    "behind_the_row_loop": ({"later": "later", "later_1": "later"}, True),
+    "nowhere": ({}, True),
+}
+
+
+@pytest.mark.parametrize("name", _MERGED_NAMES)
+def test_a_recurrence_that_names_a_merged_variable_is_left_alone(name: str) -> None:
+    rename_groups, packed = _MERGED_NAMES[name]
+    result, changed = _transform(_JOINED_SOURCE, rename_groups=rename_groups)
+
+    assert changed == packed
+    assert ("_cute_rank1_fma_bf16x2(" in result) == packed
+    if not packed:
+        assert result == ast.unparse(ast.parse(_JOINED_SOURCE))
+
+
+def test_the_pipeline_step_hands_the_rename_groups_to_the_pass() -> None:
+    step = next(e for e in DEVICE_BODY_PASSES if e.name == "pack_bf16_recurrences")
+
+    def run(rename_groups: dict[str, str]) -> str:
+        state = SimpleNamespace(
+            kernel_body=_tagged_body(_JOINED_SOURCE),
+            ctx=SimpleNamespace(
+                config=SimpleNamespace(config={"cute_bf16x2_recurrence": True}),
+                fast_math=True,
+                target_device_capability=(10, 0),
+                signature_names=frozenset(("key_norm", "query_norm", "scale")),
+                constexpr_values={},
+                exact_thread_block_dims=None,
+                rename_groups=rename_groups,
+            ),
+        )
+        step.run(cast("Any", state))
+        return ast.unparse(ast.Module(body=state.kernel_body, type_ignores=[]))
+
+    assert "_cute_rank1_fma_bf16x2(" in run({})
+    assert "_cute_rank1_fma_bf16x2(" not in run({"kq": "kq", "kq_1": "kq"})

@@ -15,6 +15,7 @@ import math
 from typing import TYPE_CHECKING
 from typing import Literal
 
+from ._ast_pass_utils import call_path_str
 from .scalar_recipe import _clone
 from .scalar_recipe import _read_names
 from .scalar_recipe import build_recipe
@@ -40,16 +41,6 @@ class CopyTensorFacts:
     dtype: str
     strides: tuple[int, ...]
     alignment_bytes: int
-
-
-def _path(value: ast.expr) -> str | None:
-    if isinstance(value, ast.Name):
-        return value.id
-    if isinstance(value, ast.Attribute):
-        base = _path(value.value)
-        if base is not None:
-            return f"{base}.{value.attr}"
-    return None
 
 
 def _replace(value: ast.AST, replacements: Mapping[str, ast.expr]) -> ast.AST:
@@ -153,7 +144,7 @@ class _Analysis:
                 return result
         if isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Constant):
             dim = value.slice.value
-            path = _path(value.value)
+            path = call_path_str(value.value)
             if path is not None and type(dim) is int:
                 source, _, attr = path.partition(".")
                 facts = self.tensors.get(source)
@@ -166,7 +157,8 @@ class _Analysis:
     def integer_cast(value: ast.expr) -> bool:
         return (
             isinstance(value, ast.Call)
-            and _path(value.func) in {f"cutlass.{name}" for name in _INTEGER_CASTS}
+            and call_path_str(value.func)
+            in {f"cutlass.{name}" for name in _INTEGER_CASTS}
             and len(value.args) == 1
             and not value.keywords
         )
@@ -192,7 +184,7 @@ class _Analysis:
             if value.id == self.coordinate or value.id in self.aligned_names:
                 return "integer"
         if isinstance(value, ast.Attribute) and value.attr == "iterator":
-            source = _path(value.value)
+            source = call_path_str(value.value)
             if source in self.tensors:
                 return "pointer"
         if isinstance(value, ast.UnaryOp) and isinstance(
@@ -240,7 +232,7 @@ class _Analysis:
         if isinstance(value, ast.Name):
             return math.gcd(self.width, self.aligned_names.get(value.id, 1))
         if isinstance(value, ast.Attribute) and value.attr == "iterator":
-            source = _path(value.value)
+            source = call_path_str(value.value)
             facts = self.tensors.get(source) if source is not None else None
             if facts is not None and facts.dtype in _DTYPE_BYTES:
                 return math.gcd(
@@ -282,7 +274,7 @@ class _Analysis:
             return type(value.value) is int
         if isinstance(value, ast.Subscript):
             return self.constant(value) is not None
-        if _path(value) == f"{source_tensor}.iterator":
+        if call_path_str(value) == f"{source_tensor}.iterator":
             return True
         if self.integer_cast(value):
             assert isinstance(value, ast.Call)
@@ -339,6 +331,29 @@ class _Analysis:
                     return delta if delta in (0, 1) else None
         return None
 
+    def _conjuncts(self, value: ast.expr) -> Sequence[ast.expr]:
+        if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And):
+            return value.values
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitAnd):
+            # A shifted tile can have several bounds joined with bitwise &.
+            # They form a conjunction only when every leaf is Boolean.
+            parts = []
+            pending: list[ast.expr] = [value]
+            seen = set()
+            while pending:
+                part = self.resolve(pending.pop())
+                if part in seen:
+                    continue
+                seen.add(part)
+                if isinstance(part, ast.Compare):
+                    parts.append(part)
+                elif isinstance(part, ast.BinOp) and isinstance(part.op, ast.BitAnd):
+                    pending.extend((part.right, part.left))
+                else:
+                    return ()
+            return parts
+        return ()
+
     def interval(self, value: ast.expr) -> bool:
         value = self.resolve(value)
         if value not in self._intervals:
@@ -348,8 +363,8 @@ class _Analysis:
     def _interval(self, value: ast.expr) -> bool:
         if not self.depends(value):
             return True
-        if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And):
-            return all(self.interval(part) for part in value.values)
+        if parts := self._conjuncts(value):
+            return all(self.interval(part) for part in parts)
         if isinstance(value, ast.Compare):
             arguments = [value.left, *value.comparators]
             if not all(
@@ -359,7 +374,7 @@ class _Analysis:
             pairs = itertools.pairwise(arguments)
         elif (
             isinstance(value, ast.Call)
-            and _path(value.func)
+            and call_path_str(value.func)
             in {"operator.lt", "operator.le", "operator.gt", "operator.ge"}
             and len(value.args) == 2
             and not value.keywords
@@ -444,15 +459,15 @@ class _Analysis:
     def _packet_uniform_predicate(self, value: ast.expr) -> bool:
         if not self.depends(value):
             return True
-        if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And):
-            return all(self.packet_uniform_predicate(part) for part in value.values)
+        if parts := self._conjuncts(value):
+            return all(self.packet_uniform_predicate(part) for part in parts)
         if isinstance(value, ast.Compare):
             pairs = list(itertools.pairwise([value.left, *value.comparators]))
             operators = list(value.ops)
         elif (
             isinstance(value, ast.Call) and len(value.args) == 2 and not value.keywords
         ):
-            path = _path(value.func)
+            path = call_path_str(value.func)
             if path is None:
                 return False
             operator_type = {
@@ -488,14 +503,14 @@ class _Analysis:
     def _predicate_direction(self, value: ast.expr) -> int | None:
         if not self.depends(value):
             return 0
-        if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.And):
-            directions = {self.predicate_direction(part) for part in value.values}
+        if parts := self._conjuncts(value):
+            directions = {self.predicate_direction(part) for part in parts}
         else:
             if isinstance(value, ast.Compare):
                 pairs = list(itertools.pairwise([value.left, *value.comparators]))
                 operators = [type(op) for op in value.ops]
             elif isinstance(value, ast.Call) and len(value.args) == 2:
-                path = _path(value.func)
+                path = call_path_str(value.func)
                 if path is None:
                     return None
                 operator_type = {
@@ -606,19 +621,15 @@ class ContiguousCopy:
     width: int = 8
     _uniform_positive_zero: bool = False
 
-    def emit_from_registers(
-        self, registers: str, fresh_name: Callable[[str], str]
-    ) -> list[ast.stmt]:
-        """Store a typed register vector using this address/mask proof.
-
-        The caller builds the proof from a synthetic load at its original
-        store address, with the original store predicate. No synthetic load
-        executes: only its invariant address/mask definitions are replayed.
-        All vector predicates must hold; partial vectors keep scalar stores.
-        """
+    def _replay_proof(
+        self, fresh_name: Callable[[str], str], suffix: str
+    ) -> tuple[list[ast.stmt], ast.expr, ast.AST, dict[str, ast.expr]]:
+        """Replay the invariant address/mask definitions under fresh
+        ``<name>_<suffix>`` names: ``(definitions, every-lane predicate,
+        packet pointer, renames)``."""
         names = {
             statement.targets[0].id: _expr(
-                fresh_name(f"{statement.targets[0].id}_store")
+                fresh_name(f"{statement.targets[0].id}_{suffix}")
             )
             for statement in self._statements
             if isinstance(statement.targets[0], ast.Name)
@@ -643,6 +654,19 @@ class ContiguousCopy:
             if ast.dump(low) == ast.dump(high)
             else ast.BoolOp(op=ast.And(), values=[low, high])
         )
+        return common, condition, pointer, names
+
+    def emit_from_registers(
+        self, registers: str, fresh_name: Callable[[str], str]
+    ) -> list[ast.stmt]:
+        """Store a typed register vector using this address/mask proof.
+
+        The caller builds the proof from a synthetic load at its original
+        store address, with the original store predicate. No synthetic load
+        executes: only its invariant address/mask definitions are replayed.
+        All vector predicates must hold; partial vectors keep scalar stores.
+        """
+        common, condition, pointer, names = self._replay_proof(fresh_name, "store")
         target = fresh_name("epilogue_destination")
         vector = ast.parse(
             f"{target} = cute.make_tensor(cute.make_ptr("
@@ -662,6 +686,38 @@ class ContiguousCopy:
             f"for {lane} in cutlass.range_constexpr({self.width}):\n"
             f"    if {ast.unparse(scalar_predicate)}:\n"
             f"        ({ast.unparse(scalar_pointer)}).store({registers}[{lane}])"
+        ).body
+        common.append(ast.If(test=condition, body=vector, orelse=scalar))
+        return [ast.fix_missing_locations(statement) for statement in common]
+
+    def emit_red_from_registers(
+        self, registers: str, fresh_name: Callable[[str], str], *, helper: str
+    ) -> list[ast.stmt]:
+        """``emit_from_registers`` for a relaxed atomic add: one packed
+        reduction (``helper``: ``_cute_red_add_{f32,f16,bf16}_vec``) of the
+        register vector at the proven address when every lane's predicate
+        holds, else one scalar ``cute.arch.atomic_add`` per active lane."""
+        common, condition, pointer, names = self._replay_proof(fresh_name, "red")
+        lanes = ", ".join(f"{registers}[{lane}]" for lane in range(self.width))
+        vector = ast.parse(
+            f"{helper}(({ast.unparse(pointer)}).llvm_ptr, [{lanes}])"
+        ).body
+        lane = fresh_name("epilogue_red_lane")
+        replacements = {
+            **names,
+            self.coordinate: _expr(f"{self.coordinate} + {lane}"),
+        }
+        scalar_pointer = _replace(self._pointer, replacements)
+        scalar_predicate = _replace(self._predicate, replacements)
+        if isinstance(condition, ast.Constant) and condition.value is True:
+            # A full tile: no lane is masked, the packet needs no guard.
+            common.extend(vector)
+            return [ast.fix_missing_locations(statement) for statement in common]
+        scalar = ast.parse(
+            f"for {lane} in cutlass.range_constexpr({self.width}):\n"
+            f"    if {ast.unparse(scalar_predicate)}:\n"
+            f"        cute.arch.atomic_add(({ast.unparse(scalar_pointer)}).llvm_ptr, "
+            f"val={registers}[{lane}], sem='relaxed')"
         ).body
         common.append(ast.If(test=condition, body=vector, orelse=scalar))
         return [ast.fix_missing_locations(statement) for statement in common]
@@ -832,7 +888,7 @@ class ContiguousCopy:
         else:
             async_copy = ast.Expr(
                 value=ast.Call(
-                    func=_expr("cute.arch.cp_async_shared_global"),
+                    func=_expr("_cute_cp_async_shared_global"),
                     args=[
                         _expr(f"{destination_tensor}.iterator + {destination_offset}"),
                         pointer,
@@ -912,12 +968,15 @@ def plan_contiguous_copy(
     coordinate: str,
     tensors: Mapping[str, CopyTensorFacts],
     aligned_names: Mapping[str, int],
+    width: int | None = None,
 ) -> ContiguousCopy | None:
     """Prove a direct FP16/BF16/FP32 load for an aligned vector copy.
 
     ``statements`` and ``value`` are the output of ``ScalarRecipe.emit``.
     Alignment facts are in elements, except tensor base alignments in bytes.
     Unknown transformations, strides, masks, or alignment facts fail closed.
+    ``width`` narrows the packet below the 16-byte default (a power of two
+    dividing it): the proof then asks for that many elements' alignment.
     """
     targets: set[str] = set()
     for statement in statements:
@@ -961,11 +1020,11 @@ def plan_contiguous_copy(
             zero = analysis.resolve(terminal.orelse)
             if (
                 isinstance(zero, ast.Call)
-                and _path(zero.func) in _DTYPES
+                and call_path_str(zero.func) in _DTYPES
                 and len(zero.args) == 1
                 and not zero.keywords
             ):
-                casts.append(str(_path(zero.func)))
+                casts.append(str(call_path_str(zero.func)))
                 zero = analysis.resolve(zero.args[0])
             if (
                 not isinstance(zero, ast.Constant)
@@ -978,11 +1037,11 @@ def plan_contiguous_copy(
             terminal = terminal.body
         elif (
             isinstance(terminal, ast.Call)
-            and _path(terminal.func) in _DTYPES
+            and call_path_str(terminal.func) in _DTYPES
             and len(terminal.args) == 1
             and not terminal.keywords
         ):
-            casts.append(str(_path(terminal.func)))
+            casts.append(str(call_path_str(terminal.func)))
             terminal = terminal.args[0]
         else:
             break
@@ -1021,6 +1080,10 @@ def plan_contiguous_copy(
     ):
         return None
     analysis.width = 16 // _DTYPE_BYTES[facts.dtype]
+    if width is not None:
+        if width <= 0 or analysis.width % width:
+            return None
+        analysis.width = width
     if (
         aligned_names.get(coordinate, 1) % analysis.width
         or analysis.delta(pointer) != 1

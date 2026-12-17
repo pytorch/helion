@@ -13,6 +13,8 @@ from .config_fragment import ConfigSpecFragment
 from .config_fragment import assert_integer_power_of_two
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from . import ConfigSpec
 
     _T = TypeVar("_T")
@@ -63,6 +65,17 @@ class _BlockIdItem:
 
 
 _BlockIdItemT = TypeVar("_BlockIdItemT", bound=_BlockIdItem)
+
+
+def flattened_entries(values: object) -> list[object]:
+    """The entries of a per-block config value in order, as ``normalize``
+    reads one it flattens: a scalar is one entry, a tuple, a list or a
+    nesting of them their leaves, and ``None`` no entry."""
+    entries: list[object] = []
+    map_aggregate(  # pyrefly: ignore[bad-specialization]
+        () if values is None else values, entries.append
+    )
+    return entries
 
 
 class BlockIdSequence(MutableSequence[_BlockIdItemT]):
@@ -154,6 +167,19 @@ class BlockIdSequence(MutableSequence[_BlockIdItemT]):
             return default
         return config[index]
 
+    def config_get_for_tile(
+        self, config: list[_T], block_ids: Sequence[int]
+    ) -> _T | None:
+        """The value of ``config`` for the tile over ``block_ids``, as code
+        generation reads a loop order: that of the item holding the tile's
+        first block (``config_get``; ``_remove_duplicates`` keeps one item of
+        the tiles that share a block), or None for a tile of one block, which
+        has no order to configure even where its block is in another tile's
+        item."""
+        if len(block_ids) < 2:
+            return None
+        return self.config_get(config, block_ids[0])
+
     def fingerprint(self) -> tuple[int, ...]:
         """Return structural metadata for fingerprinting."""
         return (len(self), *(len(item.block_ids) for item in self._data))
@@ -215,14 +241,7 @@ class BlockIdSequence(MutableSequence[_BlockIdItemT]):
     ) -> list[object]:
         """Validate and normalize the values for this config item."""
         if flatten:
-            if values is None:
-                values = ()
-            new_values = []
-
-            map_aggregate(  # pyrefly: ignore[bad-specialization]
-                values, new_values.append
-            )
-            values = new_values
+            values = flattened_entries(values)
         elif not isinstance(values, (list, tuple, type(None))):
             raise InvalidConfig(
                 f"Unexpected type for config[{name!r}], expected list or None, got {type(values).__name__}"

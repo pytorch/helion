@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
 import torch
@@ -9,13 +9,13 @@ import torch
 import helion
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import RolledReductionInfo
-from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import import_example
 from helion._testing import onlyBackends
-from helion._testing import skipIfNotCUDA
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 import helion.exc as exc
@@ -88,7 +88,6 @@ def barrier_groups(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 @onlyBackends(["triton", "cute"])
 class TestBarrier(RefEagerTestBase, TestCase):
-    @skipIfTileIR("TileIR does not support barrier operations")
     def test_dep_across_barrier(self) -> None:
         x = torch.arange(8, device=DEVICE, dtype=torch.float32)
         code, out = code_and_output(
@@ -100,7 +99,6 @@ class TestBarrier(RefEagerTestBase, TestCase):
         expected = x * 2 + 1
         torch.testing.assert_close(out, expected)
 
-    @skipIfTileIR("TileIR does not support barrier operations")
     def test_multiple_barriers(self) -> None:
         x = torch.arange(6, device=DEVICE, dtype=torch.float32)
         code, out = code_and_output(
@@ -112,7 +110,6 @@ class TestBarrier(RefEagerTestBase, TestCase):
         expected = (x + 3) * 2 - 5
         torch.testing.assert_close(out, expected)
 
-    @skipIfTileIR("TileIR does not support barrier operations")
     def test_multiple_loops_between_barriers(self) -> None:
         x = torch.arange(8, device=DEVICE, dtype=torch.float32)
         y = torch.arange(8, device=DEVICE, dtype=torch.float32) * 3
@@ -137,7 +134,6 @@ class TestBarrier(RefEagerTestBase, TestCase):
                 pid_type="flat",
             )
 
-    @skipIfTileIR("TileIR does not support barrier operations")
     def test_default_config_is_persistent(self) -> None:
         x = torch.arange(4, device=DEVICE, dtype=torch.float32)
         code, out = code_and_output(barrier_dep_single, (x,))
@@ -146,7 +142,6 @@ class TestBarrier(RefEagerTestBase, TestCase):
         # Can't see pid_type in ref-mode code; rely on normalization to succeed.
 
     @skipIfRefEager("reference configs are only used in compiled mode")
-    @skipIfTileIR("TileIR does not support barrier operations")
     def test_autotune_reference_config_is_persistent(self) -> None:
         x = torch.arange(257, device=DEVICE, dtype=torch.float32)
         bound = barrier_dep_single.bind((x,))
@@ -157,68 +152,6 @@ class TestBarrier(RefEagerTestBase, TestCase):
         self.assertEqual(generation.unflatten(generation.flatten(config)), config)
         compiled = bound.compile_config(config)
         torch.testing.assert_close(compiled(x), x * 2 + 1)
-
-    @skipIfRefEager(
-        "DeviceIR mutation test does not execute a kernel in ref eager mode"
-    )
-    def test_apply_rolling_preserves_root_phase_metadata(self) -> None:
-        class _FakeReductionLoopSpecs(list[object]):
-            def config_get(
-                self, values: list[int | None], block_id: int, default: object
-            ) -> object:
-                for idx, spec in enumerate(self):
-                    spec_obj = cast("SimpleNamespace", spec)
-                    if spec_obj.block_id == block_id:
-                        return values[idx]
-                return default
-
-        class _FakeReductionRoller:
-            def __init__(self, *args: object, **kwargs: object) -> None:
-                pass
-
-            def process(self, graph: torch.fx.Graph) -> torch.fx.Graph:
-                return graph
-
-        device_ir = DeviceIR()
-        graph0 = torch.fx.Graph()
-        graph0.output(())
-        graph1 = torch.fx.Graph()
-        graph1.output(())
-        device_ir.add_root_graph(graph0)
-        device_ir.add_root_graph(graph1)
-
-        root0 = cast("RootGraphInfo", device_ir.graphs[device_ir.root_ids[0]])
-        root1 = cast("RootGraphInfo", device_ir.graphs[device_ir.root_ids[1]])
-        root0.phase_index = 0
-        root1.phase_index = 1
-
-        block_id = 7
-        device_ir.rolled_reductions = [
-            RolledReductionInfo(
-                rolled_block_ids=[block_id],
-                original_graph_id=1,
-                used_rdim=True,
-                can_be_rolled_by_caller=True,
-            )
-        ]
-
-        reduction_specs = _FakeReductionLoopSpecs([SimpleNamespace(block_id=block_id)])
-        fake_env = SimpleNamespace(
-            block_sizes=[SimpleNamespace(block_id=block_id, reduction=True)],
-            config_spec=SimpleNamespace(reduction_loops=reduction_specs),
-        )
-
-        with (
-            patch(
-                "helion._compiler.device_ir.CompileEnvironment.current",
-                return_value=fake_env,
-            ),
-            patch("helion._compiler.device_ir.ReductionRoller", _FakeReductionRoller),
-        ):
-            device_ir._apply_rolling(helion.Config(reduction_loops=[16]))
-
-        rolled_root1 = cast("RootGraphInfo", device_ir.graphs[device_ir.root_ids[1]])
-        self.assertEqual(rolled_root1.phase_index, 1)
 
     @skipIfRefEager(
         "DeviceIR mutation test does not execute a kernel in ref eager mode"
@@ -240,25 +173,24 @@ class TestBarrier(RefEagerTestBase, TestCase):
                 device_ir: DeviceIR,
                 rdim: _FakeRDim,
                 graph_id_to_info: dict[int, RolledReductionInfo],
+                *,
+                allow_unbound_alias_facts: bool = False,
             ) -> None:
                 self.device_ir = device_ir
                 self.rdim = rdim
                 self.graphs_added: list[int] = []
                 self.outer_count = 0
 
-            def has_matmul_with_rdim(self, graph: torch.fx.Graph) -> bool:
-                return False
-
-            def has_gather_along_rdim(self, graph: torch.fx.Graph) -> bool:
-                return False
-
-            def has_stack_tensor_with_rdim(self, graph: torch.fx.Graph) -> bool:
-                return False
-
-            def has_unrollable_reduction(self, graph: torch.fx.Graph) -> bool:
+            def cannot_roll_graph(self, graph: torch.fx.Graph) -> bool:
                 return False
 
             def has_pinned_rdim(self) -> bool:
+                return False
+
+            def tied_rdims(self) -> list[int]:
+                return []
+
+            def reads_padded_range(self, graph: torch.fx.Graph) -> bool:
                 return False
 
             def process(self, graph: torch.fx.Graph) -> torch.fx.Graph:
@@ -279,16 +211,22 @@ class TestBarrier(RefEagerTestBase, TestCase):
         original_graph_count = len(device_ir.graphs)
 
         fake_backend = SimpleNamespace(
-            register_reduction_loop_config_slots=lambda *_: None
+            register_reduction_loop_config_slots=lambda *_: None,
+            rewrite_device_ir=lambda *_: None,
+            reduction_loops_allow_non_power_of_two=False,
+            reduction_loops_allow_full_extent=False,
         )
         fake_env = SimpleNamespace(
             block_sizes=[_FakeRDim()],
             config_spec=SimpleNamespace(
                 reduction_block_ids=set(),
                 reduction_loops=[],
+                mark_override_persistent_reductions=lambda overrides: None,
             ),
+            settings=SimpleNamespace(autotune_config_overrides=None),
             backend_name="triton",
             backend=fake_backend,
+            subscript_extent_reductions={},
         )
 
         # The fake roller adds an empty subgraph (only an output node), so the
@@ -314,7 +252,7 @@ class TestBarrier(RefEagerTestBase, TestCase):
         self.assertEqual(len(device_ir.rolled_reductions), 1)
         self.assertEqual(len(fake_env.config_spec.reduction_loops), 1)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("promoted-seed pid_type is only materialized in compiled mode")
     @skipIfTileIR("TileIR does not support barrier operations")
     def test_reduction_seed_default_config_is_persistent(self) -> None:
@@ -358,9 +296,8 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
 
     @skipIfRefEager("config normalization is only enforced in compiled mode")
     def test_multi_phase_requires_one_cta_per_sm(self) -> None:
-        """The grid barrier waits for every CTA, and the CuTe launcher has no
-        cooperative launch to reject a grid the GPU cannot hold at once: an
-        oversubscribed persistent grid would hang instead of failing."""
+        """The search caps the grid at one CTA per SM. CUDA also checks if the
+        final cooperative launch can keep all those CTAs resident together."""
 
         @helion.kernel(autotune_effort="none")
         def implicit_dependency(x: torch.Tensor) -> torch.Tensor:
@@ -419,13 +356,17 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
         used to fall back to ``flat`` and raise ``BarrierRequiresPersistent``."""
         x = torch.arange(4, device=DEVICE, dtype=torch.float32)
         spec = barrier_dep_single.bind((x,)).config_spec
-        self.assertEqual(spec.allowed_pid_types, ("persistent_blocked",))
+        self.assertEqual(
+            spec.allowed_pid_types,
+            ("persistent_blocked", "persistent_interleaved", "flat"),
+        )
         self.assertEqual(spec.default_config().pid_type, "persistent_blocked")
         # A partial user config must keep the persistent choice through normalize
         # (a stripped pid_type would fall back to flat and fail codegen).
         code, out = code_and_output(barrier_dep_single, (x,), block_sizes=[4, 4])
         torch.testing.assert_close(out, x * 2 + 1)
         self.assertIn("_cute_grid_barrier", code)
+        self.assertIn("._helion_cute_cooperative = True", code)
 
     @skipIfRefEager("promoted-seed pid_type is only materialized in compiled mode")
     def test_reduction_seed_default_config_is_persistent(self) -> None:
@@ -450,7 +391,7 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
     def test_split_k_matmul_default_config(self) -> None:
         """The example's default config (no explicit config) must launch a
         persistent kernel whose two phases agree on the thread layout."""
-        from examples.split_k_barrier import split_k_matmul
+        split_k_matmul = import_example("split_k_barrier").split_k_matmul
 
         torch.manual_seed(0)
         a = torch.randn(16, 4096, device=DEVICE)
@@ -468,7 +409,7 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
         lanes per axis-0 thread instead of shuffling consecutive lanes, and the
         launch must match the axes the body indexes (previously block=(16, 8, 1)
         was launched for a body indexing axes 1 and 2)."""
-        from examples.split_k_barrier import split_k_matmul
+        split_k_matmul = import_example("split_k_barrier").split_k_matmul
 
         torch.manual_seed(0)
         a = torch.randn(16, 4096, device=DEVICE)
@@ -530,8 +471,9 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
     @skipIfRefEager("launch-layout checks only run in compiled mode")
     def test_rejects_tile_reduction_narrower_than_phase_launch(self) -> None:
         """A reduction over a 128-thread tile axis in phase 1 shares thread axis
-        0 with phase 2's 512-thread tile, so the launch runs more lanes on that
-        axis than the reduction spans."""
+        1 with phase 2's 512-thread tile (phase 2's row sum takes axis 0 with
+        the two threads the launch leaves it), so the launch runs more lanes on
+        that axis than the reduction spans."""
 
         @helion.kernel(autotune_effort="none")
         def two_phase_tile_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -549,8 +491,8 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
         y = torch.randn([64, 1024], device=DEVICE)
         with self.assertRaisesRegex(
             exc.BackendUnsupported,
-            r"reduction over tile block 1 spans 128 lanes on thread axis 0 but "
-            r"the hl\.barrier\(\) launch \(512, 1, 1\) runs 512 there",
+            r"reduction over tile block 1 spans 128 lanes on thread axis 1 but "
+            r"the hl\.barrier\(\) launch \(2, 512, 1\) runs 512 there",
         ):
             code_and_output(
                 two_phase_tile_sums,
@@ -637,6 +579,70 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
 
 @onlyBackends(["cute"])
 class TestCuteOrderedPhases(RefEagerTestBase, TestCase):
+    @skipIfRefEager("pid_type is only materialized in compiled mode")
+    def test_autotune_searches_ordered_phase_launches(self) -> None:
+        """Ordered launches are the only CuTe lowering that gives each barrier
+        phase its own thread block (and matmul phases their MMA paths), so the
+        search must reach them; the persistent launch stays the default."""
+        x = torch.randn(137, device=DEVICE)
+        spec = barrier_multiple.bind((x,)).config_spec
+        self.assertEqual(
+            spec.allowed_pid_types,
+            ("persistent_blocked", "persistent_interleaved", "flat"),
+        )
+        self.assertEqual(spec.default_config().pid_type, "persistent_blocked")
+        generation = spec.create_config_generation()
+        # Sample the search space (not the initial population) until every
+        # pid type has shown up: which draws reach one depends on Python's
+        # global RNG, which earlier tests advance, not on the space. Seeded
+        # for a reproducible run and restored after.
+        self.addCleanup(random.setstate, random.getstate())
+        random.seed(0)
+        configs: dict[str, helion.Config] = {}
+        for _ in range(256):
+            config = generation.unflatten(generation.random_flat())
+            configs.setdefault(config.pid_type, config)
+            if len(configs) == 3:
+                break
+        self.assertEqual(
+            set(configs), {"persistent_blocked", "persistent_interleaved", "flat"}
+        )
+        bound = barrier_multiple.bind((x,))
+        for config in configs.values():
+            torch.testing.assert_close(bound.compile_config(config)(x), (x + 3) * 2 - 5)
+        # Phases that share a launch cannot be split into ordered launches.
+        grouped = barrier_groups.bind((x, x)).config_spec
+        self.assertEqual(
+            grouped.allowed_pid_types, ("persistent_blocked", "persistent_interleaved")
+        )
+
+    @skipIfRefEager("checks separately launched matmul phases")
+    def test_explicit_barrier_matmul_phase_launch(self) -> None:
+        @helion.kernel(static_shapes=True)
+        def scale_then_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(1)
+            scaled = torch.empty_like(x)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for row, col in hl.tile([m, k]):
+                scaled[row, col] = x[row, col] * 2.0
+            hl.barrier()
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, scaled[tile_m, tile_k], w[tile_k, tile_n])
+                out[tile_m, tile_n] = acc.to(x.dtype)
+            return out
+
+        x = torch.randn(256, 128, device=DEVICE, dtype=torch.float16)
+        w = torch.randn(128, 192, device=DEVICE, dtype=torch.float16)
+        self.assertIn("flat", scale_then_mm.bind((x, w)).config_spec.allowed_pid_types)
+        code, out = code_and_output(
+            scale_then_mm, (x, w), block_sizes=[32, 32, 64, 64, 32], pid_type="flat"
+        )
+        torch.testing.assert_close(out, (x * 2.0) @ w, rtol=1e-2, atol=1e-1)
+        self.assertIn("_helion_cute_region_1_module", code)
+
     @skipIfRefEager("checks separately launched grid phases")
     def test_explicit_barrier_launch_order(self) -> None:
         x = torch.randn(137, device=DEVICE)

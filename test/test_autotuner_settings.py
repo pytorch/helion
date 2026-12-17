@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import csv
 import functools
@@ -12,10 +13,14 @@ from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from typing import Callable
 import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
+import zlib
 
+import pytest
 import torch
 
 from test._autotuner_test_utils import RecordingRandomSearch
@@ -23,76 +28,165 @@ from test._autotuner_test_utils import _cute_flash_test_config_spec
 from test._autotuner_test_utils import without_env_var
 
 import helion
+from helion import exc
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
+from helion._testing import matchesBackends
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfXPU
+from helion._testing.search_harness import mock_kernel
+from helion._testing.search_harness import mock_search
+from helion._testing.search_harness import prepare_search
+from helion._testing.search_harness import skip_accuracy_baseline
+from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import LFBOPatternSearch
+from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import PatternSearch
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.base_search import population_statistics
+from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import _compile_config_failure_source_hash
+from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.finite_search import FiniteSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import StrictLocalAutotuneCache
 from helion.autotuner.logger import AutotuningLogger
+from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.metrics import KernelMetadata
 from helion.autotuner.pattern_search import InitialPopulationStrategy
+from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.search_space_logger import canonical_config_id
 import helion.language as hl
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+class TestWorkerStartTimeoutSetting(TestCase):
+    def test_rejects_non_positive_timeout(self) -> None:
+        for value in (0, -1):
+            with self.assertRaisesRegex(
+                ValueError, "autotune_worker_start_timeout must be a positive"
+            ):
+                Settings(autotune_worker_start_timeout=value)
+        with (
+            patch.dict(os.environ, {"HELION_AUTOTUNE_WORKER_START_TIMEOUT": "0"}),
+            self.assertRaisesRegex(
+                ValueError, "autotune_worker_start_timeout must be a positive"
+            ),
+        ):
+            Settings()
+
+    def test_accepts_positive_timeout_and_default(self) -> None:
+        self.assertEqual(
+            Settings(autotune_worker_start_timeout=7).autotune_worker_start_timeout, 7
+        )
+        with patch.dict(os.environ, {"HELION_AUTOTUNE_WORKER_START_TIMEOUT": "15"}):
+            self.assertEqual(Settings().autotune_worker_start_timeout, 15)
+        with without_env_var("HELION_AUTOTUNE_WORKER_START_TIMEOUT"):
+            self.assertIsNone(Settings().autotune_worker_start_timeout)
+
+
+class TestSplitKReductionSetting(TestCase):
+    @pytest.mark.cpu_only
+    def test_defaults_to_fp32_partials(self) -> None:
+        # Helion's own default: split-K searched, its partials summed in fp32.
+        with without_env_var("HELION_SPLIT_K_REDUCTION"):
+            self.assertEqual(Settings().split_k_reduction, "accumulator")
+        with patch.dict(os.environ, {"HELION_SPLIT_K_REDUCTION": "none"}):
+            self.assertEqual(Settings().split_k_reduction, "none")
+        with self.assertRaisesRegex(ValueError, "split_k_reduction must be one of"):
+            Settings(split_k_reduction="fp32")
+
+
+class TestAutotunePrecompileSetting(TestCase):
+    @pytest.mark.cpu_only
+    def test_defaults_to_fork(self) -> None:
+        # The default mode, which starts CuTe's render workers and Triton's
+        # precompile pool; the render pool's tests bind with it explicitly.
+        with without_env_var("HELION_AUTOTUNE_PRECOMPILE"):
+            self.assertEqual(Settings().autotune_precompile, "fork")
+        with patch.dict(os.environ, {"HELION_AUTOTUNE_PRECOMPILE": "0"}):
+            self.assertIsNone(Settings().autotune_precompile)
+
+
+class _NarrowingSearch(BaseSearch):
+    """A search that narrows the compile deadline, as
+    ``set_adaptive_compile_timeout`` does, then picks the default config or,
+    with ``finds_none``, finds no config."""
+
+    finds_none = False
+
+    def _autotune(self) -> helion.Config:
+        self.settings.autotune_compile_timeout = 5
+        if self.finds_none:
+            raise exc.NoConfigFound
+        return self.config_spec.default_config()
+
+
+class TestAdaptiveCompileTimeout(TestCase):
+    def test_a_search_restores_the_compile_timeout_it_narrowed(self) -> None:
+        # The kernel's settings are shared by every shape the kernel is bound
+        # to: the next shape's search inherited the deadline this one
+        # narrowed, so its precompiles (and a precompiled accuracy baseline)
+        # were killed sooner than configured.
+        for finds_none in (False, True):
+            with self.subTest(finds_none=finds_none):
+                settings = Settings(
+                    autotune_compile_timeout=60, autotune_log_level=logging.CRITICAL
+                )
+                search = _NarrowingSearch(
+                    mock_kernel(settings, get_cached_path=lambda config: None), ()
+                )
+                search.finds_none = finds_none
+                with skip_accuracy_baseline():
+                    if finds_none:
+                        with self.assertRaises(exc.NoConfigFound):
+                            search.autotune()
+                    else:
+                        search.autotune()
+                self.assertEqual(settings.autotune_compile_timeout, 60)
+
 
 @onlyBackends(["triton", "cute"])
 class TestAutotuneBudget(TestCase):
-    def _make_search(self, settings: Settings) -> BaseSearch:
-        # NOTE: construct via __init__ (mock kernel) instead of hand-mirroring
-        # its attributes, so new __init__ fields don't need to be added here.
-        config_spec = SimpleNamespace(
-            backend=SimpleNamespace(supports_precompile=lambda: True),
-            default_config=lambda: helion.Config(block_sizes=[1]),
-            compiler_seed_timeout_retry_repetitions=None,
-            cute_flash_search_enabled=False,
-        )
-        kernel = SimpleNamespace(
+    @staticmethod
+    def _bound_stub(settings: Settings) -> SimpleNamespace:
+        """What ``CuteBackend.autotune`` reads of a bound kernel: its
+        settings, and the CuTe state of its environment, which holds what a
+        search compiled and is cleared when the next one starts."""
+        from helion._compiler.cute.backend import CuteBackend
+
+        return SimpleNamespace(
             settings=settings,
-            config_spec=config_spec,
-            format_kernel_decorator=lambda config, s: "decorator",
-            to_triton_code=lambda config: "code",
-            maybe_log_repro=lambda log_func, args, config=None: None,
-            supports_subprocess_benchmark=lambda: False,
-            env=SimpleNamespace(process_group_name=None),
+            env=SimpleNamespace(backend_state=CuteBackend().new_env_state()),
         )
-        search = BaseSearch(kernel, ())
-        with patch.object(
-            LocalBenchmarkProvider,
-            "_compute_baseline",
-            return_value=(None, [], None),
-        ):
-            search._prepare()
-        return search
 
     def test_setting_default_is_none(self) -> None:
         with without_env_var("HELION_AUTOTUNE_BUDGET_SECONDS"):
             settings = Settings()
         self.assertIsNone(settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
     def test_cute_backend_uses_default_autotune_budget_without_mutating(self) -> None:
         from helion._compiler.backend import Backend
-        from helion._compiler.backend import CuteBackend
         from helion._compiler.cute.backend import _CUTE_DEFAULT_AUTOTUNE_BUDGET_SECONDS
+        from helion._compiler.cute.backend import CuteBackend
 
         settings = Settings(
             autotune_budget_seconds=None,
             autotune_effort="quick",
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
         observed_budgets: list[int | None] = []
 
         def fake_autotune(self_, bound_kernel_, args, **kwargs):
@@ -107,16 +201,17 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(observed_budgets, [_CUTE_DEFAULT_AUTOTUNE_BUDGET_SECONDS])
         self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
     def test_cute_backend_leaves_full_autotune_unbudgeted_by_default(self) -> None:
         from helion._compiler.backend import Backend
-        from helion._compiler.backend import CuteBackend
+        from helion._compiler.cute.backend import CuteBackend
 
         settings = Settings(
             autotune_budget_seconds=None,
             autotune_effort="full",
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
         observed_budgets: list[int | None] = []
 
         def fake_autotune(self_, bound_kernel_, args, **kwargs):
@@ -131,16 +226,17 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(observed_budgets, [None])
         self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
     def test_cute_backend_restores_default_autotune_budget_on_error(self) -> None:
         from helion._compiler.backend import Backend
-        from helion._compiler.backend import CuteBackend
+        from helion._compiler.cute.backend import CuteBackend
 
         settings = Settings(
             autotune_budget_seconds=None,
             autotune_effort="quick",
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
 
         with (
             patch.object(
@@ -155,15 +251,42 @@ class TestAutotuneBudget(TestCase):
 
         self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
+    def test_cute_backend_installs_no_budget_where_a_search_does_not_start(
+        self,
+    ) -> None:
+        """The start of a search runs ahead of the default budget: one that
+        raises leaves the settings as they are."""
+        from helion._compiler.cute import runtime_hooks
+        from helion._compiler.cute.backend import CuteBackend
+
+        settings = Settings(
+            autotune_budget_seconds=None,
+            autotune_effort="quick",
+            autotune_log_level=logging.CRITICAL,
+        )
+        bound_kernel = self._bound_stub(settings)
+
+        with (
+            patch.object(
+                runtime_hooks, "begin_search", side_effect=RuntimeError("no start")
+            ),
+            self.assertRaisesRegex(RuntimeError, "no start"),
+        ):
+            CuteBackend().autotune(bound_kernel, ())
+
+        self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
+
+    @pytest.mark.cpu_only
     def test_cute_backend_preserves_explicit_autotune_budget(self) -> None:
         from helion._compiler.backend import Backend
-        from helion._compiler.backend import CuteBackend
+        from helion._compiler.cute.backend import CuteBackend
 
         settings = Settings(
             autotune_budget_seconds=42,
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
         observed_budgets: list[int | None] = []
 
         def fake_autotune(self_, bound_kernel_, args, **kwargs):
@@ -196,7 +319,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=None,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         search._autotune_budget_start = time.perf_counter() - 1e9
         self.assertEqual(list(search._budgeted_range(1, 4)), [1, 2, 3])
 
@@ -205,7 +328,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=600,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         self.assertEqual(list(search._budgeted_range(1, 4)), [1, 2, 3])
 
     def test_budget_stops_range_when_elapsed_exceeds(self) -> None:
@@ -213,7 +336,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=1,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         search._autotune_budget_start = time.perf_counter() - 2.0
         search.log = Mock()
         self.assertEqual(list(search._budgeted_range(10)), [])
@@ -224,7 +347,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=600,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         search.config_spec.cute_flash_search_enabled = True
         search.kernel.env.process_group_name = "autotune"
 
@@ -241,7 +364,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=600,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         search.kernel.env.process_group_name = "autotune"
 
         with patch(
@@ -266,17 +389,12 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=60,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         search._autotune_budget_start = time.perf_counter() - 100.0
         self.assertEqual(list(search._budgeted_range(1)), [])
 
         search._prepared = False
-        with patch.object(
-            LocalBenchmarkProvider,
-            "_compute_baseline",
-            return_value=(None, [], None),
-        ):
-            search._prepare()
+        prepare_search(search)
         self.assertEqual(list(search._budgeted_range(1)), [0])
 
     def test_budget_zero_immediately_exhausts(self) -> None:
@@ -284,7 +402,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=0,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         time.sleep(0.001)
         self.assertEqual(list(search._budgeted_range(10)), [])
 
@@ -390,7 +508,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=1,
             autotune_log_level=logging.CRITICAL,
         )
-        search = self._make_search(settings)
+        search = mock_search(settings)
         self.assertEqual(
             search.benchmark_provider.budget_exceeded_fn,
             search._autotune_budget_exceeded,
@@ -451,7 +569,8 @@ class TestAutotuneBudget(TestCase):
             cute_flash_search_enabled=False,
             compiler_seed_timeout_retry_repetitions=None,
             backend=SimpleNamespace(
-                should_deduplicate_generated_sources=lambda config_spec: False
+                classify_autotune_exception=lambda error: None,
+                should_deduplicate_generated_sources=lambda config_spec: False,
             ),
         )
         provider.args = ()
@@ -464,6 +583,8 @@ class TestAutotuneBudget(TestCase):
             num_successful_candidate_measurements=0,
             num_unique_sources=0,
             num_source_deduplications=0,
+            num_worker_job_exceptions=0,
+            num_isolated_rebenchmark_exceptions=0,
             num_generations=0,
             kernel_source="",
         )
@@ -536,6 +657,116 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(provider._autotune_metrics.num_unique_sources, 2)
         self.assertEqual(provider._autotune_metrics.num_source_deduplications, 2)
 
+    def _deduplicating_provider(self, timings):
+        """A stub provider that deduplicates generated sources, on a kernel
+        whose configs with an even ``block_sizes[0]`` are one source and
+        whose timings come from ``timings`` in order."""
+        provider = self._make_stub_provider()
+        provider.config_spec.backend = SimpleNamespace(
+            classify_autotune_exception=lambda error: None,
+            generated_source_hash=lambda fn: fn.source_hash,
+            should_deduplicate_generated_sources=lambda config_spec: True,
+        )
+
+        def compile_config(config, allow_print):
+            def fn():
+                return None
+
+            block_size = config.block_sizes[0]
+            fn.source_hash = "even" if block_size % 2 == 0 else str(block_size)
+            return fn
+
+        provider.kernel.compile_config = compile_config
+        provider._benchmark_function = Mock(side_effect=timings)
+        return provider
+
+    @pytest.mark.cpu_only
+    def test_fresh_source_timings_time_a_source_the_provider_holds(self) -> None:
+        """A provider that deduplicates settles a config whose source it has
+        timed with that first reading; inside ``fresh_source_timings`` every
+        config is timed, and the record is the first reading afterwards."""
+        provider = self._deduplicating_provider([1.0, 3.0, 1.5, 1.6, 3.5])
+        configs = [helion.Config(block_sizes=[size]) for size in (2, 3, 4)]
+
+        first = provider.benchmark(configs)
+        self.assertTrue(provider.settles_source_aliases())
+        with provider.fresh_source_timings():
+            self.assertFalse(provider.settles_source_aliases())
+            again = provider.benchmark(configs)
+        later = provider.benchmark([helion.Config(block_sizes=[6])])
+
+        self.assertEqual(
+            [(result.perf, result.status) for result in first],
+            [(1.0, "ok"), (3.0, "ok"), (1.0, "deduplicated")],
+        )
+        # Each config is timed again, the two configs of one source included.
+        self.assertEqual(
+            [(result.perf, result.status) for result in again],
+            [(1.5, "ok"), (1.6, "ok"), (3.5, "ok")],
+        )
+        self.assertEqual(provider._benchmark_function.call_count, 5)
+        self.assertEqual((later[0].perf, later[0].status), (1.0, "deduplicated"))
+        self.assertTrue(provider.settles_source_aliases())
+
+    @pytest.mark.cpu_only
+    def test_provider_reports_no_aliases_once_torch_distributed_is_up(self) -> None:
+        """Every rank keeps the same benchmark loop, so a provider of a
+        process with torch.distributed initialized deduplicates nothing and
+        says so."""
+        provider = self._deduplicating_provider([])
+
+        self.assertTrue(provider.settles_source_aliases())
+        with patch(
+            "helion.autotuner.benchmark_provider.dist.is_initialized",
+            return_value=True,
+        ):
+            self.assertFalse(provider._effective_source_dedup_enabled())
+            self.assertFalse(provider.settles_source_aliases())
+
+    @pytest.mark.cpu_only
+    def test_multi_shape_rebenchmark_times_sources_its_children_hold(self) -> None:
+        """The children of a multi-shape search deduplicate generated
+        sources on a backend that asks for it.  A re-timing of the joint
+        configs still times every shape of every config: it does not come
+        back with the children's first readings."""
+        children = [
+            self._deduplicating_provider([1.0, 3.0, 1.5, 3.5, 1.6]),
+            self._deduplicating_provider([2.0, 6.0, 3.0, 7.0, 3.2]),
+        ]
+        provider = MultiShapeBenchmarkProvider.__new__(MultiShapeBenchmarkProvider)
+        provider.kernel = children[0].kernel
+        provider.settings = children[0].settings
+        provider.config_spec = SimpleNamespace(normalize=lambda config: None)
+        provider.args = _MultiShapeAutotuneArgs(
+            cases=tuple((child.kernel, ()) for child in children),
+            aggregation="max",
+            relative_to=None,
+            cache_tag=None,
+            workload_key=("workload",),
+        )
+        provider.log = children[0].log
+        provider._autotune_metrics = AutotuneMetrics()
+        provider.children = children
+        provider._collect_effective_source_repairs = False
+        provider._original_configs_by_materialized_key = {}
+        provider._anchor_fns_by_materialized_key = {}
+        configs = [helion.Config(block_sizes=[size]) for size in (2, 3, 4)]
+
+        first = provider.benchmark(configs)
+        again = provider.rebenchmark(
+            configs, [result.perf for result in first], desc="verifying"
+        )
+
+        # The third config repeats the first one's source on both shapes:
+        # no child timed it, and the joint result is an ordinary one.
+        self.assertEqual([result.perf for result in first], [2.0, 6.0, 2.0])
+        self.assertEqual([result.status for result in first], ["ok", "ok", "ok"])
+        self.assertFalse(provider.settles_source_aliases())
+        # The re-timing times all three configs on both shapes.
+        self.assertEqual(again, [3.0, 7.0, 3.2])
+        for child in children:
+            self.assertEqual(child._benchmark_function.call_count, 5)
+
     def test_trial_timestamps_track_measurements_and_new_source_aliases(self) -> None:
         provider = self._make_stub_provider()
         provider.config_spec.backend = SimpleNamespace(
@@ -589,6 +820,7 @@ class TestAutotuneBudget(TestCase):
             cute_flash_search_enabled=True,
             compiler_seed_timeout_retry_repetitions=None,
             backend=SimpleNamespace(
+                classify_autotune_exception=lambda error: None,
                 generated_source_hash=lambda fn: fn.source_hash,
                 should_deduplicate_generated_sources=lambda config_spec: True,
             ),
@@ -686,6 +918,7 @@ class TestAutotuneBudget(TestCase):
             cute_flash_search_enabled=True,
             compiler_seed_timeout_retry_repetitions=None,
             backend=SimpleNamespace(
+                classify_autotune_exception=lambda error: None,
                 generated_source_hash=lambda fn: fn.source_hash,
                 should_deduplicate_generated_sources=lambda config_spec: True,
             ),
@@ -766,6 +999,7 @@ class TestAutotuneBudget(TestCase):
             cute_flash_search_enabled=True,
             compiler_seed_timeout_retry_repetitions=None,
             backend=SimpleNamespace(
+                classify_autotune_exception=lambda error: None,
                 generated_source_hash=lambda fn: fn.source_hash,
                 should_deduplicate_generated_sources=lambda config_spec: True,
             ),
@@ -897,6 +1131,9 @@ class TestAutotuneBudget(TestCase):
         compiler_seed_alias = helion.Config(block_sizes=[2])
         provider.set_compiler_seed_configs([compiler_seed_alias])
 
+        # Without a precompile pool the representative is timed before the
+        # alias is compiled, so its source is not yet known to be a compiler
+        # seed's; the alias then reuses the representative's measurement.
         with patch.object(
             LocalBenchmarkProvider,
             "_benchmark_function",
@@ -905,10 +1142,29 @@ class TestAutotuneBudget(TestCase):
             results = provider.benchmark([representative, compiler_seed_alias])
 
         self.assertEqual([result.perf for result in results], [1.0, 1.0])
-        benchmark.assert_called_once_with(
-            representative,
-            results[0].fn,
-            effective_source_hash="shared",
+        self.assertEqual([result.status for result in results], ["ok", "deduplicated"])
+        benchmark.assert_called_once_with(representative, results[0].fn)
+
+        # When the representative fails, the compiler seed alias is timed on
+        # its own and marks the shared source for the timeout retry.
+        provider._effective_source_hashes.clear()
+        provider._effective_source_results.clear()
+        provider._compiler_seed_source_hashes.clear()
+        with patch.object(
+            LocalBenchmarkProvider,
+            "_benchmark_function",
+            side_effect=[math.inf, 1.0],
+        ) as benchmark:
+            results = provider.benchmark([representative, compiler_seed_alias])
+
+        self.assertEqual([result.perf for result in results], [1.0, 1.0])
+        self.assertEqual(
+            [call.kwargs for call in benchmark.call_args_list],
+            [{}, {"effective_source_hash": "shared"}],
+        )
+        self.assertEqual(
+            [call.args[0] for call in benchmark.call_args_list],
+            [representative, compiler_seed_alias],
         )
 
     def test_compiler_seed_source_provenance_survives_batches(self) -> None:
@@ -1000,7 +1256,7 @@ class TestAutotuneBudget(TestCase):
 
         self.assertEqual([result.perf for result in results], [1.0, math.inf, math.inf])
         self.assertEqual(
-            [result.status for result in results], ["ok", "error", "error"]
+            [result.status for result in results], ["ok", "skipped", "skipped"]
         )
         self.assertEqual([result.config for result in results], configs)
         self.assertEqual(provider._autotune_metrics.num_source_deduplications, 0)
@@ -1253,7 +1509,9 @@ class TestAutotuneBudget(TestCase):
         search._pinned_finalist_members = {}
         search.config_spec = SimpleNamespace(
             backend=SimpleNamespace(
-                generated_source_hash=lambda fn: getattr(fn, "source_hash", None)
+                generated_source_hash=lambda fn: getattr(fn, "source_hash", None),
+                # (a search that keeps its aliases records a repaired member)
+                collapses_generated_source_aliases=lambda config_spec: False,
             )
         )
         search.train_configs = [copy.deepcopy(config)]
@@ -1462,7 +1720,7 @@ class TestAutotuneBudget(TestCase):
             self.assertFalse(provider._effective_source_dedup_enabled())
 
     def test_cute_backend_reports_attached_generated_source_hash(self) -> None:
-        from helion._compiler.backend import CuteBackend
+        from helion._compiler.cute.backend import CuteBackend
 
         backend = CuteBackend()
         compiled = SimpleNamespace(
@@ -1476,7 +1734,8 @@ class TestAutotuneBudget(TestCase):
         self.assertTrue(
             backend.should_deduplicate_generated_sources(_cute_flash_test_config_spec())
         )
-        self.assertFalse(
+        # Every CuTe search times a generated source once, not only flash.
+        self.assertTrue(
             backend.should_deduplicate_generated_sources(
                 SimpleNamespace(cute_flash_search_enabled=False)
             )
@@ -1526,7 +1785,7 @@ class TestAutotuneBudget(TestCase):
         self.assertLessEqual(compiled_count[0], 2)
         self.assertLessEqual(compiled_finite, compiled_count[0])
         for r in results[compiled_count[0] :]:
-            self.assertEqual(r.status, "error")
+            self.assertEqual(r.status, "skipped")
             self.assertEqual(r.perf, float("inf"))
         for r in results:
             self.assertIsInstance(r, BenchmarkResult)
@@ -1534,10 +1793,9 @@ class TestAutotuneBudget(TestCase):
         self.assertGreater(budget_calls[0], 0)
 
     def test_benchmark_provider_short_circuits_benchmark_loop(self) -> None:
-        """If compilation finishes cleanly and the budget only fires
-        partway through the benchmark loop, remaining configs must be
-        left at the default ``perf=inf, status="error"`` slots while the
-        earlier benchmarked configs keep their measured perf.
+        """If the budget fires partway through the batch, the remaining
+        configs must come back as ``perf=inf, status="skipped"`` slots while
+        the earlier benchmarked configs keep their measured perf.
         """
         from helion.autotuner.benchmark_provider import BenchmarkResult
         from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
@@ -1574,9 +1832,9 @@ class TestAutotuneBudget(TestCase):
         # First few entries have finite measured perf.
         finite_count = sum(1 for r in results if math.isfinite(r.perf))
         self.assertEqual(finite_count, benchmark_count[0])
-        # The tail entries must be the inf/error defaults.
+        # The tail entries were never attempted.
         for r in results[benchmark_count[0] :]:
-            self.assertEqual(r.status, "error")
+            self.assertEqual(r.status, "skipped")
             self.assertEqual(r.perf, float("inf"))
         for r in results:
             self.assertIsInstance(r, BenchmarkResult)
@@ -1603,7 +1861,7 @@ class TestAutotuneBudget(TestCase):
         # run on the Torch current stream, so CUDA-event timing is accurate
         # and subprocess benchmark jobs must NOT switch to the wall-clock
         # path that charges per-launch host overhead to the kernel.
-        from helion._compiler.backend import CuteBackend
+        from helion._compiler.cute.backend import CuteBackend
 
         backend = CuteBackend()
         self.assertIsNone(backend.get_do_bench())
@@ -1627,12 +1885,576 @@ class TestAutotuneBudget(TestCase):
             def get_do_bench(self):
                 return do_bench_generic
 
+            def prefers_wall_clock_bench(self) -> bool:
+                return False
+
         provider = self._make_stub_provider()
         provider.kernel.supports_subprocess_benchmark = lambda: True
         provider.config_spec = SimpleNamespace(backend=OtherBackend())
 
         self.assertFalse(provider._subprocess_benchmark_enabled())
         self.assertFalse(provider._subprocess_benchmark_uses_wall_clock())
+
+    def test_mtia_device_disables_subprocess_benchmark(self) -> None:
+        # The MTIA runtime reserves the whole device for its first client,
+        # so a spawned worker cannot open it while this process holds it.
+        from helion._compiler.cute.backend import CuteBackend
+
+        backend = CuteBackend()
+        self.assertIsNone(backend.get_do_bench())
+
+        provider = self._make_stub_provider()
+        provider.kernel.supports_subprocess_benchmark = lambda: True
+        provider.kernel.env = SimpleNamespace(
+            process_group_name=None, device=SimpleNamespace(type="mtia")
+        )
+        provider.config_spec = SimpleNamespace(backend=backend)
+
+        self.assertFalse(provider._subprocess_benchmark_enabled())
+
+    def test_mutated_args_keep_subprocess_benchmark(self) -> None:
+        # A kernel writing into an ``out`` argument (most examples) must still
+        # compile and run in the killable worker: a stalled or crashing JIT of
+        # one config otherwise takes down the whole autotune.
+        from helion._compiler.cute.backend import CuteBackend
+
+        provider = self._make_stub_provider()
+        provider.kernel.supports_subprocess_benchmark = lambda: True
+        provider.config_spec = SimpleNamespace(backend=CuteBackend())
+        provider.mutated_arg_indices = [3]
+
+        self.assertTrue(provider._subprocess_benchmark_enabled())
+        self.assertTrue(provider._subprocess_accuracy_check_enabled())
+
+    def test_missing_device_env_does_not_break_subprocess_check(self) -> None:
+        # Stub kernels mock env without a device; the MTIA carve-out must
+        # tolerate that instead of raising AttributeError.
+        from helion._compiler.cute.backend import CuteBackend
+
+        provider = self._make_stub_provider()
+        provider.kernel.supports_subprocess_benchmark = lambda: True
+        provider.config_spec = SimpleNamespace(backend=CuteBackend())
+
+        self.assertTrue(provider._subprocess_benchmark_enabled())
+
+    def test_exemption_is_bounded_when_nothing_compiles(self) -> None:
+        """Past the budget at most three more candidates are attempted while
+        nothing has been measured, and a cut batch still surfaces its first
+        compile error."""
+        for raise_if_no_viable_config in (False, True):
+            with self.subTest(raise_if_no_viable_config=raise_if_no_viable_config):
+                provider = self._make_stub_provider()
+                compiles: list[helion.Config] = []
+
+                def compile_config(config, allow_print, compiles=compiles):
+                    compiles.append(config)
+                    raise RuntimeError(f"nope {len(compiles)}")
+
+                provider.kernel.compile_config = compile_config
+                provider.set_budget_exceeded_fn(lambda: True)
+                configs = [helion.Config(block_sizes=[i]) for i in range(1, 9)]
+                if raise_if_no_viable_config:
+                    with self.assertRaisesRegex(RuntimeError, "nope 1"):
+                        provider.benchmark(configs, raise_if_no_viable_config=True)
+                else:
+                    results = provider.benchmark(
+                        configs, raise_if_no_viable_config=False
+                    )
+                    self.assertEqual(
+                        [r.status for r in results], ["error"] * 3 + ["skipped"] * 5
+                    )
+                    error = provider.take_no_viable_config_error()
+                    self.assertIsInstance(error, RuntimeError)
+                    self.assertEqual(str(error), "nope 1")
+                    self.assertIs(provider.batch_first_compile_error, error)
+                self.assertEqual(len(compiles), 3)
+
+    @pytest.mark.cpu_only
+    def test_a_batch_names_the_configs_the_backend_declined(self) -> None:
+        """A config the backend declines when it generates its code is an
+        error like any other compile failure, and the batch names it: nothing
+        was compiled for it. Not a config that fails another way, not a
+        config of the batch before, and none in a process group, whose ranks
+        need not decline alike."""
+        raised = {
+            2: exc.InvalidConfig("an invalid config"),
+            3: RuntimeError("a bug"),
+            4: exc.BackendUnsupported("cute", "this structure"),
+        }
+
+        def compile_config(config, allow_print):
+            error = raised.get(config.block_sizes[0])
+            if error is not None:
+                raise error
+            return lambda *args, **kwargs: None
+
+        def bench(self_, config, fn, **kwargs):
+            self_._autotune_metrics.num_configs_tested += 1
+            return 1.0
+
+        configs = [helion.Config(block_sizes=[i]) for i in range(1, 6)]
+        for group, declined in ((None, [configs[1], configs[3]]), ("ranks", [])):
+            with self.subTest(process_group_name=group):
+                provider = self._make_stub_provider()
+                provider.kernel.compile_config = compile_config
+                provider.kernel.env.process_group_name = group
+                self.assertEqual(list(provider.batch_declined_configs), [])
+                with patch.object(
+                    LocalBenchmarkProvider, "_benchmark_function", new=bench
+                ):
+                    results = provider.benchmark(
+                        configs, raise_if_no_viable_config=False
+                    )
+                    self.assertEqual(
+                        [r.status for r in results],
+                        ["ok", "error", "error", "error", "ok"],
+                    )
+                    self.assertEqual(list(provider.batch_declined_configs), declined)
+                    provider.benchmark(configs[:1], raise_if_no_viable_config=False)
+                self.assertEqual(list(provider.batch_declined_configs), [])
+
+    def test_exemption_counts_runtime_failures(self) -> None:
+        provider = self._make_stub_provider()
+        provider.set_budget_exceeded_fn(lambda: True)
+        perfs = iter([math.inf, 1.0, 1.0, 1.0])
+
+        def bench(self_, config, fn, **kwargs):
+            self_._autotune_metrics.num_configs_tested += 1
+            return next(perfs)
+
+        configs = [helion.Config(block_sizes=[i]) for i in range(1, 5)]
+        with patch.object(LocalBenchmarkProvider, "_benchmark_function", new=bench):
+            results = provider.benchmark(configs, raise_if_no_viable_config=False)
+        # The first attempt fails at runtime and uses one exemption; the
+        # second succeeds; nothing more is attempted.
+        self.assertEqual(
+            [r.status for r in results], ["error", "ok", "skipped", "skipped"]
+        )
+
+    def _rank_batch(
+        self,
+        pool,
+        peer,
+        compile_config=None,
+        budget_exceeded=None,
+        sizes=(1, 2),
+        measured=0,
+        **kwargs,
+    ):
+        """One rank's batch of a config per block size of a kernel in the
+        process group "ranks", where ``peer(position, obj)`` is what the
+        other rank gathers at this rank's collective number ``position``, of
+        ``obj``. The rank's search has ``measured`` successful measurements
+        before the batch, and a config that reaches the timing reads 1.0 ms.
+        Returns the provider, the statuses the batch returned or the error
+        it raised, and what this rank gathered."""
+        provider = self._make_stub_provider()
+        provider.kernel.env = SimpleNamespace(process_group_name="ranks")
+        provider._autotune_metrics.num_successful_candidate_measurements = measured
+        if compile_config is not None:
+            provider.kernel.compile_config = compile_config
+        if budget_exceeded is not None:
+            provider.set_budget_exceeded_fn(budget_exceeded)
+        gathered: list[object] = []
+
+        def all_gather_object(obj, process_group_name):
+            self.assertEqual(process_group_name, "ranks")
+            gathered.append(copy.deepcopy(obj))
+            return [obj, peer(len(gathered) - 1, obj)]
+
+        def timed(self_, config, fn, **kwargs):
+            self_._autotune_metrics.num_configs_tested += 1
+            return 1.0
+
+        with contextlib.ExitStack() as stack:
+            if pool:
+                stack.enter_context(_enable_pool_path(provider))
+            stack.enter_context(
+                patch(
+                    "helion.autotuner.benchmark_provider.all_gather_object",
+                    side_effect=all_gather_object,
+                )
+            )
+            stack.enter_context(
+                patch.object(LocalBenchmarkProvider, "_benchmark_function", new=timed)
+            )
+            try:
+                results = provider.benchmark(
+                    [helion.Config(block_sizes=[size]) for size in sizes], **kwargs
+                )
+            except RuntimeError as error:
+                return provider, error, gathered
+        return provider, [result.status for result in results], gathered
+
+    @staticmethod
+    def _no_code(config, allow_print):
+        raise RuntimeError(f"no code for {config.block_sizes[0]}")
+
+    @staticmethod
+    def _peer_that_compiled_everything(position, obj):
+        """What a rank gathers on which every config compiled: no failed
+        config, no error to share, and this rank's budget and timing answers
+        (the budget is not exceeded where this peer is used)."""
+        if isinstance(obj, list):
+            return []
+        return None if isinstance(obj, str) else obj
+
+    @pytest.mark.cpu_only
+    def test_a_rank_that_compiled_nothing_raises_past_the_batch_collectives(
+        self,
+    ) -> None:
+        """A rank of a process group on which no config of the batch compiled
+        raises that error when the batch ends, past the collectives a rank
+        joins that keeps the error (``raise_if_no_viable_config=False``). It
+        used to raise at the last config, ahead of the gather of the configs
+        whose code generation failed (and, with a pool, of the one past the
+        timing loop), where a peer that compiled the config waited for it."""
+        for pool in (False, True):
+            with self.subTest(pool=pool):
+                keeps, kept, joined = self._rank_batch(
+                    pool,
+                    self._peer_that_compiled_everything,
+                    self._no_code,
+                    raise_if_no_viable_config=False,
+                )
+                self.assertEqual(kept, ["error", "error"])
+                self.assertEqual(
+                    str(keeps.take_no_viable_config_error()), "no code for 2"
+                )
+                # The budget is asked before each compile: within it, exempt
+                # while nothing is measured, and with a pool whether this
+                # rank compiled the config before, which it never did. A
+                # streamed config is a unit of its own, and a pool's batch
+                # is one unit, with a gather of its own past the timing
+                # loop. The batch ends with the error this rank shares.
+                step = (False, True, False if pool else None)
+                self.assertEqual(
+                    joined,
+                    [
+                        *([step, step, [0, 1], {}] if pool else [step, [0], step, [1]]),
+                        "RuntimeError: no code for 2",
+                    ],
+                )
+
+                raises, raised, gathered = self._rank_batch(
+                    pool, self._peer_that_compiled_everything, self._no_code
+                )
+                # The error of the last config, as before, and not kept too.
+                self.assertIsInstance(raised, RuntimeError)
+                self.assertEqual(str(raised), "no code for 2")
+                self.assertIsNone(raises.take_no_viable_config_error())
+                self.assertEqual(gathered, joined)
+
+    @pytest.mark.cpu_only
+    def test_the_ranks_share_the_no_viable_config_error(self) -> None:
+        """A rank whose configs all compiled, in a batch whose configs all
+        failed on a peer, raises (or keeps) an ``AutotuneError`` naming the
+        peer's error, where it used to return the batch and go on with a
+        search the peer had left, into collectives the peer never joined.
+        A batch in which a config compiled on every rank shares no error."""
+        message = (
+            "No config compiled on every rank of the process group; on a peer "
+            "rank: RuntimeError: no code for 2"
+        )
+
+        def kind(obj):
+            return "error" if obj is None or isinstance(obj, str) else type(obj)
+
+        for pool in (False, True):
+            with self.subTest(pool=pool):
+                _, _, failing = self._rank_batch(
+                    pool, self._peer_that_compiled_everything, self._no_code
+                )
+
+                def peer_that_compiled_nothing(position, obj, failing=failing):
+                    # An IndexError here is a collective that rank never
+                    # joins: the wait of a peer in a real process group.
+                    self.assertEqual(kind(obj), kind(failing[position]))
+                    return failing[position]
+
+                raises, raised, gathered = self._rank_batch(
+                    pool, peer_that_compiled_nothing
+                )
+                self.assertIsInstance(raised, exc.AutotuneError)
+                self.assertEqual(str(raised), message)
+                # After NoConfigFound a caller may go on (a best-of-K trial,
+                # a stage of the LLM-seeded hybrid), which the peer's compile
+                # error does not let its rank do.
+                self.assertNotIsInstance(raised, exc.NoConfigFound)
+                self.assertIsNone(raises.take_no_viable_config_error())
+                # Each collective of this rank pairs with one of that rank's,
+                # and its last one holds no error of its own.
+                self.assertEqual(len(gathered), len(failing))
+                self.assertIsNone(gathered[-1])
+
+                keeps, kept, _ = self._rank_batch(
+                    pool, peer_that_compiled_nothing, raise_if_no_viable_config=False
+                )
+                self.assertEqual(kept, ["peer_compilation_fail"] * 2)
+                error = keeps.take_no_viable_config_error()
+                self.assertIsInstance(error, exc.AutotuneError)
+                self.assertEqual(str(error), message)
+
+                # Both configs compile on both ranks and are timed.
+                _, timed, gathered = self._rank_batch(pool, lambda position, obj: obj)
+                self.assertEqual(timed, ["ok", "ok"])
+                self.assertEqual([obj for obj in gathered if kind(obj) == "error"], [])
+
+    @pytest.mark.cpu_only
+    def test_a_compile_error_that_cannot_be_formatted_is_shared(self) -> None:
+        """The error a rank shares is read as the compile-failure report
+        reads it: an error whose ``__str__`` raises is raised as it is, past
+        the gather, where formatting it would have raised ahead of it."""
+
+        class Unprintable(RuntimeError):
+            def __str__(self) -> str:
+                raise ValueError("no message")
+
+        error = Unprintable("no code")
+
+        def compile_config(config, allow_print):
+            raise error
+
+        _, raised, gathered = self._rank_batch(
+            False, self._peer_that_compiled_everything, compile_config
+        )
+        self.assertIs(raised, error)
+        self.assertEqual(gathered[-1], "Unprintable: no code")
+
+    @pytest.mark.cpu_only
+    def test_the_ranks_agree_on_a_step_past_the_budget(self) -> None:
+        """Past the budget a few more configs compile while nothing is
+        measured, with a pool only while the batch has compiled nothing. A
+        rank read that from its own compiled configs. One that had compiled
+        a config stopped where a peer on which that config failed went on,
+        and then met, among the peer's failed configs, one it had never
+        attempted (``KeyError``). And where each rank had compiled a config
+        the other had not, both stopped ahead of a config that compiles on
+        both, with nothing left to time. The step is exempt on every rank
+        while no config has compiled on every rank, and while a rank has
+        nothing measured."""
+        attempted: list[int] = []
+
+        def peer(compiled_last, failed):
+            """A peer that, at the budget step of this rank's compile number
+            ``k``, has compiled the config before it or not
+            (``compiled_last[k]``), and whose code generation failed for the
+            batch indices ``failed``."""
+            steps = iter(compiled_last)
+
+            def answer(position, obj):
+                if isinstance(obj, tuple):
+                    return (*obj[:2], None if obj[2] is None else next(steps))
+                return failed if isinstance(obj, list) else obj
+
+            return answer
+
+        def compiles(failing=()):
+            def compile_config(config, allow_print):
+                attempted.append(config.block_sizes[0])
+                if config.block_sizes[0] in failing:
+                    raise RuntimeError(f"no code for {config.block_sizes[0]}")
+                return lambda *args, **kwargs: None
+
+            return compile_config
+
+        # Both configs compile here and fail on the peer; the budget runs
+        # out after the first compile.
+        _, statuses, gathered = self._rank_batch(
+            True,
+            peer([False, False], failed=[0, 1]),
+            compiles(),
+            budget_exceeded=lambda: bool(attempted),
+            raise_if_no_viable_config=False,
+        )
+        self.assertEqual(gathered[:2], [(False, True, False), (True, True, True)])
+        self.assertEqual(attempted, [1, 2])
+        self.assertEqual(statuses, ["peer_compilation_fail"] * 2)
+
+        # [1] compiles here only, [2] on the peer only, [4] on both; the
+        # budget runs out after the second compile.
+        attempted.clear()
+        _, statuses, gathered = self._rank_batch(
+            True,
+            peer([False, False, True], failed=[0]),
+            compiles(failing=[2]),
+            budget_exceeded=lambda: len(attempted) >= 2,
+            sizes=(1, 2, 4),
+        )
+        self.assertEqual(gathered[2], (True, True, False))
+        self.assertEqual(attempted, [1, 2, 4])
+        self.assertEqual(statuses, ["peer_compilation_fail", "error", "ok"])
+
+        # [1] compiles on both ranks and [2] fails here; the budget runs
+        # out after the second compile. [1] is what the batch has to time:
+        # no further compile is exempt, whatever became of [2].
+        attempted.clear()
+        _, statuses, gathered = self._rank_batch(
+            True,
+            peer([False, True, True], failed=[]),
+            compiles(failing=[2]),
+            budget_exceeded=lambda: len(attempted) >= 2,
+            sizes=(1, 2, 4),
+        )
+        self.assertEqual(gathered[2], (True, True, False))
+        self.assertEqual(attempted, [1, 2])
+        self.assertEqual(statuses, ["ok", "error", "skipped"])
+
+        # This rank has a measurement and the peer has none (a timing that
+        # failed there only); the budget is spent.
+        def peer_with_nothing_measured(position, obj):
+            return (obj[0], True, obj[2]) if isinstance(obj, tuple) else obj
+
+        attempted.clear()
+        _, statuses, gathered = self._rank_batch(
+            False,
+            peer_with_nothing_measured,
+            compiles(),
+            budget_exceeded=lambda: True,
+            measured=1,
+        )
+        self.assertEqual(gathered[0], (True, False, None))
+        self.assertEqual(attempted, [1, 2])
+        self.assertEqual(statuses, ["ok", "ok"])
+
+    def test_pool_timing_exemption_is_bounded(self) -> None:
+        provider = self._make_stub_provider()
+        compiles: list[helion.Config] = []
+        original_compile = provider.kernel.compile_config
+
+        def counting_compile(config, allow_print):
+            compiles.append(config)
+            return original_compile(config, allow_print)
+
+        provider.kernel.compile_config = counting_compile
+        provider.set_budget_exceeded_fn(lambda: len(compiles) >= 4)
+        timed: list[helion.Config] = []
+
+        def bench(self_, config, fn, **kwargs):
+            self_._autotune_metrics.num_configs_tested += 1
+            timed.append(config)
+            return math.inf
+
+        configs = [helion.Config(block_sizes=[i]) for i in range(1, 7)]
+        with (
+            _enable_pool_path(provider),
+            patch.object(LocalBenchmarkProvider, "_benchmark_function", new=bench),
+        ):
+            results = provider.benchmark(configs, raise_if_no_viable_config=False)
+        # Four compiled before the budget ran out (the pool compiles nothing
+        # more once the batch has compiled configs); three of them are still
+        # timed while nothing succeeds, the rest is skipped.
+        self.assertEqual(compiles, configs[:4])
+        self.assertEqual(timed, configs[:3])
+        self.assertEqual([r.status for r in results], ["error"] * 3 + ["skipped"] * 3)
+
+    def test_pool_leaves_untimed_aliases_positional_after_budget_expiry(
+        self,
+    ) -> None:
+        provider = self._make_stub_provider()
+
+        def generated_source_hash(fn):
+            return fn.source_hash
+
+        provider.config_spec = SimpleNamespace(
+            cute_flash_search_enabled=True,
+            compiler_seed_timeout_retry_repetitions=None,
+            backend=SimpleNamespace(
+                generated_source_hash=generated_source_hash,
+                should_deduplicate_generated_sources=lambda config_spec: True,
+            ),
+        )
+
+        def compile_config(config, allow_print):
+            def fn():
+                return None
+
+            block_size = config.get("block_sizes")[0]
+            fn.source_hash = "first" if block_size == 1 else "shared-tail"
+            return fn
+
+        provider.kernel.compile_config = compile_config
+        benchmark_count = [0]
+        provider.set_budget_exceeded_fn(lambda: benchmark_count[0] >= 1)
+
+        def counting_benchmark(self_, config, fn, **kwargs):
+            self_._autotune_metrics.num_configs_tested += 1
+            benchmark_count[0] += 1
+            return 1.0
+
+        configs = [
+            helion.Config(block_sizes=[1]),
+            helion.Config(block_sizes=[2]),
+            helion.Config(block_sizes=[3]),
+        ]
+        with (
+            _enable_pool_path(provider),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", new=counting_benchmark
+            ),
+        ):
+            results = provider.benchmark(configs)
+        # All three compiled; the two aliases of one source were never timed
+        # and stay positional, neither deduplicated against the other.
+        self.assertEqual([result.perf for result in results], [1.0, math.inf, math.inf])
+        self.assertEqual(
+            [result.status for result in results], ["ok", "skipped", "skipped"]
+        )
+        self.assertEqual([result.config for result in results], configs)
+        self.assertEqual(provider._autotune_metrics.num_source_deduplications, 0)
+
+    def test_pool_compiler_seed_alias_marks_source_before_the_representative(
+        self,
+    ) -> None:
+        provider = self._make_stub_provider()
+        provider.config_spec = SimpleNamespace(
+            cute_flash_search_enabled=True,
+            compiler_seed_timeout_retry_repetitions=3,
+            backend=SimpleNamespace(
+                generated_source_hash=lambda fn: "shared",
+                should_deduplicate_generated_sources=lambda config_spec: True,
+            ),
+        )
+        representative = helion.Config(block_sizes=[1])
+        compiler_seed_alias = helion.Config(block_sizes=[2])
+        provider.set_compiler_seed_configs([compiler_seed_alias])
+        # With a pool the whole batch compiles first, so the alias marks the
+        # shared source as a compiler seed's before the representative is
+        # timed and the representative gets the seed's timeout retry.
+        with (
+            _enable_pool_path(provider),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ) as benchmark,
+        ):
+            results = provider.benchmark([representative, compiler_seed_alias])
+        self.assertEqual([result.perf for result in results], [1.0, 1.0])
+        self.assertEqual([result.status for result in results], ["ok", "deduplicated"])
+        benchmark.assert_called_once_with(
+            representative, results[0].fn, effective_source_hash="shared"
+        )
+
+    def test_population_statistics_counts_skipped_separately(self) -> None:
+        members = [
+            PopulationMember(
+                lambda: None, [1.0], (), helion.Config(block_sizes=[1]), status="ok"
+            ),
+            PopulationMember(
+                lambda: None,
+                [math.inf],
+                (),
+                helion.Config(block_sizes=[2]),
+                status="skipped",
+            ),
+            PopulationMember(
+                lambda: None,
+                [math.inf],
+                (),
+                helion.Config(block_sizes=[4]),
+                status="error",
+            ),
+        ]
+        self.assertIn("error=1 skipped=1 ok=1", population_statistics(members))
 
 
 @onlyBackends(["triton", "cute"])
@@ -1943,6 +2765,9 @@ class TestForcedAutotuneSeedCachePolicy(unittest.TestCase):
     @staticmethod
     def _search(*, cute_flash: bool) -> BaseSearch:
         search = BaseSearch.__new__(BaseSearch)
+        # Model an external autotunable kernel, without a bound Helion environment.
+        search.kernel = Mock(spec=[])
+        search.args = ()
         search._skip_cache = True
         search.config_spec = SimpleNamespace(
             cute_flash_search_enabled=cute_flash,
@@ -2039,6 +2864,587 @@ class TestAutotuneCacheSelection(TestCase):
                     ValueError, "Unknown HELION_AUTOTUNE_CACHE"
                 ):
                     bound.settings.autotuner_fn(bound, args)
+
+
+def _enable_pool_path(
+    provider: LocalBenchmarkProvider,
+) -> contextlib.AbstractContextManager[object]:
+    """Put a stub provider on the precompile-pool path with no-op futures."""
+    provider.settings.autotune_precompile = "fork"
+    provider.config_spec.backend.supports_precompile = lambda: True
+    provider._jobs = 1
+    return patch.object(
+        provider,
+        "_create_precompile_future",
+        side_effect=lambda config, fn: PrecompileFuture.skip(
+            provider._precompile_context(), config, True
+        ),
+    )
+
+
+_REAL_PERF_COUNTER = time.perf_counter
+
+
+class _StubClock:
+    """``time.perf_counter`` stand-in: the seconds the stubs charge.
+
+    The compile and benchmark stubs below return at once, so each adds the
+    cost it stands in for to ``offset``; the budget checks read that sum
+    from the real time the clock was made at, plus a microsecond for every
+    reading (the clock never stands still between two of them).  The real
+    time a search takes is not in it: beside other processes a search of
+    stubs takes seconds, and the tests count configs against budgets of
+    charged seconds.
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+        self._made_at = _REAL_PERF_COUNTER()
+        self._readings = 0
+
+    def now(self) -> float:
+        self._readings += 1
+        return self._made_at + self.offset + 1e-6 * self._readings
+
+
+@skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
+@onlyBackends(["triton", "cute"])
+class TestBudgetedInitialPopulation(TestCase):
+    """The autotune budget expiring inside the initial population.
+
+    Compiles and timings are stubbed and charged to a stub clock, so a "10 s"
+    compile returns at once and every search here runs in well under a
+    second.  Each config's timing is a deterministic function of the config,
+    so two searches with one seed walk the same trajectory; the rebenchmark
+    passes and the backend's finalist preference are disabled so the stubbed
+    timings are the ones the search ranks.
+    """
+
+    COMPILE_SECONDS = 10.0
+    BENCHMARK_SECONDS = 2.0
+    PER_CONFIG_SECONDS = COMPILE_SECONDS + BENCHMARK_SECONDS
+
+    def _make_bound(
+        self, **settings: object
+    ) -> tuple[object, tuple[torch.Tensor, torch.Tensor]]:
+        # CuTe's heuristics append coverage witnesses (``cute_pair_lane_math``)
+        # to this add's populations, which these tests count from the random
+        # draws alone.
+        @helion.kernel(
+            autotune_log_level=logging.CRITICAL,
+            autotune_precompile=None,
+            autotune_benchmark_subprocess=False,
+            autotune_baseline_fn=operator.add,
+            autotune_random_seed=1234,
+            disable_autotuner_heuristics=matchesBackends(["cute"]),
+            **settings,
+        )
+        def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(a)
+            for tile in hl.tile(out.size()):
+                out[tile] = a[tile] + b[tile]
+            return out
+
+        args = (
+            torch.randn([1024], device=DEVICE),
+            torch.randn([1024], device=DEVICE),
+        )
+        return add.bind(args), args
+
+    @staticmethod
+    def _perf(config: helion.Config) -> float:
+        return 1.0 + (zlib.crc32(repr(config).encode()) % 1000) / 1000
+
+    def _run(
+        self,
+        search: PopulationBasedSearch,
+        bound: object,
+        clock: _StubClock,
+        *,
+        compile_fails: Callable[[helion.Config], bool] | None = None,
+    ) -> SimpleNamespace:
+        compiled: list[helion.Config] = []
+        benchmarked: list[helion.Config] = []
+        batches: list[tuple[list[helion.Config], list[BenchmarkResult]]] = []
+
+        def compile_config(
+            config: helion.Config, *, allow_print: bool = True
+        ) -> Callable[..., object]:
+            clock.offset += self.COMPILE_SECONDS
+            compiled.append(config)
+            if compile_fails is not None and compile_fails(config):
+                raise exc.BackendUnsupported("test", "config unsupported")
+            return lambda *args, **kwargs: None
+
+        def benchmark_function(
+            config: helion.Config, fn: object, **kwargs: object
+        ) -> float:
+            # The real one counts every attempt first.
+            search._autotune_metrics.num_configs_tested += 1
+            clock.offset += self.BENCHMARK_SECONDS
+            benchmarked.append(config)
+            return self._perf(config)
+
+        real_benchmark_batch = search.benchmark_batch
+
+        def benchmark_batch(
+            configs: list[helion.Config], **kwargs: object
+        ) -> list[BenchmarkResult]:
+            results = real_benchmark_batch(configs, **kwargs)
+            batches.append((list(configs), list(results)))
+            return results
+
+        # No final selection: the search phase owns the whole budget.
+        search.final_selection = None
+        log = Mock(wraps=search.log)
+        with (
+            patch("time.perf_counter", clock.now),
+            patch.object(bound, "compile_config", side_effect=compile_config),
+            patch.object(
+                LocalBenchmarkProvider,
+                "_benchmark_function",
+                side_effect=benchmark_function,
+            ),
+            patch.object(search, "benchmark_batch", benchmark_batch),
+            patch.object(search, "rebenchmark", lambda *args, **kwargs: None),
+            # The stubbed timings land a few tenths of a percent apart as
+            # often as not, and the backend's preference among finalists it
+            # cannot tell apart (CuTe: the kernel that releases its
+            # programmatic dependents, within 0.5%) would then pick by knob
+            # rather than by the stubbed timing these tests rank by.
+            patch.object(
+                search,
+                "_prefer_backend_preference_within_tolerance",
+                lambda after, live, **kwargs: after,
+            ),
+            patch.object(search, "log", log),
+        ):
+            best = search.autotune()
+        return SimpleNamespace(
+            best=best,
+            compiled=compiled,
+            benchmarked=benchmarked,
+            batches=batches,
+            messages=[str(call.args[0]) for call in log.call_args_list],
+        )
+
+    def _searches(
+        self,
+        bound: object,
+        args: tuple[torch.Tensor, torch.Tensor],
+        *,
+        initial_population: int,
+        max_generations: int = 1,
+    ) -> list[PopulationBasedSearch]:
+        kwargs = {
+            "initial_population": initial_population,
+            "copies": 1,
+            "max_generations": max_generations,
+        }
+        return [
+            PatternSearch(bound, args, **kwargs),
+            LFBOTreeSearch(bound, args, **kwargs),
+        ]
+
+    def test_budget_expiring_inside_the_initial_population_keeps_measured(
+        self,
+    ) -> None:
+        budget = 100
+        bound, args = self._make_bound(autotune_budget_seconds=budget)
+        for search in self._searches(bound, args, initial_population=12):
+            with self.subTest(search=type(search).__name__):
+                run = self._run(search, bound, _StubClock())
+                initial_configs, initial_results = run.batches[0]
+                self.assertEqual(len(initial_configs), 12)
+                measured = [r for r in initial_results if math.isfinite(r.perf)]
+                skipped = [r for r in initial_results if r.status == "skipped"]
+                # Half the budget pays for 4 configs of 12 s; the rest of the
+                # population is never compiled.
+                self.assertEqual(len(measured), 4)
+                self.assertEqual(len(measured) + len(skipped), 12)
+                self.assertEqual(initial_results[:4], measured)
+                # The search went on past the initial population and returned
+                # the best config it measured.
+                self.assertGreater(len(run.benchmarked), 4)
+                self.assertEqual(run.best, min(run.benchmarked, key=self._perf))
+                self.assertLessEqual(
+                    len(run.compiled) * self.PER_CONFIG_SECONDS,
+                    budget + self.PER_CONFIG_SECONDS,
+                )
+                cut = [
+                    m for m in run.messages if m.startswith("Initial population cut")
+                ]
+                self.assertEqual(len(cut), 1)
+                self.assertIn("4 of 12", cut[0])
+                self.assertIn(
+                    f"configs: {self.PER_CONFIG_SECONDS:.1f}s per config", cut[0]
+                )
+                summary = [
+                    m for m in run.messages if m.startswith("Initial population:")
+                ]
+                self.assertEqual(len(summary), 1)
+                self.assertIn("4 of 4 configs measured", summary[0])
+                self.assertIn("8 not attempted", summary[0])
+                exceeded = [
+                    m for m in run.messages if "budget" in m and "exceeded" in m
+                ]
+                # Checked before every compile once the budget is out, logged once.
+                self.assertEqual(len(exceeded), 1)
+                self.assertIn("returning best-so-far", exceeded[0])
+
+    def test_initial_population_is_sized_to_the_measured_per_config_cost(
+        self,
+    ) -> None:
+        for budget, population in ((400, 100), (1000, 100), (1000, 30)):
+            bound, args = self._make_bound(autotune_budget_seconds=budget)
+            affordable = int(0.5 * budget // self.PER_CONFIG_SECONDS)
+            expected = min(population, affordable)
+            for search in self._searches(bound, args, initial_population=population):
+                with self.subTest(
+                    search=type(search).__name__, budget=budget, population=population
+                ):
+                    run = self._run(search, bound, _StubClock())
+                    _initial_configs, initial_results = run.batches[0]
+                    measured = [r for r in initial_results if math.isfinite(r.perf)]
+                    self.assertEqual(len(measured), expected)
+                    cut = [
+                        m
+                        for m in run.messages
+                        if m.startswith("Initial population cut")
+                    ]
+                    self.assertEqual(len(cut), int(expected < population))
+
+    def test_an_ample_budget_keeps_the_search_trajectory(self) -> None:
+        for budget in (None, 10**6):
+            bound, args = self._make_bound(autotune_budget_seconds=budget)
+            for search in self._searches(
+                bound, args, initial_population=10, max_generations=3
+            ):
+                run = self._run(search, bound, _StubClock())
+                name = type(search).__name__
+                with self.subTest(search=name, budget=budget):
+                    _initial_configs, initial_results = run.batches[0]
+                    self.assertEqual(len(initial_results), 10)
+                    self.assertFalse(
+                        [r for r in initial_results if r.status == "skipped"]
+                    )
+                    self.assertFalse(
+                        [
+                            m
+                            for m in run.messages
+                            if "exceeded" in m or m.startswith("Initial population cut")
+                        ]
+                    )
+                trajectory = (run.compiled, run.benchmarked, run.best)
+                if budget is None:
+                    unbudgeted = getattr(self, "_unbudgeted", {})
+                    unbudgeted[name] = trajectory
+                    self._unbudgeted = unbudgeted
+                else:
+                    with self.subTest(search=name, budget=budget):
+                        self.assertEqual(trajectory, self._unbudgeted[name])
+
+    def test_compile_failures_are_summarized_even_when_errors_are_ignored(
+        self,
+    ) -> None:
+        bound, args = self._make_bound(
+            autotune_budget_seconds=1000, autotune_ignore_errors=True
+        )
+        (search,) = self._searches(bound, args, initial_population=10)[:1]
+        seen: dict[helion.Config, int] = {}
+
+        def every_other_compile_fails(config: helion.Config) -> bool:
+            return seen.setdefault(config, len(seen)) % 2 == 1
+
+        run = self._run(
+            search, bound, _StubClock(), compile_fails=every_other_compile_fails
+        )
+        summary = [m for m in run.messages if m.startswith("Initial population:")]
+        self.assertEqual(len(summary), 1)
+        self.assertIn("5 of 10 configs measured", summary[0])
+        self.assertIn("5 failed to compile or run", summary[0])
+        # Five configs cost a compile only, five a compile and a benchmark.
+        per_config = (5 * self.COMPILE_SECONDS + 5 * self.PER_CONFIG_SECONDS) / 10
+        self.assertIn(f"{per_config:.1f}s per config", summary[0])
+        self.assertIn("0 not attempted", summary[0])
+
+    def _seed_configs(self, search: PopulationBasedSearch) -> set[helion.Config]:
+        return {
+            search.config_gen.canonicalize_flat(flat)[1]
+            for flat in search._generate_initial_population_flat()
+        }
+
+    def test_differential_evolution_quick_population_keeps_its_fallback(
+        self,
+    ) -> None:
+        # The quick profile's seed-only population: every seed fails to
+        # compile under a budget, so the random fallback has to survive the
+        # batch, get its own share of the budget, and lead the search.
+        bound, args = self._make_bound(autotune_budget_seconds=200)
+        search = DifferentialEvolutionSearch(
+            bound,
+            args,
+            population_size=6,
+            max_generations=1,
+            initial_population_strategy=InitialPopulationStrategy.FROM_BEST_AVAILABLE,
+            best_available_pad_random=False,
+        )
+        with patch.object(BaseSearch, "_find_similar_cached_configs", return_value=[]):
+            seeds = self._seed_configs(search)
+            run = self._run(
+                search,
+                bound,
+                _StubClock(),
+                compile_fails=lambda config: config in seeds,
+            )
+        self.assertNotIn(run.best, seeds)
+        self.assertEqual(run.best, min(run.benchmarked, key=self._perf))
+        self.assertFalse([m for m in search.population if m.status == "skipped"])
+        self.assertEqual(sum(math.isfinite(m.perf) for m in search.population), 6)
+        population_statistics(search.population)
+        summaries = [
+            m
+            for m in run.messages
+            if m.startswith(("Initial population:", "Random fallback population:"))
+        ]
+        self.assertEqual(len(summaries), 2)
+        self.assertIn(
+            f"{len(seeds)} failed to compile or run (first: BackendUnsupported: "
+            "Backend 'test' does not support: config unsupported)",
+            summaries[0],
+        )
+        # Half of the 200 s budget counted from the fallback's own start (the
+        # seeds' 10 s compiles are not charged to it) pays for eight 12 s
+        # configs; the fallback is cut there, not after two configs.
+        self.assertIn(
+            "Random fallback population: 8 of 8 configs measured", summaries[1]
+        )
+
+    def test_differential_evolution_random_population_is_cut(self) -> None:
+        # Half of 112 s pays for four 12 s configs (48 s) and not five (60 s).
+        bound, args = self._make_bound(autotune_budget_seconds=112)
+        search = DifferentialEvolutionSearch(
+            bound,
+            args,
+            population_size=12,
+            max_generations=1,
+            initial_population_strategy=InitialPopulationStrategy.FROM_RANDOM,
+        )
+        run = self._run(search, bound, _StubClock())
+        initial_configs, initial_results = run.batches[0]
+        self.assertEqual(len(initial_configs), 24)
+        self.assertEqual(sum(1 for r in initial_results if math.isfinite(r.perf)), 4)
+        cut = [m for m in run.messages if m.startswith("Initial population cut")]
+        self.assertEqual(len(cut), 1)
+        self.assertIn("4 of 24", cut[0])
+        # The never-attempted configs are dropped rather than kept as failures.
+        self.assertEqual(len(search.population), 4)
+        self.assertFalse([m for m in search.population if m.status == "skipped"])
+        self.assertEqual(run.best, min(run.benchmarked, key=self._perf))
+
+    def test_cut_respects_the_initial_population_floor(self) -> None:
+        bound, args = self._make_bound(autotune_budget_seconds=100)
+        search = PatternSearch(
+            bound, args, initial_population=12, copies=1, max_generations=1
+        )
+        # Half the budget pays for four configs, but the surface needs seven.
+        with patch.object(search, "_initial_population_floor", return_value=7):
+            run = self._run(search, bound, _StubClock())
+        cut = [m for m in run.messages if m.startswith("Initial population cut")]
+        self.assertEqual(len(cut), 1)
+        self.assertIn("7 of 12", cut[0])
+        _initial_configs, initial_results = run.batches[0]
+        self.assertEqual(sum(1 for r in initial_results if math.isfinite(r.perf)), 7)
+
+    def test_initial_population_floor_follows_the_flash_qualification_prefix(
+        self,
+    ) -> None:
+        bound, args = self._make_bound()
+        search = PatternSearch(bound, args, initial_population=12)
+        self.assertEqual(search._initial_population_floor(12), 0)
+        flash = SimpleNamespace(
+            config_spec=SimpleNamespace(cute_flash_search_enabled=True),
+            config_gen=SimpleNamespace(
+                extension=SimpleNamespace(
+                    structural_qualification_prefix_count=lambda: 9,
+                ),
+            ),
+        )
+        floor = PopulationBasedSearch._initial_population_floor
+        self.assertEqual(floor(flash, 12), 9)  # pyrefly: ignore[bad-argument-type]
+        self.assertEqual(floor(flash, 5), 5)  # pyrefly: ignore[bad-argument-type]
+        self.assertEqual(floor(flash, 0), 0)  # pyrefly: ignore[bad-argument-type]
+
+    def test_cut_batch_keeps_the_first_compile_error(self) -> None:
+        # Compiles that fail after 30 s each under a 100 s budget: the batch
+        # stops long before its last config, where the error used to surface,
+        # yet the real compile error is what the search raises.
+        bound, args = self._make_bound(autotune_budget_seconds=100)
+        search = PatternSearch(
+            bound, args, initial_population=12, copies=1, max_generations=1
+        )
+        with (
+            patch.object(self, "COMPILE_SECONDS", 30.0),
+            self.assertRaisesRegex(
+                exc.BackendUnsupported, "does not support: config unsupported"
+            ),
+        ):
+            self._run(search, bound, _StubClock(), compile_fails=lambda config: True)
+
+
+@skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
+@onlyBackends(["triton", "cute"])
+class TestBudgetStopsBatches(TestCase):
+    """``LocalBenchmarkProvider.benchmark`` around an exhausted budget.
+
+    Compiles and timings are stubbed; ``events`` records the order in which
+    the provider compiles and times configs.
+    """
+
+    def _prepare(
+        self, **settings: object
+    ) -> tuple[
+        PatternSearch, object, list[tuple[str, helion.Config]], list[helion.Config]
+    ]:
+        @helion.kernel(
+            autotune_log_level=logging.CRITICAL,
+            autotune_benchmark_subprocess=False,
+            autotune_baseline_fn=operator.add,
+            autotune_random_seed=1234,
+            autotune_progress_bar=False,
+            **settings,
+        )
+        def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(a)
+            for tile in hl.tile(out.size()):
+                out[tile] = a[tile] + b[tile]
+            return out
+
+        args = (
+            torch.randn([1024], device=DEVICE),
+            torch.randn([1024], device=DEVICE),
+        )
+        bound = add.bind(args)
+        search = PatternSearch(
+            bound, args, initial_population=6, copies=1, max_generations=1
+        )
+        search._prepare()
+        configs = [
+            search.config_gen.unflatten(flat)
+            for flat in search._pad_initial_population_with_unique_random([], 6)
+        ]
+        return search, bound, [], configs
+
+    @contextlib.contextmanager
+    def _stubbed(
+        self,
+        search: PatternSearch,
+        bound: object,
+        events: list[tuple[str, helion.Config]],
+        *,
+        perf: Callable[[helion.Config], float],
+    ) -> Iterator[None]:
+        def compile_config(
+            config: helion.Config, *, allow_print: bool = True
+        ) -> Callable[..., object]:
+            events.append(("compile", config))
+            return lambda *args, **kwargs: None
+
+        def benchmark_function(
+            config: helion.Config, fn: object, **kwargs: object
+        ) -> float:
+            # The real one counts every attempt first.
+            search._autotune_metrics.num_configs_tested += 1
+            events.append(("bench", config))
+            return perf(config)
+
+        with (
+            patch.object(bound, "compile_config", side_effect=compile_config),
+            patch.object(
+                search.benchmark_provider,
+                "_benchmark_function",
+                side_effect=benchmark_function,
+            ),
+        ):
+            yield
+
+    def test_without_a_pool_each_config_is_timed_right_after_its_compile(
+        self,
+    ) -> None:
+        search, bound, events, configs = self._prepare(autotune_precompile=None)
+        with self._stubbed(search, bound, events, perf=lambda config: 1.0):
+            results = search.benchmark_provider.benchmark(configs)
+        self.assertEqual(
+            events, [(kind, c) for c in configs for kind in ("compile", "bench")]
+        )
+        self.assertEqual([r.status for r in results], ["ok"] * len(configs))
+        # Streaming records the inline compile wall time.
+        self.assertTrue(all(r.compile_time is not None for r in results))
+        self.assertEqual(search.benchmark_provider.batch_configs_started, 6)
+
+    def test_an_exhausted_budget_still_measures_the_first_config(self) -> None:
+        search, bound, events, configs = self._prepare(
+            autotune_precompile=None, autotune_budget_seconds=1
+        )
+        search._autotune_budget_start = time.perf_counter() - 10.0
+        log = Mock(wraps=search.log)
+        with (
+            patch.object(search, "log", log),
+            self._stubbed(search, bound, events, perf=lambda config: 1.0),
+        ):
+            results = search.benchmark_provider.benchmark(configs)
+        self.assertEqual(events, [("compile", configs[0]), ("bench", configs[0])])
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual([r.status for r in results[1:]], ["skipped"] * 5)
+        self.assertTrue(all(math.isinf(r.perf) for r in results[1:]))
+        self.assertEqual(search.benchmark_provider.batch_configs_started, 1)
+        # The cutoff is logged, and its promise holds: a config was measured.
+        exceeded = [
+            str(call.args[0])
+            for call in log.call_args_list
+            if "exceeded" in str(call.args[0])
+        ]
+        self.assertEqual(len(exceeded), 1)
+        self.assertIn("returning best-so-far", exceeded[0])
+        # With a measurement in hand, a later batch is skipped outright.
+        events.clear()
+        with self._stubbed(search, bound, events, perf=lambda config: 1.0):
+            later = search.benchmark_provider.benchmark(configs[:2])
+        self.assertEqual(events, [])
+        self.assertEqual([r.status for r in later], ["skipped", "skipped"])
+
+    def test_with_a_pool_compiled_configs_are_timed_until_one_succeeds(
+        self,
+    ) -> None:
+        search, bound, events, configs = self._prepare(autotune_precompile="fork")
+        provider = search.benchmark_provider
+        if not provider.compiles_ahead:
+            self.skipTest("the backend has no precompile pool")
+        # The budget runs out after four compiles; the first compiled config
+        # then fails at runtime and the second works.
+        provider.set_budget_exceeded_fn(
+            lambda: sum(1 for kind, _ in events if kind == "compile") >= 4
+        )
+        perfs = {configs[0]: math.inf, configs[1]: 1.0}
+        with (
+            patch.object(
+                provider,
+                "_create_precompile_future",
+                side_effect=lambda config, fn: PrecompileFuture.skip(
+                    provider._precompile_context(), config, True
+                ),
+            ),
+            self._stubbed(
+                search, bound, events, perf=lambda config: perfs.get(config, 2.0)
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([c for kind, c in events if kind == "compile"], configs[:4])
+        self.assertEqual([c for kind, c in events if kind == "bench"], configs[:2])
+        self.assertEqual(
+            [r.status for r in results],
+            ["error", "ok", "skipped", "skipped", "skipped", "skipped"],
+        )
 
 
 if __name__ == "__main__":

@@ -16,46 +16,92 @@ import torch
 from torch._inductor.codegen.simd import constant_repr
 
 from ...language import _decorators
+from ...language import loops
+from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import _if
+from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
-from ...language._tracing_ops import _val_to_sympy
+from ...language._tracing_ops import _new_var
+from ..ast_extension import ExtendedAST
+from ..ast_extension import LoopType
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from ..compile_environment import CompileEnvironment
 from ..dtype_utils import cast_ast
-from ..host_function import HostFunction
-from ..variable_origin import BlockSizeOrigin
+from ..type_info import GridIndexType
+from ..type_info import IterType
+from ..type_info import SequenceType
+from ..type_info import TileIndexType
 from .block_uniform import block_uniform
+from .dtypes import masked_select_dtype
+from .handler_ops import extremum_result_kind
+from .state import cute_env_state
+from .synthetic_axes import branch_scope
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Collection
+
     from ..inductor_lowering import CodegenState
 
 
 @_decorators.codegen(_get_symnode, "cute")
 def _(state: CodegenState) -> ast.AST:
-    # pyrefly: ignore [missing-attribute]
-    val = state.fx_node.meta["val"]
-    if isinstance(val, int):
-        return expr_from_string(str(val))
+    bypassed = state.device_function.cute_state.tcgen05.hier_k_bypassed_block_ids
+    if bypassed and state.fx_node is not None:
+        env = CompileEnvironment.current()
+        bid = env.resolve_block_id(state.fx_node.meta.get("val"))
+        if bid is not None and env.canonical_block_id(bid) in bypassed:
+            return expr_from_string("cutlass.Int32(0)")
+    return _get_symnode._codegen["common"](state)  # pyrefly: ignore[missing-attribute]
 
-    assert isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)), val
-    sym_expr = _val_to_sympy(val)
-    origin_info = HostFunction.current().expr_to_origin.get(sym_expr)
-    if origin_info is not None and isinstance(origin_info.origin, BlockSizeOrigin):
-        block_size_var = state.device_function.block_size_var(
-            origin_info.origin.block_id
+
+@_decorators.codegen(_for_loop, "cute")
+def _cute_for_loop_codegen(state: CodegenState) -> list[object]:
+    if (
+        state.fx_node is not None
+        and state.fx_node
+        in state.device_function.cute_state.tcgen05.k_parts_absorbed_loops
+    ):
+        # Earlier K-part loop absorbed into the chain's final K-part tcgen05
+        # pipeline: emit no loop and forward the carried accumulator unchanged.
+        args = state.ast_args[3]
+        assert isinstance(args, list)
+        return list(args)
+    if (
+        state.fx_node is not None
+        and state.fx_node
+        in state.device_function.cute_state.tcgen05.side_k_reduction_absorbed_loops
+    ):
+        # Preceding side K-reduction loop absorbed into the tcgen05 pipeline:
+        # emit no loop and forward carried values unchanged.
+        args = state.ast_args[3]
+        assert isinstance(args, list)
+        return list(args)
+    if (
+        state.fx_node is not None
+        and (
+            bypass
+            := state.device_function.cute_state.tcgen05.hier_k_bypassed_outer_loops.get(
+                state.fx_node
+            )
         )
-        if block_size_var is None:
-            return expr_from_string("1")
-        return expr_from_string(block_size_var)
-    return state.codegen.lift_symnode(
-        expr_from_string(state.sympy_expr(sym_expr)),
-        sym_expr,
-        dce=True,
-        prefix="symnode",
-    )
+        is not None
+    ):
+        inner_graph_id, k_total = bypass
+        inner_state = state._replace(
+            proxy_args=[inner_graph_id, [0], [k_total], state.proxy_args[3]],
+            ast_args=[
+                state.ast_args[0],
+                [ast.Constant(0)],
+                [ast.Constant(k_total)],
+                state.ast_args[3],
+            ],
+        )
+        return state.get_graph(inner_graph_id).codegen(inner_state)
+    return state.get_graph(state.proxy_arg(0)).codegen(state)
 
 
 @_decorators.codegen(_if, "cute")
@@ -119,7 +165,7 @@ def _(state: CodegenState) -> list[object]:
     if_body_stmts: list[ast.AST] = []
     with (
         state.codegen.set_statements(if_body_stmts),
-        state.codegen.cute_branch_scope(if_node_id, 0, divergent=not uniform),
+        branch_scope(state.codegen, if_node_id, 0, divergent=not uniform),
     ):
         if_outputs = codegen_call_with_graph(
             state.codegen, graph_info.graph, [*if_args]
@@ -129,7 +175,7 @@ def _(state: CodegenState) -> list[object]:
     else_body_stmts: list[ast.AST] = []
     with (
         state.codegen.set_statements(else_body_stmts),
-        state.codegen.cute_branch_scope(if_node_id, 1, divergent=not uniform),
+        branch_scope(state.codegen, if_node_id, 1, divergent=not uniform),
     ):
         else_outputs = codegen_call_with_graph(
             state.codegen, else_graph.graph, [*else_args]
@@ -140,14 +186,16 @@ def _(state: CodegenState) -> list[object]:
     # had before the if, but emitted values keep their DSL type (index math
     # on Int64 shape arguments, fp32 math on 16-bit tensors), which can
     # differ from the FX dtype.  A variable first defined inside both
-    # branches is pre-declared with its FX dtype in the outer scope (so CuTe
-    # DSL can also resolve it after the if/else) and both branches cast to
-    # that dtype; the phi pass later renames the else-branch's name to match
-    # the if-branch's name, so the if-branch name is the canonical one.  A
-    # variable one branch leaves unchanged keeps its type, which is only
-    # known at trace time, so the other branch casts its new value to the
-    # type of the value from before the if.  Each cast binds a fresh name:
-    # later passes read ``x = f(x)`` as a value carried across lanes.
+    # branches is pre-declared in the outer scope (so CuTe DSL can also
+    # resolve it after the if/else), a tensor with its FX dtype and a float
+    # as a Float32, and both branches cast to that type; the phi pass later
+    # renames the else-branch's name to match the if-branch's name, so the
+    # if-branch name is the canonical one.  A variable one branch leaves
+    # unchanged keeps its type, which is only known at trace time, so the
+    # other branch casts its new value to the type of the value from before
+    # the if; so do both branches for a float that was a float before the
+    # if.  Each cast binds a fresh name: later passes read ``x = f(x)`` as a
+    # value carried across lanes.
     assert graph_info.branches_outputs is not None
     backend = CompileEnvironment.current().backend
     graph_outputs = [
@@ -159,8 +207,14 @@ def _(state: CodegenState) -> list[object]:
     if_return_names, else_return_names = graph_info.get_branches_return_names(
         state, if_outputs, else_outputs
     )
-    for entries, if_name, else_name in zip(
-        graph_info.branches_outputs, if_return_names, else_return_names, strict=True
+    outer_floats = graph_info.outer_float_names(state)
+    assert graph_info.output_variables is not None
+    for entries, variable, if_name, else_name in zip(
+        graph_info.branches_outputs,
+        graph_info.output_variables,
+        if_return_names,
+        else_return_names,
+        strict=True,
     ):
         indices = {
             branch: entry
@@ -172,22 +226,49 @@ def _(state: CodegenState) -> list[object]:
         branch, index = next(iter(indices.items()))
         fx_out = graph_outputs[branch][index]
         val = fx_out.meta.get("val") if isinstance(fx_out, torch.fx.Node) else None
-        if not isinstance(val, torch.Tensor):
+        # The value the variable has ahead of the if, where the join has to
+        # keep its type: what the other branch passes through, or for a
+        # float that both branches rebind, the float they take as an
+        # argument.
+        live_in = None if len(indices) == 2 else (if_name, else_name)[1 - branch]
+        if isinstance(val, torch.Tensor):
+            dtype = val.dtype
+        elif isinstance(val, torch.SymFloat):
+            # A float (the one scalar that branches can merge) joins like a
+            # tensor, but has no FX dtype: its DSL type is a Float32 where it
+            # comes from float arguments and a Float64 where an int is mixed
+            # in (``k + 0.0``).  A float bound ahead of the if keeps the type
+            # it had; one first bound in both branches is declared with the
+            # type the launcher gives a float argument
+            # (``runtime.cute.arg_signature``).  So is one whose variable
+            # held a value of another kind ahead of the if (a tensor): both
+            # branches replace that value, and its type is not the float's.
+            # A float has no dtype to be rounded to, so its cast is exact:
+            # a branch's Float64 that would become a Float32 is refused
+            # while the DSL traces the kernel (``join_cast``).
+            dtype = torch.float32
+            if live_in is None:
+                live_in = outer_floats.get(variable)
+        else:
             continue
-        if len(indices) == 2:
+        exact = ", exact=True" if isinstance(val, torch.SymFloat) else ""
+        if live_in is None:
+            initial = f"{backend.dtype_str(dtype)}(0)"
+        else:
+            initial = state.device_function.new_var(f"{live_in}_before_if")
+            state.add_statement(statement_from_string(f"{initial} = {live_in}"))
+        if live_in is None and not exact:
             values = {
-                side: backend.cast_ast(cast("ast.AST", outputs[side][entry]), val.dtype)
+                side: backend.cast_ast(cast("ast.AST", outputs[side][entry]), dtype)
                 for side, entry in indices.items()
             }
         else:
-            live_in = (if_name, else_name)[1 - branch]
-            before = state.device_function.new_var(f"{live_in}_before_if")
-            state.add_statement(statement_from_string(f"{before} = {live_in}"))
             values = {
-                branch: expr_from_string(
-                    f"_cute_join_cast({{value}}, {before})",
-                    value=cast("ast.AST", outputs[branch][index]),
+                side: expr_from_string(
+                    f"_cute_join_cast({{value}}, {initial}{exact})",
+                    value=cast("ast.AST", outputs[side][entry]),
                 )
+                for side, entry in indices.items()
             }
         for branch, value in values.items():
             joined = state.device_function.new_var((if_name, else_name)[branch])
@@ -197,9 +278,10 @@ def _(state: CodegenState) -> list[object]:
                 )
             outputs[branch][indices[branch]] = expr_from_string(joined)
         if len(indices) == 2:
+            # CuTe DSL resolves the name behind the if only when it is
+            # defined ahead of it.
             joined = cast("ast.Name", outputs[0][indices[0]]).id
-            dtype_str = backend.dtype_str(val.dtype)
-            state.add_statement(statement_from_string(f"{joined} = {dtype_str}(0)"))
+            state.add_statement(statement_from_string(f"{joined} = {initial}"))
     if_return_names, else_return_names = graph_info.get_branches_return_names(
         state, *outputs
     )
@@ -220,45 +302,170 @@ def _(state: CodegenState) -> list[object]:
     )
 
 
+def _tile_mask_expr(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    block_ids: Collection[int] | None = None,
+) -> str | None:
+    """The mask of the active tiles over ``tensor``'s dims (of the canonical
+    ``block_ids`` only, if given), or None when no such dim has a masked
+    tile."""
+    env = CompileEnvironment.current()
+    mask_exprs: list[str] = []
+    input_sizes = [*tensor.size()]
+    for dim, size in enumerate(input_sizes):
+        if (
+            (index := env.resolve_block_id(size)) is not None
+            and (block_ids is None or env.canonical_block_id(index) in block_ids)
+            and (mask_var := state.codegen.mask_var(index)) is not None
+        ):
+            expand = state.tile_strategy.expand_str(input_sizes, dim)
+            expr = f"({mask_var}{expand})"
+            if expr not in mask_exprs:
+                mask_exprs.append(expr)
+    if not mask_exprs:
+        return None
+    return " and ".join(mask_exprs)
+
+
+def _masked_select(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    other: Callable[[torch.dtype], ast.AST],
+    block_ids: Collection[int] | None = None,
+) -> ast.AST:
+    """``(tensor if mask else other)`` for the active tiles' mask (of
+    ``block_ids`` only, if given), at ``tensor``'s dtype; ``other(dtype)``
+    renders the fallback at the dtype the select runs in.  ``tensor`` itself
+    where no such tile is masked."""
+    mask_expr = _tile_mask_expr(state, tensor, block_ids)
+    if mask_expr is None:
+        return state.ast_arg(0)
+    input_dtype = tensor.dtype
+    select_dtype = masked_select_dtype(input_dtype)
+    result = expr_from_string(
+        "({expr} if {mask} else {other})",
+        expr=cast_ast(state.ast_arg(0), select_dtype),
+        mask=expr_from_string(mask_expr),
+        other=other(select_dtype),
+    )
+    if select_dtype != input_dtype:
+        result = cast_ast(result, input_dtype)
+    return result
+
+
+def _constant_other(value: float | bool) -> Callable[[torch.dtype], ast.AST]:
+    """A masked select's constant ``value`` in the select's dtype."""
+    return lambda dtype: CompileEnvironment.current().backend.cast_ast(
+        expr_from_string(constant_repr(value)), dtype
+    )
+
+
+@_decorators.codegen(_new_var, "cute")
+def _(state: CodegenState) -> object:
+    """The plain copy of the common codegen (``kept = v``).  The copy of a
+    variable that holds an extremum's result holds it too
+    (``CuteDeviceFunctionState.extremum_results``): an extremum that reads
+    the copy chains with that extremum (``handler_ops._nan_extremum``)."""
+    copy = _new_var._codegen["common"](state)  # pyrefly: ignore[missing-attribute]
+    value = state.ast_arg(0)
+    if isinstance(copy, ast.Name) and isinstance(value, ast.Name):
+        device_function = state.device_function
+        kind = extremum_result_kind(device_function, value.id)
+        if kind is not None:
+            device_function.cute_state.extremum_results[copy.id] = kind
+    return copy
+
+
 @_decorators.codegen(_mask_to, "cute")
 def _(state: CodegenState) -> ast.AST:
     tensor = state.proxy_arg(0)
     assert isinstance(tensor, torch.Tensor)
     other = state.proxy_arg(1)
     assert isinstance(other, (int, float, bool))
+    return _masked_select(state, tensor, _constant_other(other))
 
-    mask_exprs: list[str] = []
-    input_sizes = [*tensor.size()]
-    for dim, size in enumerate(input_sizes):
-        if (
-            index := CompileEnvironment.current().resolve_block_id(size)
-        ) is not None and (mask_var := state.codegen.mask_var(index)) is not None:
-            expand = state.tile_strategy.expand_str(input_sizes, dim)
-            expr = f"({mask_var}{expand})"
-            if expr not in mask_exprs:
-                mask_exprs.append(expr)
-    if not mask_exprs:
-        return state.ast_arg(0)
-    mask_expr = " and ".join(mask_exprs)
-    input_dtype = tensor.dtype
-    # CuTe cannot select between float8 scalars; they convert to float32 and
-    # back exactly.
-    select_dtype = (
-        torch.float32
-        if input_dtype.itemsize == 1 and input_dtype.is_floating_point
-        else input_dtype
+
+@_decorators.codegen(_mask_select, "cute")
+def _(state: CodegenState) -> ast.AST:
+    tensor = state.proxy_arg(0)
+    assert isinstance(tensor, torch.Tensor)
+    block_ids = state.proxy_arg(2)
+    assert isinstance(block_ids, tuple)
+    other = state.proxy_arg(1)
+    if isinstance(other, (int, float, bool)):
+        return _masked_select(state, tensor, _constant_other(other), block_ids)
+    return _masked_select(
+        state, tensor, lambda dtype: cast_ast(state.ast_arg(1), dtype), block_ids
     )
-    expr_typed = cast_ast(state.ast_arg(0), select_dtype)
-    other_typed = CompileEnvironment.current().backend.cast_ast(
-        expr_from_string(constant_repr(other)),
-        select_dtype,
+
+
+@_decorators.codegen(loops.tile, "cute")
+def _cute_tile_codegen(state: CodegenState) -> ast.AST:
+    """Drop the collapsed unit-grid batch axis and substitute its extent into
+    the unit-M axis when ``collapse_unit_m_shared_weight_batch_pass`` turned
+    ``hl.tile([B, 1, N], block_size=[1, None, None])`` into a 2-D ``[B, N]``
+    root grid."""
+    env = CompileEnvironment.current()
+    collapses = cute_env_state(env).unit_m_batch_collapse
+    if not collapses:
+        return loops._codegen_loop_helper(state)
+
+    for_loop = ExtendedAST.current()[-2]
+    type_info = ExtendedAST.current()[-1]._type_info
+    if (
+        not isinstance(for_loop, ast.For)
+        or for_loop._loop_type != LoopType.GRID
+        or not isinstance(type_info, IterType)
+    ):
+        return loops._codegen_loop_helper(state)
+    indices_raw = (
+        type_info.inner.unpack()
+        if isinstance(type_info.inner, SequenceType)
+        else [type_info.inner]
     )
-    result = expr_from_string(
-        "({expr} if {mask} else {other})",
-        expr=expr_typed,
-        mask=expr_from_string(mask_expr),
-        other=other_typed,
+    if not all(isinstance(t, (TileIndexType, GridIndexType)) for t in indices_raw):
+        return loops._codegen_loop_helper(state)
+    block_ids = [cast("TileIndexType | GridIndexType", t).block_id for t in indices_raw]
+    collapse = collapses.get(tuple(block_ids))
+    if collapse is None:
+        return loops._codegen_loop_helper(state)
+    b_pos, m_pos = collapse
+    begin_or_end, end_arg = state.proxy_args[:2]
+    if end_arg is None:
+        ends = (
+            list(begin_or_end)
+            if isinstance(begin_or_end, (list, tuple))
+            else [begin_or_end]
+        )
+        begins: list[object] = [0] * len(ends)
+    else:
+        begins = (
+            list(begin_or_end)
+            if isinstance(begin_or_end, (list, tuple))
+            else [begin_or_end]
+        )
+        ends = list(end_arg) if isinstance(end_arg, (list, tuple)) else [end_arg]
+    ends[m_pos] = ends[b_pos]
+    begins[m_pos] = begins[b_pos]
+    new_block_ids = [bid for idx, bid in enumerate(block_ids) if idx != b_pos]
+    new_begins = [v for idx, v in enumerate(begins) if idx != b_pos]
+    new_ends = [v for idx, v in enumerate(ends) if idx != b_pos]
+    new_proxy_args = list(state.proxy_args)
+    if end_arg is None:
+        new_proxy_args[0] = new_ends
+    else:
+        new_proxy_args[0] = new_begins
+        new_proxy_args[1] = new_ends
+    if (
+        len(new_proxy_args) > 2
+        and isinstance(new_proxy_args[2], (list, tuple))
+        and len(new_proxy_args[2]) == len(block_ids)
+    ):
+        new_proxy_args[2] = [
+            v for idx, v in enumerate(new_proxy_args[2]) if idx != b_pos
+        ]
+    state.tile_strategy.codegen_grid(
+        state._replace(proxy_args=new_proxy_args), new_block_ids, None
     )
-    if select_dtype != input_dtype:
-        result = cast_ast(result, input_dtype)
-    return result
+    return expr_from_string("None")

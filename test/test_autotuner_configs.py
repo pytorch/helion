@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import pickle
+import random
 import tempfile
 from types import SimpleNamespace
 from typing import ClassVar
@@ -11,6 +13,7 @@ from unittest.mock import patch
 import torch
 
 from test._autotuner_test_utils import _SM90_HARDWARE
+from test._autotuner_test_utils import _SM90_NUM_SM
 from test._autotuner_test_utils import AutotunerTestCase
 from test._autotuner_test_utils import _get_examples_matmul
 from test._autotuner_test_utils import _pin_sm90
@@ -23,6 +26,7 @@ from helion._compiler.tile_dispatch import BlockIDStrategyMapping
 from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import DEVICE
 from helion._testing import TestCase
+from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfRocm
@@ -39,6 +43,7 @@ from helion.autotuner.config_fragment import NumThreadsFragment
 from helion.autotuner.config_fragment import NumWarpsFragment
 from helion.autotuner.config_fragment import PermutationFragment
 from helion.autotuner.config_fragment import PowerOfTwoFragment
+from helion.autotuner.config_fragment import _same_search_value
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 import helion.language as hl
@@ -76,6 +81,9 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch("torch.version.hip", None)
     @patch("torch.version.xpu", None)
     @patch("helion._hardware.get_hardware_info", return_value=_SM90_HARDWARE)
+    # The grid block floors share one program budget per grid, derived from
+    # the SM count: pin it so the journal does not depend on the test's GPU.
+    @patch("helion.autotuner.config_spec.num_compute_units", lambda: _SM90_NUM_SM)
     @skipIfRocm("config space differs on ROCm")
     @skipIfXPU("maxnreg uses CUDA-specific register query")
     @skipIfCute("golden snapshot of the Triton config space")
@@ -84,7 +92,8 @@ class TestAutotunerConfigs(AutotunerTestCase):
             torch.randn([8, 512, 512], device=DEVICE),
             torch.randn([8, 512, 512], device=DEVICE),
         )
-        spec = basic_kernels.add.bind(args).config_spec
+        # The target/capability mocks must not reuse a spec bound by another test.
+        spec = basic_kernels.add._bind_isolated(args).config_spec
         configs = ConfigGeneration(spec).random_population(10)
         self.assertExpectedJournal("\n".join(map(repr, configs)))
 
@@ -99,6 +108,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch("torch.version.hip", None)
     @patch("torch.version.xpu", None)
     @patch("helion._hardware.get_hardware_info", return_value=_SM90_HARDWARE)
+    @patch("helion.autotuner.config_spec.num_compute_units", lambda: _SM90_NUM_SM)
     @skipIfTileIR("tileir backend will ignore `warp specialization` hint")
     @skipIfRocm("config space differs on ROCm")
     @skipIfXPU("maxnreg uses CUDA-specific register query")
@@ -108,11 +118,35 @@ class TestAutotunerConfigs(AutotunerTestCase):
             torch.randn([8, 512, 512], device=DEVICE),
             torch.randn([8, 512, 512], device=DEVICE),
         )
-        spec = basic_kernels.add.bind(args).config_spec
+        # Keep this golden independent of cached binds with other target facts.
+        spec = basic_kernels.add._bind_isolated(args).config_spec
         overrides = {"range_unroll_factors": [4], "range_warp_specializes": ([True])}
         # We expect all the unroll factors to be set to 0
         configs = ConfigGeneration(spec, overrides=overrides).random_population(10)
         self.assertExpectedJournal("\n".join(map(repr, configs)))
+
+    def test_shared_kernels_are_bound_afresh_in_each_test(self):
+        """A bind of a shared kernel made before an ``AutotunerTestCase`` test
+        does not reach the test, and one the test makes does not outlive it."""
+        args = (
+            torch.randn([16, 16], device=DEVICE),
+            torch.randn([16, 16], device=DEVICE),
+        )
+        kernels = (basic_kernels.add, _get_examples_matmul())
+        bound: list[object] = []
+
+        class Probe(AutotunerTestCase):
+            def test_bind(self) -> None:
+                bound.extend(kernel.bind(args) for kernel in kernels)
+
+        before = [kernel.bind(args) for kernel in kernels]
+        result = unittest.TestResult()
+        unittest.TestSuite([Probe("test_bind")]).run(result)
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertEqual(len(bound), len(kernels))
+        for kernel, earlier, inside in zip(kernels, before, bound, strict=True):
+            self.assertIsNot(inside, earlier)
+            self.assertIsNot(kernel.bind(args), inside)
 
     @_pin_sm90
     @patch.object(_compat, "_supports_host_tensor_descriptor", lambda: False)
@@ -122,7 +156,6 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch.object(loops, "_supports_warp_specialize", lambda: True)
     @skipIfRocm("config space differs on ROCm")
     @skipIfXPU("maxnreg uses CUDA-specific register query")
-    @skipIfTileIR("block-size overshoot is gated to the triton backend")
     @skipIfCute("block-size overshoot is gated to the triton backend")
     def test_small_dim_block_size_overshoot(self):
         # All dims are 16, smaller than SMALL_DIM_BLOCK_SIZE_OVERSHOOT, so the
@@ -145,7 +178,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
             torch.randn([8, 512, 512], device=DEVICE),
             torch.randn([8, 512, 512], device=DEVICE),
         )
-        spec = basic_kernels.add.bind(args).config_spec
+        spec = basic_kernels.add._bind_isolated(args).config_spec
         overrides = {"indexing": "tensor_descriptor"}
         gen = ConfigGeneration(spec, overrides=overrides)
 
@@ -279,8 +312,8 @@ class TestAutotunerConfigs(AutotunerTestCase):
             def block_size_var(self, block_idx: int) -> str:
                 return f"_BLOCK_{block_idx}"
 
-            def compact_shape(self, shapes):
-                return shapes
+            def compacted_block_ids(self) -> list[int]:
+                return []
 
         dispatch = TileStrategyDispatch.__new__(TileStrategyDispatch)
         dispatch.strategies = [DummyStrategy()]
@@ -356,7 +389,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
 
     def test_block_size_fragment_autotuner_min_clamp(self):
         """random_config() must not crash when autotuner_min > max_size."""
-        from examples.attention import attention
+        attention = import_example("attention").attention
 
         q, k, v = [
             torch.randn(4, 48, 128, 128, dtype=torch.bfloat16, device=DEVICE)
@@ -433,6 +466,70 @@ class TestConfigFragmentCardinality(TestCase):
         self.assertIsNone(
             ListOf(EnumFragment(("a", "b", "c")), length=4).search_values()
         )
+
+    def test_list_of_neighbors_match_the_pairwise_dedup(self) -> None:
+        # ListOf's uniform lists are deduplicated by a lookup of keys; the
+        # neighbors and their order are those of the pairwise comparison with
+        # every earlier neighbor.  Pinned for enum, boolean and power-of-two
+        # inner fragments at radius 1 and 2, at lengths 2 (every uniform list
+        # one move or none away) and 24, at random currents and currents one
+        # move or none from a uniform list, and at two list subclasses: one
+        # whose copy is a plain list and one whose copy keeps its type.
+        def pairwise(
+            fragment: ListOf, current: list[object], radius: int
+        ) -> list[object]:
+            neighbors: list[object] = []
+            for i in range(fragment.length):
+                for value in fragment.inner.pattern_neighbors(current[i], radius):
+                    neighbor = current.copy()
+                    neighbor[i] = value
+                    neighbors.append(neighbor)
+            default = fragment.inner.default()
+            values: list[object] = []
+            for value in [default, *fragment.inner.pattern_neighbors(default, radius)]:
+                if not any(_same_search_value(value, prior) for prior in values):
+                    values.append(value)
+            for value in values:
+                uniform = [value] * fragment.length
+                if not _same_search_value(uniform, current) and not any(
+                    _same_search_value(uniform, prior) for prior in neighbors
+                ):
+                    neighbors.append(uniform)
+            return neighbors
+
+        class PlainCopy(list):
+            pass
+
+        class OwnCopy(list):
+            def copy(self) -> OwnCopy:
+                return OwnCopy(self)
+
+        rng = random.Random(0)
+        inners = (
+            EnumFragment(("", "first", "last", "streaming")),
+            BooleanFragment(),
+            PowerOfTwoFragment(1, 64, 8),
+        )
+        for inner, length, radius in itertools.product(inners, (2, 24), (1, 2)):
+            fragment = ListOf(inner, length=length)
+            default = inner.default()
+            other = inner.pattern_neighbors(default)[0]
+            choices = inner.search_values()
+            assert choices is not None
+            currents: list[list[object]] = [
+                [rng.choice(choices) for _ in range(length)],
+                [rng.choice(choices) for _ in range(length)],
+                [default] * length,
+                [default] * (length - 1) + [other],
+                [other] * (length - 1) + [default],
+            ]
+            currents += [PlainCopy(c) for c in currents[2:4]]
+            currents += [OwnCopy(c) for c in currents[2:4]]
+            for current in currents:
+                expected = pairwise(fragment, current, radius)
+                got = fragment.pattern_neighbors(current, radius)
+                self.assertEqual(got, expected)
+                self.assertEqual([type(n) for n in got], [type(n) for n in expected])
 
     def test_power_of_two_fragment_off_grid_seed(self) -> None:
         fragment = PowerOfTwoFragment(1, 128)
@@ -591,7 +688,7 @@ class TestConfigValuePriors(TestCase):
         # Disable size repair/shrink so the forced value is observed verbatim.
         with (
             patch.object(gen, "shrink_config", lambda *a, **k: None),
-            patch.object(gen, "_repair_cute_num_threads", lambda *a, **k: None),
+            patch.object(gen.extension, "repair_flat_config", lambda *a, **k: None),
         ):
             for _ in range(25):
                 self.assertEqual(gen.biased_random_flat()[flat_idx], value)
@@ -635,7 +732,12 @@ class TestConfigValuePriors(TestCase):
             population = gen.random_population_flat(6)
         self.assertEqual(population, [default_flat] * 6)
 
+    @onlyBackends(["cute"])
     def test_flash_population_stores_normalized_flat_configs(self) -> None:
+        # The flash population path is the CuTe search surface's
+        # (``CuteConfigGenerationExtension.initial_population_flats``); the
+        # default backend's no-op extension takes the generic path, so
+        # ``cute_flash_search_enabled`` is inert there.
         gen, _ = self._add_config_gen()
         default_flat = gen.default_flat()
         normalized = gen.unflatten(default_flat)

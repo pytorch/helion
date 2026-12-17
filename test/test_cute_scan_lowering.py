@@ -19,16 +19,49 @@ import torch
 
 import helion
 from helion._compiler import tile_strategy
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import scan_ops
+from helion._compiler.cute.lane_loops.markers import HELION_LANE_KEPT_ATTR
+from helion._compiler.cute.lane_loops.markers import _ascending_lane_loop_form
+from helion._compiler.cute.lane_loops.markers import _create_lane_loop
+from helion._compiler.cute.lane_loops.markers import _lane_loop_extent
+from helion._compiler.cute.lane_loops.markers import _reverse_lane_loop_iter
+from helion._compiler.cute.lane_loops.markers import _static_lane_loop_extent
+from helion._compiler.cute.lane_loops.placement import place_kept_lane_loops
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_row_scan_after_column_bumps,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_row_scan_with_column_counts,
+)
+from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_centering
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_scan_then_centering_with_totals,
+)
+from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_column_sums
+from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_row_sums
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_scans_in_two_loops_over_one_block,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_then_forward_scans_in_two_loops_over_one_block,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    root_reverse_row_scan_after_column_bumps,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    root_reverse_row_scan_with_column_counts,
+)
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
 
-pytestmark = skipUnlessBackends(["cute"])
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 CPU_DEVICE = torch.device("cpu")
 
 
@@ -145,6 +178,13 @@ def _flat_cumsum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _flat_running_max(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = hl.associative_scan(torch.maximum, x[tile], dim=0)
+    return out
+
+
 def _flat_cumsum_reverse(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
@@ -188,6 +228,64 @@ def _row_cumsum_reverse_and_total(x: torch.Tensor, total: torch.Tensor) -> torch
     return out
 
 
+def _row_cumsum_reverse_counted(x: torch.Tensor, hits: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i in hl.tile(x.size(0)):
+        out[i, :] = hl.cumsum(x[i, :], dim=1, reverse=True)
+        hl.atomic_add(hits, [i], 1.0)
+    return out
+
+
+def _count_then_reverse_scan(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i in hl.tile(x.size(0)):
+        for j in hl.tile(x.size(1)):
+            hl.atomic_add(x, [i, j.begin + 4], 1.0)
+            out[i, j] = hl.cumsum(x[i, j], dim=1, reverse=True)
+    return out
+
+
+def _reverse_scan_then_count_then_load(
+    x: torch.Tensor, hits: torch.Tensor
+) -> torch.Tensor:
+    seen = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        for tile_n in hl.tile(x.size(1)):
+            suffix = hl.cumsum(x[tile_m, tile_n], dim=1, reverse=True)
+            hl.atomic_add(hits, [tile_m, 63], 1.0)
+            seen[tile_m, tile_n] = suffix + hits[tile_m, tile_n]
+    return seen
+
+
+def _reverse_scan_then_count_in_a_second_loop_over_the_block(
+    x: torch.Tensor, seen: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    block = hl.register_block_size(x.size(1))
+    for i in hl.tile(x.size(0)):
+        for j in hl.tile(x.size(1), block_size=block):
+            out[i, j] = hl.cumsum(x[i, j], dim=1, reverse=True)
+        for k in hl.tile(x.size(1), block_size=block):
+            hl.atomic_add(x, [i, k.begin], 1.0)
+            hl.atomic_add(seen, [i, k], x[i, k])
+    return out
+
+
+def _reverse_scan_beside_a_count_and_a_nested_sum(
+    x: torch.Tensor, y: torch.Tensor, hits: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        for tile_n in hl.tile(x.size(1)):
+            hl.atomic_add(hits, [tile_m], 1.0)
+            acc = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_k in hl.tile(y.size(1)):
+                acc = acc + y[tile_m, tile_k].sum(-1)
+            suffix = hl.cumsum(x[tile_m, tile_n], dim=1, reverse=True)
+            out[tile_m, tile_n] = suffix + acc[:, None]
+    return out
+
+
 def _segment_scan_with_feature_sum(
     indices: torch.Tensor, x: torch.Tensor, total: torch.Tensor
 ) -> torch.Tensor:
@@ -228,16 +326,23 @@ def _kernel_body(code: str) -> str:
     )
 
 
-def _codegen(
+def _generated(
     fn: Callable[..., torch.Tensor], args: tuple[object, ...], **overrides: Any
 ) -> str:
+    """The module generated for ``fn`` at its default config with ``overrides``."""
     kernel = helion.kernel(fn, backend="cute", static_shapes=True)
     bound = kernel.bind(args)
     config = bound.config_spec.default_config()
     if overrides:
         merged: dict[str, Any] = {**config.config, **overrides}
         config = helion.Config(**merged)
-    return _kernel_body(bound.to_code(config))
+    return bound.to_code(config)
+
+
+def _codegen(
+    fn: Callable[..., torch.Tensor], args: tuple[object, ...], **overrides: Any
+) -> str:
+    return _kernel_body(_generated(fn, args, **overrides))
 
 
 def _segment_args(num_elements: int = 4096) -> tuple[torch.Tensor, torch.Tensor]:
@@ -369,14 +474,70 @@ def test_blocked_multi_element_thread_split_keeps_serial_fallback() -> None:
     assert "shuffle_sync" not in body
 
 
+def _add_as_fp32(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return left.float() + right.float()
+
+
+def _fp16_column_scan(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_e, tile_f in hl.tile(x.size()):
+        out[tile_e, tile_f] = hl.associative_scan(
+            _add_as_fp32, x[tile_e, tile_f], dim=0
+        )
+    return out
+
+
+def test_serial_fallback_casts_a_combine_result_back_to_its_stream() -> None:
+    # The combine returns fp32 for fp16 values.  The rescan carries each
+    # stream in its own dtype, as the parallel scan's merge does, so it
+    # casts the combined value back; a combine of the stream's dtype is not
+    # cast.
+    config = {
+        "block_sizes": [32, 128],
+        "num_threads": [4, 32],
+        "cute_lane_layouts": ["blocked", "blocked"],
+    }
+    x = torch.zeros(4096, 128, dtype=torch.float16, device=CPU_DEVICE)
+    body = _codegen(_fp16_column_scan, (x,), **config)
+    assert _SERIAL_RESCAN in body
+    assert re.search(r"scan_next = cutlass\.Float16\(scan_combine_\d+\) if", body)
+    body = _codegen(_segment_scan, _segment_args(), **config)
+    assert _SERIAL_RESCAN in body
+    assert re.search(r"scan_next = scan_combine_\d+ if", body)
+
+
+def test_a_reloaded_total_of_unsigned_elements_takes_its_type_back() -> None:
+    # The warps of a scan exchange their totals through shared memory, and
+    # the DSL types a read through a pointer to an unsigned integer as the
+    # signed integer of its width: compared with an unsigned value, as
+    # ``torch.maximum`` compares a total, it does not type (the join of
+    # ``Uint8`` and ``Int8`` is refused when the kernel is first launched).
+    overrides = {"block_sizes": [128], "num_threads": [128]}
+    for dtype, name in ((torch.uint8, "Uint8"), (torch.uint32, "Uint32")):
+        body = _codegen(
+            _flat_running_max, (torch.zeros(1000, dtype=dtype),), **overrides
+        )
+        reads = re.findall(r"= (.*scan_smem\w*\[.*)\n", body)
+        assert reads and all(read.startswith(f"cutlass.{name}(") for read in reads)
+    # A signed total is read as it is.
+    body = _codegen(
+        _flat_running_max, (torch.zeros(1000, dtype=torch.int32),), **overrides
+    )
+    reads = re.findall(r"= (.*scan_smem\w*\[.*)\n", body)
+    assert reads and all(read.startswith("scan_smem") for read in reads)
+
+
 def test_cross_warp_scan_exchanges_warp_totals_through_smem() -> None:
     # The default config puts the 128 scanned rows on 128 threads (4 warps).
+    # Every thread folds the warp totals here; ``cute_scan_warp_totals``, which
+    # the default config sets, is ``test_cute_scan_warp_totals.py``'s.
     body = _codegen(
         _column_cumsum,
         (
             torch.zeros(128, 3, device=CPU_DEVICE),
             torch.zeros(128, 3, device=CPU_DEVICE),
         ),
+        cute_scan_warp_totals=False,
     )
     assert _SERIAL_RESCAN not in body
     assert body.count("cute.arch.shuffle_sync_up(") == 5
@@ -391,6 +552,31 @@ def test_cross_warp_scan_exchanges_warp_totals_through_smem() -> None:
     assert "scan_before = scan_step < scan_warp" in body
 
 
+@pytest.mark.parametrize("second_reverse", [True, False])
+def test_scans_in_two_loops_over_one_block_each_take_their_own_direction(
+    second_reverse: bool,
+) -> None:
+    # Two loops over one registered block size share the lane variable.  One
+    # thread walks the eight columns of each: the first loop's reverse scan
+    # runs its lane loop backwards, and the second loop's scan decides for
+    # its own lane loop.  With one direction per lane variable, a second
+    # reverse scan ran in a forward loop, and a forward one fell back to the
+    # serial rescan.
+    body = _codegen(
+        reverse_scans_in_two_loops_over_one_block
+        if second_reverse
+        else reverse_then_forward_scans_in_two_loops_over_one_block,
+        (torch.zeros(1, 8, device=CPU_DEVICE), torch.zeros(1, 8, device=CPU_DEVICE)),
+        block_sizes=[8, 1],
+        num_threads=[1, 1],
+    )
+    assert _SERIAL_RESCAN not in body
+    assert re.findall(r"for lane_1 in (range\(.*\)):", body) == [
+        "range(7, -1, -1)",
+        "range(7, -1, -1)" if second_reverse else "range(8)",
+    ]
+
+
 def test_reverse_thread_split_scan_mirrors_shuffles_and_lane_order() -> None:
     body = _codegen(_row_cumsum_reverse, (torch.zeros(64, 128, device=CPU_DEVICE),))
     assert _SERIAL_RESCAN not in body
@@ -399,6 +585,241 @@ def test_reverse_thread_split_scan_mirrors_shuffles_and_lane_order() -> None:
     assert "if scan_lane < 16 else" in body
     assert re.search(r"cute\.arch\.shuffle_sync\(scan_out\w*, 0\)", body)
     assert "scan_rest = cutlass.Int32(synthetic_lane_1) != cutlass.Int32(3)" in body
+
+
+@pytest.mark.parametrize(("columns", "lanes"), [(250, 8), (1000, 32)])
+def test_atomic_beside_a_reverse_scan_leaves_the_reversed_lane_loop(
+    columns: int, lanes: int
+) -> None:
+    # One thread per row and 32 along it, each walking ``lanes`` elements of
+    # the row from the last one down.  The count is once per row: left in
+    # that lane loop (the distribution used to skip a loop a scan reversed)
+    # it added ``lanes`` per row.
+    body = _codegen(
+        _row_cumsum_reverse_counted,
+        (
+            torch.zeros(8, columns, device=CPU_DEVICE),
+            torch.zeros(8, device=CPU_DEVICE),
+        ),
+    )
+    (function,) = ast.parse(body).body
+    assert isinstance(function, ast.FunctionDef)
+    (lane_loop,) = [
+        index
+        for index, statement in enumerate(function.body)
+        if isinstance(statement, ast.For)
+        and ast.unparse(statement.iter) == f"range({lanes - 1}, -1, -1)"
+    ]
+    atomics = [
+        index
+        for index, statement in enumerate(function.body)
+        if "cute.arch.atomic_add(" in ast.unparse(statement)
+    ]
+    assert atomics == [lane_loop + 1], body
+    assert "cute.arch.shuffle_sync_down(" in ast.unparse(function.body[lane_loop])
+
+
+def _executed(
+    fn: Callable[..., torch.Tensor], args: tuple[torch.Tensor, ...], **overrides: Any
+) -> tuple[str, torch.Tensor]:
+    """The kernel generated for ``fn`` (``_codegen``) and what the generated
+    module computes on the CPU thread model."""
+    code = _generated(fn, args, **overrides)
+    result, _ = execute_pointwise_thread_program(code, args)
+    return _kernel_body(code), result
+
+
+def _atomic_guards(body: str) -> list[str]:
+    """The tests the atomics of ``body`` are issued under."""
+    return re.findall(r"if (.*):\n\s+cute\.arch\.atomic_add\(", body)
+
+
+def test_atomic_ahead_of_a_reverse_scan_in_a_device_loop_precedes_its_loads() -> None:
+    # One thread walks the eight columns from the last one down; the scan
+    # reads the element that the count, once per tile, has bumped.  The count
+    # is issued in the lane loop's first iteration, lane 7.  At lane 0, that
+    # loop's last iteration, it came after the scan had read every element.
+    x = torch.zeros(1, 8, device=CPU_DEVICE)
+    body, out = _executed(
+        _count_then_reverse_scan, (x,), block_sizes=[1, 8], num_threads=[1, 1]
+    )
+    assert "for lane_1 in range(7, -1, -1):" in body
+    assert _atomic_guards(body) == ["lane_1 == 7"]
+    expected = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def test_atomic_between_a_reverse_scan_and_a_load_precedes_the_loads() -> None:
+    # The count, once per tile, stands between the scan and the per-element
+    # loads of the tensor it bumps: issued in the first iteration, lane 63,
+    # it precedes the load of the element it bumps, which is that lane's.
+    x = torch.zeros(32, 128, device=CPU_DEVICE)
+    hits = torch.zeros(32, 128, device=CPU_DEVICE)
+    body, seen = _executed(
+        _reverse_scan_then_count_then_load,
+        (x, hits),
+        block_sizes=[32, 64],
+        num_threads=[32, 1],
+    )
+    assert "for lane_1 in range(63, -1, -1):" in body
+    assert _atomic_guards(body) == ["lane_1 == 63"]
+    expected = torch.zeros(32, 128)
+    expected[:, 63] = 1.0
+    torch.testing.assert_close(seen, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [4, 3], ids=["full", "partial"])
+@pytest.mark.parametrize("root", [False, True], ids=["device_loop", "root"])
+def test_count_kept_in_a_reversed_lane_loop_runs_in_its_first_iteration(
+    root: bool, rows: int
+) -> None:
+    # One thread walks a 4 x 4 tile, the rows from the last one down for the
+    # scan and the columns inside them.  The count per column is the same in
+    # every row and stays in the row loop, around the column loop: it is
+    # issued in that loop's first iteration, which is row lane 3 (outside a
+    # partial tile, where the count still runs).  Unpinned, a root body
+    # counted every row; without a first iteration, the config was refused.
+    x = torch.ones(rows, 3, device=CPU_DEVICE)
+    if root:
+        hits = torch.zeros(3, device=CPU_DEVICE)
+        body, out = _executed(
+            root_reverse_row_scan_with_column_counts,
+            (x, hits),
+            block_sizes=[4, 4],
+            num_threads=[1, 1],
+        )
+        lane, mask = "lane_0", "mask_1"
+    else:
+        x = x[None]
+        hits = torch.zeros(1, 3, device=CPU_DEVICE)
+        body, out = _executed(
+            reverse_row_scan_with_column_counts,
+            (x, hits),
+            block_sizes=[1, 4, 4],
+            num_threads=[1, 1, 1],
+        )
+        lane, mask = "lane_1", "mask_2"
+    assert f"for {lane} in range(3, -1, -1):" in body
+    assert _atomic_guards(body) == [f"{mask} and {lane} == 3"]
+    torch.testing.assert_close(hits, torch.ones_like(hits), rtol=0, atol=0)
+    suffix = torch.arange(rows, 0, -1, dtype=torch.float32)[:, None].expand(rows, 3)
+    torch.testing.assert_close(out.reshape(rows, 3), suffix, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("root", [False, True], ids=["device_loop", "root"])
+def test_bump_kept_in_a_reversed_lane_loop_precedes_the_scans_loads(
+    root: bool,
+) -> None:
+    # The bump of the tile's last row, once per column, stands ahead of the
+    # scan that reads that row first.  In the row loop's first iteration it
+    # precedes every load; at lane 0, that loop's last iteration, the scan
+    # had read the whole column.
+    if root:
+        x = torch.zeros(4, 4, device=CPU_DEVICE)
+        body, out = _executed(
+            root_reverse_row_scan_after_column_bumps,
+            (x,),
+            block_sizes=[4, 4],
+            num_threads=[1, 1],
+        )
+        lane = "lane_0"
+    else:
+        x = torch.zeros(1, 4, 4, device=CPU_DEVICE)
+        body, out = _executed(
+            reverse_row_scan_after_column_bumps,
+            (x,),
+            block_sizes=[1, 4, 4],
+            num_threads=[1, 1, 1],
+        )
+        lane = "lane_1"
+    assert f"for {lane} in range(3, -1, -1):" in body
+    assert _atomic_guards(body) == [f"{lane} == 3"]
+    torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+    assert x.sum().item() == 4.0
+
+
+def test_forward_loop_after_a_reversed_one_over_the_block_starts_at_lane_0() -> None:
+    # Two loops over one registered block size share the lane variable.  The
+    # scan runs the first loop's lanes backwards; the second loop's run
+    # forwards, and its count, once per tile, is issued at lane 0, ahead of
+    # the lanes' loads of the element it bumps.
+    x = torch.zeros(1, 8, device=CPU_DEVICE)
+    seen = torch.zeros(1, 8, device=CPU_DEVICE)
+    body, out = _executed(
+        _reverse_scan_then_count_in_a_second_loop_over_the_block,
+        (x, seen),
+        block_sizes=[8, 1],
+        num_threads=[1, 1],
+    )
+    assert re.findall(r"for lane_1 in (range\(.*\)):", body) == [
+        "range(7, -1, -1)",
+        "range(8)",
+    ]
+    assert _atomic_guards(body) == ["lane_1 == 0"]
+    first = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    torch.testing.assert_close(seen, first, rtol=0, atol=0)
+    torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
+
+
+def test_count_beside_a_reverse_scan_and_a_nested_sum_runs_in_the_first_iteration() -> (
+    None
+):
+    # Beside a nested loop's sum the lane split rebuilds the nest and pins
+    # the count of the tiles itself, to the first iteration of the loop the
+    # scan runs backwards.
+    x = torch.ones(2, 8, device=CPU_DEVICE)
+    y = torch.ones(2, 16, device=CPU_DEVICE)
+    hits = torch.zeros(2, device=CPU_DEVICE)
+    body, out = _executed(
+        _reverse_scan_beside_a_count_and_a_nested_sum,
+        (x, y, hits),
+        block_sizes=[2, 8, 16],
+        num_threads=[2, 1, 1],
+    )
+    assert "for lane_1 in range(7, -1, -1):" in body
+    assert _atomic_guards(body) == ["lane_1 == 7"]
+    torch.testing.assert_close(hits, torch.ones_like(hits), rtol=0, atol=0)
+    suffix = torch.arange(8, 0, -1, dtype=torch.float32).expand(2, 8)
+    torch.testing.assert_close(out, suffix + 16.0, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("reverse", "first"), [(False, 0), (True, 3)])
+def test_kept_lane_loop_reads_a_pin_to_its_first_iteration_as_issued_once(
+    reverse: bool, first: int
+) -> None:
+    # Rule level: a lane loop the lane split keeps whole is checked with the
+    # pin its atomic got; a pin to any other lane would be an atomic that
+    # repeats.
+    count = (
+        "cute.arch.atomic_add((counts.iterator + cute.crd2idx((row,), "
+        "counts.layout)).llvm_ptr, val=1, sem='relaxed')"
+    )
+    loop = _create_lane_loop(
+        "lane",
+        4,
+        list(
+            ast.parse(
+                "acc_copy = acc\n"
+                f"if lane == {first}:\n    {count}\n"
+                "share = cute.arch.shuffle_sync(v, 0)\n"
+                "acc = acc_copy + share\n"
+            ).body
+        ),
+    )
+    if reverse:
+        assert _reverse_lane_loop_iter(loop)
+    setattr(loop, HELION_LANE_KEPT_ATTR, frozenset({"share"}))
+    assert place_kept_lane_loops([loop], rename_groups={}, masks=()) == [loop]
+    other = _create_lane_loop(
+        "lane", 4, list(ast.parse(f"if lane == {3 - first}:\n    {count}\n").body)
+    )
+    if reverse:
+        assert _reverse_lane_loop_iter(other)
+    setattr(other, HELION_LANE_KEPT_ATTR, frozenset({"share"}))
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="atomic on counts would repeat"
+    ):
+        place_kept_lane_loops([other], rename_groups={}, masks=())
 
 
 def test_reverse_lane_loop_scan_excludes_masked_rows() -> None:
@@ -534,7 +955,11 @@ def test_scan_with_reduction_on_a_thread_split_axis_stays_parallel() -> None:
     # One row per block on 128 threads: no lane loop, so the reduction is a
     # plain cross-thread combine and the scan keeps the warp-shuffle path.
     body = _codegen(
-        _scan_and_row_total, _rows_and_total(), block_sizes=[1], num_threads=[0, 128]
+        _scan_and_row_total,
+        _rows_and_total(),
+        block_sizes=[1],
+        num_threads=[0, 128],
+        cute_scan_warp_totals=False,
     )
     assert "synthetic_lane" not in body
     assert _SERIAL_RESCAN not in body
@@ -695,6 +1120,7 @@ def test_reverse_masked_cross_warp_scan_tracks_validity_through_smem() -> None:
             torch.zeros(100, 3, device=CPU_DEVICE),
             torch.zeros(100, 3, device=CPU_DEVICE),
         ),
+        cute_scan_warp_totals=False,
     )
     assert _SERIAL_RESCAN not in body
     assert re.search(r"mask_1 = .*indices_1 < 100", body)
@@ -712,13 +1138,8 @@ def test_reverse_masked_cross_warp_scan_tracks_validity_through_smem() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _fake_state() -> Any:
-    cute_state = SimpleNamespace(scan_lane_directions={})
-    return SimpleNamespace(device_function=SimpleNamespace(cute_state=cute_state))
-
-
-def _directions(state: Any) -> dict[str, bool]:
-    return state.device_function.cute_state.scan_lane_directions
+def _device_loop_owner(device_loop: ast.For) -> Any:
+    return SimpleNamespace(for_node=device_loop, scan_lane_directions={})
 
 
 def _geometry(owner: Any, lane_var: str) -> Any:
@@ -750,7 +1171,7 @@ def _grid(lane_var: str = "lane_0") -> tile_strategy.DeviceGridState:
 
 
 def _vector_partition(grid: tile_strategy.DeviceGridState, lane_var: str) -> None:
-    outer = tile_strategy._create_lane_loop(lane_var, 2, [_for("for i in x:\n pass")])
+    outer = _create_lane_loop(lane_var, 2, [_for("for i in x:\n pass")])
     vloop = _for("for vec_lane_0 in cutlass.range_constexpr(4):\n    pass")
     grid.vec_lane_wrappers[lane_var] = tile_strategy.VecLaneWrapper(
         outer_for=outer,
@@ -762,70 +1183,84 @@ def _vector_partition(grid: tile_strategy.DeviceGridState, lane_var: str) -> Non
 
 def test_device_loop_reversal_flips_every_lane_loop_and_records_the_direction() -> None:
     inner = _for("for i in x:\n    pass")
-    lane_loop = tile_strategy._create_lane_loop("lane_1", 8, [inner])
-    tail_loop = tile_strategy._create_lane_loop(
-        "lane_1", 8, [_for("for j in y:\n pass")]
-    )
+    lane_loop = _create_lane_loop("lane_1", 8, [inner])
+    tail_loop = _create_lane_loop("lane_1", 8, [_for("for j in y:\n pass")])
     device_loop = _for("for tile_offset_1 in range(0, 256, 64):\n    pass")
     device_loop.body = [lane_loop, tail_loop]
-    state = _fake_state()
-    owner = SimpleNamespace(for_node=device_loop)
-    assert scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(owner, "lane_1"), True
-    )
+    owner = _device_loop_owner(device_loop)
+    assert scan_ops._cute_scan_prepare_lane_direction(_geometry(owner, "lane_1"), True)
     # Every loop over the scan lanes runs backwards; unrelated loops are kept.
     assert ast.unparse(lane_loop.iter) == "range(7, -1, -1)"
     assert ast.unparse(tail_loop.iter) == "range(7, -1, -1)"
     assert ast.unparse(inner.iter) == "x"
     assert ast.unparse(device_loop.iter) == "range(0, 256, 64)"
-    assert _directions(state) == {"lane_1": True}
+    assert owner.scan_lane_directions == {"lane_1": True}
     # A second reverse scan over the same lanes agrees without touching them;
     # a forward scan disagrees and must fall back.
-    assert scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(owner, "lane_1"), True
-    )
+    assert scan_ops._cute_scan_prepare_lane_direction(_geometry(owner, "lane_1"), True)
     assert ast.unparse(lane_loop.iter) == "range(7, -1, -1)"
     assert not scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(owner, "lane_1"), False
+        _geometry(owner, "lane_1"), False
     )
 
 
 def test_failed_device_loop_reversal_mutates_nothing() -> None:
-    lane_loop = tile_strategy._create_lane_loop(
-        "lane_1", 8, [_for("for i in x:\n pass")]
-    )
-    stale = tile_strategy._create_lane_loop("lane_1", 8, [_for("for j in y:\n pass")])
-    assert tile_strategy._reverse_lane_loop_iter(stale)
+    lane_loop = _create_lane_loop("lane_1", 8, [_for("for i in x:\n pass")])
+    stale = _create_lane_loop("lane_1", 8, [_for("for j in y:\n pass")])
+    assert _reverse_lane_loop_iter(stale)
     device_loop = _for("for tile_offset_1 in range(0, 256, 64):\n    pass")
     device_loop.body = [lane_loop, stale]
-    state = _fake_state()
-    owner = SimpleNamespace(for_node=device_loop)
+    owner = _device_loop_owner(device_loop)
     # ``stale`` is not in the plain ascending form: the whole request fails
     # before ``lane_loop`` is rewritten and no direction is recorded.
     assert not scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(owner, "lane_1"), True
+        _geometry(owner, "lane_1"), True
     )
     assert ast.unparse(lane_loop.iter) == "range(8)"
     assert ast.unparse(stale.iter) == "range(7, -1, -1)"
-    assert _directions(state) == {}
+    assert owner.scan_lane_directions == {}
     # No lane loop at all is a failure too, not a silent forward scan.
     device_loop.body = []
     assert not scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(owner, "lane_1"), True
+        _geometry(owner, "lane_1"), True
     )
-    assert _directions(state) == {}
+    assert owner.scan_lane_directions == {}
+
+
+def test_a_later_loop_over_the_same_lanes_claims_and_reverses_its_own_loops() -> None:
+    # Two device loops over one block share the lane variable.  The second
+    # loop's scans claim that loop's lane loops, whatever the first claimed.
+    def device_loop() -> tuple[ast.For, ast.For]:
+        lane_loop = _create_lane_loop("lane_1", 8, [_for("for i in x:\n pass")])
+        loop = _for("for tile_offset_1 in range(0, 256, 64):\n    pass")
+        loop.body = [lane_loop]
+        return loop, lane_loop
+
+    first, first_lanes = device_loop()
+    assert scan_ops._cute_scan_prepare_lane_direction(
+        _geometry(_device_loop_owner(first), "lane_1"), True
+    )
+    second, second_lanes = device_loop()
+    owner = _device_loop_owner(second)
+    assert scan_ops._cute_scan_prepare_lane_direction(_geometry(owner, "lane_1"), True)
+    assert ast.unparse(first_lanes.iter) == "range(7, -1, -1)"
+    assert ast.unparse(second_lanes.iter) == "range(7, -1, -1)"
+    third, third_lanes = device_loop()
+    owner = _device_loop_owner(third)
+    assert scan_ops._cute_scan_prepare_lane_direction(_geometry(owner, "lane_1"), False)
+    assert ast.unparse(third_lanes.iter) == "range(8)"
+    assert owner.scan_lane_directions == {"lane_1": False}
 
 
 def test_grid_reversal_is_recorded_and_applied_when_the_loop_is_built() -> None:
     grid = _grid()
-    state = _fake_state()
-    assert scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(grid, "lane_0"), True
-    )
+    assert scan_ops._cute_scan_prepare_lane_direction(_geometry(grid, "lane_0"), True)
     assert grid.reversed_lane_vars == {"lane_0"}
-    assert _directions(state) == {"lane_0": True}
+    assert grid.scan_lane_directions == {"lane_0": True}
     body = ast.parse("value = lane_0 + 1").body
-    (loop,) = grid.wrap_body(cast("list[ast.AST]", list(body)))
+    # ``wrap_body`` runs the compile environment's backend passes.
+    with CompileEnvironment(torch.device("cpu"), helion.Settings(backend="cute")):
+        (loop,) = grid.wrap_body(cast("list[ast.AST]", list(body)))
     assert isinstance(loop, ast.For)
     assert ast.unparse(loop.iter) == "range(7, -1, -1)"
     assert ast.unparse(loop.body[0]) == "value = lane_0 + 1"
@@ -834,12 +1269,11 @@ def test_grid_reversal_is_recorded_and_applied_when_the_loop_is_built() -> None:
 def test_grid_reversal_declines_a_vector_partition_without_recording() -> None:
     grid = _grid()
     _vector_partition(grid, "lane_0")
-    state = _fake_state()
     assert not scan_ops._cute_scan_prepare_lane_direction(
-        state, _geometry(grid, "lane_0"), True
+        _geometry(grid, "lane_0"), True
     )
     assert grid.reversed_lane_vars == set()
-    assert _directions(state) == {}
+    assert grid.scan_lane_directions == {}
     wrapper = grid.vec_lane_wrappers["lane_0"]
     assert ast.unparse(wrapper.outer_for.iter) == "range(2)"
     assert ast.unparse(wrapper.vloop.iter) == "cutlass.range_constexpr(4)"
@@ -850,5 +1284,180 @@ def test_wrap_body_refuses_to_reverse_a_vector_partition() -> None:
     _vector_partition(grid, "lane_0")
     grid.reversed_lane_vars.add("lane_0")
     body = ast.parse("value = lane_base_0 + vec_lane_0").body
-    with pytest.raises(helion.exc.BackendUnsupported, match="vectorised lane loop"):
+    # The refusal names the backend of the compile environment.
+    with (
+        CompileEnvironment(torch.device("cpu"), helion.Settings(backend="cute")),
+        pytest.raises(helion.exc.BackendUnsupported, match="vectorised lane loop"),
+    ):
         grid.wrap_body(cast("list[ast.AST]", list(body)))
+
+
+# ---------------------------------------------------------------------------
+# Reversed lane loops: extent, and the interchanged reductions they wrap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("constexpr", [False, True])
+def test_static_extent_reads_a_reversed_lane_loop(constexpr: bool) -> None:
+    loop = _create_lane_loop(
+        "lane_0", 8, [_for("for i in x:\n    pass")], constexpr=constexpr
+    )
+    assert _static_lane_loop_extent(loop) == 8
+    assert _reverse_lane_loop_iter(loop)
+    # The reversed bounds parse as negated literals, not as constants.
+    assert isinstance(cast("ast.Call", loop.iter).args[1], ast.UnaryOp)
+    assert _static_lane_loop_extent(loop) == 8
+    assert _lane_loop_extent(loop) == 8
+    # Passes that re-emit the lanes ascending match only the ascending form.
+    assert _ascending_lane_loop_form(loop) is None
+
+
+def test_lane_loop_extent_reads_a_reversed_one_lane_loop() -> None:
+    """``_reverse_lane_loop_iter`` turns ``range(1)`` into ``range(0, -1, -1)``,
+    whose extent read asserted a single range argument."""
+    loop = _create_lane_loop("lane_0", 1, [_for("for i in x:\n    pass")])
+    assert _lane_loop_extent(loop) == 1
+    assert _reverse_lane_loop_iter(loop)
+    assert ast.unparse(loop.iter) == "range(0, -1, -1)"
+    assert _lane_loop_extent(loop) == 1
+
+
+@pytest.mark.parametrize(
+    "iterator",
+    [
+        "range(1)",
+        "range(0, -1, -1)",
+        "range(7, -1, -2)",
+        "range(7, 0, -1)",
+        "range(7, --1, -1)",
+        "range(n - 1, -1, -1)",
+        "range(0, 8)",
+        "cutlass.range(8)",
+    ],
+)
+def test_static_extent_rejects_other_lane_loop_iterators(iterator: str) -> None:
+    loop = _for(f"for lane_0 in {iterator}:\n    pass")
+    assert _static_lane_loop_extent(loop) is None
+
+
+def _rows_and_slabs() -> tuple[torch.Tensor, ...]:
+    return (
+        torch.zeros(64, 128, device=CPU_DEVICE),
+        torch.zeros(64, 32, 128, device=CPU_DEVICE),
+    )
+
+
+# One thread walks the 128 scanned columns of a row: a grid lane loop that
+# also wraps the device loop over ``tile_k``.
+_ROW_LANES = {"block_sizes": [32, 32], "num_threads": [32, 32, 1]}
+# Eight rows of a tile on one thread: a lane loop around the column loop.
+_COLUMN_LANES = {
+    "block_sizes": [8, 32],
+    "num_threads": [1, 32],
+    "cute_vector_widths": [1, 1],
+    "cute_lane_layouts": ["strided", "strided"],
+}
+
+
+def test_reversed_lane_loop_drops_interchanged_first_pass_stores() -> None:
+    # The device loop's sums over the reversed lanes are interchanged: a
+    # second nest runs the lanes inside ``tile_k``, so the first nest's
+    # per-lane partial stores of ``totals`` (and the loads feeding them) are
+    # overwritten and go, as they do for an ascending lane loop.
+    # Their emptied loop over ``tile_k`` goes too: the first nest keeps the scan.
+    body = _codegen(reverse_scan_then_row_sums, _rows_and_slabs(), **_ROW_LANES)
+    assert body.count("for synthetic_lane_1 in range(127, -1, -1):") == 2
+    assert "scan_rest = scan_pos != cutlass.Int32(127)" in body
+    assert "scan_carry = scan_out" in body
+    assert body.count("(totals.iterator") == 1
+    assert body.count("(y.iterator") == 1
+    assert body.count("for tile_offset_2 in range(") == 1
+    assert "sum_1_lane_acc = sum_1_lane_acc + cutlass.Float32(" in body
+
+
+def test_reversed_lane_loop_drops_a_first_pass_left_without_effects() -> None:
+    # The atomic consumer leaves the first nest; its column loop then holds
+    # only dead loads and goes, and the reversed lane loop keeps the scan.
+    body = _codegen(
+        reverse_scan_then_column_sums,
+        (torch.zeros(37, 100, device=CPU_DEVICE), torch.zeros(37, device=CPU_DEVICE)),
+        **_COLUMN_LANES,
+    )
+    assert body.count("for lane_0 in range(7, -1, -1):") == 2
+    assert "scan_carry_valid = scan_valid" in body
+    assert body.count("for tile_offset_1 in range(") == 1
+    assert body.count("(x.iterator") == 1
+    assert body.count("cute.arch.atomic_add(") == 1
+
+
+def test_reversed_interchanged_in_place_update_drops_its_partial_store() -> None:
+    # The final nest loads ``y``, so the first nest's partial store of it goes
+    # (the final nest would read it back) and the final nest updates ``y`` in
+    # place over the descending lanes; the first nest keeps only the scan.
+    body = _codegen(reverse_scan_then_centering, _rows_and_slabs(), **_ROW_LANES)
+    assert body.count("for synthetic_lane_1 in range(127, -1, -1):") == 3
+    assert "scan_carry = scan_out" in body
+    assert body.count("for tile_offset_2 in range(") == 1
+    # The final nest's accumulate load and its consume load and store.
+    assert body.count("(y.iterator") == 3
+    # ``out`` (the scan) and ``y`` (the update).
+    assert body.count(").store(") == 2
+
+
+def _reverse_scan_then_recentering(
+    x: torch.Tensor, y: torch.Tensor, passes: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Every pass re-centers the same rows in place and adds up what it read.
+    out = torch.empty_like(x)
+    totals = torch.empty_like(x)
+    for i in hl.tile(x.size(0)):
+        out[i, :] = hl.cumsum(x[i, :], dim=1, reverse=True)
+        acc = hl.zeros([i, y.size(1)], dtype=torch.float32)
+        for _ in hl.grid(passes):
+            row = y[i, :]
+            acc = acc + row
+            y[i, :] = row - row.sum(-1, keepdim=True)
+        totals[i, :] = acc
+    return out, y, totals
+
+
+# One thread walks a row's 128 scanned columns around the ``hl.grid`` loop.
+_ROW_LANES_AROUND_A_GRID = {"num_threads": [32, 1]}
+
+
+def test_reversed_interchanged_in_place_update_keeps_a_load_of_its_own_row() -> None:
+    # The first nest adds up the rows it loads ahead of the update.  Each
+    # iteration loads only the row ``y[i, k, :]`` it updates, which no other
+    # iteration writes, so the load still reads what the kernel started from
+    # once the partial store is dropped.
+    body = _codegen(
+        reverse_scan_then_centering_with_totals,
+        (
+            torch.zeros(64, 128, device=CPU_DEVICE),
+            torch.zeros(64, 8, 128, device=CPU_DEVICE),
+        ),
+        **_ROW_LANES_AROUND_A_GRID,
+    )
+    assert body.count("for synthetic_lane_1 in range(127, -1, -1):") == 3
+    # The first nest's load and the final nest's accumulate and consume
+    # loads and store.
+    assert body.count("(y.iterator") == 4
+    # ``out``, ``totals`` and ``y`` once each.
+    assert body.count(").store(") == 3
+
+
+def test_reversed_interchanged_update_of_the_same_row_in_every_pass_is_refused() -> (
+    None
+):
+    # Every pass of the loop loads the row the previous one updated; the
+    # first nest's load would read the value the kernel started from.
+    with pytest.raises(helion.exc.BackendUnsupported, match="another serial iteration"):
+        _codegen(
+            _reverse_scan_then_recentering,
+            (
+                torch.zeros(64, 128, device=CPU_DEVICE),
+                torch.zeros(64, 128, device=CPU_DEVICE),
+                3,
+            ),
+            **_ROW_LANES_AROUND_A_GRID,
+        )

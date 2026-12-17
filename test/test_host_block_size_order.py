@@ -12,16 +12,18 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from test._cute_binding import _mock_cuda_unavailable
-from test._cute_binding import _require_cute_codegen
-from test.test_cute_materialized_fission import _HostModules
-from test.test_cute_materialized_fission import _sources
-
 import helion
 from helion import _compat
 from helion import _hardware
 from helion._testing import DEVICE
+from helion._testing import onlyOn
+from helion._testing import patch_target_facts
 from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import _HostModules
+from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import require_cute_codegen
+from helion._testing.cute_codegen import stage_sources as _sources
 import helion.language as hl
 
 triton = pytest.importorskip("triton")
@@ -99,14 +101,16 @@ def _host_result(code: str, name: str, x: torch.Tensor) -> torch.Tensor:
 
 
 @skipIfRefEager("requires compiler IR and explicit configurations")
+# Compare each supported root topology with widening, narrowing and unit-first
+# blocks, under static and dynamic shapes: all three change the host bindings.
 @pytest.mark.parametrize(
     ("backend", "kind"),
     [
         ("triton", "single"),
         ("triton", "multi"),
         ("triton", "gather"),
-        ("cute", "single"),
-        ("cute", "multi"),
+        pytest.param("cute", "single", marks=skipUnlessBackends(["cute"])),
+        pytest.param("cute", "multi", marks=skipUnlessBackends(["cute"])),
     ],
 )
 @pytest.mark.parametrize("blocks", [[16, 32], [32, 16], [1, 16]])
@@ -115,7 +119,7 @@ def test_later_root_reduction_host_dependencies(
     backend: str, blocks: list[int], static_shapes: bool, kind: str
 ) -> None:
     if backend == "cute":
-        _require_cute_codegen()
+        require_cute_codegen()
     function = {
         "single": _single_root_reduction,
         "multi": _multi_root_reduction,
@@ -139,6 +143,7 @@ def test_later_root_reduction_host_dependencies(
         else "persistent_blocked",
     )
     cached_capabilities: tuple[Any, ...] = (
+        _compat._target_device_capability,
         _compat._supports_tensor_descriptor,
         _compat._supports_maxnreg,
         _hardware.get_hardware_info,
@@ -146,7 +151,7 @@ def test_later_root_reduction_host_dependencies(
     cache_info_before = [function.cache_info() for function in cached_capabilities]
     with ExitStack() as stack:
         stack.enter_context(patch("torch.cuda.current_device", return_value=0))
-        stack.enter_context(_mock_cuda_unavailable())
+        stack.enter_context(mock_cuda_unavailable())
         stack.enter_context(
             patch(
                 "torch.cuda._lazy_init", side_effect=AssertionError("unexpected CUDA")
@@ -164,13 +169,14 @@ def test_later_root_reduction_host_dependencies(
                 ),
             )
         )
-        for target in (
-            "helion.runtime.kernel.target_device_capability",
-            "helion._compiler.compile_environment.target_device_capability",
-        ):
-            stack.enter_context(patch(target, return_value=(10, 3)))
-        stack.enter_context(patch("helion._compat._is_hip", return_value=False))
-        stack.enter_context(patch("helion.runtime.get_num_sm", return_value=148))
+        # Backend recommendations also read the module-level capability.
+        # Keep the simulated target out of every real per-device cache.
+        stack.enter_context(
+            patch_target_facts(capability=(10, 3), num_sm=148, is_hip=False)
+        )
+        # Run the recommendation's capability lookup without recording a
+        # process-wide warning for this fictitious device.
+        stack.enter_context(patch("helion._compiler.backend_registry.warn_once"))
         stack.enter_context(
             patch(
                 "helion._hardware.get_hardware_info",
@@ -199,11 +205,13 @@ def test_later_root_reduction_host_dependencies(
 
 
 @skipIfRefEager("requires compiler IR and explicit configurations")
-@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
-@pytest.mark.parametrize("backend", ["triton", "cute"])
+@onlyOn(["cuda", "rocm", "xpu"])
+@pytest.mark.parametrize(
+    "backend", ["triton", pytest.param("cute", marks=skipUnlessBackends(["cute"]))]
+)
 def test_multi_root_reduction_native(backend: str) -> None:
     if backend == "cute":
-        _require_cute_codegen()
+        require_cute_codegen()
     kernel = helion.kernel(backend=backend, static_shapes=True, autotune_effort="none")(
         _multi_root_reduction
     )
@@ -226,7 +234,7 @@ def test_multi_root_reduction_native(backend: str) -> None:
 
 
 @skipIfRefEager("requires compiler IR and explicit configurations")
-@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 def test_gather_after_partial_reduction_native() -> None:
     kernel = helion.kernel(
         backend="triton", static_shapes=True, autotune_effort="none"

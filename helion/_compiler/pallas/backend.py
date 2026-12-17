@@ -14,6 +14,7 @@ from typing import Callable
 from typing import cast
 
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from ... import exc
 from ..._compat import num_compute_units
@@ -35,9 +36,12 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.kernel import OutputCodeOptions
     from ...runtime.settings import DotPrecision
     from ..aten_lowering import Lowering
+    from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..device_function import Argument
+    from ..device_function import DeviceBodyContext
     from ..device_ir import GraphInfo
     from ..host_function import HostFunction
     from ..tile_dispatch import TileStrategyDispatch
@@ -91,6 +95,7 @@ def _config_not_viable_due_to_grid_size(
                 / block_size_by_id[block_id]
             )
             for block_id in root.block_ids
+            if block_id in block_size_by_id
         )
         if programs > max_programs_per_root_grid:
             return True
@@ -124,7 +129,7 @@ def _inner_loop_steps_exceed(
     """Whether any candidate device loop exceeds ``limit`` grouped steps."""
     grid_block_ids = set(config_spec.grid_block_ids)
     for spec in config_spec.block_sizes:
-        if spec.block_id in grid_block_ids:
+        if spec.block_id in grid_block_ids or spec.data_dependent:
             continue
         extent = spec.size_hint
         if spec.bounded_by_block_id is not None:
@@ -173,10 +178,29 @@ def _embedded_helper_source(body: str) -> str:
                 "_helion_divide_filter_topk = divide_filter_topk",
             ]
         )
-    if "flatten_worklist" in body:
+    if "flatten_worklist" in body or "fill_owner_tiles" in body:
         from ...runtime.pallas import compact_worklist
 
         blocks.append(_embed_source(inspect.getsource(compact_worklist)))
+    # The truth helpers that ``body`` READS, each alone: a kernel may be named
+    # like one of them, or ``or_`` (its device function is ``_helion_or_``),
+    # and every top-level name embedded here is a name the kernel of a
+    # dependency-free module cannot have (see the note in truth_ops.py).
+    read = {
+        node.id
+        for node in ast.walk(ast.parse(body))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    truth = [
+        name for name in ("_helion_or", "_helion_and", "_helion_not") if name in read
+    ]
+    if truth:
+        from . import truth_ops
+
+        blocks.append("import jax.numpy as jnp")
+        blocks.extend(
+            inspect.getsource(getattr(truth_ops, name)).rstrip() for name in truth
+        )
     return "\n\n\n".join(blocks)
 
 
@@ -275,6 +299,26 @@ class PallasBackend(Backend):
     def name(self) -> str:
         return "pallas"
 
+    def __init__(self) -> None:
+        super().__init__()
+        # Filled by ``build_launcher_args``; the launcher returns these tensors.
+        self._output_only_names: list[str] = []
+        self._cacheable_output_only_names: list[str] = []
+
+    def output_only_names(self) -> list[str]:
+        return self._output_only_names
+
+    def cacheable_output_only_names(self) -> list[str]:
+        return self._cacheable_output_only_names
+
+    @property
+    def supports_autotune_multi(self) -> bool:
+        return True
+
+    @property
+    def lowers_mask_select(self) -> bool:
+        return True
+
     @property
     def state(self) -> BackendState:
         return BackendState.BETA
@@ -303,9 +347,9 @@ class PallasBackend(Backend):
 
     @property
     def requires_shape_specialized_module(self) -> bool:
-        # Pallas modules hold monomorphic, shape-specific cached state
-        # (output-meta descriptor, launcher cache, ds-pad decision, signature
-        # lock), so each static-shape specialization needs its own module.
+        # Static-shape output-meta slots are fixed for an input specialization,
+        # so those bindings need separate modules. Other output metadata is
+        # rebuilt per call; launcher entries separately key actual geometry.
         return True
 
     def max_reduction_threads(self) -> int | None:
@@ -394,6 +438,12 @@ class PallasBackend(Backend):
             runtime_helper_names=(),
         )
 
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        # The JAX launch path is this backend's own, in both dependency modes
+        # (capture_jax_launch_metadata, build_jax_fn_code).
+        if not options.jax_fn:
+            super().check_export(bound, options)
+
     def capture_jax_launch_metadata(
         self, bound: BoundKernel[Any], config: Config | dict[str, object]
     ) -> JaxLaunchMeta:
@@ -438,20 +488,52 @@ class PallasBackend(Backend):
             # dependency-free path drops these imports and embeds the source instead
             # (see ``embedded_helper_source`` / ``build_dependency_free_code``).
             "_helion_divide_filter_topk": "from helion._compiler.pallas.topk_impl import divide_filter_topk as _helion_divide_filter_topk",
+            "_helion_and": "from helion._compiler.pallas.truth_ops import _helion_and",
+            "_helion_or": "from helion._compiler.pallas.truth_ops import _helion_or",
+            "_helion_not": "from helion._compiler.pallas.truth_ops import _helion_not",
             "flatten_worklist": "from helion.runtime.pallas.compact_worklist import flatten_worklist",
+            "fill_owner_tiles": "from helion.runtime.pallas.compact_worklist import fill_owner_tiles",
         }
 
     def embedded_helper_source(self, body: str) -> str:
         """Inline the in-kernel Pallas helpers referenced by ``body``.
 
-        ``divide_filter_topk`` (aten.topk lowering) and ``flatten_worklist``
-        (compact-worklist builder) are pure-``jax`` helpers the generated kernel
+        ``divide_filter_topk`` (aten.topk lowering), ``flatten_worklist``
+        (compact-worklist builder) and ``_helion_and`` / ``_helion_or`` /
+        ``_helion_not`` (a symbolic ``and`` / ``or`` / ``not``, ``truth_ops``)
+        are pure-``jax`` helpers the generated kernel
         calls. Regular output imports them from helion (see ``library_imports``);
         this embeds their source instead, so a dependency-free / jax standalone is
         self-contained. Called only by the standalone builders (never for regular
         ``to_code``), which drop the corresponding helion imports.
         """
         return _embedded_helper_source(body)
+
+    def finalize_kernel_def(
+        self,
+        fn_def: ast.FunctionDef,
+        prefix: list[ast.stmt],
+        ctx: DeviceBodyContext,
+    ) -> list[ast.stmt]:
+        # The code of a kernel's ``and`` / ``or`` / ``not`` calls
+        # ``_helion_and`` / ``_helion_or`` / ``_helion_not`` (truth_ops.py).
+        # A kernel that has such a name itself takes it in the generated
+        # module: its host function stands below the helper's import, so the
+        # call would reach the kernel.  Refused where the kernel uses that
+        # very operator; any other kernel may have the name.
+        operators = {"_helion_and": "and", "_helion_or": "or", "_helion_not": "not"}
+        kernel_name = fn_def.name.removeprefix("_helion_")
+        if kernel_name in operators and any(
+            isinstance(node, ast.Name) and node.id == kernel_name
+            for node in ast.walk(fn_def)
+        ):
+            raise exc.BackendUnsupported(
+                self.name,
+                f"`{operators[kernel_name]}` in a kernel named `{kernel_name}`: "
+                "the generated code calls a helper of that name (give the "
+                "kernel another name)",
+            )
+        return super().finalize_kernel_def(fn_def, prefix, ctx)
 
     # Config keys that Pallas actually uses.  Everything else
     # (pid_type, num_warps, num_stages, maxnreg, indexing, etc.)
@@ -462,11 +544,13 @@ class PallasBackend(Backend):
             "loop_orders",
             "flatten_loops",
             "pallas_worklist_grouping",
+            "pallas_worklist_bucket_rows",
             "pallas_loop_type",
             "pallas_emit_pipeline_group_size",
             "pallas_use_low_level_scheduler",
             "pallas_fold_dot_lhs_cast",
             "pallas_load_buffer_count",
+            "pallas_worklist_buffer_count",
             "pallas_indirect_access_mode",
             "pallas_pre_broadcast",
             "pallas_internal_scratch",
@@ -475,6 +559,10 @@ class PallasBackend(Backend):
 
     def supports_config_key(self, key: str) -> bool:
         return key in self._PALLAS_SUPPORTED_KEYS
+
+    def flattened_tile_shares_one_index(self) -> bool:
+        # A flattened loop flattens the grid only; each tile keeps its block.
+        return False
 
     def program_id_expr(self, dim: int, *, index_dtype: str) -> str:
         return f"pl.program_id({dim})"
@@ -544,10 +632,26 @@ class PallasBackend(Backend):
             return f"{host_str}.reshape(1)"
         if isinstance(arg, (SymbolArgument, TensorSizeArg, TensorStrideArg)):
             from ..compile_environment import CompileEnvironment
+            from ..device_function import DeviceFunction
 
-            if tensor_host_args:
-                device_expr = f"{tensor_host_args[0]}.device"
-            elif CompileEnvironment.current().settings.pallas_interpret:
+            env = CompileEnvironment.current()
+            input_storages = {id(t.untyped_storage()) for t in env.input_sources}
+            # Body outputs can be retargeted to meta placeholders after this
+            # call. Use the same input-storage provenance as output classification
+            # so scalar data is allocated on a real input's device instead.
+            input_arg = next(
+                (
+                    candidate
+                    for candidate in DeviceFunction.current().sorted_args()
+                    if isinstance(candidate, TensorArg)
+                    and candidate.host_str() in tensor_host_args
+                    and id(candidate.fake_value.untyped_storage()) in input_storages
+                ),
+                None,
+            )
+            if input_arg is not None:
+                device_expr = f"{input_arg.host_str()}.device"
+            elif env.settings.pallas_interpret:
                 device_expr = "'cpu'"
             else:
                 device_expr = "'tpu'"
@@ -559,9 +663,7 @@ class PallasBackend(Backend):
             # The kernel dereferences the scalar with ``name[0]`` (see
             # ``scalar_arg_preamble``).
             if isinstance(arg, (TensorSizeArg, TensorStrideArg)):
-                from ..compile_environment import CompileEnvironment
-
-                idx_dtype = CompileEnvironment.current().index_dtype
+                idx_dtype = env.index_dtype
                 return f"torch.tensor([{host_str}], dtype={idx_dtype!r}, device={device_expr})"
             return f"torch.tensor([{host_str}], dtype=torch.float32 if isinstance({host_str}, float) else torch.int32, device={device_expr})"
         return host_str
@@ -591,6 +693,17 @@ class PallasBackend(Backend):
         if index_expr is None:
             index_expr = "0"
         return f"({tensor_name})[{index_expr}]"
+
+    def validate_root_loop_bound(self, value: torch.Tensor) -> None:
+        # The launcher takes its grid as integers that the host computes from
+        # the device's read of the bound (``scalar_load_expr``), over the
+        # tensor as the kernel has it: a 0-dim tensor has no element zero
+        # there, and the launch raised.
+        if value.ndim == 0:
+            raise exc.BackendUnsupported(
+                self.name,
+                "a 0-dim tensor as a bound of a loop outside device code",
+            )
 
     def full_expr(
         self, shape_dims: list[str], value_expr: str, dtype: torch.dtype
@@ -924,6 +1037,11 @@ class PallasBackend(Backend):
             if outer_spec is not None:
                 outer_spec.update_min(spec.min_size)
 
+    def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
+        from ..autotuner_heuristics.pallas import PALLAS_HEURISTICS
+
+        return PALLAS_HEURISTICS
+
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         return {}
 
@@ -1156,10 +1274,10 @@ class PallasBackend(Backend):
         sorted_args: list[Argument] | None,
         config: Config,
     ) -> list[tuple[int, int, int, int]] | None:
-        """Identify pl.ds() dims that may need padding and their block sizes.
+        """Identify tensor dimensions that may need padding and their block sizes.
 
-        Uses ``pallas_pad_info`` recorded during codegen to identify which
-        tensor dimensions use ``pl.ds()`` slicing, plus the one dummy row an
+        Uses ``pallas_pad_info`` recorded during codegen for root BlockSpecs
+        and explicit ``pl.ds()`` slices, plus the one dummy row an
         empty resident operand needs (see :meth:`_zero_row_resident_pad_info`).
 
         Returns ``[(arg_index, tensor_dim, block_size, extra_pad), ...]``
@@ -1187,11 +1305,19 @@ class PallasBackend(Backend):
                     continue
                 dims_info = device_fn.pallas_pad_info.get(id(arg.fake_value))
                 if dims_info is not None:
-                    for dim, (block_id, extra_pad) in dims_info.items():
-                        bsi = env.block_sizes[block_id]
-                        bs = bsi.from_config(config)
-                        if isinstance(bs, int) and bs > 1:
-                            result.append((i, dim, bs, extra_pad))
+                    for dim, blocks in dims_info.items():
+                        # One entry per distinct block size.  The launcher
+                        # pads entries in turn and a pad never shrinks the
+                        # dim, so the result covers every loop's last tile.
+                        extra_by_bs: dict[int, int] = {}
+                        for block_id, extra_pad in blocks.items():
+                            bs = env.block_sizes[block_id].from_config(config)
+                            if isinstance(bs, int) and bs > 1:
+                                extra_by_bs[bs] = max(extra_by_bs.get(bs, 0), extra_pad)
+                        result.extend(
+                            (i, dim, bs, extra_pad)
+                            for bs, extra_pad in extra_by_bs.items()
+                        )
 
         result.extend(self._zero_row_resident_pad_info(sorted_args))
         return result or None
@@ -1249,9 +1375,12 @@ class PallasBackend(Backend):
 
         Eligible when: 2 input tensors + 1 output-only tensor; all 2D with
         matching M/K/N contiguous layout (BMM not covered yet); the device IR
-        has one ``aten.mm``/``addmm`` family op; and the picked block sizes
-        cover every dim (single launch, no inner K tile).  Returns the spec
-        dict consumed by ``_build_matmul_dot_general_jit_fn``, else ``None``.
+        is exactly ``out = x @ y`` (see ``_pure_matmul_operands``: the two
+        inputs loaded as they are, one ``mm``/``addmm`` over a zero
+        accumulator, the result cast and stored, nothing else); and the
+        picked block sizes cover every dim (single launch, no inner K tile).
+        Returns the spec dict consumed by ``_build_matmul_dot_general_jit_fn``,
+        else ``None``.
         """
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
@@ -1286,19 +1415,8 @@ class PallasBackend(Backend):
         lhs_t = lhs_arg.fake_value
         rhs_t = rhs_arg.fake_value
         out_t = out_arg.fake_value
-        # 2D matmul, matching contraction dim, statically-known shapes.
+        # 2D matmul with statically-known shapes.
         if lhs_t.ndim != 2 or rhs_t.ndim != 2 or out_t.ndim != 2:
-            return None
-        try:
-            m = int(lhs_t.shape[0])
-            k_lhs = int(lhs_t.shape[1])
-            k_rhs = int(rhs_t.shape[0])
-            n = int(rhs_t.shape[1])
-            out_m = int(out_t.shape[0])
-            out_n = int(out_t.shape[1])
-        except (TypeError, ValueError):
-            return None
-        if k_lhs != k_rhs or out_m != m or out_n != n:
             return None
 
         # The device IR must contain an aten.mm/addmm/bmm family op
@@ -1315,15 +1433,29 @@ class PallasBackend(Backend):
         if not matmul_present:
             return None
 
-        # Orient to lhs=(M, K), rhs=(K, N); the user may have written
-        # ``f(y, x) -> x @ y``. For all-equal dims either ordering is the same.
-        if lhs_t.shape == (m, k_lhs) and rhs_t.shape == (k_lhs, n):
-            lhs_arg_pos, rhs_arg_pos = input_positions
-            lhs_resolved, rhs_resolved = lhs_t, rhs_t
-        elif lhs_t.shape == (k_lhs, n) and rhs_t.shape == (m, k_lhs):
-            rhs_arg_pos, lhs_arg_pos = input_positions
-            lhs_resolved, rhs_resolved = rhs_t, lhs_t
-        else:
+        # The body must be exactly ``out = x @ y``; the matmul's own operands
+        # say which input is lhs=(M, K) and which is rhs=(K, N) (the user may
+        # have written ``f(y, x) -> x @ y``).  A transposed or otherwise
+        # transformed operand, an epilogue, or any other work in the body
+        # keeps the ``pl.pallas_call`` path.
+        operands = self._pure_matmul_operands(
+            device_ir,
+            input_names={sorted_args[p].host_str(): p for p in input_positions},
+            out_name=out_arg.host_str(),
+        )
+        if operands is None:
+            return None
+        lhs_arg_pos, rhs_arg_pos = operands
+        lhs_resolved = cast("TensorArg", sorted_args[lhs_arg_pos]).fake_value
+        rhs_resolved = cast("TensorArg", sorted_args[rhs_arg_pos]).fake_value
+        # lhs=(M, K), rhs=(K, N), out=(M, N) with a matching contraction dim.
+        try:
+            m, k_lhs = (int(d) for d in lhs_resolved.shape)
+            k_rhs, n = (int(d) for d in rhs_resolved.shape)
+            out_m, out_n = (int(d) for d in out_t.shape)
+        except (TypeError, ValueError):
+            return None
+        if k_lhs != k_rhs or out_m != m or out_n != n:
             return None
 
         # Every block size must be >= max(M, N, K): a smaller block means a
@@ -1369,6 +1501,223 @@ class PallasBackend(Backend):
             "f32_accumulator": bool(f32_acc),
         }
 
+    @staticmethod
+    def _pure_matmul_operands(
+        device_ir: object,
+        *,
+        input_names: dict[str, int],
+        out_name: str,
+    ) -> tuple[int, int] | None:
+        """The (lhs, rhs) argument positions when the device IR is exactly
+        ``out = x @ y``, else ``None``.
+
+        Exactly: one root graph plus at most one plain ``for`` loop (the K
+        tile); one ``aten.mm`` / ``aten.addmm`` whose matrix operands are the
+        two inputs loaded as they are (no ``.T``, cast or arithmetic between
+        the load and the matmul); an ``addmm`` accumulator that is a zero
+        ``hl.zeros`` / ``hl.full`` carried through the loop; one store to
+        the output whose value is the matmul result, optionally cast; and no
+        other operation (an epilogue such as ``relu`` keeps the
+        ``pl.pallas_call`` path).  The launcher's ``lax.dot_general(x, y)``
+        replaces the whole kernel, so anything the body does beyond the
+        contraction would be dropped.
+        """
+        import operator
+
+        from ...language._decorators import is_api_func
+        from ..device_ir import ForLoopGraphInfo
+        from ..device_ir import ReductionLoopGraphInfo
+        from ..device_ir import RootGraphInfo
+
+        graphs = getattr(device_ir, "graphs", None)
+        if not isinstance(graphs, list):
+            return None
+        roots = [g for g in graphs if isinstance(g, RootGraphInfo)]
+        loops = [g for g in graphs if isinstance(g, ForLoopGraphInfo)]
+        if len(roots) != 1 or len(loops) > 1 or len(roots) + len(loops) != len(graphs):
+            return None
+        if any(isinstance(g, ReductionLoopGraphInfo) for g in loops):
+            return None
+        graph_by_id = {g.graph_id: g for g in graphs}
+
+        pass_through_api = {"_get_symnode", "_host_tensor", "_phi", "_new_var"}
+        matmul_targets = {torch.ops.aten.mm.default, torch.ops.aten.addmm.default}
+        loads: list[torch.fx.Node] = []
+        stores: list[torch.fx.Node] = []
+        matmuls: list[torch.fx.Node] = []
+        for_loops: list[torch.fx.Node] = []
+        zero_fills: set[torch.fx.Node] = set()
+
+        def api_name(node: torch.fx.Node) -> str | None:
+            if node.op == "call_function" and is_api_func(node.target):
+                return getattr(node.target, "__name__", None)
+            return None
+
+        for graph_info in graphs:
+            for node in graph_info.graph.nodes:
+                if node.op in ("placeholder", "output"):
+                    continue
+                if node.op != "call_function":
+                    return None
+                name = api_name(node)
+                if name in pass_through_api:
+                    continue
+                if name == "load":
+                    loads.append(node)
+                elif name == "store":
+                    stores.append(node)
+                elif name in ("full", "zeros"):
+                    value = node.args[1] if name == "full" else 0
+                    if isinstance(value, (int, float)) and value == 0:
+                        zero_fills.add(node)
+                    else:
+                        return None
+                elif name == "_for_loop":
+                    for_loops.append(node)
+                elif node.target in matmul_targets:
+                    matmuls.append(node)
+                elif node.target in (
+                    torch.ops.aten.sym_size.int,
+                    torch.ops.prims.convert_element_type.default,
+                    operator.getitem,
+                ):
+                    continue
+                else:
+                    return None
+        if len(matmuls) != 1 or len(loads) != 2 or len(stores) != 1:
+            return None
+        if len(for_loops) != len(loops):
+            return None
+
+        def host_tensor_name(node: object) -> str | None:
+            if isinstance(node, torch.fx.Node) and api_name(node) == "_host_tensor":
+                debug_name = node.args[0]
+                return debug_name if isinstance(debug_name, str) else None
+            return None
+
+        def plain_load_of(node: object) -> str | None:
+            """The loaded host tensor's name when ``node`` is a plain,
+            unmasked ``hl.load`` indexed by tiles and full slices."""
+            if not (isinstance(node, torch.fx.Node) and api_name(node) == "load"):
+                return None
+            if any(arg is not None for arg in node.args[2:]) or node.kwargs:
+                return None
+            indices = node.args[1]
+            if not isinstance(indices, (list, tuple)):
+                return None
+            for index in indices:
+                if isinstance(index, slice):
+                    if index != slice(None, None, None):
+                        return None
+                elif not (
+                    isinstance(index, torch.fx.Node)
+                    and (
+                        api_name(index) == "_get_symnode"
+                        or index.target is torch.ops.aten.sym_size.int
+                    )
+                ):
+                    return None
+            return host_tensor_name(node.args[0])
+
+        def loop_input(node: torch.fx.Node) -> object:
+            """The root-graph value a loop placeholder is bound to."""
+            graph_info = next(
+                (g for g in loops if node.graph is g.graph),
+                None,
+            )
+            if graph_info is None:
+                return None
+            for_loop = next(
+                (n for n in for_loops if n.args[0] == graph_info.graph_id), None
+            )
+            if for_loop is None or not isinstance(for_loop.args[3], (list, tuple)):
+                return None
+            placeholders = [n for n in graph_info.graph.nodes if n.op == "placeholder"]
+            if node not in placeholders:
+                return None
+            index = placeholders.index(node)
+            inputs = for_loop.args[3]
+            return inputs[index] if index < len(inputs) else None
+
+        def is_zero_accumulator(node: object) -> bool:
+            seen = 0
+            while isinstance(node, torch.fx.Node) and seen < 8:
+                seen += 1
+                if node in zero_fills:
+                    return True
+                name = api_name(node)
+                if name == "_new_var":
+                    node = node.args[0]
+                elif node.op == "placeholder":
+                    node = loop_input(node)
+                else:
+                    return False
+            return False
+
+        (matmul,) = matmuls
+        if matmul.target is torch.ops.aten.addmm.default:
+            if len(matmul.args) != 3 or any(
+                matmul.kwargs.get(key, 1) != 1 for key in ("alpha", "beta")
+            ):
+                return None
+            acc, lhs, rhs = matmul.args
+            if not is_zero_accumulator(acc):
+                return None
+        else:
+            if len(matmul.args) != 2 or matmul.kwargs:
+                return None
+            lhs, rhs = matmul.args
+        lhs_name = plain_load_of(lhs)
+        rhs_name = plain_load_of(rhs)
+        if (
+            lhs_name is None
+            or rhs_name is None
+            or lhs_name == rhs_name
+            or lhs_name not in input_names
+            or rhs_name not in input_names
+        ):
+            return None
+
+        # The store writes the matmul result (through the loop's carried
+        # value and an optional cast) to the output, and nothing else.
+        (store,) = stores
+        if host_tensor_name(store.args[0]) != out_name or len(store.args) < 3:
+            return None
+        if any(arg is not None for arg in store.args[3:]) or store.kwargs:
+            return None
+        value: object = store.args[2]
+        seen = 0
+        while isinstance(value, torch.fx.Node) and value is not matmul and seen < 16:
+            seen += 1
+            name = api_name(value)
+            if value.target is torch.ops.prims.convert_element_type.default:
+                value = value.args[0]
+            elif name == "_phi":
+                value = value.args[1]
+            elif name == "_new_var":
+                value = value.args[0]
+            elif value.target is operator.getitem:
+                for_loop, index = value.args
+                if not (
+                    isinstance(for_loop, torch.fx.Node)
+                    and api_name(for_loop) == "_for_loop"
+                    and isinstance(index, int)
+                ):
+                    return None
+                graph_info = graph_by_id.get(for_loop.args[0])  # type: ignore[arg-type]
+                if graph_info is None:
+                    return None
+                output = next(n for n in graph_info.graph.nodes if n.op == "output")
+                outputs = output.args[0]
+                if not isinstance(outputs, (list, tuple)) or index >= len(outputs):
+                    return None
+                value = outputs[index]
+            else:
+                return None
+        if value is not matmul:
+            return None
+        return input_names[lhs_name], input_names[rhs_name]
+
     def build_launcher_args(
         self,
         args: list[str],
@@ -1386,6 +1735,7 @@ class PallasBackend(Backend):
         from ..device_function import DeviceFunction
         from ..device_function import TensorArg
         from ..host_function import HostFunction
+        from ..variable_origin import BlockSizeOrigin
 
         device_fn = DeviceFunction.current()
 
@@ -1449,13 +1799,39 @@ class PallasBackend(Backend):
         # allocations to ``device='meta'`` and capture the launcher return.
         output_only_set = set(output_indices) - set(inplace_indices)
         output_only_names: list[str] = []
+        cacheable_output_only_names: list[str] = []
         if sorted_args is not None:
+            env = CompileEnvironment.current()
+            host_fn = HostFunction.current()
+            configured_symbols = {
+                symbol
+                for symbol, info in host_fn.expr_to_origin.items()
+                if isinstance(info.origin, BlockSizeOrigin)
+            }
             for i in output_indices:
                 if i in output_only_set:
                     arg = sorted_args[i]
                     assert isinstance(arg, TensorArg)
+                    # Backed input dimensions and configured block sizes are
+                    # fixed by a static-shape binding. Other metadata must be
+                    # recomputed before the launcher selects its specialization.
+                    metadata = (
+                        *arg.fake_value.shape,
+                        *arg.fake_value.stride(),
+                        arg.fake_value.storage_offset(),
+                    )
+                    if not any(
+                        isinstance(value, torch.SymInt)
+                        and free_unbacked_symbols(
+                            env.specialize_expr(env.shape_env.replace(value._sympy_()))
+                        )
+                        - configured_symbols
+                        for value in metadata
+                    ):
+                        cacheable_output_only_names.append(arg.host_str())
                     output_only_names.append(arg.host_str())
         self._output_only_names = output_only_names
+        self._cacheable_output_only_names = cacheable_output_only_names
 
         launcher_args = [*args]
         if has_rng_ops:
@@ -1502,7 +1878,7 @@ class PallasBackend(Backend):
             for scratch in scratch_shapes:
                 sources = scratch.shape_sources or (None,) * len(scratch.shape)
                 shape_dims = [
-                    host.literal_expr(size)
+                    host.literal_expr(size, device_fn.config)
                     if source is None
                     else f"{device_fn.tensor_arg(source[0]).host_str()}.size({source[1]})"
                     for size, source in zip(scratch.shape, sources, strict=True)
@@ -1531,6 +1907,11 @@ class PallasBackend(Backend):
                     dims.append((position, source[1]))
                 shape_sources.append(dims)
             launcher_args.append(f"_scratch_shape_sources={shape_sources!r}")
+
+        if device_fn.pallas_pipeline_vmem_bytes:
+            launcher_args.append(
+                f"_pipeline_vmem_bytes={device_fn.pallas_pipeline_vmem_bytes}"
+            )
 
         if device_fn.requires_remote_copy:
             launcher_args.append("_uses_remote_copy=True")
@@ -1589,6 +1970,9 @@ class PallasBackend(Backend):
             and sorted_args is not None
         ):
             launcher_args.extend(self._compact_worklist_launcher_args(sorted_args))
+            buffer_counts = self._compact_buffer_counts(sorted_args, config)
+            if buffer_counts:
+                launcher_args.append(f"_compact_buffer_counts={buffer_counts!r}")
 
         return launcher_args
 
@@ -1596,11 +1980,13 @@ class PallasBackend(Backend):
         """Emit the compact-worklist-specific launcher kwargs.
 
         ``_build_worklist`` is the module-level jnp builder (emitted in
-        generate_ast); the offset arg indices map its params to host-call arg
-        positions; the metadata fields + owner-ref position drive scalar-prefetch
-        selection and the owner-indexed BlockSpec index_maps.
+        generate_ast), or ``_fill_worklist`` the in-kernel one for a plan with
+        static inner loops; the offset arg indices map its params to host-call
+        arg positions; the metadata fields + owner-ref position drive
+        scalar-prefetch selection and the owner-indexed BlockSpec index_maps.
         """
         from ..compile_environment import CompileEnvironment
+        from ..device_function import DeviceFunction
         from ..device_function import TensorArg
         from .compact_worklist import metadata_field_names
 
@@ -1686,8 +2072,7 @@ class PallasBackend(Backend):
                     "compact_worklist resident caching: active range metadata or "
                     "offset args are missing from the kernel argument list."
                 )
-        return [
-            "_compact_build_worklist=_build_worklist",
+        args = [
             f"_compact_offset_arg_indices={offset_indices!r}",
             f"_compact_metadata_fields={fields!r}",
             "_compact_owner_ref_pos=0",
@@ -1701,6 +2086,44 @@ class PallasBackend(Backend):
             f"_compact_active_mask_arg_index={active_mask_arg_index}",
             f"_compact_ordered_window={ordered_window}",
         ]
+        if plan.static_inner_loops:
+            sublane = DeviceFunction.current().aligned_tiles.get(
+                plan.compact_axis.block_id, 0
+            )
+            assert sublane == env.compact_worklist_sublane, sublane
+            args = [
+                "_compact_fill_worklist=_fill_worklist",
+                f"_compact_upper={env.compact_worklist_upper}",
+                f"_compact_sublane={sublane}",
+                *args,
+            ]
+        else:
+            args.insert(0, "_compact_build_worklist=_build_worklist")
+        return args
+
+    def _compact_buffer_counts(
+        self, sorted_args: list[Argument], config: Config
+    ) -> dict[int, int]:
+        """Launcher arg index -> non-default buffer count for compact-worklist inputs."""
+        from ..device_function import TensorArg
+        from ..device_ir import LiftGraphArgs
+        from ..host_function import HostFunction
+
+        counts = cast("list[int]", config.get("pallas_worklist_buffer_count") or [])
+        # Slots of pallas_worklist_buffer_count: the kernel's tensor arguments,
+        # as counted in device_ir.
+        params = dict(HostFunction.current().params.arguments)
+        graph_args = LiftGraphArgs(params).get_graph_args()
+        inputs = [arg for arg in graph_args if isinstance(arg, torch.Tensor)]
+        slot_of = {id(tensor): slot for slot, tensor in enumerate(inputs)}
+        result: dict[int, int] = {}
+        for i, arg in enumerate(sorted_args):
+            if not isinstance(arg, TensorArg):
+                continue
+            slot = slot_of.get(id(arg.fake_value))
+            if slot is not None and slot < len(counts) and counts[slot] != 2:
+                result[i] = counts[slot]
+        return result
 
     def build_launcher_name(self, config: Config) -> str:
         """Return the single Pallas launcher name.
@@ -1786,6 +2209,8 @@ class PallasBackend(Backend):
         env.compact_worklist_upper = 1
         env.compact_worklist_block = 1
         env.compact_worklist_ordered_block = 1
+        env.compact_worklist_sublane = 1
+        env.compact_worklist_bucket_rows = 0
         env.compact_worklist_offset_params = []
 
         if grouping in (1, 2):
@@ -1836,6 +2261,14 @@ class PallasBackend(Backend):
             # env.compact_worklist_plan = None so downstream lowering paths
             # gated on `plan is not None` skip cleanly.
             return
+        if detected.static_inner_loops and (
+            config.get("pallas_loop_type", "unroll") != "unroll"
+            or config.get("pallas_worklist_grouping", 1) != 1
+        ):
+            # Static inner loops run over the blocks of one work item
+            # (``pallas_loop_type='unroll'``), one compact block per item.
+            # Other loop types and groupings keep the per-owner lowering.
+            return
         plan = dataclasses.replace(
             detected,
             grouping=cast("int", config.get("pallas_worklist_grouping", 1)),
@@ -1850,19 +2283,31 @@ class PallasBackend(Backend):
 
         # Compact-axis tile block size (NOT max(block_sizes): a distinct larger
         # ordered block would undersize the worklist metadata).
-        compact_block = env.block_sizes[plan.compact_axis.block_id].from_config(config)
-        assert compact_block is not None, "compact tile has no block size"
-        env.compact_worklist_block = int(compact_block)
+        env.compact_worklist_block = env.block_sizes[
+            plan.compact_axis.block_id
+        ].from_config_int(config)
         # Ordered (reduction) tile block -- resident caching uses this compile-side to
         # choose a block-aligned physical window (it can differ from the compact
         # block, e.g. compact_block != ordered_block).
         env.compact_worklist_ordered_block = 1
         if plan.ordered_axis is not None:
-            ordered_block = env.block_sizes[plan.ordered_axis.block_id].from_config(
-                config
+            ordered = env.block_sizes[plan.ordered_axis.block_id]
+            if ordered.from_config(config) is not None:
+                env.compact_worklist_ordered_block = ordered.from_config_int(config)
+        if plan.static_inner_loops:
+            from .ordered_carry import aligned_window_sublane
+
+            env.compact_worklist_sublane = aligned_window_sublane(env) or 1
+            if env.compact_worklist_block % env.compact_worklist_sublane:
+                raise exc.InvalidConfig(
+                    f"compact_worklist: block {env.compact_worklist_block} is not "
+                    f"a multiple of the sublane {env.compact_worklist_sublane}."
+                )
+            env.compact_worklist_bucket_rows = self._compact_worklist_bucket_rows(
+                cast("int", config.get("pallas_worklist_bucket_rows", 0)),
+                env.compact_worklist_block,
+                env.compact_worklist_sublane,
             )
-            if ordered_block is not None:
-                env.compact_worklist_ordered_block = int(ordered_block)
         env.compact_worklist_upper = self._compact_worklist_upper(plan, config, host_fn)
 
         if config.get("pallas_loop_type", "unroll") == "unroll" and (
@@ -1889,6 +2334,31 @@ class PallasBackend(Backend):
             env.compact_worklist_resident_prep_hoists = admission.prep_hoists
             env.compact_worklist_resident_cache_decision = admission.decision
 
+    _MAX_COMPACT_ROW_BUCKETS = 16
+
+    @classmethod
+    def _compact_worklist_bucket_rows(
+        cls, bucket: int, block: int, sublane: int
+    ) -> int:
+        """Validated ``pallas_worklist_bucket_rows``; 0 when it buckets nothing.
+
+        Each branch slices whole sublane tiles of the work item's window, so
+        the bucket must be a multiple of the sublane and divide the block.
+        """
+        if bucket == 0 or bucket >= block:
+            return 0
+        if bucket % sublane or block % bucket:
+            raise exc.InvalidConfig(
+                f"compact_worklist: bucket rows {bucket} must be a multiple of the "
+                f"sublane {sublane} and divide the block {block}."
+            )
+        if block // bucket > cls._MAX_COMPACT_ROW_BUCKETS:
+            raise exc.InvalidConfig(
+                f"compact_worklist: bucket rows {bucket} split block {block} into "
+                f"more than {cls._MAX_COMPACT_ROW_BUCKETS} row buckets."
+            )
+        return bucket
+
     def _compact_worklist_upper(
         self, plan: CompactWorklistPlan, config: Config, host_fn: HostFunction
     ) -> int:
@@ -1902,8 +2372,11 @@ class PallasBackend(Backend):
         safety), so owner ranges are contiguous/non-overlapping. The compact
         input shape is at least their packed total (and may include padding), so
         ``cdiv(total, BLOCK * grouping) + num_owners - 1`` provably holds. All
-        terms are concrete ints under ``static_shapes=True``.
+        terms are concrete ints under ``static_shapes=True``. The in-kernel
+        worklist of a plan with static inner loops starts each owner's tiles at
+        its sublane-aligned base, which ``aligned_upper_bound`` accounts for.
         """
+        from ...runtime.pallas.compact_worklist import aligned_upper_bound
         from ...runtime.pallas.compact_worklist import packed_upper_bound
         from ..compile_environment import CompileEnvironment
 
@@ -1925,7 +2398,12 @@ class PallasBackend(Backend):
             p.arg_name for p in plan.tensor_policies if p.kind == "compact_aligned_load"
         )
         total = int(params[compact_arg].shape[0])
-        block = CompileEnvironment.current().compact_worklist_block * plan.grouping
+        env = CompileEnvironment.current()
+        block = env.compact_worklist_block * plan.grouping
+        if plan.static_inner_loops:
+            return aligned_upper_bound(
+                total, num_owners, block, env.compact_worklist_sublane
+            )
         # Single source of the tight megablocks bound (also unit-tested).
         return packed_upper_bound(total, num_owners, block)
 
@@ -1934,6 +2412,7 @@ class PallasBackend(Backend):
 # module doesn't emit yet (compact-worklist, matmul dot_general).
 _JAX_UNSUPPORTED_KWARGS = (
     "_compact_build_worklist",
+    "_compact_fill_worklist",
     "_matmul_dot_general",
 )
 
@@ -2567,7 +3046,8 @@ def build_jax_fn_ast(
         launcher_imports, launcher_nodes = _launcher_jax_slice()
         new_imports = dedupe_preserve_order([*jax_header, *gen, *launcher_imports])
         referenced = _code_name_refs(ast.Module(body=device_nodes, type_ignores=[]))
-        embedded = _embedded_helper_source(" ".join(sorted(referenced)))
+        # One name per line: code that reads each of them.
+        embedded = _embedded_helper_source("\n".join(sorted(referenced)))
         helper_nodes = ast.parse(embedded).body if embedded else []
         preamble = [*launcher_nodes, *helper_nodes]
     else:

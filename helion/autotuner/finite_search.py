@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from .. import exc
 from .base_search import BaseSearch
 from .benchmark_provider import LocalBenchmarkProvider
-from .benchmark_provider import _MultiShapeAutotuneArgs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,8 +51,6 @@ class FiniteSearch(BaseSearch):
             raise exc.NotEnoughConfigs(len(self.configs))
 
     def _algorithm_cache_policy(self) -> dict[str, object] | None:
-        if self._benchmark_provider_cls is not LocalBenchmarkProvider:
-            return None
         return {
             "finite_version": 1,
             "configs": tuple(self.configs),
@@ -62,16 +60,26 @@ class FiniteSearch(BaseSearch):
     def _generation_invalid_config_count(self) -> int:
         return self.config_gen.invalid_config_count
 
+    def _backend_config_is_viable(self, config: Config) -> bool:
+        # The configs are given (the kernel's ``configs=[...]``, or cached
+        # best configs), not generated: the backend's screen
+        # (``autotune_config_is_viable``) is for generated candidates, so each
+        # given config is compiled and timed as given.
+        return True
+
     def _autotune(self) -> Config:
         best_config = None
         best_time = float("inf")
         for result in self.benchmark_batch(self.configs, desc="Benchmarking"):
-            if result.perf < best_time:
+            # (a failed config reads inf or NaN; -inf is no timing either,
+            # and the comparison alone would take it for the fastest)
+            if math.isfinite(result.perf) and result.perf < best_time:
                 best_time = result.perf
                 best_config = result.config
-        if best_config is None and isinstance(self.args, _MultiShapeAutotuneArgs):
+        if best_config is None:
+            # None of the given configs ran: the error of every search that
+            # ends so, which ``BoundKernel.autotune`` asks the backend about.
             raise exc.NoConfigFound
-        assert best_config is not None
         return best_config
 
 

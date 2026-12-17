@@ -11,23 +11,24 @@ import numpy as np
 import pytest
 import torch
 
-from test.test_cute_resident_pipeline_depth import _run_pipeline
-from test.test_cute_resident_reductions import _namespace
-from test.test_cute_resident_reductions import _rewrite
-from test.test_cute_resident_reductions import _source
 from test.test_cute_resident_serial_row_seeds import _bind
 from test.test_cute_resident_serial_row_seeds import _cpu_only  # noqa: F401
 
 import helion
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
-from helion._compiler.autotuner_heuristics.cute_resident_reductions import (
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
 from helion._compiler.cute.resident_reductions import _packed_terminal_body
 from helion._compiler.cute.resident_reductions import _terminal_output_product
-from helion._testing import skipUnlessBackends
+from helion._testing.cute_resident_reductions import _namespace
+from helion._testing.cute_resident_reductions import _rewrite
+from helion._testing.cute_resident_reductions import _run_pipeline
+from helion._testing.cute_resident_reductions import _source
 from helion.autotuner.compiler_coverage import append_compiler_coverage
 from helion.autotuner.config_generation import ConfigGeneration
+
+pytestmark = pytest.mark.cpu_only
 
 ROW = "cute_reduction_row_schedule"
 PACK = "cute_reduction_pack_output"
@@ -68,7 +69,7 @@ def test_serial_consumption_preserves_carries_masks_and_copy_age(rows, group):
         )
         return result
 
-    with patch("test.test_cute_resident_pipeline_depth._namespace", namespace):
+    with patch("helion._testing.cute_resident_reductions._namespace", namespace):
         _run_pipeline(source, rows, 2, group)
 
 
@@ -83,7 +84,6 @@ def test_deferred_requires_cross_warp_publication():
 
 
 @pytest.mark.parametrize("kind,columns", (("layer", 8192), ("rms", 4096)))
-@skipUnlessBackends(["cute"])
 def test_full_population_reaches_coupled_carrier_and_preserves_old_seed_prefix(
     kind, columns
 ):
@@ -127,7 +127,6 @@ def test_full_population_reaches_coupled_carrier_and_preserves_old_seed_prefix(
         assert "mul_packed_f32x2" in bound.to_code(appended[-1])
 
 
-@skipUnlessBackends(["cute"])
 def test_default_modes_are_omitted_and_do_not_change_generated_source():
     bound, _ = _bind(128, 4096, kind="layer")
     carrier = _carrier(bound)

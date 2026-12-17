@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .._compiler.device_ir import DeviceIR
-    from ..runtime.cute_structural_policy import CuteStructuralPolicy
+    from ..runtime.structural_policy import StructuralPolicy
 
 
 _post_autotune_hooks: list[Callable[[AutotuneMetrics], None]] = []
@@ -49,12 +49,33 @@ class AutotuneMetrics:
     random_seed: int = 0
     search_algorithm: str = ""
     num_isolated_rebenchmark_timeouts: int = 0
+    # Benchmark jobs that raised past their candidate's compile and first
+    # call (the candidate's timing job from there on, its accuracy check, a
+    # re-timing), and the re-timings among them, which gave no reading. The
+    # job raised in the benchmark worker, or, for an accuracy check or a
+    # re-timing, this process failed before the job reached it (a wrapper
+    # that cannot be serialized under input banks). A candidate that raises
+    # in its compile and first call counts in ``num_compile_failures`` only.
+    # Two kinds of job that raised are not counted here, whatever their
+    # phase (``LocalBenchmarkProvider._report_worker_exception``). One whose
+    # exception this process could not restore (the CuTe DSL's CUDA runtime
+    # error, one that does not pickle) arrives as a
+    # ``BenchmarkSubprocessError``, like a worker that died: a candidate
+    # counts in ``num_worker_failures``, and a re-timing, which keeps its
+    # earlier timing, in no counter; both are warned about. One that raised
+    # a sticky CUDA error, whose worker is replaced, has its own warning.
+    # A multi-shape search counts the jobs of every shape's provider; its
+    # re-timings run the shapes' candidate jobs again, so one that raises
+    # there counts as a job and not among the re-timings.
+    num_worker_job_exceptions: int = 0
+    num_isolated_rebenchmark_exceptions: int = 0
     num_successful_candidate_measurements: int = 0
     selected_config: dict[str, object] | None = None
     selected_source_hash: str | None = None
     selected_source_was_measured: bool = False
     search_phase_metrics: dict[str, object] | None = None
     final_selection: dict[str, object] | None = None
+    compiler_refinement: dict[str, object] | None = None
 
     def finalize(self) -> None:
         self.autotune_time = time.perf_counter() - self._start_time
@@ -74,6 +95,10 @@ class AutotuneMetrics:
             "num_isolated_rebenchmark_timeouts": (
                 self.num_isolated_rebenchmark_timeouts
             ),
+            "num_worker_job_exceptions": self.num_worker_job_exceptions,
+            "num_isolated_rebenchmark_exceptions": (
+                self.num_isolated_rebenchmark_exceptions
+            ),
             "num_accuracy_failures": self.num_accuracy_failures,
             "num_successful_candidate_measurements": (
                 self.num_successful_candidate_measurements
@@ -91,6 +116,8 @@ class AutotuneMetrics:
             result["search_phase_metrics"] = self.search_phase_metrics
         if self.final_selection is not None:
             result["final_selection"] = self.final_selection
+        if self.compiler_refinement is not None:
+            result["compiler_refinement"] = self.compiler_refinement
         return result
 
 
@@ -143,7 +170,7 @@ class KernelMetadata:
     _device_ir: DeviceIR | None = dataclasses.field(
         default=None, repr=False, compare=False, hash=False
     )
-    cute_structural_policy: CuteStructuralPolicy | None = None
+    cute_structural_policy: StructuralPolicy | None = None
 
     @functools.cached_property
     def run_id(self) -> str:

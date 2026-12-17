@@ -1,41 +1,21 @@
 from __future__ import annotations
 
-import contextlib
-import dataclasses
 from itertools import zip_longest
-from typing import TYPE_CHECKING
-from typing import cast
 
 import torch
-from torch._dynamo.source import TensorPropertySource
 
 from .. import exc
 from .._compat import min_dot_size
 from .._compiler.compile_environment import CompileEnvironment
-from .._compiler.compile_environment import _is_supported_tensor_input_source
-from .._compiler.compile_environment import _symint_free_symbols
 from .._compiler.compile_environment import _to_sympy
 from .._compiler.compile_environment import format_shape
 from .._compiler.compile_environment import shape_env_var_hints
-from .._compiler.cute.cute_warp_mma_gemm import WARP_MMA_MIN_BM
-from .._compiler.cute.cute_warp_mma_gemm import WARP_MMA_MIN_BN
-from .._compiler.cute.matmul_utils import cute_outer_accumulates_result
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
-from .._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from .._compiler.matmul_utils import _compute_out_dtype
 from ..autotuner.config_spec import MatmulFact
 from . import _decorators
 
 MATMUL_FACT_ID_META = "helion_matmul_fact_id"
 MATMUL_DIM_BLOCK_IDS_META = "helion_matmul_dim_block_ids"
-
-if TYPE_CHECKING:
-    import sympy
 
 
 def _static_dim_value(env: CompileEnvironment, size: int | torch.SymInt) -> int | None:
@@ -58,34 +38,6 @@ def _dot_result_shape(
     """Return the broadcasted ``[..., M, N]`` result shape for ``hl.dot``."""
     batch_shape = torch.broadcast_shapes(mat1.shape[:-2], mat2.shape[:-2])
     return [*batch_shape, mat1.shape[-2], mat2.shape[-1]]
-
-
-def _cute_dot_outer_accumulates_result(fx_node: object, *, is_acc_none: bool) -> bool:
-    if not isinstance(fx_node, torch.fx.Node):
-        fx_node = getattr(fx_node, "fx_node", fx_node)
-    if not isinstance(fx_node, torch.fx.Node):
-        fx_node = None
-    return cute_outer_accumulates_result(fx_node, is_acc_none=is_acc_none)
-
-
-def _cuda_num_sms_or_zero(device: torch.device) -> int:
-    """Return the device SM count, or 0 on devices ``get_num_sm`` does not support.
-
-    Used by the cluster_m=2 small-shape wave-quantization gate in
-    ``enforce_dot_requirements`` (cute_plan.md §7.6.3.2). The 0 fallback
-    keeps cluster_m=2 search live for configuration round-trip tests
-    that bind on CPU or other unsupported device types.
-    """
-    if device.type != "cuda":
-        return 0
-    # Local import: ``helion.runtime`` is in the import chain that loads
-    # this module, so a top-level import would be circular.
-    from ..runtime import get_num_sm
-
-    try:
-        return get_num_sm(device)
-    except (AssertionError, NotImplementedError):
-        return 0
 
 
 @_decorators.api(is_device_only=True)
@@ -111,11 +63,12 @@ def dot(
              If None, a new tensor is created with appropriate dtype based on inputs.
         out_dtype: Optional dtype that controls the output type of the multiplication prior
             to any accumulation. This maps directly to the Triton ``tl.dot`` ``out_dtype``
-            argument and overrides the default promotion rules when provided.
+            argument and overrides the default dtype below when provided.
 
     Returns:
         Result of matrix multiplication. If acc is provided, returns acc + (mat1 @ mat2).
-        Otherwise returns (mat1 @ mat2) with promoted dtype.
+        Otherwise returns (mat1 @ mat2) in float32, or in int32 when an input is int8,
+        unless out_dtype is given.
 
     Example:
         >>> # FP8 example
@@ -127,7 +80,7 @@ def dot(
         >>> # Float16 example
         >>> a = torch.randn(32, 64, device="cuda", dtype=torch.float16)
         >>> b = torch.randn(64, 128, device="cuda", dtype=torch.float16)
-        >>> result = hl.dot(a, b)  # result dtype will be torch.float16
+        >>> result = hl.dot(a, b)  # result dtype will be torch.float32
 
         >>> # Int8 example
         >>> a = torch.randint(-128, 127, (32, 64), device="cuda", dtype=torch.int8)
@@ -240,12 +193,15 @@ def _(
 
 
 def _dot_dimensions(
-    lhs: torch.Tensor, rhs: torch.Tensor
+    lhs: torch.Tensor, rhs: torch.Tensor, k_packing: tuple[int, int] = (1, 1)
 ) -> tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt]:
-    """Return the M, N, and K problem extents for a dot."""
+    """Return the M, N, and K problem extents for a dot (K as ``lhs`` stores it;
+    ``k_packing``: each operand's elements per stored K position)."""
     m, k = lhs.shape[-2:]
     k2, n = rhs.shape[-2:]
-    assert k == k2, f"Mismatched K dimensions for dot: {k} vs {k2}"
+    assert k * k_packing[0] == k2 * k_packing[1], (
+        f"Mismatched K dimensions for dot: {k} vs {k2}"
+    )
     return m, n, k
 
 
@@ -274,19 +230,26 @@ def _static_problem_extent(
     return None if problem_extent is None else _static_dim_value(env, problem_extent)
 
 
-def enforce_dot_requirements(lhs: torch.Tensor, rhs: torch.Tensor) -> int:
-    """Record a matmul fact and apply backend-independent dot constraints."""
-    m, n, k = _dot_dimensions(lhs, rhs)
+def enforce_dot_requirements(
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+    k_packing: tuple[int, int] = (1, 1),
+    mma_dtypes: tuple[torch.dtype, torch.dtype] | None = None,
+) -> int:
+    """Record a matmul fact and apply backend-independent dot constraints
+    (``mma_dtypes``: the operands' dtypes in the MMA, else their own)."""
+    m, n, k = _dot_dimensions(lhs, rhs, k_packing)
 
     from ..autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 
     env = CompileEnvironment.current()
-    a, b, c = min_dot_size(lhs.device, lhs.dtype, rhs.dtype)
+    floor = min_dot_size(lhs.device, *(mma_dtypes or (lhs.dtype, rhs.dtype)))
+    # The default config keeps min_dot_size; the search may go below it where
+    # the backend's lowerings take smaller tiles.
+    search = env.backend.min_dot_search_size(floor)
     # M and N are the output tile dims; K is the contraction loop.
-    for shape, min_size, is_output_dim in (
-        (m, a, True),
-        (n, b, True),
-        (k, c, False),
+    for shape, min_size, search_min, is_output_dim in zip(
+        (m, n, k), floor, search, (True, True, False), strict=True
     ):
         block_idx = env.get_block_id(shape)
         if block_idx is not None:
@@ -301,10 +264,15 @@ def enforce_dot_requirements(lhs: torch.Tensor, rhs: torch.Tensor) -> int:
                     min_size = min(min_size, bspec.size_hint)
                 except KeyError:
                     pass
-            env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
+            block = env.block_sizes[block_idx]
+            block.update_min_block(min(search_min, min_size), allow_flattened=True)
+            if search_min < min_size:
+                # The search goes below min_dot_size: the default keeps it.
+                block.update_default_floor(min_size)
             # Let the autotuner try output block sizes larger than a small matmul
-            # dimension: masked rows/cols can map to a more efficient MMA tile.
-            if is_output_dim and env.backend_name == "triton":
+            # dimension: masked rows/cols can map to a more efficient MMA tile
+            # (on the backends whose lowerings pad such tiles).
+            if is_output_dim and env.backend.pads_small_matmul_dims:
                 try:
                     spec = env.config_spec.block_sizes.block_id_lookup(block_idx)
                 except KeyError:
@@ -394,548 +362,6 @@ def _associate_latest_matmul_fact(node: torch.fx.Node, *_args: object) -> None:
 _decorators.post_create_proxy(dot)(_associate_latest_matmul_fact)
 
 
-@dataclasses.dataclass(frozen=True)
-class CuteTcgen05SearchPlan:
-    """Immutable tcgen05 search limits for one MMA candidate.
-
-    Planning does not mutate shared compile state. ``static_*`` are proven
-    compile-time extents; dynamic cache requirements live in the surrounding
-    planning result so rejected candidates retain them too.
-    """
-
-    m: int | torch.SymInt
-    n: int | torch.SymInt
-    k: int | torch.SymInt
-    static_m: int | None
-    static_n: int | None
-    static_k: int | None
-    leading_work_multiplier: int
-    is_fp8: bool
-    is_small_n: bool
-    # Small N is necessarily a partial tcgen05 N tile, so it needs explicit
-    # edge-path capabilities. Regular N uses the existing full-tile
-    # divisibility and validated edge-family gates instead.
-    small_n_supports_role_local_tma: bool
-    small_n_requires_role_local_tma: bool
-    mma_k: int
-    max_tcgen05_m: int
-    max_tcgen05_n: int
-    max_search_m: int
-    max_search_n: int
-    max_search_k: int
-    min_search_m: int
-    min_search_n: int
-    # The register-MMA GEMM family (``cute_matmul_family="warp_mma"``) is
-    # searched only on static, latency-bound problems with the operand
-    # layouts its ldmatrix paths move (see ``warp_mma_admission_reason``).
-    warp_mma_admitted: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
-class _CuteTcgen05SearchPlanningResult:
-    """One side-effect-free candidate decision and its cache requirements.
-
-    ``guards_complete`` is false when a dynamic extent cannot be traced back to
-    runtime inputs. Such a candidate makes the whole tcgen05 search unsafe to
-    cache, even when this particular binding rejects the candidate.
-    """
-
-    plan: CuteTcgen05SearchPlan | None
-    required_specialized_vars: frozenset[sympy.Symbol]
-    guards_complete: bool
-
-
-def _plan_cute_tcgen05_search_candidate(
-    lhs: torch.Tensor,
-    rhs: torch.Tensor,
-    *,
-    has_leading_passthrough: bool,
-    supports_small_n_role_local_tma: bool = False,
-    supports_small_n_scalar_fallback: bool = False,
-    allow_dynamic_hints: bool = False,
-    lhs_source: torch.Tensor | None = None,
-    rhs_source: torch.Tensor | None = None,
-    operands_permuted: bool = False,
-) -> _CuteTcgen05SearchPlanningResult:
-    """Plan one candidate and retain guards even when the candidate is rejected.
-
-    ``lhs`` / ``rhs`` are the matmul's operand values (the loaded tiles);
-    ``lhs_source`` / ``rhs_source`` are the host tensors they were loaded
-    from, whose layouts decide the register-MMA family's admission.
-    """
-    m, n, k = _dot_dimensions(lhs, rhs)
-    env = CompileEnvironment.current()
-
-    problem_extents = tuple(_problem_extent(env, size) for size in (m, n, k))
-    static_m, static_n, static_k = (
-        None if problem_extent is None else _static_dim_value(env, problem_extent)
-        for problem_extent in problem_extents
-    )
-    required_specialized_vars: set[sympy.Symbol] = set()
-    guards_complete = True
-    if allow_dynamic_hints:
-        for problem_extent, static_size in zip(
-            problem_extents,
-            (static_m, static_n, static_k),
-            strict=True,
-        ):
-            if static_size is not None:
-                continue
-            if not isinstance(problem_extent, torch.SymInt):
-                guards_complete = False
-                continue
-            dynamic_symbols = _symint_free_symbols(problem_extent)
-            if not dynamic_symbols:
-                guards_complete = False
-                continue
-            for symbol in dynamic_symbols:
-                sources = env.shape_env.var_to_sources.get(symbol)
-                # The runtime builds guards from the first source. A traced
-                # global (e.g. an AOT module's tile extent) has a source too,
-                # but cannot be extracted from the kernel's arguments.
-                if sources and (
-                    _is_supported_tensor_input_source(sources[0])
-                    or (
-                        isinstance(sources[0], TensorPropertySource)
-                        and _is_supported_tensor_input_source(sources[0].base)
-                    )
-                ):
-                    required_specialized_vars.add(symbol)
-                else:
-                    guards_complete = False
-    frozen_required_specialized_vars = frozenset(required_specialized_vars)
-
-    def reject() -> _CuteTcgen05SearchPlanningResult:
-        return _CuteTcgen05SearchPlanningResult(
-            plan=None,
-            required_specialized_vars=frozen_required_specialized_vars,
-            guards_complete=guards_complete,
-        )
-
-    if not guards_complete:
-        return reject()
-    if not allow_dynamic_hints and (
-        static_m is None or static_n is None or static_k is None
-    ):
-        return reject()
-    m_hint = static_m if static_m is not None else env.size_hint(m)
-    n_hint = static_n if static_n is not None else env.size_hint(n)
-    k_hint = static_k if static_k is not None else env.size_hint(k)
-    from .._compiler.cute.mma_support import cute_fp32_dot_uses_tf32
-
-    is_fp8 = lhs.dtype == torch.float8_e4m3fn
-    is_tf32 = lhs.dtype == torch.float32 and cute_fp32_dot_uses_tf32()
-    mma_k = 32 if is_fp8 else (8 if is_tf32 else 16)
-    # tf32's bn >= 32 floor mirrors _mma_impl_matches_problem_shape.
-    min_tcgen05_n = 16 if is_fp8 else (32 if is_tf32 else 8)
-    is_small_n = static_n is not None and static_n < min_tcgen05_n
-    if (
-        env.backend_name != "cute"
-        or (
-            lhs.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
-            and not is_tf32
-        )
-        or rhs.dtype != lhs.dtype
-        or m_hint < 64
-        # Size-one tile axes are fixed to block size one before this analysis,
-        # so they cannot carry the minimum tcgen05 instruction tile.
-        or (static_n is not None and static_n < 2)
-        or (static_n is None and n_hint < min_tcgen05_n)
-        or (
-            is_small_n
-            and not (
-                supports_small_n_role_local_tma or supports_small_n_scalar_fallback
-            )
-        )
-        or k_hint < mma_k
-    ):
-        return reject()
-    small_n_requires_role_local_tma = (
-        is_small_n and not supports_small_n_scalar_fallback
-    )
-
-    from .._compiler.cute.mma_support import get_cute_mma_support
-
-    support = get_cute_mma_support()
-    from .._compiler.cute.mma_support import tcgen05_supports_input_dtype
-
-    if not tcgen05_supports_input_dtype(support, lhs.dtype):
-        return reject()
-
-    def pow2_floor_at_least(value: int, minimum: int) -> int:
-        return 1 << (max(minimum, value).bit_length() - 1)
-
-    max_tcgen05_n = (
-        256
-        if static_n is None
-        else min(256, pow2_floor_at_least(static_n, min_tcgen05_n))
-    )
-    max_tcgen05_m = (
-        256 if max_tcgen05_n >= 128 and (static_m is None or static_m >= 256) else 128
-    )
-    max_search_m = (
-        max_tcgen05_m
-        if static_m is None
-        else min(max_tcgen05_m, pow2_floor_at_least(static_m, 64))
-    )
-    # block_m=512 (tcgen05 M-paired tiles): two 256-row CtaGroup.TWO UMMA
-    # subtiles share each K stage's B buffer, halving B's SMEM/L2/DRAM
-    # traffic (fp16 16384^3: 0.92 -> 1.01 vs cuBLAS). Only searchable on the
-    # 16-bit full-tile plain family the codegen validates; the tcgen05
-    # config projections demote ineligible 512 samples back to 256.
-    if (
-        max_tcgen05_m == 256
-        and not is_fp8
-        and not is_tf32
-        and static_m is not None
-        and static_m % 512 == 0
-        and static_n is not None
-        and max_tcgen05_n >= 128
-    ):
-        max_search_m = 512
-    max_search_n = max_tcgen05_n
-    max_search_k = (
-        128 if static_k is None else min(128, pow2_floor_at_least(static_k, mma_k))
-    )
-    min_search_m = 128 if max_tcgen05_m >= 256 else 64
-    if (
-        static_n is not None
-        and is_small_n
-        and supports_small_n_scalar_fallback
-        and not is_fp8
-    ):
-        min_search_n = 1 << (static_n - 1).bit_length()
-    else:
-        min_search_n = min_tcgen05_n
-    leading_work_multiplier = 1
-    if has_leading_passthrough:
-        leading_operand = lhs if lhs.ndim == 3 else rhs
-        static_leading = _static_problem_extent(env, leading_operand.shape[0])
-        if static_leading is not None:
-            leading_work_multiplier = max(static_leading, 1)
-        if static_m is not None and static_n is not None and static_k is not None:
-            if static_m % min_search_m != 0:
-                min_search_m = 64
-            max_search_m = min(max_search_m, static_m & -static_m)
-            max_search_n = min(max_search_n, static_n & -static_n)
-            max_search_k = min(max_search_k, static_k & -static_k)
-            if (
-                max_search_m < min_search_m
-                or max_search_n < min_search_n
-                or max_search_k < mma_k
-            ):
-                return reject()
-    if (
-        static_m is not None
-        and static_n is not None
-        and static_m % max_search_m != 0
-        and static_n % max_search_n != 0
-    ):
-        max_search_m = min(max_search_m, 128)
-    # A GEMM with fewer 128x128 output tiles than SMs is bound by per-CTA
-    # fixed latency, not MMA throughput: more, narrower CTAs spread the work
-    # (cuBLAS runs 256^3 as 128 CTAs of 64x8 tiles).  Operands that admit
-    # 256-row tiles keep 128 rows as the search floor only when the grid can
-    # fill the machine; below that the 64-row one-CTA tile is searchable.
-    if (
-        min_search_m > 64
-        and static_m is not None
-        and static_n is not None
-        and static_m % 64 == 0
-    ):
-        num_sms = _cuda_num_sms_or_zero(lhs.device)
-        if (
-            num_sms > 0
-            and leading_work_multiplier * -(-static_m // 128) * -(-static_n // 128)
-            < num_sms
-        ):
-            min_search_m = 64
-    if small_n_requires_role_local_tma and (
-        static_m is None
-        or static_k is None
-        or static_m % max_search_m != 0
-        or static_k % max_search_k != 0
-    ):
-        return reject()
-    from .._compiler.cute.cute_mma import _tcgen05_tma_matrix_major
-    from .._compiler.cute.cute_warp_mma_gemm import warp_mma_admission_reason
-
-    def static_strides(tensor: torch.Tensor | None) -> tuple[int, ...] | None:
-        if tensor is None:
-            return None
-        strides = [_static_dim_value(env, stride) for stride in tensor.stride()]
-        if any(stride is None for stride in strides):
-            return None
-        return tuple(cast("list[int]", strides))
-
-    warp_mma_admitted = (
-        warp_mma_admission_reason(
-            static_m=static_m,
-            static_n=static_n,
-            static_k=static_k,
-            leading=leading_work_multiplier,
-            dtype=lhs.dtype,
-            lhs_major=_tcgen05_tma_matrix_major(
-                lhs if lhs_source is None else lhs_source
-            ),
-            rhs_major=_tcgen05_tma_matrix_major(
-                rhs if rhs_source is None else rhs_source
-            ),
-            num_sms=_cuda_num_sms_or_zero(lhs.device),
-            lhs_strides=static_strides(lhs_source),
-            rhs_strides=static_strides(rhs_source),
-            operands_permuted=operands_permuted,
-        )
-        is None
-    )
-    return _CuteTcgen05SearchPlanningResult(
-        plan=CuteTcgen05SearchPlan(
-            m=m,
-            n=n,
-            k=k,
-            static_m=static_m,
-            static_n=static_n,
-            static_k=static_k,
-            leading_work_multiplier=leading_work_multiplier,
-            is_fp8=is_fp8,
-            is_small_n=is_small_n,
-            small_n_supports_role_local_tma=supports_small_n_role_local_tma,
-            small_n_requires_role_local_tma=small_n_requires_role_local_tma,
-            mma_k=mma_k,
-            max_tcgen05_m=max_tcgen05_m,
-            max_tcgen05_n=max_tcgen05_n,
-            max_search_m=max_search_m,
-            max_search_n=max_search_n,
-            max_search_k=max_search_k,
-            min_search_m=min_search_m,
-            min_search_n=min_search_n,
-            warp_mma_admitted=warp_mma_admitted,
-        ),
-        required_specialized_vars=frozen_required_specialized_vars,
-        guards_complete=True,
-    )
-
-
-def plan_cute_tcgen05_search(
-    lhs: torch.Tensor,
-    rhs: torch.Tensor,
-    *,
-    has_leading_passthrough: bool,
-    supports_small_n_role_local_tma: bool = False,
-    supports_small_n_scalar_fallback: bool = False,
-    allow_dynamic_hints: bool = False,
-) -> CuteTcgen05SearchPlan | None:
-    """Return search limits without mutating shared compilation state."""
-    return _plan_cute_tcgen05_search_candidate(
-        lhs,
-        rhs,
-        has_leading_passthrough=has_leading_passthrough,
-        supports_small_n_role_local_tma=supports_small_n_role_local_tma,
-        supports_small_n_scalar_fallback=supports_small_n_scalar_fallback,
-        allow_dynamic_hints=allow_dynamic_hints,
-    ).plan
-
-
-def enable_cute_tcgen05_search(
-    lhs: torch.Tensor,
-    *,
-    plan: CuteTcgen05SearchPlan,
-    m_block_id: int,
-    n_block_id: int,
-    k_block_id: int,
-    input_dtype: torch.dtype,
-    has_leading_passthrough: bool,
-    explicit_epi_tile_compatible: bool,
-    leading_block_id: int | None = None,
-    warp_mma_plain_kernel: bool = True,
-) -> None:
-    """Apply one preflighted tcgen05 search plan to the shared config."""
-    env = CompileEnvironment.current()
-    spec = env.config_spec
-    spec.register_cute_tcgen05_mma_analysis(
-        m_block_id=m_block_id,
-        n_block_id=n_block_id,
-        k_block_id=k_block_id,
-        compile_time_static_extents=(plan.static_m, plan.static_n, plan.static_k),
-        input_dtype=input_dtype,
-        has_leading_passthrough=has_leading_passthrough,
-        explicit_epi_tile_compatible=explicit_epi_tile_compatible,
-        leading_work_multiplier=plan.leading_work_multiplier,
-    )
-    static_m = plan.static_m
-    static_n = plan.static_n
-    static_k = plan.static_k
-    max_search_m = plan.max_search_m
-    max_search_n = plan.max_search_n
-    max_search_k = plan.max_search_k
-    spec.cute_tcgen05_search_enabled = True
-    max_cluster_m2_search_k = TCGEN05_TWO_CTA_MAX_K_TILES * max_search_k
-    if static_m is None or static_n is None or static_k is None:
-        allow_full_tile_persistent_pid_types = False
-        allow_small_n_persistent_pid_types = False
-        allow_full_tile_cluster_m2_search = False
-        allow_edge_cluster_m2_search = False
-        allow_fp8_small_grid_cluster_m2_search = False
-        allow_one_wave_cluster_m2_search = False
-    else:
-        allow_full_tile_persistent_pid_types = (
-            static_m % max_search_m == 0
-            and static_n % max_search_n == 0
-            and static_k % max_search_k == 0
-        )
-        allow_small_n_persistent_pid_types = (
-            plan.is_small_n
-            and plan.small_n_supports_role_local_tma
-            and 0 < static_n < max_search_n
-            and static_m % max_search_m == 0
-            and static_k % max_search_k == 0
-        )
-        allow_full_tile_cluster_m2_search = (
-            allow_full_tile_persistent_pid_types
-            and max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
-            and max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
-            and static_k <= max_cluster_m2_search_k
-        )
-        allow_edge_cluster_m2_search = (
-            not has_leading_passthrough
-            and not allow_full_tile_persistent_pid_types
-            and plan.max_tcgen05_m >= TCGEN05_TWO_CTA_BLOCK_M
-            and plan.max_tcgen05_n >= TCGEN05_TWO_CTA_BLOCK_N
-            and static_m >= TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM
-            and static_n >= TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM
-            and static_k >= TCGEN05_TWO_CTA_EDGE_K_TAIL_MIN_DIM
-            and static_k <= max_cluster_m2_search_k
-            and static_m % TCGEN05_TWO_CTA_BLOCK_M != 0
-            and static_n % TCGEN05_TWO_CTA_BLOCK_N != 0
-            and static_k % max_search_k != 0
-        )
-        allow_fp8_small_grid_cluster_m2_search = (
-            not has_leading_passthrough
-            and plan.is_fp8
-            and allow_full_tile_persistent_pid_types
-            and max_search_m >= TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
-            and max_search_n >= TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
-            and static_k <= max_cluster_m2_search_k
-        )
-        # One-wave 256 x {128, 64} CtaGroup.TWO tiles for GEMMs whose
-        # 256x256 two-CTA grid leaves most SMs idle (below, the small-grid
-        # demotion turns cluster_m=2 search off when even the narrowest of
-        # these tiles cannot fill a quarter of the SMs).
-        allow_one_wave_cluster_m2_search = (
-            allow_full_tile_cluster_m2_search
-            and static_n % min(TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS) == 0
-            and plan.leading_work_multiplier
-            * (static_m // TCGEN05_TWO_CTA_BLOCK_M)
-            * (static_n // TCGEN05_TWO_CTA_BLOCK_N)
-            * 2
-            < _cuda_num_sms_or_zero(lhs.device)
-        )
-    allow_cluster_m2_search = (
-        allow_full_tile_cluster_m2_search
-        or allow_edge_cluster_m2_search
-        or allow_fp8_small_grid_cluster_m2_search
-    )
-    # True when only the one-wave tiles clear the quarter-wave gate below:
-    # the 256x256 two-CTA families then stay off (their seeds, the FFI
-    # coordinate and the aux-TMA surface) and the search keeps just the
-    # narrow tiles.
-    one_wave_only_cluster_m2_search = False
-    num_sms = _cuda_num_sms_or_zero(lhs.device)
-    spec._cute_tcgen05_config.device_sm_count = num_sms
-    # The register-MMA family replaces the whole device body of ONE GEMM (its
-    # root tile loop around its K loop; ``detect_warp_mma_gemm`` proves that
-    # root holds nothing else); kernels with several matmuls keep the tcgen05
-    # surface alone.
-    warp_mma_admitted = plan.warp_mma_admitted and warp_mma_plain_kernel
-    spec._cute_tcgen05_config.warp_mma_admitted = warp_mma_admitted
-    spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m
-    spec._cute_tcgen05_config.tcgen05_min_search_n = plan.min_search_n
-    spec._cute_tcgen05_config.matmul_leading_block_id = leading_block_id
-    if allow_cluster_m2_search:
-        assert static_m is not None and static_n is not None and static_k is not None
-        if num_sms > 0:
-            if allow_fp8_small_grid_cluster_m2_search:
-                cluster_m = TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
-                cluster_n = TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
-            else:
-                cluster_m = TCGEN05_TWO_CTA_BLOCK_M
-                cluster_n = TCGEN05_TWO_CTA_BLOCK_N
-            work_clusters = (
-                plan.leading_work_multiplier
-                * (static_m // cluster_m)
-                * (static_n // cluster_n)
-            )
-            if allow_one_wave_cluster_m2_search:
-                one_wave_work_clusters = (
-                    plan.leading_work_multiplier
-                    * (static_m // TCGEN05_TWO_CTA_BLOCK_M)
-                    * (static_n // min(TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS))
-                )
-                one_wave_only_cluster_m2_search = (
-                    work_clusters < num_sms // 4 <= one_wave_work_clusters
-                )
-                work_clusters = max(work_clusters, one_wave_work_clusters)
-            if work_clusters < num_sms // 4:
-                allow_cluster_m2_search = False
-                allow_fp8_small_grid_cluster_m2_search = False
-                allow_one_wave_cluster_m2_search = False
-    spec.narrow_tcgen05_autotune_to_validated_configs(
-        allow_persistent_pid_types=(
-            allow_full_tile_persistent_pid_types or allow_small_n_persistent_pid_types
-        ),
-        allow_cluster_m2_search=allow_cluster_m2_search,
-        cluster_m2_static_k=static_k if allow_cluster_m2_search else None,
-        allow_cluster_m2_edge_k_tail_family=allow_edge_cluster_m2_search,
-        allow_cluster_m2_fp8_small_grid=allow_fp8_small_grid_cluster_m2_search,
-        allow_cluster_m2_one_wave_tiles=allow_one_wave_cluster_m2_search,
-        cluster_m2_one_wave_only=one_wave_only_cluster_m2_search,
-        ab_stages_three_dtype_bytes=lhs.dtype.itemsize,
-        ab_stages_three_device=lhs.device,
-        reason="matmul kernel with CuTe tcgen05 backend",
-    )
-    if plan.small_n_requires_role_local_tma:
-        spec.disallow_pid_type(
-            "flat",
-            reason="small-N MMA operands require role-local TMA loads",
-        )
-        spec.disallow_pid_type(
-            "xyz",
-            reason="small-N MMA operands require role-local TMA loads",
-        )
-    for axis_name, shape, max_size in (
-        ("m", plan.m, max_search_m),
-        ("n", plan.n, max_search_n),
-        ("k", plan.k, max_search_k),
-    ):
-        block_idx = env.get_block_id(shape)
-        if block_idx is None:
-            continue
-        if axis_name == "k":
-            floor = min_size = plan.mma_k
-        elif axis_name == "m":
-            # The register-MMA family's 16-row tiles widen the M (and N)
-            # search floor where it is admitted; ``cute_matmul_family=
-            # "tcgen05"`` configs are clamped back to the tcgen05 floor by
-            # ``CuteTcgen05Config._normalize_warp_mma_family``.
-            floor = plan.min_search_m
-            min_size = WARP_MMA_MIN_BM if warp_mma_admitted else floor
-        else:
-            floor = plan.min_search_n
-            min_size = min(WARP_MMA_MIN_BN, floor) if warp_mma_admitted else floor
-        env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
-        env.block_sizes[block_idx].update_max_block(max_size)
-        if min_size < floor:
-            # The widened floor must not move the default (non-autotuned)
-            # block: the default config stays the tcgen05 tile it was, and the
-            # autotuner's flat default round-trips through normalization.
-            with contextlib.suppress(KeyError):
-                block_spec = spec.block_sizes.block_id_lookup(block_idx)
-                if block_spec.default_size is None:
-                    block_spec.default_size = max(
-                        block_spec._fragment(spec).default(), floor
-                    )
-
-
 @_decorators.register_fake(dot)
 def _(
     mat1: torch.Tensor,
@@ -943,11 +369,12 @@ def _(
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    result_shape = _dot_result_shape(mat1, mat2)
-
     if acc is not None:
-        return acc.new_empty(result_shape)
+        # The result replaces acc: its own shape, so the tile sizes in its dims
+        # are acc's, which a loop carry and the values beside it share.
+        return acc.new_empty(acc.shape)
 
+    result_shape = _dot_result_shape(mat1, mat2)
     # Determine output dtype using the helper function
     resolved_out_dtype = out_dtype or _compute_out_dtype(mat1.dtype, mat2.dtype)
     return torch.empty(result_shape, dtype=resolved_out_dtype, device=mat1.device)
@@ -1008,10 +435,10 @@ VALID_SCALED_FORMATS = frozenset({"e2m1", "e4m3", "e5m2", "bf16", "fp16"})
 @_decorators.api(is_device_only=True)
 def dot_scaled(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
@@ -1023,13 +450,43 @@ def dot_scaled(
     such as FP4 (e2m1), FP8 (e4m3, e5m2), BF16, and FP16. Each input tensor has an
     associated scale factor tensor and format string.
 
+    Operands: an ``"e2m1"`` operand packs two K elements per byte, the low nibble
+    first (``uint8`` or ``torch.float4_e2m1fn_x2``; mat1 ``[M, K // 2]``, mat2
+    ``[K // 2, N]``). ``"e4m3"`` / ``"e5m2"`` operands are ``float8_e4m3fn`` /
+    ``float8_e5m2`` tensors or their ``uint8`` bit patterns, ``"bf16"`` / ``"fp16"``
+    operands ``bfloat16`` / ``float16`` tensors or their ``uint16`` bit patterns.
+
+    Scales: one per group of ``K // scale.size(1)`` consecutive K elements of a row
+    (mat1_scale ``[M, groups]``, mat2_scale ``[N, groups]``). ``uint8`` / ``int8``
+    scales are E8M0 exponent bytes, the factor ``2 ** (byte - 127)``, except byte
+    255, E8M0's NaN (as in ``float8_e8m0fnu`` storage). In reference mode, wider
+    integer scales keep ``2 ** (v - 127)``, with no NaN (the compiled backends
+    reject them or never see them). Floating-point scales (``float8_e8m0fnu``,
+    ``float8_e4m3fn``) are the factor itself.
+    ``float8_e4m3fn`` scales are unsigned (UE4M3): reference mode, the Gluon
+    backend's decomposition and the native block-scaled MMAs ignore the sign bit,
+    so a scale counts as its magnitude. Triton's own decomposition of
+    ``tl.dot_scaled`` (targets and tiles without a native block-scaled MMA) reads
+    a set sign bit as negative, so a scale with its sign bit set is unspecified on
+    the compiled Triton backend (NVFP4 scales never carry it). Note that Triton's
+    own interpreter (``TRITON_INTERPRET=1``, not Helion's reference mode) may
+    decode scales differently (it can read every scale as an E8M0 exponent byte,
+    ``float8_e4m3fn`` ones included), and that where Triton decomposes
+    ``tl.dot_scaled`` (sm_90, and SM100 tiles its block-scaled MMA does not take)
+    E8M0 byte 0 may read as 0.0 rather than ``2 ** -127``.
+    The compiled Triton and Gluon backends take E8M0 scales as ``uint8`` bytes;
+    ``float8_e8m0fnu`` scales are for reference mode and the CuTe backend's native
+    block-scaled plans.
+
     Args:
         mat1: First matrix (2D tensor of packed data)
-        mat1_scale: Scale factors for mat1 (2D tensor)
-        mat1_format: Format string for mat1 (one of "e2m1", "e4m3", "e5m2", "bf16", "fp16")
+        mat1_scale: Scale factors for mat1 (2D tensor), or None for a bf16 / fp16 mat1
+        mat1_format: Format string for mat1 (one of "e2m1", "e4m3", "e5m2", "bf16",
+            "fp16")
         mat2: Second matrix (2D tensor of packed data)
-        mat2_scale: Scale factors for mat2 (2D tensor)
-        mat2_format: Format string for mat2 (one of "e2m1", "e4m3", "e5m2", "bf16", "fp16")
+        mat2_scale: Scale factors for mat2 (2D tensor), or None for a bf16 / fp16 mat2
+        mat2_format: Format string for mat2 (one of "e2m1", "e4m3", "e5m2", "bf16",
+            "fp16")
         acc: Optional accumulator tensor (2D, float32 or float16)
         out_dtype: Optional output dtype for the multiplication
 
@@ -1042,19 +499,19 @@ def dot_scaled(
 @_decorators.prepare_args(dot_scaled)
 def _(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
     str,
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
     str,
     torch.Tensor | None,
     torch.dtype | None,
@@ -1075,14 +532,17 @@ def _(
     if mat2.ndim != 2:
         raise ValueError(f"hl.dot_scaled: mat2 must be a 2D tensor, got {mat2.ndim}D")
 
-    if mat1_scale.ndim != 2:
-        raise ValueError(
-            f"hl.dot_scaled: mat1_scale must be a 2D tensor, got {mat1_scale.ndim}D"
-        )
-    if mat2_scale.ndim != 2:
-        raise ValueError(
-            f"hl.dot_scaled: mat2_scale must be a 2D tensor, got {mat2_scale.ndim}D"
-        )
+    for name, scale, fmt in (
+        ("mat1_scale", mat1_scale, mat1_format),
+        ("mat2_scale", mat2_scale, mat2_format),
+    ):
+        if scale is None:
+            if fmt not in ("bf16", "fp16"):
+                raise ValueError(f"hl.dot_scaled: {name} is None for a {fmt} operand")
+        elif scale.ndim != 2:
+            raise ValueError(
+                f"hl.dot_scaled: {name} must be a 2D tensor, got {scale.ndim}D"
+            )
 
     if acc is not None:
         expected_shape = [mat1.shape[0], mat2.shape[-1]]
@@ -1105,8 +565,12 @@ def _(
             f"hl.dot_scaled: out_dtype must be a torch.dtype or None, got {type(out_dtype)}"
         )
 
-    # Enforce minimum block sizes so autotuner picks valid configs.
-    enforce_dot_requirements(mat1, mat2)
+    # Enforce minimum block sizes so autotuner picks valid configs. A packed
+    # e2m1 operand stores two K elements per byte; beside a 16-bit operand an
+    # 8-bit one is upcast for the MMA.
+    packing = (2 if mat1_format == "e2m1" else 1, 2 if mat2_format == "e2m1" else 1)
+    wide = max(mat1.dtype, mat2.dtype, key=lambda dtype: dtype.itemsize)
+    enforce_dot_requirements(mat1, mat2, packing, (wide, wide))
     # K must be >= 32 because scale tensors have shape [dim, K // 32].
     env = CompileEnvironment.current()
     k_dim = mat1.shape[-1]
@@ -1129,10 +593,10 @@ def _(
 @_decorators.register_fake(dot_scaled)
 def _(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
@@ -1147,22 +611,64 @@ def _(
 _decorators.post_create_proxy(dot_scaled)(_associate_latest_matmul_fact)
 
 
+# The value of each E2M1 code (sign bit, then the magnitude code) and the float
+# dtypes whose bit patterns an e4m3 / e5m2 / bf16 / fp16 operand may be stored as.
+_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_VALUES = _E2M1_MAGNITUDES + tuple(-value for value in _E2M1_MAGNITUDES)
+_FORMAT_DTYPES = {
+    "e4m3": torch.float8_e4m3fn,
+    "e5m2": torch.float8_e5m2,
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+}
+_BIT_PATTERN_DTYPES = {
+    "e4m3": torch.uint8,
+    "e5m2": torch.uint8,
+    "bf16": torch.uint16,
+    "fp16": torch.uint16,
+}
+
+
 @_decorators.ref(dot_scaled)
 def _(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    def _dequant(data: torch.Tensor, scale: torch.Tensor, fmt: str) -> torch.Tensor:
-        data_f32 = data.to(torch.float32)
-        # Scale is in e8m0 format (uint8): value = 2^(byte - 127)
-        # e.g. byte=127 means 2^0=1.0, byte=0 means 2^(-127), byte=254 means 2^127
-        scale_f32 = torch.pow(2.0, scale.to(torch.float32) - 127.0)
+    def _dequant(
+        data: torch.Tensor, scale: torch.Tensor | None, fmt: str
+    ) -> torch.Tensor:
+        """``data`` [rows, K] times its per-group ``scale`` [rows, groups], in float32
+        (the operand and scale encodings of the ``hl.dot_scaled`` docstring)."""
+        if fmt == "e2m1":
+            packed = data.view(torch.uint8)
+            nibbles = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
+            table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=data.device)
+            data_f32 = table[nibbles.long()]
+        elif data.dtype == _BIT_PATTERN_DTYPES.get(fmt):
+            data_f32 = data.view(_FORMAT_DTYPES[fmt]).to(torch.float32)
+        else:
+            data_f32 = data.to(torch.float32)
+        if scale is None:
+            return data_f32
+        if scale.is_floating_point():
+            # A floating-point scale (float8_e8m0fnu, float8_e4m3fn) is the factor;
+            # E4M3 scales are UE4M3, so their sign bit is ignored.
+            scale_f32 = scale.to(torch.float32)
+            if scale.dtype == torch.float8_e4m3fn:
+                scale_f32 = scale_f32.abs()
+        elif scale.element_size() == 1:
+            # E8M0 exponent bytes (uint8 or int8 storage) are the float8_e8m0fnu
+            # values of the same bytes: byte 127 is 1.0, byte 0 is 2 ** -127, and
+            # byte 255 is NaN.
+            scale_f32 = scale.view(torch.float8_e8m0fnu).to(torch.float32)
+        else:
+            scale_f32 = torch.pow(2.0, scale.to(torch.float32) - 127.0)
         k_data = data_f32.shape[-1]
         k_scale = scale_f32.shape[-1]
         if k_scale < k_data:

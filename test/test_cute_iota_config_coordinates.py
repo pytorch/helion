@@ -7,13 +7,13 @@ import itertools
 import operator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
-from test._cute_binding import _mock_cuda_unavailable
 from test.test_cute_iota_symbolic_hints import _copy
 
 import helion
@@ -23,7 +23,8 @@ from helion._compiler.cute.cute_reshape import _get_dim_local_coord
 from helion._compiler.cute.cute_reshape import _resolve_tile_extent
 from helion._compiler.cute.cute_reshape import codegen_cute_virtual_clone
 from helion._compiler.cute.indexing import CuteShapeChainView
-from helion._testing import skipUnlessBackends
+from helion._compiler.cute.state import CuteCodegenState
+from helion._testing.cute_codegen import mock_cuda_unavailable
 import helion.language as hl
 
 CUDA_DEVICE = "cuda"
@@ -37,7 +38,7 @@ def _cpu_codegen_target() -> Generator[None, None, None]:
     """Keep CPU bindings independent of visible or already-initialized CUDA."""
     initialized = torch.cuda.is_initialized()
     with (
-        _mock_cuda_unavailable(),
+        mock_cuda_unavailable(),
         patch.object(
             torch.cuda, "current_device", side_effect=AssertionError("CPU only")
         ) as current_device,
@@ -58,6 +59,9 @@ def _cpu_codegen_target() -> Generator[None, None, None]:
             "cutlass.cute.compile", side_effect=AssertionError("CPU only")
         ) as compilation,
     ):
+        # ``cute.compile[options](...)``, the launchers' spelling, is the same
+        # forbidden call (``forbid_native_compile``).
+        compilation.__getitem__.return_value = compilation
         yield
         current_device.assert_not_called()
         capability.assert_not_called()
@@ -176,8 +180,13 @@ def _interpret_scalar_kernel(
     kernel.decorator_list = []
     constants = [node for node in module.body if isinstance(node, ast.Assign)]
     arch = SimpleNamespace(thread_idx=lambda: (0, 0, 0), block_idx=lambda: (0, 0, 0))
+    launcher = Mock()
     namespace = {
+        "torch": torch,
+        "helion": helion,
+        "_default_cute_launcher": launcher,
         "cutlass": SimpleNamespace(
+            Int64=np.int64,
             Int32=np.int32,
             Int8=np.int8,
             Float32=np.float32,
@@ -186,26 +195,24 @@ def _interpret_scalar_kernel(
         "cute": SimpleNamespace(arch=arch),
         "operator": operator,
     }
+    wrapper = next(
+        node for node in reversed(module.body) if isinstance(node, ast.FunctionDef)
+    )
     exec(
         compile(
-            ast.Module(body=[*constants, kernel], type_ignores=[]),
+            ast.Module(body=[*constants, kernel, wrapper], type_ignores=[]),
             "<scalar CuTe oracle>",
             "exec",
         ),
         namespace,
     )
-    tensor_map = dict(zip(names, map(_Tensor, inputs), strict=True))
-    launch = next(
-        node
-        for node in ast.walk(module)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_launcher"
-    )
-    block_node = next(kw.value for kw in launch.keywords if kw.arg == "block")
-    block = ast.literal_eval(block_node)
+    tensors = dict(zip(names, inputs, strict=True))
+    namespace[wrapper.name](*(tensors[arg.arg] for arg in wrapper.args.args))
+    launcher.assert_called_once()
+    grid = launcher.call_args.args[1]
+    block = launcher.call_args.kwargs["block"]
     assert block[1:] == (1, 1), "unexpected independent coordinate or reduction axis"
-    grid = eval(compile(ast.Expression(launch.args[1]), "<grid>", "eval"), namespace)
+    tensor_map = {name: _Tensor(value) for name, value in tensors.items()}
     function = namespace[kernel.name]
     parameters = [tensor_map[arg.arg] for arg in kernel.args.args]
     for cta in range(grid[0]):
@@ -241,7 +248,6 @@ def _serial_reference(a: torch.Tensor, packed: torch.Tensor):
         ((13, 9, 34), (16, 8, 8), True),
     ],
 )
-@skipUnlessBackends(["cute"])
 def test_packed_int4_generated_scalar_ast_matches_serial_product(
     shape, blocks, strided
 ):
@@ -257,7 +263,6 @@ def test_packed_int4_generated_scalar_ast_matches_serial_product(
 
 
 @pytest.mark.usefixtures("_cpu_codegen")
-@skipUnlessBackends(["cute"])
 def test_selected_tile_quotients_have_no_shape_env_guards():
     bound = _packed_int4.bind(_inputs(32, 32, 32))
     with bound.env, bound.host_function:
@@ -279,7 +284,6 @@ def test_selected_tile_quotients_have_no_shape_env_guards():
 
 @pytest.mark.usefixtures("_cpu_codegen")
 @pytest.mark.parametrize("sizes", [(32, 128, 64), (128, 32, 64)])
-@skipUnlessBackends(["cute"])
 def test_block_iota_selected_configs_copy_each_element_once(sizes):
     x = torch.arange(257, dtype=torch.float32)
     bound = _copy.bind((x,))
@@ -295,7 +299,6 @@ def test_block_iota_selected_configs_copy_each_element_once(sizes):
     "extent,active,expected",
     [(16, True, True), (15, True, False), (0, True, False), (16, False, False)],
 )
-@skipUnlessBackends(["cute"])
 def test_quotient_coordinate_requires_same_active_divisible_axis(
     extent, active, expected
 ):
@@ -333,7 +336,6 @@ def test_quotient_coordinate_requires_same_active_divisible_axis(
 
 @pytest.mark.usefixtures("_cpu_codegen")
 @pytest.mark.parametrize("k_extent,k_active", [(16, False), (15, True)])
-@skipUnlessBackends(["cute"])
 def test_derived_iota_cannot_borrow_unrelated_axis_with_equal_extent(
     k_extent, k_active
 ):
@@ -358,7 +360,7 @@ def test_derived_iota_cannot_borrow_unrelated_axis_with_equal_extent(
             active_device_loops=loops,
             current_grid_state=None,
             codegen_graphs=[],
-            cute_free_arange_lanes=None,
+            backend_state=CuteCodegenState(),
             device_function=SimpleNamespace(
                 config=config,
                 resolved_block_size=lambda block_id: config.block_sizes[block_id],
@@ -378,7 +380,6 @@ def test_derived_iota_cannot_borrow_unrelated_axis_with_equal_extent(
 @pytest.mark.parametrize(
     "memory_format", [None, torch.contiguous_format, torch.preserve_format]
 )
-@skipUnlessBackends(["cute"])
 def test_virtual_clone_preserves_immutable_leaf_and_shape_chain(memory_format):
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
@@ -401,7 +402,6 @@ def test_virtual_clone_preserves_immutable_leaf_and_shape_chain(memory_format):
 @pytest.mark.parametrize(
     "mutation", ["non_shape_use", "unknown_keyword", "channels_last"]
 )
-@skipUnlessBackends(["cute"])
 def test_virtual_clone_declines_unproved_uses(mutation):
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
@@ -423,7 +423,6 @@ def test_virtual_clone_declines_unproved_uses(mutation):
 
 
 @pytest.mark.parametrize("initialized", [False, True])
-@skipUnlessBackends(["cute"])
 def test_cpu_codegen_fixture_overrides_visible_cuda_metadata(initialized):
     with (
         patch.dict("os.environ", {"HELION_CUTE_FLASH": "1"}),
@@ -461,7 +460,6 @@ def test_cpu_codegen_fixture_overrides_visible_cuda_metadata(initialized):
 @pytest.mark.parametrize(
     "shape,blocks", [((32, 32, 32), [16, 16, 16]), ((7, 13, 30), [8, 16, 4])]
 )
-@skipUnlessBackends(["cute"])
 def test_packed_int4_signed_values_match_exact_matrix_product(shape, blocks):
     m, n, k = shape
     generator = torch.Generator().manual_seed(913)

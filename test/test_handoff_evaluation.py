@@ -5,6 +5,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING
@@ -15,10 +16,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from helion._testing import skipIfRefEagerMark
 from helion.autotuner import benchmarking
 from helion.autotuner.benchmark_provider import _clone_args
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 import helion.autotuner.handoff_evaluation as evaluation_module
+from helion.autotuner.handoff_evaluation import _atol_scale
 from helion.autotuner.handoff_evaluation import _CaseOutcome
 from helion.autotuner.handoff_evaluation import _device_context
 from helion.autotuner.handoff_evaluation import _EvaluateCase
@@ -26,6 +29,17 @@ from helion.autotuner.handoff_evaluation import evaluate_handoff
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+# Spawns real handoff-evaluation worker subprocesses -- compile-mode machinery
+# that HELION_INTERPRET=1 bypasses, and it flakes (crashing the xdist worker
+# with no traceback) on the single-GPU A10G ref-eager runner.
+pytestmark = [
+    pytest.mark.cpu_only,
+    skipIfRefEagerMark(
+        "handoff worker subprocesses flake on the A10G ref-eager runner"
+    ),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -93,12 +107,41 @@ def _job(directory: Path, repetitions: int = 3) -> _EvaluateCase:
         case["timing"],
         case["atol"],
         case["rtol"],
-        case["scale_atol"],
+        _atol_scale(case),
         repetitions,
         case.get("alias_signature"),
+        fp8_accuracy=case.get("fp8_accuracy", "bitwise"),
     )
 
 
+# ``x + 1`` cast to fp8 with every other pair of elements moved one fp8 ulp up
+# and down (balanced, as reordering noise is), against the exact reference.
+_FP8_ONE_ULP_FLIP_SOURCE = """
+import torch
+
+
+def kernel(x):
+    exact = (x + 1).to(torch.float8_e4m3fn)
+    values = exact.float()
+    finfo = torch.finfo(torch.float8_e4m3fn)
+    _, exponent = torch.frexp(values.abs().clamp_min(finfo.smallest_normal))
+    ulp = torch.ldexp(torch.full_like(values, finfo.eps), exponent - 1)
+    index = torch.arange(values.numel())
+    direction = torch.where(index % 2 == 0, 1.0, -1.0)
+    return torch.where(index % 4 < 2, values + direction * ulp, values).to(
+        torch.float8_e4m3fn
+    )
+"""
+
+
+def _fp8_reference(x: torch.Tensor) -> torch.Tensor:
+    return (x + 1).to(torch.float8_e4m3fn)
+
+
+# evaluate_handoff spawns a real worker per call (most tests below run the
+# case job in-process instead): the slow tier, except the one evaluation in
+# test_fp8_one_ulp_flips_follow_the_recorded_mode[ulp], the smoke test.
+@pytest.mark.slow
 def test_worker_snapshot_survives_source_edits(tmp_path: Path) -> None:
     _bundle(tmp_path)
     first = evaluate_handoff(tmp_path, repetitions=2, timeout=30)
@@ -139,6 +182,22 @@ def test_mutation_is_reset_before_every_measured_call(tmp_path: Path) -> None:
     torch.testing.assert_close(saved, pristine)
 
 
+@pytest.mark.parametrize("graph", [None, "1"])
+def test_a_case_leaves_graph_benchmarking_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graph: str | None
+) -> None:
+    # A case times without graphs, then restores HELION_BENCHMARK_CUDAGRAPH:
+    # later benchmarks in the same process keep their own setting.
+    if graph is None:
+        monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    else:
+        monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", graph)
+    _bundle(tmp_path)
+    outcome = _job(tmp_path, repetitions=1)()
+    assert outcome.status == "ok", outcome.error
+    assert os.environ.get("HELION_BENCHMARK_CUDAGRAPH") == graph
+
+
 def test_undeclared_mutation_fails_despite_correct_output(tmp_path: Path) -> None:
     _bundle(
         tmp_path,
@@ -148,6 +207,69 @@ def test_undeclared_mutation_fails_despite_correct_output(tmp_path: Path) -> Non
     outcome = _job(tmp_path)()
     assert outcome.status == "accuracy_error"
     assert outcome.samples == ()
+
+
+@pytest.mark.parametrize("fp8_accuracy", [None, "bitwise", "ulp"])
+def test_fp8_one_ulp_flips_follow_the_recorded_mode(
+    tmp_path: Path, fp8_accuracy: str | None
+) -> None:
+    """A case records the autotuner's fp8 comparison mode: 'ulp' admits the
+    balanced one-bucket flips the autotuner accepts, 'bitwise' (and a bundle
+    written before the mode was recorded) requires identical bytes."""
+    manifest = _bundle(tmp_path, _FP8_ONE_ULP_FLIP_SOURCE, reference=_fp8_reference)
+    if fp8_accuracy is not None:
+        manifest["cases"][0]["fp8_accuracy"] = fp8_accuracy
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    outcome = _job(tmp_path)()
+    if fp8_accuracy == "ulp":
+        assert outcome.status == "ok", outcome.error
+        assert len(outcome.samples) == 3
+        result = evaluate_handoff(tmp_path, repetitions=1, timeout=60)
+        assert result.ok, result.cases
+    else:
+        assert outcome.status == "accuracy_error"
+        assert outcome.samples == ()
+
+
+# The reference x + 1 for x = arange(16) peaks at 16: atol 0.03 scaled by the
+# peak admits 0.48, unscaled 0.03.
+@pytest.mark.parametrize(
+    ("atol_scale", "offset", "ok"),
+    [("peak", 0.4, True), ("peak", 0.6, False), (None, 0.4, False)],
+)
+def test_peak_atol_scale_follows_the_recorded_rule(
+    tmp_path: Path, atol_scale: str | None, offset: float, ok: bool
+) -> None:
+    """A case records an AccuracyCheck's per-tensor atol scaling: 'peak'
+    bounds |output - reference| by atol * max|reference|."""
+    manifest = _bundle(tmp_path, f"def kernel(x):\n    return x + 1 + {offset}\n")
+    manifest["cases"][0].update(
+        atol=0.03, rtol=0.0, atol_scale=atol_scale, scale_atol=False
+    )
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    outcome = _job(tmp_path)()
+    assert outcome.status == ("ok" if ok else "accuracy_error"), outcome.error
+
+
+@pytest.mark.slow
+def test_peak_bundle_evaluates_in_a_worker(tmp_path: Path) -> None:
+    """A version-2 bundle's 'peak' rule reaches the evaluation worker."""
+    manifest = _bundle(tmp_path, "def kernel(x):\n    return x + 1.4\n")
+    manifest["schema_version"] = 2
+    manifest["cases"][0].update(
+        atol=0.03, rtol=0.0, atol_scale="peak", scale_atol=False
+    )
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    assert evaluate_handoff(tmp_path, repetitions=1, timeout=60).ok
+
+
+def test_atol_scale_reads_older_bundles_and_rejects_unknown_modes() -> None:
+    assert _atol_scale({"scale_atol": True}) == "rms"
+    assert _atol_scale({"scale_atol": False}) is None
+    assert _atol_scale({"scale_atol": False, "atol_scale": "peak"}) == "peak"
+    assert _atol_scale({"atol_scale": "peak"}) == "peak"
+    with pytest.raises(ValueError, match="atol_scale"):
+        _atol_scale({"scale_atol": False, "atol_scale": "max"})
 
 
 def test_small_undeclared_mutation_ignores_output_tolerances(tmp_path: Path) -> None:
@@ -313,6 +435,7 @@ def test_invalid_source_is_recorded(tmp_path: Path, source: str, message: str) -
     assert message in (outcome.error or "")
 
 
+@pytest.mark.slow
 def test_timeout_keeps_the_failed_source(tmp_path: Path) -> None:
     _bundle(
         tmp_path,

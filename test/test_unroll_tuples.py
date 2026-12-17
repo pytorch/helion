@@ -170,6 +170,27 @@ def kernel_static_range_with_start(
 
 
 @helion.kernel(autotune_effort="none")
+def kernel_static_range_with_step_keyword(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Test static_range with one positional argument and a step, and as a tuple."""
+    result = torch.zeros_like(x)
+    for tile_idx in hl.tile(result.size(0)):
+        acc = torch.zeros([tile_idx], dtype=torch.float32, device=result.device)
+        # static_range(end, step=step) is range(0, end, step): 0, 2, 4, 6
+        for i in hl.static_range(8, step=2):
+            acc += x[tile_idx] * (i + 1)
+        # A step below zero counts down from 0: 0, -1, -2, -3
+        for i in hl.static_range(-4, step=-1):
+            acc += x[tile_idx] * i
+        # The values are a tuple, which takes another one: 0, 1, 5
+        for i in hl.static_range(2) + (5,):  # noqa: RUF005
+            acc += x[tile_idx] * (i + 10)
+        result[tile_idx] = acc
+    return result
+
+
+@helion.kernel(autotune_effort="none")
 def kernel_mixed_constants_and_tensors(
     tensors: tuple[torch.Tensor, torch.Tensor],
     constants: tuple[int, int],
@@ -670,6 +691,18 @@ class TestUnrollTuples(RefEagerTestBase, TestCase):
         expected = x * 9
         torch.testing.assert_close(result, expected)
 
+    def test_static_range_with_step_keyword(self):
+        """Test static_range(end, step=...) and its tuple, in reference mode too."""
+        size = (18,)
+        x = torch.randn(size, device=DEVICE)
+
+        code, result = code_and_output(kernel_static_range_with_step_keyword, (x,))
+
+        # Test correctness - should be x * ((1 + 3 + 5 + 7) - (1 + 2 + 3)
+        # + (10 + 11 + 15)) = x * 46
+        expected = x * 46
+        torch.testing.assert_close(result, expected)
+
     def test_static_range_tuple_indexing(self):
         @helion.kernel(autotune_effort="none")
         def kernel_static_range_tuple_indexing(
@@ -967,11 +1000,6 @@ class TestUnrollTuples(RefEagerTestBase, TestCase):
     @skipIfMTIA(
         "Triton-MTIA: register-cache layernorm (G=8) needs >14 circular buffers; see T280008478"
     )
-    # MI350X CI intermittently returns wrong values for a few rows of this
-    # two-pass layernorm (up to ~900 elements off by up to 0.26) while
-    # every CUDA job passes; test_examples.py::test_softmax_bwd has the
-    # full description.
-    @skipIfRocm("intermittent wrong rows from looped row reductions on ROCm")
     def test_list_register_cache_layernorm(self):
         """Test two-pass layernorm with register-cached list elements."""
         M, D, G = 1024 * 1024, 32, 8
@@ -1001,11 +1029,6 @@ class TestUnrollTuples(RefEagerTestBase, TestCase):
     @skipIfMTIA(
         "Triton-MTIA: no-cache layernorm (G=8, 2*G loads) exceeds the 14 circular-buffer limit; see T280008478"
     )
-    # MI350X CI intermittently returns wrong values for a few rows of this
-    # two-pass layernorm (up to ~900 elements off by up to 0.26) while
-    # every CUDA job passes; test_examples.py::test_softmax_bwd has the
-    # full description.
-    @skipIfRocm("intermittent wrong rows from looped row reductions on ROCm")
     def test_list_no_cache_layernorm(self):
         """Test two-pass layernorm without register cache (re-gathers in pass 2)."""
         M, D, G = 1024 * 1024, 32, 8

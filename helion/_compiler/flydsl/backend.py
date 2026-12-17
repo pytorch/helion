@@ -19,13 +19,14 @@ from ..backend import BackendState
 if TYPE_CHECKING:
     import ast
 
+    import sympy
     from torch._inductor.ops_handler import OpsHandler
 
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
-    from ..device_function import Argument
+    from ..device_function import DeviceBodyContext
     from ..device_ir import GraphInfo
     from ..tile_dispatch import TileStrategyDispatch
 
@@ -108,13 +109,10 @@ class FlyDSLBackend(Backend):
         # cross-wave smem block reduce. Set per-compile by pre_codegen.
         self._flydsl_warps_per_row: int = 1
         self._tensor_use_buffer: dict[int, bool] = {}
-        # Both reset each compile by pre_codegen. ``_needs_warp_helpers`` is set
-        # by reduction_expr when a reduction is generated, so the warp-reduce
-        # helper defs are emitted (from scalar_arg_preamble, which runs after the
-        # body) only for kernels that actually reduce -- not every kernel.
-        # ``_helpers_emitted`` then guards against emitting them more than once.
+        # Reset each compile by pre_codegen. Set by reduction_expr when a
+        # reduction is generated, so finalize_device_body (which runs after the
+        # body) emits the warp-reduce helper defs only for kernels that reduce.
         self._flydsl_needs_warp_helpers: bool = False
-        self._flydsl_helpers_emitted: bool = False
 
     @property
     def name(self) -> str:
@@ -239,10 +237,10 @@ class FlyDSLBackend(Backend):
         # ``cute_vector_widths`` for a rolled reduction. cute registers its own
         # slot in its own analysis block (device_ir.py), so this override is
         # flydsl-only and avoids a duplicate slot for the same rdim.
-        from ...autotuner.config_spec import CuteVectorWidthSpec
+        from ...autotuner.config_spec import VectorWidthSpec
 
         env.config_spec.cute_vector_widths.append(
-            CuteVectorWidthSpec(block_id=block_id, size_hint=size_hint)
+            VectorWidthSpec(block_id=block_id, size_hint=size_hint)
         )
 
     @property
@@ -255,11 +253,12 @@ class FlyDSLBackend(Backend):
             "arith": "from flydsl.expr import arith",
             "rocdl": "from flydsl.expr import rocdl",
             "gpu": "from flydsl.expr import gpu",
-            "full": "from flydsl.expr.vector import full",
-            "ReductionOp": "from flydsl.expr.vector import ReductionOp",
+            "ReductionOp": "from flydsl.expr import ReductionOp",
             "helion": "import helion",
             "hl": "import helion.language as hl",
             "_default_flydsl_launcher": (
+                # The stable public name (v1.5.0 on), not the module path,
+                # so saved code keeps loading when the launcher moves.
                 "from helion.runtime import default_flydsl_launcher"
                 " as _default_flydsl_launcher"
             ),
@@ -284,7 +283,23 @@ class FlyDSLBackend(Backend):
             )
         return [f"_num_threads={n_threads}"]
 
+    def sympy_printer_expr(self, expr: sympy.Expr) -> str:
+        # A FlyDSL module has none of a Triton kernel's modules.  A scalar
+        # function with no FlyDSL form would name one (``abs(s)`` is
+        # ``tl_math.abs``, the floor of a float quotient a ``triton_helpers``
+        # call) and fail when the kernel is traced: refuse it when it is
+        # printed, as the op handler does an op without a form.
+        from ..triton.printer import names_triton_module
+
+        text = super().sympy_printer_expr(expr)
+        if names_triton_module(text):
+            raise exc.BackendUnsupported(self.name, f"scalar expression {expr}")
+        return text
+
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
+        # A folded index bound is a Python integer, not a FlyDSL value with .to().
+        if expr_str.removeprefix("-").isdecimal():
+            return f"{dtype_str}({expr_str})"
         return f"{expr_str}.to({dtype_str})"
 
     def cast_scalar_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
@@ -358,6 +373,9 @@ class FlyDSLBackend(Backend):
 
         spec = bound_kernel.config_spec
         default = spec.default_config()
+        # Surface unsupported kernels (e.g. grid-tiled columns) with their own
+        # error instead of the search's generic "baseline config failed".
+        bound_kernel.to_triton_code(default)
         default_bs = default.config.get("block_sizes")
         if not isinstance(default_bs, list) or not default_bs:
             return default
@@ -368,8 +386,7 @@ class FlyDSLBackend(Backend):
         candidates: list[Config] = []
         seen: set[tuple[object, ...]] = set()
 
-        rl_ids = spec.reduction_loops.valid_block_ids()
-        n_rl = len(rl_ids)
+        rl_ids = spec.rollable_reduction_block_ids()
 
         # V=8 (128-bit BufferCopy) is valid only for 16-bit dtypes; fp32 tops out
         # at V=4 (a V=8 fp32 copy is 256-bit -> BackendUnsupported). Reduction
@@ -385,10 +402,10 @@ class FlyDSLBackend(Backend):
             for i in range(1, ndim):
                 block_sizes[i] = 256
 
-        # Numel of the first looped-reduction dim (used to filter OOB chunks).
-        rl_numel: int | None = None
-        if len(spec.reduction_loops):
-            rl_numel = spec.reduction_loops[0].size_hint
+        # Every rollable axis receives the same chunk, so each extent must fit.
+        rl_numels = [
+            loop.size_hint for loop in spec.reduction_loops if loop.block_id in rl_ids
+        ]
 
         def _add(bs: list[int], rl: int | None, v: int | None = None) -> None:
             # Safety: for user-tiled reductions all column dims must be multiples
@@ -403,23 +420,30 @@ class FlyDSLBackend(Backend):
             # memory_ops derives V = chunk // 64, so use that here too rather than
             # V=1 -- otherwise this models the undivided element space and the
             # bound diverges from the codegen it guards.
-            if rl is not None and rl_numel is not None and rl_numel > 0:
+            if rl is not None:
                 v_eff = v if v is not None else max(1, rl // 64)
                 tc = rl // v_eff
-                last_offset = ((rl_numel + rl - 1) // rl - 1) * rl
-                max_div_idx = last_offset // v_eff + tc - 1
-                n_div = (rl_numel + v_eff - 1) // v_eff
-                if max_div_idx >= n_div:
-                    return
+                for rl_numel in rl_numels:
+                    if rl_numel > 0:
+                        last_offset = ((rl_numel + rl - 1) // rl - 1) * rl
+                        max_div_idx = last_offset // v_eff + tc - 1
+                        n_div = (rl_numel + v_eff - 1) // v_eff
+                        if max_div_idx >= n_div:
+                            return
             key = (tuple(bs), rl, v)
             if key in seen:
                 return
             seen.add(key)
             kw: dict[str, Any] = {"block_sizes": list(bs)}
             if rl is not None:
-                kw["reduction_loops"] = [rl] * n_rl
+                # Mandatory persistent axes keep their legacy Config positions,
+                # but have no rolling/vector-width search slot.
+                kw["reduction_loops"] = [
+                    rl if loop.block_id in rl_ids else None
+                    for loop in spec.reduction_loops
+                ]
                 if v is not None:
-                    kw["cute_vector_widths"] = [v] * n_rl
+                    kw["cute_vector_widths"] = [v] * len(spec.cute_vector_widths)
             candidates.append(Config(**kw))
 
         for bm in (1, 2, 4, 8, 16):
@@ -471,7 +495,7 @@ class FlyDSLBackend(Backend):
         # a temporary per-autotune override, so restore it in the finally so it
         # does not leak into a later explicit compile_config on the same bind.
         prev_baseline_fn = bound_kernel.settings.autotune_baseline_fn
-        if prev_baseline_fn is None and rl_numel is not None:
+        if prev_baseline_fn is None and rl_numels:
             safe_bs = (
                 [block_sizes[0]] + ([256] * (ndim - 1))
                 if ndim >= 2
@@ -502,7 +526,17 @@ class FlyDSLBackend(Backend):
 
         # Reset per-compilation state so helpers are re-emitted on each compile.
         self._flydsl_needs_warp_helpers = False
-        self._flydsl_helpers_emitted = False
+        from ..host_function import HostFunction
+        from .memory_ops import ROWS_ONLY_HINT
+
+        # Only rows are mapped to the grid; a second grid-tiled dimension would
+        # silently compute wrong results (see _reject_unsupported_subscript).
+        for grid_ids in HostFunction.current().device_ir.grid_block_ids:
+            if len(grid_ids) > 1:
+                raise exc.BackendUnsupported(
+                    self.name,
+                    f"a top-level hl.tile over more than one dimension; {ROWS_ONLY_HINT}",
+                )
         # Two regimes, encoded in block_sizes:
         #   W=1 (small-N): [bm, 256] -> bm rows/block, 1 warp/row, block = 64*bm.
         #   W>1 (large-N): [1, ...]  -> 1 row/block, W warps cooperate, 64*W,
@@ -816,17 +850,22 @@ class FlyDSLBackend(Backend):
 
         return FlyDSLOpOverrides()
 
-    def scalar_arg_preamble(self, arg: Argument) -> list[ast.AST]:
+    def finalize_device_body(
+        self, body: list[ast.stmt], ctx: DeviceBodyContext
+    ) -> tuple[list[ast.stmt], list[ast.arg]]:
+        # Runs once per device function after its body is generated, so
+        # reduction_expr has already set _needs_warp_helpers. The helper defs
+        # go right before the traced body.
+        helpers = self._warp_helper_stmts()
+        at = ctx.body_start
+        return [*body[:at], *helpers, *body[at:]], []
+
+    def _warp_helper_stmts(self) -> list[ast.stmt]:
         from ..ast_extension import statement_from_string
 
-        # Emit the warp-reduce helper defs once, and only for kernels that
-        # actually reduce (reduction_expr sets _needs_warp_helpers). This hook
-        # runs per scalar arg after the kernel body is generated, so the flag is
-        # already set by the time we get here; a pure-elementwise kernel leaves
-        # it False and emits nothing.
-        if self._flydsl_helpers_emitted or not self._flydsl_needs_warp_helpers:
+        # Only kernels that reduce need them; a pure-elementwise kernel gets none.
+        if not self._flydsl_needs_warp_helpers:
             return []
-        self._flydsl_helpers_emitted = True
 
         # Intra-warp fold: one warp per row -> warp shuffle covers 64 lanes, no
         # smem. The 6 XOR-shuffle folds (log2 64) are unrolled here rather than
@@ -842,7 +881,7 @@ class FlyDSLBackend(Backend):
         _wsum_body = _fold(
             "w.addf(w.shuffle_xor({off}, 64), fastmath=arith.FastMathFlags.fast)"
         )
-        stmts: list[ast.AST] = [
+        stmts: list[ast.stmt] = [
             statement_from_string(h)
             for h in [
                 f"def _flydsl_wmax(w):\n{_wmax_body}\n    return w",
@@ -957,7 +996,7 @@ class _FlyDSLRedBuf:
         dtype: torch.dtype | None = None,
     ) -> str:
         # The _flydsl_{w,b}{sum,max,min} helper defs these calls reference are
-        # emitted by scalar_arg_preamble (which runs after this body is
+        # emitted by finalize_device_body (which runs after this body is
         # generated); flag that they are needed so they are emitted only for
         # reducing kernels.
         if reduction_type not in ("sum", "max", "min"):

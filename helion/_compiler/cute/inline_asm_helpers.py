@@ -7,6 +7,7 @@ from cutlass import Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
+from ..inline_asm_constraints import input_constraint_codes
 from ._mlir_compat import ir
 
 
@@ -96,13 +97,36 @@ def _inline_asm_scalar(
     loc: ir.Location | None,
     ip: ir.InsertionPoint | None,
 ) -> object:
+    # An operand bound to a 16-bit register ("h", directly or through a
+    # matching constraint) stays 16 bits wide (a half or bfloat16 as its
+    # bits); everything narrower than 32 bits otherwise travels zero-extended.
+    inputs = input_constraint_codes(constraints)
     operands = []
-    for arg in args:
+    for index, arg in enumerate(args):
         operand = cast("Any", arg).ir_value(loc=loc, ip=ip)
-        if str(operand.type) in {"i1", "i8", "i16"}:
+        half_register = index < len(inputs) and inputs[index] == "h"
+        if str(operand.type) in {"f16", "bf16"} and half_register:
+            operand = llvm.bitcast(
+                ir.IntegerType.get_signless(16), operand, loc=loc, ip=ip
+            )
+        elif str(operand.type) in {"i1", "i8", "i16"} and not (
+            half_register and str(operand.type) == "i16"
+        ):
             operand = llvm.zext(Int32.mlir_type, operand, loc=loc, ip=ip)
         operands.append(operand)
     kwargs = _asm_kwargs(is_pure, loc, ip)
+    if (
+        not isinstance(dtype, tuple)
+        and str(cast("Any", dtype).mlir_type) in {"f16", "bf16"}
+        and constraints.split(",")[0].strip() == "=h"
+    ):
+        # A 16-bit float result comes back as its bits in a 16-bit register.
+        bits = llvm.inline_asm(
+            ir.IntegerType.get_signless(16), operands, asm, constraints, **kwargs
+        )
+        return cast("Any", dtype)(
+            llvm.bitcast(cast("Any", dtype).mlir_type, bits, loc=loc, ip=ip)
+        )
     if isinstance(dtype, tuple):
         result = llvm.inline_asm(
             llvm.StructType.get_literal(  # pyrefly: ignore[missing-attribute]

@@ -9,17 +9,24 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test._cute_binding import _forbid_native_compile
 from test.test_cute_bounded_cache_codegen import _cpu_target
 from test.test_cute_full_reduction_loop_encoding import rms_norm
 
 import helion
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.fuse_two_pass_loads import fuse_two_pass_loads
+import helion._compiler.cute.prefetch_reduction_packets as prefetch_module
 from helion._compiler.cute.prefetch_reduction_packets import prefetch_reduction_packets
+from helion._testing import DEVICE
+from helion._testing import skipUnlessCuteAvailable
+from helion._testing.cute_codegen import forbid_native_compile
+from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import CuteReductionReloadSpec
+import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 
 def source(*, lanes: int = 1, width: int = 4, carrier: str = "Uint16") -> str:
@@ -252,6 +259,30 @@ def test_unproved_motion_declines_without_ast_changes(old: str, new: str) -> Non
     assert dumped(run_pass(text)) == dumped(ast.parse(text).body)
 
 
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "shift = cutlass.Int32(0)\nshift = shift + 0",
+        "offs = cute.make_rmem_tensor(1, cutlass.Int32)\noffs[0] = 0\nshift = offs[0]",
+        "k = cutlass.Int32(0)\nshift = k * 2\nk = 1",
+    ],
+    ids=("self-update", "element", "rebound-operand"),
+)
+def test_names_bound_before_the_sweeps_reach_a_prefetch(binding: str) -> None:
+    """A prefetch reads ``shift`` in the region, where nothing rebinds it,
+    so it needs a bound name, not a definition that still spells its value
+    as ``fuse_two_pass_loads`` keys need one."""
+    text = source().replace(
+        "cute.arch.griddepcontrol_wait()",
+        f"cute.arch.griddepcontrol_wait()\n{binding}",
+    )
+    text = text.replace(
+        "        after = roffset_1 + cute.arch.thread_idx()[0] * 4 + lane * 32",
+        "        after = roffset_1 + cute.arch.thread_idx()[0] * 4 + lane * 32 + shift",
+    )
+    assert admitted(run_pass(text))
+
+
 def test_distinct_arguments_are_not_alias_proof() -> None:
     text = source()
     assert not admitted(run_pass(text, disjoint=False))
@@ -367,7 +398,7 @@ def test_actual_strict_configs_keep_control_math_and_reach_bounded_lane_domains(
     initialized = torch.cuda.is_initialized()
     with (
         _cpu_target(),
-        _forbid_native_compile() as calls,
+        forbid_native_compile() as calls,
         patch("helion.runtime.kernel.target_device_capability", return_value=(10, 3)),
         patch(
             "helion._compiler.compile_environment.target_device_capability",
@@ -435,6 +466,162 @@ def test_actual_strict_configs_keep_control_math_and_reach_bounded_lane_domains(
     assert torch.cuda.is_initialized() == initialized
 
 
+def fused_residual_norm(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    output = torch.empty_like(x)
+    residual_out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        value = x[row, :].to(torch.float32) + residual[row, :].to(torch.float32)
+        stored = value.to(x.dtype)
+        inverse = torch.rsqrt(torch.mean(value * value, dim=-1) + 1e-6)
+        output[row, :] = (value * inverse[:, None] * weight[:].to(torch.float32)).to(
+            x.dtype
+        )
+        residual_out[row, :] = stored
+    return output, residual_out
+
+
+@pytest.mark.parametrize(
+    "width,rows,threads", [(4096, 2, 128), (4096, 4, 128), (8192, 2, 256)]
+)
+def test_multirow_launch_dimensions_allow_prefetch_without_changing_math(
+    width: int, rows: int, threads: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HELION_FUSER_MODE", raising=False)
+    initialized = torch.cuda.is_initialized()
+    with (
+        _cpu_target(),
+        forbid_native_compile() as native,
+        patch.object(
+            BaseSearch, "autotune", side_effect=AssertionError("autotune forbidden")
+        ) as tune,
+    ):
+        kernel = helion.kernel(
+            fused_residual_norm,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+        )
+        bound = kernel._bind_isolated(
+            (
+                torch.empty((1024, width), dtype=torch.bfloat16),
+                torch.empty((1024, width), dtype=torch.bfloat16),
+                torch.empty(width, dtype=torch.bfloat16),
+            )
+        )
+        spec = bound.config_spec
+        owner = spec.reduction_loops[0].block_id
+        config = helion.Config(
+            block_sizes=[rows],
+            reduction_loops=[width],
+            num_threads=[
+                threads if block == owner else rows
+                for block in spec.num_threads.valid_block_ids()
+            ],
+            cute_vector_widths=[
+                8 if block == owner else 1
+                for block in spec.cute_vector_widths.valid_block_ids()
+            ],
+            cute_lane_layouts=[
+                "strided" if block == owner else "blocked"
+                for block in spec.cute_lane_layouts.valid_block_ids()
+            ],
+            cute_reduction_reloads=["register"],
+            cute_independent_reduction=True,
+            cute_replicated_reduction=False,
+            cute_pdl=True,
+            load_eviction_policies=["l2_last"]
+            * len(spec.load_eviction_policies.default()),
+        )
+        generation = ConfigGeneration(spec)
+        with bound.env:
+            flat, effective = generation.strict_config_pair(config)
+            assert generation.strict_unflatten(flat) == effective
+            for key, value in config.config.items():
+                assert effective.config[key] == value
+            requested = helion.Config(
+                **dict(effective.config, cute_reduction_reloads=["register_prefetch"])
+            )
+            flat, enabled = generation.strict_config_pair(requested)
+            assert generation.strict_unflatten(flat) == enabled
+            assert enabled == requested
+        control = bound.to_code(effective)
+        code = bound.to_code(enabled)
+        # Reproduce the old grammar on this actual generated launch, rather
+        # than changing packet indices or masks to introduce the intrinsic.
+        with patch.object(
+            prefetch_module,
+            "_PURE",
+            prefetch_module._PURE - {"cute.arch.block_dim"},
+        ):
+            legacy = bound.to_code(enabled)
+        bodies = [
+            next(
+                node.body
+                for node in ast.parse(text).body
+                if isinstance(node, ast.FunctionDef)
+                and any(
+                    ast.unparse(decorator) == "cute.kernel"
+                    for decorator in node.decorator_list
+                )
+            )
+            for text in (control, code, legacy)
+        ]
+        assert "cute.arch.block_dim()" in control
+        assert f"block=({threads}, {rows}, 1)" in code
+        assert not admitted(bodies[2])
+        assert dumped(bodies[2]) == dumped(bodies[0])
+        assert admitted(bodies[1])
+        assert dumped(inverse_motion(*bodies[:2])) == dumped(bodies[0])
+
+        producer, consumer = [
+            statement for statement in bodies[1] if isinstance(statement, ast.For)
+        ]
+        weight_loads = [
+            node
+            for node in ast.walk(producer)
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "_cute_load_l2_evict_last"
+            and any(
+                isinstance(part, ast.Attribute)
+                and isinstance(part.value, ast.Name)
+                and part.value.id == "weight"
+                and part.attr == "iterator"
+                for part in ast.walk(node.value)
+            )
+        ]
+        assert len(weight_loads) == 1
+        assert not any(
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "_cute_load_l2_evict_last"
+            for node in ast.walk(consumer)
+        )
+        stores = [
+            node
+            for node in ast.walk(consumer)
+            if isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "_cute_store_u16_vec"
+        ]
+        assert len(stores) == 2
+        assert {ast.unparse(node.args[0]).split(".", 1)[0] for node in stores} == {
+            "output",
+            "residual_out",
+        }
+        wait = next(
+            index
+            for index, statement in enumerate(bodies[1])
+            if isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and ast.unparse(statement.value.func) == "cute.arch.griddepcontrol_wait"
+        )
+        assert wait < bodies[1].index(producer) < bodies[1].index(consumer)
+        assert all(call.call_count == 0 for call in native)
+        assert tune.call_count == 0
+    assert torch.cuda.is_initialized() == initialized
+
+
 @pytest.mark.parametrize("stop", [64, 128])
 def test_register_prefetch_retains_existing_register_fuser_semantics(
     stop: int, monkeypatch: pytest.MonkeyPatch
@@ -475,3 +662,206 @@ def test_mismatched_consumer_domain_declines() -> None:
         "cutlass.Int32(0)", "cutlass.Int32(1)", 1
     )
     assert not admitted(run_pass(text))
+
+
+def block_dim_source() -> str:
+    return source().replace(
+        "before = roffset_1 +",
+        "before = cutlass.Int32(cute.arch.block_dim()[0]) * 0 + roffset_1 +",
+    )
+
+
+def test_block_dim_prefix_peer_store_keeps_read_only_policy() -> None:
+    text = block_dim_source().replace(
+        "total = cutlass.Float32(0)",
+        "if cute.arch.thread_idx()[0] == 1:\n    _cute_store_u16_vec(weight.iterator, [cutlass.Uint16(17)] * 4)\ntotal = cutlass.Float32(0)",
+    )
+    assert not admitted(run_pass(text))
+    assert dumped(run_pass(text)) == dumped(ast.parse(text).body)
+
+
+def test_block_dim_read_only_control_still_prefetches() -> None:
+    assert admitted(run_pass(block_dim_source()))
+
+
+# Native correctness for raw consumer-packet caches across a row reduction.
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = x[tile_m, :].to(torch.float32)
+        variance = torch.mean(acc * acc, dim=-1)
+        inv_rms = torch.rsqrt(variance + eps)
+        out[tile_m, :] = (acc * inv_rms[:, None] * weight[:].to(torch.float32)).to(
+            x.dtype
+        )
+    return out
+
+
+def _reference(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    values = x.float()
+    inverse = torch.rsqrt((values * values).mean(-1) + 1e-6)
+    return (values * inverse[:, None] * weight.float()).to(x.dtype)
+
+
+def _check_motion(code: str, *, width: int, vector: int) -> None:
+    tree = ast.parse(code)
+    kernel = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            ast.unparse(decorator) == "cute.kernel" for decorator in node.decorator_list
+        )
+    )
+    loops = [node for node in kernel.body if isinstance(node, ast.For)]
+    assert len(loops) == 2
+    allocations = [
+        node.value
+        for node in kernel.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id.startswith("_consume_prefetch_")
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "cute.make_rmem_tensor"
+    ]
+    assert len(allocations) == 1
+    padded = 1 << (width - 1).bit_length()
+    assert ast.literal_eval(allocations[0].args[0]) == padded // 1024
+
+    def weight_packets(loop: ast.For) -> list[ast.Call]:
+        return [
+            node
+            for node in ast.walk(loop)
+            if isinstance(node, ast.Call)
+            and node.args
+            and (
+                ast.unparse(node.func) == "cute.arch.load"
+                or ast.unparse(node.func).startswith("_cute_load_")
+            )
+            and any(
+                isinstance(term, ast.Attribute)
+                and isinstance(term.value, ast.Name)
+                and term.value.id == "weight"
+                and term.attr == "iterator"
+                for term in ast.walk(node.args[0])
+            )
+        ]
+
+    moved = weight_packets(loops[0])
+    assert len(moved) == 1
+    assert weight_packets(loops[1]) == []
+    assert ast.literal_eval(moved[0].args[1].args[0]) == [vector]
+    if width != padded:
+        assert isinstance(moved[0].args[0], ast.IfExp), (
+            "padded packets need their original mask"
+        )
+    if width == 7168 and vector == 4:
+        lane_loop = loops[0].body[0]
+        assert isinstance(lane_loop, ast.For)
+        assert ast.unparse(lane_loop.iter) == "range(2)"
+
+
+def _exercise(width: int, dtype: torch.dtype, *, offset_weight: bool = False) -> None:
+    columns = torch.arange(width, device=DEVICE)
+    x = (((columns % 67).float() - 33) * 0.03125 - 2.3).to(dtype)[None, :]
+    initial_weight = (0.5 + (columns % 31).float() / 32).to(dtype)
+    weight = (
+        torch.empty(width + 1, dtype=dtype, device=DEVICE)[1:]
+        if offset_weight
+        else torch.empty_like(initial_weight)
+    )
+    weight.copy_(initial_weight)
+    assert weight.storage_offset() == int(offset_weight)
+    args = (x, weight, 1e-6)
+    kernel = helion.kernel(_rms_norm, backend="cute", static_shapes=True)
+    bound = kernel.bind(args)
+    spec = bound.config_spec
+    owner = spec.reduction_loops[0].block_id
+    chunk = 1 << (width - 1).bit_length()
+    vector = 8 if width == 7168 and dtype != torch.float32 else 4
+    requested = helion.Config(
+        block_sizes=[1],
+        num_threads=[
+            1024 if block == owner else 1
+            for block in spec.num_threads.valid_block_ids()
+        ],
+        reduction_loops=[chunk],
+        cute_vector_widths=[
+            vector if block == owner else 1
+            for block in spec.cute_vector_widths.valid_block_ids()
+        ],
+        cute_reduction_reloads=["register_prefetch"],
+    )
+    with bound.env:
+        generation = ConfigGeneration(spec)
+        flat, effective = generation.strict_config_pair(requested)
+        assert generation.strict_unflatten(flat) == effective
+        assert effective.config["reduction_loops"] == [chunk]
+        assert effective.config["cute_reduction_reloads"] == ["register_prefetch"]
+    code = bound.to_code(effective)
+    assert f"_REDUCTION_BLOCK_{owner} = {chunk}" in code
+    assert "block=(1024, 1, 1)" in code
+    if offset_weight:
+        assert "_consume_prefetch_" not in code
+        control = helion.Config(
+            **dict(effective.config, cute_reduction_reloads=["register"])
+        )
+        assert bound.to_code(control) == code
+    else:
+        _check_motion(code, width=width, vector=vector)
+
+    compiled = bound.compile_config(effective)
+    originals = (x.clone(), weight.clone())
+    eager = compiled(*args)
+    torch.testing.assert_close(eager, _reference(x, weight))
+    for tensor, original in zip((x, weight), originals, strict=True):
+        torch.testing.assert_close(tensor, original, rtol=0, atol=0)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        compiled(*args)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = compiled(*args)
+    pointers = tuple(tensor.data_ptr() for tensor in (x, weight, captured))
+    assert (
+        len({tensor.untyped_storage().data_ptr() for tensor in (x, weight, captured)})
+        == 3
+    )
+    for phase in ("initial", "changed", "restored"):
+        if phase == "changed":
+            x.mul_(-0.375).add_(0.4375)
+            weight.mul_(0.625).add_(0.25)
+        elif phase == "restored":
+            x.copy_(originals[0])
+            weight.copy_(originals[1])
+        before = (x.clone(), weight.clone())
+        expected = _reference(x, weight)
+        captured.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(captured, expected)
+        for tensor, original in zip((x, weight), before, strict=True):
+            torch.testing.assert_close(tensor, original, rtol=0, atol=0)
+        assert tuple(tensor.data_ptr() for tensor in (x, weight, captured)) == pointers
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@skipUnlessCuteAvailable("requires the supported CuTe runtime")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("width", [4096, 7168])
+def test_consumer_packet_prefetch_graph(width: int, dtype: torch.dtype) -> None:
+    _exercise(width, dtype)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@skipUnlessCuteAvailable("requires the supported CuTe runtime")
+def test_consumer_packet_prefetch_offset_weight_falls_back() -> None:
+    _exercise(7168, torch.bfloat16, offset_weight=True)

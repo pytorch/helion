@@ -8,11 +8,15 @@ from typing import cast
 import torch
 from torch.fx import Node
 
+from ...language.memory_ops import load
 from ...language.tile_ops import tile_begin
 from ...language.tile_ops import tile_index
+from ...language.view_ops import subscript
 
 if TYPE_CHECKING:
     import ast
+
+    from ..compile_environment import CompileEnvironment
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,6 +107,50 @@ def is_cute_direct_iota_index(node: object) -> bool:
     return isinstance(start, int) and start == 0 and isinstance(step, int) and step == 1
 
 
+def unwrap_cute_broadcast_index(node: object) -> Node | None:
+    """Recover an integer coordinate through singleton axes and widening casts.
+
+    Adding axes around a vector index does not change its element addresses.
+    An integer widening also preserves them. Narrowing, partial slices and
+    expanded/repeated coordinates retain the scalar access path.
+    """
+    integers = {torch.int8, torch.int16, torch.int32, torch.int64}
+    while isinstance(node, Node) and node.op == "call_function":
+        if node.target is subscript:
+            if len(node.args) != 2 or node.kwargs:
+                return None
+            source, indices = node.args
+            if not isinstance(source, Node) or not isinstance(indices, (list, tuple)):
+                return None
+            value = source.meta.get("val")
+            if (
+                not isinstance(value, torch.Tensor)
+                or sum(index is not None for index in indices) != value.ndim
+                or any(index is not None and index != slice(None) for index in indices)
+            ):
+                return None
+            node = source
+        elif node.target is torch.ops.prims.convert_element_type.default:
+            if len(node.args) != 2 or node.kwargs:
+                return None
+            source, dtype = node.args
+            if not isinstance(source, Node):
+                return None
+            value = source.meta.get("val")
+            if (
+                not isinstance(value, torch.Tensor)
+                or not isinstance(dtype, torch.dtype)
+                or value.dtype not in integers
+                or dtype not in integers
+                or value.dtype.itemsize > dtype.itemsize
+            ):
+                return None
+            node = source
+        else:
+            return node
+    return node if isinstance(node, Node) else None
+
+
 def is_cute_unit_stride_iota_index(node: object) -> bool:
     """Whether *node* is a unit-stride iota with only a scalar offset applied."""
     if not isinstance(node, Node) or node.op != "call_function":
@@ -145,6 +193,121 @@ def is_cute_unit_stride_iota_index(node: object) -> bool:
     return is_cute_unit_stride_iota_index(lhs) and is_scalar(rhs)
 
 
+def _tile_index_block_id(env: CompileEnvironment, tile_index_node: Node) -> int | None:
+    tile_symbol = tile_index_node.args[0]
+    if isinstance(tile_symbol, Node):
+        tile_symbol = tile_symbol.meta.get("val")
+    if isinstance(tile_symbol, torch.SymInt):
+        sym = tile_symbol._sympy_()
+        for block in env.block_sizes:
+            if block.symbol() == sym:
+                return block.block_id
+    if isinstance(tile_symbol, (int, torch.SymInt)):
+        return env.resolve_block_id(tile_symbol)
+    return None
+
+
+def match_cute_flat_row_tile_index(
+    env: CompileEnvironment,
+    node: object,
+) -> tuple[Node, tuple[int | torch.SymInt, ...]] | None:
+    """Match a 1-D flat index ``row_offset(outer_tiles) + tile.index`` whose
+    non-lane terms are independent of ``tile`` and carry explicit integer/SymInt
+    factors: ``(tile_index node, factors)``, or ``None``.
+
+    Used for flattened scatter/shuffle stores (e.g. ``out0[tile_x.index +
+    784 * (tile_y.index // 2) + 45472 * (tile_y.index % 2) + 90944 *
+    tile_z.index + 22736]``) where every outer term is a multiple of V so the
+    V lanes along ``tile_x`` address V consecutive aligned elements of ``out0``.
+    """
+
+    def _scalar(value: object) -> int | torch.SymInt | None:
+        if isinstance(value, Node):
+            value = value.meta.get("val")
+        return value if isinstance(value, (int, torch.SymInt)) else None
+
+    summands: list[tuple[object, int]] = []
+
+    def _collect(term: object, sign: int) -> bool:
+        unwrapped = unwrap_cute_broadcast_index(term)
+        if unwrapped is None:
+            summands.append((term, sign))
+            return True
+        if unwrapped.op == "call_function" and unwrapped.kwargs.get("alpha", 1) == 1:
+            if unwrapped.target in (operator.add, torch.ops.aten.add.Tensor):
+                if len(unwrapped.args) < 2:
+                    return False
+                return _collect(unwrapped.args[0], sign) and _collect(
+                    unwrapped.args[1], sign
+                )
+            if unwrapped.target in (operator.sub, torch.ops.aten.sub.Tensor):
+                if len(unwrapped.args) < 2:
+                    return False
+                return _collect(unwrapped.args[0], sign) and _collect(
+                    unwrapped.args[1], -sign
+                )
+        summands.append((unwrapped, sign))
+        return True
+
+    if not _collect(node, 1) or len(summands) < 2:
+        return None
+    tile_nodes = [
+        (idx, term)
+        for idx, (term, sign) in enumerate(summands)
+        if sign == 1
+        and isinstance(term, Node)
+        and term.op == "call_function"
+        and term.target is tile_index
+    ]
+    if len(tile_nodes) != 1:
+        return None
+    tile_pos, tile_node = tile_nodes[0]
+    bid = _tile_index_block_id(env, tile_node)
+    if bid is None:
+        return None
+
+    depends_memo: dict[Node, bool] = {}
+
+    def _depends_on_bid(n: object) -> bool:
+        if not isinstance(n, Node):
+            return False
+        if n in depends_memo:
+            return depends_memo[n]
+        if n.op == "call_function" and n.target is tile_index:
+            res = _tile_index_block_id(env, n) == bid
+        else:
+            res = any(_depends_on_bid(inp) for inp in n.all_input_nodes)
+        depends_memo[n] = res
+        return res
+
+    factors: list[int | torch.SymInt] = []
+    for idx, (term, _sign) in enumerate(summands):
+        if idx == tile_pos:
+            continue
+        if _depends_on_bid(term):
+            return None
+        if (s := _scalar(term)) is not None:
+            factors.append(s)
+            continue
+        unwrapped = unwrap_cute_broadcast_index(term)
+        if (
+            unwrapped is not None
+            and unwrapped.op == "call_function"
+            and unwrapped.target
+            in (operator.mul, torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar)
+            and len(unwrapped.args) == 2
+        ):
+            lhs, rhs = unwrapped.args
+            if (s := _scalar(lhs)) is not None:
+                factors.append(s)
+                continue
+            if (s := _scalar(rhs)) is not None:
+                factors.append(s)
+                continue
+        return None
+    return tile_node, tuple(factors)
+
+
 def match_cute_shifted_tile_index(
     node: object,
 ) -> tuple[Node, tuple[int | torch.SymInt, ...]] | None:
@@ -154,7 +317,9 @@ def match_cute_shifted_tile_index(
     lane coordinate is the block's own index shifted by the sum of the
     returned terms (added scalars, negated subtracted scalars; empty for a
     bare ``tile.index``).  ``None`` for anything else, including ``alpha != 1``
-    scaled adds and shifts by tensors.
+    scaled adds and shifts by tensors.  The index may be read through whole
+    re-reads (``tile.index[None, :]``, the lane coordinate of a subscript
+    whose other coordinates are index tensors; ``cute_whole_reread_source``).
     """
     terms: list[int | torch.SymInt] = []
 
@@ -165,6 +330,7 @@ def match_cute_shifted_tile_index(
 
     current = node
     while True:
+        current = cute_whole_reread_source(current)
         if not isinstance(current, Node) or current.op != "call_function":
             return None
         if current.target is tile_index:
@@ -189,6 +355,111 @@ def match_cute_shifted_tile_index(
                 return None
         else:
             return None
+
+
+_CUTE_REMAINDER_TARGETS: frozenset[object] = frozenset(
+    {torch.ops.aten.remainder.Scalar, operator.mod}
+)
+
+
+def cute_whole_reread_source(node: object) -> object:
+    """The index tensor that ``node`` re-reads whole, else ``node`` itself.
+
+    ``tile.index[None, :]`` reaches indexing as an unmasked ``load`` of the
+    index tensor through ``None`` and full-slice entries: every element at
+    its own position, behind added unit axes.  The source is returned behind
+    its own singleton axes and widening casts
+    (``unwrap_cute_broadcast_index``).
+    """
+    if (
+        isinstance(node, Node)
+        and node.op == "call_function"
+        and node.target is load
+        and len(node.args) >= 2
+        and (len(node.args) < 3 or node.args[2] is None)
+        and isinstance(node.args[1], (list, tuple))
+        and all(index is None or index == slice(None) for index in node.args[1])
+    ):
+        source = unwrap_cute_broadcast_index(node.args[0])
+        return source if source is not None else node
+    return node
+
+
+def cute_lane_remainder_terms(
+    node: object,
+) -> tuple[int | torch.SymInt, tuple[tuple[object, int], ...]] | None:
+    """``(d, terms)`` of a remainder index ``e % d`` by a scalar ``d``.
+
+    ``terms`` are the summands of ``e`` with their signs (1 added, -1
+    subtracted), each behind singleton axes, widening casts and a full-slice
+    re-read of the index.  ``None`` when ``node`` is not a remainder by a
+    scalar.
+    """
+    node = unwrap_cute_broadcast_index(node)
+    if (
+        node is None
+        or node.op != "call_function"
+        or node.target not in _CUTE_REMAINDER_TARGETS
+        or len(node.args) != 2
+        or node.kwargs
+    ):
+        return None
+    dividend, divisor = node.args
+    if isinstance(divisor, Node):
+        divisor = divisor.meta.get("val")
+    if not isinstance(divisor, (int, torch.SymInt)):
+        return None
+    terms: list[tuple[object, int]] = []
+
+    def visit(term: object, sign: int) -> None:
+        unwrapped = unwrap_cute_broadcast_index(term)
+        if unwrapped is None or unwrapped.op != "call_function":
+            terms.append((term, sign))
+            return
+        # ``tile.index[:, None]`` re-reads the index tensor whole.  The
+        # remainder's terms look through it here, and a lane coordinate that
+        # is such a re-read does in ``match_cute_shifted_tile_index``: in
+        # ``unwrap_cute_broadcast_index`` it would also turn the direct iota
+        # sites that read such a re-read into packets, which nothing covers.
+        term = cast("Node", cute_whole_reread_source(unwrapped))
+        if term.kwargs.get("alpha", 1) != 1 or len(term.args) != 2:
+            terms.append((term, sign))
+            return
+        lhs, rhs = term.args
+        if term.target in (operator.add, torch.ops.aten.add.Tensor):
+            visit(lhs, sign)
+            visit(rhs, sign)
+        elif term.target in (operator.sub, torch.ops.aten.sub.Tensor):
+            visit(lhs, sign)
+            visit(rhs, -sign)
+        else:
+            terms.append((term, sign))
+
+    visit(dividend, 1)
+    return divisor, tuple(terms)
+
+
+def match_cute_lane_remainder(node: object) -> tuple[Node, ...] | None:
+    """The tile indices added into ``e`` of a remainder index ``e % d``.
+
+    ``x[e // d, e % d]`` with ``e = row * d + tile.index`` reads a flat
+    element ``e`` through the rows of ``d`` contiguous elements of a
+    de-linearized view.  The remainder is the lane coordinate of a packet
+    whose candidate lane blocks are the ``tile_index`` nodes this returns:
+    the ones ``e`` adds (not subtracts) as a term of its sum
+    (``cute_lane_remainder_terms``).  ``None`` when ``node`` is not a
+    remainder by a scalar.  Whether the packet is contiguous (the other
+    terms and ``d`` multiples of the vector width) is proved on the lowered
+    expression, not here.
+    """
+    parts = cute_lane_remainder_terms(node)
+    if parts is None:
+        return None
+    return tuple(
+        term
+        for term, sign in parts[1]
+        if sign > 0 and isinstance(term, Node) and term.target is tile_index
+    )
 
 
 def _match_constant_multiple(value: object) -> tuple[object, int]:

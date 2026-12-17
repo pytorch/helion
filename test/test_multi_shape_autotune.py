@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import os
 from pathlib import Path
@@ -12,18 +13,25 @@ import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
 from helion import exc
-from helion._compiler.backend import TritonBackend
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
+from helion._testing import cpu_render_target
+from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
+from helion._testing.held_overrides import hold_block_sizes
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_provider as benchmark_provider_module
+from helion.autotuner import benchmarking
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.benchmark_provider import _INSTALLING_SHARED_WINNER
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeAggregation
@@ -43,6 +51,7 @@ from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
 import helion.language as hl
 from helion.runtime.config import Config
+from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import Kernel
 from helion.runtime.settings import Settings
 from helion.runtime.settings import default_autotuner_fn
@@ -50,7 +59,11 @@ from helion.runtime.settings import default_autotuner_fn
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
+
+
+pytestmark = pytest.mark.cpu_only
 
 
 class TestMultiShapeTimingAggregation(unittest.TestCase):
@@ -233,6 +246,7 @@ class _RuntimeBackend:
     def __init__(self) -> None:
         self.autotune_calls: list[tuple[object, object]] = []
         self.finalized: list[object] = []
+        self.finalized_configs: list[Config] = []
 
     def make_ephemeral_cache(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
@@ -245,6 +259,7 @@ class _RuntimeBackend:
 
     def finalize_ephemeral_cache(self, bound_kernel: object, config: Config) -> None:
         self.finalized.append(bound_kernel)
+        self.finalized_configs.append(config)
 
 
 class _RuntimeBoundKernel:
@@ -265,9 +280,13 @@ class _RuntimeBoundKernel:
             backend=backend,
             device=torch.device("cuda", 0),
             process_group_name=None,
+            requires_fresh_binding=False,
         )
         self.compile_config = Mock()
         self.set_config = Mock()
+        # A backend that holds no unsearched config to an override: the
+        # default of ``BoundKernel._unsearched_config``.
+        self._unsearched_config = Mock(side_effect=lambda config, report=False: config)
         self.extra_cache_key = Mock(return_value="")
 
 
@@ -279,6 +298,12 @@ def _runtime_settings(**overrides: object) -> SimpleNamespace:
         "autotune_baseline_fn": None,
         "autotune_baseline_accuracy_check_fn": None,
         "autotune_benchmark_fn": None,
+        "autotune_benchmark_subprocess": True,
+        "autotune_handoff": False,
+        "autotune_effort": "full",
+        "autotune_budget_seconds": None,
+        "autotune_benchmark_input_banks": 1,
+        "autotune_l2_flush_sweep": False,
         "autotune_config_filter": None,
         "autotune_config_overrides": {},
         "autotune_search_acf": [],
@@ -321,7 +346,9 @@ class TestMultiShapeRuntime(unittest.TestCase):
             workload_key=workload_key,
         )
         cache.autotuner = SimpleNamespace(  # pyrefly: ignore [bad-assignment]
-            settings=settings
+            settings=settings,
+            _benchmark_provider_cls=LocalBenchmarkProvider,
+            _benchmark_prelude=None,
         )
 
         key = cache._generate_key()
@@ -375,6 +402,12 @@ class TestMultiShapeRuntime(unittest.TestCase):
                 "does not support",
             ),
             (
+                "rotating benchmark input banks",
+                _runtime_settings(autotune_benchmark_input_banks=3),
+                {},
+                "does not support rotating benchmark input banks",
+            ),
+            (
                 "dynamic shapes without cache tag",
                 _runtime_settings(static_shapes=False),
                 {},
@@ -411,6 +444,31 @@ class TestMultiShapeRuntime(unittest.TestCase):
 
         kernel.bind.assert_not_called()
 
+    @patch("helion.runtime.kernel.dist.is_initialized", return_value=False)
+    def test_argument_that_holds_itself_is_refused(self, distributed: object) -> None:
+        """The check for runtime numeric values walks the arguments ahead of
+        their bind.  A list that holds itself, and no number that would end
+        the walk, is refused there, where the walk ended in
+        ``RecursionError``."""
+        kernel = object.__new__(Kernel)
+        kernel.settings = _runtime_settings()  # pyrefly: ignore [bad-assignment]
+        kernel._annotations = [object]
+        kernel.name = "stub"
+        kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
+        kernel.bind = Mock()
+        items: list[object] = []
+        items.append(items)
+
+        with self.assertRaisesRegex(
+            TypeError,
+            "unsupported arguments of kernel 'stub': one of them holds itself "
+            "or holds a value that does, or is nested too deep to read",
+        ) as raised:
+            kernel.autotune_multi([(items,)])
+
+        self.assertIsInstance(raised.exception.__cause__, RecursionError)
+        kernel.bind.assert_not_called()
+
     @patch("helion.runtime.kernel.target_device_capability", return_value=(9, 0))
     @patch("helion.runtime.kernel._current_device_index", return_value=0)
     @patch("helion.runtime.kernel.dist.is_initialized", return_value=False)
@@ -441,6 +499,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
         kernel._annotations = [object, object]
+        kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -467,9 +526,57 @@ class TestMultiShapeRuntime(unittest.TestCase):
             ),
         )
         self.assertEqual(backend.finalized, bounds)
-        for bound in bounds:
+        for bound, finalized in zip(bounds, backend.finalized_configs, strict=True):
+            # With the default hooks every binding gets the winner itself.
+            # The anchor, whose config the call returns, is the one asked
+            # to say where the overrides change it.
+            bound._unsearched_config.assert_called_once_with(
+                winner, report=bound is bounds[0]
+            )
+            self.assertIs(finalized, winner)
             bound.compile_config.assert_called_once_with(winner)
+            self.assertIs(bound.compile_config.call_args.args[0], winner)
             bound.set_config.assert_called_once_with(winner)
+            self.assertIs(bound.set_config.call_args.args[0], winner)
+
+        # A callback-normalized search that can change timers must not load a
+        # winner from an event-only search with otherwise identical inputs.
+        kernel.settings.autotune_baseline_fn = lambda *args: None
+        for batched, key in (
+            (True, "multi_shape:resident_baseline_v2"),
+            (False, "multi_shape:v1"),
+        ):
+            kernel.bind.side_effect = bounds
+            kernel._base_specialization_key.side_effect = [("shape", 8), ("shape", 16)]
+            kernel._get_bound_kernel_cache_key.side_effect = case_keys
+            with patch.object(
+                benchmark_provider_module,
+                "_resident_baseline_graphs",
+                return_value=batched,
+            ):
+                kernel.autotune_multi(
+                    [("case-a", 8), ("case-b", 16)],
+                    relative_to="baseline",
+                    cache_tag="numeric-shapes-v1",
+                )
+            self.assertEqual(backend.autotune_calls[-1][1].workload_key[0], key)
+
+        # Automatic handoff opens its context after building the cache key.
+        kernel.settings.autotune_handoff = True
+        kernel.settings.autotune_benchmark_subprocess = False
+        kernel.bind.side_effect = bounds
+        kernel._base_specialization_key.side_effect = [("shape", 8), ("shape", 16)]
+        kernel._get_bound_kernel_cache_key.side_effect = case_keys
+        with patch.dict(os.environ, {"HELION_AUTOTUNE_L2_FLUSH": "off"}):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            kernel.autotune_multi(
+                [("case-a", 8), ("case-b", 16)],
+                relative_to="baseline",
+                cache_tag="numeric-shapes-v1",
+            )
+        self.assertEqual(
+            backend.autotune_calls[-1][1].workload_key[0], "multi_shape:v1"
+        )
 
     def _structurally_mismatched_kernel(
         self, settings: SimpleNamespace
@@ -498,6 +605,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
         kernel._annotations = [object]
+        kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -576,6 +684,325 @@ class TestMultiShapeRuntime(unittest.TestCase):
                 self.assertEqual(backend.autotune_calls, [])
 
 
+@helion.kernel()
+def _held_binding_pointwise(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.numel()):
+        out[tile] = x[tile] + 1
+    return out
+
+
+_HELD_ARG_SETS = [(torch.empty(64),), (torch.empty(128),)]
+
+
+@contextlib.contextmanager
+def _held_bindings_on_cpu(
+    arg_sets: Sequence[tuple[torch.Tensor]] = _HELD_ARG_SETS,
+    *,
+    block_size: int = 32,
+    **given: object,
+) -> Iterator[
+    tuple[
+        Kernel[object],
+        list[BoundKernel[object]],
+        list[tuple[object, list[int]]],
+        Mock,
+    ]
+]:
+    """The bindings of ``_held_binding_pointwise`` for ``arg_sets`` under a
+    ``block_sizes`` override of ``block_size``, for ``autotune_multi``
+    without a GPU; ``given`` are other settings of the kernel, such as its
+    ``config=`` or ``configs=``. Yields the kernel, its bindings, the
+    ``(binding, block_sizes)`` of each config a binding compiles, which is
+    recorded and not compiled, and the mock in the place of the backend's
+    ``finalize_ephemeral_cache``."""
+    compiled: list[tuple[object, list[int]]] = []
+
+    def compile_config(
+        bound: BoundKernel[object], config: Config, *, allow_print: bool = True
+    ) -> Callable[..., object]:
+        compiled.append((bound, config.block_sizes))
+        return lambda *args: None
+
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "compile_config", compile_config),
+        patch(
+            "helion.runtime.kernel._canonicalize_multi_shape_device",
+            return_value=torch.device("cuda", 0),
+        ),
+        patch("helion.runtime.kernel._current_device_index", return_value=0),
+    ):
+        kernel = helion.kernel(
+            _held_binding_pointwise.fn,
+            autotune_config_overrides={"block_sizes": [block_size]},
+            **given,
+        )
+        bounds = [kernel.bind(args) for args in arg_sets]
+        backend = type(bounds[0].env.backend)
+        with (
+            patch.object(
+                backend, "make_ephemeral_cache", return_value=contextlib.nullcontext()
+            ),
+            patch.object(backend, "finalize_ephemeral_cache") as finalize,
+        ):
+            yield kernel, bounds, compiled, finalize
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_each_binding_compiles_the_winner_as_its_own_spec_holds_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The backend's autotune selects one config for every binding, and a
+    # backend's hook for unsearched configs may decide by the binding
+    # (``BackendSearchSurface.overrides_without_search``), so
+    # ``autotune_multi`` asks it for each of them. Stubbed here as a backend
+    # that holds such configs to ``block_sizes`` on the second binding only:
+    # that binding finalizes, compiles and installs the config as the
+    # override holds it, the anchor the config selected.
+    with _held_bindings_on_cpu() as (kernel, bounds, compiled, finalize):
+        anchor, held_bound = bounds
+        with (
+            hold_block_sizes(
+                type(anchor.config_spec.search_surface),
+                ineligible={id(anchor.config_spec)},
+            ),
+            # What the backend's autotune selected.
+            patch.object(
+                type(anchor.env.backend),
+                "autotune",
+                return_value=Config(block_sizes=[64]),
+            ),
+        ):
+            winner = kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="held-binding")
+
+    assert winner.block_sizes == [64]
+    assert anchor._config == winner
+    assert held_bound._config is not None
+    assert held_bound._config.block_sizes == [32]
+    # Everything else of the winner stands.
+    assert {**held_bound._config.config, "block_sizes": [64]} == winner.config
+    assert compiled == [(anchor, [64]), (held_bound, [32])] * 2
+    assert [
+        (call.args[0], call.args[1].block_sizes) for call in finalize.call_args_list
+    ] == [(anchor, [64]), (held_bound, [32])]
+    # The call returns the anchor's selection; the binding that compiles
+    # another config says so.
+    assert capsys.readouterr().err.count("autotune_config_overrides change") == 1
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_every_binding_installs_the_winner_of_a_backend_that_replaces_autotune(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A backend may replace ``Backend.autotune`` and select in its own way,
+    # here a config where ``autotune_effort="none"`` has ``Backend.autotune``
+    # take the default. ``autotune_multi`` does not work the selection out
+    # from the settings: every binding installs what the backend's autotune
+    # returned.
+    with _held_bindings_on_cpu(autotune_effort="none") as (
+        kernel,
+        bounds,
+        compiled,
+        finalize,
+    ):
+        assert bounds[0].config_spec.default_config().block_sizes != [16]
+        with patch.object(
+            type(bounds[0].env.backend),
+            "autotune",
+            return_value=Config(block_sizes=[16]),
+        ):
+            winner = kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="replaced")
+
+    assert winner.block_sizes == [16]
+    assert [bound._config for bound in bounds] == [winner, winner]
+    assert compiled == [(bound, [16]) for bound in bounds] * 2
+    assert [call.args for call in finalize.call_args_list] == [
+        (bound, winner) for bound in bounds
+    ]
+    assert "autotune_config_overrides change" not in capsys.readouterr().err
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("anchor_is_held", [True, False])
+@pytest.mark.parametrize("selection", ["default", "cache_hit", "autotuner"])
+def test_each_binding_is_asked_with_the_selection_as_made(
+    selection: str, anchor_is_held: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # For ``autotune_multi`` the backend's autotune (the real one here)
+    # returns its selection as made, without the hook for unsearched
+    # configs, which ``autotune_multi`` asks for each binding: the default
+    # of a kernel that does not autotune; a hit of the local cache, whose
+    # ``get`` is stubbed; what the kernel's autotuner returns (stubbed in
+    # the place of the cache's ``autotune``: ``autotune_multi`` takes the
+    # registered autotuner only). Stubbed as a backend that holds such
+    # configs to ``block_sizes`` on one binding only, that binding compiles
+    # the held config and the other one the selection as made, whichever of
+    # the two is the anchor. The call returns what the anchor installs.
+    arg_sets = _HELD_ARG_SETS if anchor_is_held else _HELD_ARG_SETS[::-1]
+    settings = {"autotune_effort": "none"} if selection == "default" else {}
+    stored = Config(block_sizes=[8])
+    with (
+        _held_bindings_on_cpu(arg_sets, block_size=16, **settings) as (
+            kernel,
+            bounds,
+            compiled,
+            finalize,
+        ),
+        contextlib.ExitStack() as stack,
+    ):
+        anchor = bounds[0]
+        held_bound, other = bounds if anchor_is_held else bounds[::-1]
+        stack.enter_context(
+            hold_block_sizes(
+                type(anchor.config_spec.search_surface),
+                ineligible={id(other.config_spec)},
+            )
+        )
+        if selection == "default":
+            made = anchor.config_spec.default_config()
+        else:
+            made = stored
+            # The cache's key and its location name the hardware, which a
+            # CPU binding has none of.
+            stubs: dict[str, object] = {"_generate_key": None}
+            if selection == "cache_hit":
+                stubs.update(get=stored, _get_cache_info_message="")
+            else:
+                stubs.update(autotune=stored)
+            for method, value in stubs.items():
+                stack.enter_context(
+                    patch.object(LocalAutotuneCache, method, return_value=value)
+                )
+        winner = kernel.autotune_multi(arg_sets, cache_tag="as-made", force=False)
+
+    assert held_bound._config is not None
+    assert other._config is not None
+    assert held_bound._config.block_sizes == [16]
+    # The selection as made, which is not what the override holds.
+    assert other._config.block_sizes == made.block_sizes != [16]
+    # Everything else of the selection stands.
+    assert {
+        **held_bound._config.config,
+        "block_sizes": made.block_sizes,
+    } == other._config.config
+    assert winner == anchor._config
+    installed = [(bound, bound._config.block_sizes) for bound in bounds]
+    assert compiled == installed * 2
+    assert [
+        (call.args[0], call.args[1].block_sizes) for call in finalize.call_args_list
+    ] == installed
+    err = capsys.readouterr().err
+    # The anchor says where the overrides change the selection, with the
+    # config it installs; a cache hit is reported as stored before that.
+    assert err.count("change the config the autotuner returned") == int(anchor_is_held)
+    assert ("Using cached config:\n" in err) == (selection == "cache_hit")
+    # The binding that installs another config than the one returned says so.
+    assert err.count("than the one returned") == 1
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_single_binding_reports_a_default_the_overrides_change(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # ``BoundKernel.autotune`` of a kernel that does not autotune installs
+    # the default as the binding's spec holds it. Where the overrides change
+    # it (stubbed as a backend that holds unsearched configs to
+    # ``block_sizes`` on the first binding only), the binding says so with
+    # the config it installs, as the anchor of ``autotune_multi`` does for
+    # the same selection. A default left alone is installed without a word.
+    with _held_bindings_on_cpu(block_size=16, autotune_effort="none") as (
+        _kernel,
+        bounds,
+        compiled,
+        _finalize,
+    ):
+        held_bound, other = bounds
+        default = other.config_spec.default_config()
+        assert default.block_sizes != [16]
+        with hold_block_sizes(
+            type(held_bound.config_spec.search_surface),
+            ineligible={id(other.config_spec)},
+        ):
+            assert held_bound.autotune(_HELD_ARG_SETS[0]).block_sizes == [16]
+            err = capsys.readouterr().err
+            assert err.count("change the config the autotuner returned") == 1
+            assert "block_sizes=[16]" in err
+            assert other.autotune(_HELD_ARG_SETS[1]) == default
+            assert capsys.readouterr().err == ""
+    assert compiled == [(held_bound, [16]), (other, default.block_sizes)]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("given", ["config", "configs"])
+def test_every_binding_installs_a_config_the_application_passed_as_written(
+    given: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # ``config=`` and the fastest of ``configs=[...]`` are the application's
+    # own, and under ``force=False`` the backend's autotune returns them as
+    # written. No binding then passes the config through the hook for
+    # unsearched configs, stubbed here as a backend that holds such configs
+    # to ``block_sizes`` on every binding. Forced, by the argument or by
+    # ``force_autotune``, the kernel sets its configs aside, and what the
+    # backend's autotune selects instead (stubbed) meets the hook.
+    written = Config(block_sizes=[64])
+    passed = (
+        {"config": written}
+        if given == "config"
+        else {"configs": [Config(block_sizes=[16]), written]}
+    )
+    with _held_bindings_on_cpu(**passed) as (kernel, bounds, compiled, finalize):
+        backend = type(bounds[0].env.backend)
+        # Whether each install runs as the search's shared winner, which
+        # silences the warnings of strict normalization: never for the
+        # application's own config.
+        shared: list[bool] = []
+        finalize.side_effect = lambda *args: shared.append(
+            _INSTALLING_SHARED_WINNER.get()
+        )
+        with (
+            hold_block_sizes(type(bounds[0].config_spec.search_surface)),
+            # The fastest of ``configs=[...]``, without timing them.
+            patch("helion.autotuner.FiniteSearch") as finite,
+        ):
+            finite.return_value.autotune.return_value = written
+            winner = kernel.autotune_multi(
+                _HELD_ARG_SETS, cache_tag="written", force=False
+            )
+            assert finite.called == (given == "configs")
+            assert winner.block_sizes == [64]
+            assert [bound._config for bound in bounds] == [winner, winner]
+            assert compiled == [(bound, [64]) for bound in bounds] * 2
+            assert [call.args for call in finalize.call_args_list] == [
+                (bound, winner) for bound in bounds
+            ]
+            assert "autotune_config_overrides change" not in capsys.readouterr().err
+            assert shared == [False, False]
+
+            compiled.clear()
+            shared.clear()
+            with patch.object(
+                backend, "autotune", return_value=Config(block_sizes=[64])
+            ):
+                # ``force`` defaults to True.
+                kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="written")
+                kernel.settings.force_autotune = True
+                kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="written", force=False)
+            assert compiled == [(bound, [32]) for bound in bounds] * 4
+            assert [bound._config.block_sizes for bound in bounds] == [[32], [32]]
+            assert shared == [True] * 4
+            # Each call says once that the overrides change what was
+            # selected, for the anchor: every binding installs that config.
+            err = capsys.readouterr().err
+            assert err.count("autotune_config_overrides change") == 2
+            assert err.count("change the config the autotuner returned") == 2
+
+
 class _Log:
     trace_enabled = False
 
@@ -584,6 +1011,8 @@ class _Log:
 
     def debug(self, message: object) -> None:
         self.debug_messages.append(message)
+
+    __call__ = debug
 
     def register_config(self, config: Config) -> None:
         return None
@@ -606,13 +1035,18 @@ class _FakeBoundKernel:
         worker_failure_indices: list[int] | None = None,
         unique_sources: int = 0,
         source_deduplications: int = 0,
+        worker_job_exceptions: int = 0,
+        isolated_rebenchmark_exceptions: int = 0,
     ) -> None:
         self.config_spec = config_spec
         self.settings = SimpleNamespace(
             autotune_baseline_fn=None,
+            autotune_benchmark_subprocess=True,
+            autotune_handoff=False,
+            autotune_l2_flush_sweep=False,
             autotune_ignore_errors=False,
         )
-        self.env = SimpleNamespace(process_group_name=None)
+        self.env = SimpleNamespace(process_group_name=None, device=torch.device("cpu"))
         self.timings = timings
         self.statuses = statuses or ["ok"] * len(timings)
         self.compile_times = compile_times or [None] * len(timings)
@@ -625,10 +1059,18 @@ class _FakeBoundKernel:
         self.worker_failures = len(self.worker_failure_indices)
         self.unique_sources = unique_sources
         self.source_deduplications = source_deduplications
+        self.worker_job_exceptions = worker_job_exceptions
+        self.isolated_rebenchmark_exceptions = isolated_rebenchmark_exceptions
 
 
 class _FakeLocalBenchmarkProvider:
     mutated_arg_indices: tuple[int, ...] = ()
+    resident_baseline: bool = False
+    fresh_benchmark_args = LocalBenchmarkProvider.fresh_benchmark_args
+    resident_batch_latency = LocalBenchmarkProvider.resident_batch_latency
+
+    def _probe_long_kernel(self) -> bool:
+        return False
 
     def __init__(
         self,
@@ -654,6 +1096,16 @@ class _FakeLocalBenchmarkProvider:
         self.budget_exceeded_fn: Callable[[], bool] = lambda: False
         self.fns = [lambda: None for _ in kernel.timings]
         self.effective_source_repairs: dict[Config, BenchmarkResult] = {}
+        self.fresh_source_timing_calls: list[bool] = []
+        self._fresh = False
+
+    @contextlib.contextmanager
+    def fresh_source_timings(self) -> Iterator[None]:
+        self._fresh = True
+        try:
+            yield
+        finally:
+            self._fresh = False
 
     def set_budget_exceeded_fn(self, fn: Callable[[], bool]) -> None:
         self.budget_exceeded_fn = fn
@@ -680,6 +1132,7 @@ class _FakeLocalBenchmarkProvider:
         raise_if_no_viable_config: bool = True,
     ) -> list[BenchmarkResult]:
         self.benchmark_calls.append((configs, desc))
+        self.fresh_source_timing_calls.append(self._fresh)
         if self.kernel.error is not None:
             raise self.kernel.error
         self._autotune_metrics.num_accuracy_failures += self.kernel.accuracy_failures
@@ -688,6 +1141,12 @@ class _FakeLocalBenchmarkProvider:
         self._autotune_metrics.num_unique_sources += self.kernel.unique_sources
         self._autotune_metrics.num_source_deduplications += (
             self.kernel.source_deduplications
+        )
+        self._autotune_metrics.num_worker_job_exceptions += (
+            self.kernel.worker_job_exceptions
+        )
+        self._autotune_metrics.num_isolated_rebenchmark_exceptions += (
+            self.kernel.isolated_rebenchmark_exceptions
         )
         self._accuracy_failure_config_ids.extend(
             id(config)
@@ -1140,6 +1599,66 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         self.assertEqual(metrics.num_unique_sources, 5)
         self.assertEqual(metrics.num_source_deduplications, 5)
 
+    def test_worker_job_exception_counts_sum_child_deltas(self) -> None:
+        """Each shape's provider warns about its benchmark jobs that raised
+        and counts them in metrics of its own: the search's metrics take
+        what each batch added, for a first timing and for a re-timing,
+        which records no config."""
+        spec = _make_config_spec()
+        first = _FakeBoundKernel(
+            spec, [1.0], worker_job_exceptions=2, isolated_rebenchmark_exceptions=1
+        )
+        second = _FakeBoundKernel(spec, [2.0], worker_job_exceptions=3)
+        provider, metrics = self._make_provider([first, second])
+        configs = [Config(block_sizes=[64])]
+
+        initial = provider.benchmark(configs)
+
+        self.assertEqual(metrics.num_worker_job_exceptions, 5)
+        self.assertEqual(metrics.num_isolated_rebenchmark_exceptions, 1)
+
+        first.worker_job_exceptions = first.isolated_rebenchmark_exceptions = 0
+        second.worker_job_exceptions = 4
+        provider.rebenchmark(
+            configs, [result.perf for result in initial], desc="confirm"
+        )
+
+        self.assertEqual(metrics.num_worker_job_exceptions, 9)
+        self.assertEqual(metrics.num_isolated_rebenchmark_exceptions, 1)
+        self.assertEqual(metrics.num_configs_tested, 1)
+
+    def test_search_summary_names_the_jobs_that_raised_for_its_shapes(self) -> None:
+        """The end-of-search line about benchmark jobs that raised reads the
+        search's metrics: a multi-shape search prints it for the jobs its
+        shapes' providers warned about."""
+        spec = _make_config_spec()
+        provider, metrics = self._make_provider(
+            [
+                _FakeBoundKernel(spec, [1.0], worker_job_exceptions=2),
+                _FakeBoundKernel(spec, [2.0], worker_job_exceptions=1),
+            ]
+        )
+        config = Config(block_sizes=[64])
+        search = TestMultiShapeSearchOrchestration._make_base_search(provider.args)
+        search.benchmark_provider = provider
+        search._autotune_metrics = metrics
+        provider.log = search.log
+
+        def timed_once() -> Config:
+            provider.benchmark([config])
+            return config
+
+        search._autotune = timed_once  # type: ignore[method-assign]
+
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            self.assertIs(BaseSearch.autotune(search), config)
+
+        self.assertIn(
+            "3 benchmark jobs raised an exception past their candidate's "
+            "compile and first call. The warnings above quote",
+            "\n".join(captured.output),
+        )
+
     def test_invalid_anchor_materialization_discards_only_one_config(self) -> None:
         spec = _make_config_spec()
         provider, metrics = self._make_provider(
@@ -1226,6 +1745,113 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         )
         self.assertTrue(all(not child.benchmark_calls for child in later_children))
 
+    def test_baseline_reference_is_timed_in_the_candidates_window(self) -> None:
+        # The baseline's reading divides every candidate's, so it is taken in
+        # the candidates' window, as the default's is (``child.benchmark``).
+        spec = _make_config_spec()
+        case = _FakeBoundKernel(spec, [2.0])
+        case.settings.autotune_baseline_fn = lambda *args: None
+        provider, _ = self._make_provider([case], relative_to="baseline")
+        windows: list[tuple[int, int]] = []
+
+        def do_bench(fn: object, *, warmup: int, rep: int, **kwargs: object) -> float:
+            windows.append((warmup, rep))
+            return 3.0
+
+        with (
+            patch.object(benchmark_provider_module, "do_bench", do_bench),
+            patch.object(benchmark_provider_module, "CANDIDATE_WINDOW_MS", 37),
+        ):
+            provider.setup()
+
+        self.assertEqual(windows, [(1, 37)])
+        self.assertEqual(provider.args.reference_latencies, (3.0,))
+
+    def test_explicit_graph_opt_out_keeps_the_short_baseline_timer(self) -> None:
+        settings = Settings(
+            autotune_benchmark_subprocess=False,
+            autotune_effort="full",
+            autotune_budget_seconds=None,
+            autotune_l2_flush_sweep=False,
+            autotune_handoff=False,
+        )
+        with (
+            patch.dict(os.environ, {"HELION_AUTOTUNE_L2_FLUSH": "off"}),
+            patch.object(
+                benchmark_provider_module,
+                "_cudagraph_unavailable_reason",
+                return_value=None,
+            ),
+            # (an NVIDIA build, whatever the host's)
+            patch.object(torch.version, "hip", None),
+        ):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            self.assertTrue(
+                benchmark_provider_module._resident_baseline_graphs(
+                    settings, torch.device("cuda"), None
+                )
+            )
+            # ROCm captures graphs too, but keeps the ordinary timers here
+            with patch.object(torch.version, "hip", "7.0"):
+                self.assertFalse(
+                    benchmark_provider_module._resident_baseline_graphs(
+                        settings, torch.device("cuda"), None
+                    )
+                )
+            for value in ("0", "1", ""):
+                with self.subTest(value=value):
+                    os.environ["HELION_BENCHMARK_CUDAGRAPH"] = value
+                    self.assertFalse(
+                        benchmark_provider_module._resident_baseline_graphs(
+                            settings, torch.device("cuda"), None
+                        )
+                    )
+
+    def test_resident_baseline_and_candidates_keep_the_same_timer(self) -> None:
+        spec = _make_config_spec()
+        cases = [_FakeBoundKernel(spec, [1.0]) for _ in range(3)]
+        for case in cases:
+            case.env.device = torch.device("cuda")
+            case.settings.autotune_baseline_fn = lambda *args: None
+            case.settings.autotune_benchmark_subprocess = False
+        provider, _ = self._make_provider(cases, relative_to="baseline")
+        provider.args.allow_resident_timing = True
+        # A capturable short baseline, one without a batched reading, and a
+        # long baseline. Reusing the references must restore the per-case
+        # timer as well, without measuring any of them again.
+        bench = Mock(side_effect=[0.02, 0.002, 0.03, math.inf, 2.0])
+        with (
+            patch.dict(
+                os.environ,
+                {"HELION_AUTOTUNE_L2_FLUSH": "off"},
+            ),
+            patch.object(
+                benchmark_provider_module,
+                "_cudagraph_unavailable_reason",
+                return_value=None,
+            ),
+            patch.object(benchmark_provider_module, "do_bench", bench),
+        ):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            provider.setup()
+            later, _ = self._make_provider(
+                cases, relative_to="baseline", carrier=provider.args
+            )
+            later.setup()
+        self.assertEqual(provider.args.reference_latencies, (0.002, 0.03, 2.0))
+        for p in (provider, later):
+            self.assertEqual(
+                [child.resident_baseline for child in p.children],
+                [True, False, False],
+            )
+        self.assertEqual(
+            [
+                call.kwargs.get("replay_batch_only", False)
+                for call in bench.call_args_list
+            ],
+            [False, True, False, True, False],
+        )
+
     def test_reference_failure_names_shape_and_cleans_up(self) -> None:
         spec = _make_config_spec()
         provider, _ = self._make_provider(
@@ -1279,6 +1905,9 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         self.assertFalse(provider.has_valid_measurement(configs[1]))
         for child in provider.children:
             self.assertEqual(len(child.benchmark_calls), 2)
+            # The first batch may be settled from a child's source records;
+            # the re-timing asks every child for timings.
+            self.assertEqual(child.fresh_source_timing_calls, [False, True])
 
     def test_rebenchmark_preserves_previous_values_after_budget(self) -> None:
         spec = _make_config_spec()
@@ -1364,7 +1993,13 @@ class TestMultiShapeSearchOrchestration(unittest.TestCase):
         search.kernel.format_kernel_decorator.return_value = "@helion.kernel(...)"
         search.kernel.get_cached_path.return_value = None
         search.benchmark_provider = SimpleNamespace(  # pyrefly: ignore [bad-assignment]
-            setup=Mock(), cleanup=Mock()
+            setup=Mock(),
+            cleanup=Mock(),
+            # ``NoConfigFound`` asks the provider whether the worker's compile
+            # deadline dropped every candidate, or a benchmark prelude took
+            # readings (``BenchmarkProvider`` defaults).
+            compile_deadline_cascade=Mock(return_value=None),
+            prelude_failure_cascade=Mock(return_value=None),
         )
         search._prepare = Mock()  # type: ignore[method-assign]
         search._autotune = Mock(  # type: ignore[method-assign]
@@ -1374,19 +2009,51 @@ class TestMultiShapeSearchOrchestration(unittest.TestCase):
         return search
 
     def test_finite_search_rejects_all_nonfinite_configs(self) -> None:
-        configs = [Config(num_warps=2), Config(num_warps=4)]
+        # None of the given configs has a timing: a failure reads inf or NaN,
+        # and -inf is no timing either, although the comparison alone would
+        # take it for the fastest.
+        configs = [Config(num_warps=2), Config(num_warps=4), Config(num_warps=8)]
         results = [
             BenchmarkResult(config, lambda: None, perf, "error", None)
-            for config, perf in zip(configs, (math.inf, math.nan), strict=True)
+            for config, perf in zip(
+                configs, (math.inf, math.nan, -math.inf), strict=True
+            )
+        ]
+        for name, args in (
+            ("multi-shape", _make_carrier(((object(), ()),))),
+            ("one shape", (object(),)),
+        ):
+            with self.subTest(args=name):
+                search = SimpleNamespace(
+                    args=args,
+                    configs=configs,
+                    benchmark_batch=lambda configs, *, desc: results,
+                )
+                with self.assertRaises(exc.NoConfigFound):
+                    FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+
+    def test_finite_search_returns_the_fastest_finite_reading(self) -> None:
+        configs = [
+            Config(num_warps=1),
+            Config(num_warps=2),
+            Config(num_warps=4),
+            Config(num_warps=8),
+        ]
+        results = [
+            BenchmarkResult(config, lambda: None, perf, "ok", None)
+            for config, perf in zip(
+                configs, (-math.inf, 2.0, math.nan, 1.0), strict=True
+            )
         ]
         search = SimpleNamespace(
-            args=_make_carrier(((object(), ()),)),
+            args=(object(),),
             configs=configs,
             benchmark_batch=lambda configs, *, desc: results,
         )
 
-        with self.assertRaises(exc.NoConfigFound):
-            FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+        best = FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+
+        self.assertEqual(best, configs[3])
 
     def test_base_search_propagates_no_config_and_cleans_up(self) -> None:
         search = self._make_base_search(_make_carrier(((object(), ()),)))
@@ -1532,6 +2199,10 @@ class TestMultiShapeBestOfK(unittest.TestCase):
 
 
 class _StageSearch:
+    # (the config a stage's kernel was measured under, when it returns
+    # a simpler one)
+    _selected_config_measured_as: Config | None = None
+
     def __init__(self, config: Config | None, perf: float, tested: int) -> None:
         self.config = config
         self.best_perf_so_far = perf
@@ -1611,7 +2282,9 @@ class TestMultiShapeLLMSeeded(unittest.TestCase):
         self.assertEqual(search._autotune_metrics.num_configs_tested, 5)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@pytest.mark.slow
+@pytest.mark.cuda
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
 class TestMultiShapeAutotuneIntegration(unittest.TestCase):
     @staticmethod
@@ -1656,6 +2329,109 @@ class TestMultiShapeAutotuneIntegration(unittest.TestCase):
         )
 
         self.assertIn(winner.block_sizes[0], (64, 128))
+        for args in arg_sets:
+            torch.testing.assert_close(add(*args), args[0] + args[1])
+
+    @onlyOn(["cuda"])
+    def test_a_candidate_that_cannot_batch_restarts_on_one_clock(self) -> None:
+        configured, arg_sets = self._make_add_case()
+        configs = configured.configs
+        # Explicit decorator configs take the uncached finite-search path.
+        # Select the registered FiniteSearch through the normal cache.
+        add = Kernel(configured.fn, settings=configured.settings)
+        add.settings.autotune_baseline_fn = torch.add
+        add.settings.autotune_effort = "full"
+        add.settings.autotune_budget_seconds = None
+        rejected = set()
+        attempts = []
+        misses = []
+        compile_fn = BoundKernel.bench_compile_config
+        build_batch = benchmarking._build_batched_replays
+        setup = MultiShapeBenchmarkProvider.setup
+
+        def remember_candidate(bound, config, *args, **kwargs):
+            fn = compile_fn(bound, config, *args, **kwargs)
+            if config.block_sizes == [128]:
+                rejected.add(fn)
+            return fn
+
+        def build(fns, *args, **kwargs):
+            call = fns[0]
+            if isinstance(call, functools.partial) and call.func in rejected:
+                # This simulates a capture error without stalling the host or
+                # slowing the same candidate's ordinary event timing.
+                misses.append(call.func)
+                raise benchmarking.BatchedReplayUnavailable
+            return build_batch(fns, *args, **kwargs)
+
+        def observe(provider):
+            setup(provider)
+            attempts.append(provider.args)
+
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.dict(
+                os.environ,
+                {
+                    "HELION_AUTOTUNE_L2_FLUSH": "off",
+                    "HELION_SKIP_CACHE": "0",
+                    "HELION_CACHE_DIR": cache_dir,
+                    "HELION_AUTOTUNER": "FiniteSearch",
+                },
+            ),
+            patch.object(BoundKernel, "bench_compile_config", remember_candidate),
+            patch.object(benchmarking, "_build_batched_replays", build),
+            patch.object(MultiShapeBenchmarkProvider, "setup", observe),
+        ):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            winner = add.autotune_multi(
+                arg_sets,
+                relative_to="baseline",
+                force=False,
+                cache_tag="one-clock",
+                configs=configs,
+            )
+            # A fresh kernel with the same inputs must hit the completed
+            # search directly, even when the caller requires a cache hit.
+            fresh = Kernel(add.fn, configs=add.configs, settings=add.settings)
+            with (
+                patch.dict(os.environ, {"HELION_ASSERT_CACHE_HIT": "1"}),
+                patch.object(
+                    MultiShapeBenchmarkProvider,
+                    "setup",
+                    side_effect=AssertionError("cached search was run again"),
+                ),
+            ):
+                cached = fresh.autotune_multi(
+                    arg_sets,
+                    relative_to="baseline",
+                    force=False,
+                    cache_tag="one-clock",
+                    configs=configs,
+                )
+            self.assertEqual(cached, winner)
+        self.assertTrue(misses)
+        self.assertTrue(attempts[0].batched_reference_cases)
+        completed = attempts[-1]
+        self.assertFalse(completed.allow_resident_timing)
+        self.assertEqual(completed.batched_reference_cases, ())
+        self.assertEqual(completed.workload_key, attempts[0].workload_key)
+        self.assertEqual(completed.workload_key[0], "multi_shape:resident_baseline_v2")
+        self.assertEqual(len(completed.measurements), 2)
+        objectives = {}
+        for config, (timings, objective, _) in completed.measurements.items():
+            self.assertAlmostEqual(
+                objective,
+                math.sqrt(
+                    (timings[0] / completed.reference_latencies[0])
+                    * (timings[1] / completed.reference_latencies[1])
+                ),
+            )
+            objectives[config] = objective
+        materialized = _materialize_multi_shape_config(
+            add.bind(arg_sets[0]).config_spec, winner
+        )
+        self.assertEqual(objectives[repr(materialized)], min(objectives.values()))
         for args in arg_sets:
             torch.testing.assert_close(add(*args), args[0] + args[1])
 

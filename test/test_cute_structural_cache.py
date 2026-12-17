@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -11,15 +12,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test._cute_binding import _mock_cuda_unavailable
-from test.test_cute_full_slice_matmul import _matmul
-from test.test_cute_shared_rhs_grouped import _target
-from test.test_cute_structural_compatibility import _pointwise_bound
-
 import helion
-from helion._hardware import HardwareInfo
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_structural import _cpu_only  # noqa: F401
+from helion._testing.cute_structural import _search
+from helion._testing.cute_structural_kernels import _matmul
+from helion._testing.cute_structural_kernels import _pointwise
+from helion._testing.held_overrides import hold_block_sizes
 from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.base_cache import AutotuneCacheBase
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import parse_cache_entry
@@ -28,55 +29,14 @@ from helion.autotuner.metrics import _codegen_signature
 from helion.autotuner.remote_cache import RemoteAutotuneCache
 from helion.autotuner.remote_cache import RemoteCacheBackend
 from helion.autotuner.remote_cache import StrictRemoteAutotuneCache
-from helion.runtime.cute_structural_config import CuteStructuralConfig
-from helion.runtime.cute_structural_config import StructuralPolicyError
-from helion.runtime.cute_structural_policy import CUTE_STRUCTURAL_SETTINGS
-from helion.runtime.cute_structural_policy import CuteStructuralPolicy
+from helion.runtime.cute.structural_config import CuteStructuralConfig
+from helion.runtime.cute.structural_config import StructuralPolicyError
+from helion.runtime.cute.structural_policy import CuteStructuralPolicy
+
+pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
-
-
-@pytest.fixture(autouse=True)
-def _cpu_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    for name in CUTE_STRUCTURAL_SETTINGS:
-        monkeypatch.delenv(f"HELION_{name.upper()}", raising=False)
-    monkeypatch.delenv("HELION_BACKEND", raising=False)
-    monkeypatch.setenv("HELION_AUTOTUNE_RANDOM_SEED", "0")
-    previous_threads = torch.get_num_threads()
-    torch.set_num_threads(1)
-    # Share one undo stack with test bodies so their changes cannot restore
-    # fixture-local AOT settings after this fixture has finished.
-    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path / "local"))
-    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path / "aot"))
-    monkeypatch.setenv("HELION_AOT_MODE", "collect")
-    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
-    AOTAutotuneCache.clear_caches()
-    try:
-        with (
-            _target(),
-            _mock_cuda_unavailable(),
-            patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
-            patch(
-                "helion.autotuner.aot_cache.get_hardware_info",
-                return_value=HardwareInfo(
-                    device_kind="cuda",
-                    hardware_name="CPU SM100 proof",
-                    runtime_version="13.0",
-                    compute_capability="sm100",
-                ),
-            ),
-        ):
-            yield
-    finally:
-        AOTAutotuneCache.clear_caches()
-        torch.set_num_threads(previous_threads)
-
-
-def _search(policy: CuteStructuralPolicy | None) -> BaseSearch:
-    bound = _pointwise_bound(policy)
-    return BaseSearch(bound, (torch.empty(37),))
 
 
 def _cache(
@@ -253,6 +213,66 @@ def test_actual_remote_read_through_checks_and_preserves_policy(
     ):
         cache.get()
     assert not path.exists()
+
+
+@pytest.mark.parametrize("held", [False, True])
+@skipUnlessBackends(["cute"])
+def test_a_cache_hit_answers_for_its_policy_before_a_hook_changes_it(
+    held: bool,
+) -> None:
+    # A cache may hand back a policy envelope, and a kernel rejects one of
+    # another policy where it reads its selection. A hook for unsearched
+    # configs that changes the entry replaces the envelope by plain options
+    # (``held``: a backend stubbed to hold such configs to ``block_sizes``),
+    # so the hit answers for the policy before that: otherwise the entry of
+    # another policy would come back as options of the kernel's own.
+    policy = CuteStructuralPolicy()
+    stored = helion.Config(block_sizes=[64])
+    foreign = CuteStructuralConfig(
+        stored, CuteStructuralPolicy(cute_region_fission=True)
+    )
+    own = CuteStructuralConfig(stored, policy)
+    entries = [foreign]
+
+    class Hit(AutotuneCacheBase):
+        def get(self) -> CuteStructuralConfig:
+            return entries[0]
+
+        def put(self, config: helion.Config) -> None:
+            raise AssertionError("a hit writes nothing")
+
+        def _get_cache_key(self) -> None:
+            raise AssertionError("a hit reads no key")
+
+        def _list_cache_entries(self) -> list[tuple[str, object]]:
+            return []
+
+    kernel = helion.kernel(
+        _pointwise,
+        backend="cute",
+        cute_structural_policy=policy,
+        autotune_effort="full",
+        autotune_config_overrides={"block_sizes": [32]},
+        autotuner_fn=Hit[BaseSearch],
+    )
+    args = (torch.empty(37),)
+    bound = kernel.bind(args)
+    hold = (
+        hold_block_sizes(type(bound.config_spec.search_surface))
+        if held
+        else contextlib.nullcontext()
+    )
+    with hold:
+        with pytest.raises(StructuralPolicyError, match="Late config envelope"):
+            bound._normalize_config(
+                bound.env.backend.autotune(bound, args, force=False)
+            )
+        # An entry of the kernel's own policy is selected, as the backend
+        # holds it.
+        entries[0] = own
+        selected = bound.env.backend.autotune(bound, args, force=False)
+        assert (selected is own) == (not held)
+        assert bound._normalize_config(selected).block_sizes == [32 if held else 64]
 
 
 @skipUnlessBackends(["cute"])

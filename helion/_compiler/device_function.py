@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import ast
+import builtins
 from collections import defaultdict
 import contextlib
 import dataclasses
 import enum
 import itertools
+import logging
 import math
 import threading
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import NamedTuple
 from typing import Protocol
 from typing import TypeVar
@@ -18,10 +21,9 @@ import sympy
 import torch
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
-from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.graph import _Namespace
-from torch.utils._sympy.symbol import SymT
-from torch.utils._sympy.symbol import symbol_is_type
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import exc
 from .._compat import get_tensor_descriptor_fn_name
@@ -41,28 +43,43 @@ from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import dead_lane_loop_elimination
 from .backend_registry import all_reserved_launch_param_names
 from .compile_environment import CompileEnvironment
-from .cute.device_state import CuteDeviceFunctionState
+from .compile_environment import _to_sympy
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
+from .host_function import float_rounding
+from .host_function import named_symbol
+from .lane_loop_context import LaneLoopContext
 from .output_header import reserved_names
+from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorSizeOrigin
+from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileBeginOrigin
 from .variable_origin import TileExtentOrigin
 
 if TYPE_CHECKING:
     from ..runtime.config import Config
+    from ..runtime.config import IndexingLiteral
     from .cross_loop_codegen import PeerState
+    from .cross_loop_dsmem import DsmemTransport
+    from .cross_loop_scheduler import CrossLoopDispatchMode
+    from .cross_loop_timeline import Timeline
     from .cute.bounded_cache_codegen import BoundedCacheRequest
+    from .cute.device_state import CuteDeviceFunctionState
+    from .device_ir import GraphInfo
     from .device_ir import HelperFunctionGraphInfo
     from .generate_ast import GenerateAST
     from .indexing_strategy import IndexingStrategy
     from .program_id import ProgramIDs
+    from .tile_dependency import Range
+    from .tile_dependency import TileDependencyGraph
+    from .tile_dependency import _Evaluator
     from .tile_dispatch import TileStrategyDispatch
     from .triton.distributed_ops import InbandPoll
+    from .triton.gluon_ring import RingLowering
     from helion._compiler.pallas.dma import DmaResources
     from helion._compiler.pallas.ordered_carry import CarryBoundaryTile
     from helion._compiler.pallas.ordered_carry import CarryScratchKey
@@ -76,6 +93,67 @@ if TYPE_CHECKING:
 
 
 tls: _TLS = cast("_TLS", threading.local())
+log: logging.Logger = logging.getLogger(__name__)
+
+
+FLAT_GRID_ELEMENT_LIMIT = (
+    "flattened root grid count exceeds signed Int64 before dividing by the tile width"
+)
+
+
+class _ModuleHelperName(str):
+    """Identifier on compiler-owned AST fields until raw inline code has been emitted."""
+
+    __slots__ = ()
+
+
+#: The libdevice functions the Triton backend imports by name for
+#: ``fast_math`` (``TritonBackend.library_imports``, ``libdevice_import``).
+_LIBDEVICE_IMPORTS = frozenset({"fast_expf", "fast_dividef"})
+
+
+def compiler_libdevice_function(name: str) -> str | None:
+    """The libdevice function (``fast_expf``, ``fast_dividef``) that a call
+    of ``name`` in the device code is the compiler's own call of, the
+    fast_math exp's wrapper counting as ``fast_expf``; None for any other
+    call.
+
+    The compiler calls them by those names, except where ``libdevice_import``
+    and the exp's wrapper reserve other names, recording the function each
+    calls (``reserve_module_helper_name``): in a kernel with raw
+    ``hl.inline_triton`` code these are markers (``_ModuleHelperName``); in
+    one without, plain names, which only the compiler calls there.  A plain
+    call of a name in a kernel with raw code may be that code's own: its
+    local ``fast_expf`` can be ``tl.atomic_add``, and so can a local spelled
+    like a reserved name.
+    """
+    # Each of those names is the function's name or a reserved name that
+    # ends in it and underscores; other calls need no device function.
+    if not name.rstrip("_").endswith(tuple(_LIBDEVICE_IMPORTS)):
+        return None
+    owner = DeviceFunction.current().codegen.device_function
+    if isinstance(name, _ModuleHelperName) or not owner._has_raw_inline:
+        if function := owner._libdevice_helpers.get(name):
+            return function
+    if name not in _LIBDEVICE_IMPORTS or name in owner._raw_inline_names:
+        return None
+    return name
+
+
+class RingFallback(exc.Base):
+    """The gluon ring cannot lower this kernel: regenerate it without the ring."""
+
+    def report(self) -> str:
+        return f"gluon ring fallback: {self}"
+
+
+class RingFillFallback(exc.Base):
+    """The gluon ring cannot take this kernel's computed dot operands as body
+    fills (``RingLowering._fill``): regenerate it with the ring but no fills,
+    those dots issuing from the body."""
+
+    def report(self) -> str:
+        return f"gluon ring fill fallback: {self}"
 
 
 def _exact_thread_block_dims(
@@ -84,11 +162,13 @@ def _exact_thread_block_dims(
     """Return a proven-static launch shape, or ``None`` when inference fails.
 
     ``None`` as well when a launch axis is sized by a kernel argument
-    (``TileStrategyDispatch.symbolic_thread_axes``): the static shape holds a
-    one for it, and a pass proving bounds from that one (the lane-tile bounds
-    simplifier erased the leader guard ``cute.arch.thread_idx()[axis] == 0``
-    of an atomic beside the axis, which then ran once per thread of it) would
-    prove the wrong thing.
+    (``TileStrategyDispatch.symbolic_thread_axes``) or claimed outside the
+    strategies by a free ``hl.arange`` dim
+    (``TileStrategyDispatch.synthetic_thread_axes``): the static shape holds
+    a one for it, and a pass proving bounds from that one (the lane-tile
+    bounds simplifier erased the leader guard ``cute.arch.thread_idx()[axis]
+    == 0`` of an atomic beside the axis, which then ran once per thread of
+    it) would prove the wrong thing.
     """
 
     try:
@@ -100,9 +180,43 @@ def _exact_thread_block_dims(
         ):
             return None
         result = int(thread_dims[0]), int(thread_dims[1]), int(thread_dims[2])
-        return result if all(dim > 0 for dim in result) else None
-    except Exception:
+    except (TypeError, ValueError):
+        # A sympy extent that is not an integer (``int()`` of a symbolic
+        # thread count); every other failure of the strategies surfaces.
         return None
+    if not all(dim > 0 for dim in result) or tile_strategy.synthetic_thread_axes():
+        return None
+    return result
+
+
+@dataclasses.dataclass
+class DeviceBodyContext:
+    """What ``Backend.finalize_device_body`` / ``finalize_kernel_def`` see.
+
+    The expressions ``DeviceFunction.codegen_function_def`` computed before
+    handing the rendered kernel body to the backend, passed through as they
+    are; the backend derives its frozen facts from them once per render
+    (the CuTe ``PassContext``).  ``args`` is the kernel signature at the
+    pre-rename hook; the hook returns the parameters it appends.
+    ``constexpr_values`` carries the pre-rename stage's result (the static
+    integer value of every constexpr name) to the post-rename stage, and
+    ``pass_context`` the backend's frozen facts (opaque to core).
+    ``body_start`` is the index of the first statement of the traced device
+    body; the statements before it are the entry markers when the backend
+    ``places_pdl_markers``, then the ``scalar_arg_preamble`` statements, then
+    the device function's own preamble (e.g. persistent program-id setup).
+    """
+
+    device_function: DeviceFunction
+    args: tuple[ast.arg, ...]
+    param_args: list[Argument]
+    sorted_arguments: list[Argument]
+    constexpr_to_inline: list[ConstExprArg]
+    wrapper_only_params: list[str]
+    bounded_cache_request: BoundedCacheRequest | None
+    constexpr_values: dict[str, int] = dataclasses.field(default_factory=dict)
+    pass_context: object | None = None
+    body_start: int = 0
 
 
 class VarInfo(NamedTuple):
@@ -141,6 +255,22 @@ def find_block_size_symbols(
 
     # pyrefly: ignore[bad-return]
     return block_sizes, non_block_size_symbols
+
+
+def substitute_configured_block_sizes(expr: sympy.Expr, config: Config) -> sympy.Expr:
+    """Substitute only block-size symbols fixed by this config, without hints.
+
+    Runtime size symbols remain symbolic. This also works before the device
+    function's strategies exist, when Metal budgets their thread counts.
+    """
+    env = CompileEnvironment.current()
+    block_symbols, _ = find_block_size_symbols(expr)
+    values = {
+        symbol: sympy.Integer(size)
+        for symbol, block_id in block_symbols.items()
+        if isinstance(size := env.block_sizes[block_id].from_config(config), int)
+    }
+    return expr.xreplace(values)
 
 
 def contains_only_block_size_symbols(expr: sympy.Expr) -> bool:
@@ -252,6 +382,34 @@ _sort_order: dict[type[Argument], int] = {
 
 
 @dataclasses.dataclass
+class SyncRole:
+    """A scheduler synchronization statement, by the name it assigns: what later
+    lowerings (the ring's partition slicer) keep, drop or rewrite."""
+
+    # wait: dependency waits (spins, their syncs and fences); release:
+    # publications (pushes, their syncs and drains), which order no later load;
+    # launch: per-launch state read at entry and rewritten at exit; claim: a
+    # claimed task loop's claim; poll: in-band mailbox reads and their vote,
+    # which order only the reads of the mailbox they return; stamp: a
+    # megakernel_timeline stamp, which orders nothing; cluster: a dsmem transport's
+    # exchange (``cross_loop_dsmem``: shared memory and DSMEM only), which
+    # orders no global memory either.
+    kind: str
+    # A wait's covered obligations: the allocations whose accesses, reads or
+    # writes, it orders (``_covering``; None: every access; one no tensor
+    # argument names makes it order every access too, ``gluon_ring._orders``).
+    covers: frozenset[int] | None = None
+    # A covering wait that also orders its root's barrier publication (whose
+    # waiters rely on it transitively): the publishing partition keeps it.
+    publication: bool = False
+    # A zero-valued wait token feeding task PIDs.
+    zero: bool = False
+    # The wait as a one-warp partition runs it, free of the body's tensor
+    # layouts (None: as emitted).
+    scalar: ast.stmt | None = None
+
+
+@dataclasses.dataclass
 class ScratchArg:
     """A scratch memory buffer allocated in device memory (e.g., VMEM on TPU).
 
@@ -292,19 +450,28 @@ def _selects_tma_access(config: Config) -> bool:
     Decided before codegen, since a handoff can be emitted before the access.
     Over-reports: fact slots do not always match codegen's memory-op slots.
     """
+    # mxfp8 imports the language ops, which import this module.
+    from .mxfp8 import native_packed_mxfp8_kernel
+
     env = CompileEnvironment.current()
     capability = env.config_spec.target_device_capability
     if (
-        env.backend_name != "triton"
+        not env.backend.uses_triton_compiler
         or env.device.type != "cuda"
         or is_hip()
         or capability is None
         or capability < (9, 0)
     ):
         return False
-    return indexing_uses_tensor_descriptor(config.atomic_indexing) or (
-        indexing_uses_tensor_descriptor(config.indexing)
-        and any(2 <= fact.ndim <= 5 for fact in env.config_spec.memory_op_facts)
+    return (
+        indexing_uses_tensor_descriptor(config.atomic_indexing)
+        or (
+            indexing_uses_tensor_descriptor(config.indexing)
+            and any(2 <= fact.ndim <= 5 for fact in env.config_spec.memory_op_facts)
+        )
+        # The native packed MXFP8 lowering loads and stores through TMA
+        # whatever ``indexing`` says (``triton/packed_mxfp8.py``).
+        or native_packed_mxfp8_kernel(env, HostFunction.current().device_ir.graphs)
     )
 
 
@@ -319,17 +486,43 @@ class DeviceFunction:
         self.name = name
         self.config = config
         self.codegen = codegen
-        self.has_barrier = CompileEnvironment.current().has_barrier
+        # A megakernel lowers its hl.barrier() calls to root barriers (its
+        # 'barrier' pipeline sets this again for its grid barriers).
+        graph = HostFunction.current().device_ir.tile_dependency_graph
+        self.has_barrier = CompileEnvironment.current().has_barrier and not (
+            graph is not None and graph.barrier_starts
+        )
         self.uses_async_proxy_global = _selects_tma_access(config)
+        # Set when the kernel's packed MXFP8 dot loads every operand and scale
+        # word through a descriptor (``triton/packed_mxfp8.py``), with the
+        # bytes of one stage of its operand ring.
+        self.packed_mxfp8_whole_dot = False
+        self.packed_mxfp8_stage_bytes = 0
         self._async_store_drained = False
         self._tma_store_warp_specialized = False
+        # ``index_range``'s evaluator and the config's values of its symbols.
+        self._index_evaluator: _Evaluator | None = None
+        self._index_values: dict[sympy.Basic, sympy.Expr] = {}
         self.arguments: list[Argument] = []
         self.preamble: list[ast.AST] = []
         self.body: list[ast.AST] = []
+        # The pre-wait loops' entry loop (``ForEachProgramID.codegen_pre_wait``):
+        # it runs before the grid wait, ahead of the preamble.
+        self.pre_wait: list[ast.stmt] = []
+        # Its statements as emitted (with the preamble ones it reads), which
+        # a ring lifts out of its partitions (``gluon_ring``).
+        self.pre_wait_block: list[ast.stmt] = []
+        self._grid_length_checks: set[str] = set()
+        self._host_grid_operands: dict[sympy.Expr, str] = {}
+        self.signed_host_grid_bounds: set[sympy.Expr] = set()
+        self.host_grid_size_exprs: set[sympy.Expr] = set()
+        self._device_grid_products: dict[sympy.Expr, str] = {}
         self._tensor_args: dict[torch.Tensor, TensorArg] = {}
+        # By (tensor, box, swizzle, host-built, rows of a gather's buffer).
         self._tensor_descriptor_args: dict[
-            tuple[torch.Tensor, str], TensorDescriptorArg
+            tuple[torch.Tensor, str, bool | None, bool, int], TensorDescriptorArg
         ] = {}
+        self.prefetch_map_args: dict[tuple[torch.Tensor, tuple[int, ...]], str] = {}
         self._expr_args: dict[sympy.Expr, NumericArgument] = {}
         self._constexpr_exprs: set[sympy.Expr] = set()
         self._constexpr_args: dict[str, ConstExprArg] = {}
@@ -345,11 +538,17 @@ class DeviceFunction:
         )
         self.pid: ProgramIDs | None = None
         self.namespace: _Namespace = _Namespace()
+        self._inline_module_names: frozenset[str] | None = None
+        self._has_raw_inline = False
+        self._raw_inline_names: set[str] = set()
+        self._module_helper_markers: dict[str, _ModuleHelperName] = {}
+        # The libdevice function each reserved helper name calls
+        # (``compiler_libdevice_function``).
+        self._libdevice_helpers: dict[str, str] = {}
         self.namespace._used_names.update(reserved_names())
-        if CompileEnvironment.current().backend.name == "cute":
-            # CuTe treats `_` as a write-only discard binding. Python host
-            # locals can still supply values through a renamed device argument.
-            self.namespace._used_names.add("_")
+        self.namespace._used_names.update(
+            CompileEnvironment.current().backend.reserved_device_names()
+        )
 
         self.namespace._used_names.update(all_reserved_launch_param_names())
         self.namespace._used_names.update(
@@ -359,12 +558,6 @@ class DeviceFunction:
         )
         self._variable_renames: dict[str, list[str]] = {}
         self.dce_vars: list[str] = []
-        # Names of matmul-fallback running-sum accumulators emitted as
-        # ``acc = acc + product`` inside a constexpr V-loop.  The
-        # ``hoist_warp_reduce`` pass reads this to reduce the FINAL value once
-        # (instead of building a per-lane V-fold, which would double-count the
-        # already-accumulated running sum).  See ``_emit_cute_matmul``.
-        self.cute_matmul_running_sums: set[str] = set()
         # Arg names referenced only by fusion placeholder strings
         # (<STORE_OUTPUT_*>, <LOAD_INPUT_*>), not by the AST body.
         # DCE would incorrectly strip them without this exemption.
@@ -376,7 +569,16 @@ class DeviceFunction:
         self.block_size_var_cache: dict[tuple[int, ...], str] = {}
         self.expr_to_var_info: dict[sympy.Expr, VarInfo] = {}
         self.deferred_rdim_defs: list[tuple[str, sympy.Expr]] = []
-        self._cute_state = CuteDeviceFunctionState()
+        # The backend's per-device-function state (``Backend.new_device_state``);
+        # ``cute_state`` is the CuTe backend's typed view of it.
+        self.backend_state: object | None = (
+            CompileEnvironment.current().backend.new_device_state(config)
+        )
+        # The lane loop of each block a per-thread tile strategy or a
+        # vectorizable reduction strategy owns, keyed by block id
+        # (``lane_loop_context.py``); the strategy that opens the loop
+        # registers it (``register_lane``) and fills it in.
+        self.lane_contexts: dict[int, LaneLoopContext] = {}
 
         from .helper_function import HelperFunctionManager
 
@@ -414,6 +616,7 @@ class DeviceFunction:
         # Triton/NVSHMEM receive completion is hidden from the frontend. The
         # lowering appends one compiler-managed signal-pad pointer to the kernel
         # signature and assigns one slot per receive-wait descriptor.
+        self.triton_unbounded_uint64_axes: set[str] = set()
         self.triton_remote_copy_signal_arg: str | None = None
         self.triton_remote_copy_signal_dst: str | None = None
         self.triton_remote_copy_signal_slots = 0
@@ -431,13 +634,45 @@ class DeviceFunction:
         # A symmetric spec also appends the per-rank base pointer table.
         self.triton_persistent_state_args: list[str] = []
         self.triton_persistent_state_specs: list[tuple[str, str, str, bool]] = []
+        # The megakernel_timeline stamps of a cross-loop schedule, and the names
+        # whose statement returns once a scheduler spin is done (where its
+        # ready stamps go).
+        self.timeline: Timeline | None = None
+        self.spin_ends: set[str] = set()
         # Cross-rank transport state (cross_loop_codegen.peer_state), the polls
         # awaiting their first use, the inband accesses emitted so far, and the
         # done-word asm of each root with inband scatter stores.
         self.peer_state: PeerState | None = None
+        # The peer edges, done roots and keyed peer counters' relations of the
+        # schedule (TileDependencyGraph.rank_digest).
+        self.peer_counter_facts: tuple[object, ...] = ()
         self.inband_polls: list[InbandPoll] = []
         self.inband_access_ids: set[int] = set()
         self.inband_scatter_done: dict[int, str] = {}
+        # Tagged peer transport (cross_loop_codegen): the allocations this config
+        # sends as tagged words and the graph whose transport says so.
+        self.tagged_allocation_ids: frozenset[int] | None = None
+        self.codegen_dependency_graph: TileDependencyGraph | None = None
+        # The roots before which the megakernel codegen ran hl.prefetch_code()
+        # (``CompileEnvironment.prefetch_code_sites``); the others run at entry.
+        self.prefetch_code_placed: set[int] = set()
+        # The transposes whose loads emit the tile transposed themselves, so
+        # they pass it through (Triton's ``transposed_dot_loads``:
+        # ``memory_ops._dot_operand_load_order``).
+        self.load_folded_permutes: set[torch.fx.Node] = set()
+        # How the megakernel schedule dispatches its tasks (None: barrier phases
+        # or no megakernel schedule): static and claimed dispatch run each
+        # resident root's tasks as a block of their own on a resident persistent
+        # grid; dynamic packet dispatch launches a program per task.
+        self.cross_loop_dispatch: CrossLoopDispatchMode | None = None
+        # The root graphs (``device_ir.root_ids``) of whose tasks a worker of the
+        # megakernel schedule runs at most one a launch: resident roots of one
+        # wave under static or claimed dispatch (a worker's first task is its
+        # only one), in no claim group (a group's worker may run any of its
+        # roots' tasks) and no cluster transport (replicated producers step by
+        # the cluster size; other cluster roles are conservatively left out).
+        # The ring sizes its accumulator rings by them (``gluon_ring._acc_depth``).
+        self.single_task_roots: frozenset[int] = frozenset()
         # Cross-grid polling is safe in isolation only when the required worker
         # cohort can reside together. The launcher validates exact compiled
         # occupancy, but does not reserve capacity against concurrent streams.
@@ -449,10 +684,30 @@ class DeviceFunction:
             tuple[str, tuple[str, ...], tuple[ast.stmt, ...], bool]
         ] = []
         self.triton_outlined_helper_constexprs: dict[str, int] = {}
-        # FlyDSL: (tensor_name, is_vec, is_rolled_col) → loop-invariant buffer/
-        # div/copy-atom setup, memoized per generated function so load and store
-        # reuse the same lifted AST vars.
-        self._flydsl_setup: dict[tuple[object, ...], dict[str, int | str]] = {}
+        # The scheduler's synchronization statements, by the names they assign.
+        self.sync_roles: dict[str, SyncRole] = {}
+        # The loads this config carries in launch clusters, by access id
+        # (``cross_loop_dsmem.dsmem_transports``; None until first asked).
+        self.dsmem: dict[int, DsmemTransport] | None = None
+        # The scheduler's end-of-launch rewrites of the launch state it reads
+        # (the "launch" sync roles), in program order.
+        self.launch_writes: list[ast.stmt] = []
+        # Whether the body runs the trigger ``hl.pdl_launch_dependents()``
+        # placed between loops (``CompileEnvironment.pdl_trigger_root``) rather
+        # than the exit.
+        self.pdl_trigger_placed = False
+        self.ring: RingLowering | None = None
+        env = CompileEnvironment.current()
+        if env.backend_name == "gluon" and not env.ring_disabled:
+            # Gluon requires Triton >= 3.8: import only on the gluon backend.
+            from ..autotuner.config_spec import ring_depth
+            from .triton.gluon_ring import RingLowering
+
+            if ring_depth(config, env.backend_name):
+                self.ring = RingLowering(self)
+        # Per-backend codegen state for this function, keyed by backend name
+        # (covered by helion.backend_api; see docs/api/backend_api.md).
+        self.backend_codegen_state: dict[str, Any] = {}
         # Pallas: id(fake_tensor) → [DimensionTiling], recorded during `plan_tiling`
         self.pallas_tensor_dim_tilings: dict[int, list[DimensionTiling]] = {}
         # Pallas: tensor dimensions selected by scalar metadata indexed by one
@@ -484,9 +739,21 @@ class DeviceFunction:
         # Root-grid memory operations routed through explicit DMA resources.
         # Inner-loop schedulers keep iteration-specific bindings on loop state.
         self.pallas_grid_dma_bindings: dict[torch.fx.Node, DmaResources] = {}
-        # Pallas: id(fake_tensor) → {dim: (block_id, extra_pad)} for dims
-        # using pl.ds() that may need host-side padding.
-        self.pallas_pad_info: dict[int, dict[int, tuple[int, int]]] = {}
+        # Pallas: VMEM bytes of the largest emit_pipeline's own block buffers.
+        # emit_pipeline allocates them inside the kernel, so the launcher's
+        # VMEM estimate cannot see them unless codegen passes them along.
+        self.pallas_pipeline_vmem_bytes: int = 0
+        # Pallas: id(fake_tensor) → {dim: {block_id: extra_pad}} for dims
+        # using pl.ds() that may need host-side padding.  A dim can be tiled
+        # by several loops (e.g. a reduction loop then an elementwise loop),
+        # each with its own block size, so every block_id is kept.
+        self.pallas_pad_info: dict[int, dict[int, dict[int, int]]] = {}
+        # Pallas: ref names of the tensors that a store or an atomic writes
+        # with a new axis (``None``) in its subscript, and of those that two
+        # nested loops each stage through a DMA scratch
+        # (``pallas/codegen.note_new_axis_write``).
+        self.pallas_new_axis_writes: set[str] = set()
+        self.pallas_staged_twice: set[str] = set()
         # Pallas ordered carry: jagged row block_id -> CarryBoundaryTile.  Filled by
         # the inner-loop codegen when the tile is a legal map axis; read by
         # the store codegen to stitch the boundary across neighbouring groups.
@@ -497,6 +764,9 @@ class DeviceFunction:
         # One scratch per output buffer (a tile may feed several stores),
         # allocated at the store.
         self.carry_scratch: dict[CarryScratchKey, str] = {}
+        # Pallas: jagged row block_id -> whether loads may leave its unowned
+        # rows unmasked (``ordered_carry.unowned_rows_never_stored``).
+        self.unmasked_row_tiles: dict[int, bool] = {}
 
     def mark_pallas_remote_copy_operand(self, tensor: torch.Tensor) -> None:
         self.pallas_remote_copy_tensor_ids.add(id(tensor))
@@ -584,6 +854,28 @@ class DeviceFunction:
 
         return self.atomic_indexing_strategies[index]
 
+    def prefetch_indexing(self, index: int) -> IndexingLiteral:
+        """The form ``prefetch_indexing`` gives the prefetch in slot ``index``:
+        a single string applies to every prefetch; omitted, "pointer"."""
+        config = self.config.prefetch_indexing
+        if isinstance(config, str):
+            form = config
+        elif not config:
+            return "pointer"
+        else:
+            assert index < len(config), (
+                f"Prefetch operation {index} exceeds prefetch_indexing config "
+                f"length {len(config)}. Please specify prefetch_indexing for all "
+                "prefetches."
+            )
+            form = config[index]
+        if form not in ("pointer", "tensor_descriptor"):
+            raise RuntimeError(
+                f"Invalid prefetch_indexing: {form!r}, "
+                "must be one of 'pointer', 'tensor_descriptor'"
+            )
+        return form
+
     def has_rng_ops(self) -> bool:
         """Check if this kernel uses any RNG operations."""
         return self.rng_seed_count > 0 and self.rng_seed_buffer_param_name is not None
@@ -640,7 +932,9 @@ class DeviceFunction:
             return None
         return sublane
 
-    def evaluate_constexpr_condition(self, test: object) -> bool | None:
+    def evaluate_constexpr_condition(
+        self, test: object, *, tunables: bool = False
+    ) -> bool | None:
         """Resolve a control-flow test to a concrete bool for the current config.
 
         Block sizes are symbolic during the (single) frontend pass but become
@@ -649,6 +943,10 @@ class DeviceFunction:
         compile-time constant here, even though it could not be folded earlier.
         Substituting the config's block sizes lets us decide the branch and emit
         only the live side, which is what makes shape-divergent branches legal.
+
+        With ``tunables``, a test reading the config's tunables
+        (``hl.register_tunable``, a ``tl.constexpr`` of the generated code) is
+        decided too, as Triton folds it.
 
         Returns the concrete bool, or ``None`` if the test is not a compile-time
         constant for this config (e.g. it depends on a runtime value).
@@ -667,6 +965,11 @@ class DeviceFunction:
         hf = HostFunction.current()
         subs: dict[sympy.Basic, sympy.Basic] = {}
         for symbol in expr.free_symbols:
+            if tunables and symbol in env.config_value_expressions:
+                subs[symbol] = sympy.Integer(
+                    env.config_value_expressions[symbol].evaluate(self.config)
+                )
+                continue
             origin_info = hf.expr_to_origin.get(symbol)
             if origin_info is None or not isinstance(
                 origin_info.origin, BlockSizeOrigin
@@ -683,13 +986,16 @@ class DeviceFunction:
             return None
         return bool(resolved)
 
-    def constexpr_taken_graph_id(self, if_node: torch.fx.Node) -> int | None:
+    def constexpr_taken_graph_id(
+        self, if_node: torch.fx.Node, *, tunables: bool = False
+    ) -> int | None:
         """The graph id of the side an ``_if`` node takes when its test is a
         constant for this config (``evaluate_constexpr_condition``), or
         ``None`` when the test is decided at runtime."""
         test, if_graph_id, else_graph_id, *_ = if_node.args
         taken = self.evaluate_constexpr_condition(
-            test.meta["val"] if isinstance(test, torch.fx.Node) else test
+            test.meta["val"] if isinstance(test, torch.fx.Node) else test,
+            tunables=tunables,
         )
         if taken is None:
             return None
@@ -736,9 +1042,22 @@ class DeviceFunction:
     def variable_aliases(self, name: str) -> tuple[str, ...]:
         return tuple(self._variable_renames.get(name, [name]))
 
+    def variable_renames(self) -> dict[str, str]:
+        """Each merged variable name -> the name the final rename emits it as
+        (the first of its group)."""
+        return {name: aliases[0] for name, aliases in self._variable_renames.items()}
+
     @property
     def cute_state(self) -> CuteDeviceFunctionState:
-        return self._cute_state
+        return cast("CuteDeviceFunctionState", self.backend_state)
+
+    def register_lane(
+        self, block_id: int, *, flat_multi: bool = False
+    ) -> LaneLoopContext:
+        """Open the lane-loop context of ``block_id`` for the strategy owning it."""
+        context = LaneLoopContext(block_id, flat_multi=flat_multi)
+        self.lane_contexts[block_id] = context
+        return context
 
     def set_pid(self, pid: ProgramIDs) -> None:
         if self.pid is not None:
@@ -749,19 +1068,195 @@ class DeviceFunction:
             )
         self.pid = pid
 
-    def sympy_expr(self, expr: sympy.Expr) -> str:
+    def check_grid_length(self, length: str, live_siblings: list[str]) -> None:
+        """An empty Cartesian product does not need its other coordinates."""
+        backend = CompileEnvironment.current().backend
+        ceiling = backend.uint64_expr(str(2**63 - 1))
+        checks = [f"({length}) > {ceiling}", *live_siblings]
+        self.check_grid_overflow(" and ".join(f"({check})" for check in checks))
+
+    def has_host_grid_value(self, name: str) -> bool:
+        return name in self._constexpr_host_defs
+
+    def check_host_grid_count(
+        self,
+        count: str,
+        message: str = "root grid count exceeds signed Int64",
+    ) -> None:
+        """Evaluate host-known products before native fixed-width arithmetic."""
+        self.check_host_grid_error(f"({count}) > {2**63 - 1}", message)
+
+    def check_host_grid_error(self, condition: str, message: str) -> None:
+        if condition not in self._grid_length_checks:
+            self._grid_length_checks.add(condition)
+            error = (
+                HostFunction.current()
+                .import_from_module(vars(builtins), "OverflowError")
+                .host_str()
+            )
+            self.codegen.host_statements.append(
+                statement_from_string(
+                    f"if {condition}:\n    raise {error}({message!r})"
+                )
+            )
+
+    def check_grid_overflow(self, condition: str) -> None:
+        self.check_grid_error(condition, "root grid count exceeds signed Int64")
+
+    def check_grid_error(self, condition: str, message: str) -> None:
+        backend = CompileEnvironment.current().backend
+        if condition not in self._grid_length_checks:
+            self._grid_length_checks.add(condition)
+            self.preamble.append(
+                statement_from_string(
+                    f"if {condition}:\n    {backend.device_error_stmt(message)}"
+                )
+            )
+
+    def host_grid_arg(self, prefix: str, host_expr: str) -> str:
+        """Pass a Python range operand without repeating its arithmetic on the device."""
+        code = HostFunction.current().fn.__code__
+        host_names = {
+            *code.co_names,
+            *code.co_varnames,
+            *code.co_freevars,
+            *code.co_cellvars,
+        }
+        name = self.new_var(prefix)
+        while name in host_names:
+            name = self.new_var(prefix)
+        self.host_constexpr_def(name, host_expr)
+        self.arguments.append(SymbolArgument(name, name))
+        return name
+
+    def root_grid_operand(self, expr: sympy.Expr, prefix: str) -> str:
+        host_fn = HostFunction.current()
+        host = host_fn.sympy_expr(expr, self.config)
+        if isinstance(expr, sympy.Symbol) or not expr.free_symbols:
+            return host
+        origin = host_fn.expr_to_origin.get(expr)
+        if origin is not None and origin.origin.is_host():
+            # The original host scalar already carries the complete expression.
+            # Keep its config specialization and ABI, including for derived grids.
+            if expr not in self._host_grid_operands:
+                self._host_grid_operands[expr] = self.sympy_expr(expr)
+            return host
+        if expr not in self._host_grid_operands:
+            self._host_grid_operands[expr] = self.host_grid_arg(prefix, host)
+        return self._host_grid_operands[expr]
+
+    def grid_factor_product(self, left: str, right: str) -> str:
+        backend = CompileEnvironment.current().backend
+        return (
+            f"({backend.cast_expr(left, backend.dtype_str(torch.int64))} * ({right}))"
+        )
+
+    def root_grid_product(self, left: sympy.Expr, right: sympy.Expr) -> sympy.Expr:
+        product = sympy.Mul(left, right)
+        # Render partial products before SymPy distributes a factor over a
+        # captured compound bound. A zero product never needs a wide prefix.
+        if (
+            product not in (left, right)
+            and CompileEnvironment.current().specialize_expr(product).free_symbols
+        ):
+            self._device_grid_products[product] = self.grid_factor_product(
+                self.sympy_expr(left), self.sympy_expr(right)
+            )
+        return product
+
+    def check_flat_grid_factors(self, factors: tuple[sympy.Expr | str, ...]) -> None:
+        if all(
+            not isinstance(axis, str) or self.has_host_grid_value(axis)
+            for axis in factors
+        ):
+            host = HostFunction.current()
+            sizes = [
+                axis if isinstance(axis, str) else host.sympy_expr(axis, self.config)
+                for axis in factors
+            ]
+            self.check_host_grid_count(
+                " * ".join(f"({size})" for size in sizes), FLAT_GRID_ELEMENT_LIMIT
+            )
+            return
+        backend = CompileEnvironment.current().backend
+        sizes = [
+            axis if isinstance(axis, str) else self.sympy_expr(axis) for axis in factors
+        ]
+        ceiling = backend.uint64_expr(str(2**63 - 1))
+        live = [f"(({size}) != 0)" for size in sizes]
+        prefix = sizes[0]
+        for size in sizes[1:]:
+            den = backend.uint64_expr(f"(({size}) + (({size}) == 0))")
+            self.check_grid_error(
+                " and ".join(
+                    [f"({backend.uint64_expr(prefix)} > {ceiling} // {den})", *live]
+                ),
+                FLAT_GRID_ELEMENT_LIMIT,
+            )
+            prefix = self.grid_factor_product(prefix, size)
+
+    def _resolve_for_config(
+        self, expr: sympy.Expr
+    ) -> tuple[sympy.Expr, sympy.Expr | int | float | bool]:
+        """``expr`` simplified and specialized, and what this config makes of
+        it: a number when the config's tunables settle it, else the
+        expression with the config's constants in place."""
         env = CompileEnvironment.current()
         with contextlib.suppress(Exception):
             expr = env.shape_env.simplify(expr)
         expr = env.specialize_expr(expr)
-        if not expr.free_symbols:
-            return env.backend.sympy_printer_expr(expr)
+        resolved = HostFunction.current().resolve_tunable_expr(expr, self.config)
+        if isinstance(resolved, (int, float, bool)):
+            return expr, resolved
+        return expr, env.config_constants(resolved, self.config)
+
+    def _symbol_source(
+        self, sym: sympy.Symbol
+    ) -> int | float | bool | str | sympy.Symbol | None:
+        """What stands for ``sym`` in generated code: the number that the
+        config selects for it, the name of its device variable, the symbol
+        itself when the host function has an origin for it (to be lifted),
+        or None when nothing names it."""
+        host = HostFunction.current()
+        expr_to_origin = host.expr_to_origin
+        selected = (
+            host.resolve_tunable_expr(sym, self.config)
+            if sym not in expr_to_origin
+            else sym
+        )
+        if isinstance(selected, (int, float, bool)):
+            return selected
+        if sym in self.expr_to_var_info:
+            return self.expr_to_var_info[sym].name
+        if sym in expr_to_origin:
+            return sym
+        return None
+
+    def sympy_expr(self, expr: sympy.Expr) -> str:
+        if expr in self._device_grid_products:
+            return self._device_grid_products[expr]
+        if expr in self._host_grid_operands:
+            return self._host_grid_operands[expr]
+        env = CompileEnvironment.current()
+        expr, constants = self._resolve_for_config(expr)
+        if isinstance(constants, (int, float, bool)):
+            return env.backend.scalar_literal_expr(constants)
+        if not constants.free_symbols:
+            return env.backend.sympy_printer_expr(constants)
+        host = HostFunction.current()
+        # A name for the whole expression passes its value in where the
+        # config's values leave a symbol nothing names alone
+        # (``HostFunction.sympy_expr``).
+        if expr is not constants and expr in self.expr_to_var_info:
+            return self.expr_to_var_info[expr].name
+        if expr is not constants and host.reads_by_host_name(expr):
+            return self._lift_sympy_arg(expr)
+        expr = constants
         if expr in self.expr_to_var_info:
             return self.expr_to_var_info[expr].name
-        expr_to_origin = HostFunction.current().expr_to_origin
-        if expr in expr_to_origin:
+        if host.reads_by_host_name(expr):
             return self._lift_sympy_arg(expr)
-        if env.codegen_name in ("triton", "cute"):
+        if env.backend.lowers_integer_powers:
             from .integer_power import prepare_integer_powers
 
             # Expressions already evaluated on the host or in a device local
@@ -771,28 +1266,73 @@ class DeviceFunction:
         replacements = {}
         for sym in sorted(expr.free_symbols, key=lambda x: x.name):
             assert isinstance(sym, sympy.Symbol)
-            if sym in self.expr_to_var_info:
-                replacements[sym] = sympy.Symbol(
-                    self.expr_to_var_info[sym].name, integer=True
+            source = self._symbol_source(sym)
+            if isinstance(source, (int, float, bool)):
+                # A selected constant cannot depend on an inner-loop alias:
+                # lift_symnode may hoist this expression outside that loop.
+                replacements[sym] = named_symbol(
+                    sym, f"({env.backend.scalar_literal_expr(source)})"
                 )
+            elif isinstance(source, str):
+                replacements[sym] = named_symbol(sym, source)
+            elif source is not None:
+                replacements[sym] = named_symbol(sym, self._lift_sympy_arg(sym))
             else:
-                assert sym in expr_to_origin, f"no origin found for {sym.name}"
-                replacements[sym] = sympy.Symbol(
-                    self._lift_sympy_arg(sym), integer=True
-                )
+                host.refuse_unnamed_root_loop_number(constants, sym, self.config)
+                raise AssertionError(f"no origin found for {sym.name}")
         # pyrefly: ignore [bad-argument-type]
         return env.backend.sympy_printer_expr(expr.xreplace(replacements))
+
+    def unnamed_symbols(self, expr: sympy.Expr) -> list[sympy.Symbol]:
+        """The symbols of ``expr`` that ``sympy_expr`` would find no origin
+        for, by its own two questions (``_resolve_for_config``,
+        ``_symbol_source``).  Unlike ``sympy_expr`` this lifts no argument
+        and names no variable."""
+        if expr in self._device_grid_products or expr in self._host_grid_operands:
+            # ``sympy_expr`` prints these by the name it recorded for them.
+            return []
+        expr, constants = self._resolve_for_config(expr)
+        if isinstance(constants, (int, float, bool)):
+            return []
+        expr_to_origin = HostFunction.current().expr_to_origin
+        if any(
+            whole in self.expr_to_var_info or whole in expr_to_origin
+            for whole in (expr, constants)
+        ):
+            return []
+        unnamed: list[sympy.Symbol] = []
+        for sym in sorted(constants.free_symbols, key=lambda x: x.name):
+            assert isinstance(sym, sympy.Symbol)
+            if self._symbol_source(sym) is None:
+                unnamed.append(sym)
+        return unnamed
 
     def _lift_sympy_arg(self, expr: sympy.Expr) -> str:
         env = CompileEnvironment.current()
         origin = HostFunction.current().expr_to_origin[expr]
         if isinstance(origin.origin, TensorSizeOrigin):
+            # A size the config fixes (``out.size(1)`` of ``torch.empty([m,
+            # helion.next_power_of_2(foo)])``) is its value under the config:
+            # a shape needs a constant, which the size argument is not.
+            expression = env.config_value_expression(expr)
+            if expression is not None:
+                value = (
+                    expression
+                    if isinstance(expression, int)
+                    else expression.evaluate(self.config)
+                )
+                return env.backend.sympy_printer_expr(sympy.Integer(value))
             assert origin.fake_value is not None
             arg = self.tensor_size(
                 origin.fake_value,
                 origin.origin.key,
             )
             return arg.name
+        if (
+            isinstance(origin.origin, TensorStrideOrigin)
+            and origin.fake_value is not None
+        ):
+            return self.tensor_stride(origin.fake_value, origin.origin.key).name
         if isinstance(origin.origin, BlockSizeOrigin):
             result = self.block_size_var(env.canonical_block_id(origin.origin.block_id))
             assert result is not None
@@ -847,19 +1387,17 @@ class DeviceFunction:
             block_size = "1"
         if self.codegen.mask_var(block_id) is None:
             return block_size
-        end = (
-            self.codegen.active_device_loops[block_id][-1]
-            .block_id_to_info[block_id]
-            .end_var_name
-        )
-        if end is None:
+        info = self.codegen.active_device_loops[block_id][-1].block_id_to_info[block_id]
+        if info.end_var_name is None:
             raise exc.BackendUnsupported(
                 env.backend.name,
                 f"a mean over tile dim {block_id} in a masked loop without an end "
                 "variable: the tile's extent is unknown there",
             )
+        if unsigned := self.codegen.unsigned_tile_edge(block_id, extent=True):
+            return unsigned
         begin = self.codegen.tile_begin_var(block_id)
-        clamped = env.backend.minimum_expr(f"{begin} + {block_size}", end)
+        clamped = self.codegen.tile_end_expr(block_id)
         return f"(({clamped}) - {begin})"
 
     def user_sympy_expr(self, expr: sympy.Expr) -> str:
@@ -878,6 +1416,24 @@ class DeviceFunction:
             # pyrefly: ignore [bad-assignment]
             expr = expr.xreplace(replacements)
         return self.sympy_expr(expr)
+
+    def float_rounding_expr(self, value: object) -> str | None:
+        """Device text for ``value`` as a float where it is one rounding of
+        float scalars to an integer (``host_function.float_rounding``) and
+        the backend rounds a float as a float
+        (``Backend.rounds_floats_as_floats``); otherwise None.  For a consumer
+        that is a float: it then needs no integer in between.  The float of
+        a rounding that the host computed is the host's number."""
+        rounded = float_rounding(value)
+        backend = CompileEnvironment.current().backend
+        if rounded is None or not backend.rounds_floats_as_floats:
+            return None
+        rounding, operand = rounded
+        if rounding is None:
+            # The float of a rounding that a host statement computed: the
+            # host's number, which the consumer converts.
+            return self.sympy_expr(operand)
+        return backend.float_rounding_expr(rounding, self.user_sympy_expr(operand))
 
     def literal_expr(self, expr: object) -> str:
         if isinstance(expr, (torch.SymInt, torch.SymFloat, torch.SymBool)):
@@ -899,14 +1455,45 @@ class DeviceFunction:
             self.dce_vars.append(name)
         return name
 
-    def _thread_asm(self, prefix: str, asm: str) -> ast.stmt:
+    def _thread_asm(self, prefix: str, asm: str, kind: str) -> ast.stmt:
         var = self.new_var(prefix, dce=False)
-        return statement_from_string(
-            f"{var} = tl.inline_asm_elementwise("
-            f"asm='{asm} mov.u32 $0, $1;', "
-            "constraints='=r,r', args=[tl.arange(0, 32)], "
-            "dtype=tl.uint32, is_pure=False, pack=1)"
+        statement = (
+            f"{var} = tl.inline_asm_elementwise(asm='{asm} mov.u32 $0, $1;', "
+            "constraints='=r,r', args=[VEHICLE], dtype=tl.uint32, is_pure=False, "
+            "pack=1)"
         )
+        scalar = statement.replace("VEHICLE", "tl.full([], 0, tl.int32)")
+        self.sync_roles[var] = SyncRole(kind, scalar=statement_from_string(scalar))
+        return statement_from_string(statement.replace("VEHICLE", "tl.arange(0, 32)"))
+
+    def sync_names(self, *kinds: str) -> set[str]:
+        return {name for name, role in self.sync_roles.items() if role.kind in kinds}
+
+    def prefetch_code_statement(self) -> ast.stmt:
+        """An hl.prefetch_code() site's call: each CTA passes its rank in a count
+        of the CTAs that selects and numbers the readers, who split the text
+        (``prefetch_code``).  A persistent grid counts from its last worker,
+        the one that idles longest at entry when the first root has fewer
+        tasks than workers (the static plan fills it from the first worker);
+        a site between roots uses the same count.  Any other launch counts
+        from its first CTA (the later CTAs of a grid of waves, or of packet
+        dispatch's program per task, launch after it)."""
+        rank = "tl.program_id(0)"
+        if (
+            str(self.config.pid_type).startswith("persistent")
+            and self.cross_loop_dispatch != "dynamic"
+        ):
+            rank = f"tl.num_programs(0) - 1 - {rank}"
+        return statement_from_string(f"helion_prefetch_code.prefetch_code({rank})")
+
+    def graph_infos(self) -> list[GraphInfo]:
+        """This config's codegen graph copies, then the traced originals (a copy's
+        ``placeholder_to_outer_arg`` returns nodes of the originals)."""
+        return [*self.codegen.codegen_graphs, *HostFunction.current().device_ir.graphs]
+
+    def graph_info(self, graph: torch.fx.Graph) -> GraphInfo:
+        """The ``graph_infos`` entry of ``graph``."""
+        return next(info for info in self.graph_infos() if info.graph is graph)
 
     def async_store_drain(self) -> list[ast.stmt]:
         """Complete this thread's TMA global writes before a cross-thread sync."""
@@ -915,18 +1502,20 @@ class DeviceFunction:
         self._async_store_drained = True
         self._check_async_store_drain()
         # wait_group.read (emitted per TMA store) only frees the smem source.
-        return [
-            self._thread_asm(
-                "async_store_drain",
-                "cp.async.bulk.wait_group 0; fence.proxy.async.global;",
-            )
-        ]
+        drain = self._thread_asm(
+            "async_store_drain",
+            "cp.async.bulk.wait_group 0; fence.proxy.async.global;",
+            "release",
+        )
+        return [drain]
 
     def async_load_fence(self) -> list[ast.stmt]:
         """Order a completed acquire before later TMA global reads or writes."""
         if not self.uses_async_proxy_global:
             return []
-        return [self._thread_asm("async_load_fence", "fence.proxy.async.global;")]
+        return [
+            self._thread_asm("async_load_fence", "fence.proxy.async.global;", "wait")
+        ]
 
     def cta_barrier(self, barrier: str = "tl.debug_barrier()") -> list[ast.stmt]:
         """A barrier that also orders TMA global accesses across threads."""
@@ -935,6 +1524,58 @@ class DeviceFunction:
             statement_from_string(barrier),
             *self.async_load_fence(),
         ]
+
+    def cta_read_barrier(self) -> list[ast.stmt]:
+        """A barrier after which a thread may overwrite what the others
+        loaded or stored with plain accesses: bar.sync completes those, and
+        the proxy fence orders them before a later TMA write.  A TMA store
+        among them needs ``async_store_drain`` first."""
+        return [statement_from_string("tl.debug_barrier()"), *self.async_load_fence()]
+
+    def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
+        """Drop ``fence.proxy.async.global`` from each drain or wait whose
+        covers (``SyncRole.covers``) miss every allocation the async proxy
+        orders: those this kernel both writes (``_launch_writes``) and reaches
+        through a TMA descriptor.  Every other access is generic, or never
+        conflicts with a write, so such a sync orders no cross-proxy pair.
+        Unknown keeps every fence: a write that may reach any allocation, or a
+        TMA-accessed tensor behind an ambiguous SSA join.  (Tensor arguments
+        that overlap at run time are one allocation, ``_allocation``.)
+        Descriptors exist only once every root is emitted, hence this late
+        pass."""
+        if not self.uses_async_proxy_global:
+            return
+        from .cross_loop_codegen import _allocation
+        from .cross_loop_codegen import _launch_writes
+
+        written_ids = _launch_writes()
+        if written_ids is None:
+            return  # a write may name any allocation
+        state = HostFunction.current().compiler_state
+        described = self.described_tensors()
+        if any(state.ssa_source(t) is None for t in described):
+            return  # an ambiguous SSA join: unknown allocation
+        described_ids = {_allocation(t) for t in described}
+        proxied = described_ids & written_ids
+        scoped: set[str] = set()
+        kept: set[str] = set()
+        for name, role in self.sync_roles.items():
+            free = role.covers is not None and role.covers.isdisjoint(proxied)
+            (scoped if free else kept).update(self.variable_aliases(name))
+        scoped -= kept  # a final rename may merge names
+        fence = "fence.proxy.async.global; "
+        roots = [
+            definition,
+            *(s for _, _, body, _ in self.triton_outlined_helpers for s in body),
+            *(r.scalar for r in self.sync_roles.values() if r.scalar is not None),
+        ]
+        for node in (n for root in roots for n in ast.walk(root)):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in scoped for t in node.targets
+            ):
+                for const in ast.walk(node.value):
+                    if isinstance(const, ast.Constant) and isinstance(const.value, str):
+                        const.value = const.value.replace(fence, "")
 
     def note_tma_store(self, *, warp_specialized: bool) -> None:
         """Record a TMA global store or reduction for async_store_drain."""
@@ -951,28 +1592,176 @@ class DeviceFunction:
             )
 
     def tensor_arg(
-        self, fake_value: torch.Tensor, prefer_name: str | None = None
+        self,
+        fake_value: torch.Tensor,
+        prefer_name: str | None = None,
+        host_str: str | None = None,
     ) -> TensorArg:
+        """The device argument of ``fake_value``, passed from the host expression that supplies it, or, ``host_str``,
+        from a host variable the caller defines in the host statements before the launch."""
         if fake_value not in self._tensor_args:
-            origin = HostFunction.current().tensor_to_origin[fake_value]
+            origin = HostFunction.current().tensor_argument_origin(fake_value)
             arg = TensorArg(
                 self.new_var(prefer_name or origin.suggest_var_name()),
                 fake_value,
-                origin.host_str(),
+                origin.host_str() if host_str is None else host_str,
             )
             self.arguments.append(arg)
             self._tensor_args[fake_value] = arg
-        return self._tensor_args[fake_value]
+        arg = self._tensor_args[fake_value]
+        assert host_str is None or arg.host_str() == host_str, (
+            "a device argument already passed from another host expression"
+        )
+        return arg
+
+    def module_helper_name(self, name: str, alternate: str) -> str:
+        """An imported helper must survive both the generated host and device
+        definitions. Every device function of this host shares one module."""
+        host = self.codegen.host_function
+        code = host.definition.fn.__code__
+        taken = {
+            host.name,
+            f"_helion_{host.name}",
+            self.name,
+            *code.co_varnames,
+            *code.co_names,
+            *code.co_cellvars,
+            *code.co_freevars,
+            *(item.alias for item in host.global_imports.values()),
+        }
+        if name not in taken:
+            return name
+        while alternate in taken:
+            alternate += "_"
+        return alternate
+
+    def reserve_module_helper_name(
+        self,
+        preferred: str,
+        alternate: str,
+        key: object,
+        *,
+        source_names: frozenset[str] = frozenset(),
+        libdevice: str | None = None,
+    ) -> str:
+        """Reserve a generated module helper against host and inline device
+        names.  ``libdevice`` names the libdevice function the helper calls
+        (``compiler_libdevice_function``); the first request of a reservation
+        (``key``, ``preferred``) records it."""
+        # A temporary callback DeviceFunction emits into the kernel's module.
+        owner = self.codegen.device_function
+        reservation = (key, preferred)
+        if name := owner.namespace._obj_to_name.get(reservation):
+            return owner._module_helper_markers.get(name, name)
+        # FX can replace characters in a traced user's function name. Ask a
+        # fresh namespace for the emitted spelling before checking collisions;
+        # trying it on the real namespace would claim a later inline entry.
+        candidate = _Namespace().create_name(
+            owner.module_helper_name(preferred, alternate), None
+        )
+        while (
+            candidate in source_names
+            or candidate in owner.namespace._used_names
+            or candidate in vars(builtins)
+            or owner.module_helper_name(candidate, f"{candidate}_") != candidate
+        ):
+            candidate += "_"
+        name = owner.namespace.create_name(candidate, reservation)
+        if libdevice is not None:
+            owner._libdevice_helpers[name] = libdevice
+        if owner._has_raw_inline:
+            marker = _ModuleHelperName(name)
+            owner._module_helper_markers[name] = marker
+            return marker
+        return name
+
+    def mark_generated_module_statement(self, statement: ast.stmt) -> ast.stmt:
+        """Keep generated callee, definition and import alias names through AST
+        cloning."""
+        markers = self.codegen.device_function._module_helper_markers
+        if markers:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.FunctionDef) and node.name in markers:
+                    node.name = markers[node.name]
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    if node.func.id in markers:
+                        node.func.id = markers[node.func.id]
+                elif isinstance(node, ast.alias) and node.asname in markers:
+                    node.asname = markers[node.asname]
+        return statement
+
+    def finish_module_helper_names(self, module: ast.Module) -> None:
+        """Resolve only marked AST fields against the *actual* formatted raw snippets."""
+        if not self._module_helper_markers:
+            return
+        used = (
+            self.namespace._used_names
+            | self._raw_inline_names
+            | (self._inline_module_names or frozenset())
+        )
+        final: dict[str, str] = {}
+        for name in self._module_helper_markers:
+            selected = name
+            if name in self._raw_inline_names:
+                selected += "_"
+                while (
+                    selected in used
+                    or self.module_helper_name(selected, selected + "_") != selected
+                ):
+                    selected += "_"
+                used.add(selected)
+            final[name] = selected
+        for node in ast.walk(module):
+            # A user's raw identifier, even with identical spelling, is a
+            # plain str. The Python compiler requires plain str fields too.
+            if isinstance(node, ast.FunctionDef) and isinstance(
+                node.name, _ModuleHelperName
+            ):
+                node.name = final[node.name]
+            elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
+                node.id = final[node.id]
+            elif isinstance(node, ast.alias) and isinstance(
+                node.asname, _ModuleHelperName
+            ):
+                node.asname = final[node.asname]
+
+    def described_tensors(self) -> list[torch.Tensor]:
+        """The tensors a tensor descriptor reaches: host descriptor arguments'
+        and those the preamble makes (``tl.make_tensor_descriptor``, no kernel
+        argument)."""
+        return [key[0] for key in self._tensor_descriptor_args]
 
     def tensor_descriptor_arg(
-        self, fake_value: torch.Tensor, block_size: list[int | torch.SymInt]
+        self,
+        fake_value: torch.Tensor,
+        block_size: list[int | torch.SymInt],
+        *,
+        ring_swizzle: bool | None = None,
+        force_host: bool = False,
+        gather_rows: int = 0,
     ) -> TensorDescriptorArg:
+        """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
+        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales;
+        ``gather_rows``: a TMA gather's, its one-row box laid out for that many
+        rows (``indexing_strategy._row_gather``)."""
         host_function = HostFunction.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
-        key = (fake_value, block_size_expr)
+        # A gluon plain descriptor is the ring's swizzled one: one per box (an
+        # unswizzled scale slot keeps its own).
+        gluon = CompileEnvironment.current().backend_name == "gluon"
+        swizzle = True if gluon and ring_swizzle is None else ring_swizzle
+        use_host = (
+            force_host
+            or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
+        )
+        key = (fake_value, block_size_expr, swizzle, use_host, gather_rows)
         if key not in self._tensor_descriptor_args:
-            origin = host_function.tensor_to_origin[fake_value]
-            desc_name = self.new_var(origin.suggest_var_name() + "_desc")
+            origin = host_function.tensor_argument_origin(fake_value)
+            desc_name = self.new_var(
+                origin.suggest_var_name()
+                + ("_desc" if ring_swizzle is None else "_ring_desc")
+                + ("_gather" if gather_rows else "")
+            )
             env = CompileEnvironment.current()
 
             # Find which dimension has stride==1
@@ -999,7 +1788,7 @@ class DeviceFunction:
                 permutation if permutation is not None else [*range(fake_value.ndim)]
             )
             assert descriptor_dims[-1] == stride_one_dim
-            if self.config.host_tensor_descriptors:
+            if use_host:
                 tensor_host = origin.host_str()
                 tensor_base = env.backend.tensor_descriptor_host_base(
                     fake_value, tensor_host
@@ -1015,12 +1804,28 @@ class DeviceFunction:
                 # literal avoids specializing a dynamic stride solely to build
                 # a launch-time descriptor.
                 strides[-1] = "1"
-                host_block_size = ", ".join(map(host_function.literal_expr, block_size))
+                host_block_size = ", ".join(
+                    host_function.literal_expr(size, self.config) for size in block_size
+                )
+                if ring_swizzle is None:
+                    name = "_helion_tensor_descriptor"
+                    alias = self.module_helper_name(name, "_triton_tensor_descriptor")
+                    if alias != name:
+                        imported = env.backend.library_imports[name].rsplit(" as ", 1)[
+                            0
+                        ]
+                        self.codegen.ensure_module_statements(f"{imported} as {alias}")
+                    descriptor = f"{alias}("
+                else:
+                    descriptor = "_helion_ring.ring_descriptor("
+                ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
+                if gather_rows:
+                    ring_layout += f", gather_rows={gather_rows}"
                 arg = TensorDescriptorArg(
                     desc_name,
                     fake_value,
-                    f"_helion_tensor_descriptor({tensor_base}, [{', '.join(sizes)}], "
-                    f"[{', '.join(strides)}], [{host_block_size}])",
+                    f"{descriptor}{tensor_base}, [{', '.join(sizes)}], "
+                    f"[{', '.join(strides)}], [{host_block_size}]{ring_layout})",
                     permutation,
                 )
                 self.arguments.append(arg)
@@ -1061,12 +1866,21 @@ class DeviceFunction:
 
     def expr_arg(self, sym: sympy.Expr, origin: Origin) -> NumericArgument:
         if sym not in self._expr_args:
-            tunable_symbols = CompileEnvironment.current().tunable_symbols
-            # A tunable-only expression is constant for each compiled config.
+            env = CompileEnvironment.current()
+            # An expression over tunables, and over the values a host helper
+            # computes from them (config_value_expressions), is constant for
+            # each compiled config.
             arg_type = (
                 ConstExprArg
                 if sym in self._constexpr_exprs
-                or (sym.free_symbols and sym.free_symbols.issubset(tunable_symbols))
+                or (
+                    sym.free_symbols
+                    and all(
+                        symbol in env.tunable_symbols
+                        or symbol in env.config_value_expressions
+                        for symbol in sym.free_symbols
+                    )
+                )
                 else SymbolArgument
             )
             arg = arg_type(
@@ -1130,7 +1944,8 @@ class DeviceFunction:
         self._constexpr_host_defs.add(name)
 
     def host_constexpr_def(self, name: str, host_expr: str) -> str:
-        """Define a host-only constant once (launch-grid inputs, not kernel args).
+        """Define a host-only value once: a launch-grid input, or an object a
+        kernel argument reads (it stays bound until the launch is submitted).
 
         Returns ``name``; the definition is appended to the host statements
         the first time it is requested for this function.
@@ -1141,6 +1956,62 @@ class DeviceFunction:
                 statement_from_string(f"{name} = {host_expr}")
             )
         return name
+
+    def host_scalar_check(
+        self,
+        scalar: sympy.Expr,
+        failure: str,
+        message: str,
+        reached: tuple[sympy.Expr, ...] = (),
+    ) -> None:
+        """Raise a RuntimeError of ``message`` from the host function, before
+        the launch, when ``failure`` holds: a Python condition on ``{scalar}``,
+        the host scalar ``scalar`` as the host function names it.  It is a
+        check that eager makes when an op is called and device code cannot.
+        Eager reaches the op when the loops around it have an iteration: the
+        check is made when every size of ``reached`` is positive, and not at
+        all when one of them is known not to be.  Each check is made once."""
+        from .device_ir import _host_text
+
+        host = HostFunction.current()
+        # The scalar as the trace has it, before the shape environment
+        # replaced a symbol of it by its value at the first call, so that the
+        # check reads each call's value: by the host variable that holds it,
+        # else by its symbols' host names; a tunable without a host name
+        # takes the config's value.
+        origin = host.expr_to_origin.get(scalar)
+        if origin is not None and origin.origin.is_host():
+            text = origin.origin.host_str()
+        else:
+            text = _host_text(scalar) or host.sympy_expr(scalar, self.config)
+        condition = failure.format(scalar=text)
+        sizes = []
+        for size in reached:
+            if not size.is_number:
+                size_text = _host_text(size) or host.sympy_expr(size, self.config)
+                sizes.append(f"{size_text} > 0")
+            elif int(size) <= 0:
+                return
+        if sizes:
+            condition = " and ".join([*sizes, f"({condition})"])
+        # The builtin is named through the generated module's import of
+        # ``builtins`` (``import_from_module``, under an alias that no variable
+        # of the kernel has), as the root grid's checks name ``ValueError`` and
+        # ``OverflowError``: no name is reserved, so an argument or a local of
+        # the kernel may be called ``RuntimeError``, ``_RuntimeError`` or
+        # ``_global_source0``.  The import needs nothing of Helion, so
+        # Helion-free output raises too.
+        error = host.import_from_module(vars(builtins), "RuntimeError").host_str()
+        check = statement_from_string(
+            f"if {condition}:\n    raise {error}({message!r})"
+        )
+        statements = self.codegen.host_statements
+        if all(
+            ast.unparse(made) != ast.unparse(check)
+            for made in statements
+            if isinstance(made, ast.If)
+        ):
+            statements.append(check)
 
     def _format_constexpr_value(self, value: object) -> str:
         if isinstance(value, str):
@@ -1154,9 +2025,9 @@ class DeviceFunction:
 
         # Handle sympy expressions
         if isinstance(value, sympy.Expr):
-            return HostFunction.current().sympy_expr(value)
+            return HostFunction.current().sympy_expr(value, self.config)
 
-        return HostFunction.current().literal_expr(value)
+        return HostFunction.current().literal_expr(value, self.config)
 
     def _tensor_property(
         self,
@@ -1188,24 +2059,9 @@ class DeviceFunction:
         return self._tensor_property(TensorSizeArg, fake_value, dim, "size")
 
     def tensor_stride(self, fake_value: torch.Tensor, dim: int) -> Argument:
-        v = fake_value.stride(dim)
-        env = CompileEnvironment.current()
-        # Only literalize a dynamic-kernel stride with positive provenance that
-        # the generated wrapper fixes this layout.  A missing input source is
-        # not such a proof: views and aliases of inputs commonly have none.
-        if isinstance(v, int) and env.tensor_layout_is_symbolically_exact(fake_value):
-            return StaticShape(v)
-        source = env.tensor_input_source(fake_value)
-        # Check if this input stride was explicitly specialized.
-        if (
-            source is not None
-            and TensorPropertySource(source, TensorProperty.STRIDE, dim)
-            in env.specialized_strides
-        ):
-            return StaticShape(int(v))
-        if isinstance(v, int):
-            if env.settings.static_shapes:
-                return StaticShape(v)
+        known = CompileEnvironment.current().known_stride(fake_value, dim)
+        if known is not None:
+            return StaticShape(known)
         return self._tensor_property(TensorStrideArg, fake_value, dim, "stride")
 
     def sorted_args(self) -> list[Argument]:
@@ -1306,24 +2162,6 @@ class DeviceFunction:
         )
         if function_decorator:
             decorators.append(expr_from_string(function_decorator))
-        cluster_sync: list[ast.stmt] = []
-        if getattr(self.cute_state, "simt_cluster_reduce_sites", 0) > 0:
-            # One fence + cluster barrier covering every cluster-reduce
-            # site's mbarrier init (emitted into the preamble above).
-            cluster_sync = [
-                statement_from_string("cute.arch.mbarrier_init_fence()"),
-                statement_from_string("cute.arch.cluster_arrive_relaxed()"),
-                statement_from_string("cute.arch.cluster_wait()"),
-            ]
-        dependent_launch: list[ast.stmt] = []
-        if self._cute_pdl_applies():
-            # Programmatic dependent launch (``cute_pdl``): the launch and
-            # this prologue overlap the previous kernel in the stream; wait
-            # for it before the first global memory access.
-            with SyntheticLocation():
-                dependent_launch = [
-                    statement_from_string("cute.arch.griddepcontrol_wait()")
-                ]
         env = CompileEnvironment.current()
         if (
             self.triton_persistent_state_specs
@@ -1331,714 +2169,78 @@ class DeviceFunction:
             and "wait" not in env.pdl_entry
         ):
             raise exc.PdlStateWithoutWait
-        pdl = {
-            "wait": "tl.extra.cuda.gdc_wait()",
-            "launch_dependents": "tl.extra.cuda.gdc_launch_dependents()",
-        }
+        unplaced = [
+            root
+            for root in env.prefetch_code_sites
+            if root is not None and root not in self.prefetch_code_placed
+        ]
+        for root in unplaced:
+            log.info(
+                "hl.prefetch_code() before root %d runs at entry: %s",
+                root,
+                # A static or claimed schedule gives each resident root a block.
+                "its tasks continue an earlier root's, in that root's block"
+                if self.cross_loop_dispatch in ("static", "claimed")
+                else "the launch runs no root's tasks as a block of its own (a "
+                "static or claimed persistent schedule does)",
+            )
+        entry_ops = [
+            statement_from_string(backend.pdl_instruction(op)) for op in env.pdl_entry
+        ]
+        # The pre-wait loops run between the entry ops before the wait and the
+        # wait (source order), ahead of the preamble.
+        pre_wait = self._pre_wait_statements()
+        self.pre_wait_block = pre_wait
+        at = env.pdl_pre_wait_at if pre_wait else len(entry_ops)
+        entry = [
+            *(
+                [self.prefetch_code_statement()]
+                if None in env.prefetch_code_sites or unplaced
+                else []
+            ),
+            *entry_ops[:at],
+        ]
+        entry_after = entry_ops[at:]
+        exit_ops = list(env.pdl_exit)
+        if self.pdl_trigger_placed:
+            exit_ops.remove("launch_dependents")
+        exit_ = [statement_from_string(backend.pdl_instruction(op)) for op in exit_ops]
+        # A backend that places the markers itself takes them in the body.
+        in_body = backend.places_pdl_markers
+        # Outside the body, the entry ops after the pre-wait loops go where
+        # this marker is.
+        marker = create(ast.Pass) if pre_wait and not in_body else None
         kernel_body: list[ast.stmt] = cast(
             "list[ast.stmt]",
             [
-                *dependent_launch,
-                *[statement_from_string(pdl[op]) for op in env.pdl_entry],
+                *(entry if in_body else []),
+                *pre_wait,
+                *(entry_after if in_body else []),
+                *([marker] if marker is not None else []),
                 *scalar_preamble,
                 *self.preamble,
-                *cluster_sync,
                 *self.body,
-                *[statement_from_string(pdl[op]) for op in env.pdl_exit],
+                *(exit_ if in_body else []),
             ],
         )
-        constexpr_values: dict[str, int] = {}
-        if backend.name == "cute":
-            from .cute.fuse_two_pass_loads import fuse_two_pass_loads
-            from .cute.uniform_comparison import lower_uniform_comparisons
-
-            float_scalar_names = {
-                argument.name
-                for expression, argument in self._expr_args.items()
-                if isinstance(expression, sympy.Symbol)
-                and (
-                    symbol_is_type(expression, SymT.FLOAT)
-                    or symbol_is_type(expression, SymT.UNBACKED_FLOAT)
-                )
-            } | {
-                argument.name
-                for argument in self.arguments
-                if isinstance(argument, NumericArgument)
-                and isinstance(
-                    HostFunction.current().params.arguments.get(argument.host_str()),
-                    (float, torch.SymFloat),
-                )
-            }
-            kernel_body = lower_uniform_comparisons(
-                kernel_body, self, float_scalar_names=float_scalar_names
-            )
-
-            # Collect static integer values for constexpr names so the
-            # fusion pass can resolve range(..., step=cutlass.Int32(NAME))
-            # trip counts. Three sources: literal constexpr inlined args,
-            # host-side literal assignments to constexpr-named variables,
-            # and the inlined module-level constexpr decls.
-            constexpr_values = {}
-            for arg in constexpr_to_inline:
-                try:
-                    value = int(arg.host_str())
-                except (TypeError, ValueError):
-                    continue
-                constexpr_values[arg.name] = value
-            for stmt in self.codegen.host_statements:
-                if (
-                    isinstance(stmt, ast.Assign)
-                    and len(stmt.targets) == 1
-                    and isinstance(stmt.targets[0], ast.Name)
-                    and isinstance(stmt.value, ast.Constant)
-                    and isinstance(stmt.value.value, int)
-                ):
-                    constexpr_values[stmt.targets[0].id] = stmt.value.value
-            # Pass the per-axis thread dims so the fuser can size
-            # SMEM-backed caches correctly and build a per-thread
-            # linear slot index when ``cache_size`` exceeds the
-            # register-fragment threshold (opt-in via
-            # ``HELION_FUSER_MODE=smem``).
-            exact_thread_block_dims = _exact_thread_block_dims(self.tile_strategy)
-            thread_block_dims_are_exact = exact_thread_block_dims is not None
-            thread_block_dims = exact_thread_block_dims or (1, 1, 1)
-            # Best-effort map for the fuser's cache-dtype resolution;
-            # ``dtype_str`` raises for dtypes the cute backend has no
-            # canonical spelling for (e.g. uint32 barrier flags, which
-            # SIMT loads treat as raw bytes) — such tensors simply don't
-            # participate in load fusion.
-            tensor_dtypes = {}
-            for arg in self.arguments:
-                if isinstance(arg, TensorArg):
-                    try:
-                        tensor_dtypes[arg.name] = backend.dtype_str(
-                            arg.fake_value.dtype
-                        )
-                    except ValueError:
-                        continue
-            proven_disjoint_tensor_pairs = self.proven_disjoint_tensor_pairs()
-            from .cute.collective_matmul import lower_collective_matmul
-
-            kernel_body = lower_collective_matmul(
-                kernel_body,
-                self,
-                boundary_names={arg.name for arg in sorted_arguments},
-                disjoint_pairs=proven_disjoint_tensor_pairs,
-                rename_groups={k: v[0] for k, v in self._variable_renames.items()},
-            )
-            if any(
-                plan.get("kind") == "gathered_mma_tma"
-                for plan in self.codegen.cute_wrapper_plans
-            ):
-                # A proved late region may introduce TMA objects supplied by
-                # the wrapper and an explicit producer/consumer launch shape.
-                args.extend(
-                    create_arg(name)
-                    for name in self.wrapper_only_params
-                    if name not in wrapper_only_params
-                )
-                exact_thread_block_dims = thread_block_dims = (288, 1, 1)
-                thread_block_dims_are_exact = True
-            owned_block_dims = (
-                self.cute_state.collective_register_chain_block_dims
-                or self.cute_state.owned_root_block_dims
-            )
-            if owned_block_dims is not None:
-                exact_thread_block_dims = thread_block_dims = owned_block_dims
-                thread_block_dims_are_exact = True
-            # Autotuner-selected reload mode per rolled or persistent
-            # reduction dim ("auto" / "register" / "gmem").
-            env = CompileEnvironment.current()
-            reload_cfg = cast(
-                "list[str]",
-                self.config.config.get("cute_reduction_reloads", []) or [],
-            )
-            reload_modes = {
-                block_id: env.config_spec.cute_reduction_reloads.config_get(
-                    reload_cfg, block_id, "auto"
-                )
-                for block_id in env.config_spec.cute_reduction_reloads.valid_block_ids()
-            }
-            if bounded_cache_request is not None:
-                kernel_body = bounded_cache_request.prepare(
-                    kernel_body,
-                    self,
-                    param_args,
-                    constexpr_values,
-                    tensor_dtypes,
-                    proven_disjoint_tensor_pairs,
-                )
-                if bounded_cache_request.plan is not None:
-                    exact_thread_block_dims = bounded_cache_request.plan.launch_block
-                    thread_block_dims = exact_thread_block_dims
-                    thread_block_dims_are_exact = True
-            if exact_thread_block_dims is not None:
-                # The strategies' launch shape is final here: size the
-                # cross-warp shared reductions for the threads that launch
-                # instead of the 1024-thread budget they were emitted against.
-                # Declined when the body claimed a wider axis (a free
-                # ``hl.arange`` thread axis the launcher adds to ``block=``);
-                # the launcher checks the recorded shape against its launch.
-                from .cute.finalize_reduce_groups import (
-                    finalize_shared_reduce_groups_for_launch,
-                )
-
-                kernel_body, sized_for = finalize_shared_reduce_groups_for_launch(
-                    kernel_body,
-                    thread_block_dims=exact_thread_block_dims,
-                    claimed_axis_sizes=self.codegen.launch_thread_axis_sizes(),
-                )
-                if sized_for is not None:
-                    self.cute_state.shared_reduce_launch_block = sized_for
-                kernel_body = fuse_two_pass_loads(
-                    kernel_body,
-                    constexpr_values,
-                    thread_block_dims=exact_thread_block_dims,
-                    tensor_dtypes=tensor_dtypes,
-                    reload_modes=reload_modes,
-                    proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                    proven_tensor_stride_values=self.proven_tensor_stride_values(),
-                    dynamic_trip_counts=self.cute_state.dynamic_reduction_trips,
-                )
-            # Some exact persistent fragments have addresses defined only
-            # inside a runtime branch (for example a loaded state-slot index),
-            # so the normal root-wrapper hoist cannot legally reference them.
-            # Their lowering markers survive the reduction split and load
-            # fuser; place one vector transaction beside the earliest surviving
-            # constexpr sweep and erase every unhandled marker here.
-            from .cute.persistent_branch_vec import (
-                vectorize_branch_local_persistent_fragments,
-            )
-
-            kernel_body = vectorize_branch_local_persistent_fragments(
-                kernel_body,
-                proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                proven_tensor_stride_values=self.proven_tensor_stride_values(),
-            )
-            # Hoist warp reductions out of constexpr V-loops to collapse
-            # 4 per-V-lane warp reductions into 1 V-fold + 1 warp reduce.
-            # For online softmax style kernels this drops per-row reductions
-            # from ~396 to ~99 (4x fewer SHFL trees).
-            from .cute.hoist_warp_reduce import hoist_warp_reduce_from_vloop
-
-            # The collapse stage needs the post-rename canonical map to see
-            # through loop-carried alias vars (``v_1`` renaming to ``mi``).
-            rename_groups = {k: v[0] for k, v in self._variable_renames.items()}
-            kernel_body = hoist_warp_reduce_from_vloop(
-                kernel_body,
-                running_sum_accumulators=self.cute_matmul_running_sums,
-                rename_groups=rename_groups,
-                unfoldable_vec_lanes=self.cute_state.unfoldable_vec_lanes,
-            )
-            if self.cute_state.simt_cluster_n > 1:
-                from .cute.duplicate_reduction_carries import (
-                    eliminate_duplicate_cluster_maxima,
-                )
-
-                kernel_body = eliminate_duplicate_cluster_maxima(
-                    kernel_body, constexpr_values, rename_groups
-                )
-            from .cute.affine_vector_io import vectorize_affine_tile_lanes
-
-            if bounded_cache_request is not None:
-                kernel_body, private_fragments = bounded_cache_request.cache(
-                    kernel_body, constexpr_values, rename_groups
-                )
-                kernel_body = vectorize_affine_tile_lanes(
-                    kernel_body,
-                    self,
-                    constexpr_values,
-                    private_fragments=private_fragments,
-                )
-            else:
-                kernel_body = vectorize_affine_tile_lanes(
-                    kernel_body, self, constexpr_values
-                )
-            # Merge adjacent constexpr V-loops that share an identical
-            # statement prefix.  Caches the last common per-V-lane value
-            # into a register fragment so V-loop 2's bitcast/cast chain
-            # disappears and the SASS scheduler can issue V-loop 2's
-            # arithmetic without waiting for V-loop 1's results.
-            from .cute.merge_sibling_v_loops import merge_sibling_v_loops
-
-            kernel_body = merge_sibling_v_loops(kernel_body)
-            from .cute.vector_reduction_packets import optimize_vector_reductions
-
-            kernel_body = optimize_vector_reductions(
-                kernel_body,
-                constexpr_values,
-                thread_block_dims=exact_thread_block_dims,
-                independent_accumulators=self.config.get(
-                    "cute_independent_reduction", False
-                )
-                is True,
-                replicated_single_use=self.config.get(
-                    "cute_replicated_reduction", False
-                )
-                is True,
-                unroll_packets=self.config.get("cute_vector_packet_unroll", False)
-                is True,
-            )
-            # A persistent row tile may repeat a row-invariant Q/K norm (and
-            # its warp reduction) once for every compile-time row lane.  Wide
-            # row tiles are useful only if that setup is shared.  Unswitch a
-            # proven-uniform terminal guard and move complete, pure invariant
-            # reduction slices before the row loop.  Runtime storage facts are
-            # required before a load may cross any loop write.
-            from .cute.hoist_lane_invariant_reductions import (
-                hoist_lane_invariant_reductions,
-            )
-
-            kernel_body = hoist_lane_invariant_reductions(
-                kernel_body,
-                tensor_names=set(tensor_dtypes),
-                tensor_dtypes=tensor_dtypes,
-                proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                rename_groups=rename_groups,
-                uniform_names={arg.arg for arg in args},
-                float_scalar_names=float_scalar_names,
-                thread_block_dims=exact_thread_block_dims,
-            )
-            if CompileEnvironment.current().settings.fast_math:
-                from .cute.factor_affine_reductions import hoist_factored_reductions
-
-                kernel_body = hoist_factored_reductions(
-                    kernel_body,
-                    fast_math=True,
-                )
-            # Fuse adjacent per-lane fp8 decodes in the SIMT matmul V-loop
-            # into one ``cvt.rn.f16x2.e4m3x2`` (decode 2 e4m3 bytes per
-            # instruction) — halves the decode instruction count on the
-            # skinny-M fp8 GEMV path.
-            from .cute.fuse_fp8_pair_decode import fuse_fp8_pair_decode
-
-            kernel_body = fuse_fp8_pair_decode(kernel_body)
-            # Under fast_math, hoist loop-invariant floating-point
-            # divisions out of inner tile loops, replacing each
-            # ``x / scalar`` with a hoisted ``inv = 1.0 / scalar`` +
-            # ``x * inv`` in the loop body.  B200 div is ~22 cycles vs ~2
-            # for multiply, so the softmax consume sweep (~12672 divides
-            # per row) sees a measured +20% bench gain on (4096, 12672)
-            # fp16.  The rewrite rounds differently and fires only in the
-            # loops a config creates, so it needs the setting.
-            from .cute.hoist_loop_invariant_recip import hoist_loop_invariant_recips
-
-            # Pass the post-renames map so the invariance analysis can
-            # treat ``v_1_0`` (which will be renamed to ``mi`` by
-            # ast_rename below) as an assignment to ``mi`` for the
-            # purpose of LICM.  Without this the FMA hoist would
-            # mistakenly classify ``mi`` as loop-invariant in the reduce
-            # loop and capture its stale initial value.
-            rename_groups = {k: v[0] for k, v in self._variable_renames.items()}
-            kernel_body = hoist_loop_invariant_recips(
-                kernel_body,
-                rename_groups=rename_groups,
-                fast_math=CompileEnvironment.current().settings.fast_math,
-            )
-            # Contract single-use fp32 ``t = a*b; w = t + c`` chains into
-            # ``cute.math.fma`` (the DSL's arith ops carry no contract
-            # flag, so NVVM won't fuse them itself).  Triton contracts by
-            # default, so this brings cute numerics closer to the triton
-            # backend.
-            from .cute.fuse_fma import fuse_fma
-
-            # Skipped for matmul kernels: tcgen05 scheduling passes pin
-            # exact statement sequences, and the MMA path gains nothing
-            # from contracting stray scalar epilogue math.
-            if not env.config_spec.matmul_facts:
-                kernel_body = fuse_fma(kernel_body, rename_groups=rename_groups)
-            # Issue all of a grid lane loop's vec loads before its first
-            # store (ptxas cannot prove the store doesn't alias the next
-            # iteration's load, so unsplit loops keep only ONE load in
-            # flight per thread; the triton backend and handwritten CuTe
-            # kernels both load the whole tile fragment first).
-            from .cute.split_lane_loads import split_lane_loads
-            from .cute.unroll_lane_loads import LaneUnrollNotApplied
-            from .cute.unroll_lane_loads import unroll_lane_loads
-
-            # ``cute_lane_unroll`` without vector-loop sinking: unroll the
-            # grid lane loops at trace time with every unrolled lane's
-            # loads (packets and scalars alike) issued before the first
-            # lane's compute.  The knob-off code is regenerated when no
-            # loop takes the unroll.
-            lane_unroll = cast("int", self.config.config.get("cute_lane_unroll", 1))
-            if lane_unroll > 1 and not self.config.config.get("cute_vloop_sink"):
-                kernel_body, unrolled = unroll_lane_loads(
-                    kernel_body,
-                    lane_unroll,
-                    lambda name: self.new_var(name, dce=False),
-                )
-                if not unrolled:
-                    raise LaneUnrollNotApplied
-            kernel_body = split_lane_loads(kernel_body)
-            # Preserve the global FMA decisions above. This optional pass
-            # moves only raw packet loads/cache writes across a proven
-            # single-trip reduction; arithmetic and PDL waits stay in place.
-            if exact_thread_block_dims is not None:
-                from .cute.prefetch_reduction_packets import prefetch_reduction_packets
-
-                kernel_body = prefetch_reduction_packets(
-                    kernel_body,
-                    constexpr_values=constexpr_values,
-                    thread_block_dims=exact_thread_block_dims,
-                    tensor_dtypes=tensor_dtypes,
-                    reload_modes=reload_modes,
-                    argument_names={arg.name for arg in self.arguments},
-                    proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                )
-            # P18: software-pipeline the per-iteration vec load by one
-            # stage.  Pre-issue iter 0's load above the loop and, inside
-            # the body, issue iter N+1's load BEFORE iter N's compute
-            # runs.  The B200 SASS scheduler can then keep multiple
-            # ld.global instructions in flight, hiding HBM round-trip
-            # latency on softmax/online-reduction inner loops where the
-            # ``load -> compute(mi, di) -> next iter`` sequential
-            # dependency chain dominates the per-iter stall budget.
-            from .cute.pipeline_inner_loads import pipeline_inner_loads
-
-            # Pass the post-rename canonical map so the loop-carried-write
-            # gate can correctly identify writes whose pre-rename target
-            # is an alias (e.g. ``v_1_0 = v_1`` will be renamed to
-            # ``mi = v_1``).  Without this, the gate would mis-classify
-            # the softmax reduce sweep as having no loop-carried write
-            # and incorrectly skip pipelining.
-            kernel_body = pipeline_inner_loads(
-                kernel_body,
-                constexpr_values,
-                rename_groups=rename_groups,
-                dynamic_trip_counts=self.cute_state.dynamic_reduction_trips,
-            )
-            # For an exact in-place vector state-update pattern, optionally
-            # stage future rows through a private-per-thread cp.async ring.
-            # The AST matcher proves the row/column coverage, exact load/store
-            # address equality, and consumes cache-keyed runtime alias/stride
-            # facts before it changes any code.
-            from .program_id import XYZProgramIDs
-
-            xyz_pid = (
-                self.pid
-                if isinstance(self.pid, XYZProgramIDs)
-                and self.cute_state.simt_cluster_n == 1
-                and len(self.pid.pid_info) <= 3
-                else None
-            )
-            xyz_grid = xyz_pid is not None
-            proven_tensor_size_values = self.proven_tensor_size_values()
-            exact_grid_extent_values: dict[sympy.Expr, int] = {}
-            ambiguous_grid_extent_expressions: set[sympy.Expr] = set()
-            if (
-                xyz_grid
-                and "input_tensor_metadata" in env.compiler_fact_specialization_facts
-            ):
-                for argument in self.arguments:
-                    if not isinstance(argument, TensorArg) or isinstance(
-                        argument, TensorDescriptorArg
-                    ):
-                        continue
-                    fake_tensor = argument.fake_value
-                    if env.tensor_input_source(fake_tensor) is None:
-                        continue
-                    runtime_tensor = env.runtime_value_for_tensor(fake_tensor)
-                    if not isinstance(runtime_tensor, torch.Tensor) or isinstance(
-                        runtime_tensor, FakeTensor
-                    ):
-                        continue
-                    for dimension, size in enumerate(fake_tensor.shape):
-                        if isinstance(size, int):
-                            continue
-                        try:
-                            expression = env.shape_env.replace(size._sympy_())
-                            value = int(runtime_tensor.size(dimension))
-                            if value != int(env.size_hint(size)):
-                                continue
-                        except (RuntimeError, TypeError, ValueError):
-                            continue
-                        previous = exact_grid_extent_values.get(expression)
-                        if previous is not None and previous != value:
-                            ambiguous_grid_extent_expressions.add(expression)
-                            exact_grid_extent_values.pop(expression, None)
-                        elif expression not in ambiguous_grid_extent_expressions:
-                            exact_grid_extent_values[expression] = value
-            block_grid_dims: list[int | None] = [None, None, None]
-            if xyz_pid is not None:
-                for axis, pid_info in enumerate(xyz_pid.pid_info):
-                    numel = pid_info.numel
-                    if isinstance(numel, (int, sympy.Integer)):
-                        extent = int(numel)
-                    elif isinstance(numel, sympy.Expr):
-                        try:
-                            normalized_numel = env.shape_env.replace(numel)
-                        except (RuntimeError, TypeError, ValueError):
-                            continue
-                        if normalized_numel not in exact_grid_extent_values:
-                            continue
-                        extent = exact_grid_extent_values[normalized_numel]
-                    else:
-                        continue
-                    try:
-                        block_size = int(pid_info.block_size_var)
-                    except (TypeError, ValueError):
-                        block_size = constexpr_values.get(pid_info.block_size_var, 0)
-                    if block_size > 0 and extent >= 0:
-                        block_grid_dims[axis] = (extent + block_size - 1) // block_size
-                for axis in range(len(xyz_pid.pid_info), 3):
-                    block_grid_dims[axis] = 1
-            async_load_stages = cast(
-                "int", self.config.config.get("cute_async_load_stages", 0)
-            )
-            if async_load_stages and exact_thread_block_dims is not None:
-                from .cute.memory_ops import runtime_tensor_has_specialized_alignment
-                from .cute.pipeline_state_loads import TensorMetadata
-                from .cute.pipeline_state_loads import pipeline_state_loads
-
-                tensor_metadata: dict[str, TensorMetadata] = {}
-                tensor_names = frozenset(
-                    arg.name for arg in self.arguments if isinstance(arg, TensorArg)
-                )
-                for arg in self.arguments:
-                    if not isinstance(arg, TensorArg):
-                        continue
-                    try:
-                        shape = tuple(
-                            env.size_hint(dim) for dim in arg.fake_value.shape
-                        )
-                    except (RuntimeError, TypeError, ValueError):
-                        continue
-                    tensor_metadata[arg.name] = TensorMetadata(
-                        tensor_dtypes.get(arg.name, ""), shape
-                    )
-                kernel_body = pipeline_state_loads(
-                    kernel_body,
-                    stages=async_load_stages,
-                    lookahead=cast(
-                        "int", self.config.config.get("cute_async_load_lookahead", 4)
-                    ),
-                    group_rows=cast(
-                        "int", self.config.config.get("cute_async_load_group_rows", 2)
-                    ),
-                    cache_policy=cast(
-                        "str", self.config.config.get("cute_async_load_cache", "cg")
-                    ),
-                    store_policy=cast(
-                        "str",
-                        self.config.config.get("cute_async_store_policy", "default"),
-                    ),
-                    thread_block_dims=exact_thread_block_dims,
-                    tensor_metadata=tensor_metadata,
-                    tensor_names=tensor_names,
-                    proven_tensor_base_alignments=frozenset(
-                        arg.name
-                        for arg in self.arguments
-                        if isinstance(arg, TensorArg)
-                        and runtime_tensor_has_specialized_alignment(
-                            env, arg.fake_value, 4
-                        )
-                    ),
-                    proven_tensor_size_values=proven_tensor_size_values,
-                    proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                    proven_tensor_stride_values=self.proven_tensor_stride_values(),
-                    block_grid_dims=cast(
-                        "tuple[int | None, int | None, int | None]",
-                        tuple(block_grid_dims),
-                    ),
-                    constexpr_values=constexpr_values,
-                    uniform_names=frozenset(
-                        arg.name
-                        for arg in param_args
-                        if isinstance(arg, (NumericArgument, TensorPropertyArg))
-                    )
-                    | frozenset(constexpr_values),
-                    target_device_capability=(env.config_spec.target_device_capability),
-                )
-            # Pair eligible fp32 constexpr-loop lanes only after state-load
-            # pipelining has recognized and staged the original scalar update
-            # loop.  Packing first obscures that matcher and forfeits cp.async.
-            from .cute.factor_affine_reductions import hoist_packed_factored_reductions
-            from .cute.factor_affine_reductions import pack_fp32_constexpr_loops
-
-            kernel_body = pack_fp32_constexpr_loops(
-                kernel_body,
-                fast_math=CompileEnvironment.current().settings.fast_math,
-                target_device_capability=(
-                    CompileEnvironment.current().config_spec.target_device_capability
-                ),
-                float_scalar_names=float_scalar_names,
-            )
-            kernel_body = hoist_packed_factored_reductions(
-                kernel_body,
-                fast_math=CompileEnvironment.current().settings.fast_math,
-                rename_groups=rename_groups,
-            )
-            # Once the async state pass has proved a private aligned BF16
-            # recurrence, an opt-in late transform can retain the state and
-            # both reductions as native BF16x2 words.  Running after the
-            # generic fp32 pair/LICM passes gives the matcher the complete
-            # recurrence graph while keeping all earlier passes reusable.
-            from .cute.pack_bf16_recurrence import pack_bf16_recurrences
-
-            kernel_body = pack_bf16_recurrences(
-                kernel_body,
-                enabled=cast(
-                    "bool",
-                    self.config.config.get("cute_bf16x2_recurrence", False),
-                ),
-                fast_math=CompileEnvironment.current().settings.fast_math,
-                target_device_capability=(
-                    CompileEnvironment.current().config_spec.target_device_capability
-                ),
-                uniform_names=frozenset(arg.arg for arg in args)
-                | frozenset(constexpr_values),
-                thread_block_dims=exact_thread_block_dims,
-            )
-            from .cute.proven_loop_bounds import exact_static_grid
-            from .cute.proven_loop_bounds import simplify_proven_loop_bounds
-            from .cute.simplify_proven_bounds import simplify_proven_bounds
-            from .program_id import CuteProgramIDs
-            from .program_id import FlatProgramIDs
-
-            # Ordinary collective launches use the PID strategy's grid
-            # unchanged. Other launch schedulers retain architectural bounds.
-            collective_grid = None
-            if (
-                self.pid is not None
-                and type(self.pid) in (FlatProgramIDs, CuteProgramIDs, XYZProgramIDs)
-                and self.cute_state.simt_cluster_n == 1
-                and self.cute_state.collective_mma_sites
-                and not self.codegen.cute_wrapper_plans
-            ):
-                collective_grid = exact_static_grid(
-                    self.pid.codegen_grid(), constexpr_values
-                )
-            kernel_body = simplify_proven_loop_bounds(
-                kernel_body,
-                enabled=bool(self.config.config.get("cute_proven_bounds", False)),
-                thread_block_dims=exact_thread_block_dims,
-                constexpr_values=constexpr_values,
-                block_grid_dims=collective_grid,
-            )
-
-            kernel_body = simplify_proven_bounds(
-                kernel_body,
-                enabled=cast(
-                    "bool",
-                    self.config.config.get("cute_proven_bounds", False),
-                )
-                and thread_block_dims_are_exact,
-                xyz_grid=xyz_grid,
-                thread_block_dims=thread_block_dims,
-                block_grid_dims=cast(
-                    "tuple[int | None, int | None, int | None]",
-                    tuple(block_grid_dims),
-                ),
-                constexpr_values=constexpr_values,
-                proven_tensor_size_values=proven_tensor_size_values,
-            )
-            # Fuse an online-softmax (max, sum) pair of cluster reduces into
-            # ONE packed DSM exchange: the max reduce relocalizes to a
-            # CTA-local block reduce, and the sum site exchanges the
-            # ``(local_max, local_sum)`` pair once and folds with the
-            # online-softmax rescale.  Under fast_math the write sweep also
-            # reuses the sum sweep's cached exp values; otherwise it keeps
-            # computing them exactly.  Saves a full cluster round-trip per
-            # row (+5..9% at cluster_n 2..16 on B200 softmax).
-            from .cute.cluster_online_pair import fuse_cluster_online_pair
-
-            kernel_body = fuse_cluster_online_pair(
-                kernel_body,
-                constexpr_values,
-                rename_groups=rename_groups,
-                fast_math=CompileEnvironment.current().settings.fast_math,
-            )
-            if self.config.get("cute_register_row", False):
-                from .cute.register_row_reduction import lower_register_row_reduction
-
-                if self.config.get("cute_register_row_tensor_copy", False):
-                    from .cute.register_row_tensor_copy import (
-                        context_from_device_function,
-                    )
-
-                    kernel_body = lower_register_row_reduction(
-                        kernel_body,
-                        constexpr_values,
-                        tensor_copy_context=context_from_device_function(
-                            self,
-                            exact_thread_block_dims or (0, 0, 0),
-                            tensor_dtypes,
-                        ),
-                    )
-                else:
-                    kernel_body = lower_register_row_reduction(
-                        kernel_body, constexpr_values
-                    )
-            elif self.config.get("cute_cluster_warp_online", False):
-                from .cute.rolled_cluster_online_pair import (
-                    fuse_rolled_cluster_online_pair,
-                )
-
-                kernel_body = fuse_rolled_cluster_online_pair(kernel_body)
-            if self.config.get("cute_independent_reduction", False):
-                from .cute.rolled_vector_reduction import split_rolled_vector_sums
-
-                kernel_body = split_rolled_vector_sums(kernel_body)
-            # ``ex2.approx.ftz`` is a numerics change (denormal exp outputs
-            # flush to zero), so it is gated on the fast_math SETTING —
-            # tuned configs must never change numerics.
-            if CompileEnvironment.current().settings.fast_math:
-                from .cute.exp2_fastmath import apply_exp2_fastmath
-
-                kernel_body = apply_exp2_fastmath(kernel_body)
-            # The DSM cluster reduce uses a single-phase mbarrier, so each
-            # call site must execute exactly ONCE per kernel.  The
-            # lane-reduce collapse normally hoists it out of the (staged,
-            # multi-trip) lane loop; when the collapse bails for a config,
-            # the call would run once per lane iteration and DEADLOCK in
-            # ``mbarrier_wait`` (an unkillable kernel that wedges the
-            # autotuner's benchmark worker).  Reject such configs loudly so
-            # the autotuner skips them.
-            from .cute.hoist_warp_reduce import validate_cluster_reduce_placement
-
-            validate_cluster_reduce_placement(kernel_body, constexpr_values)
-            if bounded_cache_request is not None:
-                kernel_body = bounded_cache_request.finalize(kernel_body)
-            from .cute.full_tile_bounds import lower_full_tile_bounds
-
-            kernel_body = lower_full_tile_bounds(
-                kernel_body, self, param_args, constexpr_values, rename_groups
-            )
-            if self.config.get("cute_warp_fp32_redux", False):
-                from .cute.native_warp_reduction import enable_fp32_warp_redux
-
-                kernel_body = enable_fp32_warp_redux(kernel_body)
-            if self.config.get("cute_scalar_epilogue", False):
-                from .cute.scalar_epilogue import lower_scalar_epilogue
-
-                kernel_body = lower_scalar_epilogue(
-                    kernel_body,
-                    self,
-                    constexpr_values,
-                    thread_block_dims,
-                    proven_disjoint_tensor_pairs,
-                )
-            if self.config.get("cute_rng_packet", False):
-                from .cute.philox_packets import lower_philox_packets
-
-                kernel_body = lower_philox_packets(
-                    kernel_body,
-                    seed_names=self.cute_state.explicit_rng_seed_names,
-                    integer_names=set(constexpr_values),
-                    new_name=self.unique_name,
-                    vectorize_packet=lambda loop, read, known: (
-                        vectorize_affine_tile_lanes(
-                            [loop],
-                            self,
-                            constexpr_values,
-                            register_accesses=frozenset(
-                                {ast.dump(read, include_attributes=False)}
-                            ),
-                            integer_names=known,
-                        )
-                    ),
-                )
+        body_context = DeviceBodyContext(
+            device_function=self,
+            args=tuple(args),
+            param_args=param_args,
+            sorted_arguments=sorted_arguments,
+            constexpr_to_inline=constexpr_to_inline,
+            wrapper_only_params=wrapper_only_params,
+            bounded_cache_request=bounded_cache_request,
+            body_start=(len(entry) + len(entry_after) if in_body else 0)
+            + len(pre_wait)
+            + (marker is not None)
+            + len(scalar_preamble)
+            + len(self.preamble),
+        )
+        kernel_body, extra_args = backend.finalize_device_body(
+            kernel_body, body_context
+        )
+        args.extend(extra_args)
         definition = ast_rename(
             create(
                 ast.FunctionDef,
@@ -2048,138 +2250,46 @@ class DeviceFunction:
                 decorator_list=decorators,
                 type_params=[],
             ),
-            {k: v[0] for k, v in self._variable_renames.items()},
+            self.variable_renames(),
         )
-        if CompileEnvironment.current().backend.name == "cute":
-            from .cute.backend import validate_thread_axis_accesses
-            from .cute.boolean_guards import reassociate_boolean_guards
-
-            if self.config.get("cute_register_row", False):
-                from .cute.online_chunk_reduction import lower_online_chunk_reduction
-
-                definition.body = lower_online_chunk_reduction(
-                    definition.body, constexpr_values
-                )
-
-            # Type facts must see the final binding names, including every
-            # loop-carried alias, before changing the SDK's Boolean tree shape.
-            definition.body = reassociate_boolean_guards(definition.body)
-            if self.config.get("cute_fragment_published_scalars", False):
-                for request in self.cute_state.published_scalar_requests:
-                    request.lower(
-                        definition.body,
-                        {k: v[0] for k, v in self._variable_renames.items()},
-                        self.new_var,
-                    )
-            if self.config.get("cute_fragment_register_producers", False):
-                for request in self.cute_state.register_producer_requests:
-                    request.lower(
-                        definition.body,
-                        {k: v[0] for k, v in self._variable_renames.items()},
-                        self.new_var,
-                    )
-            validate_thread_axis_accesses([*prefix, definition])
-            from .cute.scalar_policy_loads import lower_scalar_policy_loads
-
-            # Keep ordinary load/effect recognition intact through all memory
-            # scheduling, including the late published/register-producer cuts.
-            definition.body = lower_scalar_policy_loads(definition.body)
-        result = [*prefix, definition]
-        if (
-            CompileEnvironment.current().backend.name == "cute"
-            and self.cute_state.resident_reduction_layouts
-        ):
-            # These imported device helpers are absent from generated source.
-            # Persist their dependency with this kernel through source reload.
-            result.append(
-                statement_from_string(
-                    f"{self.name}._helion_cute_helper_kinds = ('resident_reduction',)"
-                )
-            )
-        simt_cluster_n = getattr(self.cute_state, "simt_cluster_n", 1)
-        if simt_cluster_n > 1:
-            # The CuTe launcher reads this attribute to launch the kernel
-            # with a (1, cluster_n, 1) thread-block cluster.
-            result.append(
-                statement_from_string(
-                    f"{self.name}._helion_cute_cluster_shape = (1, {simt_cluster_n}, 1)"
-                )
-            )
-        if self._cute_pdl_applies():
-            # The CuTe launcher reads this attribute to launch the kernel
-            # with programmatic dependent launch (``use_pdl``).
-            with SyntheticLocation():
-                result.append(
-                    statement_from_string(f"{self.name}._helion_cute_use_pdl = True")
-                )
-        min_blocks = self.config.config.get("cute_min_blocks_per_mp", 0)
-        if (
-            CompileEnvironment.current().backend.name == "cute"
-            and isinstance(min_blocks, int)
-            and min_blocks > 0
-        ):
-            # ptxas ``minnctapersm``: caps registers so ``min_blocks`` CTAs
-            # stay resident per SM (occupancy over spills).
-            result.append(
-                statement_from_string(
-                    f"{self.name}._helion_cute_min_blocks_per_mp = {min_blocks}"
-                )
-            )
-        return result
+        self.scope_proxy_fences(definition)
+        trailing = backend.finalize_kernel_def(definition, prefix, body_context)
+        definition.body = backend.pipeline_loops(definition.body, self)
+        if not in_body:
+            # Explicit entry/exit markers surround the final body: backend
+            # schedule rewrites must neither move the wait past memory nor
+            # release earlier than an explicit exit trigger.
+            body = definition.body
+            at = 0
+            if marker is not None:
+                at = next(i for i, statement in enumerate(body) if statement is marker)
+                body = [*body[:at], *body[at + 1 :]]
+            definition.body = [*entry, *body[:at], *entry_after, *body[at:], *exit_]
+        return [*prefix, definition, *trailing]
 
     def proven_disjoint_tensor_pairs(self) -> set[frozenset[str]]:
         """Return tensor argument pairs with a cache-safe non-aliasing proof.
 
         Different user/global tensor arguments are not a non-aliasing proof:
         callers may pass the same tensor, or overlapping views, under multiple
-        names.  A tensor backed by storage absent from the original function
-        inputs cannot overlap an external input or a separately allocated
-        output.  Two external inputs are disjoint only when the current runtime
-        storage spans do not overlap and that predicate is part of the bound
-        kernel cache key.  The predicate compares whole storages, so it also
-        covers host-side views (``x.view(...)``) through the input whose
+        names. Positively identified wrapper allocations cannot overlap an
+        external input or another allocation. Synthetic host-join storage
+        instead represents every branch's possible storage, all of which must
+        prove disjointness. Two external inputs are disjoint only when their
+        current runtime storage spans do not overlap and that predicate is part
+        of the bound kernel cache key. The predicate compares whole storages,
+        so it also covers host-side views (``x.view(...)``) through the input whose
         storage they share.  Origin type alone is insufficient: host-local
         ``torch.empty``-family outputs commonly carry ``NameOrigin`` too.
         """
-        from .cute.memory_ops import runtime_tensors_are_proven_disjoint
-
-        env = CompileEnvironment.current()
-        host_function = HostFunction.current()
-        input_storages = {
-            id(tensor.untyped_storage()): tensor for tensor in env.input_sources
-        }
-        origins: dict[str, tuple[str, int, torch.Tensor | None]] = {}
-        for arg in self.arguments:
-            if not isinstance(arg, TensorArg):
-                continue
-            origin = host_function.tensor_to_origin.get(arg.fake_value)
-            root = origin.root_rw_name() if origin is not None else None
-            if root is not None:
-                storage = id(arg.fake_value.untyped_storage())
-                origins[arg.name] = (
-                    root,
-                    storage,
-                    arg.fake_value
-                    if arg.fake_value in env.input_sources
-                    else input_storages.get(storage),
-                )
-        return {
-            frozenset((left_name, right_name))
-            for left_name, (left_root, left_storage, left_input) in origins.items()
-            for right_name, (right_root, right_storage, right_input) in origins.items()
-            if left_name < right_name
-            and left_root != right_root
-            and left_storage != right_storage
-            and (
-                left_input is None
-                or right_input is None
-                or runtime_tensors_are_proven_disjoint(
-                    env,
-                    left_input,
-                    right_input,
-                )
-            )
-        }
+        return tensor_pairs_with_proven_disjoint_storage(
+            CompileEnvironment.current(),
+            {
+                arg.name: arg.fake_value
+                for arg in self.arguments
+                if isinstance(arg, TensorArg)
+            },
+        )
 
     def proven_tensor_stride_values(self) -> dict[tuple[str, int], int]:
         """Return tensor strides whose exact value is cache-safe.
@@ -2188,10 +2298,12 @@ class DeviceFunction:
         sizes and strides (see ``_tensor_key``), so under that setting every
         input stride is already a cache-safe fact; otherwise a stride is
         cache-safe only when the ``input_tensor_metadata`` compiler fact or an
-        explicit ``hl.specialize`` guard covers it.
+        explicit ``hl.specialize`` guard covers it.  The binding then decides
+        the value (``CompileEnvironment.keyed_hint``), and only while
+        its dispatch guards are enforced.
         """
         env = CompileEnvironment.current()
-        input_metadata_specialized = (
+        input_metadata_specialized = env.dispatch_guards_enforced and (
             env.settings.static_shapes
             or "input_tensor_metadata" in env.compiler_fact_specialization_facts
         )
@@ -2200,32 +2312,43 @@ class DeviceFunction:
             if not isinstance(arg, TensorArg):
                 continue
             source = env.tensor_input_source(arg.fake_value)
-            runtime = env.runtime_value_for_tensor(arg.fake_value)
-            if not isinstance(runtime, torch.Tensor) or isinstance(runtime, FakeTensor):
+            if source is None:
+                if not input_metadata_specialized:
+                    continue
+                # A tensor the host function allocates (``torch.empty_like``)
+                # has no runtime value at compile time; its layout is what
+                # the traced allocation computed from the specialized input
+                # metadata, so a literal traced stride is the stride of every
+                # call this bound kernel serves.
+                for dim, fake_stride in enumerate(arg.fake_value.stride()):
+                    if type(fake_stride) is int:
+                        result[arg.name, dim] = fake_stride
                 continue
             for dim, fake_stride in enumerate(arg.fake_value.stride()):
-                cache_safe = source is not None and (
+                cache_safe = (
                     input_metadata_specialized
                     or TensorPropertySource(source, TensorProperty.STRIDE, dim)
                     in env.specialized_strides
                 )
                 if not cache_safe:
                     continue
-                try:
-                    traced_stride = env.size_hint(fake_stride)
-                except (RuntimeError, TypeError, ValueError):
-                    continue
-                runtime_stride = runtime.stride(dim)
-                if runtime_stride == traced_stride:
-                    result[arg.name, dim] = traced_stride
+                stride = env.keyed_hint(fake_stride)
+                if stride is not None:
+                    result[arg.name, dim] = stride
         return result
 
     def proven_tensor_size_values(
         self,
     ) -> dict[tuple[str, int], tuple[str, int]]:
-        """Return cache-safe exact runtime sizes and their generated argument names."""
+        """Return cache-safe exact runtime sizes and their generated argument names.
+
+        The ``input_tensor_metadata`` compiler fact keys the bound kernel on
+        every input tensor's exact sizes, so an input's traced size hint is
+        its size in every call this bound kernel serves, while its dispatch
+        guards are enforced (``CompileEnvironment.keyed_hint``).
+        """
         env = CompileEnvironment.current()
-        if "input_tensor_metadata" not in env.compiler_fact_specialization_facts:
+        if not env.exact_input_metadata_holds():
             return {}
         result: dict[tuple[str, int], tuple[str, int]] = {}
         for tensor_arg in self.arguments:
@@ -2235,11 +2358,6 @@ class DeviceFunction:
                 continue
             fake_tensor = tensor_arg.fake_value
             if env.tensor_input_source(fake_tensor) is None:
-                continue
-            runtime_tensor = env.runtime_value_for_tensor(fake_tensor)
-            if not isinstance(runtime_tensor, torch.Tensor) or isinstance(
-                runtime_tensor, FakeTensor
-            ):
                 continue
             for dim, size in enumerate(fake_tensor.shape):
                 if isinstance(size, int) or isinstance(size._sympy_(), sympy.Integer):
@@ -2252,68 +2370,120 @@ class DeviceFunction:
                     is None
                 ):
                     continue
-                property_runtime = env.runtime_value_for_tensor(
-                    property_arg.tensor_arg.fake_value
-                )
-                if not isinstance(property_runtime, torch.Tensor) or isinstance(
-                    property_runtime, FakeTensor
+                # The launch passes the anchor's size in place of this one, so
+                # the key must fix both.
+                anchor = property_arg.tensor_arg.fake_value
+                value = env.keyed_hint(size)
+                if value is None or value != env.keyed_hint(
+                    anchor.size(property_arg.dim)
                 ):
                     continue
-                property_fake_size = property_arg.tensor_arg.fake_value.size(
-                    property_arg.dim
-                )
-                try:
-                    runtime_size = int(runtime_tensor.size(dim))
-                    source_hint = int(env.size_hint(size))
-                    property_size = int(property_runtime.size(property_arg.dim))
-                    property_hint = int(env.size_hint(property_fake_size))
-                except (RuntimeError, TypeError, ValueError):
-                    continue
-                if not (runtime_size == source_hint == property_size == property_hint):
-                    continue
-                result[tensor_arg.name, dim] = (
-                    property_arg.name,
-                    property_hint,
-                )
+                result[tensor_arg.name, dim] = (property_arg.name, value)
         return result
 
-    def _cute_pdl_applies(self) -> bool:
-        """Whether ``cute_pdl`` shapes this kernel.
+    def index_range(self, value: object) -> Range | None:
+        """The values the integer ``value`` (a node of the codegen graphs, or
+        a constant) takes in one iteration of the kernel's loops under this
+        config: the kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        with each tunable block size and config value at the config's; None
+        for a value the rules do not model (a loaded one, say)."""
+        from .tile_dependency import Unsupported
 
-        The knob launches the kernel as a programmatic dependent of the
-        previous kernel in the stream and splices ``griddepcontrol_wait()``
-        in ahead of the scalar preamble, the preamble, the cluster sync and
-        the body, so every global read, write, atomic and bulk copy, on
-        every path, follows the wait; the passes that run afterwards may
-        hoist register or shared allocations above it, never a memory
-        access.  It stays out of kernels that already take part in
-        dependent launch, which generate exactly the knob-off code: native
-        plans launched with ``use_pdl``, and bodies that wait on or release
-        their dependents themselves.  A release ahead of the knob's wait
-        would let the dependents start before this kernel's predecessors
-        finish; the materialized-fission producer gets its release inserted
-        after this function runs, so ``_stage_config`` keeps the knob away
-        from it.  ``griddepcontrol`` needs sm_90, so older targets are left
-        alone as well.
-        """
-        env = CompileEnvironment.current()
-        if env.backend.name != "cute" or self.config.config.get("cute_pdl") is not True:
-            return False
-        capability = env.config_spec.target_device_capability
-        if capability is None or capability < (9, 0):
-            return False
-        if any(plan.get("use_pdl") for plan in self.codegen.cute_wrapper_plans):
-            return False
-        return not any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr
-            in ("griddepcontrol_wait", "griddepcontrol_launch_dependents")
-            for stmt in [*self.preamble, *self.body]
-            for node in ast.walk(stmt)
+        try:
+            item = self._config_evaluator().value(value)
+        except Unsupported:
+            return None
+        if item.kind == "data" or item.wraps:
+            return None
+        return item.xreplace(self._index_values)
+
+    def memory_op_ranges(self, node: torch.fx.Node) -> tuple[Range | None, ...]:
+        """Per dimension of the tensor of the memory op ``node`` (of the
+        codegen graphs), the indices one task takes along it under this
+        config (``tile_dependency.memory_op_ranges``); None where the
+        evaluator has none, or a broadcast index tensor moves the dimension
+        with another."""
+        from .tile_dependency import _coupled
+        from .tile_dependency import memory_op_ranges
+
+        # pyrefly: ignore [missing-attribute]
+        fake = node.args[0].meta["val"]
+        assert isinstance(fake, torch.Tensor)
+        index, ranges = memory_op_ranges(
+            self._config_evaluator(), node, [_to_sympy(size) for size in fake.size()]
+        )
+        coupled = _coupled(index, ranges)
+        return tuple(
+            None
+            if item is None or dim in coupled
+            else item.xreplace(self._index_values)
+            for dim, item in enumerate(ranges)
         )
 
+    def _config_evaluator(self) -> _Evaluator:
+        """The kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        over the codegen graphs with each tunable block size at the config's,
+        and the config's values of its config value symbols."""
+        from .tile_dependency import kernel_evaluator
+
+        env = CompileEnvironment.current()
+        if self._index_evaluator is None:
+            sizes = {
+                info.block_id: size
+                for info in env.block_sizes
+                if type(size := info.from_config(self.config)) is int
+            }
+            self._index_evaluator = kernel_evaluator(
+                self.codegen.codegen_graphs, sizes=sizes
+            )
+            for symbol in env.config_value_expressions:
+                if (size := env.config_value(symbol, self.config)) is not None:
+                    self._index_values[symbol] = sympy.Integer(size)
+        return self._index_evaluator
+
+    def _check_marshaled_grid_bounds(self) -> None:
+        """Check the grid values the native ABI actually receives, after DCE."""
+        candidates = {
+            **{
+                expr: arg.name
+                for expr, arg in self._expr_args.items()
+                if expr in self.signed_host_grid_bounds
+            },
+            **self._host_grid_operands,
+        }
+        if not candidates:
+            return
+        surviving = {arg.name: arg.host_str() for arg in self.arguments}
+        for expr, name in candidates.items():
+            if name not in surviving or not expr.free_symbols:
+                continue
+            value = surviving[name]
+            if value.lstrip("-").isdigit() and -(2**63) <= int(value) < 2**63:
+                continue
+            if expr in self.host_grid_size_exprs:
+                continue
+            if expr.free_symbols <= self.host_grid_size_exprs:
+                # Tensor dimensions have a signed ABI already. Preserve the
+                # fast path for any arithmetic proved safe over their domain.
+                try:
+                    bounds = bound_sympy(
+                        expr,
+                        {
+                            cast("sympy.Symbol", symbol): ValueRanges(0, 2**63 - 1)
+                            for symbol in expr.free_symbols
+                        },
+                    )
+                    if bounds.lower >= -(2**63) and bounds.upper < 2**63:
+                        continue
+                except (KeyError, AttributeError, NotImplementedError):
+                    pass
+            self.check_host_grid_error(
+                f"(not {-(2**63)} <= ({value}) < {2**63})",
+                "runtime root grid argument does not fit signed Int64",
+            )
+
     def codegen_function_call(self) -> ast.AST:
+        self._check_marshaled_grid_bounds()
         env = CompileEnvironment.current()
         backend = env.backend
 
@@ -2337,30 +2507,7 @@ class DeviceFunction:
         pid = self.pid
         assert pid is not None
 
-        call_grid_expr = pid.codegen_grid()
-        grid_multiplier = self.cute_state.launch_grid_multiplier
-        if grid_multiplier != 1:
-            # A fused body running one CTA per (grid index, lane).
-            assert (
-                isinstance(call_grid_expr, ast.Tuple) and len(call_grid_expr.elts) == 1
-            )
-            call_grid_expr = expr_from_string(
-                f"(({{grid}}[0]) * {grid_multiplier},)", grid=call_grid_expr
-            )
-        simt_cluster_n = getattr(self.cute_state, "simt_cluster_n", 1)
-        if simt_cluster_n > 1:
-            # The cluster splits each row across ``cluster_n`` CTAs on a new
-            # trailing grid dim.  Only a 1-D grid can host the cluster dim.
-            if not (
-                isinstance(call_grid_expr, ast.Tuple) and len(call_grid_expr.elts) == 1
-            ):
-                raise exc.BackendUnsupported(
-                    "cute",
-                    "cute_cluster_n > 1 requires a 1-D launch grid",
-                )
-            call_grid_expr = expr_from_string(
-                f"(*{{grid}}, {simt_cluster_n})", grid=call_grid_expr
-            )
+        call_grid_expr = backend.transform_launch_grid(self, pid.codegen_grid())
         # Extra params are positional and must come before any keyword args that
         # build_launcher_args appends (e.g. num_warps=, num_stages=).
         args.extend(self.codegen._extra_params)
@@ -2372,8 +2519,8 @@ class DeviceFunction:
             has_barrier=self.has_barrier,
             sorted_args=arg_objects,
         )
-        # Check if the backend wants to capture return values for output-only tensors.
-        output_only_names = getattr(backend, "_output_only_names", [])
+        # The launcher's return values for output-only tensors, if any.
+        output_only_names = backend.output_only_names()
         launcher_call = (
             f"_launcher({self.name}, {{call_grid_expr}}, {', '.join(call_args)})"
         )
@@ -2396,57 +2543,100 @@ class DeviceFunction:
         call_statement._is_kernel_call = True
         return call_statement
 
+    def set_pre_wait(self, statements: list[ast.stmt]) -> None:
+        self.pre_wait = statements
+
+    def _pre_wait_statements(self) -> list[ast.stmt]:
+        """The entry loop with the preamble statements it reads (copies, in
+        order), all of which run before the grid wait: none may load."""
+        if not self.pre_wait:
+            return []
+        rw = ReadWrites.from_list(self.pre_wait)
+        needed = set(rw.reads) - set(rw.writes)
+        taken: list[ast.stmt] = []
+        for statement in reversed(cast("list[ast.stmt]", self.preamble)):
+            statement_rw = ReadWrites.from_list([statement])
+            if needed.isdisjoint(statement_rw.writes):
+                continue
+            for node in ast.walk(statement):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and (
+                        "load" in node.func.attr
+                        or "store" in node.func.attr
+                        or node.func.attr.startswith("atomic")
+                    )
+                ):
+                    raise exc.PdlPreWaitLoop("its indices read a loaded value")
+            taken.append(cast("ast.stmt", clone_ast(statement)))
+            needed |= set(statement_rw.reads)
+        return [*reversed(taken), *self.pre_wait]
+
     def dead_code_elimination(self) -> None:
         """
         Remove variables that are not used in the function body.
         """
 
-        rename_groups = {
-            name: aliases[0] for name, aliases in self._variable_renames.items()
-        }
-        rw = ReadWrites.from_list([*self.preamble, *self.body])
+        rename_groups = self.variable_renames()
+        rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
         while True:
-            previous_rw = rw
-            dead_assignment_elimination(self.body, self.dce_vars, 1, rw)
-            dead_assignment_elimination(self.preamble, self.dce_vars, 1, rw)
-            dead_lane_loop_elimination(self.body, rename_groups)
-            dead_lane_loop_elimination(self.preamble, rename_groups)
-            rw = ReadWrites.from_list([*self.preamble, *self.body])
-            if rw == previous_rw:
+            # An unchanged body reads and writes exactly what ``rw`` recorded,
+            # so the fixed point is reached without recounting it.
+            changed = dead_assignment_elimination(self.body, self.dce_vars, 1, rw)
+            changed |= dead_assignment_elimination(self.preamble, self.dce_vars, 1, rw)
+            changed |= dead_lane_loop_elimination(self.body, rename_groups)
+            changed |= dead_lane_loop_elimination(self.preamble, rename_groups)
+            if self.pre_wait:
+                changed |= dead_assignment_elimination(
+                    cast("list[ast.AST]", self.pre_wait), self.dce_vars, 1, rw
+                )
+            if not changed:
                 break
+            rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
 
         # Drop unused args, but keep placeholder_args (fusion-injected tensor
         # pointers referenced only by placeholder strings, not the AST body).
         # sourceless_prologue_params are intentionally NOT exempted — they are
         # fully inlined by the prologue hook and should be removed by DCE.
-        args_to_remove = {
-            arg.name
-            for arg in self.arguments
-            # pyrefly: ignore [unbound-name]
-            if arg.name not in rw.reads and arg.name not in self.placeholder_args
-        }
-        if args_to_remove:
-            self.arguments = [
-                arg for arg in self.arguments if arg.name not in args_to_remove
-            ]
-            for cache in cast(
-                "list[dict[object, Argument]]",
-                [
-                    self._tensor_args,
-                    self._tensor_descriptor_args,
-                    self._expr_args,
-                    self._tensor_properties,
-                ],
-            ):
-                for k, v in [*cache.items()]:
-                    if v.name in args_to_remove:
-                        del cache[k]
+        self.drop_arguments(
+            {
+                arg.name
+                for arg in self.arguments
+                # pyrefly: ignore [unbound-name]
+                if arg.name not in rw.reads and arg.name not in self.placeholder_args
+            }
+        )
+
+    def drop_arguments(self, names: set[str]) -> None:
+        """Remove the arguments named ``names`` and their cache entries."""
+        if not names:
+            return
+        self.arguments = [arg for arg in self.arguments if arg.name not in names]
+        for cache in cast(
+            "list[dict[object, Argument]]",
+            [
+                self._tensor_args,
+                self._tensor_descriptor_args,
+                self._expr_args,
+                self._tensor_properties,
+            ],
+        ):
+            for k, v in [*cache.items()]:
+                if v.name in names:
+                    del cache[k]
 
     def register_helper_function(
-        self, helper_graph_info: HelperFunctionGraphInfo
+        self, helper_graph_info: HelperFunctionGraphInfo, source_names: frozenset[str]
     ) -> None:
         """Register a helper function to be generated at global scope."""
-        name = self.namespace.create_name(helper_graph_info.name, None)
+        preferred = helper_graph_info.name
+        name = self.reserve_module_helper_name(
+            preferred,
+            f"_helion_{preferred}",
+            ("traced", preferred),
+            source_names=source_names,
+        )
         self.helper_manager.register_helper_function(helper_graph_info, name)
 
     def register_triton_outlined_helper(
@@ -2458,7 +2648,7 @@ class DeviceFunction:
         noinline: bool = False,
     ) -> tuple[str, tuple[str, ...]]:
         """Outline an opaque body without changing its computation AST."""
-        if CompileEnvironment.current().backend_name != "triton":
+        if not CompileEnvironment.current().backend.uses_triton_compiler:
             raise AssertionError("outlined Triton helpers require the Triton backend")
         cloned_body = cast("list[ast.stmt]", clone_ast(body))
         if tuple(
@@ -2471,6 +2661,8 @@ class DeviceFunction:
         # accidentally turn a module constexpr into a host-wrapper local.
         dead_assignment_elimination(cast("list[ast.AST]", cloned_body), self.dce_vars)
         dead_expression_elimination(cast("list[ast.AST]", cloned_body))
+        if not cloned_body:
+            cloned_body.append(ast.Pass())
         reads = set(ReadWrites.from_list(cloned_body).reads)
         local_names = {
             node.id
@@ -2480,16 +2672,18 @@ class DeviceFunction:
         }
         helper_names = {name for name, _, _, _ in self.triton_outlined_helpers}
         environment = CompileEnvironment.current()
-        for name in reads:
+        # Sorted: the module declares these constexprs in insertion order, and
+        # a set's order follows the string hash seed.
+        for name in sorted(reads):
             if not name.startswith("_BLOCK_SIZE_"):
                 continue
             suffix = name.removeprefix("_BLOCK_SIZE_")
             if not suffix.isdigit():
                 continue
             block_id = int(suffix)
-            self.triton_outlined_helper_constexprs[name] = int(
-                environment.block_sizes[block_id].from_config_assert(self.config)
-            )
+            self.triton_outlined_helper_constexprs[name] = environment.block_sizes[
+                block_id
+            ].from_config_int(self.config)
         argument_names = [
             argument.name
             for argument in self.arguments
@@ -2554,8 +2748,9 @@ class DeviceFunction:
             if name not in existing_module_assignments
         ]
         helpers.extend(self.helper_manager.codegen_helper_functions())
-        renames = {name: values[0] for name, values in self._variable_renames.items()}
+        renames = self.variable_renames()
         argument_by_name = {argument.name: argument for argument in self.arguments}
+        decorator = CompileEnvironment.current().backend.helper_decorator
         for name, argument_names, body, noinline in self.triton_outlined_helpers:
             arguments: list[ast.arg] = []
             for argument_name in argument_names:
@@ -2576,10 +2771,12 @@ class DeviceFunction:
                     ast.FunctionDef,
                     name=name,
                     args=create_arguments(arguments),
-                    body=helper_module.body,
+                    body=CompileEnvironment.current().backend.pipeline_loops(
+                        helper_module.body, self
+                    ),
                     decorator_list=[
                         expr_from_string(
-                            "triton.jit(noinline=True)" if noinline else "triton.jit"
+                            f"{decorator}(noinline=True)" if noinline else decorator
                         )
                     ],
                     type_params=[],
@@ -2591,7 +2788,7 @@ class DeviceFunction:
         """Add all deferred RDIM definitions to host statements."""
         backend = CompileEnvironment.current().backend
         for var_name, expr in self.deferred_rdim_defs:
-            expr_str = HostFunction.current().sympy_expr(expr)
+            expr_str = HostFunction.current().sympy_expr(expr, self.config)
             stmt = statement_from_string(
                 f"{var_name} = {backend.dynamic_rdim_size_expr(expr_str)}"
             )

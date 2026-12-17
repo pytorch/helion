@@ -2,13 +2,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import cast
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
-
-from test._cute_binding import _mock_cuda_unavailable
 
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
@@ -21,19 +18,11 @@ from helion.runtime.cute.paired_sum import plan_for_pair
 from helion.runtime.cute.paired_sum import sum_plan
 from helion.runtime.cute.paired_sum import try_paired_sum_cast
 
+pytestmark = [pytest.mark.cpu_only, pytest.mark.cpu_render]
+
+
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from test._cute_paired_sum_model import Value
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _cpu_only() -> Iterator[None]:
-    with (
-        _mock_cuda_unavailable(),
-        patch("torch.cuda._lazy_init", side_effect=AssertionError("GPU forbidden")),
-    ):
-        yield
 
 
 @pytest.mark.parametrize("layout", ("mapped", "narrow"))
@@ -103,7 +92,7 @@ def test_original_singleton_cancellation_distinguishes_the_two_fp32_trees(
 
 
 def _forbidden(*args: object, **kwargs: object) -> None:
-    raise AssertionError("singleton fallback must precede compatibility and launch")
+    raise AssertionError("singleton fallback must precede the launch")
 
 
 @pytest.mark.parametrize("layout", ("mapped", "narrow"))
@@ -118,7 +107,9 @@ def test_paired_singleton_falls_back_before_allocation_or_compilation(
     monkeypatch.setattr(
         torch.Tensor, "device", property(lambda self: torch.device("cuda"))
     )
-    monkeypatch.setattr(paired_sum, "_compatible_aten_sum", _forbidden)
+    # The helper asks the library build first: admit it, so the missing plan
+    # is what declines.
+    monkeypatch.setattr(paired_sum, "_compatible_aten_sum", lambda: True)
     assert (
         try_paired_sum_cast(
             left,

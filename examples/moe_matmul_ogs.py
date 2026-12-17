@@ -28,7 +28,15 @@ import helion.language as hl
 
 
 # %%
-@helion.kernel(static_shapes=False)
+@helion.kernel(
+    # Known collapse: the token/hidden tiles run sequentially under the
+    #  expert grid, and a flat one-wide expert tile is faster on Triton. The
+    #  nested form is kept because CuTe's gathered tensor-core MMA and its
+    #  output-axis promotion match it and refuse the flat one. Flatten once
+    #  CuTe accepts the one-wide spelling.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    static_shapes=False,
+)
 def moe_matmul_ogs(
     A: torch.Tensor,  # [T, K] - Input activations (T tokens, K features)
     W: torch.Tensor,  # [E, K, N] - Expert weights (E experts, K input features, N output features)
@@ -77,10 +85,15 @@ def moe_matmul_ogs(
                     W_frag = W[e_idx, tile_k, tile_n]
                     acc = torch.addmm(acc, A_frag, W_frag)
                 block_T, block_N = acc.size()
-                existing_values = C[expert_orig_token_indices, tile_n]
                 mask_2d = token_valid.view(block_T, 1).expand(block_T, block_N)
-                C[expert_orig_token_indices, tile_n] = torch.where(
-                    mask_2d, acc.to(C.dtype), existing_values
+                # Padding rows past num_tokens were clamped to the expert's first
+                # token, so they share its output row. Mask them out of the store;
+                # writing back an old value for them races the row's real value.
+                hl.store(
+                    C,
+                    [expert_orig_token_indices, tile_n],
+                    acc.to(C.dtype),
+                    extra_mask=mask_2d,
                 )
     return C
 

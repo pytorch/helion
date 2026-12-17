@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import functools
 import inspect
 import os
+import struct
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
@@ -432,7 +433,9 @@ def _estimate_pallas_vmem_bytes(
 
     if scratch_shapes:
         for scratch in scratch_shapes:
-            if type(scratch).__name__ == "VMEM":
+            # ``pltpu.VMEM(shape, dtype)`` builds a ``MemoryRef`` tagged with
+            # the VMEM memory space; DMA semaphores carry their own space.
+            if getattr(scratch, "memory_space", None) == getattr(pltpu, "VMEM", None):
                 numel = 1
                 shape = getattr(scratch, "shape", ())
                 for d in shape:
@@ -713,7 +716,7 @@ def _pallas_check_dtypes(args: tuple[object, ...]) -> None:
 class _DirectCallKernel:
     """Pre-captured metadata for a direct ``call_custom_kernel`` invocation.
 
-    Built lazily on the first call of a static-shape Pallas kernel and
+    Built lazily on the first call of a Pallas launcher specialization and
     attached to the launcher cache so subsequent calls bypass
     ``JaxCallable.__call__``.  ``sig`` guards against shape changes (mismatch
     falls back to JaxCallable); ``sig_locked`` flips after the first match so
@@ -913,10 +916,12 @@ class _LauncherFastPath:
     """Precomputed per-call state stored on the cached launcher entry."""
 
     __slots__ = (
+        "specialization_key",  # actual argument metadata and scratch shapes
         "ds_pad_required",  # bool|None: any non-zero pad? (None til 1st call)
         "ds_pad_orig_output_arg_indices",  # padded outputs that are also inputs
         "output_only_count",  # number of write-only output tensors
         "output_only_descriptors",  # (out_idx, orig_pos) per output-only result
+        "inplace_output_descriptors",  # (orig_pos, tensor_pos) per aliased output
         "padded_output_arg_indices",  # output args that get padded
         "padded_output_dims_by_arg",  # {arg: [padded dims]} (to slice back)
         "tensor_arg_indices_tuple",  # tensor arg positions (tuple = fast iter)
@@ -928,7 +933,10 @@ class _LauncherFastPath:
         arg_to_tensor_pos: dict[int, int],
         _output_indices: list[int],
         _ds_pad_dims: list[tuple[int, int, int, int]] | None,
+        *,
+        specialization_key: tuple[object, ...] | None = None,
     ) -> None:
+        self.specialization_key = specialization_key
         # Tuple iteration is faster than list in the hot-path comprehension.
         self.tensor_arg_indices_tuple: tuple[int, ...] = tuple(tensor_arg_indices)
 
@@ -936,6 +944,11 @@ class _LauncherFastPath:
             _pallas_output_only_descriptors(_output_indices, arg_to_tensor_pos)
         )
         self.output_only_count: int = len(self.output_only_descriptors)
+        self.inplace_output_descriptors: tuple[tuple[int, int], ...] = tuple(
+            (orig_pos, arg_to_tensor_pos[orig_pos])
+            for orig_pos in _output_indices
+            if orig_pos in arg_to_tensor_pos
+        )
 
         # ``None`` sentinel: filled in on the first call once we know if any pad is non-zero.
         self.ds_pad_required: bool | None = None
@@ -966,6 +979,25 @@ def _pallas_slice_to_orig(
     for dim in dims:
         slices[dim] = slice(None, orig_shape[dim])
     return t[tuple(slices)]
+
+
+def _pallas_restore_output_metadata(
+    result: torch.Tensor, out_tensor: torch.Tensor
+) -> torch.Tensor:
+    # The meta placeholder records the authored allocation's layout and
+    # gradient flag. Keep a matching-layout result without a copy.
+    if result.stride() != out_tensor.stride():
+        restored = torch.empty_strided(
+            result.shape,
+            out_tensor.stride(),
+            dtype=result.dtype,
+            device=result.device,
+        )
+        restored.copy_(result)
+        result = restored
+    if out_tensor.requires_grad and not result.requires_grad:
+        result.requires_grad_(True)
+    return result
 
 
 def _pallas_collect_outputs(
@@ -1005,11 +1037,11 @@ def _pallas_collect_outputs(
     output_only_results: list[object] = []
     for out_idx, orig_pos in output_only_descriptors:
         result = results[out_idx]
+        out_tensor = cast("torch.Tensor", args[orig_pos])
         if not isinstance(result, torch.Tensor):
             # Interpret mode: pallas_call returns JAX arrays; convert to torch.
             # Output-only tensors are allocated on device='meta' to avoid HBM,
             # so route the converted tensor to CPU where interpret mode runs.
-            out_tensor = cast("torch.Tensor", args[orig_pos])
             device = out_tensor.device
             if device.type == "meta":
                 device = torch.device("cpu")
@@ -1019,7 +1051,8 @@ def _pallas_collect_outputs(
             dims = padded_dims_by_arg.get(orig_pos)
             if orig is not None and dims and isinstance(result, torch.Tensor):
                 result = _pallas_slice_to_orig(result, dims, orig.shape)
-        output_only_results.append(result)
+                out_tensor = orig
+        output_only_results.append(_pallas_restore_output_metadata(result, out_tensor))
 
     if not output_only_results:
         return None
@@ -1079,7 +1112,7 @@ def _pallas_invoke_and_return_fast(
         cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
     ]
     if direct_call is not None:
-        # Once the sig matches once, grid-keyed cache + static_shapes makes
+        # Once the sig matches once, the launcher's argument signature makes
         # subsequent sig checks constant-True; skip them on the locked path
         # and call the pre-baked ``invoke`` closure directly.
         if direct_call.sig_locked:
@@ -1098,17 +1131,30 @@ def _pallas_invoke_and_return_fast(
     else:
         results = jax_callable(*input_tensors)  # type: ignore[operator]
 
+    # Alias handlers write into the contiguous launch inputs. Copy only declared
+    # in-place outputs back when contiguity required a temporary. For ds-padding,
+    # this updates the padded argument before the collector unpads it below.
+    for orig_pos, tensor_pos in fast_path.inplace_output_descriptors:
+        original = cast("torch.Tensor", args[orig_pos])
+        contiguous = input_tensors[tensor_pos]
+        if contiguous is not original:
+            original.copy_(contiguous)
+
     output_only_count = fast_path.output_only_count
     if output_only_count == 0 and _orig_output_tensors is None:
         # Hottest path: in-place outputs already written through donated aliases.
         return None
-    # Hot single-output (matmul) short-circuit: skip result post-processing.
+    # Hot single-output (matmul) short-circuit: no sequence or padding work,
+    # but native Torch results still need the authored output metadata.
     if (
         output_only_count == 1
         and _orig_output_tensors is None
         and isinstance(results, torch.Tensor)
     ):
-        return results
+        _, orig_pos = fast_path.output_only_descriptors[0]
+        return _pallas_restore_output_metadata(
+            results, cast("torch.Tensor", args[orig_pos])
+        )
 
     return _pallas_collect_outputs(
         results,
@@ -1526,6 +1572,26 @@ def _pallas_apply_ds_padding(
     return tuple(args_list), orig_output_tensors
 
 
+def _pallas_make_ds_padded_meta_args(
+    args: tuple[object, ...],
+    output_indices: list[int],
+    ds_pad_dims: list[tuple[int, int, int, int]] | None,
+) -> tuple[object, ...]:
+    """Returns ``device='meta'`` stand-ins for ``args`` (ds-padded when needed).
+
+    Avoids leaking device buffers in the ``jit_fn`` closure during compilation.
+    """
+    spec_args = tuple(
+        torch.empty_strided(a.size(), a.stride(), dtype=a.dtype, device="meta")
+        if isinstance(a, torch.Tensor)
+        else a
+        for a in args
+    )
+    if ds_pad_dims:
+        spec_args, _ = _pallas_apply_ds_padding(spec_args, output_indices, ds_pad_dims)
+    return spec_args
+
+
 def _build_matmul_dot_general_jit_fn(
     spec: dict[str, object],
 ) -> Callable[..., object]:
@@ -1610,9 +1676,14 @@ def _pallas_check_vmem_or_raise(
     tensor_arg_indices: list[int],
     output_indices: list[int],
     pallas_aliases: dict[int, int] | None,
+    pipeline_vmem_bytes: int = 0,
 ) -> None:
-    """Estimate the kernel's VMEM footprint and raise if it exceeds the limit."""
-    estimated_vmem = _estimate_pallas_vmem_bytes(
+    """Estimate the kernel's VMEM footprint and raise if it exceeds the limit.
+
+    ``pipeline_vmem_bytes`` covers emit_pipeline block buffers, which the
+    kernel allocates itself and so appear in no spec or scratch shape.
+    """
+    estimated_vmem = pipeline_vmem_bytes + _estimate_pallas_vmem_bytes(
         pl,
         pltpu,
         in_specs,
@@ -1711,7 +1782,7 @@ def _pallas_pl_kernel_jit_fn(
     pipe_in_specs = [all_specs[p] for p in pipe_positions if p < n_inputs]
     pipe_out_specs = [all_specs[p] for p in pipe_positions if p >= n_inputs]
 
-    mesh = pltpu.create_tensorcore_mesh("_helion_core", num_cores=1)  # type: ignore[union-attr]
+    mesh = pltpu.TensorCoreMesh(axis_name="_helion_core", num_cores=1)  # type: ignore[union-attr]
     scratch_kw = _pallas_kernel_scratch_kwarg(pl)
 
     # ``jax.new_ref`` models physical HBM aliases for real TPU execution, but
@@ -1723,6 +1794,8 @@ def _pallas_pl_kernel_jit_fn(
         def interpret_kernel_body(*refs: object) -> None:
             io_any = refs[:n_io]
             scratch_refs = refs[n_io:]
+            for out_pos, in_pos in hbm_alias_input_by_output.items():
+                pltpu.sync_copy(io_any[in_pos], io_any[n_inputs + out_pos])  # type: ignore[union-attr]
             pipe_any = [io_any[p] for p in pipe_positions]
 
             def pipeline_body(*block_refs: object) -> None:
@@ -2033,6 +2106,7 @@ def _pallas_compile_jit_fn(
     _grid_scalar_prefetch_arg_indices: list[int] | None,
     interpret: bool,
     placeholder_fn: Callable[[object], object] | None = None,
+    _pipeline_vmem_bytes: int = 0,
 ) -> _PallasCompileResult:
     """Build the ``pl.kernel`` jit_fn used by the Pallas launcher.
 
@@ -2174,6 +2248,7 @@ def _pallas_compile_jit_fn(
             tensor_arg_indices,
             _output_indices,
             pallas_aliases,
+            _pipeline_vmem_bytes,
         )
 
     if scalar_prefetch_args:
@@ -2266,7 +2341,23 @@ def _pallas_compile_jit_fn(
 
 
 _PALLAS_CACHE_ATTR = "_pallas_cache"
-_PALLAS_SCRATCH_KEY_ATTR = "_pallas_scratch_key"
+
+
+def _pallas_argument_key(args: tuple[object, ...]) -> tuple[object, ...]:
+    """Snapshot actual launcher metadata, including output-only placeholders."""
+    return tuple(
+        (
+            tuple(arg.shape),
+            arg.stride(),
+            arg.storage_offset(),
+            arg.dtype,
+            arg.device,
+            arg.requires_grad,
+        )
+        if isinstance(arg, torch.Tensor)
+        else (type(arg), struct.pack("!d", arg) if type(arg) is float else arg)
+        for arg in args
+    )
 
 
 def _pallas_jax_call(
@@ -2375,6 +2466,7 @@ def _pallas_install_launcher_cache(
     grid: tuple[int, ...],
     args: tuple[object, ...],
     *,
+    specialization_key: tuple[object, ...],
     _output_indices: list[int] | None,
     _inplace_indices: list[int] | None,
     _block_spec_info: _BlockSpecInfo | None,
@@ -2388,6 +2480,7 @@ def _pallas_install_launcher_cache(
     _grid_scalar_prefetch_arg_indices: list[int] | None,
     _uses_remote_copy: bool = False,
     _matmul_dot_general: dict[str, object] | None = None,
+    _pipeline_vmem_bytes: int = 0,
 ) -> tuple[object, ...]:
     """Cache-miss path shared by all Pallas launchers.
 
@@ -2410,11 +2503,7 @@ def _pallas_install_launcher_cache(
 
     output_indices = _output_indices if _output_indices is not None else []
 
-    # Build the pallas specs from ds-padded shapes on a throwaway copy so
-    # ``args`` stays unpadded for the shared invoke below to pad fresh.
-    spec_args = args
-    if _ds_pad_dims:
-        spec_args, _ = _pallas_apply_ds_padding(args, output_indices, _ds_pad_dims)
+    spec_args = _pallas_make_ds_padded_meta_args(args, output_indices, _ds_pad_dims)
 
     _pallas_check_dtypes(spec_args)
 
@@ -2436,6 +2525,7 @@ def _pallas_install_launcher_cache(
         placeholder_fn=functools.partial(
             _pallas_torch_placeholder, interpret=interpret
         ),
+        _pipeline_vmem_bytes=_pipeline_vmem_bytes,
     )
 
     jax_callable = _pallas_build_callable(
@@ -2447,7 +2537,7 @@ def _pallas_install_launcher_cache(
         result.tensor_arg_indices,
         cache_attr=_PALLAS_CACHE_ATTR,
         call_aliases=result.pallas_aliases,
-        trace_key_suffix="",
+        trace_key_suffix=repr(specialization_key),
         interpret=interpret,
         uses_distributed=_uses_remote_copy or _collective_id is not None,
     )
@@ -2457,6 +2547,7 @@ def _pallas_install_launcher_cache(
         result.arg_to_tensor_pos,
         output_indices,
         _ds_pad_dims,
+        specialization_key=specialization_key,
     )
     cache = (
         grid,
@@ -2530,6 +2621,10 @@ def default_pallas_launcher(
     _uses_remote_copy: bool = False,
     _matmul_dot_general: dict[str, object] | None = None,
     _compact_build_worklist: Callable[..., object] | None = None,
+    _compact_fill_worklist: Callable[..., object] | None = None,
+    _compact_upper: int = 0,
+    _compact_sublane: int = 0,
+    _compact_buffer_counts: dict[int, int] | None = None,
     _compact_offset_arg_indices: list[int] | None = None,
     _compact_metadata_fields: list[str] | None = None,
     _compact_owner_ref_pos: int = 0,
@@ -2544,15 +2639,18 @@ def default_pallas_launcher(
     _compact_ordered_offset_arg_index: int = -1,
     _compact_active_mask_arg_index: int = -1,
     _compact_ordered_window: int = 0,
+    _pipeline_vmem_bytes: int = 0,
     **kwargs: object,
 ) -> object:
     """Unified Pallas kernel launcher for TPU (or CPU with interpret=True).
 
     Dispatch is driven entirely by launcher-observable inputs:
 
-    - ``_compact_build_worklist`` present → the kernel builds a
-      dynamic-``num_work`` grid via ``_pallas_compile_compact_jit_fn``
-      (compact-worklist path).
+    - ``_compact_build_worklist`` or ``_compact_fill_worklist`` present → the
+      kernel runs a dynamic-``num_work`` grid via
+      ``_pallas_compile_compact_jit_fn`` (compact-worklist path); the
+      worklist is built by XLA ops before the kernel or, with
+      ``_compact_fill_worklist``, inside it.
     - Otherwise → the standard ``_pallas_compile_jit_fn`` path.
       ``_pallas_compile_jit_fn`` internally chooses between a plain
       ``grid`` + ``BlockSpec`` layout (no scratch) and the
@@ -2568,11 +2666,56 @@ def default_pallas_launcher(
     are excluded from pallas_call inputs to save VMEM.  Their results are
     returned as torch tensors.
     """
-    if _compact_build_worklist is not None and _collective_id is not None:
+    compact = _compact_build_worklist is not None or _compact_fill_worklist is not None
+    if compact and _collective_id is not None:
         raise RuntimeError(
             "Pallas remote_barrier is not supported by compact_worklist kernels"
         )
-    if _compact_build_worklist is not None:
+    if not compact and 0 in grid:
+        # No program executes. Preserve in-place buffers and materialize only
+        # empty output placeholders, whose contents require no initialization.
+        inplace_indices = set(
+            _output_indices or () if _inplace_indices is None else _inplace_indices
+        )
+        empty_outputs = [
+            args[index]
+            for index in (_output_indices or ())
+            if index not in inplace_indices
+        ]
+        if not empty_outputs:
+            return None
+        if all(
+            isinstance(output, torch.Tensor) and output.numel() == 0
+            for output in empty_outputs
+        ):
+            device = next(
+                (
+                    arg.device
+                    for arg in args
+                    if isinstance(arg, torch.Tensor) and arg.device.type != "meta"
+                ),
+                None,
+            )
+            interpret = (
+                _pallas_interpret
+                if _pallas_interpret is not None
+                else _pallas_interpret_enabled()
+            )
+            if device is None and interpret:
+                device = torch.device("cpu")
+            if device is not None:
+                outputs = tuple(
+                    torch.empty_strided(
+                        output.shape,
+                        output.stride(),
+                        dtype=output.dtype,
+                        device=device,
+                        requires_grad=output.requires_grad,
+                    )
+                    for output in cast("list[torch.Tensor]", empty_outputs)
+                )
+                return outputs[0] if len(outputs) == 1 else outputs
+    if compact:
         # Resident-cache correctness backstop: runs EVERY call (the offset arrays are
         # runtime data even when the compiled kernel is cached for this grid), raising
         # rather than silently over-reading the resident window when a source's ordered
@@ -2588,17 +2731,20 @@ def default_pallas_launcher(
     scratch_key = tuple(
         (tuple(shape), dtype, kind) for shape, dtype, kind in (_scratch_shapes or [])
     )
+    specialization_key = (_pallas_argument_key(args), scratch_key)
     cache = getattr(pallas_kernel, _PALLAS_CACHE_ATTR, None)
     if (
         cache is None
         or cache[0] != grid
-        or getattr(pallas_kernel, _PALLAS_SCRATCH_KEY_ATTR, None) != scratch_key
+        or cache[4] is None
+        or cast("_LauncherFastPath", cache[4]).specialization_key != specialization_key
     ):
-        if _compact_build_worklist is not None:
+        if compact:
             cache = _pallas_install_compact_launcher_cache(
                 pallas_kernel,
                 grid,
                 args,
+                specialization_key=specialization_key,
                 _output_indices=_output_indices,
                 _inplace_indices=_inplace_indices,
                 _block_spec_info=_block_spec_info,
@@ -2608,6 +2754,10 @@ def default_pallas_launcher(
                 _ds_pad_dims=_ds_pad_dims,
                 _pallas_interpret=_pallas_interpret,
                 _compact_build_worklist=_compact_build_worklist,
+                _compact_fill_worklist=_compact_fill_worklist,
+                _compact_upper=_compact_upper,
+                _compact_sublane=_compact_sublane,
+                _compact_buffer_counts=_compact_buffer_counts,
                 _compact_offset_arg_indices=_compact_offset_arg_indices,
                 _compact_metadata_fields=_compact_metadata_fields,
                 _compact_owner_ref_pos=_compact_owner_ref_pos,
@@ -2624,6 +2774,7 @@ def default_pallas_launcher(
                 pallas_kernel,
                 grid,
                 args,
+                specialization_key=specialization_key,
                 _output_indices=_output_indices,
                 _inplace_indices=_inplace_indices,
                 _block_spec_info=_block_spec_info,
@@ -2637,8 +2788,8 @@ def default_pallas_launcher(
                 _grid_scalar_prefetch_arg_indices=_grid_scalar_prefetch_arg_indices,
                 _uses_remote_copy=_uses_remote_copy,
                 _matmul_dot_general=_matmul_dot_general,
+                _pipeline_vmem_bytes=_pipeline_vmem_bytes,
             )
-        setattr(pallas_kernel, _PALLAS_SCRATCH_KEY_ATTR, scratch_key)
 
     return _pallas_invoke_cached_launcher(
         pallas_kernel,
@@ -2654,6 +2805,7 @@ def _compact_window_block_spec(
     window: int,
     ref_pos: int,
     scalar_refs: tuple[object, ...],
+    buffer_count: int = 2,
 ) -> object:
     """BlockSpec for one compact-worklist window: up to ``window`` rows of dim 0
     at the runtime row offset in ``scalar_refs[ref_pos]``, other dims full.
@@ -2704,7 +2856,83 @@ def _compact_window_block_spec(
         size = jnp.clip(jnp.int32(_rows) - start, 0, _window)
         return (pl.ds(start, size), *(jnp.int32(0) for _ in range(_nd - 1)))
 
-    return pl.BlockSpec(block_shape, index_map)  # type: ignore[union-attr]
+    mode = None if buffer_count == 2 else pl.Buffered(buffer_count)  # type: ignore[union-attr]
+    return pl.BlockSpec(block_shape, index_map, pipeline_mode=mode)  # type: ignore[union-attr]
+
+
+def _transfers_sublane_tiles(t: object, sublane: int) -> bool:
+    """Whether a compact window is copied as whole sublane tiles.
+
+    Then the tensor is viewed as ``(rows // sublane, sublane, cols)`` and sliced
+    on the untiled leading dim, which copies faster than slicing a dynamic row
+    count on the tiled row dim of ``(rows, cols)``.
+    """
+    return int(t.ndim) == 2 and int(t.shape[0]) % sublane == 0  # type: ignore[attr-defined]
+
+
+def _sublane_tile_view(ref: object, sublane: int) -> object:
+    """``ref`` of shape ``(rows, *rest)`` viewed as ``(rows // sublane, sublane,
+    *rest)`` (see ``_transfers_sublane_tiles``)."""
+    rows, *rest = ref.shape  # type: ignore[attr-defined]
+    return ref.reshape(rows // sublane, sublane, *rest)  # type: ignore[attr-defined]
+
+
+def _compact_aligned_window_block_spec(
+    t: object,
+    window: int,
+    sublane: int,
+    start_ref: object,
+    extent_ref: object,
+    num_work_ref: object | None,
+    buffer_count: int,
+) -> object:
+    """BlockSpec for a sublane-aligned compact window (in-kernel worklist).
+
+    ``fill_owner_tiles`` splits each owner at ``sublane``-aligned rows, so work
+    item ``wid``'s rows ``[start, end)`` lie in ``[start - start % sublane,
+    cdiv(end, sublane) * sublane)`` of at most ``window`` rows.
+
+    An output window (``num_work_ref`` given) ends at ``end - end % sublane``
+    instead (except on the last work item) because ``ordered_carry`` holds each
+    owner's partial last sublane tile for the next work item to fold and write.
+
+    With ``_transfers_sublane_tiles`` the spec is over the
+    ``_sublane_tile_view`` of ``t``.
+    """
+    from jax.experimental import pallas as pl
+    import jax.numpy as jnp
+
+    rows = int(t.shape[0])  # type: ignore[attr-defined]
+    ndim = int(t.ndim)  # type: ignore[attr-defined]
+    assert window % sublane == 0, (sublane, window)
+    in_tiles = _transfers_sublane_tiles(t, sublane)
+
+    def index_map(wid: object) -> tuple[object, ...]:
+        start = start_ref[wid]  # type: ignore[index]
+        end = start + extent_ref[wid]  # type: ignore[index]
+        # In sublane tiles: [lo, hi) holds rows [start, end).
+        lo = start // sublane
+        hi = (end + sublane - 1) // sublane
+        if num_work_ref is not None:
+            last = wid == num_work_ref[0] - 1  # type: ignore[index]
+            hi = jnp.where(last, hi, end // sublane)
+        if not in_tiles:
+            lo = pl.multiple_of(lo * sublane, sublane)
+            hi *= sublane
+        hi = jnp.minimum(hi, rows // sublane if in_tiles else rows)
+        return (
+            pl.ds(lo, hi - lo),
+            *(jnp.int32(0) for _ in range(ndim if in_tiles else ndim - 1)),
+        )
+
+    leading = (
+        (pl.BoundedSlice(window // sublane), sublane)
+        if in_tiles
+        else (pl.BoundedSlice(window),)
+    )
+    block_shape = (*leading, *t.shape[1:])  # type: ignore[attr-defined]
+    mode = None if buffer_count == 2 else pl.Buffered(buffer_count)
+    return pl.BlockSpec(block_shape, index_map, pipeline_mode=mode)
 
 
 def _pallas_compact_in_out_specs(
@@ -2725,6 +2953,10 @@ def _pallas_compact_in_out_specs(
     ordered_aligned_set: set[int] | None = None,
     range_start_ref_pos: int = -1,
     ordered_window: int = 0,
+    sublane: int = 0,
+    num_work_ref: object | None = None,
+    tile_extent_ref_pos: int = 2,
+    buffer_counts: dict[int, int] | None = None,
 ) -> tuple[list[object], object]:
     """Build in/out BlockSpecs for the compact-worklist emit_pipeline.
 
@@ -2736,17 +2968,34 @@ def _pallas_compact_in_out_specs(
     across work items; everything else is full/SMEM.  ``scalar_refs`` are the SMEM refs
     holding the worklist metadata tables; every ``index_map`` receives only
     ``wid`` and closes over them.
+
+    A nonzero ``sublane`` (in-kernel worklist) slices the compact tensors at
+    sublane-aligned rows instead (``_compact_aligned_window_block_spec``);
+    ``num_work_ref`` is then the SMEM ``num_work`` scalar. ``buffer_counts``
+    maps an input's arg index to its pipeline buffer count (default 2).
     """
     aligned_set = aligned_set or set()
     ordered_aligned_set = ordered_aligned_set or set()
+    buffer_counts = buffer_counts or {}
     all_positions = sorted(set(tensor_arg_indices) | set(output_indices))
     arg_to_tpos = {orig: tpos for tpos, orig in enumerate(all_positions)}
 
-    def _spec_for(idx: int) -> object:
+    def _spec_for(idx: int, is_output: bool) -> object:
         if idx in hbm_set:
             return pl.BlockSpec(memory_space=pltpu.HBM)  # type: ignore[union-attr]
         t = args[idx]
         assert _is_torch_tensor_or_jax_array(t)
+        buffer_count = 2 if is_output else buffer_counts.get(idx, 2)
+        if idx in aligned_set and sublane:
+            return _compact_aligned_window_block_spec(
+                t,
+                compact_block,
+                sublane,
+                scalar_refs[tile_start_ref_pos],
+                scalar_refs[tile_extent_ref_pos],
+                num_work_ref if is_output else None,
+                buffer_count,
+            )
         if idx in aligned_set:
             # compact_aligned_load / compact_exact_store: one compact_block-row
             # window at tile_start, so Pallas prefetches and double-buffers both
@@ -2754,7 +3003,7 @@ def _pallas_compact_in_out_specs(
             # sizing and the tensor-end hazard: _compact_window_block_spec.
             # Windowed on dim 0 only: emit_pipeline rejects it on the lane dim.
             return _compact_window_block_spec(
-                t, compact_block, tile_start_ref_pos, scalar_refs
+                t, compact_block, tile_start_ref_pos, scalar_refs, buffer_count
             )
         if idx in ordered_aligned_set:
             # Resident caching: per-range resident window sized ``ordered_window``
@@ -2787,11 +3036,14 @@ def _pallas_compact_in_out_specs(
                     )
 
                 mem = pltpu.SMEM if idx in smem_set else None  # type: ignore[union-attr]
-                return pl.BlockSpec(block_shape, index_map, memory_space=mem)  # type: ignore[union-attr]
+                mode = None if buffer_count == 2 else pl.Buffered(buffer_count)  # type: ignore[union-attr]
+                return pl.BlockSpec(  # type: ignore[union-attr]
+                    block_shape, index_map, memory_space=mem, pipeline_mode=mode
+                )
         return _pallas_make_block_spec(pl, jnp, pltpu, t, entry, idx in smem_set)
 
-    in_specs = [_spec_for(idx) for idx in tensor_arg_indices]
-    out_list = [_spec_for(idx) for idx in output_indices]
+    in_specs = [_spec_for(idx, False) for idx in tensor_arg_indices]
+    out_list = [_spec_for(idx, True) for idx in output_indices]
     out_specs = out_list if len(out_list) > 1 else out_list[0]
     return in_specs, out_specs
 
@@ -2841,11 +3093,15 @@ def _pallas_compile_compact_jit_fn(
     _scratch_shapes: list[object] | None,
     _smem_arg_indices: list[int] | None,
     _hbm_arg_indices: list[int] | None,
-    build_worklist: Callable[..., object],
     offset_arg_indices: list[int],
     metadata_fields: list[str],
     owner_ref_pos: int,
     num_scalar_prefetch: int,
+    build_worklist: Callable[..., object] | None = None,
+    fill_worklist: Callable[..., object] | None = None,
+    upper: int = 0,
+    sublane: int = 0,
+    buffer_counts: dict[int, int] | None = None,
     aligned_arg_indices: list[int] | None = None,
     tile_start_ref_pos: int = 1,
     compact_block: int = 1,
@@ -2855,10 +3111,19 @@ def _pallas_compile_compact_jit_fn(
     interpret: bool = False,
     placeholder_fn: Callable[[object], object] | None = None,
 ) -> _PallasCompileResult:
-    """Build the compact-worklist jit_fn: build metadata in-jit -> dynamic grid."""
+    """Build the compact-worklist jit_fn: build metadata in-jit -> dynamic grid.
+
+    ``build_worklist`` builds the metadata with XLA ops before the kernel.
+    ``fill_worklist`` instead runs inside the kernel and writes it into SMEM
+    tables of ``upper`` entries; the compact tensors are then sliced at
+    ``sublane``-aligned rows (``_pallas_compact_in_out_specs``). Exactly one
+    of the two is given.
+    """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     import jax.numpy as jnp
+
+    assert (build_worklist is None) != (fill_worklist is None)
 
     (
         tensor_arg_indices,
@@ -2909,8 +3174,121 @@ def _pallas_compile_compact_jit_fn(
     pass_positions = hbm_in_positions | {n_inputs + p for p in hbm_out_positions}
     pipe_positions = [p for p in range(n_io) if p not in pass_positions]
     num_launch_scalar_prefetch = num_scalar_prefetch + 1
+    tile_extent_ref_pos = (
+        metadata_fields.index("tile_extents")
+        if "tile_extents" in metadata_fields
+        else -1
+    )
+    # In-kernel worklist: the kernel reads an SMEM offsets tensor from the SMEM
+    # copy ``fill_worklist`` reads, so that tensor is not pipelined.
+    smem_offset_tpos = [
+        tp
+        for tp, idx in zip(offset_tpos, offset_arg_indices, strict=True)
+        if fill_worklist is not None and idx in smem_set
+    ]
+    pipe_positions = [p for p in pipe_positions if p not in smem_offset_tpos]
+
+    def run_pipeline(
+        io_any: tuple[object, ...],
+        metadata_smem: tuple[object, ...],
+        kernel_scratch: tuple[object, ...],
+        num_work_smem: object,
+        smem_inputs: dict[int, object],
+    ) -> None:
+        in_specs, out_specs = _pallas_compact_in_out_specs(
+            pl,
+            jnp,
+            pltpu,
+            args,
+            tensor_arg_indices,
+            _output_indices,
+            _block_spec_info,
+            smem_set,
+            hbm_set,
+            owner_ref_pos,
+            metadata_smem,
+            aligned_set,
+            tile_start_ref_pos,
+            compact_block,
+            ordered_set,
+            range_start_ref_pos,
+            ordered_window,
+            sublane=sublane,
+            num_work_ref=num_work_smem,
+            tile_extent_ref_pos=tile_extent_ref_pos,
+            buffer_counts=buffer_counts,
+        )
+        out_specs_seq = (
+            list(out_specs) if isinstance(out_specs, (list, tuple)) else [out_specs]
+        )
+        all_specs = list(in_specs) + out_specs_seq
+        pipe_in_specs = [all_specs[p] for p in pipe_positions if p < n_inputs]
+        pipe_out_specs = [all_specs[p] for p in pipe_positions if p >= n_inputs]
+        # Tensors sliced in whole sublane tiles (_transfers_sublane_tiles): the
+        # pipeline moves (tiles, sublane, cols) blocks of their sublane-tile
+        # view, and the kernel sees each block as the (compact_block, cols)
+        # window it was generated for.
+        tiled = {
+            p
+            for p, idx in enumerate([*tensor_arg_indices, *_output_indices])
+            if sublane
+            and idx in aligned_set
+            and _transfers_sublane_tiles(args[idx], sublane)
+        }
+        pipe_any = [
+            _sublane_tile_view(io_any[p], sublane) if p in tiled else io_any[p]
+            for p in pipe_positions
+        ]
+
+        def pipeline_body(*block_refs: object) -> None:
+            merged = list(io_any)
+            for p, ref in smem_inputs.items():
+                merged[p] = ref
+            for p, block in zip(pipe_positions, block_refs, strict=True):
+                if p in tiled:
+                    block = block.reshape(compact_block, *block.shape[2:])  # type: ignore[attr-defined]
+                merged[p] = block
+            reordered_kernel(*metadata_smem, *merged, *kernel_scratch)  # type: ignore[operator]
+
+        # Correctness relies on emit_pipeline running grid steps
+        # sequentially in ascending order (a later work item re-writes
+        # the previous item's spilled store rows) and re-fetching an
+        # input block only when its index map changes (owner-indexed
+        # k/v reuse).
+        pltpu.emit_pipeline(  # type: ignore[union-attr]
+            pipeline_body,
+            # num_work may be 0 (empty batch): zero steps, empty output.
+            grid=(num_work_smem[0],),  # type: ignore[index]
+            in_specs=pipe_in_specs,
+            out_specs=pipe_out_specs,
+        )(*pipe_any)
+
+    def kernel_call(
+        kernel_body: Callable[..., None], all_scratch: list[object]
+    ) -> Callable[..., object]:
+        mesh = pltpu.TensorCoreMesh(axis_name="_helion_core", num_cores=1)
+        return pl.kernel(  # type: ignore[union-attr]
+            kernel_body,
+            out_shape_arg,
+            mesh=mesh,
+            # scratch kwarg name is version-dependent (scratch_shapes vs
+            # scratch_types); pass whichever this pallas exposes.
+            **{_pallas_kernel_scratch_kwarg(pl): all_scratch},  # pyrefly: ignore[bad-argument-type]
+            compiler_params=pltpu.CompilerParams(  # pyrefly: ignore[bad-instantiation]
+                # The device capacity is also the largest scoped-Vmem XLA will
+                # accept, so never request more: a bare kernel call is clamped
+                # down with a warning, but the same request inside a shard_map
+                # is rejected outright (INVALID_ARGUMENT; see
+                # https://openxla.org/xla/errors/error_0200).
+                # Resident caching sizes its physical window conservatively
+                # from this capacity during backend setup.
+                vmem_limit_bytes=_get_vmem_limit_bytes(pltpu, interpret),
+            ),
+            interpret=interpret,
+        )
 
     def jit_fn(*jax_inputs: object) -> object:
+        assert build_worklist is not None
         offsets = [jax_inputs[tp] for tp in offset_tpos]
         metadata = build_worklist(*offsets)
         # Keep the dynamic grid bound explicit rather than closing over the
@@ -2943,79 +3321,47 @@ def _pallas_compile_compact_jit_fn(
             scalar_smem = rest[n_kernel_scratch:]
             for src, dst in zip(scalar_any, scalar_smem, strict=True):
                 pltpu.sync_copy(src, dst)  # type: ignore[union-attr]
-            num_work_smem = scalar_smem[0]
-            metadata_smem = scalar_smem[1:]
-
-            in_specs, out_specs = _pallas_compact_in_out_specs(
-                pl,
-                jnp,
-                pltpu,
-                args,
-                tensor_arg_indices,
-                _output_indices,
-                _block_spec_info,
-                smem_set,
-                hbm_set,
-                owner_ref_pos,
-                tuple(metadata_smem),
-                aligned_set,
-                tile_start_ref_pos,
-                compact_block,
-                ordered_set,
-                range_start_ref_pos,
-                ordered_window,
+            run_pipeline(
+                io_any, tuple(scalar_smem[1:]), kernel_scratch, scalar_smem[0], {}
             )
-            out_specs_seq = (
-                list(out_specs) if isinstance(out_specs, (list, tuple)) else [out_specs]
+
+        return kernel_call(kernel_body, all_scratch)(*scalar_prefetch, *jax_inputs)
+
+    def fill_jit_fn(*jax_inputs: object) -> object:
+        assert fill_worklist is not None
+        assert upper > 0
+        offset_types = [
+            pltpu.SMEM(tuple(jax_inputs[tp].shape), jax_inputs[tp].dtype)  # type: ignore[union-attr,attr-defined]
+            for tp in offset_tpos
+        ]
+        table_types = [
+            pltpu.SMEM((1,), jnp.int32),  # type: ignore[union-attr]
+            *(pltpu.SMEM((upper,), jnp.int32) for _ in metadata_fields),  # type: ignore[union-attr]
+        ]
+        all_scratch: list[object] = [*scratch_shapes, *offset_types, *table_types]
+        tables_at = n_io + n_kernel_scratch + len(offset_tpos)
+
+        def kernel_body(*refs: object) -> None:
+            io_any = refs[:n_io]
+            kernel_scratch = refs[n_io : n_io + n_kernel_scratch]
+            offset_smem = refs[n_io + n_kernel_scratch : tables_at]
+            num_work_smem, *metadata_smem = refs[tables_at:]
+            for tp, dst in zip(offset_tpos, offset_smem, strict=True):
+                pltpu.sync_copy(io_any[tp], dst)  # type: ignore[union-attr]
+            fill_worklist(*offset_smem, num_work_smem, *metadata_smem)
+            smem_inputs = {
+                tp: ref
+                for tp, ref in zip(offset_tpos, offset_smem, strict=True)
+                if tp in smem_offset_tpos
+            }
+            run_pipeline(
+                io_any, tuple(metadata_smem), kernel_scratch, num_work_smem, smem_inputs
             )
-            all_specs = list(in_specs) + out_specs_seq
-            pipe_in_specs = [all_specs[p] for p in pipe_positions if p < n_inputs]
-            pipe_out_specs = [all_specs[p] for p in pipe_positions if p >= n_inputs]
-            pipe_any = [io_any[p] for p in pipe_positions]
 
-            def pipeline_body(*block_refs: object) -> None:
-                merged = list(io_any)
-                for p, block in zip(pipe_positions, block_refs, strict=True):
-                    merged[p] = block
-                reordered_kernel(*metadata_smem, *merged, *kernel_scratch)  # type: ignore[operator]
-
-            # Correctness relies on emit_pipeline running grid steps
-            # sequentially in ascending order (a later work item re-writes
-            # the previous item's spilled store rows) and re-fetching an
-            # input block only when its index map changes (owner-indexed
-            # k/v reuse).
-            pltpu.emit_pipeline(  # type: ignore[union-attr]
-                pipeline_body,
-                # num_work may be 0 (empty batch): zero steps, empty output.
-                grid=(num_work_smem[0],),  # type: ignore[index]
-                in_specs=pipe_in_specs,
-                out_specs=pipe_out_specs,
-            )(*pipe_any)
-
-        mesh = pltpu.create_tensorcore_mesh("_helion_core", num_cores=1)  # type: ignore[union-attr]
-        call = pl.kernel(  # type: ignore[union-attr]
-            kernel_body,
-            out_shape_arg,
-            mesh=mesh,
-            # scratch kwarg name is version-dependent (scratch_shapes vs
-            # scratch_types); pass whichever this pallas exposes.
-            **{_pallas_kernel_scratch_kwarg(pl): all_scratch},  # pyrefly: ignore[bad-argument-type]
-            compiler_params=pltpu.CompilerParams(  # pyrefly: ignore[bad-instantiation]
-                # The device capacity is also the largest scoped-Vmem XLA will
-                # accept, so never request more: a bare kernel call is clamped
-                # down with a warning, but the same request inside a shard_map
-                # is rejected outright (INVALID_ARGUMENT; see
-                # https://openxla.org/xla/errors/error_0200).
-                # Resident caching sizes its physical window conservatively
-                # from this capacity during backend setup.
-                vmem_limit_bytes=_get_vmem_limit_bytes(pltpu, interpret),
-            ),
-            interpret=interpret,
-        )
-        return call(*scalar_prefetch, *jax_inputs)
+        return kernel_call(kernel_body, all_scratch)(*jax_inputs)
 
     return _PallasCompileResult(
-        jit_fn=_x64_scoped_jit_fn(jit_fn),
+        jit_fn=_x64_scoped_jit_fn(jit_fn if fill_worklist is None else fill_jit_fn),
         tensor_arg_indices=tensor_arg_indices,
         output_only_indices=output_only_indices,
         arg_to_tensor_pos=arg_to_tensor_pos,
@@ -3029,6 +3375,7 @@ def _pallas_install_compact_launcher_cache(
     grid: tuple[int, ...],
     args: tuple[object, ...],
     *,
+    specialization_key: tuple[object, ...],
     _output_indices: list[int] | None,
     _inplace_indices: list[int] | None,
     _block_spec_info: _BlockSpecInfo | None,
@@ -3037,7 +3384,6 @@ def _pallas_install_compact_launcher_cache(
     _hbm_arg_indices: list[int] | None,
     _ds_pad_dims: list[tuple[int, int, int, int]] | None,
     _pallas_interpret: bool | None,
-    _compact_build_worklist: Callable[..., object],
     _compact_offset_arg_indices: list[int] | None,
     _compact_metadata_fields: list[str] | None,
     _compact_owner_ref_pos: int,
@@ -3045,6 +3391,12 @@ def _pallas_install_compact_launcher_cache(
     _compact_aligned_arg_indices: list[int] | None,
     _compact_tile_start_ref_pos: int,
     _compact_block: int,
+    _compact_build_worklist: Callable[..., object] | None = None,
+    # In-kernel worklist (``_fill_worklist``) params.
+    _compact_fill_worklist: Callable[..., object] | None = None,
+    _compact_upper: int = 0,
+    _compact_sublane: int = 0,
+    _compact_buffer_counts: dict[int, int] | None = None,
     # Resident-cache (owner-cache) compile params; default to inactive so a
     # non-resident compact kernel compiles unchanged.
     _compact_ordered_aligned_arg_indices: list[int] | None = None,
@@ -3073,9 +3425,7 @@ def _pallas_install_compact_launcher_cache(
         _ensure_torch_tpu_cpu_export_info()
     output_indices = _output_indices if _output_indices is not None else []
 
-    spec_args = args
-    if _ds_pad_dims:
-        spec_args, _ = _pallas_apply_ds_padding(args, output_indices, _ds_pad_dims)
+    spec_args = _pallas_make_ds_padded_meta_args(args, output_indices, _ds_pad_dims)
     _pallas_check_dtypes(spec_args)
 
     result = _pallas_compile_compact_jit_fn(
@@ -3088,6 +3438,10 @@ def _pallas_install_compact_launcher_cache(
         _smem_arg_indices=_smem_arg_indices,
         _hbm_arg_indices=_hbm_arg_indices,
         build_worklist=_compact_build_worklist,
+        fill_worklist=_compact_fill_worklist,
+        upper=_compact_upper,
+        sublane=_compact_sublane,
+        buffer_counts=_compact_buffer_counts,
         offset_arg_indices=_compact_offset_arg_indices or [],
         metadata_fields=_compact_metadata_fields or [],
         owner_ref_pos=_compact_owner_ref_pos,
@@ -3113,7 +3467,7 @@ def _pallas_install_compact_launcher_cache(
         result.tensor_arg_indices,
         cache_attr=_PALLAS_CACHE_ATTR,
         call_aliases=result.pallas_aliases,
-        trace_key_suffix="",
+        trace_key_suffix=repr(specialization_key),
         interpret=interpret,
     )
     fast_path = _LauncherFastPath(
@@ -3121,6 +3475,7 @@ def _pallas_install_compact_launcher_cache(
         result.arg_to_tensor_pos,
         output_indices,
         _ds_pad_dims,
+        specialization_key=specialization_key,
     )
     cache = (
         grid,

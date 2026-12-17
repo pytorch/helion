@@ -1,14 +1,104 @@
 from __future__ import annotations
 
 import ast
+import copy
+import functools
+from itertools import starmap
 from typing import TYPE_CHECKING
+from typing import Literal
+from typing import NamedTuple
+from typing import cast
+
+import sympy
+import torch
+from torch.fx import Node
+from torch.fx import map_arg
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from .fx_side_effects import is_impure_node
+from .tile_dependency import Unsupported
+from .tile_dependency import _holds
+from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import index_ranges
+from .tile_dependency import kernel_evaluator
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Iterator
+    from collections.abc import Sequence
+
+    from torch.fx.node import Argument
+
+    from .backend import Backend
+    from .device_ir import DeviceIR
     from .device_ir import GraphInfo
+    from .host_function import HostFunction
+    from .inductor_lowering import CodegenState
+    from .tile_dependency import CoordinateDomain
+    from .tile_dependency import Range
+    from .tile_dependency import _Evaluator
 
 
-# fx node meta key marking a load that must be preceded by ``tl.debug_barrier()``.
+# fx node meta key marking an access (a load, a store, an atomic, or an
+# ``hl.inline_triton`` or ``hl.triton_kernel`` snippet) that must be preceded
+# by a CTA barrier.
 INTRA_LOOP_RAW_BARRIER_META = "_needs_debug_barrier_before"
+# The tensors whose pending writes that barrier flushes (None for a write
+# through device pointers, which may reach any memory).
+INTRA_LOOP_RAW_BARRIER_FLUSHES_META = "_debug_barrier_before_flushes"
+# The tensors whose pending reads that barrier completes, of those a write of
+# the kernel may reach (None for a read through device pointers).
+INTRA_LOOP_RAW_BARRIER_COMPLETES_META = "_debug_barrier_before_completes"
+# fx node meta key on a store an earlier iteration's copy of which it may
+# overwrite with no barrier between (``_meets``): through TMA it drains first,
+# and in a warp-specialized loop it stores through pointers instead.
+RESTORES_ITSELF_META = "_restores_its_earlier_store"
+# The storage of an access through device pointers (a stack tensor): no
+# storage id, as ``id`` is never 0.
+_THROUGH_POINTERS = 0
+
+
+def emit_intra_loop_raw_barrier(
+    state: CodegenState, accessed: torch.Tensor | None = None, *, full: bool = False
+) -> None:
+    """The barrier ``mark_intra_loop_raw_barriers`` asks for before the node
+    ``state`` lowers: an access of ``accessed`` (a load, a store or an
+    atomic), or an ``hl.inline_triton`` or ``hl.triton_kernel`` snippet, that
+    may meet another thread's access earlier in its loop body or in an
+    earlier iteration of its loop.  ``full`` asks for the barrier that drains
+    TMA stores even after reads alone."""
+    if state.fx_node is not None and state.fx_node.meta.get(
+        INTRA_LOOP_RAW_BARRIER_META
+    ):
+        from .cross_loop_codegen import _allocation
+        from .cross_loop_codegen import _covering
+
+        flushed = state.fx_node.meta[INTRA_LOOP_RAW_BARRIER_FLUSHES_META]
+        # After other threads' reads alone, bar.sync completes them; a write
+        # among the pending accesses may be a TMA store, which it drains.
+        statements = (
+            state.device_function.cta_barrier()
+            if flushed or full
+            else state.device_function.cta_read_barrier()
+        )
+        ordered = (
+            accessed,
+            *flushed,
+            *state.fx_node.meta[INTRA_LOOP_RAW_BARRIER_COMPLETES_META],
+        )
+        tensors = [tensor for tensor in ordered if tensor is not None]
+        # Its fence orders reads of the access's tensor, of what it flushes
+        # and of what it completes alone: a ring partition reading none of
+        # that drops the fence (and the loop it would replay for it).  Not
+        # after an access through device pointers (None).
+        if len(tensors) == len(ordered):
+            statements = _covering(
+                state.device_function,
+                statements,
+                frozenset(_allocation(tensor) for tensor in tensors),
+            )
+        for statement in statements:
+            state.add_statement(statement)
 
 
 # A root shared by every kernel argument: the caller may pass one tensor twice
@@ -172,179 +262,1153 @@ def _is_fresh_allocation(call: ast.Call) -> bool:
     return func.attr in _FRESH_TENSOR_METHODS
 
 
-def _storage_ids(graphs: list[GraphInfo], graph_id: int, obj: object) -> set[int]:
-    import torch
+def _storage_id(tensor: torch.Tensor) -> int:
+    """The ``id`` of ``tensor``'s untyped storage, where tensor arguments that
+    overlap at runtime count as one storage
+    (``CompileEnvironment.input_storage_aliases``).  (A test may run a walk
+    outside of a compile.)"""
+    from .compile_environment import CompileEnvironment
 
+    storage = id(tensor.untyped_storage())
+    if CompileEnvironment.has_current():
+        return CompileEnvironment.current().input_storage_aliases.get(storage, storage)
+    return storage
+
+
+def _storage_ids(graphs: Sequence[GraphInfo], graph_id: int, obj: object) -> set[int]:
+    return set(_storage_tensors(graphs, graph_id, obj))
+
+
+def _storage_tensors(
+    graphs: Sequence[GraphInfo], graph_id: int, obj: object
+) -> dict[int, torch.Tensor]:
+    """The storages ``obj`` (a node, or nodes) may name, by ``id`` of their
+    untyped storage, each with a (fake) tensor viewing it."""
     from .device_ir import NodeArgsGraphInfo
 
     if isinstance(obj, (list, tuple)):
-        result: set[int] = set()
+        result: dict[int, torch.Tensor] = {}
         for item in obj:
-            result.update(_storage_ids(graphs, graph_id, item))
+            result.update(_storage_tensors(graphs, graph_id, item))
         return result
     if not isinstance(obj, torch.fx.Node):
-        return set()
+        return {}
     graph_info = graphs[graph_id]
     value = obj.meta.get("val")
-    result = {id(value.untyped_storage())} if isinstance(value, torch.Tensor) else set()
+    result = {_storage_id(value): value} if isinstance(value, torch.Tensor) else {}
     if (
         obj.op == "placeholder"
         and obj.graph is graph_info.graph
         and isinstance(graph_info, NodeArgsGraphInfo)
     ):
         result.update(
-            _storage_ids(graphs, graph_id, graph_info.placeholder_to_outer_arg(obj))
+            _storage_tensors(graphs, graph_id, graph_info.placeholder_to_outer_arg(obj))
         )
     if result:
         return result
     for arg in obj.args:
-        result.update(_storage_ids(graphs, graph_id, arg))
+        result.update(_storage_tensors(graphs, graph_id, arg))
     return result
+
+
+def memory_write_target(node: Node) -> Argument | None:
+    """The target of an ordinary Helion store or atomic operation."""
+    from ..language import _MEMORY_OPS
+    from ..language.memory_ops import load
+
+    if node.target in _MEMORY_OPS and node.target is not load:
+        return node.args[0]
+    return None
+
+
+def reaches_through_pointers(target: object) -> bool:
+    """Whether a memory op's ``target`` (its first argument) is a stack
+    tensor, ``(tensor_like, dev_ptrs)``: the op reaches whatever memory its
+    device pointers name, which no storage of the kernel bounds."""
+    return isinstance(target, (list, tuple))
+
+
+def opaque_access_target(node: Node) -> list[Node] | None:
+    """What an op with side effects that is no load, store, atomic or control
+    flow may read and write: every input it gets that may name the kernel's
+    memory (``hl.inline_triton`` and ``hl.triton_kernel`` may access any
+    pointer they are given, as may a distributed copy or barrier), or None
+    for any other node.  A value the device code computed names no memory:
+    an op given only such values reaches none (``hl.device_print`` of a
+    loaded element, a random op, an in-place op on a tile), and is None too.
+    ``_phi`` is impure only so that DCE keeps loop carries, and a prefetch
+    orders nothing."""
+    from ..language import memory_ops
+    from ..language._tracing_ops import _for_loop
+    from ..language._tracing_ops import _for_loop_step
+    from ..language._tracing_ops import _if
+    from ..language._tracing_ops import _phi
+    from ..language._tracing_ops import _while_loop
+    from .host_function import HostFunction
+
+    if (
+        node.op != "call_function"
+        or not is_impure_node(node)
+        or node.target
+        in (_phi, memory_ops.prefetch, _for_loop, _for_loop_step, _if, _while_loop)
+        or memory_write_target(node) is not None
+    ):
+        return None
+    memory = {
+        id(tensor.untyped_storage())
+        for tensor in HostFunction.current().tensor_to_origin
+    }
+
+    def names_memory(arg: Node) -> bool:
+        value = arg.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            return id(value.untyped_storage()) in memory
+        # A scalar is no pointer; anything else (a stack tensor) may be one.
+        return not isinstance(
+            value, (torch.SymInt, torch.SymFloat, torch.SymBool, int, float, bool)
+        )
+
+    inputs = [arg for arg in node.all_input_nodes if names_memory(arg)]
+    return inputs or None
+
+
+class MemoryEffect(NamedTuple):
+    """One access of an op (``memory_effects``): the argument it reaches memory
+    through (``target``: a tensor's node, else device pointers, which may name
+    any storage: a stack tensor's ``(tensor_like, dev_ptrs)`` or an opaque op's
+    input of no tensor, ``target_tensor`` None); whether it reads, writes, or
+    is an atomic, which reads and then writes; and how it reaches its elements
+    (``reach``): those the op's own subscript indexes (``"indexed"``; a packed
+    load's flat offsets), the one element of a rank-zero tensor the subscript
+    loads as a coordinate (``"coordinate"``), or any, through the pointer an
+    opaque op is given (``"opaque"``)."""
+
+    target: Argument
+    kind: Literal["read", "write", "atomic"]
+    reach: Literal["indexed", "coordinate", "opaque"] = "indexed"
+
+
+def memory_effects(node: Node) -> list[MemoryEffect]:
+    """What ``node`` does to memory, the one classification every analysis of
+    the device IR takes its accesses from: a load or packed load
+    (``flat_offset_loads``) reads its tensor, a store writes it, an atomic
+    updates it, each first, then reads every rank-zero host tensor its
+    subscript takes as a coordinate (which the generated code loads); an
+    opaque op (``opaque_access_target``) reads, then writes, every input it is
+    given; nothing for any other node."""
+    from ..language import memory_ops
+    from .host_function import HostFunction
+
+    if node.op != "call_function":
+        return []
+    if node.target in flat_offset_loads():
+        return [MemoryEffect(node.args[0], "read")]
+    if node.target is memory_ops.load:
+        effects = [MemoryEffect(node.args[0], "read")]
+    elif (target := memory_write_target(node)) is not None:
+        kind = "write" if node.target is memory_ops.store else "atomic"
+        effects = [MemoryEffect(target, kind)]
+    else:
+        inputs = opaque_access_target(node) or []
+        return [
+            MemoryEffect(arg, kind, "opaque")
+            for kind in ("read", "write")
+            for arg in inputs
+        ]
+    index = node.args[1]
+    for entry in index if isinstance(index, (list, tuple)) else ():
+        value = entry.meta.get("val") if isinstance(entry, Node) else None
+        if (
+            isinstance(value, torch.Tensor)
+            and value.ndim == 0
+            # Outside a compile (a seed heuristic's walk), any may be one.
+            and (
+                not HostFunction.has_current()
+                or value in HostFunction.current().tensor_to_origin
+            )
+        ):
+            effects.append(MemoryEffect(entry, "read", "coordinate"))
+    return effects
+
+
+def target_tensor(target: object) -> torch.Tensor | None:
+    """The (fake) tensor a ``MemoryEffect``'s target names, None for device
+    pointers."""
+    value = target.meta.get("val") if isinstance(target, Node) else None
+    return value if isinstance(value, torch.Tensor) else None
 
 
 def graph_memory_access_storage_ids(
     graphs: list[GraphInfo], graph_id: int
 ) -> tuple[set[int], set[int]]:
-    """Return storage identities read and written by a graph and its subgraphs."""
-    from ..language import memory_ops
+    """Return storage identities read and written by a graph and its subgraphs
+    (``graph_accesses``: an atomic both reads and writes its target)."""
+    accesses = graph_accesses(graphs, graph_id).accesses
+    reads = {a.storage for a in accesses if a.kind != "write"}
+    writes = {a.storage for a in accesses if a.kind != "read"}
+    return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
+
+
+def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
+    """Rank-zero host tensors an indexed memory operation loads as coordinates
+    (``memory_effects``' coordinate reads; ``host`` is the current one)."""
+    for effect in memory_effects(node):
+        if effect.reach == "coordinate":
+            # pyrefly: ignore [missing-attribute]
+            yield effect.target.meta["val"]
+
+
+def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
+    """Apply triton#8259 to the storage actually read and written by a loop.
+
+    The AST pin recognizes the original host names. The device graph also
+    sees a host tensor accessed by a local name, normalized keyword calls
+    and the overlap partition in the binding's cache key.
+    """
+    from .compile_environment import CompileEnvironment
+    from .device_ir import ForLoopGraphInfo
+
+    env = CompileEnvironment.current()
+    specs = env.config_spec.range_num_stages
+    if not specs:
+        return
+    from .host_function import HostFunction
+
+    inputs = {_storage_id(tensor) for tensor in env.input_sources}
+    host = HostFunction.current()
+
+    def input_roots(value: torch.Tensor) -> set[int]:
+        provenance = env.tensor_storage_provenance(value)
+        if provenance is None:
+            return inputs if value in host.tensor_to_origin else set()
+        root_ids = (id(storage) for storage, _fresh in provenance)
+        return {env.input_storage_aliases.get(key, key) for key in root_ids} & inputs
+
+    regions = list(zip(ir.root_ids, ir.grid_block_ids, strict=True))
+    regions.extend(
+        (info.graph_id, info.block_ids)
+        for info in ir.graphs
+        if isinstance(info, ForLoopGraphInfo)
+    )
+    for graph_id, blocks in regions:
+        resolves_alias = bool(host.stable_alias_loop_blocks.intersection(blocks))
+        tensors: dict[int, torch.Tensor] = {}
+        accesses = graph_accesses(ir.graphs, graph_id, tensors=tensors).accesses
+        roots = {key: input_roots(value) for key, value in tensors.items()}
+        reads: set[int] = set()
+        writes: set[int] = set()
+        for access in accesses:
+            ids = roots.get(access.storage, ())
+            if access.kind != "write":
+                reads.update(ids)
+            if access.kind != "read":
+                writes.update(ids)
+        # Distinct storage wrappers can overlap external bytes without
+        # participating in the eager specialization's storage partition.
+        # Apply that conservative pin only to a loop containing a rewritten
+        # access. A normalized same-input write matters in every sibling.
+        if reads & writes or (resolves_alias and reads and writes):
+            for spec in specs:
+                if not spec.pinned and set(blocks).intersection(spec.block_ids):
+                    # This slot was present in configs saved before the AST
+                    # pin kept a slot for every loop, even unsafe ones.
+                    spec.present_in_legacy_configs = True
+                    spec.pinned = True
+
+
+def _child_graph_ids(graphs: Sequence[GraphInfo], node: Node) -> list[int] | None:
+    """The graphs a control-flow node runs (a loop's body, an ``if``'s branches,
+    a while loop's condition and body), or None for any other node."""
     from ..language._tracing_ops import _for_loop
     from ..language._tracing_ops import _for_loop_step
     from ..language._tracing_ops import _if
     from ..language._tracing_ops import _while_loop
-    from ..language.atomic_ops import ATOMIC_OPS
     from .device_ir import IfGraphInfo
     from .device_ir import WhileLoopGraphInfo
 
-    reads: set[int] = set()
-    writes: set[int] = set()
-
-    def update_from_subgraph(subgraph_id: int) -> None:
-        subgraph_reads, subgraph_writes = graph_memory_access_storage_ids(
-            graphs, subgraph_id
+    if node.target in (_for_loop, _for_loop_step):
+        assert isinstance(node.args[0], int)
+        return [node.args[0]]
+    if node.target is _if:
+        assert isinstance(node.args[1], int)
+        if_info = graphs[node.args[1]]
+        assert isinstance(if_info, IfGraphInfo)
+        return [node.args[1]] + (
+            [] if if_info.else_branch is None else [if_info.else_branch]
         )
-        reads.update(subgraph_reads)
-        writes.update(subgraph_writes)
+    if node.target is _while_loop:
+        assert isinstance(node.args[1], int)
+        body_info = graphs[node.args[1]]
+        assert isinstance(body_info, WhileLoopGraphInfo)
+        return [body_info.cond_graph_id, node.args[1]]
+    return None
 
-    for node in graphs[graph_id].graph.nodes:
-        if node.op != "call_function":
-            continue
-        if node.target is memory_ops.load:
-            reads.update(_storage_ids(graphs, graph_id, node.args[0]))
-            continue
-        if node.target is memory_ops.store:
-            writes.update(_storage_ids(graphs, graph_id, node.args[0]))
-            continue
-        if node.target in ATOMIC_OPS:
-            storage_ids = _storage_ids(graphs, graph_id, node.args[0])
-            reads.update(storage_ids)
-            writes.update(storage_ids)
-            continue
-        # Handle subgraphs for control flow constructs
-        if node.target in (_for_loop, _for_loop_step):
-            subgraph_id = node.args[0]
-            assert isinstance(subgraph_id, int)
-            update_from_subgraph(subgraph_id)
-            continue
-        if node.target is _if:
-            subgraph_id = node.args[1]
-            assert isinstance(subgraph_id, int)
-            update_from_subgraph(subgraph_id)
-            if_info = graphs[subgraph_id]
-            assert isinstance(if_info, IfGraphInfo)
-            if if_info.else_branch is not None:
-                else_graph_id = (
-                    if_info.else_branch
-                    if isinstance(if_info.else_branch, int)
-                    else if_info.else_branch.graph_id
-                )
-                update_from_subgraph(else_graph_id)
-            continue
-        if node.target is _while_loop:
-            subgraph_id = node.args[1]
-            assert isinstance(subgraph_id, int)
-            body_info = graphs[subgraph_id]
-            assert isinstance(body_info, WhileLoopGraphInfo)
-            update_from_subgraph(body_info.cond_graph_id)
-            update_from_subgraph(subgraph_id)
-    return reads, writes
+
+def _non_overlapping(target: object) -> bool:
+    """Whether the tensor ``target`` names maps distinct elements to distinct
+    addresses in every call (``layout_is_non_overlapping``)."""
+    from .compile_environment import CompileEnvironment
+
+    value = target.meta.get("val") if isinstance(target, Node) else None
+    return (
+        isinstance(value, torch.Tensor)
+        and CompileEnvironment.has_current()
+        and CompileEnvironment.current().layout_is_non_overlapping(value)
+    )
+
+
+def _same_index(first: object, second: object) -> bool:
+    """Whether two subscripts of FX nodes and constants are the same one."""
+    if isinstance(first, (list, tuple)) and isinstance(second, (list, tuple)):
+        return len(first) == len(second) and all(
+            starmap(_same_index, zip(first, second, strict=True))
+        )
+    if isinstance(first, Node) or isinstance(second, Node):
+        return first is second
+    return type(first) is type(second) and first == second
+
+
+def _keeps_positions(node: Node, shape: torch.Size) -> bool:
+    """Whether ``node`` computes each element of its result from the same
+    position of its operands, as a pointwise op whose result has the loaded
+    ``shape`` does; a transpose or a reduction moves values between
+    positions."""
+    value = node.meta.get("val")
+    return (
+        isinstance(node.target, torch._ops.OpOverload)
+        and torch.Tag.pointwise in node.target.tags
+        and isinstance(value, torch.Tensor)
+        and len(value.shape) == len(shape)
+        and all(
+            statically_known_true(size == other)
+            for size, other in zip(value.shape, shape, strict=True)
+        )
+    )
+
+
+def _ancestors(roots: Argument) -> set[Node]:
+    """The FX nodes in ``roots``, and the nodes of their graph they are
+    computed from."""
+    stack: list[Node] = []
+    map_arg(roots, stack.append)
+    seen: set[Node] = set()
+    while stack:
+        node = stack.pop()
+        if node not in seen:
+            seen.add(node)
+            stack.extend(node.all_input_nodes)
+    return seen
+
+
+@functools.cache
+def _self_commuting_atomics() -> frozenset[object]:
+    """The atomics two of which give the same result in either order."""
+    from ..language import atomic_ops
+
+    return frozenset(
+        {
+            atomic_ops.atomic_add,
+            atomic_ops.atomic_and,
+            atomic_ops.atomic_max,
+            atomic_ops.atomic_min,
+            atomic_ops.atomic_or,
+            atomic_ops.atomic_xor,
+        }
+    )
+
+
+@functools.cache
+def flat_offset_loads() -> frozenset[object]:
+    """The loads of the tensor they are passed at flat offsets (the packed
+    quantized loads): a read of anywhere in the tensor, not of an indexed
+    tile, which memory ops of the indexing config do not cover."""
+    from ..language import quantized_ops
+
+    return frozenset(
+        {
+            quantized_ops.load_bfloat16_x16_to_float16,
+            quantized_ops.load_float4_e2m1fn_x16_to_float16,
+        }
+    )
 
 
 def mark_intra_loop_raw_barriers(
-    graphs: list[GraphInfo],
-    root_graph_ids: list[int],
-    *,
-    mark_in_divergent_control_flow: bool = True,
+    graphs: list[GraphInfo], root_graph_ids: list[int], backend: Backend
 ) -> None:
-    """Mark loads that read storage written earlier in a device-loop body.
+    """Mark the CTA barriers ``backend`` places: before each loop whose
+    accesses meet those its earlier sibling loops issued since the last such
+    barrier (``ForLoopGraphInfo.needs_barrier_before``, where
+    ``Backend.supports_inter_loop_barriers``), then before each access that
+    may meet another thread's earlier access of the same element with no
+    barrier in between (``emit_intra_loop_raw_barrier``, where
+    ``supports_intra_loop_barriers``).
 
-    Within a single device-loop body, ``qkv[a] = v`` followed by ``qkv[b]`` is a
-    read-after-write on the same storage. When the store and the load use
-    different-shaped index tensors their Triton thread->element layouts differ, so
-    an element written by one thread is read back by another with no
-    synchronization in between -- a data race (observed corrupting ~0.8% of
-    outputs on B200). Helion already inserts ``tl.debug_barrier()`` for the
-    analogous hazard *between* sequential top-level loops; this extends the same
-    guarantee to a store->load *within* one loop body.
+    Two accesses meet when one is a write and they may touch the same
+    element (``_meets``): a read after a write, and with
+    ``intra_loop_barriers_order_reads`` a write after a read or a write.  Two
+    atomics of one op that commutes with itself do not meet.  A snippet
+    (``hl.inline_triton``, ``hl.triton_kernel``) reads and writes every
+    tensor it is given, a packed quantized load reads anywhere in its tensor
+    (taking the barrier only with ``intra_loop_barriers_order_flat_loads``),
+    and an access through device pointers may reach any storage.  A loop body
+    starts with its own accesses pending, as an earlier iteration leaves them
+    (with ``intra_loop_barriers_carry_iterations``, or where the loop reaches
+    through device pointers).  A hazard inside an ``hl.if`` or while body
+    where no barrier can go stays pending for the next uniform access (a CuTe
+    branch may diverge, and a barrier there deadlocks)."""
+    from ..language._tracing_ops import _for_loop
+    from ..language._tracing_ops import _for_loop_step
+    from .device_ir import ForLoopGraphInfo
 
-    We mark the load's FX node; the Triton ``load`` codegen emits a
-    ``tl.debug_barrier()`` before it (the CuTe codegen a
-    ``cute.arch.sync_threads()``). The barrier flushes every prior write in the
-    block, so once emitted the pending-write set is cleared and later loads need a
-    new store to re-arm. Storage identity comes from the fake tensor's underlying
-    storage, so distinct FX nodes for aliases and views compare equal. The walk
-    follows Helion control-flow subgraphs and merges pending writes at joins.
-
-    ``mark_in_divergent_control_flow=False`` skips marking loads inside ``hl.if``
-    / while bodies: a CuTe SIMT branch condition can vary per thread, and a
-    convergent CTA barrier inside a divergent branch deadlocks.  Loop bodies stay
-    markable — Helion device-loop trip structure is uniform across the CTA.
-    """
+    intra = backend.supports_intra_loop_barriers(in_divergent_control_flow=False)
+    if not (intra or backend.supports_inter_loop_barriers):
+        return
+    proofs = _Proofs(graphs)
+    reads = backend.intra_loop_barriers_order_reads
+    if backend.supports_inter_loop_barriers:
+        for info in graphs:
+            # The accesses the sibling loops since the last barrier issued, in
+            # any of their iterations.
+            pending = _Pending()
+            for node in info.graph.nodes:
+                if node.op != "call_function" or node.target not in (
+                    _for_loop,
+                    _for_loop_step,
+                ):
+                    continue
+                loop_id = node.args[0]
+                assert isinstance(loop_id, int)
+                loop = graphs[loop_id]
+                assert isinstance(loop, ForLoopGraphInfo)
+                accesses = graph_accesses(graphs, loop_id)
+                loop.needs_barrier_before = pending.conflicts(
+                    accesses, reads=reads, proofs=proofs
+                )
+                if loop.needs_barrier_before:
+                    pending.clear()
+                pending.update(
+                    (accesses if reads else accesses.writes()).carried(
+                        tuple(loop.block_ids), finished=True
+                    )
+                )
+    if not intra:
+        return
     marker = _IntraLoopRawBarrierMarker(
-        graphs, mark_in_divergent_control_flow=mark_in_divergent_control_flow
+        graphs,
+        proofs,
+        backend,
+        mark_in_divergent_control_flow=backend.supports_intra_loop_barriers(
+            in_divergent_control_flow=True
+        ),
     )
     for graph_id in root_graph_ids:
-        marker.run_graph(graph_id, set())
+        marker.written |= (
+            graph_accesses(graphs, graph_id, atomics=marker.atomics).writes().storages()
+        )
+    for graph_id in root_graph_ids:
+        marker.run_graph(graph_id, _Pending())
+
+
+def intra_loop_raw_reread_block_ids(
+    graphs: list[GraphInfo],
+    root_graph_ids: list[int],
+    grid_block_ids: list[list[int]],
+    backend: Backend,
+) -> set[int]:
+    """Block ids of the device loops whose region would take an intra-loop
+    barrier (``mark_intra_loop_raw_barriers`` for ``backend``, walked from an
+    empty pending set over each loop's region, grid loops included).
+
+    Such a loop cannot be warp-specialized: Triton's warp specialization
+    distributes the body over partitions by data flow, and the CTA barrier
+    Helion emits between the two accesses is split per partition."""
+    from .device_ir import ForLoopGraphInfo
+
+    regions: list[tuple[int, list[int], bool]] = [
+        (graph_id, block_ids, False)
+        for graph_id, block_ids in zip(root_graph_ids, grid_block_ids, strict=True)
+    ]
+    regions.extend(
+        (info.graph_id, info.block_ids, True)
+        for info in graphs
+        if isinstance(info, ForLoopGraphInfo)
+    )
+    result: set[int] = set()
+    proofs = _Proofs(graphs)
+    for graph_id, block_ids, loop in regions:
+        marker = _IntraLoopRawBarrierMarker(graphs, proofs, backend, mark=False)
+        start = _Pending()
+        if loop:
+            start = marker._iteration_start(
+                start, [graph_id], tuple(block_ids), divergent=False
+            )
+        marker.run_graph(graph_id, start)
+        if marker.barriered:
+            result.update(block_ids)
+    return result
+
+
+class _Access(NamedTuple):
+    """An access the walk tracks: its op (``node``), whether it reads,
+    writes or is an atomic, the storage it may reach (``_THROUGH_POINTERS``
+    for any), the block ids of the loop that issued it in an earlier
+    iteration, or that has finished since (``finished``; empty for the
+    current iteration or a while loop), and whether such an iteration or
+    loop issued it (``stale``): the indices of the loops that run within
+    that loop (``_Proofs.varying``; of any loop, for none), also those of a
+    later loop over the same block ids, may have held other values then,
+    while those of the loops around it hold the same ones."""
+
+    node: Node
+    kind: str
+    storage: int
+    loop: tuple[int, ...] = ()
+    stale: bool = False
+    finished: bool = False
+    # How it reaches its elements (``MemoryEffect.reach``): only the op's own
+    # subscript (``"indexed"``) places them for ``_apart``.
+    reach: str = "indexed"
+
+
+class _Pending:
+    """The accesses issued since the last barrier, in the order the walk
+    issued them: a set's order would follow the nodes' and storages'
+    addresses, which vary from run to run, and a short-circuiting
+    ``conflicts`` would then query (``_apart``) a run-dependent subset of
+    the pairs, whose queries may specialize symbols."""
+
+    __slots__ = ("accesses",)
+
+    def __init__(self, accesses: Iterable[_Access] = ()) -> None:
+        self.accesses: dict[_Access, None] = dict.fromkeys(accesses)
+
+    def copy(self) -> _Pending:
+        return _Pending(self.accesses)
+
+    def update(self, other: _Pending) -> None:
+        self.accesses.update(other.accesses)
+
+    def clear(self) -> None:
+        self.accesses.clear()
+
+    def add(
+        self, node: Node, kind: str, storages: Iterable[int], reach: str = "indexed"
+    ) -> None:
+        self.accesses.update(
+            dict.fromkeys(
+                _Access(node, kind, storage, reach=reach) for storage in storages
+            )
+        )
+
+    def without(self, other: _Pending) -> _Pending:
+        """These accesses but ``other``'s."""
+        return _Pending(a for a in self.accesses if a not in other.accesses)
+
+    def storages(self) -> set[int]:
+        return {access.storage for access in self.accesses}
+
+    def storage_order(self) -> list[int]:
+        """``storages`` in the order of the accesses."""
+        return list(dict.fromkeys(access.storage for access in self.accesses))
+
+    def writes(self) -> _Pending:
+        """These accesses but the plain reads, for a walk that orders no
+        write after a read."""
+        return _Pending(a for a in self.accesses if a.kind != "read")
+
+    def carried(self, loop: tuple[int, ...], *, finished: bool = False) -> _Pending:
+        """These accesses, issued since a loop's iteration began, as
+        issued elsewhere (``_Access.stale``): by an earlier iteration of the
+        loop over the block ids ``loop`` (none for a while loop), or, with
+        ``finished``, by that loop, which has finished."""
+        return _Pending(
+            a._replace(loop=loop, stale=True, finished=finished) for a in self.accesses
+        )
+
+    def conflicts(self, accesses: _Pending, *, reads: bool, proofs: _Proofs) -> bool:
+        """Whether one of ``accesses`` meets one of these pending ones."""
+        return any(
+            _meets(earlier, later, reads=reads, proofs=proofs)
+            for later in accesses.accesses
+            for earlier in self.accesses
+        )
+
+
+class _Proofs:
+    """What a walk over ``graphs`` proves about their accesses, memoized: the
+    walk compares each access with every pending one, again in each pass of
+    ``_iteration_start``."""
+
+    def __init__(self, graphs: Sequence[GraphInfo]) -> None:
+        from .device_ir import ForLoopGraphInfo
+
+        # The block ids of the loops whose tiles may begin elsewhere in
+        # another run (``_moving_block_ids``).
+        self.moving = _moving_block_ids(graphs)
+        self._within: dict[tuple[int, ...], set[int]] = {}
+        for info in graphs:
+            if isinstance(info, ForLoopGraphInfo):
+                self._within.setdefault(tuple(info.block_ids), set()).update(
+                    _loops_within(graphs, info.graph_id)
+                )
+        self.graphs = graphs
+        self._evaluator: _Evaluator | None = None
+        self._dims: dict[Node, tuple[Range, ...] | None] = {}
+        self._apart: dict[tuple[_Access, _Access], bool] = {}
+
+    def varying(self, loop: tuple[int, ...]) -> set[int] | None:
+        """The block ids of the loops whose indices may differ between two
+        iterations of the loop over the block ids ``loop``: those of the loops
+        that run within it, its own included (None, any, for no loop)."""
+        return self._within.get(loop) if loop else None
+
+    def apart(self, earlier: _Access, later: _Access) -> bool:
+        """``_apart``."""
+        if (earlier, later) not in self._apart:
+            self._apart[earlier, later] = _apart(earlier, later, self)
+        return self._apart[earlier, later]
+
+    def evaluator(self) -> _Evaluator:
+        """The kernel's index evaluator (``kernel_evaluator``), each
+        loop's coordinate also copied for an earlier iteration (``_primed``)
+        and the distance to it (``_distance``)."""
+        if self._evaluator is None:
+            self._evaluator = kernel_evaluator(
+                self.graphs, lambda axis: (axis, _primed(axis), _distance(axis))
+            )
+        return self._evaluator
+
+    def dims(self, node: Node) -> tuple[Range, ...] | None:
+        """Per dimension of the tensor the memory op ``node`` indexes, the
+        indices one iteration touches (``index_ranges``; None for
+        an index the rules do not model)."""
+        from .compile_environment import _to_sympy
+
+        if node not in self._dims:
+            sizes = [
+                _to_sympy(size)
+                for size in cast("Node", node.args[0]).meta["val"].size()
+            ]
+            try:
+                self._dims[node] = tuple(index_ranges(self.evaluator(), node, sizes)[1])
+            except Unsupported:
+                self._dims[node] = None
+        return self._dims[node]
+
+
+def _reaches(storage: int, storages: set[int]) -> bool:
+    """Whether an access of ``storage`` may meet one of ``storages``."""
+    return storage in storages or _THROUGH_POINTERS in (storages | {storage})
+
+
+def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) -> bool:
+    """Whether ``later`` may touch an element another thread's ``earlier``
+    access touched, one of the two a write: a read (or an atomic, which reads
+    its target) after a write, and with ``reads`` a write after either.
+    Unless they reach different storages, both are the same atomic op that
+    commutes with itself, old values unused (a histogram's or split-K's
+    adds), or they touch elements apart (``_apart``)."""
+    if earlier.kind == "read" and later.kind == "read":
+        return False
+    if later.kind == "write" and not reads:
+        return False
+    indexed = earlier.reach == later.reach == "indexed"
+    if (
+        indexed
+        and earlier.node is later.node
+        and _keeps_threads(later.node, proofs.moving, proofs.varying(earlier.loop))
+    ):
+        # The same store in an earlier iteration: each element from the same
+        # thread, after its earlier copy (``RESTORES_ITSELF_META``).
+        return False
+    if not _reaches(earlier.storage, {later.storage}):
+        return False
+    if (
+        earlier.kind == later.kind == "atomic"
+        and earlier.node.target is later.node.target
+        and later.node.target in _self_commuting_atomics()
+        and not earlier.node.users
+        and not later.node.users
+    ):
+        return False
+    if (
+        indexed
+        and earlier.kind == "read"
+        and not earlier.stale
+        and later.kind == "write"
+        and _writes_back(earlier.node, later.node)
+    ):
+        return False
+    return not proofs.apart(earlier, later)
+
+
+def _keeps_threads(
+    store: Node, moving: frozenset[int] = frozenset(), varying: set[int] | None = None
+) -> bool:
+    """Whether every run of ``store`` stores each element from the same
+    thread: a store into a tensor (no device pointers) that maps distinct
+    indices to distinct addresses (``_non_overlapping``) at an index that puts
+    each element at one position of its value, the same in every run (no
+    tensor but a contiguous ``hl.arange(n) + base`` whose base is ``_fixed``,
+    with ``varying`` among the runs in the iterations of one loop), and no
+    tile or such tensor on a dimension that may have one element (which
+    would broadcast every position to it), nor a tile of a loop whose tiles
+    may begin elsewhere in another run (block ids in ``moving``)."""
+    from ..language import memory_ops
+    from .compile_environment import CompileEnvironment
+    from .indexing_strategy import _contiguous_integer_tensor_index
+
+    target, index = store.args[:2]
+    if (
+        store.target is not memory_ops.store
+        or not isinstance(target, Node)
+        or not _non_overlapping(target)
+        or not isinstance(index, (list, tuple))
+    ):
+        return False
+    sizes = iter(target.meta["val"].size())
+    tiles = {info.var._sympy_() for info in CompileEnvironment.current().block_sizes}
+    for entry in index:
+        if entry is None:
+            continue  # a new axis
+        if entry is Ellipsis:
+            return False
+        size = next(sizes, None)
+        if not isinstance(entry, Node):
+            continue  # an integer or a slice
+        value = entry.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            contiguous = _contiguous_integer_tensor_index(value, entry)
+            if (
+                contiguous is None
+                or not statically_known_true(size != 1)
+                or not all(_fixed(term, varying) for _, term in contiguous.base_terms)
+            ):
+                return False
+        elif not isinstance(value, torch.SymInt) or (
+            # A tile: its lanes.
+            value._sympy_().free_symbols & tiles
+            and (
+                not statically_known_true(size != 1)
+                or CompileEnvironment.current().get_block_id(value) in moving
+            )
+        ):
+            return False
+    return True
+
+
+def _moving_block_ids(graphs: Sequence[GraphInfo]) -> frozenset[int]:
+    """The block ids of the device loops whose begin is not ``_fixed``:
+    another run of such a loop may start its tiles elsewhere."""
+    from ..language._tracing_ops import _for_loop
+    from ..language._tracing_ops import _for_loop_step
+
+    moving: set[int] = set()
+    for info in graphs:
+        for node in info.graph.nodes:
+            if node.op == "call_function" and node.target in (
+                _for_loop,
+                _for_loop_step,
+            ):
+                block_ids = graphs[node.args[0]].block_ids
+                moving.update(
+                    block_id
+                    for block_id, begin in zip(block_ids, node.args[1], strict=True)
+                    if not _fixed(begin)
+                )
+    return frozenset(moving)
+
+
+def _loops_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
+    """The block ids of the loops that run in a graph (its own, for a loop
+    body) and its subgraphs."""
+    from .device_ir import ForLoopGraphInfo
+
+    info = graphs[graph_id]
+    result = set(info.block_ids) if isinstance(info, ForLoopGraphInfo) else set()
+    for node in info.graph.nodes:
+        for child in _child_graph_ids(graphs, node) or ():
+            result |= _loops_within(graphs, child)
+    return result
+
+
+def _fixed(value: object, varying: set[int] | None = None) -> bool:
+    """Whether ``value`` is the same in every iteration of every loop: an
+    integer, or an expression of host values and block sizes.  With
+    ``varying``, the block ids of the loops that run within one loop, whether
+    it is the same in every iteration of that loop: also an expression of the
+    indices of other loops."""
+    from .host_function import HostFunction
+    from .variable_origin import BlockSizeOrigin
+    from .variable_origin import GridOrigin
+
+    if isinstance(value, Node):
+        value = value.meta.get("val")
+    if type(value) is int:
+        return True
+    if not isinstance(value, torch.SymInt):
+        return False
+    origins = HostFunction.current().expr_to_origin
+    return all(
+        (info := origins.get(symbol)) is not None
+        and (
+            info.origin.is_host()
+            or isinstance(info.origin, BlockSizeOrigin)
+            or (
+                varying is not None
+                and isinstance(info.origin, GridOrigin)
+                and info.origin.block_id not in varying
+            )
+        )
+        for symbol in value._sympy_().free_symbols
+    )
+
+
+def _writes_back(load: Node, store: Node) -> bool:
+    """Whether ``store`` writes back what ``load`` read, in the same body
+    and iteration (``x[t] = f(x[t])``): the same tensor, mapping distinct
+    indices to distinct addresses, at the same index (``_keeps_threads``
+    within one iteration, where every loop index holds: distinct positions
+    name distinct elements), with a value computed from the loaded one by
+    pointwise ops (``_keeps_positions``) that nothing but the store uses.
+    Each element is then stored from the value loaded at its position, after
+    its load; another thread holding a copy of the element may load it late,
+    but its copy reaches nothing but the store: directly, where Triton masks
+    its write off, or through a cross-thread exchange, which synchronizes
+    every thread before any write."""
+    from ..language import memory_ops
+
+    if (
+        load.target is not memory_ops.load
+        or load.graph is not store.graph
+        or load.args[0] is not store.args[0]
+        or not _same_index(load.args[1], store.args[1])
+        or not _keeps_threads(store, varying=set())
+    ):
+        return False
+    loaded = load.meta.get("val")
+    operands = _ancestors([arg for arg in store.args[2:] if isinstance(arg, Node)])
+    if not isinstance(loaded, torch.Tensor) or load not in operands:
+        return False
+    users = set(load.users)
+    stack = list(users)
+    while stack:
+        node = stack.pop()
+        if node is not store:
+            if node not in operands or not _keeps_positions(node, loaded.shape):
+                return False
+            stack.extend(user for user in node.users if user not in users)
+            users.update(node.users)
+    return True
+
+
+def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
+    """Whether two accesses of one tensor touch no element in common: pieces
+    of one store epilogue subtiling split, or, in a tensor that maps distinct
+    indices to distinct addresses (``_non_overlapping``), footprints
+    (``_Proofs.dims``) that never meet (``_disjoint``) on some dimension of
+    more than one element, the symbols of a ``stale`` access holding any
+    value they held where it was issued (``_earlier``), or, for one an
+    earlier iteration of a loop issued (not a loop that has finished), that
+    tell its iterations apart: with any of its block's coordinates moved on
+    in either access, some dimension never meets."""
+    first, second = earlier.node, later.node
+    varying = proofs.varying(earlier.loop)
+    target = first.args[0]
+    if earlier.reach != "indexed" or later.reach != "indexed":
+        return False  # only the op's own subscript places its elements
+    if not isinstance(target, Node) or not isinstance(second.args[0], Node):
+        return False
+    group = first.meta.get("epilogue_subtile_group_id")
+    if (
+        group is not None
+        and group == second.meta.get("epilogue_subtile_group_id")
+        and first.graph is second.graph
+        and target is second.args[0]
+        and (not earlier.stale or _keeps_threads(second, proofs.moving, varying))
+    ):
+        return True
+    fake = target.meta.get("val")
+    if (
+        not isinstance(fake, torch.Tensor)
+        or fake is not second.args[0].meta.get("val")
+        or not _non_overlapping(target)
+        or (one := proofs.dims(first)) is None
+        or (other := proofs.dims(second)) is None
+    ):
+        return False
+    pairs = [
+        (a, b)
+        for a, b, size in zip(one, other, fake.size(), strict=True)
+        # A dimension of one element takes every index to it.
+        if statically_known_true(size != 1)
+    ]
+    evaluator = proofs.evaluator()
+    domain = evaluator.domain
+    held = _earlier(one, varying, (), evaluator) if earlier.stale else {}
+    if any(_disjoint(a.xreplace(held), b, domain) for a, b in pairs):
+        return True
+    if earlier.finished or not earlier.loop:
+        return False
+    for block_id in earlier.loop:
+        if sympy.sympify(domain.axis_count_expressions.get(block_id)) == 1:
+            continue  # one tile: no two iterations differ on it
+        held = _earlier(one, varying, (block_id,), evaluator)
+        coordinate = coordinate_axis_symbol(block_id)
+        # pyrefly: ignore [unsupported-operation]
+        on = {coordinate: coordinate + 1 + coordinate_axis_symbol(_distance(block_id))}
+        if not (
+            # pyrefly: ignore [bad-argument-type]
+            any(_disjoint(a.xreplace(held).xreplace(on), b, domain) for a, b in pairs)
+            and any(
+                # pyrefly: ignore [bad-argument-type]
+                _disjoint(a.xreplace(held), b.xreplace(on), domain)
+                for a, b in pairs
+            )
+        ):
+            return False
+    return True
+
+
+def accesses_apart(first: Node, second: Node) -> bool:
+    """Whether two accesses of one iteration (or task) touch no element in
+    common (``_apart``)."""
+    return _apart(_Access(first, "write", 0), _Access(second, "write", 0), _Proofs([]))
+
+
+def _primed(block_id: int) -> int:
+    """The walk's axis of an earlier iteration's coordinate of a loop."""
+    return -2 * block_id - 1
+
+
+def _distance(block_id: int) -> int:
+    """The walk's axis of the distance less one from a loop's coordinate to
+    another iteration's."""
+    return -2 * block_id - 2
+
+
+def _earlier(
+    dims: Sequence[Range],
+    varying: set[int] | None,
+    keep: tuple[int, ...],
+    evaluator: _Evaluator,
+) -> dict[sympy.Basic, sympy.Expr]:
+    """What the symbols of a ``stale`` access's footprint ``dims`` held where
+    it was issued, for those that may hold other values here: the coordinate
+    of a loop in ``varying`` (any loop, for None) but ``keep``, as its
+    earlier copy (``_primed``), and any value but a host value, a block size
+    or a config value, as any value."""
+    from .compile_environment import CompileEnvironment
+    from .host_function import HostFunction
+    from .variable_origin import BlockSizeOrigin
+
+    origins = HostFunction.current().expr_to_origin
+    fixed = {
+        *evaluator.blocks.values(),
+        *CompileEnvironment.current().config_value_expressions,
+    }
+    axes = {coordinate_axis_symbol(axis): axis for axis in evaluator.domain.axis_order}
+    result: dict[sympy.Basic, sympy.Expr] = {}
+    for item in dims:
+        for bound in (item.lo, item.hi, *(() if item.cap is None else (item.cap,))):
+            for symbol in bound.free_symbols - result.keys():
+                # pyrefly: ignore [bad-argument-type]
+                axis = axes.get(symbol)
+                origin = getattr(origins.get(symbol), "origin", None)
+                if axis is not None:
+                    if axis not in keep and (varying is None or axis in varying):
+                        result[symbol] = coordinate_axis_symbol(_primed(axis))
+                elif not (
+                    symbol in fixed
+                    or (origin is not None and origin.is_host())
+                    or isinstance(origin, BlockSizeOrigin)
+                ):
+                    result[symbol] = sympy.Dummy(integer=True)
+    return result
+
+
+def _disjoint(first: Range, second: Range, domain: CoordinateDomain) -> bool:
+    """Whether two footprint ranges never meet at any point of ``domain``:
+    one ends before the other begins."""
+    return any(
+        # pyrefly: ignore [unsupported-operation]
+        _holds(high.lo - low.end, domain)
+        for low, high in ((first, second), (second, first))
+    )
+
+
+def graph_accesses(
+    graphs: Sequence[GraphInfo],
+    graph_id: int,
+    *,
+    atomics: bool = True,
+    tensors: dict[int, torch.Tensor] | None = None,
+) -> _Pending:
+    """Every access of a graph and its subgraphs, as the marking walk
+    classifies them; ``tensors`` collects a tensor of each storage."""
+    tensors = {} if tensors is None else tensors
+    result = _Pending()
+    for node in graphs[graph_id].graph.nodes:
+        if (children := _child_graph_ids(graphs, node)) is not None:
+            for child in children:
+                result.update(
+                    graph_accesses(graphs, child, atomics=atomics, tensors=tensors)
+                )
+        elif (
+            found := _op_accesses(graphs, graph_id, node, atomics, tensors)
+        ) is not None:
+            result.update(found[0])
+    return result
+
+
+def _op_accesses(
+    graphs: Sequence[GraphInfo],
+    graph_id: int,
+    node: Node,
+    atomics: bool,
+    tensors: dict[int, torch.Tensor],
+) -> tuple[_Pending, bool] | None:
+    """The accesses of an op (``memory_effects``, but an atomic update without
+    ``atomics``; None for none), and whether it is an opaque op: each reaches
+    the storages its target names (a stack tensor its tensors'), and through
+    device pointers any (``_THROUGH_POINTERS``)."""
+    effects = [e for e in memory_effects(node) if atomics or e.kind != "atomic"]
+    if not effects:
+        return None
+    accesses = _Pending()
+    for target, kind, reach in effects:
+        pointers = target_tensor(target) is None
+        found = (
+            _storage_tensors(graphs, graph_id, target)
+            if not pointers or reaches_through_pointers(target)
+            else {}
+        )
+        tensors.update(found)
+        storages = [*found, *([_THROUGH_POINTERS] if pointers else [])]
+        accesses.add(node, kind, storages, reach)
+    return accesses, effects[0].reach == "opaque"
 
 
 class _IntraLoopRawBarrierMarker:
     def __init__(
         self,
         graphs: list[GraphInfo],
+        proofs: _Proofs,
+        backend: Backend,
         *,
         mark_in_divergent_control_flow: bool = True,
+        mark: bool = True,
     ) -> None:
         self.graphs = graphs
         self.mark_in_divergent_control_flow = mark_in_divergent_control_flow
+        self.atomics = backend.intra_loop_barriers_order_atomics
+        self.reads = backend.intra_loop_barriers_order_reads
+        self.carries = backend.intra_loop_barriers_carry_iterations
+        self.flat_loads = backend.intra_loop_barriers_order_flat_loads
+        # ``mark=False`` leaves the graphs untouched and collects in
+        # ``barriered`` the accesses a marking walk would mark.
+        self.mark = mark
+        self.barriered: set[Node] = set()
+        # A tensor of each storage the walk met, by ``_storage_ids`` id.
+        self.tensors: dict[int, torch.Tensor] = {}
+        # The storages the kernel writes.
+        self.written: set[int] = set()
+        self.proofs = proofs
+
+    def _tensors(self, storages: Iterable[int]) -> tuple[torch.Tensor | None, ...]:
+        return tuple(
+            None if storage == _THROUGH_POINTERS else self.tensors[storage]
+            for storage in storages
+        )
+
+    def _access(
+        self,
+        node: Node,
+        accesses: _Pending,
+        pending: _Pending,
+        *,
+        divergent: bool,
+        markable: bool = True,
+    ) -> None:
+        """Order ``node`` (its ``accesses``) after the pending accesses it
+        meets with a barrier before it, then add its accesses."""
+        from ..language import memory_ops
+
+        if self.mark and node.meta.get(INTRA_LOOP_RAW_BARRIER_META):
+            # Marked by an earlier walk of this graph: its barrier orders all.
+            pending.clear()
+        elif (
+            markable
+            and pending.conflicts(accesses, reads=self.reads, proofs=self.proofs)
+            and (self.mark_in_divergent_control_flow or not divergent)
+        ):
+            self.barriered.add(node)
+            if self.mark:
+                node.meta[INTRA_LOOP_RAW_BARRIER_META] = True
+                writes = pending.writes().storage_order()
+                node.meta[INTRA_LOOP_RAW_BARRIER_FLUSHES_META] = self._tensors(writes)
+                node.meta[INTRA_LOOP_RAW_BARRIER_COMPLETES_META] = self._tensors(
+                    storage
+                    for storage in pending.storage_order()
+                    if storage not in writes
+                    if _reaches(storage, self.written)
+                )
+            pending.clear()
+        elif (
+            self.mark
+            and self.reads
+            and node.target is memory_ops.store
+            and any(
+                earlier.node is node
+                and earlier.stale
+                and earlier.reach == later.reach == "indexed"
+                and not self.proofs.apart(earlier, later)
+                for earlier in pending.accesses
+                for later in accesses.accesses
+            )
+        ):
+            node.meta[RESTORES_ITSELF_META] = True
+        pending.update(accesses if self.reads else accesses.writes())
 
     def run_graph(
-        self, graph_id: int, written: set[int], *, divergent: bool = False
-    ) -> set[int]:
+        self, graph_id: int, start: _Pending, *, divergent: bool = False
+    ) -> _Pending:
         from ..language import memory_ops
         from ..language._tracing_ops import _for_loop
         from ..language._tracing_ops import _for_loop_step
         from ..language._tracing_ops import _if
         from ..language._tracing_ops import _while_loop
+        from ..language.inline_triton_ops import inline_triton
+        from ..language.inline_triton_ops import triton_kernel
         from .device_ir import ForLoopGraphInfo
         from .device_ir import IfGraphInfo
         from .device_ir import WhileLoopGraphInfo
 
-        pending = set(written)
+        pending = start.copy()
         for node in self.graphs[graph_id].graph.nodes:
             if node.op != "call_function":
                 continue
-            if node.target is memory_ops.store:
-                pending.update(_storage_ids(self.graphs, graph_id, node.args[0]))
-                continue
-            if node.target is memory_ops.load:
-                if node.meta.get(INTRA_LOOP_RAW_BARRIER_META):
-                    pending.clear()
-                elif pending & _storage_ids(self.graphs, graph_id, node.args[0]):
-                    if divergent and not self.mark_in_divergent_control_flow:
-                        # Cannot place a convergent barrier here; leave the
-                        # hazard pending so a later uniform load re-arms it.
-                        continue
-                    node.meta[INTRA_LOOP_RAW_BARRIER_META] = True
-                    pending.clear()
+            found = _op_accesses(
+                self.graphs, graph_id, node, self.atomics, self.tensors
+            )
+            if found is not None:
+                accesses, opaque = found
+                # Where the op's codegen places the barrier: a load's, and a
+                # snippet's; with ``flat_loads`` a packed load's, with
+                # ``reads`` a store's and with ``atomics`` an atomic's (else
+                # only a coordinate it loads meets, and waits for the next).
+                markable = (
+                    node.target in (inline_triton, triton_kernel)
+                    if opaque
+                    else self.flat_loads
+                    if node.target in flat_offset_loads()
+                    else self.reads
+                    if node.target is memory_ops.store
+                    else self.atomics or node.target is memory_ops.load
+                )
+                self._access(
+                    node, accesses, pending, divergent=divergent, markable=markable
+                )
                 continue
             if node.target is _if:
                 if_graph_id = node.args[1]
@@ -352,34 +1416,30 @@ class _IntraLoopRawBarrierMarker:
                 if_info = self.graphs[if_graph_id]
                 assert isinstance(if_info, IfGraphInfo)
                 if_pending = self.run_graph(if_graph_id, pending, divergent=True)
-                if if_info.else_branch is None:
-                    pending |= if_pending
-                else:
-                    else_graph_id = (
-                        if_info.else_branch
-                        if isinstance(if_info.else_branch, int)
-                        else if_info.else_branch.graph_id
+                if if_info.else_branch is not None:
+                    pending = self.run_graph(
+                        if_info.else_branch, pending, divergent=True
                     )
-                    else_pending = self.run_graph(
-                        else_graph_id, pending, divergent=True
-                    )
-                    pending = if_pending | else_pending
+                pending.update(if_pending)
                 continue
             if node.target in (_for_loop, _for_loop_step):
                 loop_graph_id = node.args[0]
                 assert isinstance(loop_graph_id, int)
                 loop_info = self.graphs[loop_graph_id]
                 assert isinstance(loop_info, ForLoopGraphInfo)
-                loop_input = set() if loop_info.needs_barrier_before else pending
+                if loop_info.needs_barrier_before:
+                    pending.clear()
+                loop = tuple(loop_info.block_ids)
                 loop_pending = self.run_graph(
-                    loop_graph_id, loop_input, divergent=divergent
+                    loop_graph_id,
+                    self._iteration_start(
+                        pending, [loop_graph_id], loop, divergent=divergent
+                    ),
+                    divergent=divergent,
                 )
-                # Without a pre-loop barrier, zero iterations preserve the input state.
-                pending = (
-                    loop_pending
-                    if loop_info.needs_barrier_before
-                    else pending | loop_pending
-                )
+                # Zero iterations preserve the input state.
+                issued = loop_pending.without(pending)
+                pending.update(issued.carried(loop, finished=True))
                 continue
             if node.target is _while_loop:
                 body_graph_id = node.args[1]
@@ -387,11 +1447,51 @@ class _IntraLoopRawBarrierMarker:
                 body_info = self.graphs[body_graph_id]
                 assert isinstance(body_info, WhileLoopGraphInfo)
                 condition_pending = self.run_graph(
-                    body_info.cond_graph_id, pending, divergent=True
+                    body_info.cond_graph_id,
+                    self._iteration_start(
+                        pending,
+                        [body_info.cond_graph_id, body_graph_id],
+                        (),
+                        divergent=True,
+                    ),
+                    divergent=True,
                 )
                 body_pending = self.run_graph(
                     body_graph_id, condition_pending, divergent=True
                 )
                 # The condition executes at least once; the body may not execute.
-                pending = condition_pending | body_pending
+                pending = condition_pending
+                pending.update(body_pending)
         return pending
+
+    def _iteration_start(
+        self,
+        entry: _Pending,
+        graph_ids: list[int],
+        loop: tuple[int, ...],
+        *,
+        divergent: bool,
+    ) -> _Pending:
+        """What may be pending when an iteration of the loop over the block
+        ids ``loop`` (none for a while loop) whose iteration walks
+        ``graph_ids`` starts: ``entry``, and where the loop carries, what an
+        earlier iteration leaves pending, walked until it stops growing."""
+        start = entry.copy()
+        if not self.carries and not any(
+            _THROUGH_POINTERS in graph_accesses(self.graphs, graph_id).storages()
+            for graph_id in graph_ids
+        ):
+            return start
+        # This walk's settings and tensors, marking nothing.
+        probe = copy.copy(self)
+        probe.mark = False
+        probe.barriered = set()
+        while True:
+            pending = start
+            for graph_id in graph_ids:
+                pending = probe.run_graph(graph_id, pending, divergent=divergent)
+            # What the iteration issued; what was pending before it stays.
+            left = pending.without(start).carried(loop)
+            if left.accesses.keys() <= start.accesses.keys():
+                return start
+            start.update(left)
