@@ -189,6 +189,15 @@ class ReleasesInline(exc.Base):
         return f"gluon ring releases inline: {self}"
 
 
+class RingLaneFallback(exc.Base):
+    """The gluon ring cannot let a register read ride its MMA step's lane
+    (``RingLowering._lane_read``): regenerate it with that read on a step of
+    its own, as before."""
+
+    def report(self) -> str:
+        return f"gluon ring lane fallback: {self}"
+
+
 class RingFillFallback(exc.Base):
     """The gluon ring cannot take this kernel's computed dot operands as body
     fills (``RingLowering._fill``): regenerate it with the ring but no fills,
