@@ -643,6 +643,8 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     def test_allreduce(self, autotuner):
         if autotuner in _LLM_AUTOTUNER_NAMES and not _HAS_LLM_API_KEY:
             self.skipTest("LLM autotuners require an LLM API key")
+        if autotuner == "ConfigModelSearch":
+            self.skipTest("ConfigModelSearch requires a trained config model")
         self._init_process()
         if autotuner == "fixed":
             fixed_num_warps = 16 if torch.version.hip is not None else 32
