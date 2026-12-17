@@ -59,6 +59,8 @@ if TYPE_CHECKING:
 
     _F = TypeVar("_F", bound=AutotunerFunction)
 
+log = logging.getLogger(__name__)
+
 
 DotPrecision = Literal["tf32", "tf32x3", "ieee", "default", "high", "highest"]
 PrecompileMode = Literal["spawn", "fork"] | None
@@ -348,7 +350,12 @@ def default_autotuner_fn(
     that ``autotune_cache`` names.
 
     The search is the one ``HELION_AUTOTUNER`` names. Where it names none
-    (unset or blank) the search is LFBOTreeSearch, or the one that the
+    (unset or blank), a kernel whose ``autotune_config_model`` names a model
+    for its backend (``config_model.shipped.resolve_config_model``) gets
+    ConfigModelSearch with that model and ``autotune_config_model_top_k``,
+    unless ``kwargs`` name an argument that search does not take; otherwise
+    the search
+    is LFBOTreeSearch, or the one that the
     kernel's backend answers for it (``Backend.default_autotuner``: on CuTe
     at ``autotune_effort="quick"``, HeuristicSearch with the full effort's
     budget of timed configs; not for the kernel of a ``torch.distributed``
@@ -370,11 +377,14 @@ def default_autotuner_fn(
     what the answer does not give is then the constructor's default
     (``HeuristicSearch.get_kwargs_from_profile``).
     """
+    from ..autotuner import ConfigModelSearch
     from ..autotuner import LFBOTreeSearch
     from ..autotuner import cache_classes
     from ..autotuner import search_algorithms
     from ..autotuner.base_cache import _requires_uncached_tuning
     from ..autotuner.base_cache import _UncachedAutotuneCache
+    from ..autotuner.config_model.shipped import resolve_config_model
+    from ..autotuner.config_model.shipped import warn_unusable
 
     autotuner_name = _env_get_str("HELION_AUTOTUNER", "")
     settings = bound_kernel.settings
@@ -382,6 +392,26 @@ def default_autotuner_fn(
     autotuner_cls = LFBOTreeSearch
     # The backend's arguments, which stand in for the effort profile's.
     backend_kwargs: dict[str, object] = {}
+    config_model = None
+    if settings.autotune_config_model:
+        taken = inspect.signature(ConfigModelSearch.__init__).parameters
+        foreign = sorted(name for name in kwargs if name not in taken)
+        if autotuner_name:
+            # (ConfigModelSearch named there reads the setting itself)
+            if search_algorithms.get(autotuner_name) is not ConfigModelSearch:
+                _warn_config_model_overridden(autotuner_name)
+        elif foreign:
+            # A caller's arguments for another search keep that search.
+            warn_unusable(
+                settings.autotune_config_model,
+                settings.backend,
+                f"the caller passes the search {', '.join(foreign)}, which "
+                "ConfigModelSearch does not take",
+            )
+        else:
+            config_model = resolve_config_model(
+                settings.autotune_config_model, settings.backend
+            )
     if autotuner_name:
         autotuner_cls = search_algorithms.get(autotuner_name)
         if autotuner_cls is None:
@@ -389,6 +419,9 @@ def default_autotuner_fn(
                 f"Unknown HELION_AUTOTUNER value: {autotuner_name}, valid options are: "
                 f"{', '.join(search_algorithms.keys())}"
             )
+    elif config_model is not None:
+        autotuner_cls = ConfigModelSearch
+        backend_kwargs = {"model": config_model}
     else:
         # (a fresh instance by the backend's registered name, as the
         # autotuner's other backend hooks are read; the hook may read the
@@ -446,6 +479,14 @@ def default_autotuner_fn(
             autotuner_factory(), autotuner_factory=autotuner_factory
         )
     return cache_cls(autotuner_factory(), autotuner_factory=autotuner_factory)
+
+
+@functools.cache
+def _warn_config_model_overridden(autotuner_name: str) -> None:
+    log.warning(
+        "HELION_AUTOTUNER=%s takes precedence over autotune_config_model",
+        autotuner_name,
+    )
 
 
 # The autotuner functions besides default_autotuner_fn that run its search
@@ -691,6 +732,16 @@ class _Settings:
     autotune_search_acf: list[str] = dataclasses.field(
         default_factory=functools.partial(
             _env_get_str_list, "HELION_AUTOTUNE_SEARCH_ACF"
+        )
+    )
+    autotune_config_model: str = dataclasses.field(
+        default_factory=functools.partial(
+            _env_get_str, "HELION_AUTOTUNE_CONFIG_MODEL", ""
+        )
+    )
+    autotune_config_model_top_k: int = dataclasses.field(
+        default_factory=functools.partial(
+            _env_get_int, "HELION_AUTOTUNE_CONFIG_MODEL_TOP_K", 1
         )
     )
     autotune_progress_bar: bool = dataclasses.field(
@@ -1161,6 +1212,25 @@ class Settings(_Settings):
         "autotune_rebenchmark_threshold": "If a config is within threshold*best_perf, re-benchmark it to avoid outliers. Defaults to effort profile value. Set HELION_REBENCHMARK_THRESHOLD to override.",
         "autotune_suspicious_rebenchmark_ratio": "When subprocess benchmarking is enabled, recheck rebenchmark timings below ratio*previous_timing before accepting them. Defaults to 0.9. Set HELION_AUTOTUNE_SUSPICIOUS_REBENCHMARK_RATIO=0 to disable.",
         "autotune_search_acf": "List of PTXAS Advanced Controls Files (ACFs) to search during autotuning. ACFs are highly specialized configurations for specific hardware and use cases; when autotuning with ACFs, default -O3 is always considered. Empty list disables.",
+        "autotune_config_model": (
+            "Experimental. Choose the kernel's config with a config model "
+            "(ConfigModelSearch) instead of the default search: 'builtin' for "
+            "the model Helion ships for the kernel's backend (the default search "
+            "where it ships none), or the path of a model's JSON file "
+            "(ConfigModel.save). The model scores configs without running them; "
+            "autotune_config_model_top_k says how many of its best are timed. "
+            "Empty (the default) runs the default search. A search that "
+            "HELION_AUTOTUNER names takes precedence. "
+            "Set HELION_AUTOTUNE_CONFIG_MODEL to override."
+        ),
+        "autotune_config_model_top_k": (
+            "How many of the config model's best configs to time "
+            "(autotune_config_model): K (1 by default) times its best K and "
+            "keeps the fastest, which also compiles and checks the accuracy of "
+            "what it returns; 0 takes its first choice that the config filters "
+            "pass without compiling or checking it. "
+            "Set HELION_AUTOTUNE_CONFIG_MODEL_TOP_K to override."
+        ),
         "autotune_progress_bar": "If True, show progress bar during autotuning. Default is True. Set HELION_AUTOTUNE_PROGRESS_BAR=0 to disable.",
         "autotune_max_generations": (
             "Override the maximum number of generations for Pattern Search and "
@@ -1615,6 +1685,14 @@ class Settings(_Settings):
 
         if self.backend == "tileir" and os.environ.get("ENABLE_TILE", "0") != "1":
             raise exc.MissingEnableTile
+
+        if (
+            type(self.autotune_config_model_top_k) is not int
+            or self.autotune_config_model_top_k < 0
+        ):
+            raise ValueError(
+                "autotune_config_model_top_k must be a non-negative integer"
+            )
 
         if (
             type(self.autotune_benchmark_input_banks) is not int

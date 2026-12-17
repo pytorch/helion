@@ -16,9 +16,10 @@ configs it wrongly scores well. ``rank_configs`` returns the configs it
 scored, best first, so a caller can take the first (no timing) or
 time the first few and keep the fastest.
 
-``ConfigModelSearch`` is that as an autotuner (``HELION_AUTOTUNER=
-ConfigModelSearch``): it ranks the kernel's configs with the model at
-``HELION_CONFIG_MODEL`` (or the one it is given) and times the best
+``ConfigModelSearch`` is that as an autotuner (the kernel's
+``autotune_config_model`` setting, or ``HELION_AUTOTUNER=ConfigModelSearch``):
+it ranks the kernel's configs with the model it is given, else the one the
+setting names, else the one Helion ships for the backend, and times the best
 ``top_k`` (moving down the ranking past configs that fail), or with
 ``top_k=0`` returns the first that the config filters pass without
 timing it.
@@ -28,7 +29,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-import os
 import random
 from typing import TYPE_CHECKING
 from typing import cast
@@ -40,15 +40,19 @@ from ...runtime.config_cache import ConfigSet
 from ..base_search import BaseSearch
 from .features import kernel_features
 from .model import ConfigModel
+from .shipped import BUILTIN
+from .shipped import find_config_model
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.settings import Settings
     from ..base_search import _AutotunableKernel
     from ..config_generation import ConfigGeneration
     from ..config_generation import FlatConfig
+    from ..effort_profile import AutotuneEffortProfile
 
 
 @dataclasses.dataclass
@@ -186,13 +190,15 @@ class ConfigModelSearch(BaseSearch):
         if top_k < 0:
             raise ValueError(f"top_k must be at least 0, got {top_k}")
         if model is None:
-            model = os.environ.get("HELION_CONFIG_MODEL", "")
-            if not model:
+            # The model the kernel's settings name, else the one Helion ships.
+            name = self.settings.autotune_config_model or BUILTIN
+            model, reason = find_config_model(name, self.settings.backend)
+            if model is None:
                 raise ValueError(
-                    "ConfigModelSearch needs a model: pass model= or set "
-                    "HELION_CONFIG_MODEL to a saved ConfigModel"
+                    f"ConfigModelSearch needs a model: autotune_config_model={name!r} "
+                    f"names none for this kernel ({reason})"
                 )
-        if isinstance(model, str):
+        elif isinstance(model, str):
             model = ConfigModel.load(model)
         self.model_digest = model.digest
         self.model = model
@@ -202,6 +208,13 @@ class ConfigModelSearch(BaseSearch):
             advanced_controls_files=self.settings.autotune_search_acf or None,
             process_group_name=kernel.env.process_group_name,
         )
+
+    @classmethod
+    def get_kwargs_from_profile(
+        cls, profile: AutotuneEffortProfile, settings: Settings
+    ) -> dict[str, object]:
+        """``top_k`` from the kernel's ``autotune_config_model_top_k``."""
+        return {"top_k": settings.autotune_config_model_top_k}
 
     def _algorithm_cache_policy(self) -> dict[str, object] | None:
         return {

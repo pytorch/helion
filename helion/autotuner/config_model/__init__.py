@@ -7,4 +7,6 @@
 - ``search``: ``rank_configs``, a search of a kernel's config space against a
   model, without running any config, and ``ConfigModelSearch``, the autotuner
   that times the model's best few (or none).
+- ``shipped``: the models Helion ships, one per backend at most, and the
+  model a kernel's ``autotune_config_model`` setting names.
 """
