@@ -3288,18 +3288,35 @@ def _ring_calls(node: ast.AST, attribute: str) -> list[ast.Call]:
     ]
 
 
-def _arg_index(call: ast.Call, name: str) -> int:
-    """The position of parameter ``name`` of the ring (or ``gluon_ops``)
-    function ``call`` calls."""
+def _parameters(call: ast.Call) -> list[str]:
+    """The parameters of the ring (or ``gluon_ops``) function ``call`` calls."""
     attr = cast("ast.Attribute", call.func).attr
     callee = globals().get(attr) or getattr(gluon_ops, attr)
     fn = callee.fn if isinstance(callee, JITFunction) else callee
-    return list(inspect.signature(fn).parameters).index(name)
+    return list(inspect.signature(fn).parameters)
+
+
+def _arg_index(call: ast.Call, name: str) -> int:
+    """The position of parameter ``name`` of the ring (or ``gluon_ops``)
+    function ``call`` calls."""
+    return _parameters(call).index(name)
 
 
 def _arg(call: ast.Call, name: str) -> ast.expr:
     """Argument ``name`` of a call of a ring (or ``gluon_ops``) function."""
     return call.args[_arg_index(call, name)]
+
+
+def _given(call: ast.Call, name: str) -> ast.expr | None:
+    """Argument ``name`` of a call of a ring (or ``gluon_ops``) function,
+    positional or keyword; None where the call leaves it to its default (or
+    the function has no such parameter)."""
+    parameters = _parameters(call)
+    if name not in parameters:
+        return None
+    if (index := parameters.index(name)) < len(call.args):
+        return call.args[index]
+    return next((k.value for k in call.keywords if k.arg == name), None)
 
 
 def _skip(acquire: ast.Call) -> ast.Call:

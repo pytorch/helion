@@ -36,6 +36,7 @@ from .gluon_ring import _arg
 from .gluon_ring import _arg_index
 from .gluon_ring import _blocks
 from .gluon_ring import _call
+from .gluon_ring import _given
 from .gluon_ring import _name
 from .gluon_ring import _names
 from .gluon_ring import _slice
@@ -295,22 +296,22 @@ def _implied_waits(body: list[ast.stmt]) -> None:
                     wait, frozenset(["acc_get"]), _MODULES
                 ):
                     continue
-                count = _arg_index(wait, "count")
-                if len(wait.args) <= count:
+                if _given(wait, "count") is None:
                     continue
-                latest = issued.get(ast.unparse(wait.args[count - 1]), -1)
+                latest = issued.get(ast.unparse(_arg(wait, "done")), -1)
                 if latest < complete and stage:
-                    wait.args[count] = ast.Constant(0)  # (no MMA before number 0)
-                elif latest < complete and len(wait.args) == 3:
-                    del wait.args[1:]
+                    # (No MMA before number 0.)
+                    wait.args[_arg_index(wait, "count")] = ast.Constant(0)
+                elif latest < complete and _given(wait, "operands") is None:
+                    del wait.args[_arg_index(wait, "done") :]
                 elif latest >= 0:
                     complete = max(complete, latest + 1)
             for mma in (
                 c for c in calls if _is_tl_call(c, frozenset(["tmem_dot"]), _MODULES)
             ):
                 for name in ("done", "own"):
-                    if len(mma.args) > _arg_index(mma, name):
-                        issued[ast.unparse(_arg(mma, name))] = at
+                    if (barrier := _given(mma, name)) is not None:
+                        issued[ast.unparse(barrier)] = at
                 if (
                     isinstance(st, ast.Expr | ast.Assign)
                     and ast.unparse(_arg(mma, "SYNC")) == "True"
@@ -324,7 +325,10 @@ def _carried_in_tmem(
     """Triton's HoistTMEMAlloc: an accumulator ``loop`` carries in registers only
     to rescale it into its next MMA (``acc_get`` after the dot, read before its
     ``acc_put``) stays in tensor memory: the rescale reads it there; the loop's
-    ends store it once and read it once (statements ahead of and behind it)."""
+    ends store it once and read it once (statements ahead of and behind it).
+    Legality is a fact of the partitioned body, not of FX: which partition kept
+    the MMAs, whether anything else (a nested loop) touches the tensor memory,
+    and the copies of the carried value the loop's lowering emits."""
     ahead: list[ast.stmt] = []
     behind: list[ast.stmt] = []
     for get in [st for st in loop.body if isinstance(st, ast.Assign)]:
@@ -335,7 +339,7 @@ def _carried_in_tmem(
             and stores[target.id] > 1  # carried: also assigned ahead of the loop
             and isinstance(tm := cast("ast.Call", value).args[0], ast.Name)
             # (A read keeping its MMA's operands live stays in their step.)
-            and len(cast("ast.Call", value).args) < 4
+            and _given(cast("ast.Call", value), "operands") is None
         ):
             continue
         body = loop.body
@@ -579,7 +583,7 @@ def _pipelined(
     for d in dots:
         # Asynchronous, the slots freed on ``freed`` per step, beside the dot's
         # own completion (its result's read waits for that).
-        if len(d.args) <= _arg_index(d, "own"):
+        if _given(d, "own") is None:
             d.args.append(d.args[_arg_index(d, "done")])
         for name, value in (
             ("done", _name(freed)),
