@@ -65,6 +65,10 @@ from helion._testing.gluon_kernels import scaled_state
 from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import step_mm_then_step_pair_mm
+from helion._testing.gluon_kernels import step_pair_around_filled_mm
+from helion._testing.gluon_kernels import step_pair_mm
+from helion._testing.gluon_kernels import step_pair_then_mm
 from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import summed_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wide_mm_then_paired_attention
@@ -3659,6 +3663,143 @@ class TestGluonRing(TestCase):
                 torch.testing.assert_close(
                     outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2
                 )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups(self) -> None:
+        """The dots one step issues from the MMA partition share their
+        accumulators' synchronization: one claim (the later dot takes its tile
+        of the same step, ``acc_slot``) and one commit; the body loads both
+        after one wait on the group's full barrier, each load arriving on its
+        free barrier, which counts them; each dot on a ring of its own shape.
+        Exactly the body-issued dots, whatever the task count (an odd step
+        count a task, several tasks a CTA)."""
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.randn([448], device=DEVICE, dtype=torch.float32)
+        for m in (384, 128 * 148 * 6):
+            x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
+            code, outs = self._issue_alike(
+                step_pair_mm,
+                (x, w, v, scale),
+                {
+                    **RING,
+                    "block_sizes": [128, 64],
+                    "range_warp_specializes": [None, True],
+                },
+            )
+            mma = re.search(r"def _helion_\w+_mma\(.*?(?=\n@|\ndef )", code, re.DOTALL)
+            assert mma is not None
+            with self.subTest(m=m):
+                self.assertEqual(mma.group(0).count("acc_claim("), 1)
+                self.assertEqual(mma.group(0).count("acc_slot("), 1)
+                self.assertEqual(mma.group(0).count("acc_commit("), 1)
+                self.assertEqual(code.count("acc_buffers(128, 64, 2)"), 2)
+                self.assertEqual(code.count("ring_barriers(2, 2)"), 1)
+                self.assertEqual(code.count("acc_wait("), 1)
+                self.assertEqual(code.count("acc_load("), 2)
+                self.assertTrue(torch.equal(outs[0], outs[1]))
+                expected = (x.float() @ w.float()) * scale + torch.relu(
+                    x.float() @ v.float()
+                )
+                torch.testing.assert_close(
+                    outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2
+                )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups_beside_a_lone_dot(self) -> None:
+        """A lone per-step dot and a step group in two roots, whose dots' nodes
+        share names across the graphs: the group's dots get its rings, the
+        lone dot keeps its own (its claim and commit), whichever node a name
+        reaches first.  Exactly the body-issued dots."""
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.randn([448], device=DEVICE, dtype=torch.float32)
+        x = torch.randn([128 * 148 * 6, 64], device=DEVICE, dtype=torch.bfloat16)
+        args = (x, w, v, scale)
+        slots = len(
+            step_mm_then_step_pair_mm.bind(args).config_spec.range_warp_specialize
+        )
+        config = {
+            **RING,
+            "block_sizes": [128, 64, 128, 64],
+            "range_warp_specializes": [None, True] * (slots // 2),
+        }
+        with body_issued_dots():
+            _, body_issued = code_and_output(step_mm_then_step_pair_mm, args, **config)
+        code, mma_issued = code_and_output(step_mm_then_step_pair_mm, args, **config)
+        for a, b in zip(body_issued, mma_issued, strict=True):
+            self.assertTrue(torch.equal(a, b))
+        found = re.search(r"def _helion_\w+_mma\(.*?(?=\n@|\ndef )", code, re.DOTALL)
+        assert found is not None
+        mma = found.group(0)
+        self.assertEqual(mma.count("acc_claim("), 2)
+        self.assertEqual(mma.count("acc_slot("), 1)
+        self.assertEqual(mma.count("acc_commit("), 2)
+        self.assertEqual(code.count("acc_buffers(128, 64, 2)"), 3)
+        self.assertEqual(code.count("ring_barriers(2, 2)"), 1)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups_around_body_work(self) -> None:
+        """Per-step dots with body work between them (an inner loop of a
+        body-computed operand) form no step group: the body's one wait for the
+        group would come before the work the MMA side waits for.  Exactly the
+        body-issued dots."""
+        x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        z = torch.randn([384, 256], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([256, 448], device=DEVICE, dtype=torch.bfloat16)
+        code, outs = self._issue_alike(
+            step_pair_around_filled_mm,
+            (x, w, v, z, y),
+            {
+                **RING,
+                "block_sizes": [128, 64, 64],
+                "range_warp_specializes": [None, True, None],
+            },
+        )
+        self.assertNotIn("acc_slot(", code)
+        self.assertNotIn("acc_wait(", code)
+        self.assertTrue(torch.equal(outs[0], outs[1]))
+        expected = (
+            x.float() @ (w.float() + v.float())
+            + z.float() @ (y.float() * 2).bfloat16().float()
+        )
+        torch.testing.assert_close(outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_step_groups_in_every_pipeline(self) -> None:
+        """A step group in a root another depends on, whatever the cross-loop
+        pipeline (the barrier pipeline's statement lists shared by its phases'
+        loops too): one group, exactly the default pipeline's results."""
+        x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        v = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        scale = torch.randn([448], device=DEVICE, dtype=torch.float32)
+        u = torch.randn([448, 256], device=DEVICE, dtype=torch.bfloat16)
+        args = (x, w, v, scale, u)
+        slots = len(step_pair_then_mm.bind(args).config_spec.range_warp_specialize)
+        config = {
+            **RING,
+            "block_sizes": [128, 64, 128, 128, 64],
+            "range_warp_specializes": [True] * slots,
+        }
+        _, expected = code_and_output(step_pair_then_mm, args, **config)
+        for pipeline in ("barrier", "static"):
+            with self.subTest(pipeline=pipeline):
+                code, out = code_and_output(
+                    step_pair_then_mm, args, **config, cross_loop_pipeline=pipeline
+                )
+                # (A copy of the root's loop each phase of the pipeline it
+                # appears in: one slot and one wait each.)
+                groups = code.count("acc_slot(")
+                self.assertGreaterEqual(groups, 1)
+                self.assertEqual(code.count("acc_wait("), groups)
+                self.assertTrue(torch.equal(out, expected))
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
