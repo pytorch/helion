@@ -5,6 +5,7 @@ import contextlib
 from dataclasses import dataclass
 import itertools
 import math
+import os
 import re
 from typing import TYPE_CHECKING
 from typing import Any
@@ -47,6 +48,7 @@ from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
 
+from ...autotuner.config_model.shipped import BUILTIN as BUILTIN_CONFIG_MODEL
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import dot_rows_on_x
@@ -912,6 +914,8 @@ def _kernel_header(
     calls the compiled function without ``if __name__ == "__main__":`` calls it
     again in the worker and fails with ``NoConfigFound``. A kernel with
     ``autotune_effort="none"`` searches nothing and names no ``autotuner_fn``.
+    Under ``config_model`` a kernel that searches names the config model
+    that chooses its config instead (``autotune_config_model``).
     """
     tuner = helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
     # Under emulate_precision_casts a Triton kernel links the CUDA toolkit's
@@ -945,12 +949,28 @@ def _kernel_header(
         "static_shapes=True",
         f'autotune_effort="{helion_config.autotune_effort}"',
         *(["autotuner_fn=helion.inductor.tuner.autotuner_fn"] if tuner else []),
+        *(
+            [
+                f"autotune_config_model={_config_model_setting()!r}",
+                f"autotune_config_model_top_k={helion_config.config_model_top_k}",
+            ]
+            if helion_config.config_model and helion_config.autotune_effort != "none"
+            else []
+        ),
         *before_fast_math,
         *(["fast_math=True"] if helion_config.fast_math else []),
         *(["fp_contraction=False"] if inductor_config.emulate_precision_casts else []),
         *after_fast_math,
     ]
     return imports, ", ".join(parts)
+
+
+def _config_model_setting() -> str:
+    """``config_model`` as the generated kernels name it: a file's path made
+    absolute, as the kernel's module loads in other processes (the tuner
+    process, a later run) whose working directory may differ."""
+    name = helion_config.config_model
+    return name if name == BUILTIN_CONFIG_MODEL else os.path.abspath(name)
 
 
 def partials_sum_source(splits: int, rnumel: int) -> str:

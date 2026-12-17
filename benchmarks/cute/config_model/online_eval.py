@@ -1,15 +1,14 @@
-"""Online evaluation: compile a better-benchmark point with helion.inductor, each
-kernel's config chosen by ConfigModelSearch (a model-guided search of its config
-space: the model's first choice untimed for top_k=0, the fastest of its best
-top_k timed otherwise), and time the compiled graph.
+"""Online evaluation: compile a better-benchmark point with helion.inductor,
+each kernel's config chosen by a config model (``helion.inductor.config.
+config_model``: the model's first choice untimed for top_k=0, the fastest of
+its best top_k timed otherwise), and time the compiled graph.
 
 Usage::
 
     python benchmarks/cute/config_model/online_eval.py REPRO --model M.json \
         --top-k K --out OUT.json
 
-The search runs in this process (``helion.inductor``'s tuner process is off),
-where a ``ConfigModelSearch`` with ``top_k`` is registered.
+``--model builtin`` uses the model Helion ships for the CuTe backend.
 """
 
 from __future__ import annotations
@@ -21,13 +20,6 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from helion import Config
-    from helion.autotuner.base_search import _AutotunableKernel
 
 
 def main() -> None:
@@ -50,38 +42,19 @@ def main() -> None:
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
     os.environ["HELION_FORCE_AUTOTUNE"] = "1"
     os.environ["HELION_AUTOTUNE_EFFORT"] = "quick"
-    os.environ["HELION_AUTOTUNER"] = "ConfigModelSearchTopK"
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
     import torch
     from triton.testing import do_bench
 
-    from helion.autotuner import search_algorithms
-    from helion.autotuner.config_model.model import ConfigModel
-    from helion.autotuner.config_model.search import ConfigModelSearch
     import helion.inductor.config as helion_inductor_config
 
-    model = ConfigModel.load(args.model)
-    chosen: list[str] = []
-
-    class ConfigModelSearchTopK(ConfigModelSearch):
-        def __init__(
-            self,
-            kernel: _AutotunableKernel,
-            args_: Sequence[object],
-            **kwargs: object,
-        ) -> None:
-            super().__init__(kernel, args_, model=model, top_k=args.top_k)
-
-        def _autotune(self) -> Config:
-            t0 = time.perf_counter()
-            config = super()._autotune()
-            chosen.append(f"{time.perf_counter() - t0:.2f}s {config}")
-            return config
-
-    search_algorithms["ConfigModelSearchTopK"] = ConfigModelSearchTopK
-    # Search in this process, where the class above is registered.
-    helion_inductor_config.tune_in_subprocess = False
+    # The generated kernels name the model's file, which the tuner process
+    # reads from its own working directory.
+    helion_inductor_config.config_model = (
+        args.model if args.model == "builtin" else str(Path(args.model).resolve())
+    )
+    helion_inductor_config.config_model_top_k = args.top_k
 
     from benchmarks.cute.better_benchmark import common
 
@@ -114,7 +87,6 @@ def main() -> None:
             default=0.0,
         )
         record["helion_ms"] = do_bench(lambda: compiled(*inputs), warmup=50, rep=300)
-    record["chosen"] = chosen
     record["work_dir"] = str(work)
     out.write_text(json.dumps(record, indent=1))
     print(json.dumps(record))
