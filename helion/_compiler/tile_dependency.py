@@ -6243,6 +6243,10 @@ class _Evaluator:
         # The runtime's values as the device reads them (``_device_symbols``).
         self.renames = dict(renames or {})
         self.originals = {new: old for old, new in self.renames.items()}
+        # Per ``_if``, the branch whose values its phis take (0 the if
+        # branch, 1 the else branch; ``loop_dependency_checker._branch_pairs``).
+        # A phi of an ``_if`` not given here is unsupported, as without them.
+        self.branches: Mapping[torch.fx.Node, int] = {}
         hints = shape_env_var_hints(self.env.shape_env)
         # Block sizes a config picks: the compiler's integers, not the device's.
         self.constants: set[sympy.Basic] = {
@@ -6706,6 +6710,51 @@ class _Evaluator:
             return sympy.Integer(info.max)
         return int_oo
 
+    def _branch_value(self, phi: torch.fx.Node) -> torch.fx.Node | None:
+        """The operand of ``phi`` that the branch ``branches`` gives its
+        ``_if`` takes, for a phi of an ``_if`` given there; else None.  The
+        operands' order is no branch's: a name that only the if branch
+        assigns merges as ``_phi(else value, if value)``, so each operand is
+        placed by the result of the ``_if`` it reads (``IfGraphInfo.
+        result_source``: the if branch's results, then the else branch's)."""
+        from .device_ir import IfGraphInfo
+
+        if_node = phi_if(phi)
+        if if_node is None:
+            return None
+        side = self.branches.get(if_node)
+        if side is None:
+            return None
+        info = self.graphs[cast("int", if_node.args[1])]
+        assert isinstance(info, IfGraphInfo) and info.branches_outputs is not None
+        count = len(info.branches_outputs)
+        chosen = [
+            arg
+            for arg in cast("tuple[torch.fx.Node, torch.fx.Node]", phi.args[:2])
+            if cast("int", arg.args[1]) // count == side
+        ]
+        return chosen[0] if len(chosen) == 1 else None
+
+    def _branch_result(self, if_node: torch.fx.Node, index: int) -> torch.fx.Node:
+        """The node result ``index`` of ``if_node`` takes
+        (``IfGraphInfo.result_source``): a branch graph's output, or the outer
+        value a branch that does not assign it passes through."""
+        from .device_ir import IfGraphInfo
+
+        info = self.graphs[cast("int", if_node.args[1])]
+        assert isinstance(info, IfGraphInfo)
+        source = info.result_source(if_node, index)
+        if isinstance(source, torch.fx.Node):
+            return source
+        if source is None:
+            raise Unsupported("a branch result that is no node")
+        graph_id, output_index = source
+        (output,) = self.graphs[graph_id].graph.find_nodes(op="output")
+        result = cast("Sequence[object]", output.args[0])[output_index]
+        if not isinstance(result, torch.fx.Node):
+            raise Unsupported("a branch output that is no node")
+        return result
+
     def _extents(self) -> dict[int, sympy.Expr]:
         """Each loop's extent its tiles begin below (the loops that have one)."""
         if self._extent_cache is None:
@@ -6721,6 +6770,7 @@ class _Evaluator:
         from ..language import memory_ops
         from ..language import tile_ops
         from ..language._tracing_ops import _host_tensor
+        from ..language._tracing_ops import _phi
         from .device_ir import HelperFunctionGraphInfo
         from .device_ir import NodeArgsGraphInfo
 
@@ -6743,6 +6793,17 @@ class _Evaluator:
             if outer in self._carried.get(info.graph_id, ()):
                 return Range(sympy.Integer(0), sympy.Integer(0), 1, "data")
             return self.value(outer)
+        if target is _phi and (chosen := self._branch_value(node)) is not None:
+            # The value the branch ``branches`` picks for its ``_if``.
+            return self.value(chosen)
+        if (
+            target is operator.getitem
+            and isinstance(source := node.args[0], torch.fx.Node)
+            and source in self.branches
+        ):
+            # A result of an ``_if``: its branch's output (or the outer value
+            # a branch that does not assign it passes through).
+            return self.value(self._branch_result(source, cast("int", node.args[1])))
         if target is memory_ops.load:
             source = node.args[0]
             if isinstance(source, torch.fx.Node) and not (
@@ -6962,6 +7023,54 @@ class _Evaluator:
             len(entries) + source.ndim - len(slices),
             positions.__getitem__,
         )
+
+
+def phi_if(phi: torch.fx.Node) -> torch.fx.Node | None:
+    """The ``_if`` whose branches' values ``phi`` merges: both its operands
+    results of that one ``_if`` (``x = a if c else b`` in device code); None
+    for any other phi (a loop's carried value, or a merge of other values)."""
+    from ..language._tracing_ops import _if
+    from ..language._tracing_ops import _phi
+
+    if phi.target is not _phi or len(phi.args) < 2:
+        return None
+    first, second = phi.args[:2]
+    if not (
+        isinstance(first, torch.fx.Node)
+        and isinstance(second, torch.fx.Node)
+        and first.target is operator.getitem
+        and second.target is operator.getitem
+        and first.args[0] is second.args[0]
+    ):
+        return None
+    source = first.args[0]
+    if not (isinstance(source, torch.fx.Node) and source.target is _if):
+        return None
+    return source
+
+
+def index_branch_ifs(node: torch.fx.Node) -> list[torch.fx.Node]:
+    """The ``_if`` nodes whose branch values the index of the memory op
+    ``node`` takes through a phi (``phi_if``), in the order the walk meets
+    them: the index is one expression in each assignment of branches to them
+    (``_Evaluator.branches``)."""
+    found: list[torch.fx.Node] = []
+    seen: set[torch.fx.Node] = set()
+    stack: list[object] = [arg for arg in node.args[1:2] if arg is not None]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (list, tuple)):
+            stack.extend(item)
+            continue
+        if not isinstance(item, torch.fx.Node) or item in seen:
+            continue
+        seen.add(item)
+        if (source := phi_if(item)) is not None:
+            if source not in found:
+                found.append(source)
+            continue  # the branch values: no phi of another if within
+        stack.extend(item.all_input_nodes)
+    return found
 
 
 def loop_carried(graphs: Sequence[GraphInfo]) -> dict[int, set[torch.fx.Node]]:
@@ -7325,7 +7434,16 @@ def _index_range(
     ):
         raise Unsupported("an index the device's integers may wrap")
     if not _holds(item.lo, domain):
-        item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
+        lo, step, kind = sympy.Max(item.lo, 0), item.step, item.kind
+        if step > 1:
+            # The clip moves the start off the run: to its first value at or
+            # past 0 where the start is a constant, else the run is no longer
+            # known, only bounded.
+            if item.lo.is_Integer:
+                lo = sympy.Integer(int(item.lo) % step)
+            else:
+                step, kind = 1, _join("bounded", kind)
+        item = dataclasses.replace(item.folded(), lo=lo, step=step, kind=kind)
     # pyrefly: ignore [unsupported-operation]
     if item.cap is not None and _holds(item.cap - item.hi, domain):
         item = dataclasses.replace(item, cap=None)
