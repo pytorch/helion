@@ -71,6 +71,16 @@ class TestAOTRuntimeEmbedding(TestCase):
                 "unsupported Helion runtime helper",
             ),
             ("collision", "helion", _synthetic_code("helion"), "collides"),
+            (
+                "class fallback",
+                "add",
+                (
+                    "import helion.language as hl\n"
+                    "class Label:\n    value = hl.constexpr\n    hl = None\n"
+                    "def add(x):\n    return Label.value\n"
+                ),
+                "unsupported Helion import",
+            ),
         )
         for name, kernel_name, code, error in cases:
             with (
@@ -102,7 +112,20 @@ class TestAOTRuntimeEmbedding(TestCase):
             self.assertNotIn("import helion", path.read_text())
             self.assertEqual(import_path(path).chunk(100, 3), 64)
             plain = generate_standalone_file("add", [_synthetic_code()], "", Path(tmp))
-            self.assertNotIn("_make_helion_functions", plain.read_text())
+            self.assertNotIn("_make_helion_namespace", plain.read_text())
+
+    def test_removes_helion_language_import_for_postponed_class_annotations(
+        self,
+    ) -> None:
+        code = (
+            "import helion.language as hl\n"
+            "class Label:\n    value: hl.constexpr\n    hl = None\n"
+            "def label(x):\n    return Label.__annotations__['value']\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("label", [code], "", Path(tmp))
+            self.assertNotIn("import helion", path.read_text())
+            self.assertEqual(import_path(path).label(None), "hl.constexpr")
 
 
 @helion.kernel(
@@ -189,18 +212,13 @@ class TestAOTConfigNames(TestCase):
         self.assertIn("def leaf(x):", text)
 
     def test_name_that_an_f_string_reads(self) -> None:
-        """The syntax tree places the parts of an f-string since Python 3.12;
-        before, a name that one reads cannot be renamed."""
+        """Rewriting the whole f-string also works before Python 3.12."""
         codes = [
             _shared_names_code("pick_text", high)
             + '\ndef show():\n    return f"{HIGH}"\n'
             for high in (2, 3)
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            if sys.version_info < (3, 12):
-                with self.assertRaisesRegex(ValueError, "an f-string reads it"):
-                    generate_standalone_file("pick_text", codes, "", Path(tmp))
-                return
             module = import_path(
                 generate_standalone_file("pick_text", codes, "", Path(tmp))
             )
@@ -266,7 +284,8 @@ class TestAOTConfigNames(TestCase):
         the file, but its names count: the parameter of a lambda in one would
         capture the name that the pass writes into it."""
         codes = [
-            _shared_names_code("pick_taken", high)
+            "from __future__ import annotations\n"
+            + _shared_names_code("pick_taken", high)
             + "\ndef taken(x: (lambda HIGH_c0, HIGH_c1: HIGH)(4, 5)):\n"
             + "    return x\n"
             for high in (2, 3)
@@ -323,19 +342,27 @@ class TestAOTConfigNames(TestCase):
             generate_standalone_file("pick_import", codes, "", Path(tmp))
 
     def test_name_that_a_class_binds_too_is_refused(self) -> None:
-        """A class body reads a name from the module while it has not bound
-        the name itself, so there the identifier can be either."""
-        codes = [
-            _shared_names_code("pick_refused", high) + "\nclass Holder:\n    HIGH = 0\n"
-            for high in (2, 3)
+        """A class attribute and a module read can have the same spelling."""
+        bodies = [
+            "    original = HIGH\n    HIGH = 0\n",
+            "    HIGH += 1\n",
         ]
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            self.assertRaisesRegex(
-                ValueError, "the class 'Holder' has an attribute of that name"
-            ),
-        ):
-            generate_standalone_file("pick_refused", codes, "", Path(tmp))
+        if sys.version_info >= (3, 12):
+            # The inlined comprehension reads the module's HIGH.
+            bodies.append("    HIGH = 0\n    values = [HIGH for _ in range(1)]\n")
+        for body in bodies:
+            codes = [
+                _shared_names_code("pick_refused", high) + "\nclass Holder:\n" + body
+                for high in (2, 3)
+            ]
+            with (
+                self.subTest(body=body),
+                tempfile.TemporaryDirectory() as tmp,
+                self.assertRaisesRegex(
+                    ValueError, "the class 'Holder' has an attribute of that name"
+                ),
+            ):
+                generate_standalone_file("pick_refused", codes, "", Path(tmp))
 
 
 @helion.kernel(autotune_effort="none")
