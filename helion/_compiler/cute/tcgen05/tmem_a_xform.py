@@ -1163,10 +1163,6 @@ def build_tmem_a_xform_role_stmts(
             ),
         )
     )
-    if is_i4_compact:
-        # Packed int4 never touches smem_a again once the 16 Uint32 words are in
-        # registers; releasing early lets TMA refill the SMEM stage during unpack.
-        lines.append(f"{ind}{a_pipe_var}.consumer_release({a_cons_state})")
     for s_in, sr_v in zip(side_in_vars, side_r_vars, strict=True):
         lines.append(
             f"{ind}cute.autovec_copy({s_in}[(None, None, None, None, {a_cons_state}.index)], {sr_v})"
@@ -1455,6 +1451,9 @@ def build_tmem_a_xform_role_stmts(
                         f"{ind}{tArA}[(None, None, None, {gi})].store(({pro_out}).to({dtype_str}))"
                     )
 
+    # The signaling lanes release the input stage for their whole warp. Wait
+    # until the warp-wide TMEM copy has consumed every lane's shared-memory
+    # loads before allowing TMA to overwrite them.
     if n_groups_w > 1:
         assert step_var
         lines.extend(
@@ -1465,11 +1464,7 @@ def build_tmem_a_xform_role_stmts(
                     f"{tAtA_out}[(None, None, None, None, {t_prod_state}.index)])"
                 ),
                 f"{ind}cute.arch.fence_view_async_tmem_store()",
-                *(
-                    ()
-                    if is_i4_compact
-                    else (f"{ind}{a_pipe_var}.consumer_release({a_cons_state})",)
-                ),
+                f"{ind}{a_pipe_var}.consumer_release({a_cons_state})",
                 f"{ind}{t_pipe_var}.producer_commit({t_prod_state})",
                 f"    {a_cons_state}.advance()",
                 f"    {t_prod_state}.advance()",
@@ -1487,11 +1482,7 @@ def build_tmem_a_xform_role_stmts(
                     f"{ind}cute.copy({dst_copy_var}, {tArA}, "
                     f"{tAtA_out}[(None, None, None, None, {t_prod_state}.index)])"
                 ),
-                *(
-                    ()
-                    if is_i4_compact
-                    else (f"{ind}{a_pipe_var}.consumer_release({a_cons_state})",)
-                ),
+                f"{ind}{a_pipe_var}.consumer_release({a_cons_state})",
                 f"{ind}{a_cons_state}.advance()",
                 f"{ind}{prev_t_state} = {t_prod_state}.clone()",
                 f"{ind}{t_prod_state}.advance()",
