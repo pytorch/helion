@@ -6279,6 +6279,7 @@ class _Evaluator:
         graphs: Sequence[GraphInfo] | None = None,
         begins: Mapping[int, object] | None = None,
         renames: Mapping[sympy.Basic, sympy.Expr] | None = None,
+        opaque: bool = False,
     ) -> None:
         self.domain = domain
         self.host = HostFunction.current()
@@ -6293,6 +6294,9 @@ class _Evaluator:
         self._carried: dict[int, set[torch.fx.Node]] | None = None
         self._extent_cache: dict[int, sympy.Expr] | None = None
         self._uppers: dict[sympy.Basic, sympy.Expr] | None = None
+        # With ``opaque``, the opaque symbols made so far and the ops they stand
+        # for (``opaque_symbol``).
+        self.opaque: dict[sympy.Symbol, torch.fx.Node] | None = {} if opaque else None
         # The runtime's values as the device reads them (``_device_symbols``).
         self.renames = dict(renames or {})
         self.originals = {new: old for old, new in self.renames.items()}
@@ -6521,6 +6525,56 @@ class _Evaluator:
         raise Unsupported(f"a constant {type(item).__name__}")
 
     def node(self, node: torch.fx.Node) -> Range:
+        """``_node``, in the device's integers (``_device_value``); with
+        ``opaque``, a 0-d integer value of no other range (data, or no value
+        the rules model) is the opaque symbol of its op (``opaque_symbol``)."""
+        try:
+            result = self._device_value(node)
+        except Unsupported:
+            if (symbol := self.opaque_symbol(node)) is None:
+                raise
+            return Range.at(symbol)
+        if result.kind == "data" and (symbol := self.opaque_symbol(node)) is not None:
+            return Range.at(symbol)
+        return result
+
+    def opaque_symbol(self, node: torch.fx.Node) -> sympy.Symbol | None:
+        """With ``opaque``, a symbol standing for the 0-d integer value of
+        ``node``: the device's value of the op, any value of its dtype, which
+        every use in one run of its graph reads (one SSA value); None for
+        any other value."""
+        val = node.meta.get("val")
+        if (
+            self.opaque is None
+            or not isinstance(val, torch.Tensor)
+            or val.ndim != 0
+            or val.dtype.is_floating_point
+            or val.dtype.is_complex
+            or val.dtype is torch.bool
+        ):
+            return None
+        symbol = sympy.Symbol(f"opaque_{len(self.opaque)}", integer=True)
+        self.opaque[symbol] = node
+        return symbol
+
+    def opaque_loops(self, symbol: sympy.Symbol) -> frozenset[int] | None:
+        """The canonical blocks of the loops around the op ``symbol`` stands
+        for (``loop_blocks``; None: not known): over the iterations of any
+        other loop it holds one value."""
+        from .device_ir import control_flow_parent_ids
+
+        assert self.opaque is not None
+        graph = self.opaque[symbol].graph
+        graph_id = next(
+            (info.graph_id for info in self.graphs if info.graph is graph), None
+        )
+        if graph_id is None:
+            return None
+        if self._parents is None:
+            self._parents = control_flow_parent_ids(self.graphs)
+        return loop_blocks(self.graphs, graph_id, self._parents)
+
+    def _device_value(self, node: torch.fx.Node) -> Range:
         """``_node``, in the device's integers.  Every integer value is
         computed in its dtype (a tensor's; a scalar's: the index dtype; an
         expression of block sizes alone is the compiler's).  One that may
@@ -6695,7 +6749,8 @@ class _Evaluator:
             return True
         axes = {coordinate_axis_symbol(a): a for a in self.counts}
         ranges = {
-            symbol: ValueRanges(
+            symbol: self._opaque_range(symbol)
+            or ValueRanges(
                 1 if symbol.is_positive else 0 if symbol.is_nonnegative else -int_oo,
                 self._upper(symbol),
             )
@@ -6718,6 +6773,13 @@ class _Evaluator:
             return bool(bound_sympy(expression, ranges).lower >= 0)
         except (AssertionError, KeyError, NotImplementedError, TypeError, ValueError):
             return False
+
+    def _opaque_range(self, symbol: sympy.Symbol) -> ValueRanges | None:
+        """An opaque symbol's values: its op's dtype's (None: no opaque symbol)."""
+        if not self.opaque or symbol not in self.opaque:
+            return None
+        info = torch.iinfo(self.opaque[symbol].meta["val"].dtype)
+        return ValueRanges(info.min, info.max)
 
     def _upper(self, symbol: sympy.Symbol) -> sympy.Expr:
         """The largest value the language allows ``symbol``: the index
@@ -7047,6 +7109,7 @@ def kernel_evaluator(
     copies: Callable[[int], tuple[int, ...]] = lambda axis: (axis,),
     sizes: Mapping[int, int] | None = None,
     fold: bool = True,
+    opaque: bool = False,
 ) -> _Evaluator:
     """The evaluator of a kernel's index values in one iteration of every
     loop over ``graphs`` (the device IR's by default): a coordinate per tile
@@ -7056,7 +7119,9 @@ def kernel_evaluator(
     every config; one fixed to a value not provably positive (a step), or a
     reduction's (its chunks, or the whole dim), has none.  A reduction is no
     loop here: its tile is its whole dim.  Without ``fold``, a loop of one
-    tile keeps its coordinate too, over a count it does not know."""
+    tile keeps its coordinate too, over a count it does not know.  With
+    ``opaque``, 0-d integer values of no other range are opaque symbols
+    (``_Evaluator.opaque_symbol``)."""
     from ..language._tracing_ops import is_for_loop_target
     from .compile_environment import FixedBlockSizeSource
     from .device_ir import ForLoopGraphInfo
@@ -7121,7 +7186,7 @@ def kernel_evaluator(
     domain = CoordinateDomain(
         tuple(axis for axis, _count in counts), tuple(counts), kind="value"
     )
-    return _Evaluator(domain, blocks, graphs, origins, renames)
+    return _Evaluator(domain, blocks, graphs, origins, renames, opaque)
 
 
 def _device_symbols(env: CompileEnvironment) -> dict[sympy.Basic, sympy.Expr]:
@@ -7370,6 +7435,14 @@ def _index_range(
         if not (evaluator.holds(item.lo) and evaluator.holds(size - item.end)):
             raise Unbounded("lanes past a loop's end may leave the dimension")
         item = dataclasses.replace(item, tile=None)
+    if evaluator.opaque and (
+        sympy.sympify(item.lo).free_symbols | sympy.sympify(item.hi).free_symbols
+    ) & set(evaluator.opaque):
+        # An index of opaque values (``_Evaluator.opaque_symbol``): no bound
+        # places it in the dimension, so no clip; where it ``wraps``, the
+        # device's indices are its values modulo 2**32 (the barrier walk's
+        # ``_disjoint``).
+        return item
     if item.wraps and not (
         item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
         and evaluator.holds(item.lo)
@@ -7377,6 +7450,9 @@ def _index_range(
         and evaluator.holds(size - item.end)
     ):
         raise Unsupported("an index the device's integers may wrap")
+    if evaluator.opaque is not None:
+        # Within the dimension the values are the device's.
+        item = dataclasses.replace(item, wraps=None)
     if not _holds(item.lo, domain):
         item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
     # pyrefly: ignore [unsupported-operation]
