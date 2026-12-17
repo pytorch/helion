@@ -18,6 +18,7 @@ from .._compiler.cute.target_facts import RTX5090
 from .._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from . import cpu_render_target
 from . import is_cuda
+from .cute_codegen import offline_dsl_arch
 from .cute_dense_tcgen05 import wrapper_plans
 import helion
 
@@ -62,13 +63,7 @@ def sm120_render_target(*, forbid_native: bool = True) -> Iterator[None]:
             )
         )
         if not forbid_native:
-            from cutlass.cutlass_dsl import CuTeDSL
-
-            # The SDK caches its environment at import, and its lazy architecture getter can probe CUDA: set the
-            # plain backing field its module cache key reads, restored on every exit (as ``cpu_target`` does).
-            stack.enter_context(
-                patch.object(CuTeDSL._get_dsl().envar, "_arch", "sm_120a")
-            )
+            stack.enter_context(offline_dsl_arch("sm_120a"))
         yield
 
 
