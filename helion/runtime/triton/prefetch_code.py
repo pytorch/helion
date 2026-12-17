@@ -260,7 +260,7 @@ def _warn_unresolved(reason: str) -> None:
     )
 
 
-def _wrap_stages(stages: dict[str, Any]) -> None:
+def _wrap_stages(stages: dict[str, Any], *_: object) -> None:
     if "ptx" not in stages or "cubin" not in stages:
         return
     make_ptx, make_cubin = stages["ptx"], stages["cubin"]

@@ -66,6 +66,9 @@ from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.matmul_ops import dot_scaled
 from ...language.view_ops import subscript
+
+# Its stage hook compiles Gluon kernels without LLVM's SLP vectorizer.
+from ...runtime.triton import gluon_slp  # noqa: F401
 from ..ast_extension import ExtendedAST
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
