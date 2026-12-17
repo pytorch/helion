@@ -3968,8 +3968,8 @@ def emit_cross_loop_schedule(
     def descriptors() -> dict[str, int]:
         """Each tensor descriptor's name to the allocation it reaches."""
         return {
-            arg.name: _allocation(key[0])
-            for key, arg in device_function._tensor_descriptor_args.items()
+            arg.name: _allocation(arg.fake_value)
+            for arg in device_function._tensor_descriptor_args.values()
         }
 
     # The roots that publish to other ranks (a peer edge, the done slot or a
