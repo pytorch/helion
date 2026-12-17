@@ -1949,6 +1949,42 @@ class TestRingTimeline(TestCase):
         self.assertNotIn("_helion_ring.tagged_load(", kept)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_the_compiler_picks_counters_where_pollers_do_not_fit(self) -> None:
+        """Without ``cross_loop_transport`` the compiler decides, codegen's facts
+        included: at 8 warps the body leaves the tagged pollers less than their
+        register floor, so z's mirror takes keyed peer counters (a debug log
+        says why). A spelled tagged z is honored or refused: refused."""
+        world, m, k, n = 4, 128, 64, 128
+        bf16 = torch.bfloat16
+        args = (
+            torch.zeros(m, world * k, dtype=bf16),
+            torch.zeros(256),
+            torch.ones(m, k, dtype=bf16),
+            torch.ones(world * k, n, dtype=bf16),
+            torch.zeros(256),
+            dist.group.WORLD.group_name,
+            0,
+        )
+        kernel = helion.kernel(
+            tagged_ring_exchange_kernel.fn,
+            autotune_effort="none",
+            static_shapes=True,
+            backend="gluon",
+        )
+        with gluon_cpu_codegen():
+            bound = kernel.bind(args)
+            config = bound.config_spec.default_config().config
+            config.pop("range_warp_specializes")
+            wide = {**config, **TAGGED_RING, "num_warps": 8}
+            with self.assertLogs("helion._compiler.triton.gluon_ring", "DEBUG") as logs:
+                code = bound.to_triton_code(helion.Config(**wide))
+            spelled = {**wide, "cross_loop_transport": ["tagged", "tagged"]}
+            with self.assertRaisesRegex(helion.exc.InvalidConfig, "tagged pollers"):
+                bound.to_triton_code(helion.Config(**spelled))
+        self.assertNotIn("_helion_ring.tagged_load(", code)
+        self.assertIn("mirrors on keyed peer counters", "\n".join(logs.output))
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_entry_clock_joins_the_launch_state(self) -> None:
         """A timeline keeps a ring megakernel with peer launch state: only its
         entry clock joins the launch state's function, ahead of every epoch

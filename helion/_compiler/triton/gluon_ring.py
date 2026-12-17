@@ -4384,27 +4384,51 @@ class GluonRegeneration(RetryPolicy):
       plain (``env.ring_disabled``, the rejection's reason).
     - Operand fills the ring rejects (``RingFillFallback``) leave the ring and
       issue those dots from the body (``env.ring_fills_disabled``).
+    - Mirrors' tagged words a rule only codegen checks refuses
+      (``TaggedRefusal``), where the compiler picked them (no
+      ``cross_loop_transport``), become keyed peer counters
+      (``env.tagged_mirrors_refused``, read by ``ConfigSpec.transport_picks``).
+      A spelled ``cross_loop_transport`` is no repair: the config is invalid.
 
     Each fires at most once per ``generate_ast`` call (its repair switches off
     what raised it).  (A dsmem entry a rule rejects is no repair: the config
     is invalid, ``DsmemRefusal``.)
     """
 
-    signals: tuple[type[BaseException], ...] = (RingFallback, RingFillFallback)
+    signals: tuple[type[BaseException], ...] = (
+        RingFallback,
+        RingFillFallback,
+        TaggedRefusal,
+    )
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
         env = CompileEnvironment.current()
-        saved = env.ring_disabled, env.ring_fills_disabled
+        saved = env.ring_disabled, env.ring_fills_disabled, env.tagged_mirrors_refused
         try:
             yield
         finally:
-            env.ring_disabled, env.ring_fills_disabled = saved
+            (
+                env.ring_disabled,
+                env.ring_fills_disabled,
+                env.tagged_mirrors_refused,
+            ) = saved
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
     ) -> Config | None:
         env = CompileEnvironment.current()
+        if isinstance(signal, TaggedRefusal):
+            if (
+                config.get("cross_loop_transport") is not None
+                or env.tagged_mirrors_refused
+            ):
+                return None
+            log.debug(
+                "cross_loop_transport: mirrors on keyed peer counters: %s", signal
+            )
+            env.tagged_mirrors_refused = str(signal)
+            return config
         if isinstance(signal, RingFillFallback):
             if env.ring_fills_disabled:
                 return None

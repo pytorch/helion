@@ -2440,22 +2440,27 @@ class TestDistributedTileDependencies(TestCase):
         push = "st.relaxed.sys.global.v2.u64"
         self.assertGreater(code.count(push), dense.count(push))
 
-        # A late tagged failure refuses the config: no silent counters.
-        with (
-            patch.object(
-                cross_loop_codegen, "tagged_coverage_failure", lambda *_: "T4: forced"
-            ),
-            self.assertRaisesRegex(helion.exc.InvalidConfig, "T4: forced"),
+        # A late tagged failure: the compiler's pick (no cross_loop_transport)
+        # puts z on counters; a spelled tagged z is refused.
+        spelled = ["tagged"] * len(entries)
+        with patch.object(
+            cross_loop_codegen, "tagged_coverage_failure", lambda *_: "T4: forced"
         ):
-            bound.to_triton_code(ring)
+            self.assertTrue(puts_z(bound.to_triton_code(ring)))
+            with self.assertRaisesRegex(helion.exc.InvalidConfig, "T4: forced"):
+                bound.to_triton_code(
+                    helion.Config(
+                        **{**config, **TAGGED_RING, "cross_loop_transport": spelled}
+                    )
+                )
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     def test_tagged_masked_guarded_codegen(self) -> None:
         """A push under the root's guard travels tagged with row presence words,
         which the guard's skipped tasks mark, whatever the consumer's bound; a
-        push under another branch refuses the config, and one of a tile per
-        task keeps peer counters; every rank picks the same transport and
-        launches check shares."""
+        push under another branch keeps peer counters (a spelled tagged
+        refuses the config), and so does one of a tile per task; every rank
+        picks the same transport and launches check shares."""
         if not supports_gluon():
             self.skipTest(f"the gluon ring needs {GLUON_REQUIREMENT}")
 
@@ -2467,7 +2472,7 @@ class TestDistributedTileDependencies(TestCase):
             "num_warps": 4,
         }
 
-        def code(variant: str, rank: int = 0) -> str:
+        def code(variant: str, rank: int = 0, spelled: bool = False) -> str:
             dist.destroy_process_group()
             dist.init_process_group(
                 backend="fake", store=FakeStore(), rank=rank, world_size=4
@@ -2478,6 +2483,9 @@ class TestDistributedTileDependencies(TestCase):
             bound = tagged_masked_guarded_kernel.bind(args)
             config = bound.config_spec.default_config().config
             config.pop("range_warp_specializes", None)
+            if spelled:
+                entries = bound.config_spec.cross_loop_transport_entries
+                config["cross_loop_transport"] = ["tagged"] * len(entries)
             return bound.to_triton_code(helion.Config(**{**config, **ring}))
 
         def skip_marks(generated: str) -> int:
@@ -2506,11 +2514,15 @@ class TestDistributedTileDependencies(TestCase):
         # Every rank pushing the same columns is tagged on every rank too (the
         # same transport): the first launch rejects the shares.
         self.assertIn("_persistent_state_rank_shares=(0,)", code("share", rank=1))
-        # A rule only codegen checks refuses the config (z's entry may say
-        # "counter"); nothing falls back.
+        # A rule only codegen checks: the compiler's pick (no
+        # cross_loop_transport) puts z on counters, a spelled tagged z is refused.
         rule = "T4: z: a push under a branch that is not the root's guard"
+        with self.assertLogs("helion._compiler.triton.gluon_ring", "DEBUG") as logs:
+            generated = code("branch")
+        self.assertNotIn("tagged_load", generated)
+        self.assertTrue(any(rule in line for line in logs.output), logs.output)
         with self.assertRaisesRegex(helion.exc.InvalidConfig, re.escape(rule)):
-            code("branch")
+            code("branch", spelled=True)
         # Tasks sharing a tile would race on its row presence words, guarded or
         # masked.
         rule = "T1: a masked or guard-skipped push writes one tile per task"
