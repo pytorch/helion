@@ -92,10 +92,15 @@ class MetalRetry(RetryPolicy):
     (``mpp_lines.publish_lines``), and one whose roots, fitted alone, launch
     more threads together than the budget, or whose roots, planned apart,
     are refused, with every root's tiles counted together
-    (``RootsOverLaunch``, ``joint_roots``).  A refused config with a block
-    under its default's floor is generated again, once, with the floor's
-    blocks (``search_surface.floored``), the tiles it had before the search
-    went below the floor; ``MatmulFallback`` handles the rest."""
+    (``RootsOverLaunch``, ``joint_roots``).  A refused fragment pass that
+    read rounded float32 loads as their views (their tiles staged over the
+    threadgroup budget, say), or whose planner refused with them on, is
+    generated again with them computed (``fragment_views_off``), as the
+    search's facts are then planned.  A refused config with a block under its
+    default's floor is
+    generated again, once, with the floor's blocks
+    (``search_surface.floored``), the tiles it had before the search went
+    below the floor; ``MatmulFallback`` handles the rest."""
 
     signals = (
         MaskElisionRefuted,
@@ -121,6 +126,8 @@ class MetalRetry(RetryPolicy):
         backend.uniform_masks = False
         backend.invariant_views = False
         backend.mpp_lines_off = False
+        backend.fragment_views_off = False
+        backend.mpp_plan_narrow = backend.mpp_plan_views = False
         backend.joint_roots = False
         backend.several_roots = False
         backend.roots_apart_differ = False
@@ -131,6 +138,7 @@ class MetalRetry(RetryPolicy):
             backend.uniform_masks = False
             backend.invariant_views = False
             backend.mpp_lines_off = False
+            backend.fragment_views_off = False
             backend.joint_roots = False
             backend.several_roots = False
             backend.roots_apart_differ = False
@@ -183,6 +191,17 @@ class MetalRetry(RetryPolicy):
             if caller_graphs or backend.invariant_views:
                 return None
             backend.invariant_views = True
+            return config
+        if (
+            isinstance(signal, BackendUnsupported)
+            and not caller_graphs
+            and not backend.fragment_views_off
+            and (
+                (backend.mpp_plan_refused and backend.mpp_plan_narrow)
+                or backend.mpp_plan_views
+            )
+        ):
+            backend.fragment_views_off = True
             return config
         if isinstance(signal, BackendUnsupported) and not (
             caller_graphs or self._floored
