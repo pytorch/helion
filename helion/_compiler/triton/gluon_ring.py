@@ -721,9 +721,14 @@ _MMA_CALLS = (
 )
 
 
-# Worker register budgets: default, floors (producers, MMA side); one warp's: the minimum.
-_WORKER_REGS = 88
-_WORKER_FLOOR = (40, 48)
+# Worker floors: the budget a worker's warpgroup starts from, by what it holds.
+# One warp issues copies and MMAs from scalars (setmaxnreg's minimum); a wider
+# producer holds tiles, an MMA side storing tensors their fragments too, and a
+# tagged poller its words across a round trip: what it takes uncapped (99 in
+# the Muse TP4 sliding-window layer).  Below that ptxas fits it by spilling the
+# values the kernel's entry keeps live in every partition, which the body
+# reloads in its loops.
+_PRODUCER_FLOOR, _STORING_FLOOR, _POLLER_FLOOR = 40, 48, 104
 
 
 def _cta_warps(body_warps: int, workers: list[tuple[int, bool]]) -> int:
@@ -738,6 +743,29 @@ def _maxnreg(body_warps: int, workers: list[tuple[int, bool]], ctas: int = 1) ->
     return 65536 // ctas // _cta_warps(body_warps, workers) // 32 // 8 * 8
 
 
+def _pieces(warps: int) -> list[int]:
+    """``warps`` in power-of-two pieces of at most a warpgroup, the widest first:
+    AllocateWarpGroups' padding."""
+    pieces: list[int] = []
+    while warps:
+        pieces.append(min(4, 1 << (warps.bit_length() - 1)))
+        warps -= pieces[-1]
+    return pieces
+
+
+def _warpgroups(body_warps: int, warps: list[int]) -> list[list[int]]:
+    """The partitions (indices of their ``warps``) in each warpgroup: Triton's
+    AllocateWarpGroups places them most warps first (equal counts in the given
+    order) after the body's ``body_warps``, a warpgroup every 4 warps."""
+    start, groups = body_warps, []
+    for i in sorted(range(len(warps)), key=lambda i: -warps[i]):
+        if start % 4 == 0:
+            groups.append([])
+        groups[-1].append(i)
+        start += warps[i]
+    return groups
+
+
 def _body_registers(
     body_warps: int,
     workers: list[tuple[int, bool]],
@@ -747,160 +775,87 @@ def _body_registers(
 ) -> int:
     """The registers Triton's AllocateWarpGroups leaves the body beside ``workers``
     ((warps, MMA side storing tensors)) of ``registers``: warpgroups at their
-    widest budget, the body the rest (up to ``cap``, setmaxnreg's maximum)."""
-    warps = sum(w for w, _ in workers)
-    groups = -(-warps // 4)
-    padded = [(w, r) for (w, _), r in zip(workers, registers, strict=True)]
-    pad = 4 * groups - warps
-    while pad:
-        width = 1 << (pad.bit_length() - 1)
-        padded.append((width, 16))
-        pad -= width
+    widest budget (every partition of one runs at it: setmaxnreg is a
+    warpgroup's), the body the rest (up to ``cap``, setmaxnreg's maximum).
+    The padding to warpgroups holds Triton's 16 registers."""
+    warps = [w for w, _ in workers]
+    pads = _pieces(_cta_warps(0, workers) - sum(warps))
+    padded = [*zip(warps, registers, strict=True), *((w, 16) for w in pads)]
     maxnreg = _maxnreg(body_warps, workers, ctas)
-    start, budgets = body_warps, []
-    for w, r in sorted(padded, key=lambda p: -p[0]):
-        if start % 4 == 0:
-            budgets.append([0, 0])
-        budgets[-1] = [
-            max(budgets[-1][0], -(-max(r, MIN_REGISTERS) // 8) * 8),
-            budgets[-1][1] + w,
-        ]
-        start += w
-    left = maxnreg * body_warps + sum((maxnreg - r) * w for r, w in budgets)
+    left = maxnreg * body_warps
+    for group in _warpgroups(body_warps, [w for w, _ in padded]):
+        r = max(-(-max(padded[i][1], MIN_REGISTERS) // 8) * 8 for i in group)
+        left += (maxnreg - r) * sum(padded[i][0] for i in group)
     body = left // body_warps // 8 * 8
     return body if cap is None else min(body, cap)
 
 
-def _worker_registers(
-    body_warps: int, workers: list[tuple[int, bool]], ctas: int = 1
-) -> list[int]:
-    """The rule's worker budgets: one-warp workers the scalar one, the others the
-    (producer, MMA side) defaults, or the floors when those leave the body more."""
-
-    def budgets(regs: tuple[int, int]) -> list[int]:
-        return [MIN_REGISTERS if w == 1 else regs[mma] for w, mma in workers]
-
-    # ``max`` keeps the first on a tie: the defaults.
-    return max(
-        [budgets((_WORKER_REGS, _WORKER_REGS)), budgets(_WORKER_FLOOR)],
-        key=lambda regs: _body_registers(body_warps, workers, regs, ctas),
-    )
+def _floor(warps: int, stores: bool, polls: bool) -> int:
+    """A worker's floor (``_PRODUCER_FLOOR``): a tagged poller's, a one-warp
+    worker's, an MMA side's storing tensors, or a producer's."""
+    if polls:
+        return _POLLER_FLOOR
+    if warps == 1:
+        return MIN_REGISTERS
+    return _STORING_FLOOR if stores else _PRODUCER_FLOOR
 
 
-def _manual_registers(
-    manual: list[int], partitions: list[ast.FunctionDef]
-) -> list[int]:
-    """The ``worker_registers`` config in place of the rule's budgets: one per
-    worker in the order the ring makes them (``partitions``: producers, the MMA
-    side, the claimer)."""
-    if len(manual) != len(partitions):
-        names = ", ".join(p.name for p in partitions)
-        raise exc.InvalidConfig(
-            f"worker_registers has {len(manual)} values for {len(partitions)} "
-            f"workers ({names})"
-        )
-    return list(manual)
-
-
-def _warpgroup_order(
+def _allocate(
     body_warps: int,
     workers: list[tuple[int, bool]],
-    registers: list[int],
+    floors: list[int],
+    pinned: list[bool],
     ctas: int = 1,
-) -> list[int]:
-    """The workers' order in ``gl.warp_specialize``: Triton's AllocateWarpGroups
-    places them most warps first (the padding after them) and gives a warpgroup
-    its members' highest budget, so the order within each warp count decides
-    which budgets share a warpgroup. Of those orders, the one that leaves the
-    body the most registers, counting what it cannot take past the cap; ties go
-    highest budget first (best when the one-warp workers hold the lowest
-    budgets, as the rule's do). Like ``_body_registers``, this relies on
-    AllocateWarpGroups keeping workers of equal warps in the given order (its
-    ``llvm::sort`` is not stable, but keeps a few elements in place outside
-    LLVM's expensive checks)."""
+) -> tuple[list[int], list[int], int]:
+    """The register allocation of a ring kernel: the workers' order in
+    ``gl.warp_specialize``, their budgets and the body's.  Triton's
+    AllocateWarpGroups packs the workers into warpgroups (``_warpgroups``) and
+    runs each at its members' highest budget.  Each warpgroup starts at its
+    members' highest floor (a pinned worker's: its hand-set budget), in the
+    order within each warp count that leaves the body the most.  The body takes
+    what the warpgroups leave, up to ``MAX_REGISTERS``.  While the body keeps
+    ``MAX_REGISTERS``, the lowest-budget warpgroup without pins grows by 8: past
+    the cap the body leaves the rest of the file unused, and a worker at
+    setmaxnreg's minimum spills what it keeps live (the values the kernel's
+    entry computes stay live in every partition)."""
+
+    def share(order: list[int], regs: list[int]) -> int:
+        return _body_registers(
+            body_warps, [workers[i] for i in order], regs, ctas, None
+        )
+
+    # Workers of equal warps in any order (AllocateWarpGroups keeps the given
+    # one: its ``llvm::sort`` is not stable but keeps a few elements in place);
+    # ``max`` keeps the first on a tie: highest floor first.
     classes = [
         sorted(
             (i for i, (w, _) in enumerate(workers) if w == warps),
-            key=lambda i: -registers[i],
+            key=lambda i: -floors[i],
         )
         for warps in sorted({w for w, _ in workers}, reverse=True)
     ]
-    # ``max`` keeps the first on a tie: highest budget first.
-    return max(
+    order = max(
         (
-            [i for group in groups for i in group]
-            for groups in itertools.product(
-                *(itertools.permutations(c) for c in classes)
-            )
+            [i for group in perm for i in group]
+            for perm in itertools.product(*(itertools.permutations(c) for c in classes))
         ),
-        key=lambda order: _body_registers(
-            body_warps,
-            [workers[i] for i in order],
-            [registers[i] for i in order],
-            ctas,
-            cap=None,
-        ),
+        key=lambda o: share(o, [floors[i] for i in o]),
     )
-
-
-def _surplus_registers(
-    body_warps: int,
-    workers: list[tuple[int, bool]],
-    registers: list[int],
-    ctas: int = 1,
-) -> list[int]:
-    """Worker budgets (in ``_warpgroup_order``) grown into the registers the body
-    cannot take: past ``MAX_REGISTERS`` the body leaves the rest of the file
-    unused, so the lowest-budget multi-warp worker grows by 8 while the body
-    keeps ``MAX_REGISTERS`` (values the kernel's entry computes stay live in
-    every partition, and a low budget spills them for all). The lowest budgets
-    grow first: tagged pollers only once the others reach theirs. One-warp
-    workers keep the rule's scalar budget (``_worker_registers``): they issue
-    copies and MMAs from scalars, and growing them would change the budgets of
-    the single-GPU rings (their workers are one warp unless they compute
-    tensors) with no measured gain."""
-    registers = list(registers)
-    multi = [i for i, (w, _) in enumerate(workers) if w > 1]
+    regs = [floors[i] for i in order]
+    groups = _warpgroups(body_warps, [workers[i][0] for i in order])
+    for group in groups:
+        for i in group:
+            regs[i] = max(regs[j] for j in group)
+    growing = [g for g in groups if not any(pinned[order[i]] for i in g)]
     while True:
-        for i in sorted(multi, key=registers.__getitem__):
-            more = [r + 8 * (j == i) for j, r in enumerate(registers)]
-            if (
-                more[i] <= MAX_REGISTERS
-                and _body_registers(body_warps, workers, more, ctas) >= MAX_REGISTERS
-            ):
-                registers = more
+        for group in sorted(growing, key=lambda g: regs[g[0]]):
+            more = [r + 8 * (i in group) for i, r in enumerate(regs)]
+            if more[group[0]] <= MAX_REGISTERS <= share(order, more):
+                regs = more
                 break
         else:
-            return registers
-
-
-def _poller_registers(
-    body_warps: int,
-    workers: list[tuple[int, bool]],
-    registers: list[int],
-    polling: list[int],
-    added: list[bool],
-    ctas: int = 1,
-) -> list[int]:
-    """Worker budgets once the tagged pollers (``added``: the extra ones) take what
-    the body leaves unused; raises ``TaggedRefusal`` if they cannot."""
-    body = _body_registers(body_warps, workers, registers, ctas)
-    while all(registers[i] + 8 <= MAX_REGISTERS for i in polling):
-        more = [r + 8 * (i in polling) for i, r in enumerate(registers)]
-        if _body_registers(body_warps, workers, more, ctas) < body:
             break
-        registers = more
-    plain = [worker for worker, extra in zip(workers, added, strict=True) if not extra]
-    plain_body = _body_registers(
-        body_warps, plain, _worker_registers(body_warps, plain, ctas), ctas
-    )
-    held = min(registers[i] for i in polling)
-    if body < plain_body or held < _WORKER_REGS:
-        raise TaggedRefusal(
-            f"tagged pollers would take body registers ({body} < {plain_body}) "
-            f"or hold their words in {held}"
-        )
-    return registers
+    return order, regs, min(share(order, regs), MAX_REGISTERS)
 
 
 def _channel(name: str, channel: int) -> str:
@@ -2625,39 +2580,37 @@ class RingLowering:
                 f"the ring: {ctas} CTAs a SM of {threads // ctas} threads "
                 "exceed the SM's thread slots"
             )
-        regs = _worker_registers(df.config.num_warps, workers, ctas)
-        if polling := [
-            i for i, p in enumerate(partitions) if _ring_calls(p, "tagged_load")
-        ]:
-            # Whether the ring keeps its tagged pollers is the rule's call, also
-            # under hand-set budgets (which then index the workers it keeps).
-            regs = _poller_registers(
-                df.config.num_warps,
-                workers,
-                regs,
-                polling,
-                [role.startswith(f"producer{_GATED}_") for role, _ in slices],
-                ctas,
+        polls = [bool(_ring_calls(p, "tagged_load")) for p in partitions]
+        floors = [_floor(w, s, p) for (w, s), p in zip(workers, polls, strict=True)]
+        body_warps = df.config.num_warps
+        order, regs, body_regs = _allocate(
+            body_warps, workers, floors, [False] * len(workers), ctas
+        )
+        if any(polls) and body_regs < MAX_REGISTERS:
+            # Tagged pollers only beside a body they leave its cap (the rule's
+            # call, also under hand-set budgets).
+            raise TaggedRefusal(
+                f"tagged pollers at {_POLLER_FLOOR} registers would take the "
+                f"body's ({body_regs} left)"
             )
         if (manual := df.config.config.get("worker_registers")) is not None:
-            regs = _manual_registers(cast("list[int]", manual), partitions)
-        # The order whose warpgroups leave the body the most registers; the
-        # rule's budgets then grow into what the body cannot take.
-        order = _warpgroup_order(df.config.num_warps, workers, regs, ctas)
-        partitions, workers, slices, regs = (
+            manual = cast("list[int]", manual)
+            if len(manual) != len(partitions):
+                names = ", ".join(p.name for p in partitions)
+                raise exc.InvalidConfig(
+                    f"worker_registers has {len(manual)} values for "
+                    f"{len(partitions)} workers ({names})"
+                )
+            order, regs, body_regs = _allocate(
+                body_warps, workers, manual, [True] * len(workers), ctas
+            )
+        partitions, workers, slices = (
             [partitions[i] for i in order],
             [workers[i] for i in order],
             [slices[i] for i in order],
-            [regs[i] for i in order],
         )
-        if manual is None:
-            regs = _surplus_registers(df.config.num_warps, workers, regs, ctas)
         functions = [body, *partitions]
         tasks = ", ".join(f"({fn.name}, {call})" for fn in functions)
-        # Workers may hold more than the launch's maxnreg (setmaxnreg moves the
-        # rest from the body), so long as the body keeps setmaxnreg's minimum.
-        maxnreg = _maxnreg(df.config.num_warps, workers, ctas)
-        body_regs = _body_registers(df.config.num_warps, workers, regs, ctas)
         if body_regs < MIN_REGISTERS:
             # Triton's AllocateWarpGroups would drop every setmaxnreg silently.
             if manual is not None:
@@ -2670,6 +2623,9 @@ class RingLowering:
                 f"the ring: {ctas} CTAs a SM leave the body {body_regs} registers "
                 f"a thread beside workers of {regs}"
             )
+        # Workers may hold more than the launch's maxnreg (setmaxnreg moves the
+        # rest from the body), so long as the body keeps setmaxnreg's minimum.
+        maxnreg = _maxnreg(body_warps, workers, ctas)
         roles = [role for role, _ in slices]
         if _move_prefetch_code(
             body, partitions, workers, roles.index("mma") if "mma" in roles else None

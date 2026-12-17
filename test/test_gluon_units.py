@@ -71,7 +71,6 @@ if _get_backend() != "triton" or not gluon_api_available():
 
 from helion._compiler import cross_loop_dsmem
 from helion._compiler import loop_dependency_checker
-from helion._compiler.cross_loop_codegen import TaggedRefusal
 from helion._compiler.cross_loop_codegen import _allocation
 from helion._compiler.cross_loop_codegen import _argument_allocations
 from helion._compiler.cross_loop_timeline import PART_NAMES
@@ -2510,25 +2509,32 @@ class TestClaimGroups(TestCase):
 
 
 class TestWorkerRegisters(TestCase):
-    def test_workers_shrink_only_for_a_body_below_the_cap(self) -> None:
+    def test_floors_then_the_lowest_warpgroup_takes_the_surplus(self) -> None:
+        """Every warpgroup starts at its workers' highest floor; while the body
+        keeps the cap, the lowest-budget warpgroup grows by 8."""
+
+        def rule(body_warps: int, workers: list, ctas: int = 1) -> tuple:
+            floors = [gluon_ring._floor(w, stores, False) for w, stores in workers]
+            n = len(workers)
+            return gluon_ring._allocate(body_warps, workers, floors, [False] * n, ctas)
 
         ring = [(2, False), (2, False), (4, True)]
-        # A 4-warp body reaches the 256 cap with 88-register workers: keep them.
-        self.assertEqual(gluon_ring._worker_registers(4, ring), [88, 88, 88])
-        self.assertEqual(gluon_ring._body_registers(4, ring, [88, 88, 88]), 256)
-        # A one-warp claimer pads the workers' warpgroups: still at the cap.
         self.assertEqual(
-            gluon_ring._worker_registers(4, [*ring, (1, False)]), [88, 88, 88, 24]
+            [gluon_ring._floor(w, s, False) for w, s in ring], [40, 40, 48]
         )
-        # An 8-warp body sits at 168: the floors give it 208.
-        self.assertEqual(gluon_ring._worker_registers(8, ring), [40, 40, 48])
-        self.assertEqual(gluon_ring._body_registers(8, ring, [40, 40, 48]), 208)
-        # Two CTAs a SM halve each one's register file: the floors, 152 left.
-        self.assertEqual(gluon_ring._worker_registers(4, ring, 2), [40, 40, 48])
-        self.assertEqual(gluon_ring._body_registers(4, ring, [40, 40, 48], 2), 152)
-        # Scalar (one-warp) partitions take 24 whatever the budget.
+        # A 4-warp body past the cap: the warpgroups grow, lowest first.
+        self.assertEqual(rule(4, ring), ([2, 0, 1], [128, 120, 120], 256))
+        # A one-warp claimer (at setmaxnreg's minimum) grows with them.
+        self.assertEqual(
+            rule(4, [*ring, (1, False)]), ([2, 0, 1, 3], [88, 88, 88, 80], 256)
+        )
+        # An 8-warp body below the cap keeps the floors' leftover: 208.
+        self.assertEqual(rule(8, ring), ([2, 0, 1], [48, 40, 40], 208))
+        # Two CTAs a SM halve each one's register file: 152 left.
+        self.assertEqual(rule(4, ring, 2), ([2, 0, 1], [48, 40, 40], 152))
+        # Scalar (one-warp) partitions start at 24.
         scalar = [(1, False), (1, False), (1, True)]
-        self.assertEqual(gluon_ring._worker_registers(8, scalar), [24, 24, 24])
+        self.assertEqual(rule(8, scalar), ([0, 1, 2], [24, 24, 24], 240))
 
     def test_unswizzled_slot_keeps_whole_rows(self) -> None:
         """A tcgen05.cp scale slot keeps its contiguous rows as the TMA box
@@ -2542,30 +2548,26 @@ class TestWorkerRegisters(TestCase):
         self.assertEqual(desc.layout.swizzle_byte_width, 0)
 
     def test_tagged_pollers_take_only_what_the_body_leaves(self) -> None:
+        """Tagged pollers start at their floor; the ring keeps them only beside
+        a body they leave its cap (``RingLowering.emit``)."""
 
         # Two pollers (the gated producer and one added) beside the weights
         # producer and the MMA side; a 4-warp body stays at the cap.
         ring = [(2, False), (2, False), (2, False), (4, True)]
-        extra = [False, False, True, False]
-        floors = [40, 40, 40, 48]
-        self.assertEqual(gluon_ring._worker_registers(4, ring), floors)
+        polls = [False, True, True, False]
+        floors = [
+            gluon_ring._floor(w, s, p) for (w, s), p in zip(ring, polls, strict=True)
+        ]
+        self.assertEqual(floors, [40, 104, 104, 48])
         self.assertEqual(
-            gluon_ring._poller_registers(4, ring, floors, [1, 2], extra),
-            [40, 104, 104, 48],
+            gluon_ring._allocate(4, ring, floors, [False] * 4),
+            ([3, 1, 2, 0], [80, 104, 104, 72], 256),
         )
-        self.assertEqual(gluon_ring._body_registers(4, ring, [40, 104, 104, 48]), 256)
-        # An 8-warp body would lose registers to the added warpgroup: no tagging.
-        with self.assertRaises(TaggedRefusal):
-            gluon_ring._poller_registers(8, ring, floors, [1, 2], extra)
+        # An 8-warp body would drop below the cap: no tagging.
+        self.assertLess(gluon_ring._allocate(8, ring, floors, [False] * 4)[2], 256)
 
     def test_worker_registers_by_hand(self) -> None:
 
-        parts = [ast.parse(f"def p{i}(): pass").body[0] for i in range(4)]
-        self.assertEqual(
-            gluon_ring._manual_registers([72, 104, 104, 80], parts), [72, 104, 104, 80]
-        )
-        with self.assertRaisesRegex(helion.exc.InvalidConfig, "3 values for 4"):
-            gluon_ring._manual_registers([40, 96, 64], parts)
         # normalize: an empty list is the rule's; budgets outside setmaxnreg's
         # range (multiples of 8 in [24, 256]) are rejected.
         spec = ConfigSpec(backend=GluonBackend())
@@ -2588,9 +2590,10 @@ class TestWorkerRegisters(TestCase):
     def test_worker_registers_reach_their_partitions(self) -> None:
         """``worker_registers`` sets the workers' budgets, one per worker in the
         order the ring makes them (producers, then the MMA side), packed into
-        warpgroups; an empty list is the rule's, another count or budgets that
-        leave the body too few are rejected. A multi-warp worker (a partition
-        that computes tensors) grows into what the capped body cannot take."""
+        warpgroups, each at its highest (setmaxnreg is a warpgroup's); an empty
+        list is the rule's, another count or budgets that leave the body too
+        few are rejected. A multi-warp worker (a partition that computes
+        tensors) grows into what the capped body cannot take."""
         x = torch.empty([256, 512], dtype=torch.bfloat16)
         y = torch.empty([512, 128], dtype=torch.bfloat16)
         config = {
@@ -2607,8 +2610,8 @@ class TestWorkerRegisters(TestCase):
                 helion.Config(**config, worker_registers=[56, 72])
             )
             budgets = _worker_budgets(code)
-            self.assertEqual((budgets[producer][1], budgets[mma][1]), (56, 72))
-            # Packed: the higher budget goes first.
+            # One warpgroup: both at its highest, the higher budget first.
+            self.assertEqual((budgets[producer][1], budgets[mma][1]), (72, 72))
             self.assertEqual(list(budgets), [mma, producer])
             self.assertEqual(
                 bound.to_triton_code(helion.Config(**config, worker_registers=[])),
@@ -2642,7 +2645,8 @@ class TestWorkerRegisters(TestCase):
                 ),
             )
             # A block-scaled dot whose scales reach tensor memory through
-            # registers gives the MMA side 4 warps: it grows past the rule's 88.
+            # registers gives the MMA side 4 warps: it and the one-warp producer
+            # grow into the body's surplus, the lowest first.
             x = torch.empty([256, 256], dtype=torch.uint8)
             y = torch.empty([256, 128], dtype=torch.uint8)
             x_scale, y_scale = (
@@ -2670,62 +2674,33 @@ class TestWorkerRegisters(TestCase):
                         worker_registers=[56, 72],
                     )
                 )
-        self.assertEqual(list(_worker_budgets(code).values()), [(4, 224), (1, 24)])
+        self.assertEqual(list(_worker_budgets(code).values()), [(4, 128), (1, 120)])
         self.assertEqual(list(_worker_budgets(manual).values()), [(4, 88), (1, 24)])
 
-    def test_equal_budgets_share_warpgroups_and_the_rest_goes_to_workers(
-        self,
-    ) -> None:
+    def test_pins_pack_for_the_body(self) -> None:
+        """Pinned budgets keep their values and pack, within each warp count,
+        in the order that leaves the body the most; warpgroups without pins
+        still grow."""
 
-        # The pollers' warpgroup also holds the 40-register producer (and the
-        # padding the other poller): two warpgroups at 104.
         ring = [(2, False), (2, False), (2, False), (4, True)]
-        regs = [40, 104, 104, 48]
-        order = gluon_ring._warpgroup_order(4, ring, regs)
-        self.assertEqual(order, [3, 1, 2, 0])
-        ordered = [ring[i] for i in order]
-        # The pollers together, the producer with the padding: the body would
-        # take 320, past the cap; the lowest-budget workers take what it cannot.
-        self.assertEqual(
-            gluon_ring._surplus_registers(4, ordered, [regs[i] for i in order]),
-            [80, 104, 104, 72],
-        )
-        self.assertEqual(
-            gluon_ring._body_registers(4, ordered, [80, 104, 104, 72]), 256
-        )
-        # Hand-set budgets pack the same way: in the given order these leave the
-        # body 16 registers (below setmaxnreg's minimum), packed 24.
+        # Given in this order the pins would leave the body 16 (below
+        # setmaxnreg's minimum); packed, 24.
         manual = [24, 32, 208, 256]
-        order = gluon_ring._warpgroup_order(4, ring, manual)
         self.assertEqual(gluon_ring._body_registers(4, ring, manual), 16)
-        self.assertEqual(
-            gluon_ring._body_registers(
-                4, [ring[i] for i in order], [manual[i] for i in order]
-            ),
-            24,
-        )
-        # The order is the best within each warp count, never worse than the
-        # given one: the high-budget one-warp claimer (240) shares the padding's
-        # warpgroup with the highest two-warp budget (48) so the two 24s share a
-        # cheap one (highest budget first would pair a 24 with the claimer and
-        # leave the body 8).
+        order, regs, body = gluon_ring._allocate(4, ring, manual, [True] * 4)
+        self.assertEqual((sorted(regs), body), ([24, 208, 208, 256], 24))
+        # The high-budget one-warp claimer (240) shares the padding's warpgroup
+        # with the highest two-warp budget (48), so the two 24s share a cheap
+        # one (highest budget first would pair a 24 with the claimer: body 8).
         claimed = [*ring, (1, False)]
-        manual = [24, 24, 48, 216, 240]
-        order = gluon_ring._warpgroup_order(4, claimed, manual)
-        self.assertEqual(gluon_ring._body_registers(4, claimed, manual), 32)
-        self.assertEqual(
-            gluon_ring._body_registers(
-                4, [claimed[i] for i in order], [manual[i] for i in order]
-            ),
-            32,
+        pins = [24, 24, 48, 216, 240]
+        self.assertEqual(gluon_ring._allocate(4, claimed, pins, [True] * 5)[2], 32)
+        # A warpgroup without pins beside pinned ones grows into the surplus.
+        _, regs, body = gluon_ring._allocate(
+            4, [*ring, (4, False)], [40, 40, 40, 48, 24], [True] * 4 + [False]
         )
-        # A body below the cap keeps every register: nothing to hand out.
-        self.assertEqual(
-            gluon_ring._surplus_registers(8, ring, [40, 40, 40, 48]), [40, 40, 40, 48]
-        )
+        self.assertEqual((regs, body), ([48, 96, 40, 40, 40], 256))
 
-
-class TestFirstWaits(TestCase):
     def test_a_step_waits_once_per_block(self) -> None:
         """Every operand of a step shares the slot's full barrier: only the
         block's first acquire of the step waits; one after the step counter
