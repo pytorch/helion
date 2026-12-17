@@ -34,6 +34,43 @@ these labelled lines.
 - Why deferred: what a fix would take.
 - Pinned by: the tests that hold the current behavior, or none.
 
+## concurrent-sessions-in-one-environment
+
+- Area: a bound kernel's `CompileEnvironment` entered by two threads at
+  once, on every backend: two renders (`BoundKernel.to_code`,
+  `render_inductor_ast`) on a backend whose renders don't start alike, or
+  a render and another entry (`BoundKernel._debug_str`,
+  `_fresh_selection_key`, `_descriptor_memory_ops`). Metal's renders hold
+  Dynamo's compile lock (`Backend.renders_start_alike`), and so does a
+  `torch.compile` around the entries its backend makes.
+- What is wrong: nothing else keeps two sessions in one environment apart.
+  Entering it enters its fake mode, whose stack of the modes its entries
+  replaced is one per mode, shared by every thread (`FakeTensorMode.__enter__`,
+  `__exit__`): the thread that leaves first pops the other's record and
+  restores the other thread's ambient mode on itself. Both sessions also
+  work on the one shape environment. Two threads that enter one binding's
+  environment are inside it together: a test that holds the first inside
+  and starts the second sees the second enter (on `main` at 235b10086,
+  Triton, on CPU).
+- Since: on `main` when the entry was added.
+- Why deferred: a lock of the environment's own, taken on entry, deadlocks
+  against Dynamo's compile lock: eager code generation takes the compile
+  lock inside the environment (`codegen_call_with_graph`, type
+  propagation), while a `torch.compile` holds it around its backend, which
+  enters bound kernels' environments (`_get_host_semantic_fingerprint`,
+  `render_inductor_ast`). Taking the compile lock on every entry instead
+  holds Dynamo's global lock through every session, and a child forked by
+  another thread meanwhile (a user's process pool, a data loader; a
+  render worker makes the lock new) inherits it held, waiting for good
+  where it enters an environment. Metal's renders take that risk for the
+  span of a render (`BoundKernel.to_code` through its assembly of the
+  module's AST): code generation holds the lock for parts of every
+  render on every backend already, Metal has no render workers, and
+  Python's `multiprocessing` starts its children by spawning, not
+  forking, on macOS. A fix needs one order and fork handling for these
+  locks across Helion's entries, Inductor's lowering and Dynamo.
+- Pinned by: none.
+
 ## host-tensor-under-a-device-name
 
 - Area: device code that gives a tensor of the host a name (`w = y` inside
@@ -6892,11 +6929,16 @@ these labelled lines.
 
   A float past the largest finite value, written or a float argument,
   compiles and is stored as Triton converts it, where eager refuses it
-  as it refuses the integer: on a B200, 60000.0, 1e9 and an infinity
+  as it refuses the integer (PyTorch 2.13 and 2.14 store what a tensor's
+  conversion gives instead): on a B200, 60000.0, 1e9 and an infinity
   are 448.0 in `float8_e4m3fn`, which has no infinity, and in
   `float8_e5m2` 60000.0 is 57344.0 and 1e9 an infinity (a float number
   stored there is an infinity from 61440 on, as a converted element
-  is).
+  is). Below compute capability 8.9 under Triton 3.7 and 3.8 the
+  conversion into `float8_e5m2` is made in the kernel instead, with
+  the same values; a written number past fp32's range, which Triton
+  holds as an fp64 value, is converted to fp32 first (1e100 is an
+  infinity).
 
   A fill follows the store. With an int argument,
   `hl.full([tile], n, dtype=out.dtype)`, `torch.full_like(out[tile], n)`
@@ -6963,7 +7005,15 @@ these labelled lines.
   (the fill with an element and with a rounding),
   `test_a_fill_with_a_number_past_an_fp8_dtype_is_refused` and
   `test_an_element_that_triton_does_not_convert_is_refused` (the two
-  refusals).
+  refusals),
+  `test_each_kind_of_value_converted_to_e5m2_equals_eager_at_the_ties`,
+  `test_the_conversion_to_e5m2_made_in_the_kernel_equals_eager_in_the_interpreter`
+  and
+  `test_a_float_tunable_converted_to_e5m2_in_the_kernel_is_converted_from_fp32`
+  (a written 1e100 stored into `float8_e5m2` as an infinity, in the first
+  a float argument of -1e10 filled and stored as one, in the third a float
+  tunable of 1e100; the last two where the conversion is made in the
+  kernel, below compute capability 8.9 under Triton 3.7 and 3.8).
 
 ## sum-of-negative-zeros-is-negative-zero
 
@@ -12313,67 +12363,6 @@ these labelled lines.
   declaration in device code.
 - Pinned by: none.
 
-## inductor-dynamic-graph-does-not-guard-specialized-sizes
-
-- Area: a kernel called inside `torch.compile` with dynamic shapes
-  (`helion/_compiler/_dynamo`, `helion/_compiler/_inductor`); measured with
-  the CuTe backend.
-- What is wrong: a kernel that specializes the size of an input with
-  `hl.specialize` runs, inside a compiled dynamic-shape graph, at other
-  sizes than the one its code was generated for:
-
-  ```python
-  CONFIG = helion.Config(
-      block_sizes=[1, 64], num_threads=[0, 16], cute_vector_widths=[1, 4]
-  )
-
-  @helion.kernel(backend="cute", static_shapes=False, config=CONFIG)
-  def rows_of_flags(table, flags):
-      k = hl.specialize(table.size(0))
-      n = flags.size(0)
-      out = torch.empty([n, k], dtype=table.dtype, device=table.device)
-      for tile_n, tile_k in hl.tile([n, k]):
-          keep = flags[tile_n]
-          out[tile_n, tile_k] = hl.load(
-              table, [None, tile_k], extra_mask=(keep > 0)[:, None]
-          )
-      return out
-
-  def graph(table, flags):
-      return rows_of_flags(table, flags)
-
-  compiled = torch.compile(
-      graph, fullgraph=True, backend="inductor", dynamic=True
-  )
-  ```
-
-  `table` is fp16 and `flags` holds eight int32 ones. After a first call
-  with a table of 64 elements, the graph's only guard on the table's size is
-  `2 <= L['table'].size()[0] <= 2147483647`. A call with a table of 2
-  elements, a view of a 64-element buffer, then compiles nothing and
-  returns an `(8, 64)` tensor whose rows hold the buffer's 64 elements, 62
-  of them from past the table's end, where the kernel's `torch.empty([n,
-  k])` asks for `(8, 2)`. A table of 128 elements returns its first 64. A
-  graph whose first call has a table of 128 elements fails in the lowering:
-  `RuntimeError: Helion kernel trace or compile environment differed between
-  Dynamo capture and Inductor lowering`. `hl.specialize` records its guard
-  in the `ShapeEnv` of the kernel's own trace, whose symbols mirror the
-  graph's sizes; `infer_output_spec` (`helion/_compiler/_dynamo/variables.py`)
-  hands no guard on the specialized size back to Dynamo, and the lowering
-  renders the kernel from placeholder inputs that give every dynamic size
-  64 elements (`lower_helion_kernel`,
-  `helion/_compiler/_inductor/template_buffer.py`), so the code is generated
-  for 64 elements whatever the graph is called with. Measured on `main` at
-  `a3a16f6c4` on a B200 with PyTorch 2.15.0.
-- Since: on `main` when the entry was added.
-- Why deferred: the compiled graph has to carry the specialization: a guard
-  that Dynamo installs for the specialized size when the kernel is captured,
-  so that another size compiles the graph again, or a size that the capture
-  makes static. Either changes which graphs a kernel inside `torch.compile`
-  compiles and when, for every kernel that specializes a size, and what the
-  capture and the lowering have to agree on about a kernel's trace.
-- Pinned by: none.
-
 ## aot-export-serves-other-input-classes
 
 - Area: AOT standalone export in compile mode (`helion.aot_kernel` under
@@ -13814,6 +13803,10 @@ these labelled lines.
   an integer (`int(size)`); measured on CuTe, for a B200 and a GB300, on
   a kernel without static shapes. Whatever generates more than one
   config on one bound kernel reaches it, an autotune search above all.
+  Not on Metal: its renders start alike (`Backend.renders_start_alike`),
+  each from the shape facts the bound kernel's first render started from
+  (`BoundKernel._start_codegen`), which works for a backend that renders
+  in this process alone (below).
 - What is wrong: the sizes a `to_code` call specializes stay in the bound
   kernel's shape environment, as a replacement, a range and a guard, and
   every config generated afterwards on that bound kernel computes with
@@ -13911,7 +13904,14 @@ these labelled lines.
     gives code without a guard it needs, where the defect gives other
     code that is right under its guards. That is a redesign of how the
     renders of a bound kernel share its shape environment, inside
-    `to_code`, which every backend runs.
+    `to_code`, which every backend runs. The Metal backend has it now
+    (`_GuardedShapeEnv.restore_guard_state`, with Dynamo's compile lock
+    keeping other threads' renders out): it renders in this process
+    alone. A backend with render workers needs more: a worker's guards
+    stay in the worker, while the pool's check of its source
+    (`render_pool.shape_env_state`) and the guard facts the parent
+    publishes for it come from the parent's state, which a restore no
+    longer makes the one the source was rendered in.
   - Taking back what a call that returns code specialized (form 1, and
     form 2 with the config that renders) makes every render the bound
     kernel's first. It alters the generated code of every config that
@@ -15245,8 +15245,9 @@ these labelled lines.
 
 - Area: code generation for kernels bound with `static_shapes=False`
   (`CompileEnvironment.resolve_broadcast_dim`,
-  `DeviceFunction.tensor_size`), every backend; read by the autotuner,
-  which times one render of a config and runs another.
+  `DeviceFunction.tensor_size`), every backend but Metal, whose renders
+  start alike (to-code-specializes-sizes-for-later-configs); read by the
+  autotuner, which times one render of a config and runs another.
 - What is wrong: the source a config renders to depends on what the bound
   kernel rendered before. A render that compares a size with 1 records the
   answer in the shape environment, and a later render emits the constant
@@ -15300,8 +15301,10 @@ these labelled lines.
   resolving size-1 comparisons the same way on every render (replaying the
   recorded replacements before the first, or undoing them after each),
   which changes the generated code of every `static_shapes=False` kernel
-  that compares a size with 1, on every backend; judging it takes
-  measurements of its own.
+  that compares a size with 1, on every backend but Metal, which undoes
+  them already; judging it takes measurements of its own, and a backend
+  with render workers needs what to-code-specializes-sizes-for-later-configs
+  says.
 - Pinned by: none. The check that
   keeps the render pool from handing over such a source is pinned by
   `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`

@@ -12,6 +12,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import ExactWeakKeyDictionary
 from torch._inductor.codecache import PyCodeCache
@@ -68,6 +69,7 @@ from ..ast_extension import unparse
 from ..ast_read_writes import ReadWrites
 from ..backend_registry import get_backend
 from ..compile_environment import HELION_STATIC_DIMS_ATTR
+from ..compile_environment import HELION_STATIC_STRIDES_ATTR
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
@@ -220,6 +222,8 @@ def render_inductor_ast(
     env.config_spec.normalize(config)
 
     def render(config: Config) -> ast.Module:
+        # As ``BoundKernel.to_code``'s renders do (``_start_codegen``).
+        bound_kernel._start_codegen()
         return generate_ast(
             bound_kernel.host_function,  # pyrefly: ignore[bad-argument-type]
             config,
@@ -230,6 +234,8 @@ def render_inductor_ast(
         )
 
     with (
+        # As ``BoundKernel.to_code`` holds it where renders start alike.
+        compile_lock if env.backend.renders_start_alike() else nullcontext(),
         env,
         inductor_call_facts(
             bound_kernel,
@@ -1949,6 +1955,14 @@ def lower_helion_kernel(
             )
             if static_dims:
                 setattr(example, HELION_STATIC_DIMS_ATTR, static_dims)
+                has_static_dims = True
+            static_strides = frozenset(
+                i
+                for i, s in enumerate(r.get_stride())
+                if isinstance(s, (int, sympy.Integer)) and int(s) not in (0, 1)
+            )
+            if static_strides:
+                setattr(example, HELION_STATIC_STRIDES_ATTR, static_strides)
                 has_static_dims = True
             # The placeholder stride of 1 proves no layout fact
             # (``CompileEnvironment.traced_strides_hold``).

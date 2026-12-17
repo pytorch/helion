@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -1135,6 +1136,8 @@ def _run_ci_changes_step(
     event_name: str = "pull_request",
     changed_files: int | None = None,
     api_fails: bool = False,
+    live_base: str = "event-base",
+    live_head: str = "event-head",
 ) -> tuple[dict[str, str], bool]:
     """Execute test.yml's ``id: changes`` bash step with a stubbed ``gh``."""
     script = (
@@ -1148,33 +1151,41 @@ def _run_ci_changes_step(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh_bin = bin_dir / "gh"
+    file_query = ".[] | [.filename, (.previous_filename // empty)] | @tsv"
     gh_bin.write_text(
-        "#!/bin/sh\n"
-        "set -eu\n"
-        ': > "$FAKE_GH_CALLED"\n'
-        'if [ "$#" -ne 5 ] \\\n'
-        '  || [ "$1" != "api" ] \\\n'
-        '  || [ "$2" != "--paginate" ] \\\n'
-        '  || [ "$3" != "repos/pytorch/helion/pulls/123/files" ] \\\n'
-        '  || [ "$4" != "--jq" ] \\\n'
-        "  || [ \"$5\" != '.[] | .filename, (.previous_filename // empty)' ]; then\n"
-        '  echo "unexpected gh args: $*" >&2\n'
-        "  exit 2\n"
-        "fi\n"
-        'if [ "${FAKE_GH_FAIL:-0}" = "1" ]; then\n'
-        "  exit 1\n"
-        "fi\n"
-        'cat "$FAKE_GH_FILES"\n'
+        r"""#!/bin/sh
+set -eu
+: > "$FAKE_GH_CALLED"
+if [ "$#" -eq 4 ] && [ "$1" = api ] && [ "$2" = repos/pytorch/helion/pulls/123 ] \
+    && [ "$3" = --jq ] && [ "$4" = '[.base.sha, .head.sha] | @tsv' ]; then
+    printf '%s\t%s\n' "$FAKE_BASE" "$FAKE_HEAD"
+    exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = api ] && [ "$2" = --paginate ] \
+    && [ "$3" = repos/pytorch/helion/pulls/123/files ] && [ "$4" = --jq ] \
+    && [ "$5" = "$FAKE_FILE_QUERY" ]; then
+    cat "$FAKE_GH_FILES"
+    exit "$FAKE_GH_FAIL"
+fi
+echo "unexpected gh args: $*" >&2
+exit 2
+"""
     )
     gh_bin.chmod(stat.S_IRWXU)
-
-    lines: list[str] = []
-    for item in entries:
-        lines.append(item["filename"])
-        if prev := item.get("previous_filename"):
-            lines.append(prev)
     files_list = tmp_path / "files.txt"
-    files_list.write_text("".join(f"{line}\n" for line in lines))
+    if jq := shutil.which("jq"):
+        rows = subprocess.check_output(
+            [jq, "-r", file_query], input=json.dumps(entries), text=True
+        )
+    else:
+        # The matrix integration test needs jq; keep the ordinary path cases
+        # runnable on installations without it.
+        rows = "".join(
+            "\t".join(item[k] for k in ("filename", "previous_filename") if k in item)
+            + "\n"
+            for item in entries
+        )
+    files_list.write_text(rows)
     called_marker = tmp_path / "gh_called"
     called_marker.unlink(missing_ok=True)
     output_file = tmp_path / "github_output"
@@ -1185,6 +1196,11 @@ def _run_ci_changes_step(
         "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "GITHUB_OUTPUT": str(output_file),
         "CHANGED_FILES": str(len(entries) if changed_files is None else changed_files),
+        "PR_BASE_SHA": "event-base",
+        "PR_HEAD_SHA": "event-head",
+        "FAKE_BASE": live_base,
+        "FAKE_HEAD": live_head,
+        "FAKE_FILE_QUERY": file_query,
         "FAKE_GH_FILES": str(files_list),
         "FAKE_GH_CALLED": str(called_marker),
         "FAKE_GH_FAIL": "1" if api_fails else "0",
@@ -1253,13 +1269,18 @@ def test_ci_workflow_b200_skip_matches_real_backend_paths(tmp_path):
             tmp_path, [{"filename": p} for p in group]
         )
         assert called
-        assert outputs == {"run-tests": "true", "skip-b200": "true"}, group
+        assert outputs == {
+            "run-tests": "true",
+            "skip-b200": "true",
+            "skip-rocm": "false",
+        }, group
 
 
 def test_ci_workflow_change_filter_edge_cases(tmp_path):
-    skip_all = {"run-tests": "false", "skip-b200": "false"}
-    skip_b200 = {"run-tests": "true", "skip-b200": "true"}
-    run_all = {"run-tests": "true", "skip-b200": "false"}
+    run_all = {"run-tests": "true", "skip-b200": "false", "skip-rocm": "false"}
+    skip_all = run_all | {"run-tests": "false"}
+    skip_b200 = run_all | {"skip-b200": "true"}
+    skip_rocm = run_all | {"skip-rocm": "true"}
 
     cases: list[tuple[str, list[dict[str, str]], dict[str, str]]] = [
         (
@@ -1307,6 +1328,47 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
                 {"filename": "KNOWN_GAPS.md"},
             ],
             skip_b200,
+        ),
+        (
+            "cute-compiler-runtime-tests-and-docs",
+            [
+                {"filename": "helion/_compiler/cute/analysis/conditional_regions.py"},
+                {"filename": "helion/runtime/cute/full_sum.py"},
+                {"filename": "test/test_cute_conditional_attention.py"},
+                {"filename": "test/test_cute_flash_bwd_render.expected_cute"},
+                {"filename": "docs/index.md"},
+            ],
+            skip_rocm,
+        ),
+        (
+            "rename-within-cute",
+            [
+                {
+                    "filename": "helion/_compiler/cute/new.py",
+                    "previous_filename": "helion/_compiler/cute/old.py",
+                }
+            ],
+            skip_rocm,
+        ),
+        (
+            "rename-runtime-into-cute",
+            [
+                {
+                    "filename": "helion/runtime/cute/moved.py",
+                    "previous_filename": "helion/runtime/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        (
+            "rename-cute-into-runtime",
+            [
+                {
+                    "filename": "helion/runtime/moved.py",
+                    "previous_filename": "helion/runtime/cute/moved.py",
+                }
+            ],
+            run_all,
         ),
         (
             "pallas+core",
@@ -1374,9 +1436,32 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
         "test/test_pretuned_kernels.py",
         "test/test_pretuned_kernels_pallas_extra.py",
         "test/test_compile_capture.py",
-        "test/test_cute_lowerings.py",
     ):
         cases.append((f"negative:{path}", [{"filename": path}], run_all))
+
+    for path in (
+        "helion/_compiler/backend_registry.py",
+        "helion/_compiler/cute/__init__.py",
+        "helion/_compiler/cute/autotune/config_keys.py",
+        "helion/_compiler/cute/autotune/search_surface.py",
+        "helion/_compiler/cute/lane_loops/markers.py",
+        "helion/_compiler/cute/target_facts.py",
+        "helion/autotuner/config_spec.py",
+        "helion/runtime/cute/paired_sum.py",
+        "helion/runtime/cute/structural_config.py",
+        "helion/_testing/cute_flash.py",
+        "test/conftest.py",
+        "test/test_cuteness.py",
+        ".github/matrix.json",
+        "docs/api/backend_api.md",
+    ):
+        cases.append(
+            (
+                f"mixed-cute:{path}",
+                [{"filename": "test/test_cute_lowerings.py"}, {"filename": path}],
+                run_all,
+            )
+        )
 
     for label, entries, expected in cases:
         outputs, called = _run_ci_changes_step(tmp_path, entries)
@@ -1396,12 +1481,101 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
     )
     assert not called and outputs == run_all
 
+    # One renamed file has two paths but is still only one API record.
+    cute_rename = [
+        {
+            "filename": "helion/_compiler/cute/new.py",
+            "previous_filename": "helion/_compiler/cute/old.py",
+        }
+    ]
+    outputs, called = _run_ci_changes_step(tmp_path, cute_rename, changed_files=2)
+    assert called and outputs == run_all
+    outputs, called = _run_ci_changes_step(tmp_path, cute_rename, api_fails=True)
+    assert called and outputs == run_all
+    outputs, called = _run_ci_changes_step(tmp_path, cute_rename, live_base="new-base")
+    assert called and outputs == run_all
+    outputs, called = _run_ci_changes_step(tmp_path, cute_rename, live_head="new-head")
+    assert called and outputs == run_all
+
     outputs, called = _run_ci_changes_step(
         tmp_path,
         [{"filename": "README.md"}],
         event_name="push",
     )
     assert not called and outputs == run_all
+
+
+def test_ci_workflow_hip_sensitive_cute_modules_keep_rocm(tmp_path: Path) -> None:
+    # A new explicit HIP check needs MI350X coverage on the PR that adds it.
+    hip_probe = re.compile(r"\b_?is_hip\s*\(|\btorch\.version\.hip\b")
+    hip_modules = [
+        path
+        for path in _repo_relpaths(
+            (REPO_ROOT / "helion/_compiler/cute", "**/*.py"),
+            (REPO_ROOT / "helion/runtime/cute", "**/*.py"),
+        )
+        if hip_probe.search((REPO_ROOT / path).read_text())
+    ]
+    assert hip_modules
+    for path in hip_modules:
+        flags, _ = _run_ci_changes_step(tmp_path, [{"filename": path}])
+        assert flags["skip-rocm"] == "false", path
+
+
+@pytest.mark.skipif(
+    shutil.which("jq") is None, reason="the Actions matrix step uses jq"
+)
+def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
+    def matrix(path: str, event: str = "pull_request") -> list[dict]:
+        flags, _ = _run_ci_changes_step(
+            tmp_path, [{"filename": path}], event_name=event
+        )
+        script = _workflow_step_run("set-matrix").replace(
+            "${{ github.event_name == 'pull_request' }}",
+            json.dumps(event == "pull_request"),
+        )
+        for key, value in flags.items():
+            script = script.replace("${{ steps.changes.outputs." + key + " }}", value)
+        assert "${{" not in script
+        output = tmp_path / "matrix"
+        output.write_text("")
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            cwd=REPO_ROOT,
+            env={**os.environ, "GITHUB_OUTPUT": str(output)},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(output.read_text().removeprefix("matrix="))["include"]
+
+    # @tsv escapes filename whitespace so it cannot split one change or
+    # hide the old path of a rename.
+    paths = [
+        {
+            "filename": "test/test_cute_new\tcase.py",
+            "previous_filename": "test/test_cute_old\ncase.py",
+        }
+    ]
+    flags, _ = _run_ci_changes_step(tmp_path, paths)
+    assert flags["skip-rocm"] == "true"
+    paths[0]["previous_filename"] = "helion/runtime/shared\nmodule.py"
+    flags, _ = _run_ci_changes_step(tmp_path, paths)
+    assert flags["skip-rocm"] == "false"
+
+    cute_path = "helion/_compiler/cute/analysis/conditional_regions.py"
+    shared_path = "helion/_compiler/fragment_call.py"
+    full = matrix(shared_path)
+    rocm = [
+        j
+        for j in full
+        if j["runtime-version"].startswith("rocm") and j["backend"] == "triton"
+    ]
+    assert rocm
+    assert matrix(cute_path) == [j for j in full if j not in rocm]
+    push = matrix(cute_path, "push")
+    assert all(job in push for job in rocm)
+    assert push == matrix(shared_path, "push")
 
 
 def _marker(argv: list[str]) -> str:

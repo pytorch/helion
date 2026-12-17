@@ -89,8 +89,10 @@ from .coop_layout import lane_bits
 from .coop_layout import lane_expr
 from .coop_layout import layout
 from .coop_layout import op_position
+from .lane_fold import BF16_CAST
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import round_bf16_casts
+from .mpp_matmul import CONVERSIONS
 from .mpp_matmul import MAX_OP_TILE
 from .mpp_matmul import PUT
 from .mpp_matmul import REG_A
@@ -98,7 +100,6 @@ from .mpp_matmul import REG_B
 from .mpp_matmul import REG_EPILOGUE
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
-from .mpp_matmul import WIDENING
 from .mpp_matmul import Graphs
 from .mpp_matmul import MppGroup
 from .mpp_matmul import MppPlan
@@ -206,7 +207,7 @@ def _narrow_dtype(node: Node, dtype: torch.dtype) -> torch.dtype:
     of that type or one widened from it (``x.to(float32)``); else
     ``dtype``."""
     narrow = (torch.float16, torch.bfloat16)
-    while dtype not in narrow and node.target in WIDENING:
+    while dtype not in narrow and node.target in CONVERSIONS:
         source = node.args[0]
         if not isinstance(source, torch.fx.Node):
             break
@@ -235,7 +236,7 @@ def _exact_codes(node: object) -> bool:
     representable in half: an 8-bit integer, or an integer masked to at
     most 11 bits (``q & 0x1F``; half holds the integers up to 2048
     exactly)."""
-    if not isinstance(node, torch.fx.Node) or node.target not in WIDENING:
+    if not isinstance(node, torch.fx.Node) or node.target not in CONVERSIONS:
         return False
     source = node.args[0]
     if not isinstance(source, torch.fx.Node):
@@ -539,9 +540,10 @@ def _grid_layout(
     64, 64] on 4), against 596, 665 and 750 us for the best register runs
     on one SIMD group and 1520 us for the staged path at 64 rows.  Every tile
     is whole, so the staged elements' masks fold to true (:func:`register_run`);
-    the view, widened or not, is 16-bit with K its unit-stride dim; the
-    right input is computed, not a widened view; and the tile's sub-tiles
-    prefer 32 x 32, then the most rows."""
+    the view, widened or not, is 16-bit with K its unit-stride dim, or a
+    float32 view each element of which a lane rounds to 16 bits (a narrowed
+    one); the right input is computed, not a widened view; and the tile's
+    sub-tiles prefer 32 x 32, then the most rows."""
     if (
         plan.registers is None
         or group.fold is not None
@@ -562,12 +564,14 @@ def _grid_layout(
     ):
         return None
     lhs, rhs = group.lhs, group.rhs
-    # x as a view of its own tensor, widened or not (``x.to(float32)`` reads
-    # its half elements, exactly), the latter only where the lanes may read
-    # it at the op (``registers``: no tensor the kernel writes).
+    # x as a view of its own tensor, widened or narrowed or neither
+    # (``x.to(float32)`` reads its half elements, exactly; ``x.to(float16)``
+    # its float elements, each rounded as the conversion rounds it), the
+    # former two only where the lanes may read it at the op (``registers``:
+    # no tensor the kernel writes).
     view = lhs.view
     if view is None and lhs.registers:
-        view = lhs.widened
+        view = lhs.widened if lhs.widened is not None else lhs.narrowed
     if view is None or view.outer or not rhs.registers or rhs.widened is not None:
         return None
     # Each lane reads its elements of x from the tensor unmasked
@@ -598,7 +602,7 @@ def _grid_layout(
     if not whole_k_tiles(group, bk):
         return None
     backend = CompileEnvironment.current().backend
-    left = backend.dtype_str(view.tensor.dtype)
+    left = backend.dtype_str(lhs.dtype if view is lhs.narrowed else view.tensor.dtype)
     right = _coop_type(group, 1)
     if left not in ("half", "bfloat") or right not in (left, "float"):
         return None
@@ -950,17 +954,19 @@ def codegen_register_run(
     ``(_e_m or _e_n, _e_k)`` and ``past`` the M or N tile's mask, index and
     offset when the mask is live (``tile_mask``), for its loads past the
     tile's loop end; a device view as its nine run arguments
-    (``view_args``) with ``("view", live)``, ``live`` whether each dim is
-    live by construction.  A grid run's computed operand takes ``("tile",
+    (``view_args``) with ``("view", live, None)``, ``live`` whether each dim
+    is live by construction.  A grid run's computed operand takes ``("tile",
     bindings, None, masks)``, its tiles' masks folded to true, and its view
-    ``("lanes", live)``, with ``grid`` and ``stage`` its sub-tiles and its
-    staging (:func:`_grid_run`).  ``steps`` is the K tile's steps, ``interleave``
-    whether they relabel K, ``k_live`` the tile's live length, which masks
-    a register operand's K tail and cuts a view's last steps (None when
-    every tile is whole), ``facts`` the tile offsets' ``(offset, multiple,
-    least, most)``, ``k_split`` the K loop's offset and the SIMD groups that split
-    the loop (:func:`register_split`), None for one, and ``affine`` the
-    split's codes, scale and bias names."""
+    ``("lanes", live, source)``, ``source`` ``"float"`` for a narrowed view
+    whose elements a lane rounds as it reads them, with ``grid`` and
+    ``stage`` its sub-tiles and its staging (:func:`_grid_run`).  ``steps``
+    is the K tile's steps, ``interleave`` whether they relabel K,
+    ``k_live`` the tile's live length, which masks a register operand's K
+    tail and cuts a view's last steps (None when every tile is whole),
+    ``facts`` the tile offsets' ``(offset, multiple, least, most)``,
+    ``k_split`` the K loop's offset and the SIMD groups that split the loop
+    (:func:`register_split`), None for one, and ``affine`` the split's
+    codes, scale and bias names."""
     backend = CompileEnvironment.current().backend
     k = static_tile(cg, (group.k_block,))[0]
     parts: list[str] = []
@@ -991,7 +997,14 @@ def codegen_register_run(
             past = tile_mask(cg, blocks[1 - k_pos])
             sides.append(f"({kind!r}, [{', '.join(binds)}], {past!r})")
             continue
-        view = operand.view if operand.view is not None else operand.widened
+        view = operand.view
+        source = None
+        if view is None:
+            view = operand.widened
+        if view is None:
+            # A narrowed view (_grid_layout): its float32 elements, which
+            # each lane rounds to the operand's type as it reads them.
+            view, source = operand.narrowed, "float"
         assert view is not None
         op_parts, op_anchors, live, view_outer = view_args(
             cg, view, group.k_block, value
@@ -1003,7 +1016,7 @@ def codegen_register_run(
             + "".join(f"({x}, {s}, {st}, {a}), " for x, s, st, a in view_outer)
             + "]"
         )
-        sides.append(f"({kind!r}, {[bool(f) for f in live]!r})")
+        sides.append(f"({kind!r}, {[bool(f) for f in live]!r}, {source!r})")
     info = cg.active_device_loops[group.k_block][-1].block_id_to_info[group.k_block]
     k_live = "None"
     if spec.grid != (1, 1):
@@ -1407,7 +1420,7 @@ def emit_register_run(
         call_name(loop.iter): loop for loop in stmt.body if isinstance(loop, ast.For)
     }
     # Each side: ("reg" or "tile", lanes, element loop) or ("view" or
-    # "lanes", run args, live, outer).
+    # "lanes", run args, live, outer, source).
     pos = 2
     sides: list[tuple[object, ...]] = []
     for i, side in enumerate(sides_kw.elts):
@@ -1421,9 +1434,10 @@ def emit_register_run(
             pos += 1
         else:
             live = tuple(ast.literal_eval(side.elts[1]))
+            source = ast.literal_eval(side.elts[2])
             outer = outers.elts[i]
             assert isinstance(outer, ast.List)
-            sides.append((kind, call.args[pos : pos + 9], live, outer.elts))
+            sides.append((kind, call.args[pos : pos + 9], live, outer.elts, source))
             pos += 9
     grid = keyword(call, "grid")
     if grid is not None:
@@ -1557,8 +1571,11 @@ def emit_register_run(
                 lines.append(f"{inner}}}")
             else:
                 args, live, outer = cast(
-                    "tuple[list[ast.expr], tuple[bool, bool], list[ast.expr]]", side[1:]
+                    "tuple[list[ast.expr], tuple[bool, bool], list[ast.expr]]",
+                    side[1:4],
                 )
+                # Only a grid run reads a narrowed view (_grid_layout).
+                assert side[4] is None
                 blocks = (atom.m, atom.k) if i == 0 else (atom.k, atom.n)
                 k_dim = 1 if i == 0 else 0
                 dtype = (atom.left, atom.right)[i]
@@ -1695,8 +1712,9 @@ def _emit_grid(
     (:func:`grid_tiles`); then, after a barrier, each
     SIMD group builds both inputs of each step in registers, the left from
     the view and the right from the tile, and runs the op over its sub-tile
-    (:func:`grid_origins`); a second barrier keeps the next tile's writes
-    behind every read of this one."""
+    (:func:`grid_origins`), a narrowed view's elements rounded as the lanes
+    read them; a second barrier keeps the next tile's writes behind every
+    read of this one."""
     atom, op, acc, gid, steps = run_of
     sm, sn = grid
     run, runs = stage
@@ -1719,7 +1737,7 @@ def _emit_grid(
         state.lane_facts[row] = Fact(1, 0, atom.n * sn - 1)
         state.lane_facts[k0] = Fact(run, 0, tile_k - run)
     facts = {**facts, **state.lane_facts}
-    (_, args, _, outer), (_, lanes, loop) = sides
+    (_, args, _, outer, source), (_, lanes, loop) = sides
     assert sides[0][0] == "lanes" and sides[1][0] == "tile" and not outer
     assert isinstance(loop, ast.For) and isinstance(lanes, CoopLanes)
     saved = state.put, state.put_type
@@ -1752,7 +1770,7 @@ def _emit_grid(
     parts += [
         f"{pad}{{",
         (
-            f"{inner}const device {atom.left}* {xp} = {tensor} + "
+            f"{inner}const device {source or atom.left}* {xp} = {tensor} + "
             f"((long)({o_m}) + {m0}) * (long)({st_m}) + (long)({o_k}) * (long)({st_k});"
         ),
     ]
@@ -1773,6 +1791,15 @@ def _emit_grid(
                 f"{xp}[(long)({_at(0, left.rows[e])}) * (long)({st_m}) "
                 f"+ (long)({k}) * (long)({st_k})]"
             )
+            if source is not None:
+                # A narrowed view's element, rounded to the op's input type
+                # as a register operand's element is (the walker's put: a
+                # bfloat through BF16_CAST, which keeps subnormals).
+                value = (
+                    f"{BF16_CAST}({value})"
+                    if atom.left == "bfloat"
+                    else f"static_cast<{atom.left}>({value})"
+                )
             parts.append(put(f"{a}[{e}]", value, left.valid, e))
         parts.append(f"{inner}auto {b} = {atom.tensor(op, 'right')};")
         for e in range(len(lanes.rows)):

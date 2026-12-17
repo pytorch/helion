@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 _bindings = import_path(Path(__file__).with_name("_dist_moe_bindings.py"))
 _gate = import_path(Path(__file__).with_name("_dist_moe_ref_gate.py"))
+_grouped = import_path(Path(__file__).with_name("_dist_moe_ref_grouped.py"))
 
 
 def _scale_indices(rows: int, groups: int, device: torch.device) -> torch.Tensor:
@@ -138,6 +139,46 @@ class BatchedRows(_bindings.Reference):
             return out
 
         return program
+
+
+@_bindings.register
+class BatchedPeerRows(_bindings.Reference):
+    """Contract each expert's MXFP8 rows and write its result to either peer."""
+
+    kernel = "helion_mxfp8_batched._mxfp8_batched_peer_rows"
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        _fill_operands(arguments, seed)
+        routes, owners = arguments["routes"], arguments["owners"]
+        experts, rows = routes.shape
+        route_layout, owner_layout = (
+            arguments.binding.tensors[node["id"]]
+            for node in arguments.binding.args[5:7]
+        )
+        assert route_layout is not None and owner_layout is not None
+        owner = owner_layout.get("values")
+        if owner is None:
+            # The captured cells use round-robin expert IDs across two ranks.
+            counts = arguments["edges"].diff().tolist()
+            owner = []
+            for slot in range(owners.numel()):
+                row, expert = divmod(slot, 2 * experts)
+                live = expert < experts and row < min(rows, counts[expert])
+                owner.append(expert * rows + row if live else -1)
+            owners.copy_(owners.new_tensor(owner).view_as(owners))
+        if "values" not in route_layout:
+            route = [-1] * routes.numel()
+            for slot, tag in enumerate(owner):
+                if 0 <= tag < len(route):
+                    route[tag] = slot
+            routes.copy_(routes.new_tensor(route).view_as(routes))
+        arguments["dest0"].fill_(37)
+        arguments["dest1"].fill_(-37)
+
+    def eager(
+        self, arguments: Arguments
+    ) -> Callable[[], tuple[torch.Tensor, torch.Tensor]]:
+        return _grouped.peer_projection_program(arguments, *_projection(arguments))
 
 
 @_bindings.register

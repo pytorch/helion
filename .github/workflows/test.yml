@@ -35,24 +35,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Skip the test jobs for docs-only and the B200 jobs for Metal, Pallas, and FlyDSL pull requests
+      - name: Select test platforms from pull request files
         id: changes
         env:
           GH_TOKEN: ${{ github.token }}
           # Without a count, run every job.
           CHANGED_FILES: ${{ github.event.pull_request.changed_files || 3000 }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           run_tests=true
           skip_b200=false
+          skip_rocm=false
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             files=""
             # The API lists at most 3000 files: a longer pull request runs every job.
             if (( CHANGED_FILES < 3000 )); then
               # An API failure leaves $files empty, which runs the tests. A
-              # renamed file counts under both of its names, so moving code into
-              # docs/ or the Metal, Pallas, or FlyDSL backends still runs them.
-              files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)') \
-                || { echo "::warning::Could not list the pull request's files; running every test job."; files=""; }
+              # renamed file counts under both of its names, so moving shared
+              # code into a backend still runs its original tests.
+              # One TSV row per changed file lets us check the list is complete
+              # before considering both paths of a rename. @tsv escapes newlines.
+              # The files API follows the live PR. A rerun of a superseded
+              # revision can have a different file list with the same count.
+              pr_api="repos/${{ github.repository }}/pulls/${{ github.event.number }}"
+              if pairs=$(gh api --paginate "$pr_api/files" --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv') \
+                && [[ -n "$pairs" && $(wc -l <<<"$pairs") -eq $CHANGED_FILES ]] \
+                && tips=$(gh api "$pr_api" --jq '[.base.sha, .head.sha] | @tsv') \
+                && [[ -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" && "$tips" == "$PR_BASE_SHA"$'\t'"$PR_HEAD_SHA" ]]; then
+                files=$(tr '\t' '\n' <<<"$pairs")
+              else
+                echo "::warning::Could not verify the file list for this pull request revision; running every test job."
+              fi
             fi
             docs='^(docs/|[^/]*\.(md|rst)$|LICENSE$)'
             # Documentation that tests read (test_autoreview.py, test_backend_api.py)
@@ -62,6 +76,15 @@ jobs:
             pallas='^(helion/_compiler/pallas/|helion/_compiler/autotuner_heuristics/pallas\.py$|helion/runtime/pallas/|helion/_testing/pallas(_[^/]*)?\.py$|test/test_pallas[._/]|test/test_pretuned_(kernels_pallas|pallas_kernels)\.[^/]+$)'
             flydsl='^(helion/_compiler/flydsl/|helion/_testing/flydsl(_[^/]*)?\.py$|test/test_flydsl[._/])'
             non_b200_backends="$metal|$pallas|$flydsl"
+            cute='^(helion/(_compiler|runtime)/cute/.+\.py$|test/test_cute_[^/]+\.(py|expected(_cute)?)$)'
+            # Other Triton PR jobs cover platform-independent transitive CuTe
+            # imports. Keep ROCm for known shared API/configuration entry points,
+            # package initializers and CuTe modules with explicit HIP checks.
+            shared_compiler='backend|cutedsl_compat|cute_flash|execution_plans|flash_facts|loop_nesting|memory_ops'
+            shared_compiler+='|autotune/(config_generation_ext|config_keys|flash_search|search_surface)|lane_loops/(markers|placement|statements)'
+            shared_compiler+='|coalesced_transpose_copy|ordered_column_sum|target_facts'
+            shared_runtime='launcher|occupancy|paired_sum|structural_config|structural_policy'
+            shared_cute="^helion/(_compiler/cute/($shared_compiler)|runtime/cute/($shared_runtime))\.py$"
             if [[ -n "$files" ]] && ! grep -vE "$docs" <<<"$files" >/dev/null \
                 && ! grep -qE "$tested_docs" <<<"$files"; then
               echo "Only documentation changed; skipping the test jobs."
@@ -69,10 +92,17 @@ jobs:
             elif [[ -n "$files" ]] && ! grep -vE "$docs|$non_b200_backends" <<<"$files" >/dev/null; then
               echo "Only Metal, Pallas, or FlyDSL files and documentation changed; skipping the B200 jobs."
               skip_b200=true
+            elif [[ -n "$files" ]] && ! grep -vE "$docs|$cute" <<<"$files" >/dev/null \
+                && ! grep -qE "$tested_docs|$shared_cute|^helion/.*/__init__\.py$" <<<"$files"; then
+              echo "Only CuTe implementation or CuTe-only tests and documentation changed; skipping ROCm Triton jobs."
+              skip_rocm=true
             fi
           fi
-          echo "run-tests=$run_tests" >> "$GITHUB_OUTPUT"
-          echo "skip-b200=$skip_b200" >> "$GITHUB_OUTPUT"
+          {
+            echo "run-tests=$run_tests"
+            echo "skip-b200=$skip_b200"
+            echo "skip-rocm=$skip_rocm"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Load matrix from file
         id: set-matrix
@@ -91,12 +121,15 @@ jobs:
           # MetalBackend, PallasBackend, or FlyDSLBackend — all of which the
           # other Triton jobs, the backend-specific jobs, and the CuTe CPU lane
           # run as well. The push runs after it lands give the first B200 result.
+          # CuTe-only changes omit just the ROCm Triton rows on pull requests.
           PR="${{ github.event_name == 'pull_request' }}"
           SKIP_B200="${{ steps.changes.outputs.skip-b200 }}"
-          matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" '{include: [
+          SKIP_ROCM="${{ steps.changes.outputs.skip-rocm }}"
+          matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" --argjson skip_rocm "$SKIP_ROCM" '{include: [
               .include[]
               | select(($pr | not) or .pr != false)
               | select(($skip_b200 | not) or .runner != "linux.dgx.b200")
+              | select(($pr and $skip_rocm and .backend == "triton" and (.["runtime-version"] | startswith("rocm"))) | not)
               | if .shards then . as $job | range(.shards) as $i
                   | ($job + {"shard-index": $i, "shard-count": $job.shards} | del(.shards))
                 else . end
@@ -156,7 +189,12 @@ jobs:
             "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
           }
           retry $SUDO apt-get update
-          retry $SUDO apt-get install -y --fix-missing libdw1 curl wget git pkg-config zlib1g-dev build-essential
+          packages=(libdw1 curl wget git pkg-config zlib1g-dev build-essential)
+          if [[ "${{ matrix.lane }}" == "cpu" ]]; then
+            # The CPU tests run the same jq matrix program as the load-matrix job.
+            packages+=(jq)
+          fi
+          retry $SUDO apt-get install -y --fix-missing "${packages[@]}"
           if [[ "${{ matrix.runtime-version }}" == "xpu" ]]; then
             # Triton's XPU runtime compiles a Python extension; images may omit headers.
             retry $SUDO apt-get install -y --fix-missing "python${{ matrix.python-version }}-dev"
@@ -261,7 +299,7 @@ jobs:
           # index names; retry the install, refreshing the index first each
           # time. The step stops if clang is still missing, before CMake
           # fails for want of a compiler.
-          retry bash -c "apt-get update && apt-get install -y git clang-20 clang++-20 zlib1g-dev"
+          retry bash -c "apt-get update && apt-get install -y --no-install-recommends git clang-20 zlib1g-dev"
           export CC=clang-20
           export CXX=clang++-20
           mkdir -p /tmp/$USER

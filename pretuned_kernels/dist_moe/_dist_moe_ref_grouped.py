@@ -228,35 +228,14 @@ class ProjectPlaced(_bindings.Reference):
         routes.copy_(route.to(routes.dtype))
         owners.copy_(owner.to(owners.dtype))
 
-    def _placements(
-        self, arguments: Arguments
-    ) -> list[tuple[int, int, int, list[tuple[torch.Tensor, torch.Tensor]]]]:
-        a, _, offsets, routes, owners, dest0, _ = arguments.values
-        live = runs(offsets, a.size(0))
-        slots, width = dest0.size(0), routes.size(1)
-        # Which rows each destination takes is read from the routes here, on
-        # the host; the call then scatters without a data-dependent shape.
-        code, owner = routes.cpu().long(), owners.cpu().long()
-        plan = []
-        for expert, (lo, hi) in enumerate(live):
-            m = torch.arange(hi - lo)
-            mine = code[expert, : hi - lo]
-            offset = mine % slots
-            placed = []
-            for peer in range(2):
-                belongs = (mine // slots == peer) & (
-                    owner[peer, offset] == expert * width + m
-                )
-                placed.append((m[belongs].to(a.device), offset[belongs].to(a.device)))
-            plan.append((expert, lo, hi, placed))
-        return plan
-
     def written_rows(self, arguments: Arguments) -> dict[str, torch.Tensor]:
         masks = [
             torch.zeros(dest.size(0), dtype=torch.bool, device=dest.device)
             for dest in (arguments["dest0"], arguments["dest1"])
         ]
-        for _, _, _, placed in self._placements(arguments):
+        live = runs(arguments["offsets"], arguments["a"].size(0))
+        plan = _peer_destination_plan(arguments, [hi - lo for lo, hi in live])
+        for placed in plan:
             for mask, (_, slots) in zip(masks, placed, strict=True):
                 mask[slots] = True
         return {
@@ -267,15 +246,56 @@ class ProjectPlaced(_bindings.Reference):
         }
 
     def eager(self, arguments: Arguments) -> Callable[[], object]:
-        a, weight, _, _, _, dest0, dest1 = arguments.values
-        plan = self._placements(arguments)
+        a, weight, offsets = arguments.values[:3]
+        live = runs(offsets, a.size(0))
 
-        def program() -> tuple[torch.Tensor, torch.Tensor]:
-            for expert, lo, hi, placed in plan:
-                # One projection an expert, as the kernel's.
-                value = _project(a[lo:hi], weight[expert])
+        def project(expert: int, count: int) -> torch.Tensor:
+            lo = live[expert][0]
+            return _project(a[lo : lo + count], weight[expert])
+
+        return peer_projection_program(arguments, [hi - lo for lo, hi in live], project)
+
+
+def _peer_destination_plan(
+    arguments: Arguments, counts: list[int]
+) -> list[list[tuple[torch.Tensor, torch.Tensor]]]:
+    routes, owners = arguments["routes"], arguments["owners"]
+    slots, width = arguments["dest0"].size(0), routes.size(1)
+    # Which rows each destination takes is read from the routes here, on
+    # the host; the call then scatters without a data-dependent shape.
+    code, owner = routes.cpu().long(), owners.cpu().long()
+    plan = []
+    for expert, count in enumerate(counts):
+        m = torch.arange(count)
+        mine = code[expert, :count]
+        offset = mine % slots
+        placed = []
+        for peer in range(2):
+            belongs = (mine // slots == peer) & (
+                owner[peer, offset] == expert * width + m
+            )
+            placed.append(
+                (m[belongs].to(routes.device), offset[belongs].to(routes.device))
+            )
+        plan.append(placed)
+    return plan
+
+
+def peer_projection_program(
+    arguments: Arguments,
+    counts: list[int],
+    project: Callable[[int, int], torch.Tensor],
+) -> Callable[[], tuple[torch.Tensor, torch.Tensor]]:
+    """Project each expert and scatter rows to the peer slots that own them."""
+    dest0, dest1 = arguments["dest0"], arguments["dest1"]
+    plan = _peer_destination_plan(arguments, counts)
+
+    def program() -> tuple[torch.Tensor, torch.Tensor]:
+        for expert, (count, placed) in enumerate(zip(counts, plan, strict=True)):
+            if count:
+                value = project(expert, count)
                 for dest, (rows, where) in zip((dest0, dest1), placed, strict=True):
                     dest[where] = value[rows]
-            return dest0, dest1
+        return dest0, dest1
 
-        return program
+    return program
