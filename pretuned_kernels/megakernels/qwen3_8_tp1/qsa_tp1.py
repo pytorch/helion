@@ -6,7 +6,7 @@ attention input (the HC read's output) to the o_proj output (``_qsa`` has the
 model and the reference):
 
 ``q38_qsa_front`` (roots in launch order; one persistent CTA per SM, TMA ring):
-  1. the window rows' rope cos | sin; 2. the top-512's histograms zeroed;
+  1. the window rows' rope cos | sin; 2. the top-512's level-0 histograms zeroed;
   3-5. k | v, q and index_qk projections: (K chunk, weight rows) tasks, FP32 partials;
   6. k | v prep per (request, KV head): k norm + rope, v; the window's K / V into
      the pool at ``out_cache_loc`` (slot 0: a padding row, skipped);
@@ -15,16 +15,20 @@ model and the reference):
   8. indexer prep per request: index q norm + rope (eager roundings), the raw
      index keys and their rope positions into the pending ring;
   9. compress per request: each row closing a group of 4 writes its compressed key;
-  10. the gate projection (read by the out MK's merge);
-  11. dense splits per (request, KV head, pages): when every row of the request
+  10. dense splits per (request, KV head, pages): when every row of the request
       has at most 512 groups (top-512 takes them all: every token up to the row's
       position), all 4 rows x 12 heads as one 64-row query tile with a causal mask;
-  12. logits per (request, page lane) of the rows with more than 512 groups, which
-      also histogram them (the top-512's first radix level);
-  13-16. top-512 groups per row (SGLang's ``fast_topk``): ``_topk``'s radix form,
-      the next two digit levels, each chunk's counts at the threshold, each chunk's
-      picks (all groups when a row has at most 512, without reading its logits);
-  17. sparse splits per (row, KV head, split of 128, 256 or 320 entries): the row's expanded
+  11. logits per (request, page lane) of the rows with more than 512 groups, which
+      also histogram them (the top-512's level 0, a lane's adds in one of its copies);
+  12. top-512 candidates per worker (SM-filling workers dealt to the rows in proportion
+      to their chunks, ``_flash_decode``'s planner): each chunk's keys in or above the
+      row's level-0 threshold bin appended to the row's candidate list;
+  13. top-512 picks per row: the exact top-512 of its candidates in registers
+      (``_topk``), placed in group order (all groups when a row has at most 512,
+      without reading its logits; a row whose list outgrows its buffer streams its logits);
+  14. the gate projection (read by the out MK's merge): after the top-512, so its weight
+      stream runs beside the picks rather than ahead of the dense splits and the logits;
+  15. sparse splits per (row, KV head, split of 128, 256 or 320 entries): the row's expanded
       selection (its groups' tokens + its uncompressed tail) gathered from the pool
       by slot, the row's 12 heads as a 16-row query tile.
 
@@ -53,6 +57,7 @@ from itertools import starmap
 import os
 import sys
 
+from pretuned_kernels.megakernels import _flash_decode
 from pretuned_kernels.megakernels import _topk
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
@@ -112,6 +117,8 @@ def _sparse_splits(tokens: int) -> int:
 
 LOGIT_LANES = 128  # logits page lanes a request at most (compressed pages round-robin)
 TOPK_CHUNK = 1024  # the top-512's logits a task an iteration (the front's tk_chunk)
+TOPK_COPIES = 2  # the top-512's level-0 histogram copies (a logits lane adds to copy lane % 2: half the atomics on a request's hot bins)
+TOPK_CAND = 2048  # a row's top-512 candidates in registers (tk_buf's length; more: the row streams its logits, as many an iteration)
 LOG2E = 1.4426950408889634
 
 
@@ -176,9 +183,9 @@ def q38_qsa_front(
     q_attn,  # [B, 2, 64, 256] bf16 scratch: the queries by (request, KV head)
     iq,  # [T, 4, 128] bf16 out: the index queries
     logits,  # [T, LW] fp32 scratch (rows with more than 512 groups)
-    tk_cnt,  # [T, 3, RADIX_SLOTS] int32 scratch: the top-512's digit histograms (_topk radix form; zeroed first)
-    tk_stat,  # [T, LW / TOPK_CHUNK, 2] int32 scratch: per chunk of logits, its keys above / at the threshold
-    tk_thr,  # [T, 4] int32 scratch: a row's threshold prefix after each radix level (the next level's start)
+    tk_cnt,  # [T, level0_width(TOPK_COPIES)] int32 scratch: a row's level-0 histogram copies, then its list length / bin / keys above (zeroed first)
+    tk_stat,  # [T, LW / TOPK_CHUNK] int32 scratch: per chunk, its candidates' start in the row's list
+    tk_buf,  # [T, 2, TOPK_CAND] int32 scratch: a row's top-512 candidates (keys | groups), a block a chunk
     topk,  # [T, 512] int32 out: the selected groups (-1 past a row's count)
     att_ws,  # [B, 2, S, 64, 256] bf16 out: dense split outputs
     att_halves,  # [B, 2, S, 64, 2, 128] bf16: the same by column half (a distinct view)
@@ -192,6 +199,7 @@ def q38_qsa_front(
     decode: hl.constexpr = False,  # an MTP draft decode step (below)
     tail_w: hl.constexpr = 0,  # decode: the shared state's tail width (the positions drafted since the capture)
     tk_chunk: hl.constexpr = TOPK_CHUNK,  # the top-512's logits a task an iteration (tk_stat's chunk)
+    tk_workers: hl.constexpr = 148,  # the top-512 candidates' workers (front_args: the SMs)
 ) -> None:
     """``decode``: one row per request (W = T / B = 1), the indexer skipped: the roots of the index
     projection / prep, the compress, the logits and the top-512 run no work, and each row attends the
@@ -215,9 +223,9 @@ def q38_qsa_front(
     qpr = 4 if tokens <= 8 else 8  # q prep rows a task (beyond 8 rows: half the tasks)
     gkc, gk = xg.size(1), xg.size(2)
     tokb = 16 if tokens <= 16 else 32  # (the projections' MMA M: mma.sync from 16 rows)
-    tkl = (
-        32 if tokens <= 4 else (16 if tokens <= 8 else (8 if tokens <= 16 else 4))
-    )  # top-512 tasks a row (~128 a radix root)
+    tkc2 = (
+        1 << (tk_stat.size(1) - 1).bit_length()
+    )  # (top-512 chunks a row, a power of 2)
     assert tokens == w * batch and tokens <= 32
     assert (
         not decode or w == 1
@@ -229,12 +237,13 @@ def q38_qsa_front(
     sqw = _sparse_entries(tokens)
     scale_log2 = 0.0625 * 1.4426950408889634  # head_dim^-0.5 * log2(e)
     iq_f = iq.view(tokens, 4 * idim)  # (the logits' query rows: 4 index heads a row)
-    tk_cnt_f = tk_cnt.view(tokens, tk_cnt.size(1) * tk_cnt.size(2))
     # (the sparse root gathers whole 512 B rows: one a (slot, KV head))
     kvh = k_cache.size(1)
     k_rows = k_cache.view(k_cache.size(0) * kvh, head_dim)
     v_rows = v_cache.view(v_cache.size(0) * kvh, head_dim)
-    tk_cnt_1 = tk_cnt.view(tokens * tk_cnt.size(1) * tk_cnt.size(2))
+    tk_cnt_1 = tk_cnt.view(tokens * tk_cnt.size(1))
+    tkw = tk_cnt.size(1)  # (a row's words: its level-0 copies, then 128)
+    tkcp = (tkw - 128) // 2048
     bp2 = 1 << (batch - 1).bit_length()
     tp2 = 1 << (tokens - 1).bit_length()
 
@@ -255,11 +264,11 @@ def q38_qsa_front(
         if decode:  # each row's anchor length (the out MK's merge)
             comp_lens[rp_t] = hl.load(sel_len, [row_req[rp_t]])
 
-    # root: the top-512's histograms zeroed (their readers, the previous layer's top-512, finished before
-    # this wait), in 512-column tasks
-    for zc_t, zc_k in hl.tile([tokens, tk_cnt_f.size(1)], block_size=[tokb, 512]):
+    # root: the top-512's level-0 histograms and counts zeroed (their readers, the previous layer's top-512,
+    # finished before this wait), in 512-column tasks
+    for zc_t, zc_k in hl.tile([tokens, tk_cnt.size(1)], block_size=[tokb, 512]):
         if not decode:
-            tk_cnt_f[zc_t, zc_k] = hl.zeros([zc_t, zc_k], dtype=torch.int32)
+            tk_cnt[zc_t, zc_k] = hl.zeros([zc_t, zc_k], dtype=torch.int32)
 
     # root: k | v projection, (K chunk, k | v, KV head, 64 rows) (half-size tasks: the k | v preps, which every
     # dense split waits for, start ~4 us earlier)
@@ -467,23 +476,6 @@ def q38_qsa_front(
                 extra_mask=cp_live[:, None],
             )
 
-    # root: gate projection, (gate K chunk, 128 rows, head) -> the out MK's merge
-    for pg_c, pg_n, pg_h, pg_t in hl.tile(
-        [gkc, head_dim, 24, tokens], block_size=[1, 128, 1, tokb]
-    ):
-        pg_acc = hl.zeros([pg_t, pg_n], dtype=torch.float32)
-        for pg_k in hl.tile(gk, block_size=128):
-            pg_acc = hl.dot(
-                xg[pg_t, pg_c.begin, pg_k],
-                hl.load(
-                    w_g,
-                    [pg_h.begin, 1, pg_n, pg_c.begin, pg_k],
-                    eviction_policy="evict_first",
-                ).T,
-                acc=pg_acc,
-            )
-        g_parts[pg_c.begin, pg_t, pg_h.begin, pg_n] = pg_acc
-
     # root: dense attention splits per (request, KV head, dpp pages): when every row of the request takes
     # all its groups, every token up to each row's position; one block (no rescale), the output in two
     # column halves (registers). dpp = 2: the two pages side by side (both pages' K / V in flight
@@ -641,9 +633,9 @@ def q38_qsa_front(
                     )
 
     # root: logits per (request, page lane): the request's rows when one has more than 512 groups
-    # (after compress); lg_lanes lanes (one wave of tasks), 4 pages an iteration (their page ids, then
-    # their 64 keys: independent loads), the W rows x 4 index heads as one [64 keys, 16] dot, each page
-    # read once for the W rows
+    # (after compress); lg_lanes lanes (one wave of tasks), 8 pages an iteration (their page ids, then
+    # their 128 keys: independent loads; fewer, larger iterations stream faster at long context), the W rows
+    # x 4 index heads as one [128 keys, 16] dot, each page read once for the W rows
     for lg_l, lg_b in hl.tile([lg_lanes, batch], block_size=[1, 1]):
         if not decode:
             lg_rows = lg_b.begin * w + hl.arange(4)
@@ -656,33 +648,37 @@ def q38_qsa_front(
                 ).reshape(16, idim)  # (row, index head)
                 lg_last = lg_b.begin * w + w - 1  # (the request's rows share its pages)
                 # (a carried pipeline: the page ids load two iterations ahead, their keys one)
-                lg_pv1 = lg_l.begin * 4 + hl.arange(4)
+                lg_pv1 = lg_l.begin * 8 + hl.arange(8)
                 lg_pg1 = hl.load(
                     page_table, [lg_last, lg_pv1], extra_mask=lg_pv1 < lg_pages
                 )
-                lg_kr1 = (lg_pg1[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
+                lg_kr1 = (lg_pg1[:, None] * 16 + hl.arange(16)[None, :]).reshape(128)
                 lg_keys1 = hl.load(comp, [lg_kr1[:, None], hl.arange(idim)[None, :]])
-                lg_pv2 = lg_pv1 + lg_lanes * 4
+                lg_pv2 = lg_pv1 + lg_lanes * 8
                 lg_pg2 = hl.load(
                     page_table, [lg_last, lg_pv2], extra_mask=lg_pv2 < lg_pages
                 )
-                for lg_p0 in hl.grid(lg_l.begin * 4, lg_pages, lg_lanes * 4):
-                    lg_pv = lg_p0 + hl.arange(4)
+                for lg_p0 in hl.grid(lg_l.begin * 8, lg_pages, lg_lanes * 8):
+                    lg_pv = lg_p0 + hl.arange(8)
                     lg_keys = lg_keys1
-                    lg_kr1 = (lg_pg2[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
+                    lg_kr1 = (lg_pg2[:, None] * 16 + hl.arange(16)[None, :]).reshape(
+                        128
+                    )
                     lg_keys1 = hl.load(
                         comp, [lg_kr1[:, None], hl.arange(idim)[None, :]]
                     )
-                    lg_pv2 = lg_pv + lg_lanes * 8
+                    lg_pv2 = lg_pv + lg_lanes * 16
                     lg_pg2 = hl.load(
                         page_table, [lg_last, lg_pv2], extra_mask=lg_pv2 < lg_pages
                     )
-                    lg_s = hl.dot(lg_keys, lg_q.T, out_dtype=torch.float32)  # [64, 16]
+                    lg_s = hl.dot(lg_keys, lg_q.T, out_dtype=torch.float32)  # [128, 16]
                     lg_s = torch.sum(
-                        torch.relu(lg_s).reshape(64, 4, 4), dim=2
-                    )  # [64, W]
-                    lg_cols = (lg_pv[:, None] * 16 + hl.arange(16)[None, :]).reshape(64)
-                    lg_v = lg_s.T * 0.08838834764831845  # [W, 64]
+                        torch.relu(lg_s).reshape(128, 4, 4), dim=2
+                    )  # [128, W]
+                    lg_cols = (lg_pv[:, None] * 16 + hl.arange(16)[None, :]).reshape(
+                        128
+                    )
+                    lg_v = lg_s.T * 0.08838834764831845  # [W, 128]
                     lg_ok = lg_cols[None, :] < lg_ns[:, None]
                     hl.store(
                         logits,
@@ -690,115 +686,177 @@ def q38_qsa_front(
                         lg_v,
                         extra_mask=lg_ok,
                     )
-                    _topk.radix_count0_rows(  # (the top-512's first digit level)
+                    _topk.count0_rows(  # (the top-512's level-0 histogram: the lane's copy)
                         torch.where(lg_ok, lg_v.view(torch.int32), -1),
-                        lg_rows[:, None],
+                        lg_rows[:, None] * tkw + (lg_l.begin % tkcp) * 2048,
                         tk_cnt_1,
-                        4 * 64,
+                        4 * 128,
                     )
 
-    # roots: top-512 groups per row (SGLang's fast_topk): a row with more than 512 groups takes its
-    # largest logits (keys: their FP32 bits, logits >= 0; ties in group order, the picks listed in group
-    # order) by _topk's radix form over chunks of tk_chunk logits, tkl tasks a row: the digit levels after
-    # the logits root's first (counts into tk_cnt), each chunk's counts at the threshold, then each chunk's
-    # picks; a row with fewer lists its groups 0..n-1, -1 past them
-    for t1_l, t1_t in hl.tile([tkl, tokens], block_size=[1, 1]):
+    # roots: top-512 groups per row (SGLang's fast_topk) of the rows with more than 512 groups (keys: the
+    # logits' FP32 bits, logits >= 0; ties in group order, the picks listed in group order), in two roots after
+    # the logits root's level-0 histogram:
+    #  - candidates: tk_workers workers dealt to the rows in proportion to their chunks of tk_chunk logits
+    #    (_flash_decode's planner: a contiguous run of a row's chunks each); a chunk's keys in or above the row's
+    #    level-0 threshold bin (every pick, and the bin's other keys) go to the row's candidate list (tk_buf) as one
+    #    block, in group order, at the start the row's list length (tk_cnt[row, -1], zeroed with the
+    #    histogram) had (tk_stat[row, chunk]);
+    #  - picks: a row's exact top-512 of its candidates in registers (_topk: the bits below the level-0 bin),
+    #    each pick at its group-order place (_topk.block_places); a row whose list outgrows
+    #    tk_buf streams its logits instead (four histogram levels, then the picks chunk by chunk); a row with at most
+    #    512 groups lists 0..n-1, -1 past them
+    for c1_w in hl.tile(tk_workers, block_size=1):
         if not decode:
-            t1_row = t1_t.begin
-            t1_n = comp_lens[t1_row]
-            if t1_n > 512:
-                t1_pfx = _topk.radix_digit(tk_cnt, t1_row, 0, 512)
-                if t1_l.begin == 0:
-                    tk_thr[t1_row, 0] = t1_pfx
-                t1_next = _topk.keys(  # (each chunk's keys load an iteration ahead)
-                    logits, t1_row, t1_l.begin * tk_chunk + hl.arange(tk_chunk), t1_n
-                )
-                for t1_c in hl.grid(t1_l.begin * tk_chunk, t1_n, tkl * tk_chunk):
-                    t1_cols = t1_c + hl.arange(tk_chunk)
-                    t1_key = t1_next
-                    t1_next = _topk.keys(logits, t1_row, t1_cols + tkl * tk_chunk, t1_n)
-                    _topk.radix_count(t1_key, t1_pfx, t1_row, 1, tk_cnt)
-    for t2_l, t2_t in hl.tile([tkl, tokens], block_size=[1, 1]):
-        if not decode:
-            t2_row = t2_t.begin
-            t2_n = comp_lens[t2_row]
-            if t2_n > 512:
-                t2_pfx = tk_thr[t2_row, 0] | _topk.radix_digit(tk_cnt, t2_row, 1, 512)
-                if t2_l.begin == 0:
-                    tk_thr[t2_row, 1] = t2_pfx
-                t2_next = _topk.keys(  # (each chunk's keys load an iteration ahead)
-                    logits, t2_row, t2_l.begin * tk_chunk + hl.arange(tk_chunk), t2_n
-                )
-                for t2_c in hl.grid(t2_l.begin * tk_chunk, t2_n, tkl * tk_chunk):
-                    t2_cols = t2_c + hl.arange(tk_chunk)
-                    t2_key = t2_next
-                    t2_next = _topk.keys(logits, t2_row, t2_cols + tkl * tk_chunk, t2_n)
-                    _topk.radix_count(t2_key, t2_pfx, t2_row, 2, tk_cnt)
-    for ts_l, ts_t in hl.tile([tkl, tokens], block_size=[1, 1]):
-        if not decode:
-            ts_row = ts_t.begin
-            ts_n = comp_lens[ts_row]
-            if ts_n > 512:
-                ts_thr = tk_thr[ts_row, 1] | _topk.radix_digit(tk_cnt, ts_row, 2, 512)
-                if ts_l.begin == 0:
-                    tk_thr[ts_row, 2] = ts_thr
-                ts_next = _topk.keys(
-                    logits, ts_row, ts_l.begin * tk_chunk + hl.arange(tk_chunk), ts_n
-                )
-                for ts_c in hl.grid(ts_l.begin * tk_chunk, ts_n, tkl * tk_chunk):
-                    ts_key = ts_next
-                    ts_next = _topk.keys(
-                        logits,
-                        ts_row,
-                        ts_c + tkl * tk_chunk + hl.arange(tk_chunk),
-                        ts_n,
-                    )
-                    _topk.radix_stats(ts_key, ts_thr, ts_row, ts_c // tk_chunk, tk_stat)
-    for tk_l, tk_t in hl.tile([tkl, tokens], block_size=[1, 1]):
-        if not decode:
-            tk_rr = hl.arange(tp2)
-            tk_rc = hl.load(
-                comp_lens, [tk_rr // w * w + (w - 1)], extra_mask=tk_rr < tokens
+            c1_ns = _row_lens(comp_lens, tokens)
+            c1_first, c1_count = _flash_decode.proportional_plan(
+                _row_chunks(c1_ns, tk_chunk), tk_workers
             )
-            tk_rmax = torch.amax(
-                torch.where((tk_rr < tokens) & (tk_rc > 512), tk_rr + 1, 0)
+            c1_row, c1_split, c1_splits = _flash_decode.proportional_split(
+                c1_w.begin, c1_first, c1_count
             )
-            tk_row = tk_t.begin
-            tk_n = comp_lens[tk_row]
-            if tk_row < tk_rmax:
-                if tk_l.begin == 0:
-                    tk_small = hl.arange(512)
-                    hl.store(
-                        topk,
-                        [tk_row, tk_small],
-                        torch.where(tk_small < tk_n, tk_small, -1),
-                        extra_mask=(tk_small * 0 + tk_n) <= 512,
+            c1_n = _at(c1_ns, c1_row)
+            if c1_n > 512:
+                c1_nch = (c1_n + tk_chunk - 1) // tk_chunk
+                c1_lo = c1_split * c1_nch // c1_splits
+                c1_hi = (c1_split + 1) * c1_nch // c1_splits
+                c1_next = _topk.keys(  # (each chunk's keys load an iteration ahead)
+                    logits, c1_row, c1_lo * tk_chunk + hl.arange(tk_chunk), c1_n
+                )
+                # (the level-0 threshold bin: the largest with 512 keys at or above it)
+                c1_d, c1_above = _topk.digit(
+                    _topk.level0_hist(tk_cnt, c1_row, tkcp), 0, 512
+                )
+                c1_bin = c1_d << 20  # (_topk.LEVEL0_SHIFT)
+                if c1_split == 0:  # (the bin and the keys above it, for the picks root)
+                    tk_cnt[c1_row, tkw - 2] = c1_bin
+                    tk_cnt[c1_row, tkw - 3] = c1_above
+                # (two passes over the run: its candidates counted, one claim of the list, then listed)
+                c1_cnt = c1_n * 0
+                for c1_c in hl.grid(c1_lo * tk_chunk, c1_hi * tk_chunk, tk_chunk):
+                    c1_key = c1_next
+                    c1_next = _topk.keys(
+                        logits, c1_row, c1_c + tk_chunk + hl.arange(tk_chunk), c1_n
                     )
-                if tk_n > 512:
-                    tk_th = tk_thr[tk_row, 2]
-                    tk_next = _topk.keys(
-                        logits,
-                        tk_row,
-                        tk_l.begin * tk_chunk + hl.arange(tk_chunk),
-                        tk_n,
-                    )
-                    for tk_c in hl.grid(tk_l.begin * tk_chunk, tk_n, tkl * tk_chunk):
-                        tk_cols = tk_c + hl.arange(tk_chunk)
-                        tk_key = tk_next
-                        tk_next = _topk.keys(
-                            logits, tk_row, tk_cols + tkl * tk_chunk, tk_n
+                    c1_cnt = c1_cnt + _topk.count(c1_key >= c1_bin)
+                c1_next = _topk.keys(
+                    logits, c1_row, c1_lo * tk_chunk + hl.arange(tk_chunk), c1_n
+                )
+                c1_run = hl.atomic_add(tk_cnt, [c1_row, tkw - 1], c1_cnt)
+                for c1_c in hl.grid(c1_lo * tk_chunk, c1_hi * tk_chunk, tk_chunk):
+                    c1_cols = c1_c + hl.arange(tk_chunk)
+                    c1_key = c1_next
+                    c1_next = _topk.keys(logits, c1_row, c1_cols + tk_chunk, c1_n)
+                    c1_keep = c1_key >= c1_bin
+                    c1_pos = c1_run + _topk.icumsum(c1_keep) - 1
+                    c1_fit = c1_keep & (c1_pos < tk_buf.size(2))
+                    hl.store(tk_buf, [c1_row, 0, c1_pos], c1_key, extra_mask=c1_fit)
+                    hl.store(tk_buf, [c1_row, 1, c1_pos], c1_cols, extra_mask=c1_fit)
+                    tk_stat[c1_row, c1_c // tk_chunk] = c1_run
+                    c1_run = c1_run + _topk.count(c1_keep)
+    for c2_t in hl.tile(tokens, block_size=1):
+        if not decode:
+            c2_rr = hl.arange(tp2)
+            c2_rc = hl.load(
+                comp_lens, [c2_rr // w * w + (w - 1)], extra_mask=c2_rr < tokens
+            )
+            c2_rmax = torch.amax(
+                torch.where((c2_rr < tokens) & (c2_rc > 512), c2_rr + 1, 0)
+            )
+            c2_row = c2_t.begin
+            c2_n = comp_lens[c2_row]
+            # (every load the picks need, issued at once: the list's tail past its length is masked later)
+            c2_total = tk_cnt[c2_row, tkw - 1]
+            c2_bin = tk_cnt[c2_row, tkw - 2]
+            c2_above = tk_cnt[c2_row, tkw - 3]
+            c2_j = hl.arange(tk_buf.size(2))
+            c2_key = hl.load(tk_buf, [c2_row, 0, c2_j])
+            c2_col = hl.load(tk_buf, [c2_row, 1, c2_j])
+            c2_c = hl.arange(tkc2)
+            c2_start = hl.load(
+                tk_stat,
+                [c2_row, c2_c],
+                extra_mask=c2_c < (c2_n + tk_chunk - 1) // tk_chunk,
+            )
+            if c2_row < c2_rmax:
+                c2_small = hl.arange(512)
+                hl.store(
+                    topk,
+                    [c2_row, c2_small],
+                    torch.where(c2_small < c2_n, c2_small, -1),
+                    extra_mask=(c2_small * 0 + c2_n) <= 512,
+                )
+                if c2_n > 512:
+                    if c2_total <= tk_buf.size(2):
+                        c2_ok = c2_j < c2_total
+                        # (the 20 bits below the level-0 bin: 5 a level, 32-bin histograms)
+                        c2_thr, c2_room = _topk.threshold_in(
+                            c2_key, c2_ok, 512, 20, c2_bin >> 20, c2_total, c2_above, 5
                         )
-                        _topk.radix_scatter(
-                            tk_key,
-                            tk_cols,
-                            tk_th,
-                            tk_row,
-                            tk_c // tk_chunk,
-                            (tk_n + tk_chunk - 1) // tk_chunk,
-                            512,
-                            tk_stat,
+                        c2_eq = c2_ok & (c2_key == c2_thr)
+                        c2_take = c2_eq
+                        if _topk.count(c2_eq) > c2_room:  # (the first in group order)
+                            c2_take = _topk.tie_cut(-c2_col, c2_eq, c2_room)
+                        c2_sel = (c2_ok & (c2_key > c2_thr)) | c2_take
+                        c2_pos = _topk.block_places(
+                            c2_sel, c2_col // tk_chunk, c2_start, tkc2
+                        )
+                        hl.store(
                             topk,
+                            [c2_row, c2_pos],
+                            c2_col,
+                            extra_mask=c2_sel & (c2_pos < 512),
                         )
+                    else:  # (a long list: the row streams its logits)
+                        c2_pfx = c2_n * 0
+                        c2_above = c2_n * 0
+                        for c2_lv in hl.static_range(4):  # (_topk.LEVELS)
+                            c2_h = hl.zeros([256], dtype=torch.int32)
+                            for c2_s in hl.grid(0, c2_n, tk_buf.size(2)):
+                                c2_sk = _topk.keys(
+                                    logits,
+                                    c2_row,
+                                    c2_s + hl.arange(tk_buf.size(2)),
+                                    c2_n,
+                                )
+                                c2_h = c2_h + _topk.level_hist(
+                                    c2_sk, c2_sk >= 0, c2_lv, c2_pfx
+                                )
+                            c2_pfx, c2_above = _topk.level_step(
+                                c2_h, c2_above, c2_pfx, c2_lv, 512
+                            )
+                        c2_sthr, c2_sroom = _topk.finish(c2_n, c2_pfx, c2_above, 512)
+                        c2_taken = c2_n * 0
+                        c2_ties = c2_n * 0
+                        for c2_p in hl.grid(0, c2_n, tk_buf.size(2)):
+                            c2_pc = c2_p + hl.arange(tk_buf.size(2))
+                            c2_pk = _topk.keys(logits, c2_row, c2_pc, c2_n)
+                            c2_ps, c2_pp, c2_taken, c2_ties = _topk.stream_picks(
+                                c2_pk, c2_pk >= 0, c2_sthr, c2_sroom, c2_taken, c2_ties
+                            )
+                            hl.store(
+                                topk,
+                                [c2_row, c2_pp],
+                                c2_pc,
+                                extra_mask=c2_ps & (c2_pp < 512),
+                            )
+
+    # root: gate projection, (gate K chunk, 128 rows, head) -> the out MK's merge (here, after the top-512: its
+    # 48 tasks' weight stream would otherwise hold the dense splits' and the logits lanes' SMs ahead of them)
+    for pg_c, pg_n, pg_h, pg_t in hl.tile(
+        [gkc, head_dim, 24, tokens], block_size=[1, 128, 1, tokb]
+    ):
+        pg_acc = hl.zeros([pg_t, pg_n], dtype=torch.float32)
+        for pg_k in hl.tile(gk, block_size=128):
+            pg_acc = hl.dot(
+                xg[pg_t, pg_c.begin, pg_k],
+                hl.load(
+                    w_g,
+                    [pg_h.begin, 1, pg_n, pg_c.begin, pg_k],
+                    eviction_policy="evict_first",
+                ).T,
+                acc=pg_acc,
+            )
+        g_parts[pg_c.begin, pg_t, pg_h.begin, pg_n] = pg_acc
 
     hl.pdl_launch_dependents()
     # root: sparse attention splits per (row, KV head, split of sqw entries): the row's
@@ -942,6 +1000,25 @@ def q38_qsa_front(
                     torch.where(sq_seen, sq_max + torch.log2(sq_ss), float("-inf")),
                     extra_mask=sq_mine,
                 )
+
+
+def _row_lens(comp_lens, rows: int) -> list:
+    """Each row's group count (scalar loads: the row count is a build constant)."""
+    return [hl.load(comp_lens, [r]) for r in range(rows)]
+
+
+def _row_chunks(ns: list, chunk: int) -> list:
+    """Each row's top-512 work in chunks of ``chunk`` logits (none for a row of at most 512 groups): the
+    planner's steps."""
+    return [torch.where(n > 512, (n + chunk - 1) // chunk, n * 0) for n in ns]
+
+
+def _at(vals: list, i):
+    """``vals[i]`` for a tensor index ``i`` (a select over the build-constant list)."""
+    out = vals[0]
+    for r in range(1, len(vals)):
+        out = torch.where(i == r, vals[r], out)
+    return out
 
 
 def _parts_sum(parts, kc, t_tile, head, cols):
@@ -1374,9 +1451,11 @@ OUT_RING = frozenset(["w_o"])
 OUT_HC_RING = OUT_RING | frozenset(["h_wd_c", "h_y_c", "h_wu_p", "h_tvec", "h_router"])
 
 
-def _mk_config(ring, stages, warps=4, pipe=0, pipeline="dynamic"):
+def _mk_config(
+    ring, stages, warps=4, pipe=0, pipeline="dynamic", worker_registers=None
+):
     """``pipe`` > 0: the K loops of the ring roots pipeline their pointer loads ``pipe`` - 1 steps deep
-    (default: ``stages`` - 1)."""
+    (default: ``stages`` - 1).  ``worker_registers``: the ring workers' setmaxnreg budgets (default: the rule's)."""
 
     def mk_config(bound) -> helion.Config:
         fields = ring_config_fields(bound, ring, warp_specialize="root_loops")
@@ -1390,6 +1469,8 @@ def _mk_config(ring, stages, warps=4, pipe=0, pipeline="dynamic"):
                 pipe if (w and g not in grid.grid_groups) else 0
                 for g, w in zip(groups, ws, strict=True)
             ]
+        if worker_registers is not None:
+            extra["worker_registers"] = list(worker_registers)
         return helion.Config(
             indexing=fields["indexing"],
             pid_type="persistent_blocked",
@@ -1414,17 +1495,27 @@ def _env(name, default):
 # and the top-512 the most; 8 warps take 168 registers and spill nothing, the SMEM is unchanged)
 FRONT_WARPS = _env("Q38_QSA_FWARPS", "8")
 # (cross_loop_pipeline "dynamic" = claimed dispatch for the multi-wave guarded roots; "static": none)
+# (the narrow front's two producers at 48 registers too: at the rule's 40, with the F38 store layouts, B=2 reloads its
+# spilled entry values as 36 LDL + 4 LDL.LU where 48 keeps 30 LDL.64 + 10 LDL: B=2 front 131K / 256K 53.40 / 60.46 ->
+# 52.80 / 59.40 us/layer (chain 65.38 / 73.63 -> 64.86 / 72.59), below the pre-F38 60.09 at 256K; B=1 8K / 131K
+# 37.35 / 42.21 -> 37.33 / 42.16 (stack 24 -> 8 B); 12-15, GB300, ABBA)
 front_config = _mk_config(
     FRONT_RING,
     _env("Q38_QSA_FSTAGES", "4"),
     warps=FRONT_WARPS,
     pipeline=os.environ.get("Q38_QSA_FPIPELINE", "dynamic"),
+    worker_registers=[_env("Q38_QSA_FWREGS", "48")] * 2,
 )
+# (the wide front's two producers at 48 registers, not the rule's 40: at 40, with the F38 store layouts, ptxas spills
+# one more entry value (stack 8 -> 16 B) and reloads it in the body's inner loops: B=8 131K / 256K front 128.3 / 160.1
+# us/layer vs 126.6 / 159.1 before F38; at 48 (or 56) none spills: 125.7 / 158.2; B=4 / 6 131K unchanged or better
+# (78.5 -> 78.4, 116.8 -> 116.2); 64 spills again; 12-14, GB300, ABAB x2)
 front_config_wide = _mk_config(
     FRONT_RING,
     _env("Q38_QSA_FSTAGES_WIDE", "4"),
     warps=FRONT_WARPS,
     pipeline=os.environ.get("Q38_QSA_FPIPELINE_WIDE", "static"),
+    worker_registers=[_env("Q38_QSA_FWREGS_WIDE", "48")] * 2,
 )
 out_config = _mk_config(OUT_RING, _env("Q38_QSA_OSTAGES", "5"))
 out_config_wide = _mk_config(OUT_RING, _env("Q38_QSA_OSTAGES_WIDE", "4"))
@@ -1505,13 +1596,9 @@ def _scratch(device, tokens: int, logit_width: int, w: int = _qsa.W) -> dict:
         "q_attn": z(B, _qsa.KV_HEADS, qrows, _qsa.HEAD_DIM, dtype=bf16),
         "iq": z(tokens, _qsa.IDX_HEADS, _qsa.IDX_DIM, dtype=bf16),
         "logits": z(tokens, logit_width),
-        "tk_cnt": z(
-            tokens, len(_topk.RADIX_SHIFTS), _topk.RADIX_SLOTS, dtype=torch.int32
-        ),
-        "tk_thr": z(tokens, 4, dtype=torch.int32),
-        "tk_stat": z(
-            tokens, max(1, -(-logit_width // TOPK_CHUNK)), 2, dtype=torch.int32
-        ),
+        "tk_cnt": z(tokens, _topk.level0_width(TOPK_COPIES), dtype=torch.int32),
+        "tk_buf": z(tokens, 2, TOPK_CAND, dtype=torch.int32),
+        "tk_stat": z(tokens, max(2, -(-logit_width // TOPK_CHUNK)), dtype=torch.int32),
         "topk": torch.full(
             (tokens, _qsa.BLOCK_TOPK), -1, device=device, dtype=torch.int32
         ),
@@ -1601,7 +1688,7 @@ def front_args(
         sc["logits"],
         sc["tk_cnt"],
         sc["tk_stat"],
-        sc["tk_thr"],
+        sc["tk_buf"],
         sc["topk"],
         sc["att_ws"],
         sc["att_ws"].view(*sc["att_ws"].shape[:4], 2, _qsa.HEAD_DIM // 2),
@@ -1612,7 +1699,9 @@ def front_args(
         _no_sel(x.device) if sel_len is None else sel_len,
         _logit_lanes(x.device, sc["q_attn"].shape[0]),
         FOLD if fold is None else bool(fold),
-        *((True, int(tail_w)) if decode else ()),
+        *((True, int(tail_w)) if decode else (False, 0)),
+        TOPK_CHUNK,
+        _sms(x.device),
     )
 
 
@@ -1974,7 +2063,7 @@ def correctness_check() -> bool:
     dev, width = torch.device("cuda"), 12288
     md = _synthetic_state(dev, [9000, 9000], width=width)[1]
     sc = scratch(dev, 2 * _qsa.W, md["page_table"].shape[1] * _qsa.CPAGE)
-    pads = _sentinel(sc, ("topk", "tk_stat"))
+    pads = _sentinel(sc, ("topk", "tk_stat", "tk_buf"))
     for prefixes in ([9000, 9000], [5000, 5000]):
         ok &= _check_case(prefixes, False, width)
     clean = all(bool((p == -7).all()) for p in pads)
