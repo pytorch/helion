@@ -946,9 +946,9 @@ tl_namespace.__getattr__ = _tl  # pyrefly: ignore [missing-attribute]
 
 @gl_builtin
 def store_layout(ptr: Any, value: Any, _semantic: Any = None) -> Any:
-    """``value`` in the layout a store of it through ``ptr`` takes (Triton's coalesced
-    one): a push packs its words from the registers its tile's local store writes, so
-    that store's conversion serves both (``HelionGluonSemantic.store_layout``)."""
+    """``value`` in the layout a store of it through ``ptr`` takes: a push packs its
+    words from the registers its tile's local store writes, so that store's
+    conversion serves both (``HelionGluonSemantic.store_layout``)."""
     return _semantic.store_layout(ptr, value)
 
 

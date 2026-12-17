@@ -437,6 +437,32 @@ def column_softmax_stats(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def key_major_scores(
+    k: torch.Tensor, q: torch.Tensor, perm: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """k @ q.T stored key-major, keys contiguous (a sparse-attention indexer's
+    logits, keys as the MMA's rows), in f32 and bf16, added by atomics where
+    positive (masked), and added into the keys' columns ``perm`` (a scatter of
+    atomics): a tensor-memory tile, a row per thread, stored along its rows;
+    and the same tile stored as it is, row-major, its 16 columns a thread."""
+    m = k.size(0)
+    n = q.size(0)
+    out = torch.empty([n, m], dtype=torch.float32, device=k.device)
+    half = torch.empty([n, m], dtype=torch.bfloat16, device=k.device)
+    rows = torch.empty([m, n], dtype=torch.float32, device=k.device)
+    added = torch.zeros([n, m], dtype=torch.float32, device=k.device)
+    scattered = torch.zeros([n, m], dtype=torch.float32, device=k.device)
+    for tile_m in hl.tile(m, block_size=128):
+        scores = hl.dot(k[tile_m, :], q[:, :].T, out_dtype=torch.float32)
+        out[:, tile_m] = scores.T
+        half[:, tile_m] = scores.T.to(torch.bfloat16)
+        rows[tile_m, :] = scores * 2.0
+        hl.atomic_add(added, [slice(None), tile_m], scores.T, extra_mask=scores.T > 0)
+        hl.atomic_add(scattered, [slice(None), perm[tile_m]], scores.T)
+    return out, half, rows, added, scattered
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def scaled_by_group_sums(x: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
     """x times per-16-column coefficients summed over 4 row blocks: gathers with no
     contiguity (each address repeats over 16 columns) beside the tile's own load."""
@@ -854,6 +880,30 @@ class TestGluon(TestCase):
         # sm_103, so a Triton that starts emitting one fails here.
         if torch.cuda.get_device_capability() == (10, 3):
             self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
+
+    def test_stores_keep_layouts_that_write_whole_sectors(self) -> None:
+        # A tensor-memory tile (a row per thread, the rows across the lanes)
+        # stored along its rows writes whole 32-byte sectors a warp access, in
+        # f32 (128 bytes a warp) and bf16 (64): those stores, the atomics with
+        # their mask, and the scatter of atomics (no layout runs further) keep
+        # the tile's layout, not converted (through shared memory) to the
+        # coalesced one.  The row-major store of the same tile (16 bytes of
+        # each row a warp access) converts.
+        k = torch.randn(512, 64, device=DEVICE, dtype=torch.bfloat16)
+        q = torch.randn(16, 64, device=DEVICE, dtype=torch.bfloat16)
+        perm = torch.randperm(512, device=DEVICE, dtype=torch.int32)
+        asm, (out, half, rows, added, scattered) = _asm(
+            key_major_scores, (k, q, perm), num_stages=1
+        )
+        converts = re.findall(r"ttg\.convert_layout .*", asm["ttgir"])
+        self.assertFalse([c for c in converts if "tensor<16x128x" in c], converts)
+        self.assertTrue([c for c in converts if "tensor<128x16xf32" in c], converts)
+        expected = q.float() @ k.float().T
+        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
+        torch.testing.assert_close(half, out.to(torch.bfloat16))
+        torch.testing.assert_close(rows, out.T * 2.0)
+        torch.testing.assert_close(added, torch.where(out > 0, out, 0.0))
+        torch.testing.assert_close(scattered[:, perm.long()], out)
 
     def test_gathered_rows_load_sixteen_bytes(self) -> None:
         # The head index spread over the columns (1 + cols * 0) is constant along
