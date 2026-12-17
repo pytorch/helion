@@ -3842,6 +3842,8 @@ def _stamp_ring(
                 for k in cast("ast.Call", call).keywords
             ):
                 after.append(part("body", "released"))
+            for stamp in (*before, *after):
+                stamp._plan = gluon_ops.Stamp(stamp in before)  # pyrefly: ignore [missing-attribute]
             out += [*before, statement, *after]
             stored = _stored_names([statement])
             acquired = {key for key in acquired if key[1] not in stored}
