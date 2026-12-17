@@ -31,14 +31,23 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessGluon
+from helion._testing.gluon_kernels import chained_state
+from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import filled_after_a_lagging_body
 from helion._testing.gluon_kernels import filled_beside_two_dots
+from helion._testing.gluon_kernels import gate_up_then_wide_mm
 from helion._testing.gluon_kernels import gate_up_wx
+from helion._testing.gluon_kernels import gated_pair_state
+from helion._testing.gluon_kernels import gated_state
+from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gather_rms_norm
 from helion._testing.gluon_kernels import gathered_attention
+from helion._testing.gluon_kernels import live_barrier_chain
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
+from helion._testing.gluon_kernels import paired_attention
+from helion._testing.gluon_kernels import running_max_dots
 from helion._testing.gluon_kernels import scale_then_chunked_wx
 from helion._testing.gluon_kernels import scale_then_nested_wx
 from helion._testing.gluon_kernels import scale_then_normed_wx
@@ -47,13 +56,18 @@ from helion._testing.gluon_kernels import scale_then_wx
 from helion._testing.gluon_kernels import scale_then_wx_and_f16_vx
 from helion._testing.gluon_kernels import scale_then_wx_and_nvfp4
 from helion._testing.gluon_kernels import scaled_gather_rms_norm
+from helion._testing.gluon_kernels import scaled_panel_mm
+from helion._testing.gluon_kernels import scaled_state
 from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import step_scaled_mm
+from helion._testing.gluon_kernels import wide_mm_then_paired_attention
 from helion._testing.gluon_kernels import wx_of_scaled_x
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.timeline_checks import check_written
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as RING
+from helion._testing.triton_codegen import body_issued_dots
 from helion._testing.triton_codegen import gluon_tail_ring_config
 import helion.language as hl
 from helion.runtime import timeline
@@ -149,32 +163,6 @@ def scaled_live_mm_row_sums(
             total = total + torch.sum(out[tile_r, tile_c], dim=1)
         sums[tile_r] = total
     return out, sums
-
-
-@helion.kernel(static_shapes=True, backend="gluon")
-def live_barrier_chain(
-    x: torch.Tensor, w: torch.Tensor, rows: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``x + 1``, the first ``rows`` rows of ``w`` times all of it, then ``x +
-    1`` plus the product's total: root barriers chain the roots, the last one's
-    read of ``x + 1`` relying on the middle one's barrier, which it publishes
-    after waiting on the first one's."""
-    m, n = x.size()
-    r, _ = w.size()
-    act = torch.empty_like(x)
-    out = torch.zeros([r, n], dtype=torch.float32, device=x.device)
-    res = torch.empty_like(x)
-    for tile_m, tile_n in hl.tile([m, n]):
-        act[tile_m, tile_n] = x[tile_m, tile_n] + 1
-    for tile_r in hl.tile(r, block_size=16):
-        if tile_r.begin < rows[0]:
-            weight = w[tile_r, :]
-            out[tile_r, :] = hl.dot(
-                weight, act[:, :].to(torch.bfloat16), out_dtype=torch.float32
-            )
-    for tile_m, tile_n in hl.tile([m, n]):
-        res[tile_m, tile_n] = act[tile_m, tile_n] + torch.sum(out[:, :], dim=[0, 1])
-    return act, out, res
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
@@ -3046,6 +3034,315 @@ class TestGluonRing(TestCase):
                 torch.testing.assert_close(
                     outs["tensor_descriptor"], expected, atol=2e-2, rtol=2e-2
                 )
+
+    def _issue_alike(
+        self, kernel: object, args: tuple[object, ...], config: dict[str, object]
+    ) -> tuple[str, list[torch.Tensor]]:
+        """``kernel``'s code with the MMA side issuing its dots (none in the
+        body), and its outputs with the body issuing them
+        (``body_issued_dots``) and with the MMA side."""
+        with body_issued_dots():
+            _, body_issued = code_and_output(kernel, args, **config)
+        code, mma_issued = code_and_output(kernel, args, **config)
+        bodies = re.findall(r"def _helion_\w+_body\(.*?(?=\n@|\ndef )", code, re.DOTALL)
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn("tmem_dot(", bodies[0])
+        return code, [body_issued, mma_issued]
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_per_step_dots(self) -> None:
+        """With the MMA side issuing a dot whose
+        result is fresh at each step issues from the MMA partition (a ring
+        accumulator a step, which the body takes): exactly the body-issued dot,
+        whatever the task count (an odd step count a task, several tasks a
+        CTA), as its dtype."""
+        w = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        for m, dtype in itertools.product(
+            (384, 128 * 148 * 6), (torch.float32, torch.float16)
+        ):
+            x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
+            scale = torch.randn([448], device=DEVICE, dtype=dtype)
+            code, outs = self._issue_alike(
+                step_scaled_mm,
+                (x, w, scale),
+                {
+                    **RING,
+                    "block_sizes": [128, 64],
+                    "range_warp_specializes": [None, True],
+                },
+            )
+            with self.subTest(m=m, dtype=dtype):
+                self.assertIn("acc_buffers(128, 64, 2)", code)
+                self.assertTrue(torch.equal(outs[0], outs[1]))
+                expected = (x.float() @ w.float()).to(dtype) * scale
+                torch.testing.assert_close(
+                    outs[1], expected.bfloat16(), atol=5e-2, rtol=2e-2
+                )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_held_operands(self) -> None:
+        """With the MMA side issuing a dot, its operand the body computes once
+        ahead of its loop is held: stored once a task, read by every step's MMA
+        from the MMA partition, freed after the loop; exactly the body-issued
+        dot (an odd step count a task, several tasks a CTA: phases wrap)."""
+        y = torch.randn([64, 448], device=DEVICE, dtype=torch.bfloat16)
+        for m in (384, 128 * 148 * 6):
+            x = torch.randn([m, 64], device=DEVICE, dtype=torch.bfloat16)
+            code, outs = self._issue_alike(
+                scaled_panel_mm,
+                (x, y),
+                {
+                    **RING,
+                    "block_sizes": [128, 64],
+                    "range_warp_specializes": [None, True],
+                },
+            )
+            with self.subTest(m=m):
+                self.assertIn("hold_wait(", code)
+                self.assertTrue(torch.equal(outs[0], outs[1]))
+                expected = (x * 2).float() @ y.float()
+                torch.testing.assert_close(outs[1], expected, atol=1e-2, rtol=1e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_carried_accumulators(self) -> None:
+        """With the MMA side issuing, a dot whose result its loop carries into
+        the input its accumulator is computed from issues from the MMA
+        partition: the body rewrites the accumulator in tensor memory between
+        the steps' MMAs, stores the step's computed operands beside it (an
+        operand A as it is in tensor memory, others in shared memory), and
+        reads it at its first use once the previous step's MMAs complete.
+        Exactly the body-issued dot (a recurrence of loads, one of a computed
+        operand, two dots accumulating onto it in turn, and beside a held
+        operand and a fresh result each step, of 64 and 128 rows), whatever the
+        task count (an odd step count a task, several tasks a CTA)."""
+        config = {**RING, "block_sizes": [64], "range_warp_specializes": [True]}
+
+        def recurrence(a: torch.Tensor, w: torch.Tensor, decay: object) -> torch.Tensor:
+            state = torch.zeros(a.size(0), a.size(1), w.size(2), device=DEVICE)
+            for t in range(0, w.size(1), 64):
+                step = a[:, :, t : t + 64].float() @ w[:, t : t + 64].float()
+                state = state * decay(t) + step
+            return state
+
+        for b in (40, 148 * 6):
+            k = torch.randn([b, 448, 128], device=DEVICE, dtype=torch.bfloat16)
+            v = torch.randn([b, 448, 64], device=DEVICE, dtype=torch.bfloat16)
+            g = torch.rand([b, 448], device=DEVICE, dtype=torch.float32)
+            x = torch.randn([b, 128, 448], device=DEVICE, dtype=torch.bfloat16)
+            k2, v2 = k[:, :384].contiguous(), v[:, :384].contiguous()  # (3 steps)
+            u = torch.randn([b, 448, 64], device=DEVICE, dtype=torch.bfloat16) / 8
+            w = torch.randn([64, 64], device=DEVICE, dtype=torch.bfloat16)
+            gated = (v * torch.sigmoid(u.float() @ w.float())).bfloat16()
+            u2 = torch.randn([b, 2, 448, 64], device=DEVICE, dtype=torch.bfloat16) / 8
+            w2 = torch.randn([2, 64, 64], device=DEVICE, dtype=torch.bfloat16)
+            gate2 = u2[:, 0].float() @ w2[0].float() + u2[:, 1].float() @ w2[1].float()
+            gated2 = (v * torch.sigmoid(gate2)).bfloat16()
+            x1, u1, v1, g1 = (a[..., :64].contiguous() for a in (x, u.mT, v.mT, g))
+            u1, v1 = u1.mT.contiguous(), v1.mT.contiguous()
+            x64, y = x[:, :64].contiguous(), torch.randn_like(x[:, :64])
+            cases = (
+                (
+                    decayed_state,
+                    (k, v, g),
+                    recurrence(
+                        k.transpose(1, 2), v, lambda t, g=g: g[:, t, None, None]
+                    ),
+                    config,
+                ),
+                (
+                    scaled_state,
+                    (x, v, g),
+                    recurrence(x, (v * g[:, :, None]).bfloat16(), lambda t: 0.5),
+                    config,
+                ),
+                (
+                    chained_state,
+                    (k2, v2, g),
+                    recurrence(
+                        k2.transpose(1, 2),
+                        v2,
+                        lambda t, g=g: g[:, t, None, None] if t % 128 == 0 else 1.0,
+                    ),
+                    {**config, "block_sizes": []},
+                ),
+                # Beside a fresh gate each step, issued a step ahead (C5).
+                (
+                    gated_state,
+                    (x, u, w, v, g),
+                    recurrence(x, gated, lambda t, g=g: g[:, t, None, None]),
+                    config,
+                ),
+                # One step: the first step's gate alone, ahead of the loop.
+                (
+                    gated_state,
+                    (x1, u1, w, v1, g1),
+                    recurrence(x1, gated[:, :64], lambda t, g=g1: g[:, t, None, None]),
+                    config,
+                ),
+                # Beside dots of an operand the body computes into slots of the
+                # gate's channels: in the body's order, none ahead.
+                (
+                    gated_state_total,
+                    (x64, u, w, v, g, y, v),
+                    recurrence(x64, gated, lambda t, g=g: g[:, t, None, None])
+                    + torch.relu(y.float()).bfloat16().float() @ v.float(),
+                    config,
+                ),
+                # Two gates, the gated values loaded ahead of them: the next
+                # step's puts follow the step's (no producer runs ahead of the
+                # body's loads).
+                (
+                    gated_pair_state,
+                    (x, u2, w2, v, g),
+                    recurrence(x, gated2, lambda t, g=g: g[:, t, None, None]),
+                    config,
+                ),
+            )
+            for kernel, args, expected, kernel_config in cases:
+                code, outs = self._issue_alike(kernel, args, kernel_config)
+                with self.subTest(b=b, kernel=kernel.name):
+                    self.assertIn("carry_claim(", code)
+                    ahead = r"if offset_\d+ \+ _BLOCK_SIZE_\d+ < "
+                    if kernel in (gated_state, gated_pair_state):
+                        self.assertRegex(code, ahead)
+                    if kernel is gated_state_total:
+                        self.assertNotRegex(code, ahead)
+                    self.assertTrue(torch.equal(outs[0], outs[1]))
+                    torch.testing.assert_close(outs[1], expected, atol=1e-1, rtol=1e-2)
+            for rows in (64, 128):
+                q = torch.randn([b, rows, 64], device=DEVICE, dtype=torch.bfloat16)
+                kk = torch.randn([b, 448, 64], device=DEVICE, dtype=torch.bfloat16) / 8
+                code, outs = self._issue_alike(running_max_dots, (q, kk, v), config)
+                s = q.float() @ kk.float().transpose(1, 2)
+                p = torch.exp2(s - s.amax(-1, keepdim=True))
+                with self.subTest(b=b, kernel="running_max_dots", rows=rows):
+                    self.assertIn(f"operand_tile(tl.bfloat16, {rows}, 64)", code)
+                    self.assertIn("hold_wait(", code)
+                    self.assertIn("carry_claim(", code)
+                    self.assertTrue(torch.equal(outs[0], outs[1]))
+                    torch.testing.assert_close(
+                        outs[1] / outs[1].abs().amax(-1, keepdim=True),
+                        (p @ v.float()) / (p @ v.float()).abs().amax(-1, keepdim=True),
+                        atol=2e-2,
+                        rtol=2e-2,
+                    )
+        # Two dots onto it of operands the body computes: ready only once both
+        # are stored (flash attention's pair of pages a step).
+        q = (0.3 * torch.randn([64 * 148 * 6, 64], device=DEVICE)).to(torch.bfloat16)
+        k, v = (
+            (0.3 * torch.randn([5, 2, 64, 64], device=DEVICE)).to(torch.bfloat16)
+            for _ in range(2)
+        )
+        code, outs = self._issue_alike(
+            paired_attention,
+            (q, k, v),
+            {**RING, "block_sizes": [], "range_warp_specializes": [None, True]},
+        )
+        s = q.float() @ k.flatten(0, 2).float().T
+        p = torch.exp2(s - s.amax(1, keepdim=True))
+        expected = p.bfloat16().float() @ v.flatten(0, 2).float() / p.sum(1)[:, None]
+        self.assertIn("carry_ready(", code)
+        self.assertTrue(torch.equal(outs[0], outs[1]))
+        torch.testing.assert_close(outs[1], expected, rtol=2e-2, atol=2e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_merged_accumulator_rings(self) -> None:
+        """Accumulator rings tensor memory cannot hold merge per row class
+        (``gluon_ring.RingLowering._acc_plan``): two roots' (128, 256) and
+        (128, 128) rings into one ring of (128, 256) tiles, the narrower dot on
+        a tile's first columns; a gate/up pair's two live (128, 256)
+        accumulators on its two tiles in turn; 64-row rings (a matmul's
+        (64, 256), attention's (64, 128) scores) into one of (64, 256) tiles,
+        the scores on a tile's first columns: the merged ring at row 0 and,
+        in its columns at row offset 16, the attention's carried accumulator
+        and operands (Triton places 64-row allocations on lane halves; the
+        Muse TP4 global layer's layout); a gate/up pair's (128, 128)
+        accumulators in turn and a single-task root's (128, 256) one on both
+        tiles (``TILES``)."""
+        # (More tasks than workers: each ring keeps two accumulators.)
+        x = torch.randn([8192, 512], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([512, 1024], device=DEVICE, dtype=torch.bfloat16) / 16
+        v = torch.randn([1024, 512], device=DEVICE, dtype=torch.bfloat16) / 16
+        slots = len(mm_then_mm.bind((x, w, v)).config_spec.range_warp_specialize)
+        code, out = code_and_output(
+            mm_then_mm,
+            (x, w, v),
+            **{**RING, "cross_loop_pipeline": "dynamic"},
+            block_sizes=[128, 256, 64, 128, 128, 64],
+            range_warp_specializes=[True] * slots,
+        )
+        self.assertEqual(code.count("_helion_gluon.acc_buffers(128, 256, 2)"), 1)
+        self.assertIn("N=128)", code)
+        y = (x.float() @ w.float()).bfloat16()
+        torch.testing.assert_close(out, y.float() @ v.float(), atol=2e-2, rtol=2e-2)
+        x = torch.randn([256, 1024], device=DEVICE, dtype=torch.bfloat16)
+        w1, w3 = (
+            torch.randn([512, 1024], device=DEVICE, dtype=torch.bfloat16) / 16
+            for _ in range(2)
+        )
+        code, (out1, out3) = code_and_output(
+            gate_up_wx,
+            (x, w1, w3),
+            **RING,
+            block_sizes=[128, 256, 64],
+            range_warp_specializes=[True, None],
+        )
+        self.assertIn(
+            "acc_claim(_helion_acc0, _helion_acc_empty0, _helion_acc_tile0 + 1)", code
+        )
+        torch.testing.assert_close(out1, w1.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out3, w3.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        # 64 rows.
+        x = torch.randn([512, 512], device=DEVICE, dtype=torch.bfloat16) / 8
+        w = torch.randn([256, 512], device=DEVICE, dtype=torch.bfloat16) / 8
+        q = torch.randn([64 * 148 * 2, 64], device=DEVICE, dtype=torch.bfloat16)
+        k, v = (
+            torch.randn([3, 2, 128, 64], device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+        code, (y, out) = code_and_output(
+            wide_mm_then_paired_attention,
+            (x, w, q, k, v),
+            **RING,
+            block_sizes=[64, 256, 64],
+            range_warp_specializes=[None, True, None, True],
+        )
+        self.assertEqual(code.count("_helion_gluon.acc_buffers(64, 256, 2)"), 1)
+        self.assertIn("_helion_gluon.acc_tile(64, 64)", code)
+        self.assertIn("N=128)", code)
+        s = q.float() @ k.flatten(0, 2).float().T
+        p = torch.exp2(s - s.amax(1, keepdim=True))
+        expected = p.bfloat16().float() @ v.flatten(0, 2).float() / p.sum(1)[:, None]
+        torch.testing.assert_close(y, w.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+        # A single-task root's accumulator on both tiles.
+        x = torch.randn([2048, 512], device=DEVICE, dtype=torch.bfloat16) / 8
+        w1, w3 = (
+            torch.randn([2048, 512], device=DEVICE, dtype=torch.bfloat16) / 8
+            for _ in range(2)
+        )
+        v = torch.randn([128, 2048], device=DEVICE, dtype=torch.bfloat16) / 16
+        spec = gate_up_then_wide_mm.bind((x, w1, w3, v)).config_spec
+        code, (out1, out3, out4) = code_and_output(
+            gate_up_then_wide_mm,
+            (x, w1, w3, v),
+            **{**RING, "cross_loop_pipeline": "dynamic"},
+            block_sizes=[128, 128, 64, 128, 256, 64],
+            range_warp_specializes=[True] * len(spec.range_warp_specialize),
+        )
+        self.assertEqual(code.count("_helion_gluon.acc_buffers(128, 128, 2)"), 1)
+        self.assertIn("TILES=2)", code)
+        self.assertIn(
+            "acc_claim(_helion_acc0, _helion_acc_empty0, _helion_acc_tile0 + 1)", code
+        )
+        torch.testing.assert_close(out1, w1.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out3, w3.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        hidden = (w1.float() @ x.float().T).T.bfloat16().float()
+        torch.testing.assert_close(out4, v.float() @ hidden.T, atol=2e-2, rtol=2e-2)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

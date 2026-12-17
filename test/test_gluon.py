@@ -23,6 +23,7 @@ from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
+from helion._testing.gluon_kernels import panel_mm
 from helion._testing.gluon_kernels import split_k_mm
 import helion.language as hl
 
@@ -208,18 +209,6 @@ def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                 acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
             )
         out[tile_b, tile_m, tile_n] = acc
-    return out
-
-
-@helion.kernel(static_shapes=True, backend="gluon")
-def panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    m, _ = x.size()
-    _, n = y.size()
-    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(m):
-        a = x[tile_m, :]
-        for tile_n in hl.tile(n):
-            out[tile_m, tile_n] = hl.dot((a * 2).to(x.dtype), y[:, tile_n])
     return out
 
 

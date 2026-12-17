@@ -132,6 +132,24 @@ SM100_DEVICE_PROPERTIES: Mapping[str, int] = MappingProxyType(
 
 
 @contextmanager
+def body_issued_dots() -> Generator[None, None, None]:
+    """The Gluon ring's body issues every dot the MMA partition would take but
+    a resident accumulator's (``RingLowering._issue_class``): the form its
+    lowering falls back to without tensor memory for the MMA side's rings, for
+    tests that compare the two issuers or cover the body's side."""
+    from helion._compiler.triton import gluon_ring
+
+    issue_class = gluon_ring.RingLowering._issue_class
+
+    def body_first(self: object, interp: object, node: object) -> int | None:
+        kind = issue_class(self, interp, node)  # pyrefly: ignore [bad-argument-type]
+        return kind if kind == gluon_ring._RESIDENT else None
+
+    with patch.object(gluon_ring.RingLowering, "_issue_class", body_first):
+        yield
+
+
+@contextmanager
 def gluon_cpu_codegen() -> Generator[None, None, None]:
     """Generate Gluon (``backend="gluon"``) source in a CPU-only process for a
     148-SM sm100 target: kernels trace on ``cuda:0`` as on the GPU

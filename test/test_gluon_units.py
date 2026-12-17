@@ -37,8 +37,12 @@ from helion._testing.distributed_kernels import fake_group as fake_group
 from helion._testing.distributed_kernels import remote_views
 from helion._testing.distributed_kernels import scatter_ring_kernel
 from helion._testing.distributed_kernels import tagged_ring_exchange_kernel
+from helion._testing.gluon_kernels import chained_state
 from helion._testing.gluon_kernels import crossed_parts
+from helion._testing.gluon_kernels import decayed_state
 from helion._testing.gluon_kernels import dot_mm
+from helion._testing.gluon_kernels import gated_state
+from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
 from helion._testing.gluon_kernels import gated_wy_then_scaled_vx
 from helion._testing.gluon_kernels import gathered_attention
@@ -47,16 +51,21 @@ from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
+from helion._testing.gluon_kernels import running_max_dots
 from helion._testing.gluon_kernels import scale_then_chunked_wx
 from helion._testing.gluon_kernels import scale_then_nested_wx
 from helion._testing.gluon_kernels import scale_then_two_wx
 from helion._testing.gluon_kernels import scale_then_wx
 from helion._testing.gluon_kernels import scale_then_wx_and_f16_vx
 from helion._testing.gluon_kernels import scale_then_wx_and_nvfp4
+from helion._testing.gluon_kernels import scaled_keys_running_max
+from helion._testing.gluon_kernels import scaled_panel_mm
+from helion._testing.gluon_kernels import scaled_state
 from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_mm
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import step_scaled_mm
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as _RING
 from helion._testing.triton_codegen import gluon_cpu_codegen
@@ -194,6 +203,26 @@ def _w13x(
         out1[tile_n, tile_m] = acc1
         out3[tile_n, tile_m] = acc3
     return out1, out3
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _resident_and_step(
+    x: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A K loop's resident accumulator beside a dot of the same shape fresh at
+    each step (stored per step): the two accumulators are live together."""
+    m, k = x.size()
+    n = w1.size(0)
+    out1 = torch.empty([n, m], dtype=torch.float32, device=x.device)
+    side = torch.empty([k // 64, n, m], dtype=torch.float32, device=x.device)
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc1 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=64):
+            s = hl.dot(w3[tile_n, tile_k], x[tile_m, tile_k].T, out_dtype=torch.float32)
+            side[tile_k.id, tile_n, tile_m] = s
+            acc1 = hl.dot(w1[tile_n, tile_k], x[tile_m, tile_k].T, acc=acc1)
+        out1[tile_n, tile_m] = acc1
+    return out1, side
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
@@ -343,9 +372,9 @@ class TestAccumulatorRings(TestCase):
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_a_dot_takes_a_ring_without_a_live_accumulator(self) -> None:
         """Two K loops of a task, one after the other, with two same-shape dots
-        each, when tensor memory holds only two rings: the first loop's dots
-        take one each; in the second, the first dot shares the first ring and
-        the second, live with it, takes the other (not the first again)."""
+        each, when tensor memory holds only two rings: the rings merge into one
+        (``_acc_plan``), each loop's second dot, live with its first, claiming
+        the tile after the first's."""
         x = torch.empty([256, 1024], dtype=torch.bfloat16)
         w1 = torch.empty([256, 1024], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
@@ -358,17 +387,16 @@ class TestAccumulatorRings(TestCase):
                 )
             )
         self.assertIn("warp_specialize", code)
-        self.assertEqual(code.count("= _helion_gluon.acc_buffers("), 2)
-        claims = re.findall(r"acc_claim\((_helion_acc\d)", code)
-        self.assertEqual(
-            claims, ["_helion_acc0", "_helion_acc1", "_helion_acc0", "_helion_acc1"]
-        )
+        self.assertEqual(code.count("= _helion_gluon.acc_buffers(128, 128, 2)"), 1)
+        claims = re.findall(r"acc_claim\(_helion_acc0, \w+, ([^)]*)\)", code)
+        tile = "_helion_acc_tile0"
+        self.assertEqual(claims, [tile, f"{tile} + 1", tile, f"{tile} + 1"])
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_dots_of_one_loop_share_no_accumulator_ring(self) -> None:
         """Two dots of one K loop whose accumulator rings tensor memory cannot
-        both hold do not share one (both accumulators are live through the
-        loop): the ring falls back."""
+        both hold take the two tiles of one merged ring in turn (both
+        accumulators are live through the loop)."""
         x = torch.empty([256, 1024], dtype=torch.bfloat16)
         w1 = torch.empty([256, 1024], dtype=torch.bfloat16)
         config = helion.Config(
@@ -381,8 +409,32 @@ class TestAccumulatorRings(TestCase):
             bound = _w13x.bind((x, w1, torch.empty_like(w1)))
             with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
                 code = bound.to_triton_code(config)
-        self.assertIn("holds an accumulator live with this one", "\n".join(logs.output))
-        self.assertNotIn("warp_specialize", code)
+        self.assertIn("accumulator rings merged per row class", "\n".join(logs.output))
+        self.assertEqual(code.count("= _helion_gluon.acc_buffers(128, 256, 2)"), 1)
+        self.assertIn(
+            "acc_claim(_helion_acc0, _helion_acc_empty0, _helion_acc_tile0 + 1)", code
+        )
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_step_dot_live_in_a_resident_loop(self) -> None:
+        """A per-step dot inside the loop of a resident accumulator of its
+        shape, when tensor memory holds one of their rings: the two are live
+        together, so they take no turns on a merged ring.  The per-step dot
+        moves to the body, whose tensor memory with the resident ring's still
+        overfills: the ring falls back."""
+        x = torch.empty([256, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        config = {
+            **_RING,
+            "block_sizes": [128, 256],
+            "range_warp_specializes": [True, None],
+        }
+        with gluon_cpu_codegen():
+            bound = _resident_and_step.bind((x, w, torch.empty_like(w)))
+            with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
+                code = bound.to_triton_code(helion.Config(**config))
+        self.assertIn("gluon ring disabled", "\n".join(logs.output))
+        self.assertNotIn("acc_claim(", code)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_single_task_root_takes_one_accumulator(self) -> None:
@@ -433,6 +485,8 @@ class TestAccumulatorRings(TestCase):
             ],
             scale_slots={},
             scale_buffers=0,
+            _carry_tiles=[],
+            carried={},
             _tmem_share=lambda: 512,
             _acc_depth=lambda key: gluon_ring._ACC_DEPTH,
         )
@@ -2585,7 +2639,7 @@ class TestWorkerRegisters(TestCase):
 
     def test_tagged_pollers_take_only_what_the_body_leaves(self) -> None:
         """Tagged pollers start at their floor; the ring keeps them only beside
-        a body they leave its cap (``RingLowering.emit``)."""
+        a body they leave its cap (``_Region.registers``)."""
 
         # Two pollers (the gated producer and one added) beside the weights
         # producer and the MMA side; a 4-warp body stays at the cap.
@@ -3785,6 +3839,393 @@ class TestOpaqueHostCalls(TestCase):
                 )
             else:
                 self.assertEqual(warnings, [])
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _decayed_gated_state(
+    x: torch.Tensor, u: torch.Tensor, w: torch.Tensor, v: torch.Tensor, g: torch.Tensor
+) -> torch.Tensor:
+    """``gated_state`` behind a root halving its decays: a megakernel."""
+    b, m, t = x.size()
+    e = v.size(2)
+    decays = torch.empty_like(g)
+    out = torch.empty([b, m, e], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(g.size(0)):
+        decays[tile, :] = g[tile, :] * 0.5
+    for tile_b in hl.tile(b, block_size=1):
+        wb = w[:, :]
+        state = hl.zeros([m, e], dtype=torch.float32)
+        for tile_t in hl.tile(t):
+            gate = hl.dot(u[tile_b.begin, tile_t, :], wb, out_dtype=torch.float32)
+            gated = (v[tile_b.begin, tile_t, :] * torch.sigmoid(gate)).to(v.dtype)
+            decay = decays[tile_b.begin, tile_t.begin]
+            state = hl.dot(x[tile_b.begin, :, tile_t], gated, acc=state * decay)
+        out[tile_b.begin, :, :] = state
+    return out
+
+
+class TestMmaLoop(TestCase):
+    """The dots the MMA partition issues: one rule per accumulator class
+    (``RingLowering._issue_class``)."""
+
+    _CONFIG: dict[str, Any] = {  # noqa: RUF012
+        **_RING,
+        "range_warp_specializes": [None, True],
+    }
+
+    def _partitions(
+        self, kernel: Any, args: tuple[object, ...], **config: object
+    ) -> dict[str, str]:
+        """The partitions (by role), the MMA side issuing the dots, and the
+        whole code."""
+        with gluon_cpu_codegen():
+            code = kernel.bind(args).to_triton_code(
+                helion.Config(**{**self._CONFIG, **config})
+            )
+        parts = {
+            m.group(1): part
+            for part in re.split(r"\n@\w[\w.]*(?:\(.*\))?\ndef ", code)
+            if (m := re.match(r"_helion_\w+?_(body|producer\d|mma)\(", part))
+        }
+        return parts | {"code": code}
+
+    @skipIfRefEager("checks generated code")
+    def test_mma_side_waits_for_every_slot(self) -> None:
+        """Every operand an MMA-partition dot reads is one its partition waits
+        for: a ring slot the partition acquires (through slot views), the
+        step's first acquire of each channel waiting; a held operand
+        (``hold_wait``); a carried step operand behind its ``carry_claim``.  An
+        acquire the MMA side keeps only for a slot it names (dead-assignment
+        elimination drops the rest): a dot reading a slot by any other name
+        would run ahead of its TMA.  Plain slots (flash attention) and the held
+        and carried operands beside them."""
+
+        def waits(code: str) -> int:
+            (mma,) = [
+                fn
+                for fn in ast.parse(code).body
+                if isinstance(fn, ast.FunctionDef) and fn.name.endswith("_mma")
+            ]
+            defs: dict[str, ast.expr] = {}
+            for node in ast.walk(mma):
+                if isinstance(node, ast.Assign) and isinstance(
+                    target := node.targets[0], ast.Name
+                ):
+                    defs[target.id] = node.value
+
+            def call(value: ast.expr | None) -> str:
+                if not isinstance(value, ast.Call) or not isinstance(
+                    value.func, ast.Attribute
+                ):
+                    return ""
+                return value.func.attr
+
+            waited: set[tuple[str, str]] = set()
+            for node in ast.walk(mma):
+                if call(node) == "ring_acquire" and not any(  # pyrefly: ignore [bad-argument-type]
+                    k.arg == "WAIT"
+                    for k in node.keywords  # pyrefly: ignore [missing-attribute]
+                ):
+                    full, step = node.args[1], node.args[3]  # pyrefly: ignore [missing-attribute]
+                    waited.add((ast.unparse(full), ast.unparse(step)))
+            source = ast.unparse(mma)
+            dots = [
+                n for n in ast.walk(mma) if call(n) in ("tmem_dot", "tmem_dot_scaled")
+            ]  # pyrefly: ignore [bad-argument-type]
+            for dot in dots:
+                for operand in dot.args[:2]:  # pyrefly: ignore [missing-attribute]
+                    names = [n.id for n in ast.walk(operand) if isinstance(n, ast.Name)]
+                    reads = [n for n in names if n in defs or "carry_operand" in n]
+                    self.assertTrue(reads, ast.unparse(operand))
+                    for name in reads:
+                        value = defs.get(name)
+                        kind = call(value)
+                        if "carry_operand" in name:
+                            self.assertIn("carry_claim(", source)
+                        elif kind == "ring_acquire":
+                            assert isinstance(value, ast.Call)
+                            key = (
+                                ast.unparse(value.args[1]),
+                                ast.unparse(value.args[3]),
+                            )
+                            self.assertIn(key, waited, name)
+                        else:
+                            self.assertEqual(kind, "hold_wait", name)
+            return len(dots)
+
+        q = torch.empty([64, 64], dtype=torch.bfloat16)
+        pages = torch.empty([5, 2, 64, 64], dtype=torch.bfloat16)
+        for kernel, args, config, needle in (
+            (paired_attention, (q, pages, pages), {"block_sizes": []}, "hold_wait("),
+        ):
+            with self.subTest(kernel=kernel.name):
+                parts = self._partitions(kernel, args, **config)
+                self.assertIn(needle, parts["code"])
+                self.assertGreater(waits(parts["code"]), 0)
+
+    @skipIfRefEager("checks generated code")
+    def test_per_step_dot(self) -> None:
+        """A dot whose result is fresh at each step (none or a zero accumulator)
+        issues from the MMA partition: its ring takes an accumulator a step,
+        claimed and committed around the MMA, taken by the body in the step
+        (depth two: the MMA a step ahead)."""
+        x = torch.empty([1024, 64], dtype=torch.bfloat16)
+        w = torch.empty([64, 512], dtype=torch.bfloat16)
+        scale = torch.empty([512], dtype=torch.bfloat16)
+        parts = self._partitions(step_scaled_mm, (x, w, scale), block_sizes=[128, 64])
+        self.assertIn("acc_buffers(128, 64, 2)", parts["code"])
+        self.assertNotIn("tmem_dot(", parts["body"])
+        loop = parts["mma"].split("for offset_1 in")[1]
+        calls = re.findall(r"_helion_gluon\.(acc_claim|tmem_dot|acc_commit)\(", loop)
+        self.assertEqual(calls, ["acc_claim", "tmem_dot", "acc_commit"])
+        self.assertIn("acc_take(", parts["body"].split("for offset_1 in")[1])
+        # As the dot's dtype.
+        scale16 = torch.empty([512], dtype=torch.float16)
+        parts = self._partitions(step_scaled_mm, (x, w, scale16), block_sizes=[128, 64])
+        self.assertRegex(parts["body"], r"acc_take\(.*\)\.to\(tl\.float16\)")
+        # Without the tensor memory for a ring (two of 256 columns, two CTAs a
+        # SM), the body issues it.
+        parts = self._partitions(
+            step_scaled_mm, (x, w, scale), block_sizes=[128, 256], num_sm_multiplier=2
+        )
+        self.assertIn("tmem_dot(", parts["body"])
+
+    @skipIfRefEager("checks generated code")
+    def test_held_operand(self) -> None:
+        """A computed operand the dot's loop does not vary (an input of the loop
+        it does not carry) is held: the body stores it ahead of the loop, the
+        MMA side waits for it there and frees it after the loop."""
+        x = torch.empty([1024, 64], dtype=torch.bfloat16)
+        y = torch.empty([64, 512], dtype=torch.bfloat16)
+        parts = self._partitions(scaled_panel_mm, (x, y), block_sizes=[128, 64])
+        self.assertIn("fill_buffer(tl.bfloat16, 128, 64, 1)", parts["code"])
+        self.assertNotIn("tmem_dot(", parts["body"])
+        for role, calls in (
+            ("body", ["hold_fill(", "for offset_2", "acc_take("]),
+            ("mma", ["hold_wait(", "for offset_2", "tmem_dot(", "hold_free("]),
+        ):
+            at = [parts[role].find(call) for call in calls]
+            self.assertEqual(at, sorted(at), role)
+            self.assertNotIn(-1, at, role)
+
+    @skipIfRefEager("checks generated code")
+    def test_carried_accumulator(self) -> None:
+        """A dot whose result its loop carries into the input its accumulator is
+        computed from: the body writes the rewritten accumulator to tensor
+        memory (``acc_put``, ready after the step's computed operands, which a
+        buffer each holds) and reads it at its first use of the next step
+        (``carry_take``), the MMA side waits for it (``carry_claim``),
+        accumulates and commits the step."""
+        k = torch.empty([64, 512, 128], dtype=torch.bfloat16)
+        v = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        g = torch.empty([64, 512], dtype=torch.float32)
+        x = torch.empty([64, 128, 512], dtype=torch.bfloat16)
+        config = {"range_warp_specializes": [True]}
+        for kernel, args, body, mma in (
+            (decayed_state, (k, v, g), ["carry_take(", "acc_put(", "carry_ready("], 1),
+            (
+                scaled_state,
+                (x, v, g),
+                ["carry_take(", "carry_store(", "carry_ready("],
+                1,
+            ),
+            # Two dots onto it in turn: one hand-off a step.
+            (chained_state, (k, v, g), ["carry_take(", "acc_put(", "carry_ready("], 2),
+        ):
+            parts = self._partitions(
+                kernel, args, **config, block_sizes=[64] if mma == 1 else []
+            )
+            loop = {
+                role: parts[role].split("for offset_1 in")[1]
+                for role in ("body", "mma")
+            }
+            with self.subTest(kernel=kernel.name):
+                self.assertIn("acc_tile(128, 64)", parts["code"])
+                self.assertNotIn("tmem_dot(", parts["body"])
+                for role, calls in (
+                    ("body", body),
+                    ("mma", ["carry_claim(", "tmem_dot(", "acc_commit("]),
+                ):
+                    at = [loop[role].find(call) for call in calls]
+                    self.assertEqual(at, sorted(at), role)
+                    self.assertNotIn(-1, at, role)
+                claimed = loop["mma"].split("carry_claim(")[1].split("acc_commit(")[0]
+                self.assertEqual(claimed.count("tmem_dot("), mma)
+                # The read after the loop, the write ahead of it.
+                self.assertIn("acc_put(_helion_carry0, state)", parts["body"])
+                self.assertIn(
+                    "state = _helion_gluon.carry_take(",
+                    parts["body"]
+                    .split("for offset_1 in")[-1]
+                    .split("\n        tl.")[0],
+                )
+
+    @skipIfRefEager("checks generated code")
+    def test_carried_operand_a(self) -> None:
+        """A carried dot's step operand A as it is, of 64 or 128 rows, goes to
+        tensor memory (tcgen05 reads A from there); its MMA reads it in place."""
+        q = torch.empty([64, 64, 64], dtype=torch.bfloat16)
+        k = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        parts = self._partitions(
+            running_max_dots,
+            (q, k, k),
+            block_sizes=[64],
+            range_warp_specializes=[True],
+        )
+        self.assertIn(
+            "_helion_carry_operand0 = _helion_gluon.operand_tile(tl.bfloat16, 64, 64)",
+            parts["code"],
+        )
+        self.assertIn("acc_put(_helion_carry_operand0, ", parts["body"])
+        self.assertIn("tmem_dot(_helion_carry_operand0, ", parts["mma"])
+
+    @skipIfRefEager("checks generated code")
+    def test_rotation_ignores_stamps(self) -> None:
+        """Timeline stamps go with the statements they stamp
+        (megakernel_timeline_steps): a profiled loop rotates as the served one
+        (the next step's fresh dot under its guard), and dropping the
+        timeline's statements leaves the served code."""
+        args = tuple(
+            torch.empty(shape, dtype=dtype)
+            for shape, dtype in (
+                ([64, 128, 512], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 64], torch.bfloat16),
+                ([64, 512, 64], torch.bfloat16),
+                ([64, 512], torch.float32),
+            )
+        )
+        codes = []
+        for steps in (0, 4):
+            kernel = helion.kernel(
+                _decayed_gated_state.fn,
+                static_shapes=True,
+                backend="gluon",
+                megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                megakernel_timeline_steps=steps,
+            )
+            with gluon_cpu_codegen():
+                bound = kernel.bind(args)
+                slots = len(bound.config_spec.range_warp_specialize)
+                config = {
+                    **_RING,
+                    "block_sizes": [16, 64],
+                    "range_warp_specializes": [None] * (slots - 1) + [True],
+                    "cross_loop_pipeline": "dynamic",
+                }
+                codes.append(bound.to_triton_code(helion.Config(**config)))
+        off, on = codes
+        self.assertIn("stamp_dot(", on)
+
+        def served(text: str) -> list[str]:
+            return [
+                line
+                for line in text.splitlines()
+                if "timeline" not in line and not line.lstrip().startswith("#")
+            ]
+
+        self.assertEqual(served(on), served(off))
+        self.assertIn("if offset_4 + _BLOCK_SIZE_4 < 512:", off)
+
+    @skipIfRefEager("checks generated code")
+    def test_rotated_issue_order(self) -> None:
+        """A loop whose MMA side issues a dot fresh at each step (its operands
+        slots or held) beside one onto a carried accumulator issues the next
+        step's fresh dot ahead of the step's carried one, the first step's
+        ahead of the loop, in the MMA partition and in the producer whose puts
+        it takes, after the step's puts the body reads (``_rotate_loop``): a
+        gated linear recurrence, dots exponentiated against a running max, and
+        flash attention over a pair of pages a step (an ``hl.grid`` range)."""
+        x = torch.empty([64, 128, 512], dtype=torch.bfloat16)
+        u = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        w = torch.empty([64, 64], dtype=torch.bfloat16)
+        v = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        g = torch.empty([64, 512], dtype=torch.float32)
+        q = torch.empty([64, 64, 64], dtype=torch.bfloat16)
+        k = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        pages = torch.empty([5, 2, 64, 64], dtype=torch.bfloat16)
+        tiled = {"block_sizes": [64], "range_warp_specializes": [True]}
+        for kernel, args, config in (
+            (gated_state, (x, u, w, v, g), tiled),
+            (running_max_dots, (q, k, k), tiled),
+            (paired_attention, (q[0], pages, pages), {"block_sizes": []}),
+        ):
+            parts = self._partitions(kernel, args, **config)
+            with self.subTest(kernel=kernel.name):
+                found = re.search(r"\n        for (\w+) in tl\.range", parts["mma"])
+                assert found is not None
+                var = found.group(1)
+                head, loop = parts["mma"].split(f"for {var} in", 1)
+                guard = head.rsplit("\n        if ", 1)[1]
+                self.assertIn("acc_claim(", guard)
+                self.assertNotIn("carry_claim(", guard)
+                claims = re.findall(r"(acc_claim|carry_claim)\(", loop)
+                self.assertEqual(
+                    set(claims[: claims.index("carry_claim")]), {"acc_claim"}
+                )
+                self.assertIn(f"if {var} + ", loop.split("acc_claim(")[0])
+                # The producer puts the next step's fresh-dot operands under the
+                # same guard, after the step's operands the body reads.
+                puts = parts["producer0"].split(f"for {var} in", 1)[1]
+                ahead = puts.split(f"if {var} + ", 1)[1]
+                self.assertIn("ring_put(", ahead.split("\n            _helion")[0])
+                if kernel is gated_state:
+                    self.assertLess(
+                        puts.index("v_ring_desc"), puts.index(f"if {var} + ")
+                    )
+
+    @skipIfRefEager("checks generated code")
+    def test_rotation_beside_skipping_producers(self) -> None:
+        """A channel whose steps stream in both producer groups (the scores'
+        keys written in the kernel, the product's values not): each group's
+        producer skips the other's steps under its own group's byte count, and
+        the skips of the fresh dot's step go ahead with it (``_rotate_loop``)."""
+        q = torch.empty([64, 64, 64], dtype=torch.bfloat16)
+        k = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        config = helion.Config(
+            **_RING,
+            block_sizes=[64, 64],
+            range_warp_specializes=[None, True],
+            cross_loop_pipeline="dynamic",
+        )
+        with gluon_cpu_codegen():
+            code = scaled_keys_running_max.bind((q, k, k)).to_triton_code(config)
+
+        def ahead(role: str) -> str:
+            """The loop's statements for the next step (under its guard)."""
+            loop = code.split(f"def _helion_scaled_keys_running_max_{role}(")[1]
+            loop = loop.split("for offset_4 in", 1)[1].split("\ndef ", 1)[0]
+            found = re.search(r"\n( +)if offset_4 \+ .*:\n((?:\1 .*\n)+)", loop)
+            assert found is not None, role
+            return found.group(2)
+
+        self.assertIn("acc_claim(", ahead("mma"))
+        self.assertNotIn("carry_claim(", ahead("mma"))
+        self.assertIn("ring_put(", ahead("producer1"))
+        self.assertIn("ring_skip(", ahead("producer0"))
+        self.assertNotIn("ring_put(", ahead("producer0"))
+
+    @skipIfRefEager("checks generated code")
+    def test_rotation_refusal(self) -> None:
+        """A loop whose body fills a slot of the channels the next step's
+        fresh dot would take ahead keeps its issue order (logged): the body
+        steps them in the order it keeps."""
+        x = torch.empty([64, 64, 512], dtype=torch.bfloat16)
+        u = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        w = torch.empty([64, 64], dtype=torch.bfloat16)
+        v = torch.empty([64, 512, 64], dtype=torch.bfloat16)
+        g = torch.empty([64, 512], dtype=torch.float32)
+        with self.assertLogs("helion._compiler.triton.gluon_ring", "INFO") as logs:
+            parts = self._partitions(
+                gated_state_total,
+                (x, u, w, v, g, x, v),
+                block_sizes=[64],
+                range_warp_specializes=[None, True],
+            )
+        self.assertIn("carry_claim(", parts["mma"])
+        self.assertTrue(
+            any("the body steps their channels" in line for line in logs.output)
+        )
 
 
 class TestBodyPipeline(TestCase):
