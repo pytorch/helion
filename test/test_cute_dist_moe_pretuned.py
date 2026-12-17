@@ -33,6 +33,7 @@ from helion.autotuner.llm.configs import parse_response_configs
 from helion.dist_moe import _bindings as presets
 from helion.dist_moe import _grouped_default
 from helion.dist_moe import grouped_bf16_gemm
+from helion.dist_moe.kernels import helion_blockscaled
 from helion.dist_moe.kernels import helion_grouped
 from helion.dist_moe.kernels import helion_routing_bf16
 from helion.dist_moe.kernels import helion_routing_chunks
@@ -235,14 +236,42 @@ def test_a_call_finds_its_binding_by_layout() -> None:
             raise AssertionError(f"{row.binding}: found without its last argument")
 
 
+@pytest.mark.cuda
+@skipIfRefEager("checks the compiled NVFP4 projection epilogue")
+def test_nvfp4_clamped_w13_preserves_nan_panels() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the recorded GB300 binding")
+    row = next(
+        r
+        for r in ROWS
+        if r.kernel == "_nvfp4_g8_batched_gate"
+        and "/smoke/" in r.cell
+        and r.cell.endswith("swiglu_clamped")
+    )
+    args = bindings.Arguments(row, DEVICE)
+    a, w, sa, sw, out, row_scale, post = args.values[:7]
+    # Packed E2M1 ones with unit scales saturate both panels at the limit.
+    for tensor in (a, w):
+        tensor.view(torch.uint8).fill_(0x22)
+    for tensor in (sa, sw, row_scale, post):
+        tensor.fill_(1.0)
+    # Inject a NaN scale in gate column 0 and up column 1 of the G8 pair.
+    for column in (0, 9):
+        offset = helion_blockscaled._atom_offset(column, 0, a.size(2))
+        sw[:, offset].fill_(float("nan"))
+    presets.kernel_of(row)(*args.values)
+    assert out[..., :2].isnan().all()
+    assert (out[..., 2:] == 56.0).all()
+
+
 def test_nvfp4_w13_clamp_coefficients_select_the_measured_preset() -> None:
     table = TABLES["sm103"]
-    ordinary = next(row for row in ROWS if row.binding == "20cda3dbdf37f7e8d819f299")
+    ordinary = next(row for row in ROWS if row.binding == "7fdf5a49f8fd22d2111d96e1")
     arguments = bindings.Arguments(ordinary, "cpu").values
     assert tuple(arguments[-2:]) == (None, None)
     assert table.find(ordinary.name, *arguments) is ordinary
     clamped = table.find(ordinary.name, *arguments[:-2], 1.702, 7.0)
-    assert clamped is not None and clamped.binding == "1ca57756834cdb9b272663f8"
+    assert clamped is not None and clamped.binding == "312007738f1e9e8ceaa22985"
     assert table.find(ordinary.name, *arguments[:-2], 1.702, 5.0) is None
 
 

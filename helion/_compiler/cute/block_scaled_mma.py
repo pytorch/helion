@@ -178,6 +178,7 @@ class BlockScaledMmaPlan:
     gated_columns: int = 0
     # A table supplies the gate factor; its clamp uses only the up-panel limit.
     gated_clamp: tuple[float, float] | None = None
+    gated_clamp_propagates_nan: bool = False
     gate_table: torch.Tensor | None = None
     warp_route: bool = False
     reuse_row_scale: bool = False
@@ -430,6 +431,8 @@ class BlockScaledMmaPlan:
             wrapper_plan["gated_columns"] = self.gated_columns
             if self.gated_clamp is not None:
                 wrapper_plan["gated_clamp"] = self.gated_clamp
+                if self.gated_clamp_propagates_nan:
+                    wrapper_plan["gated_clamp_propagates_nan"] = True
             if self.gate_table is not None:
                 wrapper_plan["gate_table_name"] = names[-1]
         if self.window_program is not None:
@@ -2505,6 +2508,7 @@ def _plan_block_scaled(
         batch_size=batches if batch is not None else None,
         gated_columns=gated.group if gated else 0,
         gated_clamp=gated.clamp if gated else None,
+        gated_clamp_propagates_nan=gated.clamp_propagates_nan if gated else False,
         gate_table=gated.table if gated else None,
         accumulator_stages=accumulator_stages,
         scale_fold_threads=fold_threads,

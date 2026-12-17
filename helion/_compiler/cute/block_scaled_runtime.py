@@ -886,6 +886,7 @@ class Sm100BlockScaledGemm:
         epilogue_n: int = 64,
         gated_columns: int = 0,
         gated_clamp: tuple[float, float] | None = None,
+        gated_clamp_propagates_nan: bool = False,
         row_prefix_indices: tuple[int, int | None] | None = None,
         block_scaled_batch_size: int | None = None,
         row_prefix_comparison_int32: bool = False,
@@ -1071,6 +1072,7 @@ class Sm100BlockScaledGemm:
         )
         self.gated_columns = gated_columns
         self.gated_clamp = gated_clamp
+        self.gated_clamp_propagates_nan = gated_clamp_propagates_nan
         # A gate quantized again in windows (``block_scaled_window_program``):
         # the lane that owns a row of an epilogue chunk holds a whole window
         # of gated values, half the chunk's columns, and stores its bytes and
@@ -2474,9 +2476,11 @@ class Sm100BlockScaledGemm:
             if cutlass.const_expr(self.gated_clamp is not None):
                 assert self.gated_clamp is not None
                 _, limit = self.gated_clamp
-                y = cute.arch.fmax(y, cutlass.Float32(-limit), nan=False)
+                y = cute.arch.fmax(
+                    y, cutlass.Float32(-limit), nan=self.gated_clamp_propagates_nan
+                )
                 y = cute.arch.fmin(
-                    y, cutlass.Float32(limit), nan=False
+                    y, cutlass.Float32(limit), nan=self.gated_clamp_propagates_nan
                 ) + cutlass.Float32(1.0)
             return factor * y
         x = cutlass.Float32(raw)
@@ -2486,10 +2490,11 @@ class Sm100BlockScaledGemm:
             alpha, limit = self.gated_clamp
             hi = cutlass.Float32(limit)
             lo = cutlass.Float32(-limit)
-            # The matched ordered where selects the numeric limit for NaN.
-            x = cute.arch.fmin(x, hi, nan=False)
-            y = cute.arch.fmax(y, lo, nan=False)
-            y = cute.arch.fmin(y, hi, nan=False) + cutlass.Float32(1.0)
+            x = cute.arch.fmin(x, hi, nan=self.gated_clamp_propagates_nan)
+            y = cute.arch.fmax(y, lo, nan=self.gated_clamp_propagates_nan)
+            y = cute.arch.fmin(
+                y, hi, nan=self.gated_clamp_propagates_nan
+            ) + cutlass.Float32(1.0)
             arg = cutlass.Float32(alpha) * x
         sig = cutlass.Float32(1.0) / (cute.math.exp(-arg) + cutlass.Float32(1.0))
         return (x * sig) * y

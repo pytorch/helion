@@ -235,6 +235,10 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and valid_gate_clamp(plan["gated_clamp"])
     ):
         raise exc.BackendUnsupported("cute", "invalid paired gate clamp")
+    if "gated_clamp_propagates_nan" in plan and not (
+        plan["gated_clamp_propagates_nan"] is True and "gated_clamp" in plan
+    ):
+        raise exc.BackendUnsupported("cute", "invalid paired gate clamp NaN mode")
 
     if "gated_columns" in plan and "block_scaled_batch_size" not in plan:
         raise exc.BackendUnsupported(

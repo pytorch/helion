@@ -259,9 +259,8 @@ def _nvfp4_g8_batched_gate(
         if limit is None:
             sig = 1.0 / (1.0 + torch.exp(-x))
         else:
-            x = torch.where(x < limit, x, limit)
-            lo = torch.where(y > -limit, y, -limit)
-            y = torch.where(lo < limit, lo, limit) + 1.0
+            x = torch.clamp_max(x, limit)
+            y = torch.clamp(y, -limit, limit) + 1.0
             sig = 1.0 / (1.0 + torch.exp(-(alpha * x)))
         result = ((x * sig) * y).to(torch.bfloat16)
         live = edges[e + 1] - edges[e]
