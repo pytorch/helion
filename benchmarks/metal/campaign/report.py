@@ -1934,19 +1934,21 @@ T4_ENGINE_C = {"llamacpp": LLAMACPP_C, "mlxlm": MLX_C}
 T4_HELION_C = HELION_C
 T4_INK = PLOT_INK
 T4_NOTE_C = PLOT_NOTE_C
+# Plot 4's footnote, two short lines in small type (the report's text under the plot
+# gives the rest, the decode rule among it): the measurements, with the prefill clause
+# when the checkpoint of a drawn prefill bar has first repetitions listed as capped
+# (the summary's ``first_rep_capped``); then the chip and rounds, with the GGUF stock
+# path when a GGUF row is drawn and its Qwen3.5 clause.
 T4_FOOTNOTE = (
-    "Decode: time per generated token.  Verify: one forward pass over new tokens with a "
-    "1,024-token context.  The y-axis scale is shared within each row, not between rows."
+    "Decode: time per generated token. Verify: one forward pass over 1, 4 or 16 new "
+    "tokens at a 1,024-token context. Prefill: one 2,048-token prompt"
 )
-# The prefill line, with its clause when an engine's first repetitions ran partly capped
-# (the summary's ``first_rep_capped``), and the GGUF line, with its Qwen3.5 clause.
-T4_PREFILL = "Prefill: one 2,048-token prompt, each round's first timed repetition"
-T4_CAPPED = "; some ran partly thermally capped (appendix)"
-T4_GGUF = (
-    "GGUF verify 16 and prefill: stock unpacks GGUF weights to float32 per forward above 8 "
-    "tokens"
-)
-T4_GDN = "; on Qwen3.5-27B GGUF stock runs PyTorch's gated delta net throughout"
+T4_CAPPED = "; some ran partly thermally throttled (appendix)"
+T4_GGUF = " Stock Transformers unpacks GGUF weights to float32 above 8 tokens"
+T4_GDN = " and runs PyTorch's gated delta net on Qwen3.5-27B GGUF"
+T4_FOOT_PT = 8
+# Plot 4's height in inches; the layout places everything in inches from the top.
+T4_FIG_H = 7.5
 
 
 def t4_rows(t4: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -2154,16 +2156,22 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     stock Transformers in the same format (the dashed 1× line), its value in its
     color and a thin line for its range over rounds. The y scale is shared
     within a row. A vertical small-multiples chart by design: the owner gave
-    this figure as the example. The footnote gives the definitions (prefill's
-    first repetition, and the GGUF stock path when a GGUF row is drawn), then
-    the chip with the rounds, then the decode rule on its own line."""
+    this figure as the example. The footnote is two short lines in small type
+    (``T4_FOOTNOTE``): the measurements, then the chip with the rounds and, when
+    a GGUF row is drawn, the GGUF stock path; the report's text under the plot
+    gives the rest, the decode rule among it."""
     rows_all = t4_rows(t4)
     if not any(t4_ok(r) for r in rows_all):
         return None
-    fig = plt.figure(figsize=(13.4, 7.8), dpi=DPI)
+
+    def fy(inches: float) -> float:
+        """A height ``inches`` below the figure's top, as a figure fraction."""
+        return 1 - inches / T4_FIG_H
+
+    fig = plt.figure(figsize=(13.4, T4_FIG_H), dpi=DPI)
     fig.text(
         0.054,
-        0.945,
+        fy(0.43),
         "Transformers on Metal: speedups by checkpoint format",
         fontsize=21,
         fontweight="bold",
@@ -2173,7 +2181,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     )
     fig.text(
         0.054,
-        0.895,
+        fy(0.82),
         "Speedup over stock Transformers in the same checkpoint format",
         fontsize=13,
         color=T4_NOTE_C,
@@ -2191,14 +2199,14 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     fig.legend(
         handles=handles,
         loc="center left",
-        bbox_to_anchor=(0.048, 0.848),
+        bbox_to_anchor=(0.048, fy(1.19)),
         ncol=4,
         frameon=False,
         fontsize=11,
         handlelength=1.6,
         columnspacing=2.2,
     )
-    for y in (0.818, 0.448, 0.108):
+    for y in (fy(1.42), fy(4.31), fy(6.96)):
         fig.add_artist(Line2D([0.054, 0.95], [y, y], color="#dddddd", lw=1.0))
     x = list(range(len(T4_LABELS)))
     width = 0.42
@@ -2210,7 +2218,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
     drawn: list[dict[str, Any]] = []
     ranges = False
     for (key, title, _), (head_y, bottom) in zip(
-        T4_PANELS, ((0.795, 0.545), (0.425, 0.175)), strict=True
+        T4_PANELS, ((fy(1.60), fy(3.55)), (fy(4.49), fy(6.44))), strict=True
     ):
         engine_c = T4_ENGINE_C["llamacpp" if key == "gguf" else "mlxlm"]
         fig.text(
@@ -2232,7 +2240,7 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
             ha="right",
             va="center",
         )
-        axes = [fig.add_axes((left, bottom, 0.276, 0.185)) for left in lefts]
+        axes = [fig.add_axes((left, bottom, 0.276, 1.44 / T4_FIG_H)) for left in lefts]
         top = 1.0
         row_labels: list[Text] = []
         row_values: list[float] = []
@@ -2323,50 +2331,44 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         t4_unclash(fig, labels, values, ticks)
         if not t4_fit(fig, rows):
             break
-    rule = str((t4 or {}).get("decode_rule") or "").strip()
     # The rounds, when every drawn bar records its count; the range lines' meaning, when
     # one was drawn.
     counts = sorted({int(r.get("rounds") or 0) for r in drawn})
     rounds = (
         ""
         if not counts or counts[0] == 0
-        else f"  Each bar: the median of {plural(counts[0], 'round')}."
+        else f"; median of {plural(counts[0], 'round')}"
         if len(counts) == 1
-        else f"  Each bar: the median of {counts[0]}-{counts[-1]} rounds."
+        else f"; median of {counts[0]}-{counts[-1]} rounds"
     )
     numbers = (t4 or {}).get("numbers") or {}
-    shown = {str(r.get("checkpoint")) for r in drawn}
+    # The capped units are prefill's: the clause needs a drawn prefill bar of their
+    # checkpoint.
+    prefills = {str(r.get("checkpoint")) for r in drawn if r.get("label") == "pp2048"}
     capped = any(
         u.get("listed")
         for name, us in (numbers.get("first_rep_capped") or {}).items()
-        if name in shown
+        if name in prefills
         for u in us
     )
     gguf = {str(r.get("checkpoint")) for r in drawn if r.get("panel") == "gguf"}
     lines = [
-        T4_FOOTNOTE,
-        # A summary from before prefill's first repetition (no first_rep_capped) took the
-        # median one.
-        (
-            T4_PREFILL + (T4_CAPPED if capped else "")
-            if "first_rep_capped" in numbers
-            else "Prefill: one 2,048-token prompt"
-        )
-        + ".",
-        *(
-            [T4_GGUF + (T4_GDN if "qwen35-27b-gguf" in gguf else "") + "."]
+        T4_FOOTNOTE + (T4_CAPPED if capped else "") + ".",
+        f"{chip}{rounds}"
+        + ("; thin lines: range" if ranges else "")
+        + "."
+        + (
+            T4_GGUF + (T4_GDN if "qwen35-27b-gguf" in gguf else "") + "."
             if gguf
-            else []
+            else ""
         ),
-        f"{chip}." + rounds + ("  Thin lines span the rounds." if ranges else ""),
-        rule,
     ]
     for i, line in enumerate(lines):
         fig.text(
             0.054,
-            0.094 - 0.02 * i,
+            fy(7.11 + 0.17 * i),
             line,
-            fontsize=9.5,
+            fontsize=T4_FOOT_PT,
             color=T4_NOTE_C,
             ha="left",
             va="center",
@@ -3796,12 +3798,28 @@ def plots_section(
                 if t4s
                 else "No Transformers + Helion row passed its checks.",
                 (
-                    "Each bar is a speedup over stock Transformers on the same file "
-                    "(the dashed line at 1x): the median over rounds of each round's "
-                    "ratio, the thin line its range; the engines run in an order that "
-                    "rotates each round, each measurement after a GPU cooldown"
+                    (
+                        "Each bar is a speedup over stock Transformers on the same "
+                        "file (the dashed line at 1x): the median over rounds of each "
+                        "round's ratio, the thin line its range; "
+                        if charts.get("plot4")
+                        else "Each speedup is over stock Transformers on the same "
+                        "file: the median over rounds of each round's ratio; "
+                    )
+                    + "the engines run in an order that rotates each round, each "
+                    "measurement after a GPU cooldown"
                     + (f"; failed: {'; '.join(failed)}" if failed else "")
                     + "."
+                    + (
+                        " The y-axis scale is shared within each row, not between rows."
+                        if charts.get("plot4")
+                        else ""
+                    )
+                    + (
+                        " Prefill is each round's first timed repetition."
+                        if "first_rep_capped" in ((t4 or {}).get("numbers") or {})
+                        else ""
+                    )
                     + (f" {rule}" if rule else "")
                 ),
                 "Transformers + Helion over llama.cpp and mlx-lm directly: Appendix.",

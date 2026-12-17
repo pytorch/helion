@@ -2034,9 +2034,11 @@ class TestReportTrack4(unittest.TestCase):
         self.assertGreater(limits[0][1], 1250 * 1.28)
 
     def test_plot4_footnote(self) -> None:
-        # The footnote's run line: the chip, the rounds the bars took (none when a bar
-        # has no count) and the range lines; then the summary's decode rule on its own
-        # line (empty without it).
+        # Two short lines in small type: the measurements, with the prefill clause when
+        # a drawn checkpoint's first repetitions are listed as capped; then the chip,
+        # the rounds the bars took (none when a bar has no count), the range lines,
+        # and the GGUF stock path when a GGUF row is drawn, its Qwen3.5 clause with
+        # Qwen3.5-27B GGUF. The decode rule is the report text's, not the chart's.
         from benchmarks.metal.campaign import report
         import matplotlib.pyplot as plt
 
@@ -2051,59 +2053,92 @@ class TestReportTrack4(unittest.TestCase):
             "status": "ok",
         }
         seen: list[list[str]] = []
+        fits: list[bool] = []
 
         def capture(fig: object, out: Path, name: str) -> str:
-            seen.append([t.get_text() for t in fig.texts])  # type: ignore[attr-defined]
+            texts = fig.texts  # type: ignore[attr-defined]
+            seen.append([t.get_text() for t in texts])
+            renderer = fig.canvas.get_renderer()  # type: ignore[attr-defined]
+            box = fig.get_window_extent(renderer)  # type: ignore[attr-defined]
+            boxes = [t.get_window_extent(renderer) for t in texts]
+            fits.append(
+                all(
+                    b.x0 >= 0 and b.y0 >= 0 and b.x1 < box.width and b.y1 <= box.height
+                    for b in boxes
+                )
+            )
             plt.close(fig)  # pyrefly: ignore[bad-argument-type]
             return name
 
+        def footnote(texts: list[str]) -> list[str]:
+            return texts[
+                texts.index(next(t for t in texts if t.startswith("Decode:"))) :
+            ]
+
         ranged = {**row, "label": "tg128", "rounds": 5, "speedup_range": [1.5, 2.5]}
-        with patch.object(report, "save", side_effect=capture):
-            report.plot_transformers(
-                {"numbers": {"rows": [row]}, "decode_rule": "DECODE RULE."},
-                Path("."),
-                "CHIP",
-            )
-            report.plot_transformers(
-                {"numbers": {"rows": [row, ranged]}}, Path("."), "CHIP"
-            )
-            report.plot_transformers(
-                {"numbers": {"rows": [{**row, "rounds": None}]}}, Path("."), "CHIP"
-            )
-        # The chip with the rounds on one line, the decode rule on its own.
-        self.assertIn("CHIP.  Each bar: the median of 3 rounds.", seen[0])
-        self.assertIn("DECODE RULE.", seen[0])
-        self.assertIn(
-            "CHIP.  Each bar: the median of 3-5 rounds.  Thin lines span the rounds.",
-            seen[1],
-        )
-        self.assertIn("CHIP.", seen[2])
-        self.assertFalse(any("the median" in t for t in seen[2]))
-        # Prefill's first repetition with a summary that has the record of it
-        # (first_rep_capped), plain prefill with one from before it; the capped clause when
-        # a drawn checkpoint's first repetitions are listed; the GGUF line when a GGUF row
-        # is drawn, its Qwen3.5 clause with Qwen3.5-27B GGUF.
-        self.assertIn("Prefill: one 2,048-token prompt.", seen[0])
-        self.assertIn(report.T4_GGUF + ".", seen[0])
         qwen = {**row, "checkpoint": "qwen35-27b-gguf"}
         mlx = {**row, "panel": "mlx4", "checkpoint": "llama31-8b-mlx4"}
         listed = {"qwen35-27b-gguf": [{"listed": True}]}
+        # Qwen3.5-27B GGUF with a verify bar drawn but no prefill bar: its capped
+        # prefill unit adds no clause.
+        qwen_verify = {**qwen, "label": "verify4"}
         with patch.object(report, "save", side_effect=capture):
-            report.plot_transformers(
+            for t4 in (
+                {"numbers": {"rows": [row]}, "decode_rule": "DECODE RULE."},
+                {"numbers": {"rows": [row, ranged]}},
+                {"numbers": {"rows": [{**row, "rounds": None}]}},
                 {"numbers": {"rows": [qwen], "first_rep_capped": listed}},
-                Path("."),
-                "CHIP",
-            )
-            report.plot_transformers(
                 {"numbers": {"rows": [mlx], "first_rep_capped": listed}},
+                {"numbers": {"rows": [qwen_verify, row], "first_rep_capped": listed}},
+            ):
+                report.plot_transformers(t4, Path("."), "CHIP")
+            # The longest lines: a real chip name, range lines, the capped and Qwen3.5
+            # clauses.
+            report.plot_transformers(
+                {
+                    "numbers": {
+                        "rows": [
+                            qwen,
+                            {**qwen, **ranged, "checkpoint": qwen["checkpoint"]},
+                        ],
+                        "first_rep_capped": listed,
+                    }
+                },
                 Path("."),
-                "CHIP",
+                "Apple M5 Max",
             )
-        self.assertIn(report.T4_PREFILL + report.T4_CAPPED + ".", seen[3])
-        self.assertIn(report.T4_GGUF + report.T4_GDN + ".", seen[3])
-        # The listed checkpoint is not drawn: no capped clause, no GGUF line.
-        self.assertIn(report.T4_PREFILL + ".", seen[4])
-        self.assertFalse(any(t.startswith("GGUF verify") for t in seen[4]))
+        gguf = report.T4_GGUF + "."
+        self.assertEqual(
+            [footnote(texts) for texts in seen],
+            [
+                [report.T4_FOOTNOTE + ".", "CHIP; median of 3 rounds." + gguf],
+                [
+                    report.T4_FOOTNOTE + ".",
+                    "CHIP; median of 3-5 rounds; thin lines: range." + gguf,
+                ],
+                [report.T4_FOOTNOTE + ".", "CHIP." + gguf],
+                [
+                    report.T4_FOOTNOTE + report.T4_CAPPED + ".",
+                    "CHIP; median of 3 rounds." + report.T4_GGUF + report.T4_GDN + ".",
+                ],
+                # The listed checkpoint is not drawn: no capped clause, no GGUF clause.
+                [report.T4_FOOTNOTE + ".", "CHIP; median of 3 rounds."],
+                [
+                    report.T4_FOOTNOTE + ".",
+                    "CHIP; median of 3 rounds." + report.T4_GGUF + report.T4_GDN + ".",
+                ],
+                [
+                    report.T4_FOOTNOTE + report.T4_CAPPED + ".",
+                    "Apple M5 Max; median of 3-5 rounds; thin lines: range."
+                    + report.T4_GGUF
+                    + report.T4_GDN
+                    + ".",
+                ],
+            ],
+        )
+        self.assertFalse(any("DECODE RULE." in t for t in seen[0]))
+        # Every line fits the figure's width.
+        self.assertTrue(all(fits))
 
     def test_plot4_renders_from_track4_rows(self) -> None:
         from benchmarks import run_metal_campaign
@@ -2238,6 +2273,21 @@ class TestReportTrack4(unittest.TestCase):
         self.assertTrue((out / "plot4_transformers.png").exists())
         text = (out / "report.md").read_text()
         self.assertIn("at Helion commit aaaaaaaaa (Plot 4 at bbbbbbbbb).", text)
+        # The y-scale note is the text's under the plot (the chart's footnote is two
+        # lines); prefill's first repetition only with a summary that records it.
+        self.assertIn(
+            "The y-axis scale is shared within each row, not between rows.", text
+        )
+        self.assertNotIn("Prefill is each round's first timed repetition.", text)
+        # With a summary that records first repetitions, the prefill sentence.
+        summary = json.loads(t4.read_text())
+        summary["numbers"]["first_rep_capped"] = {}
+        t4.write_text(json.dumps(summary))
+        report.main([str(out), "--t4", str(t4), "--out", str(out)])
+        self.assertIn(
+            "Prefill is each round's first timed repetition.",
+            (out / "report.md").read_text(),
+        )
         # Track 4 from several run directories at different heads names each.
         two = {
             "helion_commit": "b" * 40,
@@ -2341,6 +2391,10 @@ class TestReportTrack4(unittest.TestCase):
         self.assertNotIn("Measurement pending", plot4)
         self.assertIn("No Transformers + Helion row passed its checks.", plot4)
         self.assertIn("Llama Q4_K_M pp2048 (helion): top1 50% < gate", plot4)
+        # No chart, so no bar or axis is described.
+        self.assertIn("Each speedup is over stock Transformers on the same file", plot4)
+        self.assertNotIn("Each bar", plot4)
+        self.assertNotIn("y-axis", plot4)
         # Without the summary's decode rule the report states none.
         self.assertNotIn("faster mode", plot4)
         # Checks without timing rows: the checks are shown, timing is pending.
