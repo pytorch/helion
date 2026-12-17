@@ -356,7 +356,8 @@ _LAYER_IMAGES = {
 def _layer_ring_tensors(world: int, image: str) -> list[str]:
     """The tensors an image streams through the ring by TMA: the GEMM operands,
     the expert banks and the MoE's activations (with their block scales on
-    NVFP4 experts; TP4's router splits its weight into two planes)."""
+    NVFP4 experts; TP4's router splits its weight into two planes, and TP4's
+    attention streams the KV cache's key tiles)."""
     if image == "entry":  # the prelude's QKV GEMM
         return ["act3", "wq4"]
     tensors = ["act", "act", "act3", "out4", "weights2", "weights_g", "wo", "wp"]
@@ -364,7 +365,7 @@ def _layer_ring_tensors(world: int, image: str) -> list[str]:
     if "expert_bf16" not in _LAYER_IMAGES[image]:
         tensors += ["scales", "xs3", "z_scale"]
     if world == 4:
-        tensors.append("wr_lo")
+        tensors += ["k_tiles", "v_tiles", "wr_lo"]
     if "final_norm" in _LAYER_IMAGES[image]:  # no next-layer QKV
         tensors.remove("act3")
         tensors.remove("wq4")

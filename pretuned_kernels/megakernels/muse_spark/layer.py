@@ -51,6 +51,7 @@ which lays the random checkpoint-order experts out as serving loads them::
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 import inspect
 import json
@@ -89,6 +90,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import helion
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
 
 Q_HEADS = 128
@@ -164,6 +166,10 @@ class LayerFamily:
     # The NVFP4 global image's MoE MMA token rows (its expert dots' N); every other
     # image keeps MOE_TOKENS (bf16 dots need 16).
     global_moe_rows: int = MOE_TOKENS
+    # The window rows' attention is the MERGE tasks' own partial (the shared block's window_partial) and the cache
+    # write a root after every cache reader, so the cache splits read whole key tiles as TMA boxes of the contiguous
+    # pages.
+    window_split: bool = False
 
     def moe_rows(self, *, global_attn: bool, expert_bf16: bool = False) -> int:
         """An image's MoE MMA token rows: its x / z slots' rows and its expert dots' N."""
@@ -215,6 +221,7 @@ TP4_FAMILY = LayerFamily(
     expert_prefetch=False,
     # 8-column block-scaled MMAs: faster in the global image, slower in the sliding-window one.
     global_moe_rows=8,
+    window_split=True,
 )
 
 
@@ -255,6 +262,8 @@ def load_config(
     expert_bf16: bool = False,
     final_norm: bool = False,
     entry: bool = False,
+    variant: str = "",
+    requests: int = 1,
 ) -> dict:
     name = family.config_name(
         global_attn=global_attn,
@@ -262,8 +271,51 @@ def load_config(
         final_norm=final_norm,
         entry=entry,
     )
+    if variant:  # (muse4b probe) a multi-request build's loads differ: its own positional indexing list
+        v_name = name.removesuffix(".json") + variant + ".json"
+        # A build size's own config first (<config><variant>_r<requests>.json: its z transport, 12-13 F21 A/Bs).
+        r_name = v_name.removesuffix(".json") + f"_r{requests}.json"
+        if os.path.exists(os.path.join(os.path.dirname(__file__), r_name)):
+            name = r_name
+        elif os.path.exists(os.path.join(os.path.dirname(__file__), v_name)):
+            name = v_name
+        elif os.environ.get("MUSE_MR_OS_FALLBACK") != "1":
+            raise FileNotFoundError(
+                f"no multi-request config {v_name} (muse4b harness/mkcfg.py)"
+            )
     with open(os.path.join(os.path.dirname(__file__), name)) as f:
         return json.load(f)
+
+
+def one_stream_for(requests: int) -> bool:
+    """(muse4b probe) Whether the build at ``requests`` runs the dense roots on one T-row stream (the boundary's
+    normed rows) instead of x_A / x_B: from MUSE_MR_ONE_STREAM requests (default 8)."""
+    return requests >= int(os.environ.get("MUSE_MR_ONE_STREAM", "8"))
+
+
+def _requests_config(config: dict, requests: int) -> dict:
+    """(muse4b probe) The config changes above one request: the dense roots' activation boxes (2T rows x K) share
+    the weight ring's stages, so the ring is shallower; from 8 requests the QKV combine's DSMEM merge refuses (its
+    continuations), so it runs as a plain root (MUSE_MR_CFG: a JSON dict of overrides on top)."""
+    config = {
+        **config,
+        "num_stages": {2: 4, 4: 3}.get(requests, 3 if one_stream_for(requests) else 2),
+    }
+    # No DSMEM entries (the QKV combine's merge through a CTA cluster): a cluster launch's static slab beside the
+    # ring's dynamic shared memory exceeds the SM's from 2 requests (219 KB), and from 8 the merge refuses.
+    config.pop("cross_loop_dsmem", None)
+    return _cfg_overrides(config)
+
+
+def _cfg_overrides(config: dict) -> dict:
+    """(muse4b probe) Overrides from a JSON file (MUSE_MR_CFG_FILE), then MUSE_MR_CFG (a JSON dict)."""
+    config = dict(config)
+    if "MUSE_MR_CFG_FILE" in os.environ:
+        with open(os.environ["MUSE_MR_CFG_FILE"]) as f:
+            config.update(json.load(f))
+    if "MUSE_MR_CFG" in os.environ:
+        config.update(json.loads(os.environ["MUSE_MR_CFG"]))
+    return config
 
 
 @dataclasses.dataclass(frozen=True)
@@ -536,7 +588,7 @@ def entry_weights(
 
 
 def _entry_placeholders(
-    device: torch.device, dims: LayerDims, tokens: int
+    device: torch.device, dims: LayerDims, tokens: int, requests: int = 1
 ) -> tuple[torch.Tensor, AttentionInputs]:
     """The entry image's unread QKV and attention inputs (one page of KV cache): its dead roots' operands."""
     page = torch.zeros(
@@ -546,8 +598,10 @@ def _entry_placeholders(
         k_cache=page,
         v_cache=page.clone(),
         cache_loc=torch.zeros(tokens, dtype=torch.int64, device=device),
-        block_tables=torch.zeros(1, 1, dtype=torch.int32, device=device),
-        seq_lens=torch.full((1,), tokens, dtype=torch.int32, device=device),
+        block_tables=torch.zeros(requests, 1, dtype=torch.int32, device=device),
+        seq_lens=torch.full(
+            (requests,), tokens // requests, dtype=torch.int32, device=device
+        ),
         positions=torch.arange(tokens, device=device),
         cos_sin_cache=torch.zeros(1, 2 * 32, dtype=torch.float32, device=device),
     )
@@ -567,9 +621,11 @@ def _workspaces(
     global_attn: bool,
     expert_bf16: bool,
     final_norm: bool,
+    requests: int = 1,
+    one_stream: bool = False,
 ) -> tuple[dict[str, torch.Tensor], helpers.State]:
     """Everything the kernel reads or writes besides the per-layer weights and per-call tensors, and the MoE
-    state."""
+    state. ``tokens`` is the rows: ``requests`` windows of ``tokens // requests`` rows each (request-major)."""
     group_name, world, T = group.group_name, dims.world, tokens
     q_bm, q_bk = family.q_tile
     split_p = helpers.SPLIT_P
@@ -585,9 +641,21 @@ def _workspaces(
     def zeros(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         return torch.zeros(*shape, dtype=dtype, device=device)
 
-    rows = (dims.kv_heads, family.attention_splits, T, dims.heads_per_kv)
+    # The attention's (request x KV head, split) tasks keep one wave: a request's splits are the family's / requests
+    # (above one request att_ws is [request x KV head, split, ...] and lse_ws [request, KV head, split, ...]), and a
+    # window_split family's window partial is the MERGE tasks' own (no split slot).
+    window = 0
+    rows = (dims.kv_heads, family.attention_splits + window, T, dims.heads_per_kv)
+    lse_rows = rows
+    if requests > 1:
+        splits = family.attention_splits // requests + window
+        rows = (requests * dims.kv_heads, splits, T // requests, dims.heads_per_kv)
+        lse_rows = (requests, dims.kv_heads, splits, T // requests, dims.heads_per_kv)
     x_rows = family.moe_rows(global_attn=global_attn, expert_bf16=expert_bf16)
+    if requests > 1:  # every row is an MMA token row (N = the rows)
+        x_rows = max(x_rows, T)
     assert x_rows >= T, f"a {T}-token window in {x_rows} MoE token rows"
+    pad_rows = helpers.PAD_ROWS if requests == 1 else T
     moe = helpers.State(device, group, tokens=T, expert_bf16=expert_bf16, rows=x_rows)
     s_u = helpers.parts_for(local // helpers.U_BM, EXPERT_HIDDEN // helpers.U_BK, sms)
     s_q = family.qkv_splits or helpers.parts_for(
@@ -607,38 +675,72 @@ def _workspaces(
             zeros(x_rows),
         )
     buffers = {
-        "out": zeros(helpers.PAD_ROWS, dims.q_width, dtype=torch.bfloat16),
-        "o_loc": zeros(helpers.PAD_ROWS, HIDDEN, dtype=torch.bfloat16),
+        "out": zeros(pad_rows, dims.q_width, dtype=torch.bfloat16),
+        "o_loc": zeros(pad_rows, HIDDEN, dtype=torch.bfloat16),
         "opart": symm(T, split_p, k_p, dtype=torch.bfloat16),
         "branch": zeros(T, split_p, k_p, dtype=torch.bfloat16),
         "moments": zeros(split_p, T, 4),
         "rstd": zeros(T, 2),
         "new_stream": zeros(T, split_p, k_p),
-        "act": zeros(2 * T, split_p, k_p, dtype=torch.bfloat16),
+        # x_A and x_B rows (and one_stream: the normed rows the router and P1 read)
+        "act": zeros((3 if one_stream else 2) * T, split_p, k_p, dtype=torch.bfloat16),
         "part_p": zeros(split_p, n_local // helpers.P_ROWS, helpers.P_ROWS, 2, T),
-        "part_r": zeros(helpers.router_parts(world), 2 * T, ROUTER_E),
         "pooled": symm(T, n_local, dtype=torch.bfloat16),
+        "part_r": zeros(helpers.router_parts(world), 2 * T, ROUTER_E),
         "logit_q": symm(T, ROUTER_E, dtype=torch.float32),
         "x_q": x_q,
         "x_sf": zeros(x_rows, EXPERT_HIDDEN // 16, dtype=torch.uint8),
         "x_ts": x_ts,
         "packed": zeros(T, TOPK, dtype=torch.int32),
         "topk_ids": zeros(T, TOPK, dtype=torch.int32),
+        # the compacted-z builds (above 32 rows; the others take placeholders): the rows' expert bitmaps, the expert
+        # plan in row order (per expert its route count and its routes by position) and the experts' input rows in
+        # z blocks of 32 (expert e's position p at block e x blocks + p // 32, row p % 32)
+        **_compact_workspaces(x_rows, expert_bf16, zeros),
         "z": moe.z,
         "z_scale": moe.z_scale,
         "gemm2_ws": moe.gemm2_ws,
         "sumsq_ws": moe.sumsq_ws,
         "y16": moe.y16,
-        "u_part": zeros(s_u, MOE_TOKENS, local),
+        "u_part": zeros(s_u, moe.y16.size(0), local),
         "scaled_rows": symm(T, n_blocks, TAIL_COLUMNS, dtype=torch.bfloat16),
         "tmoments": symm(n_blocks, T, 4, dtype=torch.float32),
         "trstd": zeros(T, 2),
         "qact": zeros(2 * T, world, n_blocks, TAIL_COLUMNS, dtype=torch.bfloat16),
         "q_part": q_part,
         "att_ws": zeros(*rows, HEAD_DIM),
-        "lse_ws": zeros(*rows),
+        "lse_ws": zeros(*lse_rows),
     }
     return buffers, moe
+
+
+def _compact_workspaces(
+    x_rows: int, expert_bf16: bool, zeros: Callable[..., torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """The compacted-z builds' expert plan and compacted expert inputs (placeholders below 64 rows). An expert has
+    at most ``x_rows`` routes: ``x_rows / 32`` blocks of 32 rows."""
+    if x_rows <= 32:
+        return {
+            "row_bits": zeros(1, 1, dtype=torch.int32),
+            "expert_route": zeros(1, dtype=torch.int32),
+            "expert_total": zeros(1, dtype=torch.int32),
+            "x3c": zeros(1, 1, 1, dtype=torch.uint8),
+            "xs3c": zeros(1, 1, 1, dtype=torch.uint8),
+            "xt3c": zeros(1, 1),
+        }
+    slots = ROUTER_E * (x_rows // 32)
+    return {
+        "row_bits": zeros(x_rows, ROUTER_E // 32, dtype=torch.int32),
+        "expert_route": zeros(ROUTER_E * x_rows, dtype=torch.int32),
+        "expert_total": zeros(ROUTER_E, dtype=torch.int32),
+        "x3c": zeros(slots, 32, EXPERT_HIDDEN, dtype=torch.bfloat16)
+        if expert_bf16
+        else zeros(slots, 32, EXPERT_HIDDEN // 2, dtype=torch.uint8),
+        "xs3c": zeros(slots, 32, EXPERT_HIDDEN // 16, dtype=torch.uint8),
+        "xt3c": torch.ones(slots, 32, device=zeros(1).device)
+        if expert_bf16
+        else zeros(slots, 32),
+    }
 
 
 class LayerVerifyMegakernel:
@@ -657,6 +759,7 @@ class LayerVerifyMegakernel:
         final_norm: bool = False,  # the model's last layer: ends at the final norm, no next QKV
         entry: bool = False,  # the model's prelude: embedding norm + layer 0's input norm and QKV
         family: LayerFamily | None = None,  # default: the served build for (world, T)
+        requests: int = 1,  # verify windows of tokens // requests rows each, request-major
     ) -> None:
         world = group.size()
         self._group_name, self._rank, self._world = (
@@ -664,14 +767,18 @@ class LayerVerifyMegakernel:
             group.rank(),
             world,
         )
+        if tokens % requests:
+            raise ValueError(f"{tokens} rows are not {requests} equal verify windows")
         self._tokens, self._scalars, self._global = tokens, scalars, global_attn
+        self._requests = requests
+        self._one_stream = one_stream_for(requests)
         self._expert_bf16, self._final_norm, self._entry = (
             expert_bf16,
             final_norm,
             entry,
         )
         self._dims = dims = LayerDims.of(world)
-        self._family = family = family or layer_family(world, tokens)
+        self._family = family = family or layer_family(world, tokens // requests)
         self._split_p = helpers.SPLIT_P
         self._n_blocks = dims.local // TAIL_COLUMNS
         sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -689,6 +796,8 @@ class LayerVerifyMegakernel:
             global_attn=global_attn,
             expert_bf16=expert_bf16,
             final_norm=final_norm,
+            requests=requests,
+            one_stream=self._one_stream,
         )
         self.topk_ids = self._buffers["topk_ids"]
         module = _module(family.kernel)
@@ -696,9 +805,21 @@ class LayerVerifyMegakernel:
         self._order = tuple(inspect.signature(module.KERNEL).parameters)
         # The entry image reads no QKV and no attention inputs: placeholders its build specializes on.
         self._entry_inputs = (
-            _entry_placeholders(device, dims, tokens) if entry else None
+            _entry_placeholders(device, dims, tokens, requests) if entry else None
         )
-        config = load_config(family, global_attn, expert_bf16, final_norm, entry)
+        config = load_config(
+            family,
+            global_attn,
+            expert_bf16,
+            final_norm,
+            entry,
+            variant="" if requests == 1 else "_os" if self._one_stream else "_mr",
+            requests=requests,
+        )
+        if requests > 1:
+            config = _requests_config(config, requests)
+        else:  # (probe overrides at one request too: MUSE_MR_CFG_FILE, then MUSE_MR_CFG)
+            config = _cfg_overrides(config)
         self._kernel = helion.kernel(
             module.KERNEL,
             config=helion.Config(**config),
@@ -757,6 +878,10 @@ class LayerVerifyMegakernel:
         outputs = self._outputs(qkv)
         T, sc, world = self._tokens, self._scalars, self._world
         k_cache, v_cache = attention.k_cache, attention.v_cache
+        if self._family.window_split:  # (the key-tile views: whole contiguous pages)
+            assert k_cache.is_contiguous() and v_cache.is_contiguous(), (
+                "the key tiles view contiguous cache pages"
+            )
         attn_args = {
             "positions": attention.positions,
             "cos_sin_cache": attention.cos_sin_cache,
@@ -781,7 +906,9 @@ class LayerVerifyMegakernel:
             # Global layers are NoPE and attend to the whole context (window_left < 0).
             "use_rope": not self._global,
             "window_left": -1 if self._global else SWA_WINDOW_LEFT,
-            "key_tile": KEY_TILE,
+            "key_tile": PAGE_SIZE
+            if self._global
+            else KEY_TILE,  # (global: one TMA box per page, two a step)
         }
         args = dict(
             self._buffers,
@@ -808,6 +935,8 @@ class LayerVerifyMegakernel:
             expert_bf16=self._expert_bf16,
             final_norm=self._final_norm,
             entry=self._entry,
+            requests=self._requests,
+            one_stream=self._one_stream,
         )
         if "qact" in outputs:
             args["qact"] = outputs["qact"]
@@ -859,9 +988,13 @@ IMAGES = {
     "final norm": (True, True, True),
 }
 # Context lengths of the checks: one inside the sliding window, one past it.
-CHECK_CONTEXTS = (640, 3000)
+CHECK_CONTEXTS = tuple(
+    int(c) for c in os.environ.get("MUSE_MR_CTX", "640,3000").split(",")
+)  # (muse4b probe: MUSE_MR_CTX)
 # Routes concentrate on a pool of experts, as real routing does.
-EXPERT_POOL = 40
+EXPERT_POOL = int(
+    os.environ.get("MUSE_MR_POOL", "40")
+)  # (muse4b: the pool the timing's routing draws from)
 F64 = torch.float64
 
 
@@ -901,8 +1034,10 @@ class _Report:
         ref: torch.Tensor,
         tol: float,
         floor: float | None = None,
+        allowed: float = 0.0,
     ) -> None:
         bound = f"tol {tol:.0e}" + ("" if floor is None else f" |ref| + {floor:.0e}")
+        bound += f", {allowed:.2%} may exceed" if allowed else ""
         if ref.numel() == 0:  # e.g. no rows where the kernel's routing should have some
             self.rows.append((name, float("nan"), 1.0, bound, 0.0))
             return
@@ -912,7 +1047,7 @@ class _Report:
         limit = tol * scale if floor is None else tol * ref.abs() + floor
         # A NaN on either side counts as off.
         off = float((~(err <= limit)).double().mean())
-        self.rows.append((name, float(err.max() / scale), off, bound, 0.0))
+        self.rows.append((name, float(err.max() / scale), off, bound, allowed))
 
     def exact(
         self, name: str, got: torch.Tensor, ref: torch.Tensor, allowed: float = 0.0
@@ -942,11 +1077,14 @@ def _rope_cache(device: torch.device) -> torch.Tensor:
 
 
 def _attention_inputs(
-    dims: LayerDims, seq_len: int, seed: int, cos_sin: torch.Tensor
+    dims: LayerDims, seq_len: int, seed: int, cos_sin: torch.Tensor, requests: int = 1
 ) -> tuple[AttentionInputs, torch.Tensor]:
     """A paged FP8 KV cache of ``seq_len - T`` tokens (RMS-normed keys, pages
     in random order) and this layer's QKV rows. The pool holds the longest
-    check context, so every context binds one kernel."""
+    check context, so every context binds one kernel. ``requests`` > 1: request r
+    holds ``seq_len - 37 r`` tokens on its own pages (rows request-major)."""
+    if requests > 1:
+        return _attention_inputs_requests(dims, seq_len, seed, cos_sin, requests)
     device = cos_sin.device
     g = torch.Generator(device=device).manual_seed(seed)
     pages = -(-seq_len // PAGE_SIZE)
@@ -983,22 +1121,101 @@ def _attention_inputs(
     return attention, qkv.bfloat16()
 
 
+def _attention_inputs_requests(
+    dims: LayerDims, seq_len: int, seed: int, cos_sin: torch.Tensor, requests: int
+) -> tuple[AttentionInputs, torch.Tensor]:
+    """``_attention_inputs`` for ``requests`` windows of T rows: one pool, each request's pages disjoint."""
+    device = cos_sin.device
+    g = torch.Generator(device=device).manual_seed(seed)
+    lens = [seq_len - 37 * r for r in range(requests)]
+    pages = [-(-n // PAGE_SIZE) for n in lens]
+    pool_pages = sum(pages) + 16
+    keys = torch.randn(
+        pool_pages * PAGE_SIZE, dims.kv_width, generator=g, device=device
+    )
+    rows = keys.view(-1, HEAD_DIM)
+    keys = rows * torch.rsqrt(rows.pow(2).mean(-1, keepdim=True) + 1e-5)
+    values = torch.randn(
+        pool_pages * PAGE_SIZE, dims.kv_width, generator=g, device=device
+    )
+    block_tables = torch.zeros(
+        requests, (1 << 17) // PAGE_SIZE, dtype=torch.int32, device=device
+    )
+    perm = torch.randperm(pool_pages - 1, generator=g, device=device) + 1
+    start = 0
+    positions, cache_loc = [], []
+    for r, (n, p) in enumerate(zip(lens, pages, strict=True)):
+        block_tables[r, :p] = perm[start : start + p].to(torch.int32)
+        start += p
+        pos = torch.arange(n - TOKENS, n, device=device)
+        positions.append(pos)
+        cache_loc.append(
+            block_tables[r, pos // PAGE_SIZE].long() * PAGE_SIZE + pos % PAGE_SIZE
+        )
+    fp8 = torch.float8_e4m3fn
+    attention = AttentionInputs(
+        k_cache=keys.bfloat16().to(fp8).view(pool_pages, -1),
+        v_cache=(values * 0.25).bfloat16().to(fp8).view(pool_pages, -1),
+        cache_loc=torch.cat(cache_loc),
+        block_tables=block_tables,
+        seq_lens=torch.tensor(lens, dtype=torch.int32, device=device),
+        positions=torch.cat(positions),
+        cos_sin_cache=cos_sin,
+    )
+    # MUSE_MR_PAD=k (timing only): the last k requests are a CUDA graph's padding as SGLang fills it (seq_len 1, KV
+    # slot 0, position 0)
+    pad = int(os.environ.get("MUSE_MR_PAD", "0"))
+    if pad:
+        attention.seq_lens[requests - pad :] = 1
+        attention.cache_loc[(requests - pad) * TOKENS :] = 0
+        attention.positions[(requests - pad) * TOKENS :] = 0
+    qkv = torch.randn(requests * TOKENS, dims.qkv_width, generator=g, device=device)
+    return attention, qkv.bfloat16()
+
+
 def _attention_reference(
-    qkv: torch.Tensor, attention: AttentionInputs, dims: LayerDims, global_attn: bool
+    qkv: torch.Tensor,
+    attention: AttentionInputs,
+    dims: LayerDims,
+    global_attn: bool,
+    splits: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """FP64 attention + output norm and gate [T, q heads x 64] (bf16 values),
+    """FP64 attention + output norm and gate [rows, q heads x 64] (bf16 values),
     with the kernel's rounding points: the QK norm and RoPE round to bf16, then
-    the clamped FP8 the cache holds; probabilities round to fp16. Also the new
-    tokens' K and V rows the cache should hold [T, KV width] (FP8 values)."""
+    the clamped FP8 the cache holds; probabilities round to fp16 (``splits`` > 0,
+    a window_split family's kernel: per cache split, each key tile's
+    probabilities x 256 round to e4m3 against the split's running max, the
+    window rows' partial rounds them to fp16, and the partials merge by their
+    lse). Also the new tokens' K and V rows the cache should hold [rows, KV
+    width] (FP8 values). The rows are T-row verify windows, one per request
+    (request-major)."""
+    parts = [
+        _attention_reference_window(qkv, attention, dims, global_attn, r, splits)
+        for r in range(attention.seq_lens.numel())
+    ]
+    return tuple(torch.cat(t) for t in zip(*parts, strict=True))  # type: ignore[return-value]
+
+
+def _attention_reference_window(
+    qkv: torch.Tensor,
+    attention: AttentionInputs,
+    dims: LayerDims,
+    global_attn: bool,
+    request: int,
+    splits: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``_attention_reference`` of one request's T-row window."""
     hd, kvw, qw, T = HEAD_DIM, dims.kv_width, dims.q_width, TOKENS
     hpk, eps = dims.heads_per_kv, SCALARS.attn_norm_eps
     window = -1 if global_attn else SWA_WINDOW_LEFT
-    pos, cs = attention.positions, attention.cos_sin_cache
-    seq = int(attention.seq_lens[0])
+    rows = slice(request * T, (request + 1) * T)
+    qkv = qkv[rows]
+    pos, cs = attention.positions[rows], attention.cos_sin_cache
+    seq = int(attention.seq_lens[request])
     cache_end = seq - T
     first = max(cache_end - window, 0) if window >= 0 else 0
     kpos = torch.arange(first, cache_end, device=qkv.device)
-    pages = attention.block_tables[0, kpos // PAGE_SIZE].long()
+    pages = attention.block_tables[request, kpos // PAGE_SIZE].long()
     k_cache = attention.k_cache.view(attention.k_cache.size(0), PAGE_SIZE, kvw)
     v_cache = attention.v_cache.view(attention.v_cache.size(0), PAGE_SIZE, kvw)
     x = qkv.float()
@@ -1028,13 +1245,30 @@ def _attention_reference(
         v_new = v_new.clamp(-448, 448).to(torch.float8_e4m3fn).to(F64)
         cached = slice(g * hd, (g + 1) * hd)
         k_rows[:, cached], v_rows[:, cached] = k_new, v_new
-        keys = torch.cat((k_cache[pages, kpos % PAGE_SIZE, cached].to(F64), k_new))
-        vals = torch.cat((v_cache[pages, kpos % PAGE_SIZE, cached].to(F64), v_new))
-        s = torch.einsum("thd,kd->thk", q, keys) * SCALARS.attn_scale * LOG2E
-        s = torch.where(valid[:, None, :], s, float("-inf"))
-        p = torch.exp2(s - s.amax(-1, keepdim=True))
-        o = torch.einsum("thk,kd->thd", p.to(torch.float16).to(F64), vals)
-        attn = _bf(o / p.sum(-1, keepdim=True))
+        if splits:
+            attn = _bf(
+                _split_attention(
+                    q,
+                    k_cache,
+                    v_cache,
+                    attention.block_tables[request],
+                    cached,
+                    k_new,
+                    v_new,
+                    cache_end,
+                    qpos,
+                    window,
+                    splits,
+                )
+            )
+        else:
+            keys = torch.cat((k_cache[pages, kpos % PAGE_SIZE, cached].to(F64), k_new))
+            vals = torch.cat((v_cache[pages, kpos % PAGE_SIZE, cached].to(F64), v_new))
+            s = torch.einsum("thd,kd->thk", q, keys) * SCALARS.attn_scale * LOG2E
+            s = torch.where(valid[:, None, :], s, float("-inf"))
+            p = torch.exp2(s - s.amax(-1, keepdim=True))
+            o = torch.einsum("thk,kd->thd", p.to(torch.float16).to(F64), vals)
+            attn = _bf(o / p.sum(-1, keepdim=True))
         var = (attn * attn).sum(-1, keepdim=True) / hd
         gate = x[:, qw + 2 * kvw + g * hpk * hd : qw + 2 * kvw + (g + 1) * hpk * hd]
         gate = gate.view(T, hpk, hd).to(F64)
@@ -1042,6 +1276,112 @@ def _attention_reference(
             attn * torch.rsqrt(var + eps) / (1.0 + torch.exp(-gate))
         )
     return out.view(T, -1), k_rows, v_rows
+
+
+def _split_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    table: torch.Tensor,
+    cached: slice,
+    k_new: torch.Tensor,
+    v_new: torch.Tensor,
+    cache_end: int,
+    qpos: torch.Tensor,
+    window: int,
+    splits: int,
+) -> torch.Tensor:
+    """One KV head's attention [T, hpk, 64] the way a window_split kernel rounds it: ``splits`` partials over the
+    cache (the kernel's split: the shared block's split_pages), each step's probabilities (a KEY_TILE-key tile in the
+    sliding-window images; a page pair, or a split's tail page, in the global images) x 256 rounded to e4m3 against
+    the split's running max (their sum unrounded), the window rows' own partial (the MERGE tasks' window_partial:
+    e4m3 probabilities, rounded through bf16), then the lse-weighted merge."""
+    scale = SCALARS.attn_scale * LOG2E
+    if window >= 0:
+        first_key = max(cache_end - window, 0)
+        first = first_key & -KEY_TILE
+        num_tiles = -(-(cache_end - first) // KEY_TILE)
+        base, extra = divmod(num_tiles, splits)
+        tile = KEY_TILE
+        ranges = []
+        for split in range(splits):
+            lo = split * base + min(split, extra)
+            ranges.append(
+                (
+                    first + lo * KEY_TILE,
+                    first + (lo + base + (split < extra)) * KEY_TILE,
+                )
+            )
+        steps = [
+            [(k, min(k + tile, k_hi)) for k in range(k_lo, k_hi, tile)]
+            for k_lo, k_hi in ranges
+        ]
+    else:
+        # Global images: the shared block's split_pages over every split (the pages one at a time; below a page per
+        # split, a page each), a split's mask-free page pairs two pages a step and the rest a page a step, each step's
+        # probabilities rounded against the split's running max at that step.
+        n_pages = -(-cache_end // PAGE_SIZE)
+        if n_pages >= splits:
+            active = splits
+            base, extra = divmod(n_pages, splits)
+        else:
+            active, base, extra = max(n_pages, 1), 1, 0
+        steps = []
+        for split in range(active):
+            lo = split * base + min(split, extra)
+            hi = min(lo + base + (split < extra), n_pages)
+            mid = lo + max(min(hi, cache_end // PAGE_SIZE) - lo, 0) // 2 * 2
+            steps.append(
+                [(b * PAGE_SIZE, (b + 2) * PAGE_SIZE) for b in range(lo, mid, 2)]
+                + [(b * PAGE_SIZE, (b + 1) * PAGE_SIZE) for b in range(mid, hi)]
+            )
+    outs, lses = [], []
+    for split_steps in steps:
+        if not split_steps:
+            continue
+        run, ps, runs, vs = None, [], [], []
+        for k_lo, k_hi in split_steps:
+            pos = torch.arange(k_lo, k_hi, device=q.device)
+            live = pos < cache_end
+            page = table[torch.where(live, pos, 0) // PAGE_SIZE].long()
+            keys = k_cache[page, pos % PAGE_SIZE, cached].to(F64)
+            vals = torch.where(
+                live[:, None], v_cache[page, pos % PAGE_SIZE, cached].to(F64), 0.0
+            )
+            ok = live[None, :] & (pos[None, :] <= qpos[:, None])
+            if window >= 0:
+                ok &= qpos[:, None] - pos[None, :] <= window
+            s = torch.einsum("thd,kd->thk", q, keys) * scale
+            s = torch.where(ok[:, None, :], s, float("-inf"))
+            m = s.amax(-1).clamp_min(-1e30)
+            run = m if run is None else torch.maximum(run, m)  # the step's running max
+            ps.append(torch.exp2(s - run[..., None]))
+            runs.append(run)
+            vs.append(vals)
+        acc, total = 0.0, 0.0
+        for p, r, vals in zip(ps, runs, vs, strict=True):
+            p8 = (p * 256.0).to(torch.float8_e4m3fn).to(F64) / 256.0
+            rescale = torch.exp2(r - run)
+            acc = acc + torch.einsum("thk,kd->thd", p8, vals) * rescale[..., None]
+            total = total + p.sum(-1) * rescale
+        outs.append(acc / total.clamp_min(1e-300)[..., None])
+        lses.append(torch.where(total > 0, run + torch.log2(total), float("-inf")))
+    s = torch.einsum("thd,kd->thk", q, k_new) * scale
+    s = torch.where((qpos[None, :] <= qpos[:, None])[:, None, :], s, float("-inf"))
+    m = s.amax(-1, keepdim=True)
+    p = torch.exp2(s - m)
+    total = p.sum(-1)
+    # the MERGE task's window partial (_flash_decode.window_partial): e4m3 P x 256, the partial rounded through bf16
+    p8 = (p * 256.0).to(torch.float8_e4m3fn).to(F64) / 256.0
+    outs.append(
+        (torch.einsum("thk,kd->thd", p8, v_new) / total[..., None])
+        .to(torch.bfloat16)
+        .to(F64)
+    )
+    lses.append(m[..., 0] + torch.log2(total))
+    lse = torch.stack(lses)
+    w = torch.exp2(lse - lse.amax(0))
+    return (torch.stack(outs) * w[..., None]).sum(0) / w.sum(0)[..., None]
 
 
 def _fi_shuffle(
@@ -1102,10 +1442,11 @@ def _make_case(
     final_norm: bool = False,
     entry: bool = False,
     init: bool = True,
+    requests: int = 1,
 ) -> _Case:
     """An image on random weights, its experts laid out by FlashInfer
     (``init=False``: uninitialized ones, not laid out, enough to bind and
-    generate code)."""
+    generate code); ``requests`` verify windows of T rows."""
     rank, world = group.rank(), group.size()
     family, dims = layer_family(world, TOKENS), LayerDims.of(world)
 
@@ -1260,11 +1601,12 @@ def _make_case(
         device=device,
         group=group,
         scalars=SCALARS,
-        tokens=TOKENS,
+        tokens=TOKENS * requests,
         global_attn=global_attn,
         expert_bf16=expert_bf16,
         final_norm=final_norm,
         entry=entry,
+        requests=requests,
     )
     return _Case(global_attn, expert_bf16, final_norm, host, weights, boundary, t)
 
@@ -1283,13 +1625,21 @@ def _check_launch(
     kernel's own inputs to that stage, so each stage is held to its own
     rounding."""
     rank, world = dist.get_rank(), dist.get_world_size()
-    dims, T, H, NE = LayerDims.of(world), TOKENS, HIDDEN, EXPERT_HIDDEN
+    # T: the launch's rows (one T-token window per request).
+    dims, T, H, NE = LayerDims.of(world), qkv.size(0), HIDDEN, EXPERT_HIDDEN
     hb, t = case.host._buffers, case.tensors
     state = case.host._moe_state
     rep = _Report()
     # Attention, the O-projection partial and its all-reduce.
-    att, k_rows, v_rows = _attention_reference(qkv, attention, dims, case.global_attn)
-    rep.add("attention out", hb["out"][:T], att, 2**-7)
+    family, requests = case.host._family, attention.seq_lens.numel()
+    splits = family.attention_splits // requests if family.window_split else 0
+    att, k_rows, v_rows = _attention_reference(
+        qkv, attention, dims, case.global_attn, splits
+    )
+    # (The output rounds to bf16 twice, the attention then its normed and gated value: an attention element at a
+    # bf16 rounding midpoint can round the other way in the kernel's FP32 sums, and its output lands two bf16 ulps
+    # off; B=8 global at 8K, one element of 131072 per rank, 12-12.)
+    rep.add("attention out", hb["out"][:T], att, 2**-7, allowed=1e-4)
     # The new tokens' cache rows. K (normed and rotated, then FP8) within one
     # FP8 rounding flip of each element: an E4M3 step is at most 2**-3 of its
     # value, 2**-9 below the normals. V, the clamped FP8 of the input rows,
@@ -1314,8 +1664,15 @@ def _check_launch(
     pre_var = (gated * gated).sum(-1) + 2 * post_r * (gated * gb).sum(-1)
     pre_var = (pre_var + post_r**2 * (gb * gb).sum(-1)) / H
     pre_r = torch.rsqrt(pre_var + SCALARS.boundary_pre_eps)
-    act = hb["act"].reshape(2, T, H)
-    rep.add("x_A / x_B", act, torch.stack((_bf(gated * pre_w), _bf(gb * pre_w))), 2**-7)
+    one_stream = case.host._one_stream
+    act = hb["act"].reshape(3 if one_stream else 2, T, H)
+    if not one_stream:  # (one stream: the kernel writes no x_A / x_B)
+        rep.add(
+            "x_A / x_B",
+            act[:2],
+            torch.stack((_bf(gated * pre_w), _bf(gb * pre_w))),
+            2**-7,
+        )
     rep.add(
         "boundary rstd (attention)", hb["rstd"], torch.stack((post_r, pre_r), 1), 1e-4
     )
@@ -1324,6 +1681,10 @@ def _check_launch(
     normed_b = (hb["branch"].reshape(T, H).float() * hb["rstd"][:, :1]).bfloat16()
     stream_b = gated + beta * _f(normed_b)
     rep.add("new stream (attention)", hb["new_stream"].reshape(T, H), stream_b, 1e-5)
+    if one_stream:
+        # The one stream: the new stream's pre-FFN norm (the kernel's rstd), bf16.
+        x_one = _bf(stream_b * hb["rstd"][:, 1:2].to(F64) * pre_w)
+        rep.add("x (one stream)", act[2], x_one, 2**-7)
     # Router logits (this rank's K shard), top-8 and the pooler, from the
     # kernel's x_A / x_B.
     a_f, b_f = _f(act[0]), _f(act[1])
@@ -1334,6 +1695,8 @@ def _check_launch(
     logit = rstd[:, 1:2] * (
         a_f[:, own_k] @ w_r.t() + rstd[:, 0:1] * (b_f[:, own_k] @ w_r.t())
     )
+    if one_stream:  # from the kernel's one-stream rows
+        logit = _f(act[2])[:, own_k] @ w_r.t()
     rep.add("router logit partial", hb["logit_q"], logit, 1e-4)
     logits = sum(_f(p) for p in _gather(hb["logit_q"]))
     score = 1.0 / (1.0 + torch.exp(-logits * SCALARS.router_multiplier))
@@ -1355,6 +1718,8 @@ def _check_launch(
     rep.add("top-8 weights", weights_got, _bf(route_w), 2**-7)
     wp = t["pre_expert"][rank * dims.n_local : (rank + 1) * dims.n_local].to(F64)
     pooled = _bf(rstd[:, 1:2] * (a_f @ wp.t() + rstd[:, 0:1] * (b_f @ wp.t())))
+    if one_stream:
+        pooled = _bf(_f(act[2]) @ wp.t())
     rep.add("pooled (rank rows)", hb["pooled"], pooled, 2**-7)
     # The expert input: the gathered pooled row's pre-expert norm (NVFP4: quantized).
     row = torch.cat([_f(p) for p in _gather(hb["pooled"])], 1)
@@ -1370,6 +1735,45 @@ def _check_launch(
     # routing (checked above) is off.
     distinct = torch.unique(top)
     routed = (ids[None, :, :] == distinct[:, None, None]).any(-1)
+    # z by slot, in token-row order. Above 32 rows z is compacted: z block j < S holds slot j's first 32 routes in
+    # the kernel's plan order (row order: expert_route), block S + k the rest of the k-th slot with more than 32.
+    x_rows = hb["x_q"].size(0)
+    z_rows = state.z.size(1)
+    if x_rows > z_rows:
+        n_slots = len(distinct)
+        z_slots = torch.zeros(
+            n_slots,
+            x_rows,
+            state.z.size(-1),
+            dtype=state.z.dtype,
+            device=state.z.device,
+        )
+        zs_slots = torch.zeros(
+            n_slots,
+            x_rows,
+            state.z_scale.size(-1),
+            dtype=state.z_scale.dtype,
+            device=state.z.device,
+        )
+        n_over = 0
+        plan = hb["expert_route"]  # (the kernel's plan: row order)
+        for j in range(n_slots):
+            rows_j = routed[j].nonzero()[:, 0]
+            assert len(rows_j) <= 2 * z_rows
+            e = int(distinct[j])
+            order = (plan[e * x_rows : e * x_rows + len(rows_j)] // TOPK).long()
+            assert torch.equal(order.sort().values, rows_j), (
+                f"expert {e}: plan rows {order.tolist()} vs {rows_j.tolist()}"
+            )
+            for b in range(-(-len(rows_j) // z_rows)):
+                r = order[b * z_rows : (b + 1) * z_rows]
+                tile = j if b == 0 else n_slots + n_over
+                z_slots[j, r] = state.z[tile, : len(r)]
+                zs_slots[j, r] = state.z_scale[tile, : len(r)]
+            n_over += len(rows_j) > z_rows
+    else:
+        z_slots = state.z.reshape(-1, x_rows, state.z.size(-1))
+        zs_slots = state.z_scale.reshape(-1, x_rows, state.z_scale.size(-1))
     route_weight = _f((packed & 0xFFFF).to(torch.int16).view(torch.bfloat16))
     nw = _f(t["norm_w"])
     local = dims.n_local  # the rank's MoE output columns
@@ -1386,9 +1790,9 @@ def _check_launch(
             down_w = torch.cat(_gather(t["down"][e]), 1).to(F64)  # [NE, I]
             gate, up = x @ gate_w.t(), x @ up_w.t()
             h = _bf(gate / (1.0 + torch.exp(-gate)) * up)
-            z_got.append(state.z[j, :T][routed[j]].to(F64))
+            z_got.append(z_slots[j, :T][routed[j]].to(F64))
             z_ref.append(h[routed[j]])
-            rows_out = _bf(_f(state.z[j, :T]) @ down_w[own_rows].t())
+            rows_out = _bf(_f(z_slots[j, :T]) @ down_w[own_rows].t())
             g2[ids == e] = rows_out[(ids == e).nonzero()[:, 0]]
         rep.add("z (gathered, bf16)", torch.cat(z_got), torch.cat(z_ref), 2**-7)
     else:
@@ -1410,7 +1814,7 @@ def _check_launch(
             gate, up = acc[:, :il] * ga[e], acc[:, il:] * ua[e]
             z[j] = gate / (1.0 + torch.exp(-gate)) * up
         z_codes, z_scales = (torch.cat(_gather(r), -1) for r in nvfp4_quantize(z)[:2])
-        z_q, z_sf = state.z[:slots, :T], state.z_scale[:slots, :T]
+        z_q, z_sf = z_slots[:slots, :T], zs_slots[:slots, :T]
         z_got = e2m1_values(z_q)[routed]
         rep.exact("z codes (gathered)", z_got, z_codes[routed], allowed=1e-3)
         rep.exact("z scales (gathered)", z_sf[routed], z_scales[routed], allowed=1e-3)
@@ -1437,7 +1841,9 @@ def _check_launch(
     y = _f(state.y16[:T])
     shard = slice(rank * dims.local, (rank + 1) * dims.local)
     scaled = _bf(_bf(y @ t["wu"][shard].to(F64).t()) * post_w[shard])
-    rep.add("tail scaled rows", hb["scaled_rows"].reshape(T, -1), scaled, 2**-7)
+    # Two bf16 roundings (the unpooled sum, then its product with the post norm weight): a flip of the first moves
+    # the second by up to two steps, which more rows (several requests) meet near the maximum.
+    rep.add("tail scaled rows", hb["scaled_rows"].reshape(T, -1), scaled, 2**-6)
     rows_bf = torch.cat([r.reshape(T, -1) for r in _gather(hb["scaled_rows"])], 1)
     rows_all = _f(rows_bf)
     alpha_f, beta_f, pre_f = _f(t["alpha_f"]), _f(t["beta_f"]), _f(t["pre_f"])
@@ -1464,6 +1870,12 @@ def _check_launch(
     else:
         qa, qb, wq = _bf(g_t * pre_f), _bf(gb_t * pre_f), t["wq"].to(F64)
         qkv_ref = _bf(pre_t[:, None] * (qa @ wq.t() + post_t[:, None] * (qb @ wq.t())))
+        if one_stream:
+            # The next layer's input norm of the new stream (the kernel's rstd), then QKV on the kernel's rows.
+            x_next = hb["qact"][:T].reshape(T, H)
+            ref_next = _bf(new_stream * hb["trstd"][:, 1:2].to(F64) * pre_f)
+            rep.add("next input (one stream)", x_next, ref_next, 2**-7)
+            qkv_ref = _bf(_f(x_next) @ wq.t())
         rep.add("next qkv", out, qkv_ref, 2**-7)
     rep.finish(title, verbose)
 
@@ -1509,15 +1921,58 @@ def _check_determinism(
 
 def _cold_l2_us(graph: torch.cuda.CUDAGraph, replays: int = 21) -> float:
     """Median over replays of the slowest rank's graph replay after a 512 MB L2
-    scrub."""
+    scrub. MUSE_MR_ALIGN=1 (muse4b harness knob): each replay starts behind a
+    captured one-element all-reduce and a ~40 us spin, so the ranks start within
+    the all-reduce's exit skew (as layers do back to back in a served step), not
+    the host launch skew a peer's wait would otherwise count."""
     scrub = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
-    return float(
-        torch.tensor([_cold_replay_us(graph, scrub) for _ in range(replays)]).median()
-    )
+    if os.environ.get("MUSE_MR_ALIGN", "0") != "1":
+        return float(
+            torch.tensor(
+                [_cold_replay_us(graph, scrub) for _ in range(replays)]
+            ).median()
+        )
+    token = torch.zeros(1, dtype=torch.float32, device="cuda")
+    gate = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gate):
+        dist.all_reduce(token)
+        torch.cuda._sleep(
+            int(os.environ.get("MUSE_MR_SPIN", "1000000"))
+        )  # (muse4b: the gate spin; 80K cycles was shorter than the host submit)
+    samples = []
+    for _ in range(replays):
+        scrub.zero_()
+        torch.cuda.synchronize()
+        dist.barrier()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        gate.replay()
+        start.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        elapsed = torch.tensor(
+            start.elapsed_time(end) * 1000.0, device="cuda", dtype=torch.float64
+        )
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        samples.append(float(elapsed.item()))
+    if (
+        os.environ.get("MUSE_MR_DIST", "0") == "1" and dist.get_rank() == 0
+    ):  # (muse4b: the replays' spread)
+        q = sorted(samples)
+        mid = q[
+            len(q) // 5 : len(q) - len(q) // 5
+        ]  # (the event timer steps ~2 us: the trimmed mean resolves less)
+        print(
+            f"cold-L2 dist (us): min {q[0]:.1f} p25 {q[len(q) // 4]:.1f} p50 {q[len(q) // 2]:.1f} "
+            f"p75 {q[len(q) * 3 // 4]:.1f} max {q[-1]:.1f} tmean {sum(mid) / len(mid):.2f} n {len(q)}",
+            flush=True,
+        )
+    return float(torch.tensor(samples).median())
 
 
 def _run(
-    group: dist.ProcessGroup, *, verbose: bool, check_only: bool
+    group: dist.ProcessGroup, *, verbose: bool, check_only: bool, requests: int = 1
 ) -> dict[str, Any]:
     rank, world = group.rank(), group.size()
     device = torch.device("cuda", torch.cuda.current_device())
@@ -1527,25 +1982,35 @@ def _run(
     # handle by address, so a later image's buffer at a freed one's address
     # would get its stale handle.
     hosts: list[LayerVerifyMegakernel] = []
+    # MUSE_MR_IMAGES: the images to run, by first word (sliding, global, bf16, final); default all
+    only = set(filter(None, os.environ.get("MUSE_MR_IMAGES", "").split(",")))
     for name, (global_attn, expert_bf16, final_norm) in IMAGES.items():
+        if only and name.split()[0] not in only:
+            continue
         case = _make_case(
             group,
             device,
             global_attn=global_attn,
             expert_bf16=expert_bf16,
             final_norm=final_norm,
+            requests=requests,
         )
         stream = torch.randn(
-            TOKENS, HIDDEN, generator=torch.Generator().manual_seed(2)
+            TOKENS * requests, HIDDEN, generator=torch.Generator().manual_seed(2)
         ).to(device)
         for seq_len in CHECK_CONTEXTS:
             attention, qkv = _attention_inputs(
-                LayerDims.of(world), seq_len, 1000 + 17 * rank, cos_sin
+                LayerDims.of(world), seq_len, 1000 + 17 * rank, cos_sin, requests
             )
             out, stream_next = case.host(
                 qkv=qkv, stream=stream, weights=case.weights, attention=attention
             )
             torch.cuda.synchronize()
+            if (
+                os.environ.get("MUSE_MR_PAD", "0") != "0"
+                or os.environ.get("MUSE_MR_NOCHECK", "0") == "1"
+            ):  # (padded requests / muse4b hand-edit bounds: timing only)
+                continue
             _check_launch(
                 case,
                 attention,
@@ -1553,15 +2018,59 @@ def _run(
                 stream,
                 out,
                 stream_next,
-                f"TP{world} {name} image, context {seq_len}",
+                f"TP{world} {name} image, {requests} x T={TOKENS}, context {seq_len}",
                 verbose,
             )
-        graph = _check_determinism(case, attention, qkv, stream)
+            if (
+                os.environ.get("MUSE_MR_TIMEALL", "0") == "1" and not check_only
+            ):  # (attnroot probe: every context)
+                g_ctx, _ = _capture(
+                    functools.partial(
+                        case.host,
+                        qkv=qkv,
+                        stream=stream,
+                        weights=case.weights,
+                        attention=attention,
+                    )
+                )
+                us = _cold_l2_us(g_ctx, int(os.environ.get("MUSE_MR_REPLAYS", "21")))
+                if rank == 0:
+                    print(
+                        f"TP{world} {name} image, {requests} x T={TOKENS}, context {seq_len}: {us:7.1f} us cold-L2 ctx",
+                        flush=True,
+                    )
+                del g_ctx
+        if (
+            os.environ.get("MUSE_MR_NOCHECK", "0") == "1"
+        ):  # (muse4b hand-edit bounds: no bitwise compares)
+            graph, _ = _capture(
+                functools.partial(
+                    case.host,
+                    qkv=qkv,
+                    stream=stream,
+                    weights=case.weights,
+                    attention=attention,
+                )
+            )
+        else:
+            graph = _check_determinism(case, attention, qkv, stream)
         if not check_only:
-            results[name] = _cold_l2_us(graph)
+            results[name] = _cold_l2_us(
+                graph, int(os.environ.get("MUSE_MR_REPLAYS", "21"))
+            )
+            if (
+                os.environ.get("MUSE_MR_DIST", "0") == "1" and rank == 0
+            ):  # (muse4b: the timed launches' routing)
+                ids = case.host._buffers["topk_ids"].long().flatten()
+                cnt = torch.bincount(ids, minlength=ROUTER_E)
+                print(
+                    f"cold-L2 routing: {int((cnt > 0).sum())} distinct experts, max {int(cnt.max())} routes, "
+                    f"{int(((cnt + 31) // 32).sum())} z blocks",
+                    flush=True,
+                )
             if verbose and rank == 0:
                 print(
-                    f"TP{world} {name} image: {results[name]:7.1f} us cold-L2 graph replay"
+                    f"TP{world} {name} image, {requests} x T={TOKENS}: {results[name]:7.1f} us cold-L2 graph replay"
                 )
         hosts.append(case.host)
         del case, graph
@@ -1571,17 +2080,24 @@ def _run(
 
 
 @torch.inference_mode()
-def main(verbose: bool = True, check_only: bool = False) -> dict[str, Any]:
-    """Check every image at this world (4 or 8 ranks), then time it."""
+def main(
+    verbose: bool = True, check_only: bool = False, requests: int = 1
+) -> dict[str, Any]:
+    """Check every image at this world (4 or 8 ranks) on ``requests`` verify windows, then time it."""
     # Not initialize(): TP8 spans two nodes, and the layer's symmetric buffers
     # keep torch's default backend (initialize() selects NVSHMEM).
     _, _, group = initialize_group("the Muse Spark layer megakernel")
     try:
         layer_family(group.size(), TOKENS)  # a world serving runs
-        return _run(group, verbose=verbose, check_only=check_only)
+        return _run(group, verbose=verbose, check_only=check_only, requests=requests)
     finally:
         dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    main(check_only="--check" in sys.argv)
+    main(
+        check_only="--check" in sys.argv,
+        requests=next(
+            (int(a.split("=")[1]) for a in sys.argv if a.startswith("--requests=")), 1
+        ),
+    )
