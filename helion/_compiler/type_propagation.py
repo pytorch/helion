@@ -2011,10 +2011,34 @@ class TypePropagation(ast.NodeVisitor):
         self.pop_scope()
         return functools.reduce(lambda x, y: x.merge(y), exit_scopes)
 
+    def _loop_without_steps(self, node: ast.For) -> TypeInfo:
+        """A loop over a sequence known to have no element
+        (``hl.static_range(0)``, ``()``) takes no step: its body is never
+        reached, and has no element to type its target with.  The body stays
+        untyped, as the branch that a constant condition skips does; the
+        unrolling of such a loop, in device code, has no element to reach it
+        with either.
+
+        The loop's scope, which holds what the sequence's expression bound,
+        closes into the enclosing one, and the ``else`` block runs there as
+        the statements after the loop do.  (A loop that takes steps leaves
+        its scope open: KNOWN_GAPS.md, host-control-flow-binds-as-if-it-ran.
+        Nothing of this loop's body needs joining with what came before.)"""
+        assert isinstance(node, ExtendedAST)
+        node._loop_type = (
+            LoopType.HOST if self.device_loop_depth == 0 else LoopType.DEVICE
+        )
+        self.pop_scope_overwrite()
+        for stmt in node.orelse:
+            self.visit(stmt)
+        return NoType(origin=self.origin())
+
     def visit_For(self, node: ast.For) -> TypeInfo:
         parent_scope = self.scope
         self.push_scope()
         iter_type = self.visit(node.iter)
+        if iter_type.iterates_nothing():
+            return self._loop_without_steps(node)
         self._assign(node.target, iter_type.propagate_iter(self.origin()))
         device_loop = (
             isinstance(call_node := node.iter, ast.Call)
@@ -2254,11 +2278,29 @@ class TypePropagation(ast.NodeVisitor):
         raise exc.StatementNotSupported(type(node).__name__)
 
     def _evaluate_comprehension(
-        self, generator: ast.comprehension, expression: ast.AST
+        self,
+        generator: ast.comprehension,
+        expression: ast.AST,
+        *,
+        generator_expression: bool = False,
     ) -> TypeInfo:
         """Helper method to evaluate comprehension type propagation."""
         # Visit the iterable to get its type
         iter_type = self.visit(generator.iter)
+        if iter_type.iterates_nothing():
+            if generator_expression:
+                # A generator is typed as the sequence of its elements, which
+                # is false without any, where a generator object is true.
+                raise exc.TypeInferenceError(
+                    f"Iteration over {iter_type!s} in a generator expression "
+                    "is not supported: it has no elements, and a generator "
+                    "without elements would be typed as an empty sequence, "
+                    "which is false where a generator is true (a list "
+                    "comprehension over it is an empty list)"
+                )
+            # No element: the filters and the element are never reached and
+            # stay untyped; the result has no element either.
+            return SequenceType(self.origin(), [], contents_exact=True)
 
         # Get element type and evaluate expression in scope
         self.push_scope()
@@ -2318,7 +2360,11 @@ class TypePropagation(ast.NodeVisitor):
             raise exc.StatementNotSupported(
                 f"{name.capitalize()}s with multiple generators are not supported"
             )
-        return self._evaluate_comprehension(node.generators[0], node.elt)
+        return self._evaluate_comprehension(
+            node.generators[0],
+            node.elt,
+            generator_expression=isinstance(node, ast.GeneratorExp),
+        )
 
     def visit_ListComp(self, node: ast.ListComp) -> TypeInfo:
         return self._visit_comprehension(node, "list comprehension")

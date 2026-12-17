@@ -161,8 +161,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from collections.abc import Sized
     from types import BuiltinMethodType
     from types import NotImplementedType
+    from typing_extensions import Self
 
     from torch._guards import Source
 
@@ -2976,6 +2978,86 @@ class _MappingOrigin:
 _StaticOrigin: TypeAlias = Origin | _SequenceOrigin | _MappingOrigin | None
 
 
+class _GeneratorIdentity:
+    """Which generator a ``_GeneratorTuple`` is.  pytree keeps it
+    as the context of the node, so that the copies of a generator that a
+    branch or a loop on the device lifts are the same generator.  Any two
+    compare equal: pytree compares the contexts of two trees to match their
+    structure, and generators at the same places match."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _GeneratorIdentity)
+
+    def __hash__(self) -> int:
+        return hash(_GeneratorIdentity)
+
+
+# A tuple subclass keeps an attribute of its own only in a ``__dict__``:
+# nonempty ``__slots__`` are not supported for it.
+class _GeneratorTuple(tuple):  # noqa: SLOT001
+    """The value of a generator expression in device code: the tuple of its
+    elements, which the walk computes where the expression stands
+    (KNOWN_GAPS.md, generator-expression-evaluated-where-it-is-written).
+
+    A generator object is true with elements or without, and so is this
+    tuple, wherever its truth is taken: a test, ``not``, ``bool()``,
+    ``and`` / ``or``, ``any()``, or a helper that the kernel calls.  It is
+    itself and no other value for ``is`` (``WalkDeviceAST.visit_Compare``),
+    also where pytree copies it.  It is a tuple for every other use, ``==``
+    included, as type propagation types it, by its elements
+    (KNOWN_GAPS.md, comprehension-value-held-as-a-tuple), and
+    ``tuple(g)`` is a plain tuple of its elements, with their truth."""
+
+    _identity: _GeneratorIdentity
+
+    def __new__(
+        cls, values: Iterable[object], identity: _GeneratorIdentity | None = None
+    ) -> Self:
+        result = super().__new__(cls, values)
+        result._identity = _GeneratorIdentity() if identity is None else identity
+        return result
+
+    def __bool__(self) -> bool:
+        return True
+
+    def same_generator(self, other: object) -> bool:
+        return isinstance(other, _GeneratorTuple) and other._identity is self._identity
+
+
+def _flatten_generator_tuple(
+    value: _GeneratorTuple,
+) -> tuple[list[object], _GeneratorIdentity]:
+    return list(value), value._identity
+
+
+def _flatten_generator_tuple_with_keys(
+    value: _GeneratorTuple,
+) -> tuple[list[tuple[pytree.KeyEntry, object]], _GeneratorIdentity]:
+    entries = [(pytree.SequenceKey(index), item) for index, item in enumerate(value)]
+    # pyrefly: ignore [bad-return]
+    return entries, value._identity
+
+
+def _unflatten_generator_tuple(
+    values: Iterable[object], identity: _GeneratorIdentity
+) -> object:
+    return _GeneratorTuple(values, identity)
+
+
+# Flattened as a tuple is (the lifted inputs of a branch or a loop, the
+# arguments of a traced call, a helper's walk with key paths), and rebuilt as
+# the same generator's value.
+pytree.register_pytree_node(
+    _GeneratorTuple,
+    _flatten_generator_tuple,
+    _unflatten_generator_tuple,
+    serialized_type_name="helion._compiler.device_ir._GeneratorTuple",
+    flatten_with_keys_fn=_flatten_generator_tuple_with_keys,
+)
+
+
 def _item_origin(origin: _StaticOrigin, index: int | str) -> _StaticOrigin:
     if isinstance(origin, _SequenceOrigin):
         assert isinstance(index, int)
@@ -2987,6 +3069,25 @@ def _item_origin(origin: _StaticOrigin, index: int | str) -> _StaticOrigin:
             raise _item_added_in_place("dict")
         return origin.items[index]
     return GetItemOrigin(origin, index) if origin is not None else None
+
+
+def _not_typed(what: str) -> exc.TypeInferenceError:
+    """The error for device code that type propagation never reached, where
+    the code needs what it would have given: a host name's value, the target
+    of a store, a tensor subscript that it completes.  A type can stand for
+    several values: an item that the index of a static loop selects is typed
+    as the first item.  Type propagation follows the type where the code
+    depends on it (the branch of an ``if`` whose test the type decides, the
+    key and the value of a dict comprehension, typed once per element of the
+    type), and the unrolled loop follows each value, so it can reach code
+    that has no types.  Code there that computes with the loop's own values
+    (``acc + 1``) needs none."""
+    return exc.TypeInferenceError(
+        f"{what} is not supported here: type propagation did not reach this "
+        "code, which the unrolled device code reaches with other values (an "
+        "item that the index of a static loop selects is typed as the first "
+        "item)"
+    )
 
 
 def _item_added_in_place(kind: str) -> exc.StatementNotSupported:
@@ -3120,6 +3221,8 @@ class WalkDeviceAST(NodeVisitor):
             # loop: the iterations of a grid loop run side by side.
             assert isinstance(target.value, ExtendedAST)
             container_type = target.value._type_info
+            if container_type is None:
+                raise _not_typed(f"Storing to {ast.unparse(target)!r}")
             if (
                 isinstance(container_type, TensorType)
                 and not container_type.origin.is_host()
@@ -3321,6 +3424,12 @@ class WalkDeviceAST(NodeVisitor):
         for op, rhs_node in zip(node.ops, node.comparators, strict=True):
             rhs = visit_operand(rhs_node)
             if isinstance(op, (ast.Is, ast.IsNot)) and (
+                type(lhs) is _GeneratorTuple or type(rhs) is _GeneratorTuple
+            ):
+                # A generator is itself and no other value.
+                same = type(lhs) is _GeneratorTuple and lhs.same_generator(rhs)
+                result = same if isinstance(op, ast.Is) else not same
+            elif isinstance(op, (ast.Is, ast.IsNot)) and (
                 type(lhs) in (tuple, list, dict) or type(rhs) in (tuple, list, dict)
             ):
                 left_origin = self._value_origin(lhs_node)
@@ -3600,13 +3709,33 @@ class WalkDeviceAST(NodeVisitor):
         target: ast.AST,
         element_processor: Callable[[], object | None],
         preserve_scope: bool = False,
+        typed_without_steps: bool = False,
     ) -> list[object]:
-        """Common logic for unrolling sequences in both loops and comprehensions."""
+        """Common logic for unrolling sequences in both loops and comprehensions.
+
+        ``typed_without_steps``: whether type propagation leaves the body
+        untyped when the sequence's type has no element (a ``for`` loop, a
+        list comprehension; it refuses a generator expression over such a
+        sequence)."""
         # Get the sequence of values to iterate over
         sequence_value = self.visit(sequence_iter)
         assert isinstance(sequence_value, (tuple, list)), (
             f"Expected tuple or list, got {type(sequence_value)}"
         )
+        if typed_without_steps and sequence_value:
+            assert isinstance(sequence_iter, ExtendedAST)
+            typed = sequence_iter._type_info
+            if typed is not None and typed.iterates_nothing():
+                # Type propagation took this loop as one without steps and
+                # left its body untyped.  A type can stand for several
+                # values: an item that a static loop's index selects is
+                # typed as the first item, which may be empty where the
+                # others are not.
+                raise exc.TypeInferenceError(
+                    f"Iteration over {typed!s} is not supported: it has no "
+                    "elements where the kernel is typed, and "
+                    f"{len(sequence_value)} where the loop is unrolled"
+                )
 
         results = []
         for index, element_value in enumerate(sequence_value):
@@ -3614,18 +3743,15 @@ class WalkDeviceAST(NodeVisitor):
             if preserve_scope:
                 # For loops: don't create new scope, allow state to persist
                 self._assign(target, element_value, element_origin)
-                result = element_processor()
-                if result is not None:
-                    results.append(result)
+                element_processor()
             else:
-                # For comprehensions: create isolated scope for each iteration
+                # For comprehensions: create isolated scope for each iteration.
+                # Every element is collected, ``None`` too.
                 old_scope = self.scope.copy()
                 old_origins = self.scope_origins.copy()
                 try:
                     self._assign(target, element_value, element_origin)
-                    result = element_processor()
-                    if result is not None:
-                        results.append(result)
+                    results.append(element_processor())
                 finally:
                     self.scope = old_scope
                     self.scope_origins = old_origins
@@ -3643,7 +3769,11 @@ class WalkDeviceAST(NodeVisitor):
             return None  # No result to collect for loops
 
         self._handle_sequence_unrolling(
-            node.iter, node.target, execute_body, preserve_scope=True
+            node.iter,
+            node.target,
+            execute_body,
+            preserve_scope=True,
+            typed_without_steps=True,
         )
 
     def visit_For(self, node: ast.For) -> None:
@@ -4162,7 +4292,8 @@ class WalkDeviceAST(NodeVisitor):
             return self.scope[node.id]
         assert isinstance(node, ExtendedAST)
         type_info = node._type_info
-        assert type_info is not None
+        if type_info is None:
+            raise _not_typed(f"Reading {node.id!r}")
         if type_info.origin.is_device():
             raise exc.CrossRootDeviceValue(node.id)
         try:
@@ -4263,9 +4394,15 @@ class WalkDeviceAST(NodeVisitor):
             return result
 
         results = self._handle_sequence_unrolling(
-            generator.iter, generator.target, evaluate_expression, preserve_scope=False
+            generator.iter,
+            generator.target,
+            evaluate_expression,
+            preserve_scope=False,
+            typed_without_steps=True,
         )
         self.expression_origins[node] = _SequenceOrigin(origins)
+        if isinstance(node, ast.GeneratorExp):
+            return _GeneratorTuple(results)
         # Return as tuple to match the expected type for tuple unrolling
         return tuple(results)
 
@@ -4413,7 +4550,8 @@ class WalkDeviceAST(NodeVisitor):
             raise exc.InvalidAssignment
         assert isinstance(target, ExtendedAST)
         assert isinstance(target.value, ExtendedAST)
-        assert target.value._type_info is not None
+        if target.value._type_info is None:
+            raise _not_typed(f"Storing to {ast.unparse(target)!r}")
         # Handle list element assignment (e.g., cached[i] = tensor in static_range)
         if isinstance(target.value._type_info, SequenceType):
             index_value = self.visit(target.slice)
@@ -4421,7 +4559,17 @@ class WalkDeviceAST(NodeVisitor):
                 raise exc.InvalidSequenceSubscription(target.slice)
             val = self.visit(node.value)
             base_list = self.visit(target.value)
-            assert isinstance(base_list, list)
+            if not isinstance(base_list, list):
+                # The value of a list comprehension or of a generator
+                # expression, which type propagation types as a list and the
+                # device code holds as a tuple (KNOWN_GAPS.md,
+                # comprehension-value-held-as-a-tuple).
+                raise exc.TypeInferenceError(
+                    f"Assigning to an item of {ast.unparse(target.value)!r} is not "
+                    "supported in device code: it holds the value of a list "
+                    "comprehension or a generator expression, which device code "
+                    "holds as a tuple"
+                )
             try:
                 base_list[index_value] = val
             except IndexError as e:
@@ -4463,6 +4611,8 @@ class WalkDeviceAST(NodeVisitor):
         """Helper method to assign a value to a subscript target."""
         assert isinstance(target, ExtendedAST)
         lhs_type = target._type_info
+        if lhs_type is None:
+            raise _not_typed(f"Storing to {ast.unparse(target)!r}")
 
         # Validate that we're assigning to a tensor subscript
         from .type_info import TensorType
@@ -4567,8 +4717,58 @@ class WalkDeviceAST(NodeVisitor):
         if type_info is not None and type_info.origin.is_host():
             # pyrefly: ignore [bad-argument-type]
             return hl.load(self.visit(value), self._subscript_slice_proxy(node.slice))
+        assert isinstance(node, ExtendedAST)
+        if node._type_info is None:
+            return self._untyped_subscript(node)
         # pyrefly: ignore [bad-argument-type]
         return hl.subscript(self.visit(value), self._subscript_slice_proxy(node.slice))
+
+    def _untyped_subscript(self, node: ast.Subscript) -> object:
+        """A subscript in code that type propagation did not reach
+        (``_not_typed``).  Type propagation picks a subscript's lowering by
+        the type of its value, and completes a tensor subscript in place;
+        here the value decides.  An item of a tuple, a list, a dict or a
+        ``torch.Size`` that the device code holds is taken as the typed
+        paths take it, and a subscript of a tensor that the device code
+        computed, which names each of its dims, is the one that type
+        propagation leaves as it is.  The rest is refused: a key that the
+        container does not hold; a host tensor, which typed code loads; a
+        tensor subscript with an ``...`` or fewer indices than the tensor's
+        dims, which type propagation completes; and every other value (a
+        generator, which Python does not subscript; a stack tensor, which
+        typed code loads; a tile)."""
+        value = node.value
+        base = self.visit(value)
+        if type(base) in (tuple, list, dict, torch.Size):
+            key = self.visit(node.slice)
+            size = len(cast("Sized", base))
+            if (
+                type(base) is dict
+                and isinstance(key, (str, int))
+                and key in cast("dict[object, object]", base)
+            ) or (
+                type(base) is not dict and isinstance(key, int) and -size <= key < size
+            ):
+                self.expression_origins[node] = self._index_origin(value, key)
+                # pyrefly: ignore [bad-index]
+                return base[key]
+            raise _not_typed(f"Subscripting {ast.unparse(value)!r}")
+        if not isinstance(base, torch.Tensor) or isinstance(base, Tile):
+            raise _not_typed(f"Subscripting {ast.unparse(value)!r}")
+        index = self._subscript_slice_proxy(node.slice)
+        # A name of a host tensor that device code binds holds a copy of it
+        # (``_new_var``), which ``ssa_source`` follows.
+        host_function = HostFunction.current()
+        source = host_function.compiler_state.ssa_source(base)
+        origin = host_function.tensor_to_origin.get(base if source is None else source)
+        if (
+            (origin is not None and origin.is_host())
+            or any(entry is Ellipsis for entry in index)
+            or sum(entry is not None for entry in index) < base.ndim
+        ):
+            raise _not_typed(f"Subscripting {ast.unparse(value)!r}")
+        # pyrefly: ignore [bad-argument-type]
+        return hl.subscript(base, index)
 
     def _visit_call_args(
         self, node: ast.Call, *, truth: bool = False
@@ -4813,8 +5013,11 @@ class WalkDeviceAST(NodeVisitor):
             and len(args) == 1
             and not kwargs
             and type(result) is tuple
-            and result is args[0]
+            and (result is args[0] or type(args[0]) is _GeneratorTuple)
         ):
+            # ``tuple(t)`` is ``t``, and ``tuple(g)`` holds the elements of
+            # ``g``, in its order (a generator's value is never changed in
+            # place, so the two can share the record).
             self.expression_origins[node] = arg_origins[0]
         if opaque_call:
             if not any(func is fn for fn in (tuple, list, dict)):

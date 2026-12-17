@@ -1094,6 +1094,19 @@ class TypeInfo:
             f"Subscript not supported with self={self!s} key={key!s}"
         )
 
+    def iterates_nothing(self) -> bool:
+        """Whether a loop over a value of this type is known to take no
+        step: its elements are all known, there are none, and the value
+        cannot gain any (``hl.static_range(0)``, ``()``, ``range(0)``,
+        ``x.shape[1:]`` of a 1-D ``x``).  Such a loop never reaches its
+        body, and a comprehension over it never reaches its element.
+
+        An empty list or dict is not such a value: a call that fills one in
+        place runs on stand-ins when the kernel is typed, and the type keeps
+        it empty (KNOWN_GAPS.md, container-changed-in-place).  The answer
+        comes from the type without iterating the value."""
+        return False
+
     def propagate_iter(self, origin: Origin) -> TypeInfo:
         try:
             values = self.unpack()
@@ -1103,13 +1116,21 @@ class TypeInfo:
             if not values:
                 # The body of a loop is typed with the type of an element.
                 # A sequence whose contents only the run knows may have
-                # some, of a type that is not known here.
-                known = not isinstance(self, CollectionType) or self.contents_exact
-                reason = (
-                    "it has no elements"
-                    if known
-                    else "the type of its elements is not known"
-                )
+                # some, of a type that is not known here, and so may a list
+                # or a dict that a call fills in place; a loop over a value
+                # known to have none takes no step and is not typed with
+                # this (``iterates_nothing``).
+                if isinstance(self, CollectionType) and not self.contents_exact:
+                    reason = "the type of its elements is not known"
+                elif type(self) in (SequenceType, DictType):
+                    reason = (
+                        "it has no elements, but a call may add some in "
+                        "place, which the compiler does not see (a loop over "
+                        "an empty tuple, range or hl.static_range takes no "
+                        "step)"
+                    )
+                else:
+                    reason = "it has no elements"
                 raise exc.TypeInferenceError(
                     f"Iteration over {self!s} is not supported: {reason}"
                 )
@@ -1947,6 +1968,9 @@ class LiteralType(TypeInfo):
         except TypeError:
             return super().unpack()
         return [TypeInfo.from_example(x, self.origin) for x in values]
+
+    def iterates_nothing(self) -> bool:
+        return type(self.value) in (range, str) and not self.value
 
     def as_literal(self) -> object:
         return self.value
@@ -3393,6 +3417,11 @@ class SequenceType(CollectionType):
 
     def unpack(self) -> list[TypeInfo]:
         return [*self.element_types]
+
+    def iterates_nothing(self) -> bool:
+        return (
+            not self.element_types and self.contents_exact and self.python_type is tuple
+        )
 
     def populate_symbol_origins(self, origin: Origin) -> None:
         for i, subtype in enumerate(self.element_types):
