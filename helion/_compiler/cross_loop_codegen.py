@@ -3975,6 +3975,15 @@ def emit_cross_loop_schedule(
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
 
+    # A Gluon ring kernel's body posts each keyed peer release of a root it
+    # inlines to a publisher partition, which issues it (the ring's
+    # ``release_post``); an outlined task's stay inline (it holds none of the
+    # ring's buffers), and so do all of a kernel whose ring has no free warp
+    # for the publisher (``ReleasesInline``).
+    publisher = (
+        None if CompileEnvironment.current().releases_inline else device_function.ring
+    )
+
     def peer_counter_publications(
         root: int,
         coordinates: dict[int, str],
@@ -3997,11 +4006,20 @@ def emit_cross_loop_schedule(
                 trusted_single_valued=True,
                 trusted_total_point_map=publication.is_total_function(),
             )
-            # Scalar ptrs table only: outlined noinline tasks take no vectors.
-            add = statement_from_string(
-                f"helion_dist_utils._add_on_every_rank({peer_key_ptrs}, "
-                f"{peer_key_word(plan, key)}, {world_size}, {lanes}, '{sem}')"
-            )
+            if (
+                publisher is not None
+                and sem == "release"
+                and root in kernel_scope_roots
+            ):
+                add = publisher.release_post(
+                    peer_key_word(plan, key), peer_key_ptrs, world_size, lanes
+                )
+            else:
+                # Scalar ptrs table only: outlined noinline tasks take no vectors.
+                add = statement_from_string(
+                    f"helion_dist_utils._add_on_every_rank({peer_key_ptrs}, "
+                    f"{peer_key_word(plan, key)}, {world_size}, {lanes}, '{sem}')"
+                )
             result.append(
                 add
                 if membership == "True"
@@ -4496,8 +4514,13 @@ def emit_cross_loop_schedule(
     # Each worker's last keyed peer release of a root moves into the next
     # resident root's first task (StaticPipelinePlan.deferred_peer_releases):
     # the source root keeps the worker's last task id at kernel scope (-1 for
-    # none) and the next root issues that release.
-    deferred_releases = static_pipeline_plan.deferred_peer_releases(ws_roots)
+    # none) and the next root issues that release.  The publisher partition
+    # overlaps every release it issues: those of the roots it takes never move.
+    deferred_releases = {
+        nxt: prev
+        for nxt, prev in static_pipeline_plan.deferred_peer_releases(ws_roots).items()
+        if publisher is None or prev not in kernel_scope_roots
+    }
 
     def invariant_wait(
         root: int, plan: ReadinessCounterPlan, consumer: ReadinessConsumer

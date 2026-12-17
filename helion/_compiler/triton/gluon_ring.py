@@ -43,6 +43,7 @@ from ...autotuner.config_spec import ring_depth
 from ...language import memory_ops
 from ...language._tracing_ops import _for_loop
 from ...language.matmul_ops import dot_scaled
+from ...runtime.triton import dist_utils
 from ..ast_extension import clone_ast
 from ..ast_extension import create
 from ..ast_extension import create_arg
@@ -76,6 +77,7 @@ from ..cross_loop_dsmem import config_refusal
 from ..cross_loop_dsmem import dsmem_transports
 from ..device_function import AccRingsShort
 from ..device_function import DeviceFunction
+from ..device_function import ReleasesInline
 from ..device_function import RingFallback
 from ..device_function import RingFillFallback
 from ..device_function import RingShareFallback
@@ -804,6 +806,96 @@ def task_pace(empty, step, S: gl.constexpr, idle):
         mbarrier.wait(empty.index(before % S), (before // S) & 1)
 
 
+# Asynchronous releases: a ring kernel's body posts each keyed peer release's
+# counter word on a ring a one-warp publisher partition drains, so the
+# release's system fence stalls the publisher, not the body.  The body's last
+# post is the end word, right after its last keyed release: it stops the
+# publisher, which retires while the body finishes.
+RELEASE_END = gl.constexpr(1 << 62)
+
+
+@gluon.jit
+def release_count():
+    """The count of the body's posts the publisher reads, zero at launch
+    (shared memory keeps an earlier CTA's or launch's words)."""
+    count = task_buffer(1)  # pyrefly: ignore [bad-argument-type]
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])  # pyrefly: ignore [bad-assignment]
+    count.index(0).store(gl.full([1], 0, gl.uint64, layout))
+    return count
+
+
+@gluon.jit
+def release_post(words, full, empty, count, step, S: gl.constexpr, word):
+    """The body's side of a keyed peer release, after its stores' drain and
+    its CTA barrier: the counter ``word`` the publisher adds 1 to on every
+    rank (``publish_releases``).  Returns the next step."""
+    mbarrier.wait(empty.index(step % S), ((step // S) & 1) ^ 1)
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])  # pyrefly: ignore [bad-assignment]
+    words.index(step % S).store(gl.full([1], word, gl.uint64, layout))
+    mbarrier.arrive(full.index(step % S))  # (an arrive syncs its warps first)
+    after = step + 1
+    count.index(0).store(gl.full([1], after.to(gl.uint64), gl.uint64, layout))
+    return after
+
+
+@gluon.jit
+def _shared_word(buffer, index):
+    slot = buffer.index(index)
+    value = slot.load(gluon_ops.vector_layout(slot.shape, slot.dtype, gl.num_warps()))
+    return gl.max(value, axis=0)
+
+
+@gluon.jit
+def publish_releases(
+    ptrs,
+    words,
+    full,
+    empty,
+    count,
+    S: gl.constexpr,
+    WORLD: gl.constexpr,
+    LANES: gl.constexpr,
+):
+    """The publisher partition: each wake takes every post since the last
+    (the ring's full barriers, at CTA scope, acquire them), then one system
+    fence and a relaxed add on every rank per counter word, each a release
+    of every store the body made before posting it (release cumulativity:
+    the body's CTA barrier, then the ring's barriers); until the end word (a
+    batch of it alone releases nothing: no fence)."""
+    step = 0
+    live = 1
+    while live != 0:
+        mbarrier.wait(full.index(step % S), (step // S) & 1)  # pyrefly: ignore [unsupported-operation]
+        posted = _shared_word(count, 0).to(gl.int32)  # pyrefly: ignore [missing-attribute]
+        end = gl.minimum(gl.maximum(posted, step + 1), step + S)
+        i = step + 1
+        while i < end:
+            mbarrier.wait(full.index(i % S), (i // S) & 1)  # pyrefly: ignore [unsupported-operation]
+            i = i + 1
+        # A batch of the end word alone (the last post) releases nothing: no
+        # fence.
+        if (end - step > 1) | (_shared_word(words, step % S) != RELEASE_END):  # pyrefly: ignore [unsupported-operation]
+            gl.inline_asm_elementwise(
+                "fence.acq_rel.sys; mov.u32 $0, $1;",
+                "=r,r",
+                [end],
+                dtype=gl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        i = step
+        while i < end:
+            word = _shared_word(words, i % S)  # pyrefly: ignore [unsupported-operation]
+            if word == RELEASE_END:
+                live = 0
+            else:
+                offset = word.to(gl.int64)  # pyrefly: ignore [missing-attribute]
+                dist_utils._add_on_every_rank(ptrs, offset, WORLD, LANES, "relaxed")  # pyrefly: ignore [bad-argument-type]
+            mbarrier.arrive(empty.index(i % S))  # pyrefly: ignore [unsupported-operation]
+            i = i + 1
+        step = end
+
+
 # ---- the lowering ------------------------------------------------------------
 
 _DEPTH_NAME = "S"  # a channel's depth (num_stages): _channel(_DEPTH_NAME, c)
@@ -946,14 +1038,44 @@ def _body_registers(
     return body if cap is None else min(body, cap)
 
 
-def _floor(warps: int, stores: bool, polls: bool) -> int:
-    """A worker's floor (``_PRODUCER_FLOOR``): a tagged poller's, a one-warp
-    worker's, an MMA side's storing tensors, or a producer's."""
+def _floor(stores: bool, polls: bool, tensors: bool) -> int:
+    """A worker's floor (``_PRODUCER_FLOOR``): a tagged poller's, a scalar-only
+    worker's (the warp rule's one-warp workers), an MMA side's storing tensors,
+    or a producer's holding tensors (on one warp too: the publisher's donor,
+    ``_publisher_warp``)."""
     if polls:
         return _POLLER_FLOOR
-    if warps == 1:
+    if not (stores or tensors):
         return MIN_REGISTERS
     return _STORING_FLOOR if stores else _PRODUCER_FLOOR
+
+
+def _publisher_warp(
+    workers: list[tuple[int, bool]], roles: list[str], polls: list[bool]
+) -> int | None:
+    """The warp the publisher of the keyed peer releases runs on, never a
+    warpgroup more: the CTA's padding warp (its workers' warps short of whole
+    warpgroups: None), else the gated producer's second warp (its index: it
+    runs on one of its two, polling no tagged words); else none
+    (``ReleasesInline``: the kernel regenerates with the releases inline, its
+    warps and registers as they were)."""
+    if sum(w for w, _ in workers) % 4:
+        return None
+    gated = f"producer{_GATED}"
+    if gated not in roles:
+        why = "there is no gated producer"
+    else:
+        donor = roles.index(gated)
+        if workers[donor][0] == 2 and not polls[donor]:
+            return donor
+        why = f"the gated producer runs on {workers[donor][0]} warp(s)"
+        if polls[donor]:
+            why += " polling tagged words"
+    raise ReleasesInline(
+        "the publisher takes the CTA's padding warp, else the gated producer's "
+        "second warp (of 2, polling no tagged words); here the workers' warps "
+        f"{[w for w, _ in workers]} fill whole warpgroups and {why}"
+    )
 
 
 def _allocate(
@@ -1048,6 +1170,13 @@ _TASKS, _TASK_FULL, _TASK_EMPTY, _TASK_STEP = (
 _TASK_DEPTH = "_helion_task_S"
 # The claiming producer's ring steps when it put its last ticket (``task_pace``).
 _TASK_MARK = "_helion_task_mark"
+# The ring of asynchronous releases (``release_post``): its counter
+# words, barriers, count of posts and the body's step, ``_RELEASE_DEPTH`` posts.
+_RELEASE_WORDS, _RELEASE_FULL, _RELEASE_EMPTY, _RELEASE_COUNT, _RELEASE_STEP = (
+    f"_helion_release{k}" for k in ("_words", "_full", "_empty", "_count", "_step")
+)
+_RELEASE_S = "_helion_release_S"
+_RELEASE_DEPTH = 32
 
 
 def _acc(index: int) -> tuple[str, ...]:
@@ -1179,7 +1308,8 @@ def _thread_slots(df: DeviceFunction, ctas: int, workers: int) -> None:
 class _Region:
     """The kernel's warp-specialized region (``RingLowering._region``): its
     body, partitions with their workers' (warps, MMA side storing tensors) and
-    roles (``producer{group}[_{poller}]``, ``mma``, ``claimer``), the shell's
+    roles (``producer{group}[_{poller}]``, ``mma``, ``claimer``, ``publisher``)
+    and whether each computes tensor values, the shell's
     allocations, the region's arguments after the kernel's (its buffers and
     barriers), the names its body returns, its module constants and the shell's
     arguments."""
@@ -1188,6 +1318,7 @@ class _Region:
     partitions: list[ast.FunctionDef]
     workers: list[tuple[int, bool]]
     roles: list[str]
+    tensors: list[bool]
     setup: list[str]
     extra: list[str]
     returns: list[str]
@@ -1212,7 +1343,10 @@ class _Region:
         ctas = df.config.num_sm_multiplier
         _thread_slots(df, ctas, self.worker_warps())
         polls = [bool(_ring_calls(p, "tagged_load")) for p in partitions]
-        floors = [_floor(w, s, p) for (w, s), p in zip(workers, polls, strict=True)]
+        floors = [
+            _floor(s, p, t)
+            for (_, s), p, t in zip(workers, polls, self.tensors, strict=True)
+        ]
         body_warps = df.config.num_warps
         pinned = [False] * len(workers)
         order, regs, body = _allocate(body_warps, workers, floors, pinned, ctas)
@@ -1359,6 +1493,9 @@ class RingLowering:
         # then a ring another dot may still share counts at _ACC_DEPTH
         # (``_acc_depth``), so sharing never grows one past the ledger.
         self.acc_keyed = False
+        # The keyed peer releases the body posts (``release_post``): their
+        # counters' table, ranks and lanes.
+        self.releases: tuple[str, int, int] | None = None
         # A merged ring's dots' view arguments and tiles a claim takes.
         self.acc_views: dict[torch.fx.Node, tuple[str, str]] = {}
         # Step groups (``_step_groups``): each group's first ring, by index, and
@@ -3375,6 +3512,18 @@ class RingLowering:
 
     # -- the ring kernel
 
+    def release_post(self, word: str, ptrs: str, world: int, lanes: int) -> ast.stmt:
+        """The body's post of a keyed peer release
+        (``word``: its counter word in the ``ptrs`` table, added on ``world``
+        ranks over ``lanes``), which the publisher partition issues."""
+        assert self.releases in (None, (ptrs, world, lanes))
+        self.releases = (ptrs, world, lanes)
+        return statement_from_string(
+            f"{_RELEASE_STEP} = {ALIAS}.release_post({_RELEASE_WORDS}, "
+            f"{_RELEASE_FULL}, {_RELEASE_EMPTY}, {_RELEASE_COUNT}, {_RELEASE_STEP}, "
+            f"{_RELEASE_S}, tl.cast({word}, tl.uint64))"
+        )
+
     def emit(self, body: ast.FunctionDef) -> list[ast.stmt]:
         """The partitions and the ring kernel launching them."""
         for slot, share in self.shares.items():
@@ -3626,6 +3775,7 @@ class RingLowering:
                 *(names[3] for _, names in holds),
                 *(names[3] for _, names in carries),
                 *([_TASK_STEP] if claims else []),
+                *([_RELEASE_STEP] if self.releases is not None else []),
             ]
         ]
         mma |= {n for acc in accs for n in acc}
@@ -3681,6 +3831,7 @@ class RingLowering:
         pace = int(_UNGATED in group_puts and _GATED in group_puts)
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
+        tensors: list[bool] = []  # (each computes tensor values: _floor)
         # Every partition but the body slices one order of the MMA side (C5).
         # A step's bytes name its dot in every group: a group without operands
         # in the step skips it under its own (or its stand-in's) name.
@@ -3734,8 +3885,9 @@ class RingLowering:
                 )
             # Warps: producers 2, an MMA side storing scales 4, scalar-only 1.
             stores = body_slice.puts is None and self.mma_tensors
+            tensors.append(_computes_tensors(partition_body))
             warps = 4 if stores else 2
-            if not (stores or _computes_tensors(partition_body)):
+            if not (stores or tensors[-1]):
                 warps = 1
             workers.append((min(df.config.num_warps, warps), stores))
             partitions.append(_function(f"{name}_{suffix}", body.args, partition_body))
@@ -3760,6 +3912,35 @@ class RingLowering:
                     " warps",
                 )
         body.body = _without_waits(_without_mma(body.body, mma), df, frozenset())
+        roles = [role for role, _ in slices]
+        publisher = None
+        if self.releases is not None:
+            polls = [bool(_ring_calls(p, "tagged_load")) for p in partitions]
+            if (donor := _publisher_warp(workers, roles, polls)) is not None:
+                workers[donor] = (1, workers[donor][1])
+            ptrs, world, lanes = self.releases
+            publisher = _function(
+                f"{name}_publisher",
+                body.args,
+                [
+                    statement_from_string(
+                        f"{ALIAS}.publish_releases({ptrs}, {_RELEASE_WORDS}, "
+                        f"{_RELEASE_FULL}, {_RELEASE_EMPTY}, {_RELEASE_COUNT}, "
+                        f"{_RELEASE_S}, {world}, {lanes})"
+                    )
+                ],
+            )
+            # The end word right after the last statement advancing the posts'
+            # step (its own operand): the publisher retires while the body
+            # finishes, and no post follows it.
+            last = next(
+                i
+                for i in reversed(range(len(body.body)))
+                if _RELEASE_STEP in _stored_names(body.body[i : i + 1])
+            )
+            body.body.insert(
+                last + 1, self.release_post(f"{RELEASE_END.value}", ptrs, world, lanes)
+            )
         if timeline is not None:
             foreign = set().union(*(n for r, n in stamps.items() if r != "body"))
             body.body = _body_stamps(
@@ -3810,6 +3991,15 @@ class RingLowering:
             # The body hands the state it read to the kernel's rewrite.
             returns = list(launch_names)
             body.body.append(statement_from_string(f"return {', '.join(returns)},"))
+        # The body and every partition but the claiming one take each ticket.
+        takers = len(partitions)
+        if publisher is not None:
+            # (No grid wait: it adds only what the body posted after its own.)
+            functions.append(publisher)
+            partitions.append(publisher)
+            workers.append((1, False))
+            roles.append("publisher")
+            tensors.append(False)
         used = _all_names([st for fn in functions for st in fn.body])
         paces = [p for c in ids if (p := _channel("pace", c)) in used]
         extra = [
@@ -3825,6 +4015,11 @@ class RingLowering:
             *(tail[0] for tail in tails),
             *scale_slots,
             *([_TASKS, _TASK_FULL, _TASK_EMPTY] if claims else []),
+            *(
+                [_RELEASE_WORDS, _RELEASE_FULL, _RELEASE_EMPTY, _RELEASE_COUNT]
+                if publisher is not None
+                else []
+            ),
         ]
         shell_arguments = cast("ast.arguments", clone_ast(body.args))
         for fn in functions:
@@ -3853,11 +4048,17 @@ class RingLowering:
             for view, b, (kind, d), boxes, c in views
         ]
         if claims:
-            # The body and every partition but the claiming one take each ticket.
             setup += [
                 f"{_TASKS} = {ALIAS}.task_buffer({_TASK_DEPTH})",
                 f"{_TASK_FULL} = {ALIAS}.ring_barriers({_TASK_DEPTH})",
-                f"{_TASK_EMPTY} = {ALIAS}.ring_barriers({_TASK_DEPTH}, {len(partitions)})",
+                f"{_TASK_EMPTY} = {ALIAS}.ring_barriers({_TASK_DEPTH}, {takers})",
+            ]
+        if publisher is not None:
+            setup += [
+                f"{_RELEASE_WORDS} = {ALIAS}.task_buffer({_RELEASE_S})",
+                f"{_RELEASE_FULL} = {ALIAS}.ring_barriers({_RELEASE_S})",
+                f"{_RELEASE_EMPTY} = {ALIAS}.ring_barriers({_RELEASE_S})",
+                f"{_RELEASE_COUNT} = {ALIAS}.release_count()",
             ]
         for (key, index), (acc, *bars) in zip(
             self.acc_rings.items(), accs, strict=True
@@ -3904,6 +4105,7 @@ class RingLowering:
         constants: list[tuple[str, object]] = [
             *((_channel(_DEPTH_NAME, c), self.depth) for c in ids),
             *([(_TASK_DEPTH, task_depth)] if claims else []),
+            *([(_RELEASE_S, _RELEASE_DEPTH)] if publisher is not None else []),
             *((_link(*step, "bytes"), n) for step, n in expects.items()),
             *box.items(),
             # A filled operand arrives for its group's producers (each poller).
@@ -3917,7 +4119,8 @@ class RingLowering:
             body,
             partitions,
             workers,
-            [role for role, _ in slices],
+            roles,
+            tensors,
             setup,
             extra,
             returns,
@@ -6074,9 +6277,13 @@ def _stamp_ring(
                 ]
             elif _stored_names([statement]) & releases:
                 after.append(part("body", "drained"))
-            elif attr.startswith("atomic") and any(
-                k.arg == "sem" and ast.literal_eval(k.value) in ("release", "acq_rel")
-                for k in cast("ast.Call", call).keywords
+            elif (attr == "release_post" and call is not None) or (
+                attr.startswith("atomic")
+                and any(
+                    k.arg == "sem"
+                    and ast.literal_eval(k.value) in ("release", "acq_rel")
+                    for k in cast("ast.Call", call).keywords
+                )
             ):
                 after.append(part("body", "released"))
             for stamp in (*before, *after):
@@ -6819,6 +7026,8 @@ class GluonRegeneration(RetryPolicy):
       short, they merge per row class (``env.acc_merged``); still short, or
       where no merge holds them, the per-step dots issue from the body
       (``env.acc_steps_body``) and the rest merge again.
+    - Keyed peer releases whose publisher finds no free warp
+      (``ReleasesInline``) issue inline from the body (``env.releases_inline``).
 
     Each fires at most once per ``generate_ast`` call (its repair switches off
     what raised it), ``AccRingsShort`` at most four times (step groups off,
@@ -6828,6 +7037,7 @@ class GluonRegeneration(RetryPolicy):
 
     signals: tuple[type[BaseException], ...] = (
         AccRingsShort,
+        ReleasesInline,
         RingFallback,
         RingFillFallback,
         RingShareFallback,
@@ -6845,6 +7055,7 @@ class GluonRegeneration(RetryPolicy):
             env.acc_groups_disabled,
             env.acc_merged,
             env.acc_steps_body,
+            env.releases_inline,
         )
         try:
             yield
@@ -6857,6 +7068,7 @@ class GluonRegeneration(RetryPolicy):
                 env.acc_groups_disabled,
                 env.acc_merged,
                 env.acc_steps_body,
+                env.releases_inline,
             ) = saved
 
     def repair(
@@ -6888,6 +7100,12 @@ class GluonRegeneration(RetryPolicy):
                 return None
             log.info("gluon ring shared slots disabled: %s", signal)
             env.ring_shares_disabled = str(signal) or "rejected"
+            return config
+        if isinstance(signal, ReleasesInline):
+            if env.releases_inline:
+                return None
+            log.info("gluon ring releases inline: %s", signal)
+            env.releases_inline = str(signal) or "no free warp"
             return config
         if isinstance(signal, RingFillFallback):
             if env.ring_fills_disabled:

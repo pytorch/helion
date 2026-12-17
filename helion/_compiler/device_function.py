@@ -182,6 +182,15 @@ class RingShareFallback(exc.Base):
         return f"gluon ring share fallback: {self}"
 
 
+class ReleasesInline(exc.Base):
+    """The gluon ring has no free warp for the publisher partition of its keyed
+    peer releases (``gluon_ring._publisher_warp``): regenerate the kernel with
+    those releases inline in the body, as without a ring."""
+
+    def report(self) -> str:
+        return f"gluon ring releases inline: {self}"
+
+
 class RingFillFallback(exc.Base):
     """The gluon ring cannot take this kernel's computed dot operands as body
     fills (``RingLowering._fill``): regenerate it with the ring but no fills,
