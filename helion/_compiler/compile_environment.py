@@ -1238,6 +1238,11 @@ class CompileEnvironment:
         # Set while ``generate_ast`` regenerates a kernel whose ring's operand
         # fills the lowering rejected (``RingFillFallback``): the reason.
         self.ring_fills_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel whose mirrors' tagged
+        # words, the compiler's pick (no ``cross_loop_transport``), a rule only
+        # codegen checks refused (``TaggedRefusal``): the refusal; the mirrors
+        # take keyed peer counters (``ConfigSpec.transport_picks``).
+        self.tagged_mirrors_refused: str | None = None
         # The warnings ``warn_dropped`` printed for this kernel.
         self.dropped_requests: set[str] = set()
         # Whether ``warn_oversized_thread_tensor`` warned for this kernel.

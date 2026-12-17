@@ -9341,13 +9341,14 @@ def _lamport_failure(
 
 def configured_transports(config: Config) -> dict[int, str]:
     """A normalized config's transport by allocation (``cross_loop_transport``,
-    one value per ``ConfigSpec.cross_loop_transport_entries``; the rule picks
-    without the key)."""
-    spec = CompileEnvironment.current().config_spec
+    one value per ``ConfigSpec.cross_loop_transport_entries``; without the key
+    the compiler's picks, ``ConfigSpec.transport_picks``)."""
+    env = CompileEnvironment.current()
+    spec = env.config_spec
     values = cast(
         "list[str]",
         config.config.get("cross_loop_transport")
-        or spec.transport_picks(config.config),
+        or spec.transport_picks(config.config, refused=env.tagged_mirrors_refused),
     )
     return {
         entry.allocation_id: value
