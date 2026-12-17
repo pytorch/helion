@@ -1243,8 +1243,10 @@ class CompileEnvironment:
         # rejected: the reason; each reader then takes a slot of its own.
         self.ring_shares_disabled: str | None = None
         # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
-        # overfilled tensor memory (``AccRingsShort``): each ring's merged ring,
-        # and whether per-step dots issue from the body.
+        # overfilled tensor memory (``AccRingsShort``): whether the dots a step
+        # issues keep a ring each (no step groups), each ring's merged ring, and
+        # whether per-step dots issue from the body.
+        self.acc_groups_disabled = False
         self.acc_merged: dict[object, tuple[object, str, str]] | None = None
         self.acc_steps_body = False
         # Set while ``generate_ast`` regenerates a kernel whose mirrors' tagged
