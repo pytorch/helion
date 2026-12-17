@@ -256,6 +256,7 @@ from ..warp_carry_packet import uses_warp_carry
 from ..warp_carry_packet import warp_carry_tile
 from ..warp_row_dot_spec import row_dot_geometry
 from ..warp_row_unroll import unrolled_row_geometry
+from .config_features import cute_config_features
 from .config_generation_ext import CuteConfigGenerationExtension
 from .config_generation_ext import launch_release_measured
 from .config_keys import COMPACT_ROWS_KEY
@@ -9300,6 +9301,11 @@ class CuteSearchSurface(BackendSearchSurface):
         if key == "num_threads" and not config_spec.target_device_capability:
             return "CuTe requires CUDA target"
         return None
+
+    def config_features(
+        self, kernel_features: Mapping[str, Any], config: Mapping[str, object]
+    ) -> dict[str, float]:
+        return cute_config_features(kernel_features, config)
 
     def heuristic_search_policy(self, config_spec: ConfigSpec) -> HeuristicPolicy:
         # The measured policy, with this kernel's loops for the geometry

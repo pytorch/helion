@@ -91,6 +91,17 @@ class BackendSearchSurface:
         nothing about the knobs."""
         return None
 
+    def config_features(
+        self, kernel_features: Mapping[str, Any], config: Mapping[str, object]
+    ) -> dict[str, float]:
+        """The backend's features of ``config`` for the kernel whose
+        ``config_model.features.kernel_features`` are ``kernel_features``:
+        named numbers that a config model reads beside the backend-neutral
+        ones (``config_model.features.config_features``), computed from
+        those two serializable inputs alone so that they work on logged
+        searches as they do in a search. None (``{}``) by default."""
+        return {}
+
     def explain_unavailable_key(self, key: str, config_spec: ConfigSpec) -> str | None:
         """Why the config key ``key`` is unavailable to ``config_spec``'s
         search (a human-readable reason for the search-space log), or ``None``
