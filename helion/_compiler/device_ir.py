@@ -1585,6 +1585,7 @@ class DeviceIR:
 
     def semantic_debug_str(self) -> str:
         """Render graph operations without layout-dependent FX metadata."""
+        # Unit tests may call semantic_debug_str() outside `with self.env:`.
         env = CompileEnvironment.current() if CompileEnvironment.has_current() else None
         parts: list[str] = []
         for graph_info in self.graphs:
