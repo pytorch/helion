@@ -69,7 +69,8 @@ def pick(key, idx, t, k: int, out, out_row):
     room = k - _count(gt)
     sel = gt | ((eq > 0) & (_icumsum(eq) <= room))
     pos = _icumsum(sel) - 1
-    hl.store(out, [out_row, pos], idx, extra_mask=sel)
+    # (k picks at most, whatever ``t``: a stray position never leaves the row)
+    hl.store(out, [out_row, pos], idx, extra_mask=sel & (pos < k))
 
 
 def _base(n, lo: int):
@@ -123,8 +124,10 @@ def chunk_keep(
     eq = (key == bound).to(torch.int32)
     keep = (key > bound) | ((eq > 0) & (ties + _icumsum(eq) <= k))
     pos = kept + _icumsum(keep) - 1
-    hl.store(cand, [row, 0, pos], key, extra_mask=keep)
-    hl.store(cand, [row, 1, pos], cols, extra_mask=keep)
+    # (within the candidates' capacity, whatever ``bound``)
+    fits = keep & (pos < cand.size(2))
+    hl.store(cand, [row, 0, pos], key, extra_mask=fits)
+    hl.store(cand, [row, 1, pos], cols, extra_mask=fits)
     return (
         kept + _count(keep).to(kept.dtype),
         ties + _isum(eq).to(ties.dtype),
@@ -232,7 +235,8 @@ def radix_scatter(key, cols, t, row, chunk, k: int, stats, out):
     eq = (key == t).to(torch.int32)
     sel = (key > t) | ((eq > 0) & (eq_before + _icumsum(eq) <= room))
     pos = picks_before + _icumsum(sel) - 1
-    hl.store(out, [row, pos], cols, extra_mask=sel)
+    # (k picks at most, whatever the counts: a stray position never leaves the row)
+    hl.store(out, [row, pos], cols, extra_mask=sel & (pos < k))
 
 
 # ---------------------------------------------------------------- check
