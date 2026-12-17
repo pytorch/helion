@@ -77,6 +77,7 @@ from ..device_function import AccRingsShort
 from ..device_function import DeviceFunction
 from ..device_function import RingFallback
 from ..device_function import RingFillFallback
+from ..device_function import RingShareFallback
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import WhileLoopGraphInfo
@@ -681,6 +682,14 @@ def tail_fill(slot, empty, step, S: gl.constexpr, tiles, index):
 
 
 @gluon.jit
+def ring_commit(empty, step, S: gl.constexpr):
+    """Free the step's slot once every tcgen05 operation this thread issued
+    completes: after the last of the MMAs reading a shared slot
+    (``RingLowering._take_shared``), the others' completion with them."""
+    tcgen05_commit(empty.index(step % S))
+
+
+@gluon.jit
 def ring_release(empty, step, S: gl.constexpr):
     """The body frees the step's slot once its reads of it landed in registers:
     the reads ahead of the producer's next TMA write."""
@@ -800,7 +809,10 @@ _ACC_CALLS = frozenset(
     ["acc_claim", "acc_commit", "hold_wait", "hold_free", "carry_claim"]
 )
 _MMA_CALLS = (
-    frozenset(["ring_acquire", "tmem_dot", "tmem_dot_scaled", "tail_fill"]) | _ACC_CALLS
+    frozenset(
+        ["ring_acquire", "ring_commit", "tmem_dot", "tmem_dot_scaled", "tail_fill"]
+    )
+    | _ACC_CALLS
 )
 
 
@@ -1029,6 +1041,22 @@ class _Site:
         return "fill", ", ".join([dtype, *map(str, self.slot_type[1])])
 
 
+@dataclasses.dataclass
+class _Share:
+    """A shared slot (``RingLowering._take_shared``): the step its first reader
+    took it in (``dot``), the slot, the step's number captured at the take
+    (``taken``: the counter moves on with the first reader's dot), its first
+    reader, the readers seen, and the steps opened by the take's."""
+
+    load: torch.fx.Node
+    dot: int
+    slot: str
+    taken: str
+    first: torch.fx.Node
+    seen: set[torch.fx.Node]
+    opened: int
+
+
 @dataclasses.dataclass(eq=False)
 class _Tail:
     """A K loop whose last ``tiles`` steps read operand A (an ungated slot) from
@@ -1231,6 +1259,15 @@ class RingLowering:
         self.deferred: dict[
             str, tuple[torch.fx.Node, torch.Tensor, BlockedSubscriptIndexing, int, bool]
         ] = {}
+        # An operand several dots read in one slot (``_take_shared``), by its
+        # deferred name: its readers and its state once its first reader took
+        # it; each dot's shared slots, as their first reader (its step holds
+        # them) and as a later one; the shared slots of each step.
+        self.shared: dict[str, frozenset[torch.fx.Node]] = {}
+        self.shares: dict[str, _Share] = {}
+        self.share_first: dict[torch.fx.Node, list[str]] = {}
+        self.share_reads: dict[torch.fx.Node, list[str]] = {}
+        self.step_shares: dict[int, list[str]] = {}
         # Each site's last acquired slot; the tails, and the enabled loops whose
         # dot reached ``_tail`` (each takes a tail or logs why not).
         self.acquires: dict[object, str] = {}
@@ -1345,11 +1382,15 @@ class RingLowering:
         self.eviction[node] = eviction_policy
         # An operand of several dots, or loaded ahead of another dot than its
         # own, takes its slot at its dot: a site's step is its dot's.
+        # Several dots share its slot (``_take_shared``) where they qualify.
         if len(uses) > 1 or _dot_between(node, uses[0][0]):
             if tagged is not None:
                 return None
+            readers = frozenset(d for d, _ in uses)
             slot = self.device_function.new_var("ring_deferred")
             self.deferred[slot] = (node, tensor, indexing, group, swizzle)
+            if self._shareable(node, readers):
+                self.shared[slot] = readers
             descriptor = self._descriptor(tensor, indexing, swizzle)
         else:
             dot_index = self.dots.setdefault(uses[0][0], len(self.dots))
@@ -1570,17 +1611,60 @@ class RingLowering:
                     return self.codegen_node(interp, node)
                 finally:
                     env.update(taken)
-        if node not in self.dots:
+        reads = self.share_reads.get(node, [])
+        if node not in self.dots and not reads:
             return gluon_ops.codegen_view(interp, node)
-        dot_index = self.dots[node]
-        self.open.pop(node, None)
-        if node in self.register_dots:
-            return self._ring_register_dot(interp, node, dot_index)
-        filled = self._fill(interp, node, dot_index) or self._hold(interp, node)
-        try:
-            return self._ring_dot(interp, node, dot_index)
-        finally:
-            env.update(filled)
+        cg = cast("GenerateAST", interp.cg)
+        # (Shared slots: their first reader keeps its step's slot; the step is
+        # freed once, after the last MMA reading any shared slot of it.)
+        names = [*self.share_first.get(node, ()), *reads]
+        for name in reads:
+            self._share_bound(self.shares[name])
+        done = [
+            step
+            for step in dict.fromkeys(self.shares[n].dot for n in names)
+            if all(
+                self.shares[n].seen == self.shared[n] for n in self.step_shares[step]
+            )
+        ]
+        if node not in self.dots:
+            # A later reader of shared slots alone: no step of its own.
+            # (Its held operands as any MMA-partition dot's; a fill needs a step.)
+            share = self.shares[reads[0]]
+            filled = self._hold(interp, node)
+            try:
+                result = self._ring_dot(
+                    interp,
+                    node,
+                    share.dot,
+                    keep=share.dot not in done,
+                    step=share.taken,
+                )
+            finally:
+                env.update(filled)
+            commits = [step for step in done if step != share.dot]
+        else:
+            dot_index = self.dots[node]
+            self.open.pop(node, None)
+            if node in self.register_dots:
+                return self._ring_register_dot(interp, node, dot_index)
+            filled = self._fill(interp, node, dot_index) or self._hold(interp, node)
+            try:
+                result = self._ring_dot(
+                    interp, node, dot_index, keep=node in self.share_first
+                )
+            finally:
+                env.update(filled)
+            commits = done
+        for name in names:
+            if self.mma[node] != self.mma[self.shares[name].first]:
+                raise RingShareFallback(
+                    f"{self.shares[name].load.name}: its readers issue from "
+                    "different partitions"
+                )
+        for step in commits:
+            self._share_commit(cg, step)
+        return result
 
     def _fill(
         self, interp: GraphInterpreter, node: torch.fx.Node, dot_index: int
@@ -1867,10 +1951,18 @@ class RingLowering:
         return key
 
     def _ring_dot(
-        self, interp: GraphInterpreter, node: torch.fx.Node, dot_index: int
+        self,
+        interp: GraphInterpreter,
+        node: torch.fx.Node,
+        dot_index: int,
+        keep: bool = False,
+        step: str | None = None,
     ) -> object:
         """The tcgen05 MMA of a dot reading ring slots: from the MMA partition or
-        the body."""
+        the body.  ``keep``: its MMA frees no slot (a shared slot's other
+        readers still read it); ``step``: the step it completes on is a shared
+        slot's captured number, whose counter it does not step (a later reader
+        with no step of its own)."""
         env = cast("dict[torch.fx.Node, object]", interp.env)
         groups = sorted({s.group for s in self.sites.values() if s.dot == dot_index})
         operands = [
@@ -1897,11 +1989,17 @@ class RingLowering:
             self.mma_tensors |= node.target is dot_scaled and not all(
                 gluon_ops.copied_scale(node, i) for i in gluon_ops._SCALES[dot_scaled]
             )
+        if (keep or step is not None) and carry is not None:
+            raise RingShareFallback(f"{node.name}: a carried dot reads a shared slot")
         # The step's groups share its channel's slot: one commit frees it.
-        empty, step, depth = (
-            _link(dot_index, groups[0], name) for name in ("empty", "step", "depth")
-        )
-        if (tail := self._tail(interp, node, dot_index)) is not None:
+        counted = step is None
+        empty, depth = (_link(dot_index, groups[0], n) for n in ("empty", "depth"))
+        step = _link(dot_index, groups[0], "step") if step is None else step
+        if counted and (tail := self._tail(interp, node, dot_index)) is not None:
+            if keep:
+                raise RingShareFallback(
+                    f"{node.name}: a tail's dot reads a shared slot"
+                )
             self.tails.append(tail)
         # A scaled dot's block scales: its channel's buffers, which every scaled
         # dot of the channel uses by channel step.
@@ -1924,6 +2022,8 @@ class RingLowering:
             (slots[0], slots[1]) if slots else None,
             node in self.per_step,
             carry,
+            keep=keep,
+            counted=counted,
         )
 
     def _ring_register_dot(
@@ -2381,6 +2481,89 @@ class RingLowering:
         ]
         return self._tmem_share() - _tmem_peak(acc, self.nested)
 
+    def _shareable(
+        self, node: torch.fx.Node, readers: frozenset[torch.fx.Node]
+    ) -> bool:
+        """Whether ``readers``, the dots reading ``node``'s tile, share one slot
+        (``_take_shared``): two or more tcgen05 dots, none a block-scaled one
+        (its MMA frees its slot through its scales' path), unless a regeneration
+        turned shared slots off."""
+        if len(readers) < 2:
+            return False
+        if (why := CompileEnvironment.current().ring_shares_disabled) is not None:
+            log.info("the ring: %s: a slot a reader (%s)", node.name, why)
+            return False
+        if any(d in self.register_dots or d.target is dot_scaled for d in readers):
+            log.info(
+                "the ring: %s: a slot a reader (a register or scaled dot)", node.name
+            )
+            return False
+        return True
+
+    def _take_shared(self, cg: GenerateAST, node: torch.fx.Node, name: str) -> str:
+        """The slot of shared operand ``name`` for its reader ``node``: its first
+        reader acquires it in the reader's own step, whose number it captures
+        (the step's counter moves on at that reader's dot as for any step), and
+        keeps the slot (its MMA ``KEEP``s); a later reader reads the same slot
+        with no acquire.  The step's slot is freed once, after the last MMA
+        reading any shared slot of the step: by that MMA, or a commit after it
+        (a commit tracks every earlier MMA of the thread), in
+        ``codegen_node``, which falls back (RingShareFallback) where the readers
+        would deadlock or lose that order (``_share_bound``, partitions)."""
+        load = self.deferred[name][0]
+        share = self.shares.get(name)
+        if share is None:
+            _, tensor, indexing, group, swizzle = self.deferred[name]
+            step = self.dots.setdefault(node, len(self.dots))
+            slot, _ = self._acquire(
+                cg, (load, node), tensor, indexing, step, group, swizzle
+            )
+            taken = self.device_function.new_var("ring_taken")
+            cg.add_statement(
+                statement_from_string(f"{taken} = {_link(step, group, 'step')}")
+            )
+            self.shares[name] = _Share(
+                load, step, slot, taken, node, {node}, len(self.dots)
+            )
+            self.share_first.setdefault(node, []).append(name)
+            self.step_shares.setdefault(step, []).append(name)
+            return slot
+        share.seen.add(node)
+        self.share_reads.setdefault(node, []).append(name)
+        return share.slot
+
+    def _share_bound(self, share: _Share) -> None:
+        """RingShareFallback where a later reader could wait for a step the
+        producer cannot fill before the reader frees the shared slot: more
+        steps opened from the take's through the reader's own (its acquires
+        done) than the ring's other slots, counted as the dots of the load's
+        graph (a dot of another graph, an inner loop's or a branch's, opens
+        any number of them)."""
+        later = [d for d, i in self.dots.items() if i > share.dot]
+        if any(
+            not isinstance(d, torch.fx.Node) or d.graph is not share.load.graph
+            for d in later
+        ):
+            raise RingShareFallback(
+                f"{share.load.name}: ring steps of another block open under its slot"
+            )
+        if (opened := len(self.dots) - share.opened) > self.depth - 1:
+            raise RingShareFallback(
+                f"{share.load.name}: {opened} ring steps open under its slot, "
+                f"{self.depth} slots"
+            )
+
+    def _share_commit(self, cg: GenerateAST, step: int) -> None:
+        """Free ``step``'s slot, its shared slots' last reader's MMA issued."""
+        share = next(s for s in self.shares.values() if s.dot == step)
+        group = min(s.group for s in self.sites.values() if s.dot == step)
+        empty, depth = (_link(step, group, n) for n in ("empty", "depth"))
+        cg.add_statement(
+            statement_from_string(
+                f"{ALIAS}.ring_commit({empty}, {share.taken}, {depth})"
+            )
+        )
+
     def _take_deferred(
         self, interp: GraphInterpreter, node: torch.fx.Node
     ) -> dict[torch.fx.Node, object]:
@@ -2398,7 +2581,9 @@ class RingLowering:
             slots, read = {}, _names(value.expr)
             # In the loads' order (a set's varies from run to run).
             for name in (n for n in self.deferred if n in read):
-                if name not in taken:
+                if name not in taken and name in self.shared:
+                    taken[name] = self._take_shared(cg, node, name)
+                elif name not in taken:
                     load, tensor, indexing, group, swizzle = self.deferred[name]
                     step = self.dots.setdefault(node, len(self.dots))
                     taken[name], _ = self._acquire(
@@ -2696,6 +2881,13 @@ class RingLowering:
 
     def emit(self, body: ast.FunctionDef) -> list[ast.stmt]:
         """The partitions and the ring kernel launching them."""
+        for slot, share in self.shares.items():
+            if share.seen != self.shared[slot]:
+                # (A reader never issued: nothing would free the slot.)
+                raise RingShareFallback(f"{share.load.name}: a reader never issued")
+        if self.shares and any(t.tiles for t in self.tails):
+            # (A tail's fill opens its steps where ``_fill_point`` puts it.)
+            raise RingShareFallback("shared slots beside a tail's fill steps")
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
         pre_wait = _lift_pre_wait(body, df)
@@ -3001,8 +3193,9 @@ class RingLowering:
             for group in (_UNGATED, _GATED)
         }
         waits = df.sync_names("wait")
+        takes = frozenset(s.taken for s in self.shares.values())
         rotations = {
-            packed: _rotated_body(body.body, mma, waits, bytes_dot, packed)
+            packed: _rotated_body(body.body, mma, waits, bytes_dot, takes, packed)
             for packed in (True, False)
         }
         for suffix, body_slice in slices:
@@ -3333,7 +3526,18 @@ class RingLowering:
             return None
         links = {n for n in rename if n.startswith("_helion_ring_")}
         mine = {_channel(c, channel) for c in ("full", "empty", "step", _DEPTH_NAME)}
-        waits = self.device_function.sync_names("wait")
+        # (A CTA barrier's own fence, ``SyncRole.local``, waits for no dependency.)
+        roles = self.device_function.sync_roles
+        waits = {
+            n for n in self.device_function.sync_names("wait") if not roles[n].local
+        }
+        takes = {s.taken for s in self.shares.values()}
+        if takes & _all_names(loop.body):
+            log.info(
+                "the ring: loop %s keeps its steps: a slot several dots read",
+                cast("ast.Name", loop.target).id,
+            )
+            return None
         steps: list[list[ast.stmt]] = [[]]
         for st in loop.body:
             if any(
@@ -4341,6 +4545,7 @@ def _rotated_body(
     mma: set[str],
     waits: set[str],
     bytes_dot: dict[str, int],
+    takes: frozenset[str],
     packed: bool = True,
 ) -> list[ast.stmt]:
     """mmaloop C5: ``body`` with every loop ``_rotate_loop`` rotates, for the
@@ -4348,7 +4553,8 @@ def _rotated_body(
     them (the producers, gated ones and pollers too, their skips and puts
     replaying it), while the body's own statements keep theirs.  The rest of
     ``body`` is shared, not copied.  ``bytes_dot``: the dot of each step's
-    bytes (``_link``).  A packed loop (``_pack_loops``) rotates for the MMA side
+    bytes (``_link``); ``takes``: the shared slots' step captures
+    (``RingLowering._take_shared``).  A packed loop (``_pack_loops``) rotates for the MMA side
     alone (``packed``): its steps are groups, which the producers fill in turn."""
     names = _all_names(body)
 
@@ -4361,7 +4567,7 @@ def _rotated_body(
                 if inner is not statement.body or orelse is not statement.orelse:
                     new = _with_body(statement, inner, orelse)
             rotated = (
-                _rotate_loop(new, mma, waits, names, bytes_dot)
+                _rotate_loop(new, mma, waits, names, bytes_dot, takes)
                 if isinstance(new, ast.For)
                 and (packed or not getattr(new, "_packed", False))
                 else None
@@ -4445,6 +4651,7 @@ def _rotate_loop(
     waits: set[str],
     names: set[str],
     bytes_dot: dict[str, int],
+    takes: frozenset[str],
 ) -> list[ast.stmt] | None:
     """``loop`` rotated, or None: when its MMA side issues INDEPENDENT dots (on
     accumulator rings claimed in the step, ``acc_claim``) beside DEPENDENT
@@ -4544,6 +4751,23 @@ def _rotate_loop(
         )
     ) - (_stored_names(statements) - counters)
     ahead = {id(st) for st in (*acquires, *mine, *dots, *commits, *skips)}
+    # A shared slot's step moves whole (``RingLowering._take_shared``): the
+    # capture of its number and its free go with the readers reading them.
+    captures = {
+        target.id: st
+        for st in statements
+        if isinstance(st, ast.Assign)
+        and isinstance(target := st.targets[0], ast.Name)
+        and target.id in takes
+    }
+    read_ahead = set().union(*(_read_names(st) for st in statements if id(st) in ahead))
+    moved_takes = {n for n in captures if n in read_ahead}
+    ahead |= {id(captures[n]) for n in moved_takes}
+    ahead |= {
+        id(st)
+        for st in statements
+        if _ring_call(st, "ring_commit") is not None and _read_names(st) & moved_takes
+    }
     # Each counter step goes with its last reader.
     last: dict[str, int] = {}
     for st in statements:
@@ -5767,6 +5991,8 @@ class GluonRegeneration(RetryPolicy):
       plain (``env.ring_disabled``, the rejection's reason).
     - Operand fills the ring rejects (``RingFillFallback``) leave the ring and
       issue those dots from the body (``env.ring_fills_disabled``).
+    - Shared slots the ring rejects (``RingShareFallback``) give each reader of
+      an operand several dots read a slot of its own (``env.ring_shares_disabled``).
     - Mirrors' tagged words a rule only codegen checks refuses
       (``TaggedRefusal``), where the compiler picked them (no
       ``cross_loop_transport``), become keyed peer counters
@@ -5787,6 +6013,7 @@ class GluonRegeneration(RetryPolicy):
         AccRingsShort,
         RingFallback,
         RingFillFallback,
+        RingShareFallback,
         TaggedRefusal,
     )
 
@@ -5796,6 +6023,7 @@ class GluonRegeneration(RetryPolicy):
         saved = (
             env.ring_disabled,
             env.ring_fills_disabled,
+            env.ring_shares_disabled,
             env.tagged_mirrors_refused,
             env.acc_merged,
             env.acc_steps_body,
@@ -5806,6 +6034,7 @@ class GluonRegeneration(RetryPolicy):
             (
                 env.ring_disabled,
                 env.ring_fills_disabled,
+                env.ring_shares_disabled,
                 env.tagged_mirrors_refused,
                 env.acc_merged,
                 env.acc_steps_body,
@@ -5832,6 +6061,12 @@ class GluonRegeneration(RetryPolicy):
                 "cross_loop_transport: mirrors on keyed peer counters: %s", signal
             )
             env.tagged_mirrors_refused = str(signal)
+            return config
+        if isinstance(signal, RingShareFallback):
+            if env.ring_shares_disabled:
+                return None
+            log.info("gluon ring shared slots disabled: %s", signal)
+            env.ring_shares_disabled = str(signal) or "rejected"
             return config
         if isinstance(signal, RingFillFallback):
             if env.ring_fills_disabled:
