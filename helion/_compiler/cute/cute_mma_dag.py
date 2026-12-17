@@ -2663,6 +2663,26 @@ class TileFacts:
     # barrier; the tensor-memory region renderer: a ring tile, one slot per
     # stage, written at the iteration top).
     pass_ring: bool = False
+    # What the warp planner allocates of the tile (``mma_dag_planned_smem``),
+    # by ``cute_mma_dag_loads`` route: a derived value's tile only where
+    # cp.async can stage it (otherwise the lanes load it from global
+    # memory), an epilogue's loop-invariant tile under ``tma`` only
+    # (``mma_dag_derived_routes``).
+    lane_staged: bool = True
+    tma_staged: bool = True
+    # A pass chain root's tile under ``cute_mma_dag_derived='pass'``, by
+    # loads route: whether the derived pass writes it (one copy, behind the
+    # iteration barrier), which takes every tile the chain reads staged;
+    # otherwise the fragment takes an exchange route.
+    pass_lane: bool = False
+    pass_tma: bool = False
+    # A converted operand's raw source tile (``source_bytes``): whether
+    # cp.async can stage the source at all (the config-free half of
+    # ``async_route_reason``) and the axis of its contiguous dim, whose
+    # rows must hold whole 16-byte packets (the other half); otherwise the
+    # operand takes the synchronous pass, which stages no raw tile.
+    source_async: bool = False
+    source_cols: int = -1
 
     @property
     def bytes_per_element(self) -> int:
@@ -2802,6 +2822,11 @@ class CuteMmaDagFacts:
     loops: tuple[LoopFacts, ...] = (LoopFacts(-1, True),)
     # The frame of each staging entry (empty: all in loop 0's frame).
     staging_frames: tuple[int, ...] = ()
+    # Whether each staging entry's snapshot can go out as 16-byte packets
+    # from its staging tile (``staged_store_reason`` but for the packet
+    # count of a row, which the config's columns decide): the warp
+    # planner writes the others from the fragments (``mma_dag_planned_smem``).
+    staging_stageable: tuple[bool, ...] = ()
     # ``element_store``s' staging tiles: (rows, cols, bytes). They make
     # ``cute_mma_dag_store`` a search subject, but ``mma_dag_smem_estimate``
     # does not charge them: the planner stages such a store only where its
@@ -3685,21 +3710,34 @@ def mma_dag_smem_estimate(
     warps: int | None = None,
     derived: str = MMA_DAG_DERIVED_EXCHANGE,
     aux: str = MMA_DAG_AUX_REGISTER,
+    *,
+    solution: tuple[Layouts, tuple[str, ...], int] | None = None,
 ) -> int:
-    """Shared memory the planner allocates for ``resolved`` block sizes (by
-    axis index) at ``stages``: every operand tile (ringed ones ``stages``
-    times, converted ones beside their raw source), the exchange tiles the
-    layout solver needs at ``warps`` (all of them when ``warps`` is None)
-    plus the double-buffered staging tile of every loop snapshot.  Under
+    """Shared memory for ``resolved`` block sizes (by axis index) at
+    ``stages``: every operand tile (ringed ones ``stages`` times, converted
+    ones beside their raw source), the exchange tiles the layout solver
+    needs at ``warps`` (all of them when ``warps`` is None) plus the
+    double-buffered staging tile of every loop snapshot.  Under
     ``derived='pass'`` a pass chain's exchange tile is a ring tile instead;
     under ``aux='ring'`` (at a known ``warps``) each ring loop's aux ring
     (``stages`` stages of its per-thread side loads and ``stages + 1`` side
-    tile slots, ``mma_dag_aux_estimate``) follows the frames.  The
-    planner's ``smem_bytes`` is this number for its selected routes."""
+    tile slots, ``mma_dag_aux_estimate``) follows the frames.  Under the
+    layout solver's routes (``cute_mma_dag_exchange='auto'``) the warp
+    planner allocates at most this much beside the element stores' staging
+    tiles, which it adds only where they fit (``plan_mma_dag``): it leaves
+    out the tiles a config does not stage.  Under ``exchange='smem'`` it
+    also allocates the exchange tiles of the fragment operands the solver
+    routes through registers, which this count leaves out:
+    ``mma_dag_planned_smem`` counts what the planner allocates, and
+    ``mma_dag_warp_smem`` is what the admission charges.  ``solution``:
+    the caller's ``mma_dag_layout_solution`` at these sizes and ``warps``,
+    if it has one."""
     exchanged: set[int] | None = None
     layouts: Layouts = {}
     if warps is not None and (facts.edges or facts.vecs):
-        layouts, routes, _bytes = mma_dag_layout_solution(facts, resolved, warps)
+        layouts, routes, _bytes = solution or mma_dag_layout_solution(
+            facts, resolved, warps
+        )
         exchanged = {
             edge.key
             for edge, route in zip(facts.edges, routes, strict=True)
@@ -3737,6 +3775,143 @@ def mma_dag_smem_estimate(
     if aux == MMA_DAG_AUX_RING and warps is not None:
         total += mma_dag_aux_estimate(facts, resolved, stages, 32 * warps, total)[0]
     return total
+
+
+def mma_dag_planned_smem(
+    facts: CuteMmaDagFacts,
+    resolved: Sequence[int],
+    stages: int,
+    warps: int,
+    *,
+    derived: str,
+    aux: str,
+    exchange: str,
+    store: str,
+    loads: str,
+    solution: tuple[Layouts, tuple[str, ...], int] | None = None,
+) -> int:
+    """The shared memory the warp planner allocates (``MmaDagPlan.smem_bytes``)
+    for ``resolved`` fragment sizes (by axis index) under these knobs, but
+    for the element stores' staging tiles, which it adds only where they
+    fit beside this number (``plan_mma_dag``).  Unlike
+    ``mma_dag_smem_estimate`` it counts the tiles the routes allocate:
+    every fragment operand's exchange tile under ``exchange='smem'`` (the
+    layout solver's under ``auto``), a pass chain's tile once where the
+    derived pass writes it, a raw source tile beside a converted operand
+    that cp.async can stage, the derived values' tiles cp.async can stage
+    (``TileFacts.lane_staged`` / ``tma_staged``) and a loop snapshot's
+    staging tile where ``store`` stages it.  ``solution`` as for
+    ``mma_dag_smem_estimate``."""
+    tma = loads == MMA_DAG_LOADS_TMA
+    exchanged: set[int] | None = None
+    layouts: Layouts = {}
+    if facts.edges or facts.vecs:
+        layouts, routes, _bytes = solution or mma_dag_layout_solution(
+            facts, resolved, warps
+        )
+        if exchange == MMA_DAG_EXCHANGE_AUTO:
+            exchanged = {
+                edge.key
+                for edge, route in zip(facts.edges, routes, strict=True)
+                if route == ROUTE_EXCHANGE
+            }
+    items: list[tuple[int, int]] = []
+    overlays: list[tuple[int, int]] = []
+    if facts.vecs or facts.scans:
+        items.append((-1, mma_dag_vec_scratch(facts, resolved, layouts, warps)))
+    for tile in facts.tiles:
+        if not (tile.tma_staged if tma else tile.lane_staged):
+            continue
+        elements = resolved[tile.rows] * resolved[tile.cols]
+        if derived == MMA_DAG_DERIVED_PASS and (
+            tile.pass_tma if tma else tile.pass_lane
+        ):
+            # (``ROUTE_DERIVED``: one copy in the tile's frame.)
+            items.append((tile.frame, elements * tile.elem_bytes))
+            continue
+        if (
+            tile.edge_key is not None
+            and exchanged is not None
+            and tile.edge_key not in exchanged
+        ):
+            continue
+        slots = stages if tile.ring else tile.copies
+        source = 0
+        if (
+            tile.source_bytes
+            and tile.source_async
+            and resolved[tile.source_cols] * tile.source_bytes % 16 == 0
+        ):
+            source = elements * mma_dag_raw_slots(slots) * tile.source_bytes
+        if tile.source_overlays:
+            overlays.append((tile.frame, source))
+            source = 0
+        if tile.overlays:
+            overlays.append((tile.frame, elements * slots * tile.elem_bytes))
+            continue
+        items.append((tile.frame, elements * slots * tile.elem_bytes + source))
+    if store in (MMA_DAG_STORE_STAGED, MMA_DAG_STORE_TMA):
+        for index, (rows, cols, elem_bytes) in enumerate(facts.staging):
+            stageable = (
+                facts.staging_stageable[index] if facts.staging_stageable else True
+            )
+            if not stageable or resolved[cols] * elem_bytes % 16:
+                continue
+            frame = facts.staging_frames[index] if facts.staging_frames else 0
+            items.append((frame, 2 * resolved[rows] * resolved[cols] * elem_bytes))
+    total = mma_dag_frame_bytes(facts.loops, items, overlays)
+    if aux == MMA_DAG_AUX_RING:
+        total += mma_dag_aux_estimate(facts, resolved, stages, 32 * warps, total)[0]
+    return total
+
+
+def mma_dag_warp_smem(
+    facts: CuteMmaDagFacts,
+    resolved: Sequence[int],
+    stages: int,
+    warps: int,
+    derived: str = MMA_DAG_DERIVED_EXCHANGE,
+    aux: str = MMA_DAG_AUX_REGISTER,
+    exchange: str = MMA_DAG_EXCHANGE_AUTO,
+    store: str = MMA_DAG_STORE_STAGED,
+    loads: str = MMA_DAG_LOADS_TMA,
+    *,
+    solution: tuple[Layouts, tuple[str, ...], int] | None = None,
+) -> int:
+    """The shared memory the warp mode's admission charges a config:
+    ``mma_dag_smem_estimate`` for its tile at the layout solver's routes,
+    and under ``exchange='smem'``, which routes every fragment operand
+    through its exchange tile, where that fits the capacity, at least what
+    the planner then allocates (``mma_dag_planned_smem``).  The estimate
+    alone would admit tiles whose extra exchange tiles overflow the plan;
+    the planner's count alone would admit under ``smem`` tiles the
+    estimate refuses under ``auto``, which needs less shared memory.  The
+    two counts share one layout solution (``solution``: the caller's at
+    these sizes and ``warps``, if it has one)."""
+    if solution is None and (facts.edges or facts.vecs):
+        solution = mma_dag_layout_solution(facts, resolved, warps)
+    smem = mma_dag_smem_estimate(
+        facts, resolved, stages, warps, derived, aux, solution=solution
+    )
+    if exchange == MMA_DAG_EXCHANGE_AUTO or (
+        facts.smem_capacity and smem > facts.smem_capacity
+    ):
+        return smem
+    return max(
+        smem,
+        mma_dag_planned_smem(
+            facts,
+            resolved,
+            stages,
+            warps,
+            derived=derived,
+            aux=aux,
+            exchange=exchange,
+            store=store,
+            loads=loads,
+            solution=solution,
+        ),
+    )
 
 
 def mma_dag_aux_stage(
@@ -4221,18 +4396,26 @@ def mma_dag_vec_scratch(
 
 
 def mma_dag_transient_regs(
-    facts: CuteMmaDagFacts, resolved: Sequence[int], warps: int
+    facts: CuteMmaDagFacts,
+    resolved: Sequence[int],
+    warps: int,
+    *,
+    solution: tuple[Layouts, tuple[str, ...], int] | None = None,
 ) -> int:
     """Registers one dot holds beside the fragments: the A words repacked
     from a fragment for the whole K extent (identity route; one K step of
     ``ldmatrix`` A fragments otherwise) plus one K step of B fragments for
-    every n atom.  The dots run one after another, so the largest counts."""
+    every n atom.  The dots run one after another, so the largest counts.
+    ``solution``: the caller's ``mma_dag_layout_solution`` at these sizes
+    and ``warps``, if it has one."""
     # The solver's warp grids and routes (M-first grids, fragment operands
     # repacked, without edge facts).
     layouts: Layouts = {}
     routes: dict[tuple[int, str], str] = {}
     if facts.edges:
-        layouts, edge_routes, _bytes = mma_dag_layout_solution(facts, resolved, warps)
+        layouts, edge_routes, _bytes = solution or mma_dag_layout_solution(
+            facts, resolved, warps
+        )
         for edge, route in zip(facts.edges, edge_routes, strict=True):
             key = (edge.consumer, edge.role)
             if route in REGISTER_ROUTES or key not in routes:
@@ -4392,6 +4575,9 @@ def mma_dag_config_reason(
     persistent: bool = False,
     pass_warps: str = MMA_DAG_PASS_WARPS_OFF,
     chain_groups: int = 1,
+    exchange: str = MMA_DAG_EXCHANGE_AUTO,
+    store: str = MMA_DAG_STORE_STAGED,
+    loads: str = MMA_DAG_LOADS_TMA,
 ) -> Reason | None:
     """Why the block sizes / warps / stages cannot run the program in
     ``mode`` (None: they can).
@@ -4407,7 +4593,13 @@ def mma_dag_config_reason(
     ``cute_mma_dag_persistent`` launch (a tensor-memory region program's
     root items then live beside the loop frames); ``pass_warps`` the
     ``cute_mma_dag_pass_warps`` schedule (``mma`` adds the streamed loops'
-    ``ready`` barriers and needs their accumulators in tensor memory).
+    ``ready`` barriers and needs their accumulators in tensor memory);
+    ``exchange`` the ``cute_mma_dag_exchange`` route (``smem`` adds the
+    warp mode's register-routed operands' exchange tiles; the tensor-memory
+    mode's shared memory counts every exchange tile in either route), and
+    ``store`` / ``loads`` the ``cute_mma_dag_store`` / ``cute_mma_dag_loads``
+    routes, which decide which of the warp mode's tiles its planner
+    allocates under ``smem`` (``mma_dag_warp_smem``).
     """
     if any(axis.dynamic for axis in facts.axes) and (
         persistent
@@ -4656,8 +4848,11 @@ def mma_dag_config_reason(
     # shares its registers with it).
     words = max(sum(frag_words[slot] for slot in group) for group in facts.live_groups)
     regs = words // (32 * warps)
+    # (One layout solution at these sizes for every count below.)
+    solution: tuple[Layouts, tuple[str, ...], int] | None = None
     if facts.vecs:
-        layouts, _routes, _bytes = mma_dag_layout_solution(facts, resolved, warps)
+        solution = mma_dag_layout_solution(facts, resolved, warps)
+        layouts = solution[0]
         if mma_dag_vec_violations(facts, resolved, layouts, warps):
             return Reason(
                 f"{warps} warps cannot split the fragments of a vector reduction "
@@ -4669,18 +4864,33 @@ def mma_dag_config_reason(
             f"the live fragments need {regs} registers per thread over {warps} "
             f"warps (limit {MMA_DAG_MAX_FRAG_REGS})"
         )
-    live = regs + mma_dag_transient_regs(facts, resolved, warps)
+    if solution is None and facts.edges:
+        solution = mma_dag_layout_solution(facts, resolved, warps)
+    live = regs + mma_dag_transient_regs(facts, resolved, warps, solution=solution)
     if live > MMA_DAG_MAX_LIVE_REGS:
         return Reason(
             f"the fragments and one dot's operand words need {live} registers "
             f"per thread over {warps} warps (limit {MMA_DAG_MAX_LIVE_REGS})"
         )
     if aux == MMA_DAG_AUX_RING:
-        base = mma_dag_smem_estimate(facts, resolved, stages, warps, derived)
+        base = mma_dag_smem_estimate(
+            facts, resolved, stages, warps, derived, solution=solution
+        )
         _bytes, reason = mma_dag_aux_estimate(facts, resolved, stages, 32 * warps, base)
         if reason is not None:
             return Reason(reason, MMA_DAG_AUX_KEY)
-    smem = mma_dag_smem_estimate(facts, resolved, stages, warps, derived, aux)
+    smem = mma_dag_warp_smem(
+        facts,
+        resolved,
+        stages,
+        warps,
+        derived,
+        aux,
+        exchange,
+        store,
+        loads,
+        solution=solution,
+    )
     if facts.smem_capacity and smem > facts.smem_capacity:
         return Reason(
             f"{stages} stages of operand tiles need {smem} B of shared memory "
@@ -5178,17 +5388,28 @@ def mma_dag_owner_knobs(
     sizes: Mapping[int, object],
     warps: int | None,
     stages: int | None,
+    *,
+    exchange: str = MMA_DAG_EXCHANGE_AUTO,
+    store: str = MMA_DAG_STORE_STAGED,
+    loads: str = MMA_DAG_LOADS_TMA,
 ) -> tuple[int, int] | None:
     """The warps and stages a config of an owner-only program
     (``CuteMmaDagFacts.owner_only``) runs its tiles at where it names none
     (``None``): the most warps that tile the fragments within the register
-    budget and the deepest ring that fits, as the seeds choose them; a
+    budget and the deepest ring that fits, as the seeds choose them, under
+    the config's ``exchange`` / ``store`` / ``loads`` routes (the shared
+    memory the warp mode's admission charges, ``mma_dag_warp_smem``); a
     named one is kept.  None when no choice runs the tiles."""
     for w in sorted(MMA_DAG_WARP_CHOICES, reverse=True) if warps is None else (warps,):
         for s in (
             sorted(MMA_DAG_STAGE_CHOICES, reverse=True) if stages is None else (stages,)
         ):
-            if mma_dag_config_reason(facts, sizes, w, s) is None:
+            if (
+                mma_dag_config_reason(
+                    facts, sizes, w, s, exchange=exchange, store=store, loads=loads
+                )
+                is None
+            ):
                 return w, s
     return None
 
@@ -5285,6 +5506,18 @@ def _seed_two_per_sm(
     ) >= 2
 
 
+def mma_dag_seed_store(facts: CuteMmaDagFacts) -> str:
+    """The ``cute_mma_dag_store`` of the warp mode's seeds
+    (``MmaDagSeedPlanner.configs``): the fragment pairs where a loop
+    snapshot is fp32 (8-byte pairs either way), the staging tile
+    otherwise."""
+    return (
+        MMA_DAG_STORE_DIRECT
+        if any(elem_bytes == 4 for _rows, _cols, elem_bytes in facts.staging)
+        else MMA_DAG_STORE_STAGED
+    )
+
+
 def mma_dag_seed_variants(
     facts: CuteMmaDagFacts,
     ranked: Sequence[tuple[dict[int, int], int, int]],
@@ -5348,9 +5581,19 @@ def mma_dag_seed_variants(
             )
         )
 
+    # (A variant is checked under the routes its seed config carries: the
+    # seeds' store, the default loads.)
+    store = mma_dag_seed_store(facts)
+
     def add(candidate: Mapping[int, int], w: int, st: int, exchange: str) -> None:
         key = (tuple(sorted(candidate.items())), w, st, exchange)
-        if key in seen or mma_dag_config_reason(facts, candidate, w, st) is not None:
+        if (
+            key in seen
+            or mma_dag_config_reason(
+                facts, candidate, w, st, exchange=exchange, store=store
+            )
+            is not None
+        ):
             return
         seen.add(key)
         variants.append((dict(candidate), w, st, exchange))
@@ -11284,8 +11527,9 @@ def mma_dag_pass_chains(program: MmaDagProgram) -> dict[Node, tuple[Derived, ...
     the staged sources.  Root node -> the chain's derived steps, leaves
     first.  Anything else keeps the register-direct derived fragment and
     its exchange tile.  (Whether the sources prove 16-byte aligned for the
-    staging copies is the planner's: the bound alignment facts are not
-    known when the admission facts are taken.)"""
+    staging copies is the planner's: a chain whose sources cp.async cannot
+    stage keeps its exchange route, which the admission facts record per
+    loads route, ``TileFacts.pass_lane`` / ``pass_tma``.)"""
     by_node = {derived.node: derived for derived in program.derived}
     readers = _frag_readers(program)
     chains: dict[Node, tuple[Derived, ...]] = {}
@@ -11602,18 +11846,33 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
     seen: set[tuple[object, ...]] = set()
     # Exchange-tile keys numbered as ``mma_dag_frag_edges`` numbers them.
     edge_keys: dict[tuple[object, ...], int] = {}
+    # The derived tiles the warp planner stages, by loads route.
+    lane_routes = mma_dag_derived_routes(env, program, MMA_DAG_LOADS_LANE)
+    tma_routes = mma_dag_derived_routes(env, program, MMA_DAG_LOADS_TMA)
+
+    def chain_staged(operand: Operand, routes: dict[Node, str]) -> bool:
+        root = program.chain_root(operand)
+        return root is not None and all(
+            routes.get(access.node) == DERIVED_SHARED
+            for access in program.chain_loads(root)
+        )
+
     for dot in program.dots:
         for operand in (dot.a, dot.b):
             if operand.chain_key in seen:
                 continue
             seen.add(operand.chain_key)
             source_bytes = 0
+            source_async = False
+            source_cols = -1
             if (
                 operand.load is not None
                 and operand.load.dtype != operand.dtype
                 and not operand.register_convert
             ):
                 source_bytes = operand.load.dtype.itemsize
+                source_async = async_route_reason(env, operand) is None
+                source_cols = operand.load.tile_dims[operand.cols_pos].index
             frame = program.operand_frame(dot, operand)
             tiles.append(
                 TileFacts(
@@ -11637,6 +11896,10 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                     and frame == -1
                     and program.read_within_one_root_segment(operand.chain_key),
                     pass_ring=program.chain_root(operand) is not None,
+                    pass_lane=chain_staged(operand, lane_routes),
+                    pass_tma=chain_staged(operand, tma_routes),
+                    source_async=source_async,
+                    source_cols=source_cols,
                 )
             )
     # Derived values' tiles ride the ring too (read per lane from the slot);
@@ -11648,6 +11911,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 derived_loads.setdefault(access.node, (derived, access))
     for derived, access in derived_loads.values():
         rows, cols = access.tile_dims
+        staged = lane_routes[access.node] == DERIVED_SHARED
         tiles.append(
             TileFacts(
                 rows.index,
@@ -11655,11 +11919,13 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 access.dtype.itemsize,
                 True,
                 frame=derived.loop,
+                lane_staged=staged,
+                tma_staged=staged,
             )
         )
     # The epilogue values' loop-invariant tiles: one copy in the root frame
-    # (counted whatever the loads route: a config legal under ``tma`` is
-    # legal under ``lane``).
+    # (``mma_dag_smem_estimate`` counts them whatever the loads route: a
+    # config legal under ``tma`` is legal under ``lane``).
     fixed_loads: dict[Node, tuple[Derived, Access]] = {}
     for derived in program.derived:
         for access in derived.loads:
@@ -11667,7 +11933,16 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 fixed_loads.setdefault(access.node, (derived, access))
     for _derived, access in fixed_loads.values():
         rows, cols = access.tile_dims
-        tiles.append(TileFacts(rows.index, cols.index, access.dtype.itemsize, False))
+        tiles.append(
+            TileFacts(
+                rows.index,
+                cols.index,
+                access.dtype.itemsize,
+                False,
+                lane_staged=False,
+                tma_staged=tma_routes[access.node] == DERIVED_SHARED,
+            )
+        )
     snapshots = [
         store
         for store in program.stores
@@ -11793,6 +12068,11 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
             for loop in program.loops
         ),
         staging_frames=tuple(store.loop for store in snapshots),
+        # (Sixteen columns hold whole packets of any element size: the
+        # config's columns are counted per config.)
+        staging_stageable=tuple(
+            staged_store_reason(env, store, 16) is None for store in snapshots
+        ),
         element_staging=element_staging,
         vecs=tuple(
             VecFacts(
@@ -12394,6 +12674,40 @@ def mma_dag_bound_masks(
     return masks
 
 
+def mma_dag_derived_routes(
+    env: CompileEnvironment, program: MmaDagProgram, loads_mode: str
+) -> dict[Node, str]:
+    """The warp planner's route of every derived value's tile load (by load
+    node) under ``cute_mma_dag_loads=loads_mode``: ``DERIVED_SHARED`` or
+    ``DERIVED_GLOBAL``."""
+    routes: dict[Node, str] = {}
+    for derived in program.derived:
+        for access in derived.loads:
+            # The derived value's tile rides the ring when it varies with
+            # the value's own innermost loop and cp.async can stage it;
+            # otherwise each lane loads its pairs from global memory at the
+            # fragment coordinates.  A load node has one route, read by
+            # every value that reads the tile: one that some reader loads
+            # per lane is loaded per lane by all of them (staged for the
+            # others, it would ride a ring it does not vary with, beside
+            # its root-frame copy).
+            if routes.get(access.node) == DERIVED_GLOBAL:
+                continue
+            routes[access.node] = (
+                DERIVED_SHARED
+                if (
+                    program.ring_derived_load(derived, access)
+                    or (
+                        program.fixed_derived_load(derived, access)
+                        and loads_mode == MMA_DAG_LOADS_TMA
+                    )
+                )
+                and async_tile_reason(env, access, 1) is None
+                else DERIVED_GLOBAL
+            )
+    return routes
+
+
 def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | None:
     """The plan for ``config`` (None when the knob is off); raises
     ``BackendUnsupported`` when the knob is on but the kernel or the config
@@ -12634,25 +12948,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
     bound_masks = mma_dag_bound_masks(program, sizes)
     if mma_dag_vec_violations(facts, sizes, layouts, warps):
         raise _decline("the warp layouts cannot carry a vector reduction")
-    derived_routes: dict[Node, str] = {}
-    for derived in program.derived:
-        for access in derived.loads:
-            # The derived value's tile rides the ring when it varies with
-            # the value's own innermost loop and cp.async can stage it;
-            # otherwise each lane loads its pairs from global memory at the
-            # fragment coordinates.
-            derived_routes[access.node] = (
-                DERIVED_SHARED
-                if (
-                    program.ring_derived_load(derived, access)
-                    or (
-                        program.fixed_derived_load(derived, access)
-                        and loads_mode == MMA_DAG_LOADS_TMA
-                    )
-                )
-                and async_tile_reason(env, access, 1) is None
-                else DERIVED_GLOBAL
-            )
+    derived_routes = mma_dag_derived_routes(env, program, cast("str", loads_mode))
     for dot in program.dots:
         for operand in (dot.a, dot.b):
             if operand.kind == "frag":
@@ -12811,13 +13107,16 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
             staging_bytes += (
                 sizes[rows.index] * sizes[cols.index] * store.access.dtype.itemsize
             )
-        smem = mma_dag_smem_estimate(
+        smem = mma_dag_warp_smem(
             facts,
             sizes,
             stages,
             warps,
             cast("str", derived_mode),
             cast("str", aux_mode),
+            cast("str", exchange_mode),
+            cast("str", store_mode),
+            cast("str", loads_mode),
         )
         if smem + staging_bytes > facts.smem_capacity:
             element_stores = ()
@@ -12889,11 +13188,23 @@ def tma_tile_source(load: Access, cols_pos: int) -> bool:
 
 def mma_dag_fixed_derived(program: MmaDagProgram) -> bool:
     """Whether an epilogue value reads a loop-invariant 2-D tile with
-    contiguous columns (the alignment check is per config, the planner's)."""
+    contiguous columns that no other value loads per lane (the alignment
+    check is per config, the planner's; a tile one reader loads per lane
+    every reader does, ``mma_dag_derived_routes``)."""
+    per_lane = {
+        access.node
+        for derived in program.derived
+        for access in derived.loads
+        if not (
+            program.ring_derived_load(derived, access)
+            or program.fixed_derived_load(derived, access)
+        )
+    }
     return any(
         access.index_map is None
         and program.fixed_derived_load(derived, access)
         and access.tile_dim_strides[1] == 1
+        and access.node not in per_lane
         for derived in program.derived
         for access in derived.loads
     )
@@ -13237,6 +13548,7 @@ __all__ = [
     "mma_dag_aux_stage",
     "mma_dag_config_reason",
     "mma_dag_ctas_per_sm",
+    "mma_dag_derived_routes",
     "mma_dag_facts",
     "mma_dag_frag_edges",
     "mma_dag_frag_regs",
@@ -13244,15 +13556,18 @@ __all__ = [
     "mma_dag_live_slots",
     "mma_dag_load_hints",
     "mma_dag_pass_chains",
+    "mma_dag_planned_smem",
     "mma_dag_repair",
     "mma_dag_ring_loops",
     "mma_dag_seed_configs",
+    "mma_dag_seed_store",
     "mma_dag_seed_warps",
     "mma_dag_smem_estimate",
     "mma_dag_staged_loads",
     "mma_dag_tma_slots",
     "mma_dag_transient_regs",
     "mma_dag_warp_layout",
+    "mma_dag_warp_smem",
     "plan_mma_dag",
     "solve_mma_dag_layouts",
     "staged_store_reason",

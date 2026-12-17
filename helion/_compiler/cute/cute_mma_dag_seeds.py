@@ -78,7 +78,6 @@ from .cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
 from .cute_mma_dag import MMA_DAG_SPLIT_KEY
 from .cute_mma_dag import MMA_DAG_STAGES_KEY
-from .cute_mma_dag import MMA_DAG_STORE_DIRECT
 from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
 from .cute_mma_dag import MMA_DAG_TCGEN05
@@ -96,6 +95,7 @@ from .cute_mma_dag import mma_dag_cta_count
 from .cute_mma_dag import mma_dag_pass_warps_lead
 from .cute_mma_dag import mma_dag_pass_warps_reason
 from .cute_mma_dag import mma_dag_seed_configs
+from .cute_mma_dag import mma_dag_seed_store
 from .cute_mma_dag import mma_dag_seed_variants
 from .cute_mma_dag import paged_attention_key_clip_choices
 from .cute_mma_dag import paged_attention_page_order_choices
@@ -1000,11 +1000,7 @@ class MmaDagSeedPlanner:
         block_ids = spec.block_sizes.valid_block_ids()
         default_sizes = spec.default_config().config.get("block_sizes", [])
         assert isinstance(default_sizes, list)
-        store = (
-            MMA_DAG_STORE_DIRECT
-            if any(elem_bytes == 4 for _rows, _cols, elem_bytes in facts.staging)
-            else MMA_DAG_STORE_STAGED
-        )
+        store = mma_dag_seed_store(facts)
         eviction_length = spec.load_eviction_policies.length
         streamed_epilogue = (
             spec.cute_mma_dag_epilogue is not None
