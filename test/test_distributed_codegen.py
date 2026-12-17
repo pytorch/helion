@@ -1197,6 +1197,7 @@ class TestInbandCodegen(TestCase):
         for poll in polls:
             self.assertIn("threadsPerWarp = [1, 32], warpsPerCTA = [4, 1]", lanes(poll))
 
+    @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
     def test_a_small_push_takes_its_value_layout(self) -> None:
         """A push of fewer values than the CTA has threads (32 row sums, their
         rows cast to int64 indices) from a reduction, whose layout the value
