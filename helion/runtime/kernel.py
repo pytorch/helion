@@ -37,6 +37,7 @@ import weakref
 import numpy as np
 import sympy
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch._dynamo.source import AttrSource
 from torch._dynamo.source import GetItemSource
 from torch._dynamo.source import LocalSource
@@ -68,6 +69,7 @@ from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import registry_generation
 from .._compiler.compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from .._compiler.compile_environment import STORAGE_BASE_ALIGNMENT
+from .._compiler.compile_environment import CodegenFacts
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import _concrete_tensor_satisfies_alignment_guard
 from .._compiler.compile_environment import _is_supported_tensor_input_source
@@ -5980,6 +5982,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         self._rolled_fallbacks: ConfigCache[Config] = ConfigCache()
         # Shape guards recorded past this index come from code generation.
         self._bind_guard_count = 0
+        # The shape facts the first code generation started from, which every
+        # later one starts from too where the backend's renders start alike
+        # (``_start_codegen``).
+        self._codegen_facts: CodegenFacts | None = None
         # Backend specialization descriptors recorded per generated config
         # (``Backend.after_codegen``; CuTe: hint-sized reduction extents).
         self._cute_reduction_extents: ConfigCache[tuple[Hashable, ...]] = ConfigCache()
@@ -6432,7 +6438,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             raise exc.RefEagerModeCodePrintError
         if config is None:
             config = self._require_implicit_config()
-        with self.env, measure("BoundKernel.to_code"):
+        renders_start_alike = self.env.backend.renders_start_alike()
+        # The guard facts of a render whose backend starts renders alike,
+        # published once the compile lock is released (below).
+        guarded_facts: list[PreparedMetadataSpecializationExtractor] | None = None
+        with (
+            # Where renders start alike, Dynamo's compile lock keeps other
+            # threads' renders of the binding out (``_start_codegen``). It is
+            # taken before the environment is entered, the order of a
+            # torch.compile, which holds it around its backend.
+            compile_lock if renders_start_alike else contextlib.nullcontext(),
+            self.env,
+            measure("BoundKernel.to_code"),
+        ):
             # Work on a copy so the caller's Config is not mutated with defaults
             # specific to this BoundKernel's config_spec.
             if options is not None and not options.allow_helion_deps:
@@ -6462,6 +6480,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             ):
 
                 def render(config: Config) -> ast.Module:
+                    self._start_codegen()
                     self.env.backend.before_codegen(self, config)
                     # pyrefly: ignore [bad-argument-type]
                     return generate_ast(self.host_function, config, emit_repro_caller)
@@ -6478,7 +6497,14 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         raise
                     root = checked
                 # Code generation can guard on input sizes too.
-                self._publish_guarded_input_facts()
+                if renders_start_alike:
+                    # Taken now, while no other render can restore the shape
+                    # facts, and published after the compile lock is
+                    # released: publishing takes the kernel's bind lock,
+                    # which a bind holds while it waits for the compile lock.
+                    guarded_facts = self._guarded_input_facts_to_publish()
+                else:
+                    self._publish_guarded_input_facts()
                 self.env.backend.after_codegen(self, config)
             if output_origin_lines is None:
                 output_origin_lines = self.settings.output_origin_lines
@@ -6497,6 +6523,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 body_start = len(root.body)
             body_root = ast.Module(body=root.body[body_start:], type_ignores=[])
             ast.fix_missing_locations(body_root)
+        if guarded_facts is not None:
+            self.kernel._publish_guard_facts(self, guarded_facts)
         # Export after codegen and outside the fake-tensor environment: backends
         # may capture launch metadata before rewriting the module. Check jax_fn
         # first because it supports both dependency modes.
@@ -7598,10 +7626,43 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             extractors.append((("host_modes_trusted",), _HostModesTrustedExtractor()))
         return extractors
 
+    def _start_codegen(self) -> None:
+        """Start code generation from the shape facts the first one started
+        from, where the backend's renders start alike
+        (``Backend.renders_start_alike``).  The caller then holds Dynamo's
+        compile lock, which keeps other threads' renders out: ``to_code``
+        until it has taken the guard facts to publish, which a concurrent
+        restore would otherwise take from under code specialized by them,
+        ``render_inductor_ast`` (which publishes none) past the render.
+        Code generation
+        guards on input sizes (``size == 1`` where a tile indexes a dim,
+        ``CompileEnvironment.resolve_broadcast_dim``), which replaces symbols
+        in the ShapeEnv; each such guard keys the binding
+        (``_publish_guarded_input_facts``), but left in place it would also
+        reach the code of every config generated after it, which then
+        differs from that config's code generated first, as in a fresh
+        process."""
+        if not self.env.backend.renders_start_alike():
+            return
+        if self._codegen_facts is None:
+            self._codegen_facts = self.env.codegen_facts()
+        else:
+            self.env.restore_codegen_facts(self._codegen_facts)
+
     def _publish_guarded_input_facts(self) -> None:
         """Extend the dispatch schema with guard facts it does not check yet."""
+        if (facts := self._guarded_input_facts_to_publish()) is not None:
+            self.kernel._publish_guard_facts(self, facts)
+
+    def _guarded_input_facts_to_publish(
+        self,
+    ) -> list[PreparedMetadataSpecializationExtractor] | None:
+        """The guard facts ``_publish_guarded_input_facts`` would publish now,
+        or None where a binding publishes none (one the kernel's dispatch
+        does not manage, or a render worker's)."""
         if self._cache_managed and not in_render_worker():
-            self.kernel._publish_guard_facts(self, self._guarded_input_facts())
+            return self._guarded_input_facts()
+        return None
 
     def _guarded_input_facts(
         self,
