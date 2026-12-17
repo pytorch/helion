@@ -26,6 +26,7 @@ would sit in a branch.
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import gc
 import itertools
@@ -34,6 +35,7 @@ import re
 import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 import sympy
@@ -49,9 +51,12 @@ from helion._compiler.ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from helion._compiler.ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
+from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute.block_uniform import block_uniform
+from helion._compiler.cute.lane_loops import barriers as lane_barriers
 from helion._compiler.cute.lane_loops import placement as lane_placement
 from helion._compiler.cute.lane_loops import root_passes as lane_root_passes
+from helion._compiler.cute.lane_loops import statements as lane_statements
 from helion._compiler.cute.lane_loops.barriers import add_thread_barriers
 from helion._compiler.cute.lane_loops.markers import HELION_LANE_KEPT_ATTR
 from helion._compiler.cute.lane_loops.markers import _create_lane_loop
@@ -2688,6 +2693,51 @@ def test_gathered_address_rules() -> None:
         masks=frozenset(),
     )
     assert _kinds(items) == ["stmt", "stmt", "sync", "stmt"], items  # pyrefly: ignore [bad-argument-type]
+
+
+def test_statement_facts_walk_each_statement_once() -> None:
+    # The lane nests of a large kernel hold thousands of statements, so a
+    # walk of a statement serves every fact drawn from it: its reads and
+    # writes, tensor mentions and subscript assignments while it is
+    # analyzed, and its accesses for the guards, terms and packets of the
+    # barrier pass.
+    calls: collections.Counter[tuple[str, int, int]] = collections.Counter()
+
+    def counted(name: str, original: Callable[..., object]) -> Callable[..., object]:
+        def wrapper(node: ast.AST, packets: object = None) -> object:
+            calls[name, id(node), id(packets) if packets else 0] += 1
+            return original(node) if packets is None else original(node, packets)
+
+        return wrapper
+
+    statement = ast.parse(
+        f"{_pointer('x', 'indices_0', 'indices_1')}.store(x_stage[indices_1])"
+    ).body[0]
+    with (
+        patch.object(ReadWrites, "from_ast", counted("from_ast", ReadWrites.from_ast)),
+        patch.object(
+            lane_statements,
+            "_tensor_mentions",
+            counted("mentions", lane_statements._tensor_mentions),
+        ),
+        patch.object(
+            lane_statements,
+            "_subscript_assignments",
+            counted("subscripts", lane_statements._subscript_assignments),
+        ),
+    ):
+        _analyze(0, statement, {})
+    assert {
+        name: count for (name, node, _), count in calls.items() if node == id(statement)
+    } == {"from_ast": 1, "mentions": 1, "subscripts": 1}
+    calls.clear()
+    with patch.object(
+        lane_barriers,
+        "_access_addresses",
+        counted("addresses", lane_barriers._access_addresses),
+    ):
+        _lane_nest(_gather_body("column"))
+    assert calls and max(calls.values()) == 1, calls
 
 
 _ROW_DEFINITIONS = (

@@ -48,6 +48,7 @@ from ...ast_read_writes import HELION_LANE_ORDERED_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
 from .._ast_pass_utils import _is_proven_relocatable_call
+from .._ast_pass_utils import _rw_reads
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import is_cta_reduce_call
@@ -66,6 +67,7 @@ from .owner_guards import _memory_write_calls
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
@@ -622,19 +624,27 @@ def _address_base(address: ast.AST) -> ast.AST:
 _STATEMENT_LISTS = ("body", "handlers", "orelse", "finalbody", "cases")
 
 
-def _held_pointer_tensors(statements: list[ast.AST]) -> dict[int, frozenset[str]]:
+def _held_pointer_tensors(
+    statements: list[ast.AST],
+    writes: Callable[[ast.AST], Collection[str]] | None = None,
+) -> dict[int, frozenset[str]]:
     """The tensors of the stores in ``statements`` through a pointer held in
     a name that an assignment ahead of the store in ``statements``, on every
     path to it, binds directly from a tensor's iterator
     (``ptr = buf.iterator + offset`` names ``buf``), by the id of the store
     call.  A pointer of any other origin (``cute.make_ptr`` of an address,
-    a name bound outside ``statements``) is not followed."""
+    a name bound outside ``statements``) is not followed.  ``writes`` gives
+    a statement's ``ReadWrites`` writes where the caller has them."""
     result: dict[int, frozenset[str]] = {}
 
     def walk(statements: list[ast.AST], bound: dict[str, frozenset[str]]) -> None:
         bound = dict(bound)
         for statement in statements:
-            written = ReadWrites.from_ast(statement).writes
+            written = (
+                ReadWrites.from_ast(statement).writes
+                if writes is None
+                else writes(statement)
+            )
             lists = [
                 children
                 for field in _STATEMENT_LISTS
@@ -676,6 +686,8 @@ def _tensor_accesses(
     skip: Callable[[ast.Call], bool] | None = None,
     unnamed_writes: frozenset[str] | None = None,
     held: Mapping[int, frozenset[str]] | None = None,
+    mentions: collections.Counter[str] | None = None,
+    subscripts: tuple[collections.Counter[str], set[str]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """The tensor names ``node`` reads and the ones it writes.
 
@@ -688,9 +700,11 @@ def _tensor_accesses(
     of the body, ``held``, or else of ``node``).  A write whose tensor no name tells
     (``_writes_an_unnamed_tensor``) writes ``unnamed_writes`` where the
     caller gives them (every tensor of the body), else none but the tensors
-    its address's offset names.
+    its address's offset names.  ``mentions`` and ``subscripts`` are
+    ``node``'s ``_tensor_mentions`` and ``_subscript_assignments`` where the
+    caller has them.
     """
-    read = _tensor_mentions(node)
+    read = _tensor_mentions(node) if mentions is None else collections.Counter(mentions)
     written: set[str] = set()
     if held is None:
         held = _held_pointer_tensors([node])
@@ -718,7 +732,7 @@ def _tensor_accesses(
                 and not _addressed_tensors(_address_base(address))
             ):
                 written |= unnamed_writes
-    plain, updated = _subscript_assignments(node)
+    plain, updated = _subscript_assignments(node) if subscripts is None else subscripts
     written |= set(plain) | updated
     read.subtract(plain)
     return {name for name, count in read.items() if count > 0}, written
@@ -1072,7 +1086,9 @@ def _defining_load(
     )
 
 
-def _access_regions(node: ast.AST) -> dict[str, tuple[_Region, ...]]:
+def _access_regions(
+    node: ast.AST, mentions: collections.Counter[str] | None = None
+) -> dict[str, tuple[_Region, ...]]:
     """The regions the memory-op codegen recorded on ``node``'s accesses, per tensor.
 
     ``language/memory_ops.py`` tags a load or store call with the elements the
@@ -1090,7 +1106,8 @@ def _access_regions(node: ast.AST) -> dict[str, tuple[_Region, ...]]:
             continue
         for tensor in _addressed_tensors(address):
             tagged[tensor].append(regions)
-    mentions = _tensor_mentions(node)
+    if mentions is None:
+        mentions = _tensor_mentions(node)
     return {
         tensor: tuple(regions)
         for tensor, regions in tagged.items()
@@ -1260,6 +1277,7 @@ def _exposed_reads(
     renames: Mapping[str, str],
     *,
     loop_bodies: bool = False,
+    reads: Callable[[ast.AST], Collection[str]] = _rw_reads,
 ) -> frozenset[str]:
     """Canonical names ``statements`` may read before assigning them.
 
@@ -1268,11 +1286,13 @@ def _exposed_reads(
     treated as reading everything it reads first, or with ``loop_bodies``
     what its header and its body do (a body reading a name it assigned
     before reads that iteration's value; what it assigns may never run).
+    ``reads`` gives a node's ``ReadWrites`` reads.
     """
     return exposed_reads(
         statements,
         defined=defined,
         renames=renames,
+        reads=reads,
         loops="may_skip" if loop_bodies else "opaque",
     )
 
@@ -1421,17 +1441,35 @@ def _analyze(
             fence=True,
         )
 
+    # Each walk of ``node`` below runs once: its reads and writes, its tensor
+    # mentions, its subscript assignments and its calls serve every fact
+    # that needs them.
     rw = ReadWrites.from_ast(node)
-    read, written = _tensor_accesses(node, unnamed_writes=unnamed_writes, held=held)
+
+    def node_reads(child: ast.AST) -> Collection[str]:
+        return rw.reads if child is node else _rw_reads(child)
+
+    def node_writes(child: ast.AST) -> Collection[str]:
+        return rw.writes if child is node else ReadWrites.from_ast(child).writes
+
+    mentions = _tensor_mentions(node)
+    subscripts = _subscript_assignments(node)
+    if held is None:
+        held = _held_pointer_tensors([node], node_writes)
+    read, written = _tensor_accesses(
+        node,
+        unnamed_writes=unnamed_writes,
+        held=held,
+        mentions=mentions,
+        subscripts=subscripts,
+    )
+    names = set(mentions)
     # A store through a held pointer or of unknown origin accesses the
     # tensors ``_tensor_accesses`` gives it, which it does not name.
-    tensors = canonical(_tensor_names(node) | written)
-    plain, updated = _subscript_assignments(node)
-    atomics = [
-        call
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call) and _is_atomic_call(call)
-    ]
+    tensors = canonical(names | written)
+    plain, updated = subscripts
+    calls = [call for call in ast.walk(node) if isinstance(call, ast.Call)]
+    atomics = [call for call in calls if _is_atomic_call(call)]
     atomic = (
         bool(atomics)
         and _is_movable(node, also=lambda call: _is_atomic_call(call) or reduced(call))
@@ -1451,9 +1489,8 @@ def _analyze(
     )
     unknown = [
         call
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call)
-        and not (
+        for call in calls
+        if not (
             _is_plain_store(call)
             or _is_plain_load(call)
             or _is_list_append(call)
@@ -1466,7 +1503,7 @@ def _analyze(
     opaque = frozenset().union(*(_tensor_names(call) for call in unknown))
     visible = _tensor_names_outside(node, unknown)
     if pinned and not unknown:
-        opaque = set(_tensor_names(node))
+        opaque = set(names)
     return _Statement(
         index,
         node,
@@ -1482,12 +1519,12 @@ def _analyze(
         uniform_lanes=uniform_lanes,
         partly_uniform_lanes=partly_uniform_lanes,
         subscripted=canonical(set(plain) | updated),
-        exposed_reads=_exposed_reads([node], frozenset(), renames),
+        exposed_reads=_exposed_reads([node], frozenset(), renames, reads=node_reads),
         opaque=canonical(opaque),
         visible=canonical(visible),
         regions={
             renames.get(tensor, tensor): regions
-            for tensor, regions in _access_regions(node).items()
+            for tensor, regions in _access_regions(node, mentions).items()
         },
         lane_ordered=canonical(getattr(node, HELION_LANE_ORDERED_ATTR, ())),
     )

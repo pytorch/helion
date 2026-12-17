@@ -21,6 +21,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute import predicated_element_loads
 from helion._compiler.cute.element_policy_loads import _assembly
 from helion._compiler.cute.gathered_bounds import _coordinate_lanes
 from helion._compiler.cute.gathered_bounds import mask_bounded_gather_positions
@@ -977,6 +978,46 @@ def test_rank_disagreement_preserves_the_common_tensor_element_type() -> None:
     assert not missing.python_operands_fit(
         ast.parse("peers.shape[1]", mode="eval").body
     )
+
+
+def test_loads_read_far_ahead_walk_each_statement_once() -> None:
+    """Each masked load looks for its select among the statements after it;
+    what those statements read and bind is found once for every load, so a
+    kernel that loads many elements before it reads them walks each of its
+    statements a few times, not once per load."""
+    loads = 32
+    source = "\n".join(
+        [
+            f"v{k} = (x.iterator + i + {k}).load() if m else cutlass.BFloat16(0)"
+            for k in range(loads)
+        ]
+        + [
+            f"t{k} = cutlass.Float32(v{k}) if m else cutlass.Float32(float('-inf'))"
+            for k in range(loads)
+        ]
+    )
+    with (
+        patch.object(
+            predicated_element_loads,
+            "_read_counts",
+            wraps=predicated_element_loads._read_counts,
+        ) as reads,
+        patch.object(
+            predicated_element_loads,
+            "binding_names",
+            wraps=predicated_element_loads.binding_names,
+        ) as bindings,
+    ):
+        out = _predicate(source)
+    # Every load takes its select's fill, and every select goes.
+    assert out.count(f"{_LOAD}(") == loads
+    assert out.count(f", {_NEG_INF_BF16})") == loads
+    assert " if m else " not in out
+    # The kernel's reads once, each load's mask, and each statement after a
+    # load (a folded select again once it is rewritten); about a load times
+    # the statements before.
+    assert reads.call_count <= 5 * loads
+    assert bindings.call_count <= 3 * loads
 
 
 def test_select_under_the_load_mask_gives_the_fill() -> None:

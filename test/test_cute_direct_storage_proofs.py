@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import cache
+import operator
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,15 +14,18 @@ import torch
 import helion
 from helion._compiler import runtime_tensor_guards as guards
 from helion._compiler.cute.fragment_dot import FragmentDotEmitter
+from helion._compiler.cute.register_loads import has_opaque_inline_asm
 from helion._compiler.cute.register_loads import host_load_is_readonly
 from helion._compiler.cute.selection.topk import CuteTopKPlan
 from helion._compiler.cute.selection.topk import topk_tensors_are_proven_disjoint
+from helion._compiler.device_ir import GraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
+from helion.language import _tracing_ops
 from helion.language._tracing_ops import _host_tensor
 from helion.language.memory_ops import load
 from helion.language.memory_ops import store
@@ -260,6 +265,35 @@ def test_readonly_host_load_proof_checks_every_join_origin(target, expected):
         graph.call_function(store, (output, [slice(None)], value, None))
         graph.output(None)
         assert host_load_is_readonly(value, env, [RootGraphInfo(0, graph)]) is expected
+
+
+@pytest.mark.parametrize("target, expected", [("second", True), ("selected", False)])
+@forbid_cuda_work()
+def test_readonly_host_load_proof_reads_the_graph_index(target, expected):
+    """A large kernel asks the read-only proof once per load, so it finds
+    the stores from each graph's index by target, without a walk of the
+    graphs' other nodes: here one in a loop's graph that became a store
+    after it was made."""
+    with _guarded_case("join") as (bound, _args, _descriptor):
+        env, host = bound.env, bound.host_function
+        root, body = torch.fx.Graph(), torch.fx.Graph()
+        source = root.call_function(_host_tensor, ("first",))
+        source.meta["val"] = host.local_types["first"].fake_value
+        loaded = root.call_function(load, (source, [slice(None)], None, None))
+        root.call_function(_tracing_ops._for_loop, (1, [0], [4], []))
+        root.output(None)
+        output = body.call_function(_host_tensor, (target,))
+        output.meta["val"] = host.local_types[target].fake_value
+        effect = body.call_function(operator.add, (output, 1.0))
+        effect.target = store
+        effect.args = (output, [slice(None)], 1.0, None)
+        body.output(None)
+        graphs = [RootGraphInfo(0, root), GraphInfo(1, body)]
+        with patch.object(
+            torch.fx.graph._node_list, "__iter__", side_effect=AssertionError
+        ):
+            assert host_load_is_readonly(loaded, env, graphs) is expected
+            assert not has_opaque_inline_asm(graphs)
 
 
 @forbid_cuda_work()

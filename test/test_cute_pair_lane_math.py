@@ -18,6 +18,7 @@ large, tiny and -inf entries.
 from __future__ import annotations
 
 import ast
+import collections
 import operator
 import textwrap
 from typing import TYPE_CHECKING
@@ -45,6 +46,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
 
     from helion.runtime.kernel import BoundKernel
 
@@ -113,6 +115,7 @@ def _same(source: str) -> str:
 # The pass on AST snippets
 # --------------------------------------------------------------------------
 
+_CONTAINERS_SETUP = f"frag = {_CONTAINERS['frag']}\n"
 _EXP_SUM = """\
 acc = cutlass.Float32(0)
 for v in cutlass.range_constexpr(4):
@@ -137,6 +140,29 @@ def test_exp_lanes_pair_and_keep_the_running_sum_in_lane_order() -> None:
         total = acc
         """
     assert _run(_EXP_SUM) == _same(expected)
+
+
+def test_the_whole_body_analyses_share_one_walk() -> None:
+    # A large kernel's body holds hundreds of thousands of nodes, so the
+    # analyses that read all of it iterate one walk of it (``_walked``) and
+    # share one map of each node's parent; each of them walked every
+    # statement again before, 22 or 23 walks of each statement here.
+    body = ast.parse(textwrap.dedent(_CONTAINERS_SETUP + _EXP_SUM)).body
+    walks: collections.Counter[int] = collections.Counter()
+    walk = ast.walk
+
+    def counted(node: ast.AST) -> Iterator[ast.AST]:
+        walks[id(node)] += 1
+        return walk(node)
+
+    with patch.object(ast, "walk", counted):
+        paired = pair_lane_math.pair_lane_math(
+            list(body), fast_math=False, target_device_capability=(10, 0)
+        )
+    assert any(EXP_PAIR in ast.unparse(statement) for statement in paired)
+    assert max(walks[id(statement)] for statement in body) <= 5, [
+        walks[id(statement)] for statement in body
+    ]
 
 
 @pytest.mark.parametrize(
