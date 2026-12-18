@@ -172,7 +172,7 @@ def _metadata_value(node: ast.expr, values: dict[str, object]) -> object:
 
 def _prelude(
     host: HostFunction,
-) -> tuple[dict[str, _Memory], set[str], dict[str, object]]:
+) -> tuple[dict[str, _Memory], dict[str, ast.Call | None], dict[str, object]]:
     memory = {
         name: _Memory(value.dtype, value.ndim, False)
         for name, value in host.params.arguments.items()
@@ -180,10 +180,11 @@ def _prelude(
     }
     values = dict(host.params.arguments)
     metadata = set(values) - set(memory)
+    promoted: dict[str, ast.Call] = {}
     bound = _bound_names(host)
     for statement in host.body:
         if isinstance(statement, ast.For):
-            return memory, metadata, values
+            return memory, {name: promoted.get(name) for name in metadata}, values
         if isinstance(statement, ast.Expr) and isinstance(
             statement.value, ast.Constant
         ):
@@ -236,6 +237,25 @@ def _prelude(
             continue
         if not _metadata_expression(value, set(memory), metadata, host, bound):
             raise _Decline
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Call)
+            and _global_value(value.func, host, bound) is torch.promote_types
+            and len(value.args) == 2
+        ):
+            # Only rely on a dtype computed once, before the first grid.
+            # The metadata check above excludes keyword arguments.
+            if not any(
+                isinstance(item, ast.Name)
+                and item.id == target.id
+                and item is not target
+                and isinstance(item.ctx, (ast.Store, ast.Del))
+                for stmt in host.body
+                for item in ast.walk(stmt)
+            ):
+                # Resolve only when a reduction needs this dtype. Other
+                # promotions can contain operands the recipe cannot read.
+                promoted[target.id] = value
         resolved = _metadata_value(value, values)
         if len(names) > 1:
             if not isinstance(resolved, (list, tuple, torch.Size)) or len(
@@ -334,7 +354,7 @@ class _Recipe:
         self,
         host: HostFunction,
         memory: dict[str, _Memory],
-        metadata: set[str],
+        metadata: dict[str, ast.Call | None],
         row: str,
     ) -> None:
         self.host = host
@@ -345,6 +365,16 @@ class _Recipe:
         self.tiles = {row: "B"}
         self.feature: ast.expr | None = None
         self.flat: str | None = None
+
+    def dtype(self, node: ast.expr) -> torch.dtype:
+        if isinstance(node, ast.Name):
+            promoted = self.metadata.get(node.id)
+            if promoted is not None:
+                return torch.promote_types(
+                    _dtype(promoted.args[0], self.host, self.memory),
+                    _dtype(promoted.args[1], self.host, self.memory),
+                )
+        return _dtype(node, self.host, self.memory)
 
     def scalar(self, node: ast.expr) -> bool:
         if isinstance(node, ast.Constant):
@@ -473,6 +503,12 @@ class _Recipe:
         ):
             left, right = self.value(node.left), self.value(node.right)
             axes = _broadcast_axes(left.axes, right.axes)
+            # Right alignment can change when the operands have different
+            # ranks. For example [B,K,M] + [K,1] would become [B,F] + [F,1].
+            if _broadcast_axes(_mapped(left.axes), _mapped(right.axes)) != _mapped(
+                axes
+            ):
+                raise _Decline
             dtype = (
                 torch.promote_types(left.dtype, right.dtype)
                 if left.dtype is not None and right.dtype is not None
@@ -585,7 +621,7 @@ class _Recipe:
                 return _Value(
                     _copy(node),
                     axes,
-                    _dtype(node.keywords[0].value, self.host, self.memory),
+                    self.dtype(node.keywords[0].value),
                     positive_zero=True,
                 )
             if (
@@ -616,7 +652,7 @@ class _Recipe:
                 if node.func.attr == "float" and not node.args:
                     dtype = torch.float32
                 elif node.func.attr == "to" and len(node.args) == 1:
-                    dtype = _dtype(node.args[0], self.host, self.memory)
+                    dtype = self.dtype(node.args[0])
                 else:
                     raise _Decline
                 return _Value(
@@ -852,6 +888,13 @@ def _rewrite_nest(
     )
     result.iter.args = [_name(bound)]
     result.body = body
+    # Tile indices have been remapped. A bare use such as a factory
+    # shape or a tensor subscript would still refer to a removed loop.
+    if any(
+        isinstance(item, ast.Name) and item.id in (feature, jagged)
+        for item in ast.walk(result)
+    ):
+        raise _Decline
     return [length_assignment, result], reduction
 
 

@@ -128,103 +128,12 @@ def jagged_layer_norm_kernel(
     return out.reshape(total_L, M)
 
 
-# The tiled kernel, the module's ``jagged_layer_norm_kernel`` on the backends
-# other than CuTe (chosen below).
-_jagged_layer_norm_kernel_tiled = jagged_layer_norm_kernel
-
-
-# %%
-# The CuTe backend takes the kernel below, as the example had it before the
-# kernel above autotuned. A CuTe kernel that autotunes without given configs
-# takes CuTe's automatic structural policy, whose rewrites (nested-reduction
-# flattening among them) can change its loops and block sizes; with
-# ``autotune_effort="none"`` this one keeps the structural settings as they
-# are set. It has the tiled kernel's name, which names the code CuTe
-# generates for it.
-@helion.kernel(autotune_effort="none")
-def jagged_layer_norm_kernel(
-    x_values: torch.Tensor,  # [total_L, M] - compressed values
-    x_offsets: torch.Tensor,  # [B+1] - sequence start offsets
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """
-    ``jagged_layer_norm_kernel`` for the CuTe backend, at its default config
-    unless given one: the same arguments and result, but its statistics stay
-    in the values' dtype, so half-precision values fail to bind and float64
-    values are rounded to float32 before the mean is subtracted
-    (KNOWN_GAPS.md, cute-jagged-example-kernels-statistics).
-    """
-    total_L, M = x_values.shape
-    B = x_offsets.size(0) - 1
-
-    # Output tensor
-    out = torch.empty_like(x_values)
-
-    x_flat = x_values.view(-1)
-    out_flat = out.view(-1)
-
-    # Process sequences in tiles
-    for tile_b in hl.tile(B):
-        # Get sequence boundaries for this tile
-        starts = x_offsets[tile_b]
-        ends = x_offsets[tile_b.index + 1]
-        seq_lengths = ends - starts
-
-        # Initialize accumulators for mean and variance computation
-        mean_acc = hl.zeros([tile_b], dtype=x_values.dtype)
-        var_acc = hl.zeros([tile_b], dtype=x_values.dtype)
-
-        # First pass: compute mean
-        for tile_m in hl.tile(M):
-            row_sums = hl.zeros([tile_b, tile_m], dtype=x_values.dtype)
-            for tile_k in hl.jagged_tile(seq_lengths):
-                flat_indices = (starts[:, None] + tile_k.index[None, :])[:, :, None] * M
-                flat_indices = flat_indices + tile_m.index[None, None, :]
-                x_slice = hl.load(x_flat, [flat_indices])
-                row_sums = row_sums + x_slice.sum(dim=1)
-            mean_acc = mean_acc + row_sums.sum(dim=1)
-        seq_lengths_float = seq_lengths.to(x_values.dtype)
-        mean_acc = mean_acc / (seq_lengths_float * M)
-
-        # Second pass: compute variance
-        for tile_m in hl.tile(M):
-            var_sums = hl.zeros([tile_b, tile_m], dtype=x_values.dtype)
-            for tile_k in hl.jagged_tile(seq_lengths):
-                flat_indices = (starts[:, None] + tile_k.index[None, :])[:, :, None] * M
-                flat_indices = flat_indices + tile_m.index[None, None, :]
-                x_slice = hl.load(x_flat, [flat_indices])
-                centered = x_slice.to(torch.float32) - mean_acc[:, None, None]
-                var_sums = var_sums + (centered * centered).sum(dim=1)
-            var_acc = var_acc + var_sums.sum(dim=1)
-
-        # Compute variance and reciprocal standard deviation
-        variance = var_acc / (seq_lengths_float * M)
-        rstd = torch.rsqrt(variance + eps)
-
-        # Third pass: compute layernorm
-        for tile_m in hl.tile(M):
-            for tile_k in hl.jagged_tile(seq_lengths):
-                flat_indices = (starts[:, None] + tile_k.index[None, :])[:, :, None] * M
-                flat_indices = flat_indices + tile_m.index[None, None, :]
-                x_slice = hl.load(x_flat, [flat_indices])
-                normalized = (
-                    x_slice.to(torch.float32) - mean_acc[:, None, None]
-                ) * rstd[:, None, None]
-                hl.store(out_flat, [flat_indices], normalized.to(x_values.dtype))
-
-    return out.reshape(total_L, M)
-
-
-_jagged_layer_norm_kernel_cute = jagged_layer_norm_kernel
-
-# The backend that HELION_BACKEND selects when this module is imported picks
-# the module's ``jagged_layer_norm_kernel``. Rebinding the name (not a
-# wrapper function) keeps it a Kernel.
-jagged_layer_norm_kernel = (
-    _jagged_layer_norm_kernel_cute
-    if _jagged_layer_norm_kernel_cute.settings.backend == "cute"
-    else _jagged_layer_norm_kernel_tiled
-)
+# CuTe's automatic structural policy can change the loop nest and the
+# block sizes. Keep its default schedule unless a config is supplied.
+if jagged_layer_norm_kernel.settings.backend == "cute":
+    jagged_layer_norm_kernel = helion.kernel(
+        jagged_layer_norm_kernel.fn, autotune_effort="none"
+    )
 
 
 # %%
