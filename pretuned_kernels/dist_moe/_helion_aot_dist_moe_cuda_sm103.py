@@ -27,6 +27,9 @@ At 8 and 128 tokens per rank, BF16 training streams the W13 and W2
 weights in forward and input-gradient projections. Both weight gradients
 stream their output stores. The 128-token searches timed each contraction
 with the other five in the training sequence.
+BF16 training uses programmatic dependent launches for peer row
+copies, routing, expert offsets and all three gates. The copy and
+routing presets match one pointer per received row.
 For inference, GB300 measurements selected five stages for canonical
 MXFP8 W13 at 128 tokens per rank and for peer W2 at 8 tokens per rank.
 For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
