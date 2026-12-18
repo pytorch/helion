@@ -1,7 +1,7 @@
 """The packed MXFP8 GEMM that the CuTe backend's block-scaled tests compile
 natively (E4M3 operands, E8M0 scales packed four per int32 word in MN-major
 order, the caller's BF16 output), a config that lowers it to the SM100
-block-scaled MMA."""
+block-scaled MMA, and a seeded case of it."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from . import DEVICE
+from .packed_mxfp8 import pack_e8m0_scales
 import helion
 import helion.language as hl
 
@@ -65,3 +67,33 @@ def native_config(bound: BoundKernel, **changes: object) -> helion.Config:
     )
     values.update(changes)
     return helion.Config.from_dict(values)
+
+
+def packed_mxfp8_case(
+    m: int, n: int, k: int, seed: int
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """Arguments of ``packed_mxfp8`` in tensors of their own (the output
+    filled with NaN), and the BF16 product they hold."""
+    generator = torch.Generator(device=DEVICE).manual_seed(seed)
+
+    def side(rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        data = (torch.randn(rows, k, device=DEVICE, generator=generator) / 3).to(
+            torch.float8_e4m3fn
+        )
+        scales = torch.randint(
+            125,
+            129,
+            (rows, k // 32),
+            device=DEVICE,
+            dtype=torch.uint8,
+            generator=generator,
+        )
+        exact = data.double() * torch.exp2(scales.double() - 127).repeat_interleave(
+            32, dim=1
+        )
+        return data, pack_e8m0_scales(scales), exact
+
+    a, sa, exact_a = side(m)
+    b, sb, exact_b = side(n)
+    out = torch.full((m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16)
+    return (a, b, sa, sb, out), (exact_a @ exact_b.T).bfloat16()

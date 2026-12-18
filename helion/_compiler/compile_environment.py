@@ -3834,11 +3834,33 @@ class CompileEnvironment:
                 block_size_source=source,
             )
         )
+        # A tile or reduction has positive width even on an empty input.
+        # ShapeEnv needs to know this to cancel rows in rows * cols == rows * 64.
+        # A grid step can be negative. A unit tile only gets a lower bound
+        # so its axis survives tracing. Other literal widths are exact below.
+        if reuse_var is None and (
+            not isinstance(source, FixedBlockSizeSource)
+            or (
+                not source.grid_step
+                and (isinstance(source.value, torch.SymInt) or source.value == 1)
+            )
+        ):
+            # Initialize a fresh symbol as create_unbacked_symint does.
+            # Updating through constrain_range would also invalidate the
+            # cached resolutions of unrelated symbolic block sizes.
+            self.shape_env.var_to_range[info.symbol()] = ValueRanges(1, int_oo)
         if isinstance(source, FixedBlockSizeSource):
             if isinstance(source.value, torch.SymInt):
                 source_expr = _symint_expr(source.value)
                 if isinstance(source_expr, sympy.Symbol):
                     _constrain_unify(self.shape_env, source.value, info.var)
+                    # The solver can see either side of this alias.
+                    if not source.grid_step:
+                        resolved = source.value._sympy_()
+                        if isinstance(resolved, sympy.Symbol):
+                            self.shape_env.var_to_range[resolved] &= ValueRanges(
+                                1, int_oo
+                            )
                     # Match the block var's hint to the size it is now unified
                     # with, so both agree once the shared range is narrowed.
                     shape_env_var_hints(self.shape_env)[info.symbol()] = sympy.Integer(
@@ -3965,16 +3987,6 @@ class CompileEnvironment:
         source = _current_symbol_source()
         with self.shape_env.ignore_fresh_unbacked_symbols():
             sym = self.shape_env.create_unbacked_symint(source=source)
-            # self.shape_env.guards.append(
-            #     ShapeGuard(
-            #         sympy.Ne(sym._sympy_(), 0),
-            #         SLoc("create_block_var", current_location().format()),
-            #         True,
-            #     )
-            # )
-            # TODO(jansel): I was hoping the above would work, seems like some decomps require concrete values
-            #               to determine zeroness.  Figure out a better way to do this.
-
             shape_env_var_hints(self.shape_env)[_symint_sympy_symbol(sym)] = (
                 sympy.Integer(hint)
             )

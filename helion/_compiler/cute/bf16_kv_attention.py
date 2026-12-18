@@ -44,12 +44,12 @@ source's int32 pool row ``slot * C + col`` does not overflow; the runtime's byte
   below 2^31 with ``U = Lq / 4 + S - 1`` position groups (``Lq / 4`` for the one-segment spelling; the most CTAs
   of the launch's one-dimensional grid at any knob setting: 4 warps and the largest tail split; head and byte
   offsets are 64-bit) and every tensor contiguous, the binding's exact input metadata held;
-- with ``static_shapes=False`` (one launch that takes ``Lq`` at run time, any length of at least 1, also a fixed
-  one, which takes the static plan instead when these do not hold), int32 indexing (every input under 2^31
-  elements, which bounds ``Lq`` and the grid the launch computes from it), the pool's, ``seq_info``'s and the
-  query's head-dim layouts the source's specializations, a fresh output, and the query and the output with a unit
-  head-dim stride and a kv-head stride 16 times their q-head stride; the launch takes ``Lq`` and their q-head and row
-  strides as arguments (``_dynamic_layout_keyed``).
+- with ``static_shapes=False``, a query under 2^31 elements, which bounds ``Lq`` and the grid. An int32 binding
+  can also take a fixed length at run time. With int64 indexing the runtime-length plan requires automatic
+  indexing, a symbolic length and per-call facts; a fixed length falls back to the static plan. The pool's,
+  ``seq_info``'s and the query's head-dim layouts are the source's specializations. The output must be fresh;
+  the query and output need a unit head-dim stride and a kv-head stride 16 times their q-head stride. The launch
+  takes ``Lq`` and their q-head and row strides as arguments (``_dynamic_layout_keyed``).
 
 The plan also serves the source's layout-agnostic spelling, ``bf16_kv_varlen_prefill_attention`` (and its one-segment
 form): each field of a segment a load ``<vector>[seg]`` of its own int32 vector (``q_start``, ``q_len``, ``kv_len``,
@@ -104,6 +104,7 @@ position groups of each kv head that split their keys across a CTA's warps).
 from __future__ import annotations
 
 import ast
+import builtins
 import dataclasses
 import logging
 from typing import TYPE_CHECKING
@@ -959,7 +960,7 @@ def _runtime_length_holds(
     side_roles: tuple[str, ...] = (),
 ) -> bool:
     """The runtime-length launch serves the binding: the query's and the output's dims but the length keyed and
-    equal, the output's length the query's, int32 indexing, and the layouts the launch bakes in keyed
+    equal, the output's length the query's, a bounded query, and the layouts the launch bakes in keyed
     (``_dynamic_layout_keyed``).  ``extra_groups``: the position groups the launch's grid covers beyond Lq / 4."""
     q_shape, out_shape = t["q"].shape, t["out"].shape
     if (
@@ -977,17 +978,20 @@ def _runtime_length_holds(
     hkv = resolve(q_shape[0])
     if hkv is None or hkv < 1:
         return False
-    # Every input of an int32-indexed binding holds at most 2^31 - 1 elements (a wider one binds with int64 indexing,
-    # ``_resolve_index_widths``), so the query's length is at most most_lq and the launch's grid X, computed at
-    # launch from it, within its bound.
+    # Only the query needs the int32 element bound for Lq and the grid. Automatic indexing keys each input's
+    # width separately (``_dynamic_tensor_key``), even if K or V selects int64 for the binding. Forced int64
+    # does not. Keep the static fallback for fixed lengths: it also works without per-call facts.
     most_lq = _INT32_MAX // (_GROUPS * hkv * _HEAD_DIM)
-    if (
-        env.index_dtype != torch.int32
-        or ((most_lq + 3) // 4 + extra_groups + 3 * _MAX_TAIL) * hkv > _MAX_GRID_X
+    if env.index_dtype != torch.int32 and not (
+        env.settings.index_dtype is None
+        and isinstance(lq_dim, torch.SymInt)
+        and (length := resolve(lq_dim)) is not None
+        and 0 < length <= most_lq
     ):
-        log.debug(
-            "a runtime query length needs int32 indexing within the launch's grid X"
-        )
+        log.debug("a runtime query length needs a query under 2^31 elements")
+        return False
+    if ((most_lq + 3) // 4 + extra_groups + 3 * _MAX_TAIL) * hkv > _MAX_GRID_X:
+        log.debug("a runtime query length exceeds the launch's grid X")
         return False
     return _dynamic_layout_keyed(env, t, resolve, side_roles)
 
@@ -1135,7 +1139,8 @@ def plan_bf16_kv_attention(
     """The whole-root plan of a proved attention, when the binding's exact input sizes and strides hold in every
     call (``env.exact_input_metadata_holds()``: the proof read them), or, for a runtime query length, when every
     layout the launch bakes in does (``_dynamic_layout_keyed``, checked by the match, and none of those inputs' strides
-    declared symbolic where the code renders: ``_layouts_fixed_at_render``); else None.  The generic
+    declared symbolic where the code renders: ``_layouts_fixed_at_render``). An int64 runtime-length binding
+    also needs per-call facts so that the host's query check cannot be bypassed. The generic
     lowering cannot compile the kernel, so a proved kernel bound without them does not compile.  The launcher stages
     an operand whose base is not 16-byte aligned (``STAGED_PLAN_OPERANDS``) for the runtime's vector accesses; a
     runtime-length launch reads the query and writes the output in 16-bit units, so only K and V are staged.  Over
@@ -1147,6 +1152,12 @@ def plan_bf16_kv_attention(
         match is None
         or (match.lq is not None and not env.exact_input_metadata_holds())
         or (match.lq is None and not _layouts_fixed_at_render(env, match))
+        # A graph that bypasses the host function cannot rely on its query width check.
+        or (
+            match.lq is None
+            and env.index_dtype == torch.int64
+            and not env.per_call_facts_enforced
+        )
         or not _private_outputs(match, bound=True)
     ):
         return None
@@ -1220,6 +1231,17 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
     ):
         return False
     m = plan.match
+    if m.lq is None and CompileEnvironment.current().index_dtype == torch.int64:
+        # The C export records this host function on symbolic inputs without the binding's width key.
+        # It verifies the resulting guard for every length served, not just the binding's example.
+        host = HostFunction.current()
+        q = host.tensor_argument_origin(m.q).host_str()
+        error = host.import_from_module(vars(builtins), "RuntimeError").host_str()
+        cg.host_statements.append(
+            statement_from_string(
+                f"if {q}.numel() > {_INT32_MAX}: raise {error}('attention query exceeds int32 indexing')"
+            )
+        )
     wrapper: dict[str, object] = {"kind": BF16_KV_ATTENTION_KIND}
     # the launch's tensor operands only (over q4_gs32_zpf16 storage, the codes views as K and V): a caller that lowers
     # the call into a graph computes every operand there.  The positions: ``info``, or the varlen spelling's vectors
