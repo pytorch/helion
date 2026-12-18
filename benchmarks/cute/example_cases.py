@@ -238,28 +238,6 @@ def rand(
     return torch.randn(*shape, device="cuda", dtype=dtype, requires_grad=grad)
 
 
-def reference_hstu_strict(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    offsets: torch.Tensor,
-    targets: Any,
-    length: int,
-) -> torch.Tensor:
-    # Match the kernel's tile_q > tile_kv mask. The shipped reference instead
-    # includes the diagonal, which compares different attention operations.
-    lengths = (offsets[1:] - offsets[:-1]).tolist()
-    outputs = []
-    for qi, ki, vi in zip(
-        q.split(lengths), k.split(lengths), v.split(lengths), strict=True
-    ):
-        qi, ki, vi = qi.transpose(0, 1), ki.transpose(0, 1), vi.transpose(0, 1)
-        scores = (qi @ ki.transpose(-1, -2)) / v.shape[-1] ** 2
-        scores = (scores / (1 + torch.exp(-scores))) / length
-        outputs.append((scores.tril(diagonal=-1) @ vi).transpose(0, 1))
-    return torch.cat(outputs, dim=0)
-
-
 def reference_jsd_logits(
     beta: float,
     ignore_index: int,
@@ -420,8 +398,6 @@ def collect(module: str, shape_index: int) -> list[Case]:
                 # This example has an extra timing call after run_example.
                 stack.enter_context(patch.object(m, "do_bench", lambda fn: 1.0))
             getattr(m, fn)(*shape, **extra)
-            if module == "jagged_hstu_attn":
-                cases[0].baselines["torch"] = reference_hstu_strict
             if module == "softmax":
                 cases[0].kernels["helion decomposed"] = m.softmax_decomposed
             if module == "exp":

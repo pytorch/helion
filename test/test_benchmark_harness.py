@@ -16,7 +16,23 @@ from benchmarks import run as benchmark_run
 import pytest
 import torch
 
+from helion._testing import import_example
+
 pytestmark = pytest.mark.cpu_only
+
+
+def test_ragged_attention_uses_operator_alpha(monkeypatch: pytest.MonkeyPatch) -> None:
+    jagged_hstu_attn = import_example("jagged_hstu_attn")
+
+    def capture(*, alpha: float, **kwargs: object) -> torch.Tensor:
+        return torch.tensor(alpha)
+
+    monkeypatch.setattr(jagged_hstu_attn, "_helion_jagged_attention_kernel", capture)
+    x = torch.zeros(4, 1, 16)
+    args = (x, x, x, torch.tensor([0, 4]), None, 4)
+    wrapper = jagged_hstu_attn.ragged_attention_tritonbench
+    assert wrapper(SimpleNamespace(alpha=1 / 16), *args, 1.0)().item() == 1 / 16
+    assert wrapper(None, *args)().item() == 1 / 256
 
 
 def test_rope_backward_compares_shared_gradients(

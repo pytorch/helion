@@ -25,14 +25,11 @@ import torch
 
 from test.test_cute_flash_gated import _assert_matches
 from test.test_cute_flash_gated import _bind_hstu
-from test.test_cute_flash_gated import _causal_keep
 from test.test_cute_flash_gated import _compile_only_launcher
 from test.test_cute_flash_gated import _cpu_codegen_patches
 from test.test_cute_flash_gated import _gated_markers
-from test.test_cute_flash_gated import _gated_reference
 from test.test_cute_flash_gated import _hstu_args
 from test.test_cute_flash_gated import _hstu_module
-from test.test_cute_flash_gated import _jagged_inputs
 from test.test_cute_flash_gated import _with_fast_math
 
 import helion
@@ -41,6 +38,9 @@ from helion._compiler.cute import cute_flash_gated_row_mma as row_mma
 from helion._testing import onlyBackends
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_flash import compiled_source
+from helion._testing.cute_flash_gated import _gated_reference
+from helion._testing.cute_flash_gated import _hstu_keep
+from helion._testing.cute_flash_gated import _jagged_inputs
 from helion.exc import InvalidConfig
 
 if TYPE_CHECKING:
@@ -598,7 +598,7 @@ def test_row_program_matches_reference_at_jagged_lengths(
         seq_offsets,
         alpha=0.05,
         max_seq_len=max_seq_len,
-        keep=_causal_keep,
+        keep=_hstu_keep,
         kv_end="tile_end",
     )
     kernel = _with_fast_math(_hstu_module()._helion_jagged_attention_kernel, fast_math)
