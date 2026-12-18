@@ -217,6 +217,10 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          # uv 0.14 rejects the amdclang++ entry point in rocm-sdk-core 10.2
+          # under the script name rules from astral-sh/uv#23558.
+          # Drop the pin once the SDK wheel and uv agree on that name.
+          version: ${{ matrix.runtime-version == 'rocm10.2' && '0.13.17' || '' }}
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           restore-cache: true

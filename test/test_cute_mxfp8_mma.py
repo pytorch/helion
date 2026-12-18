@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import re
-from typing import TYPE_CHECKING
 from typing import Any
 
 import pytest
@@ -17,12 +16,10 @@ from helion._compiler.cute.mxfp8_mma import _match_mxfp8
 from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
+from helion._testing.cute_mxfp8 import native_config as _config
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.language.matmul_ops import dot_scaled
-
-if TYPE_CHECKING:
-    from helion.runtime.kernel import BoundKernel
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -183,21 +180,6 @@ def _multiple_roots(
     for row, col in hl.tile([m, n]):
         other[row, col] = out[row, col] + 1
     return out, other
-
-
-def _config(bound: BoundKernel, **changes: object) -> helion.Config:
-    values = bound.config_spec.default_config().config
-    values.update(
-        cute_scaled_mma=True,
-        cute_collective_mma=False,
-        cute_scaled_tile_n=128,
-        cute_scaled_tile_k=128,
-        cute_scaled_stages=3,
-        cute_scaled_cluster_m=1,
-        cute_scaled_persistent=True,
-    )
-    values.update(changes)
-    return helion.Config.from_dict(values)
 
 
 def _cpu_inputs(

@@ -63,6 +63,7 @@ from ..companion_config import companion_state_of
 from ..companion_config import enter_companion_config
 from ..companion_config import finalize_companion_config
 from ..companion_config import normalize_companion_config
+from ..companion_config import override_companion_roots
 from ..cooperative_grid_init import grid_init_carrier
 from ..cooperative_grid_init import grid_init_surface
 from ..cute_flash import FLASH_KV_STAGE_KEY
@@ -9488,6 +9489,7 @@ class CuteSearchSurface(BackendSearchSurface):
         overrides: Mapping[str, object],
     ) -> None:
         prepare_override_normalization(config_spec, config, overrides)
+        override_companion_roots(config_spec, config, overrides)
         if (
             GROUPED_SPECIALIZED_INT in overrides
             and overrides[GROUPED_SPECIALIZED_INT] is not True

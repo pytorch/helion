@@ -19,6 +19,7 @@ from benchmarks.metal.campaign.track3 import reduction
 from benchmarks.metal.campaign.track3 import rng
 from benchmarks.metal.campaign.track3 import summary
 import pytest
+import torch
 
 pytestmark = pytest.mark.cpu_only
 
@@ -59,6 +60,10 @@ class TestPoints(unittest.TestCase):
 
 class TestRngOracle(unittest.TestCase):
     def test_self_test(self) -> None:
+        # The oracle checks tiny row blocks. A thread pool sized for the
+        # whole host can time out on a shared CI runner.
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
         # Both Philox streams' known answers; stand-in outputs pass, the wrong
         # stream, the bf16-rounded dropout scale and a zeroed output fail.
         results = rng.self_test()

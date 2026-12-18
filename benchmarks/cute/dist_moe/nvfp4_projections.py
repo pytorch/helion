@@ -103,9 +103,8 @@ def _nvfp4_g8_batched_gate(
         if limit is None:
             sig = 1.0 / (1.0 + torch.exp(-x))
         else:
-            x = torch.where(x < limit, x, limit)
-            lo = torch.where(y > -limit, y, -limit)
-            y = torch.where(lo < limit, lo, limit) + 1.0
+            x = torch.clamp_max(x, limit)
+            y = torch.clamp(y, -limit, limit) + 1.0
             # Clamped SwiGLU supplies both constexpr coefficients.
             sig = 1.0 / (1.0 + torch.exp(-(alpha * x)))  # pyrefly: ignore [unsupported-operation]
         result = ((x * sig) * y).to(torch.bfloat16)
