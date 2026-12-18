@@ -363,47 +363,54 @@ def _input_tree_leaves(
     and functions expose the same fields, closure cells and defaults as cloning.
     """
     graph = _InputCloneGraph() if graph is None else graph
-    seen_operands: set[int] = set()
-    active_nodes: set[int] = set()
+    return _walk_input_leaves(tree, graph, set(), set())
 
-    def walk(value: object) -> Iterator[object]:
-        if id(value) in active_nodes:
+
+def _walk_input_leaves(
+    value: object,
+    graph: _InputCloneGraph,
+    seen_operands: set[int],
+    active_nodes: set[int],
+) -> Iterator[object]:
+    # A recursive closure would retain the graph and all its tensors
+    # until cyclic collection, even after exhausting the iterator.
+    if id(value) in active_nodes:
+        return
+    children, spec = graph.flatten(value)
+    if not spec.is_leaf():
+        active_nodes.add(id(value))
+        for child in children:
+            yield from _walk_input_leaves(child, graph, seen_operands, active_nodes)
+        active_nodes.remove(id(value))
+    elif isinstance(value, (types.FunctionType, PortableFunction)):
+        # Transport preserves function identity, so shared callback graphs
+        # are traversed once per function in either representation.
+        if id(value) in seen_operands:
             return
-        children, spec = graph.flatten(value)
-        if not spec.is_leaf():
-            active_nodes.add(id(value))
-            for child in children:
-                yield from walk(child)
-            active_nodes.remove(id(value))
-        elif isinstance(value, (types.FunctionType, PortableFunction)):
-            # Transport preserves function identity, so shared callback graphs
-            # are traversed once per function in either representation.
-            if id(value) in seen_operands:
-                return
-            seen_operands.add(id(value))
-            if isinstance(value, types.FunctionType):
-                cells, defaults, kwdefaults = graph.function_operands(value)
-            else:
-                cells = value.closure or ()
-                defaults = value.defaults or ()
-                kwdefaults = value.kwdefaults or {}
-            for operand in (*cells, defaults, kwdefaults):
-                yield from walk(operand)
-        elif isinstance(value, _PortableCell):
-            # Native callbacks expose contents directly; the transport wrapper
-            # must not deduplicate them. Keep the same active-path cycle guard.
-            active_nodes.add(id(value))
-            yield from walk(value.contents)
-            active_nodes.remove(id(value))
-        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-            if id(value) not in seen_operands:
-                seen_operands.add(id(value))
-                for _, field in graph.record_fields(value):
-                    yield from walk(field)
+        seen_operands.add(id(value))
+        if isinstance(value, types.FunctionType):
+            cells, defaults, kwdefaults = graph.function_operands(value)
         else:
-            yield value
-
-    return walk(tree)
+            cells = value.closure or ()
+            defaults = value.defaults or ()
+            kwdefaults = value.kwdefaults or {}
+        for operand in (*cells, defaults, kwdefaults):
+            yield from _walk_input_leaves(operand, graph, seen_operands, active_nodes)
+    elif isinstance(value, _PortableCell):
+        # Native callbacks expose contents directly; the transport wrapper
+        # must not deduplicate them. Keep the same active-path cycle guard.
+        active_nodes.add(id(value))
+        yield from _walk_input_leaves(
+            value.contents, graph, seen_operands, active_nodes
+        )
+        active_nodes.remove(id(value))
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        if id(value) not in seen_operands:
+            seen_operands.add(id(value))
+            for _, field in graph.record_fields(value):
+                yield from _walk_input_leaves(field, graph, seen_operands, active_nodes)
+    else:
+        yield value
 
 
 def _copy_dataclass_fields(
@@ -691,7 +698,14 @@ def _clone_tensor_leaves(args: Sequence[object]) -> Sequence[object]:
             )
         return leaf
 
-    return cast("Sequence[object]", clone_tree(args))
+    try:
+        return cast("Sequence[object]", clone_tree(args))
+    finally:
+        # The mutually recursive helpers keep these tables alive until
+        # cyclic collection. Release their tensor references immediately.
+        graph.clear()
+        for copies in (storage_clones, object_clones, tree_clones, cell_clones):
+            copies.clear()
 
 
 def _clone_mps_storage_group(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
