@@ -639,10 +639,18 @@ def _target_names(loop: ast.For) -> set[str]:
     return {n.id for n in ast.walk(loop.target) if isinstance(n, ast.Name)}
 
 
-def _rescale(exp_fn: ast.expr, s: str, a: str, b: str) -> ast.expr:
-    """``s if a == b else (0 if a == -inf else s * exp(a - b))``."""
+def _rescale(
+    exp_fn: ast.expr, s: str, a: str, b: str, *, guarded: bool = False
+) -> ast.expr:
+    """Keep a sum at the same maximum, otherwise rescale it to the new one.
+
+    With a guarded center, -inf elements contributed zero already. Keep
+    multiplying a NaN sum by the scale even when a fast max skipped a NaN.
+    """
     return _parse_expr(
-        "S if A == B else (static_cast(float, 0) if A == float('-inf') "
+        "S if A == B else S * EXP(A - B)"
+        if guarded
+        else "S if A == B else (static_cast(float, 0) if A == float('-inf') "
         "else S * EXP(A - B))",
         S=ast.Name(s, ast.Load()),
         A=ast.Name(a, ast.Load()),
@@ -892,6 +900,12 @@ def defer_online_softmax(
     ``m_first``, each thread's first tile max, and its group max ``first``
     after the loop give that case back.
 
+    A second form starts at (-inf, 0) and subtracts zero in both
+    exponentials while the running maximum is -inf. Every -inf prefix
+    then adds zero. Each thread uses the same guard, and its initial
+    state already matches the loop's. The group sum and max are final
+    without tracking the first tile or combining with an incoming pair.
+
     Kept per thread, the max takes its maxima in another order, and which of
     -0 and +0 c10's max returns for a tie depends on it: every read of ``m``
     after the loop must discard that sign (:func:`_max_sign_unobserved`).
@@ -918,7 +932,8 @@ def defer_online_softmax(
     and nothing after the loop reads a name it drops.
     """
     root = ast.Module(body=list(stmts), type_ignores=[])
-    taken = {*params, *(n.id for n in ast.walk(root) if isinstance(n, ast.Name))}
+    parameters = set(params)
+    taken = {*parameters, *(n.id for n in ast.walk(root) if isinstance(n, ast.Name))}
     for block, loop in list(_loops(root.body)):
         trips = _static_trips(loop, constants)
         if trips is not None and trips < MIN_DEFERRED_TRIPS:
@@ -927,6 +942,16 @@ def defer_online_softmax(
         if pair is None or not _max_sign_unobserved(root, loop, pair.carried_max):
             continue
         at = next(i for i, s in enumerate(block) if s is loop)
+        if pair.guarded and not (
+            at >= 2
+            and _target(block[at - 2]) == pair.carried_max
+            and _is_neg_inf(_stmt_value(block, at - 2))
+            and _target(block[at - 1]) == pair.carried_sum
+            and _is_zero(_stmt_value(block, at - 1))
+            and "HUGE_VALF" not in parameters
+            and "HUGE_VALF" not in _assigned(root.body)
+        ):
+            continue
         before, after = _defer_pair(loop, pair, taken)
         block[at : at + 1] = [*before, loop, *after]
     return root.body
@@ -978,6 +1003,7 @@ class _OnlinePair:
     sum_value: str
     update_at: int
     carried_sum: str
+    guarded: bool
 
 
 #: The casts the tile max may take on its way to the grown max: monotone, so
@@ -1130,6 +1156,64 @@ def _online_pair(
     return None
 
 
+def _guarded_center(
+    body: list[ast.stmt],
+    grown: str,
+    grow_at: int,
+    readers: Callable[[str], list[int]],
+    assigns: Callable[[str], list[int]],
+    value: Callable[[int], ast.expr | None],
+) -> str | None:
+    """The two statements choosing zero for a -inf maximum, emitted for
+    torch.where(grown == float("-inf"), 0.0, grown). The comparison and
+    center stay in the thread loop. Neither may escape it.
+    """
+
+    def literal(node: ast.expr, at: int, spelling: str) -> bool:
+        if not isinstance(node, ast.Name):
+            return False
+        defs = assigns(node.id)
+        if len(defs) != 1 or defs[0] >= at:
+            return False
+        expr = value(defs[0])
+        return expr is not None and ast.unparse(expr) == spelling
+
+    for j in readers(grown):
+        cond = value(j)
+        pred = _target(body[j])
+        if not (
+            grow_at < j
+            and pred is not None
+            and assigns(pred) == [j]
+            and isinstance(cond, ast.Compare)
+            and isinstance(cond.left, ast.Name)
+            and cond.left.id == grown
+            and len(cond.ops) == 1
+            and isinstance(cond.ops[0], ast.Eq)
+            and literal(cond.comparators[0], j, "-HUGE_VALF")
+        ):
+            continue
+        uses = readers(pred)
+        if len(uses) != 1 or uses[0] <= j:
+            return None
+        k = uses[0]
+        select = value(k)
+        center = _target(body[k])
+        if (
+            center is not None
+            and assigns(center) == [k]
+            and isinstance(select, ast.IfExp)
+            and isinstance(select.test, ast.Name)
+            and select.test.id == pred
+            and literal(select.body, k, "float(0.0)")
+            and isinstance(select.orelse, ast.Name)
+            and select.orelse.id == grown
+            and all(r > k for r in readers(center))
+        ):
+            return center
+    return None
+
+
 def _match_pair(
     body: list[ast.stmt],
     max_at: int,
@@ -1177,21 +1261,31 @@ def _match_pair(
     carried_max = resolve(copy_name, grow_at)
     if carried_max in {grown, max_value} or len(assigns(grown)) != 1:
         return None
-    # Each read of the grown max: m's update, the rescale of d, broadcasts.
-    carry_at = scale_sub = None
+    # The running max always carries the original value. Optionally both
+    # exponentials subtract a center guarded against -inf.
+    guard = _guarded_center(body, grown, grow_at, readers, assigns, value)
+    center = grown if guard is None else guard
+    carries = assigns(carried_max)
+    if len(carries) != 1:
+        return None
+    carry_at = carries[0]
+    carry = value(carry_at)
+    if not isinstance(carry, ast.Name) or carry.id != grown:
+        return None
+    if guard is not None and len(readers(grown)) != 3:
+        return None  # only the comparison, the select, and the carry
+    scale_sub = None
     broadcasts: list[str] = []
-    for j in readers(grown):
-        if j == grow_at:
+    for j in readers(center):
+        if j in (grow_at, carry_at):
             continue
         v = value(j)
         target = _target(body[j])
-        if isinstance(v, ast.Name) and target == carried_max and carry_at is None:
-            carry_at = j
-        elif (
+        if (
             isinstance(v, ast.BinOp)
             and isinstance(v.op, ast.Sub)
             and isinstance(v.right, ast.Name)
-            and v.right.id == grown
+            and v.right.id == center
             and isinstance(v.left, ast.Name)
             and resolve(v.left.id, j) == carried_max
             and scale_sub is None
@@ -1200,7 +1294,7 @@ def _match_pair(
         elif (
             isinstance(v, ast.Subscript)
             and isinstance(v.value, ast.Name)
-            and v.value.id == grown
+            and v.value.id == center
             and all(
                 isinstance(e, ast.Slice)
                 or (isinstance(e, ast.Constant) and e.value is None)
@@ -1211,9 +1305,9 @@ def _match_pair(
             broadcasts.append(target)
         else:
             return None
-    if carry_at is None or scale_sub is None or assigns(carried_max) != [carry_at]:
+    if scale_sub is None:
         return None
-    # exp(m - grown) times a copy of d.
+    # exp(m - center) times a copy of d.
     sub_target = _target(body[scale_sub])
     assert sub_target is not None
     uses = readers(sub_target)
@@ -1381,6 +1475,7 @@ def _match_pair(
         sum_value=sum_value,
         update_at=update_at,
         carried_sum=carried_sum,
+        guarded=guard is not None,
     )
 
 
@@ -1936,11 +2031,10 @@ def _defer_pair(
     m_thread = _fresh(f"{m}_thread", taken)
     d_thread = _fresh(f"{d}_thread", taken)
     part = _fresh(f"{m}_part", taken)
-    first = _fresh(f"{m}_first", taken)
+    first = None if pair.guarded else _fresh(f"{m}_first", taken)
     before = [
         _assign(m_thread, _parse_expr("float(float('-inf'))")),
         _assign(d_thread, _parse_expr("float(0)")),
-        _assign(first, _parse_expr("float(float('-inf'))")),
     ]
     assert isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Call)
     begin = loop.iter.args[0] if len(loop.iter.args) > 1 else ast.Constant(0)
@@ -1980,16 +2074,6 @@ def _defer_pair(
         pair.grow_at: [
             _assign(part, thread_max),
             _assign(
-                first,
-                _parse_expr(
-                    "p if t == b else f",
-                    p=ast.Name(part, ast.Load()),
-                    t=ast.Name(loop.target.id, ast.Load()),
-                    b=copy.deepcopy(begin),
-                    f=ast.Name(first, ast.Load()),
-                ),
-            ),
-            _assign(
                 pair.grown,
                 _call(
                     "c10.metal.max",
@@ -1997,7 +2081,12 @@ def _defer_pair(
                     ast.Name(part, ast.Load()),
                 ),
             ),
-            _assign(rescaled, _rescale(pair.exp_fn, d_thread, m_thread, pair.grown)),
+            _assign(
+                rescaled,
+                _rescale(
+                    pair.exp_fn, d_thread, m_thread, pair.grown, guarded=pair.guarded
+                ),
+            ),
         ],
         pair.carry_at: [_assign(m_thread, ast.Name(pair.grown, ast.Load()))],
         pair.update_at: [
@@ -2009,6 +2098,21 @@ def _defer_pair(
             )
         ],
     }
+    if first is not None:
+        before.append(_assign(first, _parse_expr("float(float('-inf'))")))
+        replaced[pair.grow_at].insert(
+            1,
+            _assign(
+                first,
+                _parse_expr(
+                    "p if t == b else f",
+                    p=ast.Name(part, ast.Load()),
+                    t=ast.Name(loop.target.id, ast.Load()),
+                    b=copy.deepcopy(begin),
+                    f=ast.Name(first, ast.Load()),
+                ),
+            ),
+        )
     dropped = {
         pair.max_at,
         *pair.max_chain,
@@ -2044,59 +2148,78 @@ def _defer_pair(
             _parse_expr("static_cast(float, p)", p=ast.Name(d_thread, ast.Load())),
         ),
     )
-    final = _fresh(f"{m}_final", taken)
-    first_group = _fresh(f"{m}_first_group", taken)
-    combined = _substitute(grow.value, {pair.max_copy: ast.Name(m, ast.Load())})
-    # The first trip's tile max across the threads, through the max's casts:
-    # the same collective, at the same site, after the others (each starts
-    # with a barrier, so the scratch is free again).
-    first_max = _with_operand(
-        stmt_value(pair.max_at),
-        pair.max_call,
-        _with_operand(
-            pair.max_call,
-            pair.max_call.args[2],
-            _parse_expr("static_cast(float, p)", p=ast.Name(first, ast.Load())),
-        ),
-    )
     after: list[ast.stmt] = [
         _assign(max_result, group_max),
         *(copy.deepcopy(body[j]) for j in pair.max_chain),
-        _assign(d_thread, _rescale(pair.exp_fn, d_thread, m_thread, pair.max_value)),
-        _assign(sum_result, group_sum),
-        *(copy.deepcopy(body[j]) for j in pair.sum_chain),
-        _assign(first_group, first_max),
-        _assign(final, combined),
-        # The trips' special value: from a -inf max, a first tile of -inf
-        # grows nothing, and its exp(-inf - -inf) makes the sum NaN for good;
-        # every later rescale and term of the trips keeps it.  Each thread's
-        # own rescale from -inf drops it instead, as in the fold.
         _assign(
-            d,
-            _parse_expr(
-                "static_cast(float, float('nan')) if m == float('-inf') and "
-                "g == float('-inf') else total",
-                m=ast.Name(m, ast.Load()),
-                g=ast.Name(first_group, ast.Load()),
-                # What d held, times exp(m - final), as the trips' rescales
-                # multiply it (a NaN or infinite d under a -inf m stays NaN).
-                total=ast.BinOp(
-                    left=ast.BinOp(
-                        left=ast.Name(d, ast.Load()),
-                        op=ast.Mult(),
-                        right=_sub(
-                            pair.exp_fn,
-                            ast.Name(m, ast.Load()),
-                            ast.Name(final, ast.Load()),
-                        ),
-                    ),
-                    op=ast.Add(),
-                    right=_rescale(pair.exp_fn, pair.sum_value, pair.max_value, final),
-                ),
+            d_thread,
+            _rescale(
+                pair.exp_fn, d_thread, m_thread, pair.max_value, guarded=pair.guarded
             ),
         ),
-        _assign(m, ast.Name(final, ast.Load())),
+        _assign(sum_result, group_sum),
+        *(copy.deepcopy(body[j]) for j in pair.sum_chain),
     ]
+    if first is None:
+        after.extend(
+            [
+                _assign(d, ast.Name(pair.sum_value, ast.Load())),
+                _assign(m, ast.Name(pair.max_value, ast.Load())),
+            ]
+        )
+    else:
+        final = _fresh(f"{m}_final", taken)
+        first_group = _fresh(f"{m}_first_group", taken)
+        combined = _substitute(grow.value, {pair.max_copy: ast.Name(m, ast.Load())})
+        # The first trip's tile max across the threads, through the max's casts:
+        # the same collective, at the same site, after the others (each starts
+        # with a barrier, so the scratch is free again).
+        first_max = _with_operand(
+            stmt_value(pair.max_at),
+            pair.max_call,
+            _with_operand(
+                pair.max_call,
+                pair.max_call.args[2],
+                _parse_expr("static_cast(float, p)", p=ast.Name(first, ast.Load())),
+            ),
+        )
+        after.extend(
+            [
+                _assign(first_group, first_max),
+                _assign(final, combined),
+                # The trips' special value: from a -inf max, a first tile of -inf
+                # grows nothing, and its exp(-inf - -inf) makes the sum NaN for good;
+                # every later rescale and term of the trips keeps it.  Each thread's
+                # own rescale from -inf drops it instead, as in the fold.
+                _assign(
+                    d,
+                    _parse_expr(
+                        "static_cast(float, float('nan')) if m == float('-inf') and "
+                        "g == float('-inf') else total",
+                        m=ast.Name(m, ast.Load()),
+                        g=ast.Name(first_group, ast.Load()),
+                        # What d held, times exp(m - final), as the trips' rescales
+                        # multiply it (a NaN or infinite d under a -inf m stays NaN).
+                        total=ast.BinOp(
+                            left=ast.BinOp(
+                                left=ast.Name(d, ast.Load()),
+                                op=ast.Mult(),
+                                right=_sub(
+                                    pair.exp_fn,
+                                    ast.Name(m, ast.Load()),
+                                    ast.Name(final, ast.Load()),
+                                ),
+                            ),
+                            op=ast.Add(),
+                            right=_rescale(
+                                pair.exp_fn, pair.sum_value, pair.max_value, final
+                            ),
+                        ),
+                    ),
+                ),
+                _assign(m, ast.Name(final, ast.Load())),
+            ]
+        )
     ran = _ran(loop)
     if ran is not None:
         after = [ast.If(test=ran, body=after, orelse=[])]

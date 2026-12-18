@@ -161,6 +161,9 @@ class CuteEnvState:
     # ``CuteBackend.autotune`` empties it), for the search that ends without
     # a config (``runtime_hooks.register_outgrown_reduction_extents``).
     searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
+    # The online softmax rewrite made a guarded center loop-invariant.
+    # Scale the difference only after subtracting that center.
+    guarded_online_softmax: bool = False
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     active_merged_phase_sync: MergedPhaseSyncPlan | None = None

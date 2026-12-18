@@ -4,9 +4,9 @@ The recognized initializers use FP32. An explicit FP32 input conversion stays
 before every reduction and subtraction, and the original output conversion
 stays in the consume loop. Finite sums are reassociated: the pass preserves
 the existing softmax tolerance contract, not bitwise equality. It does not
-enable fast_math or change its default. In particular, leading all--inf
-logical tiles must still poison the denominator, and an empty reduction
-must leave it at positive zero.
+enable fast_math or change its default. Leading all--inf logical tiles
+poison the denominator unless the recurrence uses a safe center. An
+empty reduction leaves the denominator at positive zero.
 
 The rewrite requires pure signatures and iterators, a canonical consume
 loop, and no observations of its state or temporaries outside the matched
@@ -26,8 +26,9 @@ expresses the algorithm as one outer ``for tile_m`` loop with TWO inner
             values = x[tile_m, tile_n]
             local_amax = torch.amax(values, dim=1)
             mi_next = torch.maximum(mi, local_amax)
-            di = di * torch.exp(mi - mi_next) + torch.exp(
-                values - mi_next[:, None]
+            center = torch.where(mi_next == float("-inf"), 0.0, mi_next)
+            di = di * torch.exp(mi - center) + torch.exp(
+                values - center[:, None]
             ).sum(dim=1)
             mi = mi_next
         # PASS 2 (consume): normalize using final mi/di
@@ -42,7 +43,7 @@ For finite inputs, the three sweeps compute the same real-arithmetic result:
     — equivalent to the running rescaled sum once mi has reached its
     final value.
 
-The max sweep also reduces the first logical tile independently. Its result
+Without the guard the max sweep also reduces the first tile. Its result
 preserves the online denominator's NaN when that first tile is all -inf,
 without placing a consumer between a partial lane reduction and its complete
 logical-tile reduction. Later nonfinite inputs already poison the exp sum.
@@ -66,6 +67,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from ..host_function import HostFunction
+    from .state import CuteEnvState
 
 
 def _is_hl_call(node: ast.AST, attr: str) -> bool:
@@ -483,6 +485,63 @@ def _make_for_loop(template_loop: ast.For, body: list[ast.stmt]) -> ast.For:
     )
 
 
+def _shared_block_size(iterator: ast.Call, scope: list[ast.stmt]) -> bool:
+    """Copy a tile call only when it cannot allocate an implicit block.
+
+    A parameter or local may hold None. Accept a positive integer literal
+    or a name bound once at function scope to a literal or registered size.
+    """
+    if not iterator.keywords:
+        return False
+    size = iterator.keywords[0].value
+    if isinstance(size, ast.Constant):
+        return True  # _is_tile_call has checked it is a positive int
+    if not isinstance(size, ast.Name):
+        return False
+    writes = [
+        node
+        for stmt in scope
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+        and node.id == size.id
+        and not isinstance(node.ctx, ast.Load)
+    ]
+    if len(writes) != 1:
+        return False
+    for stmt in scope:
+        if isinstance(stmt, ast.Assign) and _single_target_name(stmt) == size.id:
+            value = stmt.value
+            return _is_hl_call(value, "register_block_size") or (
+                isinstance(value, ast.Constant) and _integer_atom(value, minimum=1)
+            )
+        if any(node is iterator for node in ast.walk(stmt)):
+            break
+    return False
+
+
+def _safe_center(call: ast.expr, maximum: str) -> bool:
+    """The running maximum, with zero in place of negative infinity."""
+    if not (
+        isinstance(call, ast.Call)
+        and _is_torch_call(call, "where")
+        and len(call.args) == 3
+        and not call.keywords
+    ):
+        return False
+    test, zero, otherwise = call.args
+    return (
+        isinstance(test, ast.Compare)
+        and _name(test.left) == maximum
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and _expr_unparse(test.comparators[0]) == "float('-inf')"
+        and isinstance(zero, ast.Constant)
+        and type(zero.value) is float
+        and zero.value == 0.0
+        and _name(otherwise) == maximum
+    )
+
+
 def _detect_online_softmax(
     outer_body: list[ast.stmt],
     *,
@@ -506,8 +565,8 @@ def _detect_online_softmax(
             <consume body>
 
     where the two inner loops share the same iter expression text and the
-    online-merge body matches the exact 5-statement shape used by
-    ``examples/softmax.py::softmax_two_pass``.
+    online merge has five statements, or six with the guarded center
+    used by ``examples/softmax.py::softmax_two_pass``.
     """
     if scope_body is None:
         scope_body = outer_body
@@ -560,14 +619,22 @@ def _detect_online_softmax(
         #   values     = x[tile_m, tile_n]
         #   local_amax = torch.amax(values, dim=1)
         #   mi_next    = torch.maximum(mi, local_amax)
-        #   di = di * torch.exp(mi - mi_next) + torch.exp(
-        #       values - mi_next[:, None]
+        #   center = torch.where(mi_next == float("-inf"), 0.0, mi_next)
+        #       (or use mi_next directly for both subtractions)
+        #   di = di * torch.exp(mi - center) + torch.exp(
+        #       values - center[:, None]
         #   ).sum(dim=1)
         #   mi = mi_next
         body1 = _strip_doc(list(loop1.body))
-        if len(body1) != 5:
+        if len(body1) not in (5, 6):
             continue
-        b0, b1, b2, b3, b4 = body1
+        guarded = len(body1) == 6
+        # Copying an implicit hl.tile(n) would add a tunable block size
+        # to a previously unrewritten kernel, invalidating saved configs.
+        if guarded and not _shared_block_size(loop1.iter, scope_body):
+            continue
+        b0, b1, b2 = body1[:3]
+        b3, b4 = body1[-2:]
         values_name = _single_target_name(b0)
         if values_name is None:
             continue
@@ -607,8 +674,18 @@ def _detect_online_softmax(
         ):
             continue
 
-        # di = di * torch.exp(mi - mi_next) + torch.exp(
-        #     values - mi_next[:, None]
+        center = mi_next_name
+        if guarded:
+            guard = body1[3]
+            center = _single_target_name(guard)
+            if center is None:
+                continue
+            assert isinstance(guard, ast.Assign)
+            if not _safe_center(guard.value, mi_next_name):
+                continue
+
+        # di = di * torch.exp(mi - center) + torch.exp(
+        #     values - center[:, None]
         # ).sum(dim=1)
         di_update_name = _single_target_name(b3)
         if di_update_name != di_name:
@@ -632,7 +709,7 @@ def _detect_online_softmax(
         sub_expr = exp_call.args[0]
         if not (isinstance(sub_expr, ast.BinOp) and isinstance(sub_expr.op, ast.Sub)):
             continue
-        if _name(sub_expr.left) != mi_name or _name(sub_expr.right) != mi_next_name:
+        if _name(sub_expr.left) != mi_name or _name(sub_expr.right) != center:
             continue
         # right: torch.exp(values - mi_next[:, None]).sum(dim=1)
         sum_target = _sum_argument(right)
@@ -649,7 +726,7 @@ def _detect_online_softmax(
             continue
         if _name(sum_sub.left) != values_name:
             continue
-        if not _broadcast(sum_sub.right, mi_next_name):
+        if not _broadcast(sum_sub.right, center):
             continue
 
         # mi = mi_next
@@ -670,7 +747,8 @@ def _detect_online_softmax(
         if output_name is None:
             continue
         local_names = {mi_name, di_name, values_name, local_amax_name, mi_next_name}
-        if len(local_names) != 5:
+        local_names.add(center)
+        if len(local_names) != (6 if guarded else 5):
             continue
         if len({tile_m_name, tile_n_name, src_name}) != 3:
             continue
@@ -711,6 +789,8 @@ def _detect_online_softmax(
             "values_name": values_name,
             "src_name": src_name,
             "values_expr": b0.value,
+            "guard": body1[3] if guarded else None,
+            "center": center,
             "loop1": loop1,
             "loop2": loop2,
             "s_mi": s_mi,
@@ -729,7 +809,7 @@ def _build_max_loop(
     local_amax_name: str,
     values_name: str,
     values_expr: ast.expr,
-    first_max_name: str,
+    first_max_name: str | None,
 ) -> ast.For:
     """Build the max-only pass:
 
@@ -785,6 +865,10 @@ def _build_max_loop(
         ),
         type_comment=None,
     )
+    if first_max_name is None:
+        return _make_for_loop(
+            template_loop, [values_assign, local_amax_assign, mi_update]
+        )
     first_local_name = first_max_name + "_local"
     first_local_assign = create(
         ast.Assign,
@@ -1003,15 +1087,13 @@ def _rewrite_outer_body(
     scope_body: list[ast.stmt] | None = None,
     parameter_names: frozenset[str] = frozenset(),
     used_names: set[str] | None = None,
-) -> tuple[list[ast.stmt], bool]:
-    """If ``outer_body`` matches the online softmax pattern, return the
-    rewritten body and ``True``.  Otherwise return ``(outer_body, False)``.
-    """
+) -> tuple[list[ast.stmt], bool, bool]:
+    """Return the body, whether it was rewritten and whether it was guarded."""
     match = _detect_online_softmax(
         outer_body, scope_body=scope_body, parameter_names=parameter_names
     )
     if match is None:
-        return outer_body, False
+        return outer_body, False, False
     start, info = match
     # Build the 3-pass replacement.
     tile_m_name = info["tile_m_name"]
@@ -1038,17 +1120,19 @@ def _rewrite_outer_body(
     assert isinstance(s_mi, ast.Assign)
     assert isinstance(s_di, ast.Assign)
 
-    if used_names is None:
-        used_names = set(parameter_names)
-        for stmt in scope_body if scope_body is not None else outer_body:
-            used_names.update(_names(stmt))
-    first_max_name = "_helion_first_tile_max"
-    while first_max_name in used_names or first_max_name + "_local" in used_names:
-        first_max_name += "_"
-    used_names.update((first_max_name, first_max_name + "_local"))
-    first_max_init = _ext_copy(s_mi)
-    assert isinstance(first_max_init, ast.Assign)
-    first_max_init.targets = [create(ast.Name, id=first_max_name, ctx=ast.Store())]
+    guard = info["guard"]
+    center = info["center"]
+    assert isinstance(center, str)
+    first_max_name = None
+    if guard is None:
+        if used_names is None:
+            used_names = set(parameter_names)
+            for stmt in scope_body if scope_body is not None else outer_body:
+                used_names.update(_names(stmt))
+        first_max_name = "_helion_first_tile_max"
+        while first_max_name in used_names or first_max_name + "_local" in used_names:
+            first_max_name += "_"
+        used_names.update((first_max_name, first_max_name + "_local"))
 
     max_loop = _build_max_loop(
         loop1,
@@ -1062,7 +1146,7 @@ def _rewrite_outer_body(
     )
     sum_loop = _build_sum_loop(
         loop1,
-        mi_name=mi_name,
+        mi_name=center if guard is not None else mi_name,
         di_name=di_name,
         values_name=values_name,
         values_expr=values_expr,
@@ -1072,9 +1156,31 @@ def _rewrite_outer_body(
     # online-merge loop, insert max-only then sum-only loops, keep the
     # consume loop (loop2) as-is.
     new_body = list(outer_body)
-    # Replace the 4-stmt window [s_mi, s_di, loop1, loop2] with
-    # [s_mi, max_loop, s_di (deepcopied), sum_loop, loop2].
     s_di_copy = _ext_copy(s_di)
+    assert isinstance(s_di_copy, ast.Assign)
+    if guard is not None:
+        # Keep the center relative to the global maximum. A cluster-local
+        # maximum may overflow when scaled, even with a finite global center.
+        # The consume loop still subtracts the true maximum for all -inf rows.
+        assert isinstance(guard, ast.Assign)
+        guard_copy = _ext_copy(guard)
+        assert isinstance(guard_copy, ast.Assign)
+        for node in ast.walk(guard_copy):
+            if isinstance(node, ast.Name) and node.id == info["mi_next_name"]:
+                node.id = mi_name
+        new_body[start : start + 4] = [
+            s_mi,
+            max_loop,
+            guard_copy,
+            s_di_copy,
+            sum_loop,
+            loop2,
+        ]
+        return new_body, True, True
+    assert first_max_name is not None
+    first_max_init = _ext_copy(s_mi)
+    assert isinstance(first_max_init, ast.Assign)
+    first_max_init.targets = [create(ast.Name, id=first_max_name, ctx=ast.Store())]
     poison_update = create(
         ast.Assign,
         targets=[create(ast.Name, id=di_name, ctx=ast.Store())],
@@ -1145,7 +1251,6 @@ def _rewrite_outer_body(
     # initializing the sum with it. A false predicate keeps the original
     # positive-zero initializer and sum order, including the empty-axis case.
     # This also leaves the independent sum in its ordinary reduction form.
-    # pyrefly: ignore [bad-assignment]
     replacement: list[ast.stmt] = [
         s_mi,
         first_max_init,
@@ -1156,7 +1261,7 @@ def _rewrite_outer_body(
         loop2,
     ]
     new_body[start : start + 4] = replacement
-    return new_body, True
+    return new_body, True, False
 
 
 class _OnlineToThreePassTransformer(ast.NodeTransformer):
@@ -1170,6 +1275,7 @@ class _OnlineToThreePassTransformer(ast.NodeTransformer):
     ) -> None:
         super().__init__()
         self.rewrites = 0
+        self.guarded = False
         self.scope_body = scope_body
         self.parameter_names = parameter_names
         self.used_names = set(parameter_names)
@@ -1183,7 +1289,7 @@ class _OnlineToThreePassTransformer(ast.NodeTransformer):
         # online softmax pattern in its body.  Walk both GRID and DEVICE
         # loops to also catch nested cases — match-or-pass-through is
         # safe because detection is conservative.
-        new_body, fired = _rewrite_outer_body(
+        new_body, fired, guarded = _rewrite_outer_body(
             list(node.body),
             scope_body=self.scope_body,
             parameter_names=self.parameter_names,
@@ -1191,6 +1297,7 @@ class _OnlineToThreePassTransformer(ast.NodeTransformer):
         )
         if fired:
             self.rewrites += 1
+            self.guarded |= guarded
             node.body = new_body
         return node
 
@@ -1237,7 +1344,9 @@ def _reduction_axis_extent(func: HostFunction) -> int | None:
     return None if chosen is None else chosen[1]
 
 
-def rewrite_online_to_3pass(func: HostFunction) -> bool:
+def rewrite_online_to_3pass(
+    func: HostFunction, *, state: CuteEnvState | None = None
+) -> bool:
     """Rewrite online softmax patterns in ``func.body`` to the 3-pass form.
 
     Returns True if any rewrite fired.  Gated externally by:
@@ -1288,4 +1397,6 @@ def rewrite_online_to_3pass(func: HostFunction) -> bool:
             assert isinstance(result, ast.stmt)
             new_body.append(result)
     func.body = new_body
+    if state is not None:
+        state.guarded_online_softmax |= transformer.guarded
     return transformer.rewrites > 0

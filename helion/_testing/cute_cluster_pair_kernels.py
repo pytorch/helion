@@ -1,5 +1,4 @@
-"""Three-sweep softmaxes (max, sum, write) that the cluster online-pair
-rewrite must not take for the plain one.
+"""Softmax kernels for the cluster online-pair rewrite and its guards.
 
 Two have a row scalar that control flow binds again: ahead of ``ast_rename``
 such a variable has several names, which the rewrite has to treat as one.
@@ -92,4 +91,28 @@ def softmax_shifted_by_max_of_negated(x: torch.Tensor) -> torch.Tensor:
             out[tile_m, tile_n] = (
                 torch.exp(x[tile_m, tile_n] - mi[:, None]) / di[:, None]
             )
+    return out
+
+
+@helion.kernel(backend="cute")
+def softmax_two_pass_kernel(x: torch.Tensor) -> torch.Tensor:
+    """Unguarded recurrence. A leading all--inf tile poisons the sum."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    block_size_m = hl.register_block_size(m)
+    block_size_n = hl.register_block_size(n)
+    for tile_m in hl.tile(m, block_size=block_size_m):
+        mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        di = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_size_n):
+            values = x[tile_m, tile_n]
+            local_amax = torch.amax(values, dim=1)
+            mi_next = torch.maximum(mi, local_amax)
+            di = di * torch.exp(mi - mi_next) + torch.exp(
+                values - mi_next[:, None]
+            ).sum(dim=1)
+            mi = mi_next
+        for tile_n in hl.tile(n, block_size=block_size_n):
+            values = x[tile_m, tile_n]
+            out[tile_m, tile_n] = torch.exp(values - mi[:, None]) / di[:, None]
     return out
