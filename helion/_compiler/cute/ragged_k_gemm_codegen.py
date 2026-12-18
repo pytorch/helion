@@ -64,6 +64,7 @@ from .materialized_fission_codegen import _empty_graph
 from .materialized_fission_codegen import _module_source
 from .materialized_fission_codegen import prepend_missing_imports
 from .memory_ops import tensor_has_specialized_tma_alignment
+from .packet_flush_names import RAGGED_K_STORE_DESCRIPTOR
 from .ragged_k_gemm import analyze_ragged_k_gemm
 from .ragged_k_gemm import ragged_k_schedule
 from .ragged_k_gemm import window_can_cut_a_row
@@ -673,6 +674,19 @@ def rewrite_operands(source: str, proof: RaggedKGemmProof, index: str) -> str:
         "out: torch.Tensor, *, _launcher=",
         f"out: torch.Tensor, {fields}, *, _launcher=",
     )
+
+
+def _tma_store_policy(source: str, config: Config) -> str:
+    """Apply the output priority before the cut-row path duplicates the store."""
+    policy = config.cute_store_policy
+    if policy == "default":
+        return source
+    priority = "evict_first" if policy == "streaming" else "evict_last"
+    helper = f"_cute_tma_l2_{priority}"
+    statement = CompileEnvironment.current().backend.library_imports[helper]
+    source = _replace(source, "import torch\n", f"import torch\n{statement}\n")
+    descriptor = RAGGED_K_STORE_DESCRIPTOR
+    return _replace(source, f"{descriptor})", f"{descriptor}, cache_policy={helper}())")
 
 
 def rewrite_epilogue(source: str, schedule: RaggedKGemmSchedule) -> str:
@@ -1379,7 +1393,11 @@ def generate_ragged_k_gemm(
         )
     module, plans = _template_module(proof, schedule, env, config)
     source, plans = rewrite_in_place(
-        _module_source(module), proof, schedule, plans, env.index_type()
+        _tma_store_policy(_module_source(module), config),
+        proof,
+        schedule,
+        plans,
+        env.index_type(),
     )
     # The device kernel carries the name the ordinary lowering gives the
     # user's function, so profiles attribute its time to that function.
