@@ -71,10 +71,10 @@ below were found with the unpublished Helion development compiler
 revision of that compiler's batched block-scaled lowering and accepts every
 key and value below; `test/test_cute_dist_moe_nvfp4_projections.py` checks
 that both projections bind to the native contraction with them. Rendering W2
-with its decorator config does not measure its performance. This compiler
-plans the same two launches as the historical one (grid, block and plan) and
-compiles them to other bytes, because the stage that folds the signs of the
-scales has been revised since. Using the full settings, the historical
+with its decorator config does not measure its performance. The grid and
+block dimensions are unchanged. The W13 plan now propagates NaNs through
+clamped SwiGLU in both panels. Scale sign folding has also changed since
+the original run. Using the full settings, the historical
 compiler produced these SM103a cubins byte-for-byte for both ranks of the
 recorded full forward (SHA-256):
 

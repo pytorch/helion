@@ -39,6 +39,7 @@ class GatedColumns:
     # (a consumer that quantizes the gate again needs the unrounded value).
     dtype: torch.dtype = torch.bfloat16
     table: torch.Tensor | None = None
+    clamp_propagates_nan: bool = False
 
 
 class _Mismatch(Exception):
@@ -61,8 +62,16 @@ def _same(ok: object) -> None:
         raise _Mismatch
 
 
-def _ordered_bound(value: object, compare: object) -> tuple[Node, float]:
-    """Prove where(x op bound, x, bound), including the unordered branch."""
+def _bound(value: object, *, upper: bool, propagate_nan: bool) -> tuple[Node, float]:
+    """Require the same NaN behavior on every bound of the pair."""
+    aten = torch.ops.aten
+    if propagate_nan:
+        target = aten.clamp_max.default if upper else aten.clamp_min.default
+        x, bound = _op(value, target, 2)
+        _same(isinstance(x, Node) and type(bound) is float)
+        return x, bound
+    # where(x op bound, x, bound) selects the numeric bound on unordered input.
+    compare = aten.lt.Scalar if upper else aten.gt.Scalar
     cond, x, other = _op(value, torch.ops.aten.where.self, 3)
     operand, bound = _op(cond, compare, 2)
     _same(isinstance(x, Node) and operand is x and type(bound) is float)
@@ -118,19 +127,20 @@ def match_bf16_panel_load(
         return None
 
 
-def _clamped_up(value: object) -> tuple[Node, float]:
+def _clamped_up(value: object) -> tuple[Node, float, bool]:
     aten = torch.ops.aten
     bounded, bias = _op(value, aten.add.Tensor, 2)
     _same(type(bias) is float and bias == 1.0)
-    lower, hi = _ordered_bound(bounded, aten.lt.Scalar)
-    up, lo = _ordered_bound(lower, aten.gt.Scalar)
+    propagate = isinstance(bounded, Node) and bounded.target is aten.clamp_max.default
+    lower, hi = _bound(bounded, upper=True, propagate_nan=propagate)
+    up, lo = _bound(lower, upper=False, propagate_nan=propagate)
     _same(lo == -hi)
-    return up, hi
+    return up, hi, propagate
 
 
 def _direct_gate_panels(
     gate: object, y: object
-) -> tuple[object, object, tuple[float, float] | None]:
+) -> tuple[object, object, tuple[float, float] | None, bool]:
     aten = torch.ops.aten
     x, sig = _op(gate, aten.mul.Tensor, 2)
     rec, one = _op(sig, aten.mul.Tensor, 2)
@@ -141,21 +151,22 @@ def _direct_gate_panels(
     (neg,) = _op(exponent, aten.exp.default, 1)
     (same_x,) = _op(neg, aten.neg.default, 1)
     clamp = None
-    if isinstance(x, Node) and x.target is aten.where.self:
+    propagate = False
+    if isinstance(x, Node) and x.target in (aten.where.self, aten.clamp_max.default):
         if same_x is x:
             alpha = 1.0
         else:
             selected_x, alpha = _op(same_x, aten.mul.Tensor, 2)
             _same(selected_x is x and type(alpha) is float)
-        x, limit = _ordered_bound(x, aten.lt.Scalar)
-        y, hi = _clamped_up(y)
+        y, hi, propagate = _clamped_up(y)
+        x, limit = _bound(x, upper=True, propagate_nan=propagate)
         _same(hi == limit and valid_gate_clamp((alpha, limit)))
         clamp = (alpha, limit)
     else:
         _same(same_x is x)
     x, dtype = _op(x, torch.ops.prims.convert_element_type.default, 2)
     _same(dtype == torch.float32)
-    return x, y, clamp
+    return x, y, clamp, propagate
 
 
 def match_gated_columns(store: Node, env: CompileEnvironment) -> GatedColumns | None:
@@ -188,20 +199,27 @@ def match_gated_columns(store: Node, env: CompileEnvironment) -> GatedColumns | 
             assert lookup is not None
             table, x = lookup
             clamp = None
+            propagate = False
             if isinstance(y, Node) and y.target is aten.add.Tensor:
-                y, limit = _clamped_up(y)
+                y, limit, propagate = _clamped_up(y)
                 # The lookup supplies the complete gate factor. Only the
                 # up panel's limit is consumed by this form of the pair.
                 clamp = (1.0, limit)
                 _same(valid_gate_clamp(clamp))
         else:
-            x, y, clamp = _direct_gate_panels(gate, y)
+            x, y, clamp, propagate = _direct_gate_panels(gate, y)
         y, y_dtype = _op(y, convert, 2)
         _same(y_dtype == torch.float32)
         panels = match_paired_panels(x, y, row, col)
         _same(panels is not None)
         assert panels is not None
-        return dataclasses.replace(panels, clamp=clamp, dtype=dtype, table=table)
+        return dataclasses.replace(
+            panels,
+            clamp=clamp,
+            dtype=dtype,
+            table=table,
+            clamp_propagates_nan=propagate,
+        )
     except _Mismatch:
         return None
 

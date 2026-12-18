@@ -311,6 +311,7 @@ def test_dense_gate_requires_a_complete_bf16_table() -> None:
         assert bound.config_spec.tcgen05.gated_lane_pairs_available
         (plan,) = wrapper_plans(bound.to_code(batched_config()))
         assert plan["gated_columns"] == 8 and plan["gated_clamp"] == (1.0, 4.75)
+        assert "gated_clamp_propagates_nan" not in plan
         schema = _batched_schema(plan, args, gate_table=table)
         emit_block_scaled(
             HostWrapperContext([], [], plan, None, schema, None, None), plan
@@ -324,6 +325,10 @@ def test_dense_gate_requires_a_complete_bf16_table() -> None:
         short = kernel.normalize_args(*args, "clamped_glu", gate_table=table[:-1])
         with pytest.raises(exc.BackendUnsupported):
             cpu_bind(kernel, short).to_code(batched_config())
+        values = kernel.normalize_args(*args, "clamp_up", gate_table=table)
+        (plan,) = wrapper_plans(cpu_bind(kernel, values).to_code(batched_config()))
+        assert plan["gated_clamp"] == (1.0, 4.75)
+        assert plan["gated_clamp_propagates_nan"] is True
 
 
 def test_host_rejects_unowned_batch_geometry() -> None:
@@ -2305,21 +2310,27 @@ def test_gated_store_has_lane_pair_search_coordinate(grain: int) -> None:
                 )
 
 
-@pytest.mark.parametrize("form", ["clamped_glu", "unequal_clamp"])
+@pytest.mark.parametrize("form", ["clamped_glu", "unequal_clamp", "clamp_up"])
 def test_batched_paired_clamp(form: str) -> None:
     args = list(batched_operands("cpu", m=137, columns=256))
     args[4] = torch.empty((3, 137, 128), dtype=torch.bfloat16)
     with cpu_target():
         bound = cpu_bind(gated_batched_contraction, (*args, form))
-        if form == "unequal_clamp":
+        if form != "clamped_glu":
             with pytest.raises(exc.BackendUnsupported, match="proof declined"):
                 bound.to_code(batched_config())
             return
         (plan,) = wrapper_plans(bound.to_code(batched_config()))
         assert (plan["gated_columns"], plan["gated_clamp"]) == (8, (1.625, 4.75))
+        assert "gated_clamp_propagates_nan" not in plan
         schema = _batched_schema(plan, args)
-        for bad in (None, (1.625, -4.75), (float("inf"), 4.75)):
-            altered = plan | {"gated_clamp": bad}
+        for change in (
+            {"gated_clamp": None},
+            {"gated_clamp": (1.625, -4.75)},
+            {"gated_clamp": (float("inf"), 4.75)},
+            {"gated_clamp_propagates_nan": 1},
+        ):
+            altered = plan | change
             with pytest.raises(exc.BackendUnsupported, match="gate clamp"):
                 emit_block_scaled(
                     HostWrapperContext([], [], altered, None, schema, None, None),
@@ -2347,7 +2358,7 @@ def test_a_clamp_limit_is_taken_in_fp32_or_declined(limit: str, tmp_path: Path) 
     assert consumer.count("lo = cutlass.Float32(-limit)") == 1
     assert consumer.count("arg = cutlass.Float32(alpha) * x") == 1
     source = inspect.getsource(cute_batched_block_scaled)
-    assert source.count("4.75") == 6
+    assert source.count("4.75") == 8
     path = tmp_path / f"batched_contraction_clamp_{limit.replace('.', '_')}.py"
     path.write_text(source.replace("4.75", limit))
     args = list(batched_operands("cpu"))
