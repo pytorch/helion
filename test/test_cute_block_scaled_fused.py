@@ -400,20 +400,28 @@ def test_fused_consumer_triggers_its_dependents_early() -> None:
     release after the last MMA at 512x1024x512 and 1024x2048x1024).  The
     trigger must follow ``wait_for_alloc``: released before it, a later
     grid's CTA could take the TMEM columns a CTA of the grid it waits for has
-    not allocated yet, and the chain would hang.  The two-kernel form keeps
-    the implicit release at grid completion."""
+    not allocated yet, and the chain would hang.  The producer warp (5)
+    issues its first loads without waiting for the allocation, so the
+    trigger is the other warps'.  The two-kernel form keeps the implicit
+    release at grid completion."""
     source = _consumer_source()
     triggers = re.findall(
         r"if cutlass\.const_expr\(([^)]*)\):\n(?:[ \t]*#[^\n]*\n)*"
+        r"\s*if warp != 5:\n"
         r"\s*cute\.arch\.griddepcontrol_launch_dependents\(\)",
         source,
     )
     assert triggers == ["self.pdl and self.in_place_operands"]
-    alloc = source.index("allocator.wait_for_alloc()")
+    assert source.count("griddepcontrol_launch_dependents()") == 1
     init = source.index("pipeline_init_wait(")
+    alloc = source.index("if warp != 5:\n            allocator.wait_for_alloc()")
+    assert source.count("allocator.wait_for_alloc()") == 1
+    # The producer's loads overlap the allocation only while tensor memory
+    # is asked for behind the cluster's wait.
+    allocate = source.index("allocator.allocate(columns)")
     trigger = source.index("griddepcontrol_launch_dependents()")
     first_role = source.index("if warp == 5:")
-    assert alloc < init < trigger < first_role
+    assert init < allocate < alloc < trigger < first_role
 
 
 @pytest.mark.parametrize(
