@@ -342,6 +342,7 @@ def cpu_bind(
     *,
     capability: tuple[int, int] | None = (10, 0),
     num_sm: int = 148,
+    is_hip: bool = False,
 ) -> BoundKernel[object]:
     """Bind ``kernel`` for code generation on a CPU-only process.
 
@@ -349,10 +350,13 @@ def cpu_bind(
     models an unknown target (``target_device_capability`` without CUDA).
     ``num_sm`` is the SM count the bind reads for its persistent grids: the
     B200's unless a test models a device with another count.
+    Set ``is_hip`` to keep a simulated ROCm target active during binding.
+    Patching the public ``is_hip`` function can leak the mock into codegen
+    modules that the first bind imports.
     """
     if reason := codegen_skip_reason(kernel.settings.backend):
         raise SkipTest(reason)
-    with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=False):
+    with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=is_hip):
         return kernel._bind_isolated(args)
 
 
