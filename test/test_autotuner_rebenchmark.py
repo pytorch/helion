@@ -66,6 +66,57 @@ def _bare_search() -> PopulationBasedSearch:
     return search
 
 
+def _retime_on_host(
+    readings: list[float], *, custom: bool = True, group: str | None = None
+) -> list[list[float]]:
+    search = _bare_search()
+    search.settings = Settings(autotune_log_level=logging.CRITICAL)
+    search.args = ()
+    search.log = AutotuningLogger(search.settings)
+    search.best_perf_so_far = 2.0
+    search.benchmark_provider = SimpleNamespace(mutated_arg_indices=[])
+    search.kernel = SimpleNamespace(env=SimpleNamespace(process_group_name=group))
+    timer = Mock(side_effect=readings)
+    search.config_spec = SimpleNamespace(
+        backend=SimpleNamespace(get_do_bench=lambda: timer)
+    )
+    if custom:
+        search.settings.autotune_benchmark_fn = Mock(return_value=readings)
+    members = [
+        PopulationMember(lambda: None, [2.0], (), helion.Config(block_sizes=[1 << n]))
+        for n in range(len(readings))
+    ]
+    search.rebenchmark(
+        members, use_isolated=False, use_interleaved=False, confirm_suspicious=False
+    )
+    assert search.best_perf_so_far == min(m.perf for m in members)
+    return [m.perfs for m in members]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("custom", [False, True])
+def test_invalid_retimings_preserve_earlier_readings_and_failures(custom: bool) -> None:
+    """Only positive readings and the explicit failure marker update the ranking."""
+    history = _retime_on_host([0.0, -1.0, math.nan, math.inf, 1.5], custom=custom)
+    assert history == [[2.0], [2.0], [2.0], [2.0, math.inf], [2.0, 1.5]]
+
+
+@pytest.mark.cpu_only
+def test_retiming_ranks_share_which_readings_to_apply() -> None:
+    """Each rank must also skip the same invalid reading when the timers disagree."""
+    broadcasts = []
+
+    def broadcast(value, process_group_name):
+        assert process_group_name == "ranks"
+        broadcasts.append(value)
+        return broadcasts[0]
+
+    with patch("helion.autotuner.base_search.sync_object", side_effect=broadcast):
+        primary = _retime_on_host([1.0, 0.0], group="ranks")
+        peer = _retime_on_host([0.0, 1.5], group="ranks")
+    assert primary == peer == [[2.0, 1.0], [2.0]]
+
+
 @onlyBackends(["triton", "cute"])
 class TestAutotunerRebenchmark(AutotunerTestCase):
     def test_autotune_benchmark_fn(self) -> None:

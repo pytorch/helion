@@ -7474,35 +7474,33 @@ class PopulationBasedSearch(BaseSearch):
                 new_timings,
                 desc=desc,
             )
-        if self.replays_candidates:
-            # Both timers return ``inf`` for a call that a batched graph
-            # replay did not read (``interleaved_bench`` under
-            # ``replay_batch_us``, ``do_bench`` under ``replay_batch_only``:
-            # ``_replay_timer_kwargs``): a launch that cannot be captured, a
-            # batch that cannot, samples of which the flushes left nothing.
-            # That is no reading (``None``, as a window the trace cannot
-            # read is in the worker): the member keeps the reading it has,
-            # and a population that moves to the replays reads it again or
-            # leaves it behind (``_read_on_settled_timer``). A kernel that
-            # fails raises.
-            new_timings = [
-                None
-                if isinstance(timing, float) and not math.isfinite(timing)
-                else timing
-                for timing in new_timings
-            ]
-        resolved_timings, failure_statuses = self._resolve_isolated_rebenchmark_results(
-            members, new_timings
-        )
-        resolved_timings, failure_statuses = sync_object(
-            (resolved_timings, failure_statuses),
+
+        def reading(timing: IsolatedBenchmarkTiming) -> IsolatedBenchmarkTiming:
+            if timing is None or isinstance(timing, IsolatedBenchmarkFailure):
+                return timing
+            if timing <= 0 or math.isnan(timing):
+                return None
+            # Only the replay timers use infinity for a missing window
+            # (e.g. failed capture or no samples left after the flush).
+            # For other timers infinity takes the candidate out of contention.
+            if self.replays_candidates and timing == inf:
+                return None
+            return timing
+
+        # The trace also decides whether to append a reading. Broadcast
+        # the actual observations so every rank skips the same members.
+        observations = sync_object(
+            [reading(t) for t in new_timings],
             process_group_name=self.kernel.env.process_group_name,
+        )
+        resolved_timings, failure_statuses = self._resolve_isolated_rebenchmark_results(
+            members, observations
         )
         self._apply_rebenchmark_timings(
             members,
             resolved_timings,
             failure_statuses=failure_statuses,
-            trace_results=new_timings,
+            trace_results=observations,
         )
 
     @_retry_without_private_copies

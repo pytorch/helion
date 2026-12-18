@@ -305,6 +305,12 @@ sets (a repeat there only saves the first timing of a shape whose code it
 repeats), and a search in a process where `torch.distributed` is
 initialized, which times every config.
 
+If you supply `autotune_benchmark_fn`, return one time in milliseconds for
+each callable. A nonpositive value or NaN leaves the previous reading in
+place. Positive infinity marks a failure. For example, `[0.0, 1.5, math.inf]`
+keeps the first candidate's previous reading, records 1.5 ms for the second
+and drops the third from contention.
+
 An explicit benchmark error or timeout during the primary thermal warmup,
 screen or steady rounds makes that finalist ineligible for fallback, even if
 it had a finite search measurement. If no eligible configuration remains,

@@ -1200,6 +1200,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     _render_pool_unavailable: bool = False
     _render_fork_only_failures: int = 0
     _render_timeout_warned: bool = False
+    _invalid_timing_warned: bool = False
     # Candidates that had no reading because of the prelude
     # (``prelude_failure_cascade``).
     _prelude_failures: int = 0
@@ -1420,11 +1421,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
     def has_measured_source_hash(self, source_hash: str) -> bool:
         result = self._effective_source_results.get(source_hash)
-        return (
-            result is not None
-            and result.status in ("ok", "deduplicated")
-            and math.isfinite(result.perf)
-        )
+        return result is not None and _benchmark_result_has_reading(result)
 
     def settles_source_aliases(self) -> bool:
         return self._effective_source_dedup_enabled()
@@ -4701,6 +4698,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             )
                     error.batch_results = tuple(known)
                     raise
+                # Positive infinity already represents a failed measurement.
+                if perf <= 0 or math.isnan(perf):
+                    if not self._invalid_timing_warned:
+                        self._invalid_timing_warned = True
+                        self.log.warning(
+                            f"Ignoring invalid benchmark time {perf!r} ms. "
+                            "Expected a positive, finite time."
+                        )
+                    perf = inf
                 current_accuracy_failure = (
                     deduplicate_sources
                     and len(self._accuracy_failure_config_ids) > accuracy_failure_count
@@ -4727,17 +4733,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # separate deduplication event below.
                 record_final_result(result_index, config_id, compile_time)
                 result = results[result_index]
-                if result.status == "ok" and math.isfinite(result.perf):
+                if _benchmark_result_has_reading(result):
                     metrics.num_successful_candidate_measurements += 1
-                if (
-                    source_hash is not None
-                    and result.status == "ok"
-                    and math.isfinite(result.perf)
-                ):
-                    cached_source_results[source_hash] = result
-                    batch_repairs.update(
-                        self._resolve_effective_source_failures(source_hash, result)
-                    )
+                    if source_hash is not None:
+                        cached_source_results[source_hash] = result
+                        batch_repairs.update(
+                            self._resolve_effective_source_failures(source_hash, result)
+                        )
                 if source_hash is not None and current_accuracy_failure:
                     invalid_sources.add(source_hash)
                     cached_source_results.pop(source_hash, None)
