@@ -866,6 +866,85 @@ def test_knobs_stay_inside_the_consumers_form() -> None:
         bound.to_code(gathered_mxfp8_config(K // 4, cute_pdl=True))
 
 
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    index_dtype=torch.int32,
+    autotune_config_overrides={"cross_loop_pipeline": "companion"},
+)
+def _move_and_place_mxfp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    edges: torch.Tensor,
+    source: torch.Tensor,
+    routes: torch.Tensor,
+    owners: torch.Tensor,
+    out: torch.Tensor,
+    other: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batches, rows, k = a.shape
+    groups = k // 32
+    flat = a.view(torch.int32).view(batches * rows, k // 4)
+    for r, lane in hl.tile([batches * rows, k // 4], block_size=[1, None]):
+        row = r.begin
+        hl.store(flat, [row, lane], hl.load(source, [row, lane]))
+    hl.barrier()
+    for batch, m, n in hl.tile((batches, rows, b.size(1)), block_size=(1, None, None)):
+        e = batch.begin
+        g = hl.arange(groups)
+        left = sa[e, _offset(m.index[:, None], g[None, :], groups)]
+        right = sb[e, _offset(n.index[:, None], g[None, :], groups)]
+        value = hl.dot_scaled(a[e, m, :], left, "e4m3", b[e, n, :].T, right, "e4m3").to(
+            torch.bfloat16
+        )
+        live = (m.index < edges[e + 1] - edges[e])[:, None]
+        code = routes[e, m]
+        slots = out.size(0)
+        offset = code % slots
+        tag = e * a.size(1) + m.index
+        for peer in hl.static_range(2):
+            target = out if peer == 0 else other
+            match = (code // slots == peer) & (owners[peer, offset] == tag)
+            hl.store(target, [offset, n], value, extra_mask=live & match[:, None])
+    return out, other
+
+
+@cpu_render
+def test_companion_seeds_drop_the_standalone_placement_dependency() -> None:
+    # All tiles of this placement fit in one wave, so a standalone
+    # search starts with a dependent launch among its candidates.
+    e, m, k, n = 4, 256, 2048, 1024
+    inputs = moved_mxfp8_operands("cpu", e=e, m=m, k=k, columns=n)[:6]
+    routes = inputs[0].new_empty((e, m), dtype=torch.int32)
+    owners = inputs[0].new_empty((2, m), dtype=torch.int32)
+    out = inputs[0].new_empty((m, n), dtype=torch.bfloat16)
+    bound = _move_and_place_mxfp8._bind_isolated(
+        (*inputs, routes, owners, out, torch.empty_like(out))
+    )
+    state = companion_state_of(bound.config_spec)
+    assert state is not None and state.roots is not None
+    consumer = state.roots.consumer
+    (standalone,) = (
+        seed for seed in companion_config._searched(consumer) if seed.get("cute_pdl")
+    )
+    # The same tile and epilogue must reach the joined grid without PDL.
+    expected = consumer.config_spec.normalized_config(standalone | {"cute_pdl": False})
+    seeds = [
+        seed
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("cross_loop_pipeline") == "companion"
+    ]
+    key = companion_config.CONFIGS_KEY
+    assert all(not seed.config[key][-1].get("cute_pdl") for seed in seeds)
+    selected = next(seed for seed in seeds if seed.config[key][-1] == expected.config)
+    (source,) = stage_sources(bound.to_code(selected))
+    (plan,) = wrapper_plans(source)
+    assert plan["pdl"] is False and "companion" in plan
+
+
 def _unaligned_fn(
     a: torch.Tensor,
     b: torch.Tensor,
