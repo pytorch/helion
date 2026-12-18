@@ -4037,7 +4037,7 @@ class TestGluonRing(TestCase):
                     ),
                     {**config, "block_sizes": []},
                 ),
-                # Beside a fresh gate each step, issued a step ahead (C5).
+                # Beside a fresh gate each step, issued a step ahead.
                 (
                     gated_state,
                     (x, u, w, v, g),
@@ -4120,7 +4120,7 @@ class TestGluonRing(TestCase):
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
     def test_shared_slot_issued_ahead(self) -> None:
-        """Two gate dots sharing one input slot beside a carried state (C5):
+        """Two gate dots sharing one input slot beside a carried state:
         the next step's acquire, its captured step number and both MMAs move
         a step ahead as one unit (a later reader on the step it captured),
         exactly the body-issued dots."""
@@ -4161,8 +4161,8 @@ class TestGluonRing(TestCase):
     def test_packed_loop(self) -> None:
         """Two attention steps a slot (``gluon_ring._pack_loops``), the last
         group of an odd count of steps one step: each group's expect counts its
-        steps, and two slots suffice with C5 (the producer fills a group before
-        it opens the next)."""
+        steps, and two slots suffice with the MMA side a step ahead (the
+        producer fills a group before it opens the next)."""
         x = torch.randn([128, 512], device=DEVICE, dtype=torch.bfloat16) / 8
         w = torch.randn([256, 512], device=DEVICE, dtype=torch.bfloat16) / 8
         q = torch.randn([128, 64], device=DEVICE, dtype=torch.bfloat16)

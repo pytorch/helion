@@ -4888,8 +4888,8 @@ class TestMmaLoop(TestCase):
         64 KB slot (the matmul's two 32 KB boxes), one buffer its lanes view;
         each group's step counted from the counter ahead of the loop, its first
         put waiting for the slot and expecting the group's bytes, its last MMA
-        freeing it.  The MMA side issues a group's next scores a step ahead
-        (C5); the producer fills each group before the next."""
+        freeing it.  The MMA side issues a group's next scores a step ahead;
+        the producer fills each group before the next."""
         x = torch.empty([128, 512], dtype=torch.bfloat16)
         w = torch.empty([256, 512], dtype=torch.bfloat16)
         q = torch.empty([128, 64], dtype=torch.bfloat16)
@@ -4926,7 +4926,7 @@ class TestMmaLoop(TestCase):
         self.assertIn("PACK=2, STRIDE=4", loop)
         self.assertEqual(loop.count("KEEP=True"), 3)
         self.assertEqual(loop.count("LAST=pack_last"), 1)
-        # C5 on the MMA side: the next scores under the guard, a group's step.
+        # The MMA side a step ahead: the next scores under the guard, a group's step.
         ahead = re.split(r"if offset_5 \+ 1 < \w+:", loop)[1]
         self.assertIn("pack_g_next", ahead.split("carry_claim(")[0])
         self.assertRegex(

@@ -1860,8 +1860,8 @@ class RingLowering:
         dot, and what computes on it ahead of the dot only computes (no memory
         access, branch or dot): ``_place_lane_reads`` moves that after the
         step's wait for its accumulator.  None in a loop issuing a carried dot
-        too, whose fresh dots the MMA side issues a step ahead (C5,
-        ``_rotate_loop``): their reads keep steps of their own."""
+        too, whose fresh dots the MMA side issues a step ahead
+        (``_rotate_loop``): their reads keep steps of their own."""
         if CompileEnvironment.current().ring_lanes_disabled or tagged_access(state):
             return None
         nodes = list(node.graph.nodes)
@@ -3430,8 +3430,8 @@ class RingLowering:
     def _carry_key(self, node: torch.fx.Node) -> tuple[object, ...]:
         """A carried dot's tensor memory and barriers (``_carried_chain``): one a
         shape, place among its loop's carried accumulators of that shape and
-        loop depth, which loops at that depth (never live at once in a body
-        group) take in turn."""
+        loop depth, which loops at that depth (never live at once) take in
+        turn."""
         first = _carried_chain(self.device_function, node)[0]
         shape = tuple(concrete_extents(first.meta["val"].shape)[-2:])
         peers = [
@@ -4272,7 +4272,7 @@ class RingLowering:
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
         tensors: list[bool] = []  # (each computes tensor values: _floor)
-        # Every partition but the body slices one order of the MMA side (C5).
+        # Every partition but the body slices one order of the MMA side.
         # A step's bytes name its dot in every group: a group without operands
         # in the step skips it under its own (or its stand-in's) name.
         bytes_dot = {
@@ -5853,7 +5853,7 @@ def _rotated_body(
     takes: frozenset[str],
     packed: bool = True,
 ) -> list[ast.stmt]:
-    """mmaloop C5: ``body`` with every loop ``_rotate_loop`` rotates, for the
+    """``body`` with every loop ``_rotate_loop`` rotates, for the
     partitions other than the body to slice: one rotated order for all of
     them (the producers, gated ones and pollers too, their skips and puts
     replaying it), while the body's own statements keep theirs.  The rest of
@@ -6151,7 +6151,7 @@ def _rotate_loop(
     )
     if refusal is not None:
         log.info(
-            "the ring: loop %s keeps its issue order (C5), channels %s: %s",
+            "the ring: loop %s keeps its issue order, channels %s: %s",
             var,
             ", ".join(sorted(c for c in channels if "_full" in c)),
             refusal,
