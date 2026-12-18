@@ -47,11 +47,11 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _tiled_threads,
 )
-from helion._compiler.cute.serial_row_nest import _nest_function
-from helion._compiler.cute.serial_row_nest import _nest_method
 from helion._compiler.cute.serial_row_nest import serial_row_nest
 from helion._compiler.cute.target_facts import SM8X_STATIC_SMEM_LIMIT_BYTES
 from helion._compiler.cute.unpadded_rows import resident_row_layout
+from helion._compiler.factory_extents import _nest_function
+from helion._compiler.factory_extents import _nest_method
 from helion._compiler.tensor_utils import patch_tensor_factories
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target

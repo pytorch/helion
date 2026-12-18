@@ -5622,8 +5622,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     with func, device_ir, compile_lock:
         env = CompileEnvironment.current()
         env.renew_pinned_subscript_extents()
-        if env.backend.joins_factory_extents(func):
-            env.renew_factory_pinned_extents()
+        env.renew_factory_pinned_extents()
         visitor = WalkHostAST(device_ir)
         for stmt in func.body:
             visitor.visit(stmt)
