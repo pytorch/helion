@@ -2048,6 +2048,12 @@ def load_runs(t4s: list[Path]) -> list[tuple[Path, dict[str, Any]]]:
     hold, a directory whose protocol (``PROTOCOL_KEYS``) is unrecorded or differs from the
     first's, and one whose pins other than its Helion head (``SHARED_PINS``) differ."""
     runs = [(t4, json.loads((t4 / "settings.json").read_text())) for t4 in t4s]
+    for t4, settings in runs:
+        if settings["request"].get("prefill_only"):
+            raise ValueError(
+                f"{t4} is a prefill-only run: it holds prefill rows alone, which no reduction "
+                "here takes"
+            )
     if len(runs) == 1:
         return runs
     held: dict[str, Path] = {}
