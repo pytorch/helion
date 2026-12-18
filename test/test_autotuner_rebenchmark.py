@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 import math
 import operator
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import Mock
 from unittest.mock import call
 from unittest.mock import patch
+import weakref
 
 import pytest
 import torch
@@ -31,9 +33,11 @@ from helion.autotuner import PatternSearch
 from helion.autotuner import base_search as base_search_module
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+from helion.autotuner.benchmark_provider import _FaultedKernels
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.benchmark_worker import BenchmarkWorkerUnkillable
@@ -41,6 +45,8 @@ from helion.autotuner.benchmarking import MirroredBenchmarkTrace
 from helion.autotuner.benchmarking import _launches_several_kernels
 from helion.autotuner.benchmarking import _mirrored_bench_call_layout
 from helion.autotuner.effort_profile import AutotuneEffortProfile
+from helion.autotuner.llm_seeded_lfbo import LLMSeededSearch
+from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import PrecompileFuture
@@ -1961,6 +1967,237 @@ def _batch_provider(job: Callable[..., float]) -> LocalBenchmarkProvider:
 
 
 @pytest.mark.cpu_only
+def test_finishing_never_verifies_a_filtered_incumbent() -> None:
+    search = _bare_search()
+    current = PopulationMember(
+        lambda: None, [math.inf], [2], helion.Config(block_sizes=[2]), status="filtered"
+    )
+    search.population = [current]
+    search.args = ()
+    search.log = Mock()
+    search.config_spec = Mock()
+    search.config_gen = SimpleNamespace(
+        default_flat=lambda: [1], flatten=lambda cfg: [2]
+    )
+    search._budgeted_range = lambda *args: range(*args)
+    search._rebenchmark_kernels = Mock()
+    search.make_unbenchmarked = Mock(
+        return_value=PopulationMember(
+            lambda: None, [1.0], [1], helion.Config(block_sizes=[1]), status="ok"
+        )
+    )
+    with patch.object(helion.Config, "minimize", lambda self, spec: self):
+        assert search.run_finishing_phase(current, 1).perf == math.inf
+    search._rebenchmark_kernels.assert_not_called()
+    with pytest.raises(exc.NoConfigFound):
+        search._finalize()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pinned", [True, False])
+@pytest.mark.parametrize("empty", [True, False])
+def test_finishing_recovers_a_live_historical_finalist(
+    pinned: bool, empty: bool
+) -> None:
+    search = _bare_search()
+    retired = PopulationMember(
+        lambda: None, [math.inf], [2], helion.Config(block_sizes=[2]), status="error"
+    )
+    healthy = PopulationMember(
+        lambda: None, [1.0], [4], helion.Config(block_sizes=[4]), status="ok"
+    )
+    search.population = [] if empty else [retired]
+    search._fallback_excluded_configs = set()
+    search._benchmarked_members = {} if pinned else {healthy.config: healthy}
+    search._pinned_finalist_members = {healthy.config: healthy} if pinned else {}
+    search.final_selection = None
+    search.finishing_rounds = 0
+    search.final_rebenchmark_best = Mock(return_value=healthy)
+    search._final_pick_supported = lambda: False
+    assert search._finalize() == healthy.config
+    search.final_rebenchmark_best.assert_called_once_with(healthy)
+
+
+@pytest.mark.cpu_only
+def test_missing_rebench_measurement_still_records_fault_alias() -> None:
+    search = _bare_search()
+    search._faulted = _FaultedKernels()
+    search.config_spec = Mock()
+    search.log = Mock()
+    search.settings = Settings()
+    search.best_perf_so_far = math.inf
+    search._search_space_tracker = None
+    search.benchmark_provider = Mock()
+    alias = helion.Config(block_sizes=[64])
+    fn = lambda: None  # noqa: E731
+    search._faulted.remember(fn, search.config_spec.backend)
+    search._apply_config_filter = Mock(return_value=([alias], [0]))
+    search.benchmark_provider.benchmark.return_value = [
+        BenchmarkResult(alias, fn, math.inf, "timeout", None)
+    ]
+    search.benchmark_batch([alias])
+    assert alias in search._faulted.configs
+
+
+@pytest.mark.cpu_only
+def test_trial_faults_share_aliases_without_retaining_callables() -> None:
+    shared = _FaultedKernels()
+    backend = Mock()
+    backend.generated_source_hash.return_value = None
+    original = shared.next_stage()
+    later = shared.next_stage()
+    fn = lambda: None  # noqa: E731
+    ref = weakref.ref(fn)
+    original.remember(fn, backend)
+    assert later.matches(helion.Config(block_sizes=[16]), fn, backend)
+    # The provider and the trial die before the final round. A fresh
+    # kernel of another config must not keep the first one alive.
+    del backend, original, fn
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.cpu_only
+def test_best_of_k_excludes_faults_in_other_trials_and_rebench() -> None:
+    bad, good, alias = [helion.Config(block_sizes=[n]) for n in (32, 64, 128)]
+    settings = helion.Settings(
+        autotune_best_of_k=2, autotune_random_seed=10, autotune_log_level=0
+    )
+    cache = LocalAutotuneCache.__new__(LocalAutotuneCache)
+    cache.args = ()
+    cache.autotuner = SimpleNamespace(settings=settings, log=Mock())
+    cache._release_trial_state = Mock()
+    first, second, rebench = [_bare_search() for _ in range(3)]
+    for search in (first, second, rebench):
+        search.settings = settings
+        search.log = Mock()
+        search.best_perf_so_far = 1.0
+    backend = Mock()
+    backend.generated_source_hash.return_value = "bad source"
+
+    def trial_one(**kwargs):
+        first._faulted.configs.add(alias)
+        return bad
+
+    def trial_two(**kwargs):
+        assert alias in second._faulted.configs
+        second._faulted.configs.add(bad)
+        second._faulted.remember(lambda: None, backend)
+        return good
+
+    def measure(configs, **kwargs):
+        assert configs == [good]
+        assert bad in rebench._faulted.configs
+        assert rebench._faulted.matches(
+            helion.Config(block_sizes=[256]), lambda: None, backend
+        )
+        return [BenchmarkResult(good, lambda: None, 1.0, "ok", None)]
+
+    first.autotune = trial_one
+    second.autotune = trial_two
+    rebench._prepare = Mock()
+    rebench._restore_caller_random_state = Mock()
+    rebench.benchmark_provider = Mock()
+    rebench.benchmark_batch = measure
+    cache._autotuner_factory = Mock(side_effect=[first, second, rebench])
+    assert cache._run_autotune_trials() == good
+
+
+@pytest.mark.cpu_only
+def test_hybrid_drops_faulted_seed_rows_and_shares_faults() -> None:
+    hybrid = object.__new__(LLMSeededSearch)
+    hybrid.log = Mock()
+    hybrid.config_spec = Mock()
+    hybrid.config_spec.backend.generated_source_hash.side_effect = lambda fn: fn.source
+    hybrid.args = ()
+    hybrid._skip_cache = True
+    hybrid.second_stage_algorithm = "lfbo"
+    hybrid._second_stage_supports_best_available_handoff = True
+    seed_stage = _bare_search()
+    later = object.__new__(LFBOPatternSearch)
+    later.seed_training_data = Mock()
+    later.set_best_available_seed_configs = Mock()
+    hybrid._make_second_stage_search = Mock(return_value=later)
+    hybrid._share_stage_faults(seed_stage)
+    bad, good, alias = [helion.Config(block_sizes=[n]) for n in (32, 64, 128)]
+    seed_stage._faulted.configs.add(bad)
+    seed_stage._faulted.sources.add("bad")
+    seed_stage._all_benchmark_results = [
+        BenchmarkResult(config, Mock(source=source), 1.0, "ok", None)
+        for config, source in ((bad, "bad"), (good, "good"), (alias, "bad"))
+    ]
+    later.autotune = Mock(return_value=good)
+    hybrid._run_second_stage(good, seed_stage)
+    assert bad in later._faulted.configs and alias in later._faulted.configs
+    later.seed_training_data.assert_called_once_with(
+        [seed_stage._all_benchmark_results[1]]
+    )
+    # Stage two retires the previous winner. The current seed has a
+    # faster historical sample than its latest entry in the prompt.
+    seed_stage.config_spec = hybrid.config_spec
+    seed_stage.config_spec.cute_flash_search_enabled = False
+    seed_stage.best_perf_so_far = 0.1
+    failed, live, _ = seed_stage._all_benchmark_results
+    seed_stage.population = [PopulationMember(failed.fn, [0.1], [], bad, status="ok")]
+    seed_stage._benchmarked_members = {
+        good: PopulationMember(live.fn, [0.6, 1.0], [], good, status="ok")
+    }
+    hybrid._refresh_seed_readings(seed_stage)
+    assert seed_stage.best_perf_so_far == 0.6
+
+
+@pytest.mark.cpu_only
+def test_finalization_rejects_a_faulted_finishing_winner() -> None:
+    search = _bare_search()
+    search.finishing_rounds = 1
+    search.final_selection = None
+    search.population = [PopulationMember(lambda: None, [1.0], (), helion.Config())]
+    search.final_rebenchmark_best = lambda best: best
+    search._final_pick_supported = lambda: False
+
+    def fault(best: PopulationMember, rounds: int) -> PopulationMember:
+        best.status = "error"
+        best.perfs[:] = [math.inf]
+        return best
+
+    search.run_finishing_phase = fault
+    with pytest.raises(exc.NoConfigFound):
+        search._finalize()
+
+    survivor = PopulationMember(lambda: None, [2.0], (), helion.Config(num_warps=4))
+    search.population[0].perfs = [1.0]
+    excluded = PopulationMember(lambda: None, [1.5], (), helion.Config(num_warps=2))
+    search._fallback_excluded_configs = {excluded.config}
+    search.population.extend([excluded, survivor])
+    assert search._finalize() == survivor.config
+    assert search._selected_member is survivor
+
+
+@pytest.mark.cpu_only
+def test_wrapper_failure_cannot_send_faulted_kernel_back_in_process() -> None:
+    calls = []
+
+    def job(fn: object, **kwargs: object) -> float | None:
+        calls.append(fn)
+        if len(calls) == 2:
+            raise _sticky_cuda_error()
+        if len(calls) == 3:
+            provider._subprocess_wrapper_unloadable = True
+            return None
+        return 1.0
+
+    provider = _batch_provider(job)
+    fns = [lambda: None for _ in range(4)]
+    assert provider.benchmark_isolated(fns, warmup=1, rep=1) == [
+        None,
+        IsolatedBenchmarkFailure("error"),
+        None,
+        None,
+    ]
+    assert calls == fns[:3]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("fresh_process", [False, True])
 def test_benchmark_isolated_hands_its_results_to_the_worker_that_survives(
     fresh_process: bool,
@@ -2056,7 +2293,9 @@ def _abandoned_batch_search(
         cute_flash_search_enabled=flash,
         backend=SimpleNamespace(
             generated_source_hash=lambda fn: (
-                "shared" if fn in (errored.fn, alias.fn) else None
+                "shared"
+                if fn is errored.fn or (not drops_aliases and fn is alias.fn)
+                else None
             ),
             collapses_generated_source_aliases=lambda config_spec: drops_aliases,
         ),
@@ -2090,7 +2329,7 @@ def _abandoned_batch_search(
 
 # The four routes run more than one member in the worker through
 # ``benchmark_isolated`` (a multi-shape search's re-timing, the fifth, is
-# below); flash decides whether a failure also invalidates the source aliases.
+# below). Flash also quarantines timeouts.
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("flash", [False, True])
 @pytest.mark.parametrize(
@@ -2113,39 +2352,22 @@ def test_abandoned_retiming_keeps_its_failures_out_of_the_fallback(
         hung.config,
     }
     invalidate = search.benchmark_provider.invalidate_effective_source_hash
-    if flash:
-        # as when the batch completes: every config of a failed kernel
-        assert selected == safe.config
-        assert [member.perfs for member in members] == [
-            [math.inf],
-            [math.inf],
-            [math.inf],
-            [math.inf],
-            [2.0],
-        ]
-        assert [member.status for member in members] == [
-            "error",
-            "timeout",
-            "error",
-            "timeout",
-            "ok",
-        ]
-        invalidate.assert_called_once_with("shared")
-    else:
-        # The readings stay as they are. The search keeps its source
-        # aliases: the alias has a function and a reading of its own, and no
-        # failure passes on to it outside the flash policy, when the batch
-        # completes or when it is abandoned.
-        assert selected == alias.config
-        assert [member.perfs for member in members] == [
-            [0.4],
-            [0.5],
-            [0.6],
-            [1.0],
-            [2.0],
-        ]
-        assert {member.status for member in members} == {"ok"}
-        invalidate.assert_not_called()
+    assert selected == safe.config
+    assert [member.perfs for member in members] == [
+        [math.inf],
+        [math.inf] if flash else [0.5],
+        [math.inf],
+        [math.inf] if flash else [1.0],
+        [2.0],
+    ]
+    assert [member.status for member in members] == [
+        "error",
+        "timeout" if flash else "ok",
+        "error",
+        "timeout" if flash else "ok",
+        "ok",
+    ]
+    invalidate.assert_called_once_with("shared")
 
 
 @pytest.mark.cpu_only
@@ -2175,9 +2397,9 @@ def test_abandoned_retiming_excludes_every_config_of_a_failed_kernel(
         hung.config,
     }
     assert [member.perfs for member in members] == [
-        [0.4],
+        [math.inf],
         [0.5],
-        [0.4] if kernel == "errored" else [1.0],
+        [math.inf] if kernel == "errored" else [1.0],
         [1.0],
         [2.0],
     ]
@@ -2246,6 +2468,38 @@ def _shape_provider(job: Callable[[int], float]) -> LocalBenchmarkProvider:
     provider._compile_failure_config_ids = []
     provider._worker_failure_config_ids = []
     return provider
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("source", [None, "shared"])
+def test_future_config_compiling_to_a_faulted_function_is_never_timed(
+    source: str | None,
+) -> None:
+    job = Mock(return_value=0.7)
+    provider = _shape_provider(job)
+    provider.config_spec.backend.generated_source_hash = lambda fn: source
+    provider.config_spec.backend.should_deduplicate_generated_sources = lambda spec: (
+        source is not None
+    )
+    search = _bare_search()
+    search.config_spec = provider.config_spec
+    search.benchmark_provider = provider
+    failed = PopulationMember(
+        lambda: helion.Config(block_sizes=[8]),
+        [0.5],
+        (),
+        helion.Config(block_sizes=[8]),
+    )
+    search._invalidate_rebenchmark_failures([failed], ["error"])
+    provider.kernel.compile_config = lambda config, allow_print: failed.fn
+    (result,) = provider.benchmark([helion.Config(block_sizes=[16])])
+    assert result.status == "source_rejected"
+    assert result.perf == math.inf
+    row = provider.log.record_autotune_entry.call_args.args[0]
+    assert row.source_hash == source
+    assert row.compile_time is not None
+    assert row.compile_time == result.compile_time
+    job.assert_not_called()
 
 
 def _sticky_cuda_error() -> RuntimeError:

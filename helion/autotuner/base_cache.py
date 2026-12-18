@@ -25,6 +25,7 @@ from .base_search import BaseAutotuner
 from .base_search import BaseSearch
 from .base_search import _worker_replays_stand_in_for_the_trace
 from .benchmark_provider import LocalBenchmarkProvider
+from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _format_selected_multi_shape_measurement
 from .benchmark_provider import _has_valid_multi_shape_measurement
 from .benchmark_provider import _materialize_multi_shape_config
@@ -276,6 +277,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     # (``BaseSearch.ranks_by_graph_replays``), which the round that picks
     # among the trials then reads on ROCm (``_run_rebench_round``).
     _best_of_k_trials_read_replays: bool = False
+    _trial_faults: _FaultedKernels | None = None
 
     def __init__(
         self,
@@ -562,6 +564,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         """
         assert self._autotuner_factory is not None
         trial_autotuner = self._autotuner_factory()
+        if self._trial_faults is not None and isinstance(trial_autotuner, BaseSearch):
+            trial_autotuner._faulted = self._trial_faults.next_stage()
         # Swap so logging/error-reporting reflects the active trial.
         self.autotuner = trial_autotuner
         self.autotuner.log(f"Best-of-K trial {i + 1}/{k} starting (seed={trial_seed})")
@@ -625,6 +629,9 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                 "the factory via Cache(autotuner, autotuner_factory=...)."
             )
 
+        # Only a sticky worker error outlives a trial. A new best-of-K
+        # invocation starts clean, even if it uses this cache again.
+        self._trial_faults = _FaultedKernels()
         base_seed = settings.autotune_random_seed
         # Each trial starts from the compile timeout trial 1 saw.
         # BaseSearch.autotune puts back the timeout set_adaptive_compile_timeout
@@ -695,6 +702,11 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         finally:
             self.autotuner = original_autotuner
 
+        trial_results = [
+            trial
+            for trial in trial_results
+            if trial[1] not in self._trial_faults.configs
+        ]
         if not trial_results:
             raise exc.NoConfigFound
 
@@ -722,8 +734,17 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         ):
             raise exc.NoConfigFound
 
+        # The fresh provider may have just recognized an earlier
+        # winner as a source alias. Even the all-inf fallback must skip it.
+        eligible = [
+            j
+            for j, (_, config, _) in enumerate(trial_results)
+            if config not in self._trial_faults.configs
+        ]
+        if not eligible:
+            raise exc.NoConfigFound
         best_idx = min(
-            range(len(trial_results)),
+            eligible,
             key=lambda j: (
                 rebench_perfs[j] if math.isfinite(rebench_perfs[j]) else math.inf
             ),
@@ -776,6 +797,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         """
         assert self._autotuner_factory is not None
         rebench_autotuner = self._autotuner_factory()
+        if self._trial_faults is not None and isinstance(rebench_autotuner, BaseSearch):
+            rebench_autotuner._faulted = self._trial_faults.next_stage()
         # ``_prepare`` constructs the ``benchmark_provider``; ``setup`` /
         # ``cleanup`` bracket the provider's lifetime. Mirror the lifecycle
         # ``BaseSearch.autotune`` runs internally, its timers' L2 flush

@@ -321,12 +321,20 @@ it had a finite search measurement. If no eligible configuration remains,
 autotuning raises `NoConfigFound` instead of returning a configuration that
 failed final selection. This applies to every backend. An unavailable reading
 without an explicit failure still permits the search-best fallback when no
-finalist has complete steady readings. Failure in a secondary timing regime
-does not by itself discard an eligible primary-regime result.
-For benchmark providers, `None` denotes an unavailable reading;
-`IsolatedBenchmarkFailure("error")` and `IsolatedBenchmarkFailure("timeout")`
-denote explicit failures. Retaining their earlier samples for diagnostics does
-not make those failed candidates eligible for selection.
+finalist has complete steady readings.
+
+During isolated remeasurement, an explicit runtime error in either timing
+regime retires the configuration and known aliases of its compiled kernel
+for the rest of that search. Earlier timings can no longer put them on its
+shortlist. Stages of a hybrid search and trials in one best-of-K run
+share failed configurations, generated source hashes and weak references
+to compiled functions. A timeout or a
+missing reading in a secondary regime leaves the primary median eligible.
+A temporary input-bank memory shortage counts as an unavailable timing.
+
+Benchmark providers return `None` for an unavailable reading,
+`IsolatedBenchmarkFailure("error")` for a runtime error and
+`IsolatedBenchmarkFailure("timeout")` for a timeout.
 
 ### Rotating benchmark inputs
 

@@ -739,9 +739,13 @@ def test_opt_out_reaches_the_source_a_handoff_exports(
     exported: list[helion.Config] = []
 
     def confirm(
-        session: object, extra: helion.Config | None = None
+        session: object,
+        extra: helion.Config | None = None,
+        *,
+        trial_faults: object | None = None,
     ) -> tuple[handoff.HandoffCandidate, ...]:
-        # Nothing is timed without a GPU: the returned config is confirmed.
+        # A cache hit ran no trials and has no new faults to pass along.
+        assert trial_faults is None
         assert extra is not None
         return (handoff.HandoffCandidate(extra, None, (1.0,), 1.0, 0.0),)
 

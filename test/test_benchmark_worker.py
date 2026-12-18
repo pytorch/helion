@@ -6184,7 +6184,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
         self.assertEqual(retained.status, "ok")
         self.assertEqual(measured.perfs, [0.8, 0.75])
 
-    def test_non_cute_isolated_runtime_error_keeps_existing_inf_behavior(self) -> None:
+    def test_retimed_error_cannot_reach_in_process_final_verification(self) -> None:
         class FakeProvider:
             def __init__(self) -> None:
                 self.mutated_arg_indices: list[int] = []
@@ -6192,8 +6192,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             def benchmark_isolated(self, fns, **kwargs):
                 return [IsolatedBenchmarkFailure("error"), 0.75]
 
-            def invalidate_effective_source_hash(self, source_hash: str) -> None:
-                raise AssertionError("non-CuTe source must not be quarantined")
+            invalidate_effective_source_hash = Mock()
 
         search = object.__new__(PatternSearch)
         search.log = Mock(trace_enabled=False)
@@ -6204,12 +6203,16 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             env=SimpleNamespace(process_group_name=None)
         )
         search.config_spec = SimpleNamespace(
+            backend=SimpleNamespace(
+                generated_source_hash=lambda fn: "unsafe" if fn is failed.fn else None,
+                collapses_generated_source_aliases=lambda config_spec: False,
+            ),
             backend_name="triton",
             cute_flash_search_enabled=False,
         )
         failed = PopulationMember(
             fn=lambda: None,
-            perfs=[1.0],
+            perfs=[0.5, 1.0],
             flat_values=[],
             config=Config(num_warps=4),
             status="ok",
@@ -6222,10 +6225,31 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             status="ok",
         )
 
+        search.best_perf_so_far = 0.5
+        search.population = [failed, measured]
+        search._benchmarked_members = {}
+        search._pinned_finalist_members = {}
+        search._pinned_finalist_configs = {failed.config}
+        search.final_selection = None
+        search._autotune_budget_start = None
+        search._record_benchmarked_member(failed)
+        search._record_benchmarked_member(measured)
+        snapshot = search._pinned_finalist_members[failed.config]
+        self.assertIsNot(snapshot, failed)
+
         search.rebenchmark([failed, measured], desc="verify")
 
-        self.assertEqual(failed.perfs, [1.0, math.inf])
-        self.assertEqual(failed.status, "ok")
+        for member in (snapshot, failed):
+            self.assertEqual(member.perfs, [math.inf])
+            self.assertEqual(member.status, "error")
+            self.assertEqual(search._finalist_history_perf(member), math.inf)
+        self.assertEqual(search.best_perf_so_far, 0.75)
+        FakeProvider.invalidate_effective_source_hash.assert_called_once_with("unsafe")
+        with patch.object(search, "rebenchmark") as verify:
+            self.assertEqual(
+                search.final_rebenchmark_best(measured).config, measured.config
+            )
+            verify.assert_not_called()
         self.assertEqual(measured.perfs, [0.8, 0.75])
 
 

@@ -196,6 +196,9 @@ class LFBOPatternSearch(PatternSearch):
     # Keep old serialized/test-created search state usable; normal construction
     # replaces this with a per-instance list for CuTe flash.
     train_source_hashes: list[str | None] | None = None
+    # Outside flash, ordinary rows already have a live member. Remember
+    # identities only for positive examples imported from an earlier stage.
+    _seeded_rows: dict[int, tuple[Config, str | None]] | None = None
 
     # Where the backend drops source aliases, the polish descent also moves
     # to new code the timer cannot tell from the incumbent; it ends after this
@@ -406,6 +409,13 @@ class LFBOPatternSearch(PatternSearch):
             except Exception as e:
                 self.log.debug(f"seed_training_data: skipping config: {e}")
                 continue
+            if self.train_configs is None and math.isfinite(result.perf):
+                if self._seeded_rows is None:
+                    self._seeded_rows = {}
+                self._seeded_rows[len(self.train_y)] = (
+                    result.config,
+                    self.config_spec.backend.generated_source_hash(result.fn),
+                )
             self._append_training_sample(
                 encoded,
                 result.perf,
@@ -460,6 +470,10 @@ class LFBOPatternSearch(PatternSearch):
         failed_configs: MutableSet[Config],
         failed_source_hashes: set[str],
     ) -> None:
+        if self._seeded_rows is not None:
+            for index, (config, source_hash) in self._seeded_rows.items():
+                if config in failed_configs or source_hash in failed_source_hashes:
+                    self.train_y[index] = math.inf
         if self.train_configs is None:
             return
         if self.train_source_hashes is None:
@@ -499,6 +513,8 @@ class LFBOPatternSearch(PatternSearch):
         records a failure stays: a config that fails is a negative for the
         classifier whichever timer would have read it.
         """
+        # No finite external seed survives the timer change.
+        self._seeded_rows = None
         kept = [
             index
             for index, member in enumerate(self._train_members)
@@ -2485,7 +2501,8 @@ class LFBOPatternSearch(PatternSearch):
             measured_configs: MutableSet[Config] = ConfigSet()
             for member in (*beam, *candidate_member_by_config.values()):
                 if (
-                    self._flash_member_succeeded(member)
+                    not self._retire_if_faulted(member)
+                    and self._flash_member_succeeded(member)
                     and member.config not in measured_configs
                 ):
                     measured.append(member)
@@ -2551,7 +2568,12 @@ class LFBOPatternSearch(PatternSearch):
                 if config in candidate_member_by_config
             ]
 
-            complete = self._complete_mirrored_members(measured, trace)
+            complete = [
+                member
+                for member in self._complete_mirrored_members(measured, trace)
+                if self._flash_member_succeeded(member)
+                and not self._retire_if_faulted(member)
+            ]
             round_best = min(
                 complete, key=self._flash_member_rank_key, default=incumbent
             )
@@ -2565,7 +2587,10 @@ class LFBOPatternSearch(PatternSearch):
             )
             accepted = bool(
                 _config_key(round_best.config) != _config_key(incumbent.config)
-                and improvement >= self.min_improvement_delta
+                and (
+                    not self._flash_member_succeeded(incumbent)
+                    or improvement >= self.min_improvement_delta
+                )
             )
             if accepted:
                 incumbent = round_best
@@ -2578,7 +2603,7 @@ class LFBOPatternSearch(PatternSearch):
                     accepted_config_ids.append(canonical_config_id(incumbent.config))
 
             ranked = sorted(complete, key=self._flash_member_rank_key)
-            next_beam = [incumbent]
+            next_beam = [incumbent] if self._flash_member_succeeded(incumbent) else []
             for member in ranked:
                 if member.config in ConfigSet(item.config for item in next_beam):
                     continue
@@ -2603,13 +2628,27 @@ class LFBOPatternSearch(PatternSearch):
         confirmation_members: list[PopulationMember] = []
         confirmation_configs: MutableSet[Config] = ConfigSet()
         for member in (best, *accepted_round_winners, *final_beam):
-            if member.config in confirmation_configs:
+            if (
+                member.config in confirmation_configs
+                or self._retire_if_faulted(member)
+                or not self._flash_member_succeeded(member)
+            ):
                 continue
             confirmation_configs.add(member.config)
             confirmation_members.append(member)
             add_manifest_config(member.config)
 
-        current = best
+        if not confirmation_members:
+            # Final selection may still have other healthy candidates.
+            transcript["completed"] = True
+            transcript["confirmation"] = {
+                "candidate_config_ids": [],
+                "measurement": None,
+                "accepted": False,
+                "skipped_reason": "no_candidates",
+            }
+            return finish_transcript(best)
+        current = confirmation_members[0]
         if len(confirmation_members) > 1:
             confirmation_ids = [
                 canonical_config_id(member.config) for member in confirmation_members
@@ -2619,11 +2658,16 @@ class LFBOPatternSearch(PatternSearch):
                 desc="Terminal coordinate refinement: confirming",
                 target_ms=_FLASH_TERMINAL_CONFIRMATION_TARGET_MS,
             )
-            complete = self._complete_mirrored_members(
-                confirmation_members, confirmation_trace
-            )
+            complete = [
+                member
+                for member in self._complete_mirrored_members(
+                    confirmation_members, confirmation_trace
+                )
+                if self._flash_member_succeeded(member)
+                and not self._retire_if_faulted(member)
+            ]
             confirmed_best = min(
-                complete, key=self._flash_member_rank_key, default=best
+                complete, key=self._flash_member_rank_key, default=current
             )
             confirmation_improvement = (
                 1.0 - confirmed_best.perf / best.perf
@@ -2635,7 +2679,11 @@ class LFBOPatternSearch(PatternSearch):
             )
             confirmation_accepted = bool(
                 _config_key(confirmed_best.config) != _config_key(best.config)
-                and confirmation_improvement >= self.min_improvement_delta
+                and (
+                    not self._flash_member_succeeded(best)
+                    or confirmation_improvement >= self.min_improvement_delta
+                )
+                and self._flash_member_succeeded(confirmed_best)
             )
             if confirmation_accepted:
                 current = confirmed_best
@@ -2653,10 +2701,10 @@ class LFBOPatternSearch(PatternSearch):
             }
         else:
             transcript["confirmation"] = {
-                "candidate_config_ids": [canonical_config_id(best.config)],
+                "candidate_config_ids": [canonical_config_id(current.config)],
                 "measurement": None,
-                "best_config_id": canonical_config_id(best.config),
-                "selected_config_id": canonical_config_id(best.config),
+                "best_config_id": canonical_config_id(current.config),
+                "selected_config_id": canonical_config_id(current.config),
                 "accepted": False,
                 "improvement_fraction": 0.0,
                 "skipped_reason": "single_candidate",
