@@ -143,10 +143,16 @@ def compiler_libdevice_function(name: str) -> str | None:
 
 
 class RingFallback(exc.Base):
-    """The gluon ring cannot lower this kernel: regenerate it without the ring."""
+    """The gluon ring cannot lower ``feature`` of this kernel (the ring itself,
+    "ring", by default): regenerate it without that feature
+    (``gluon_ring.GluonRegeneration``, ``gluon_ring.RING_FEATURES``)."""
+
+    def __init__(self, message: str = "", feature: str = "ring") -> None:
+        super().__init__(message)
+        self.feature = feature
 
     def report(self) -> str:
-        return f"gluon ring fallback: {self}"
+        return f"gluon ring {self.feature} fallback: {self}"
 
 
 class AccRingsShort(exc.Base):
@@ -171,42 +177,6 @@ class AccRingsShort(exc.Base):
 
     def report(self) -> str:
         return f"gluon ring: {self}"
-
-
-class RingShareFallback(exc.Base):
-    """The gluon ring cannot give an operand several dots read one slot
-    (``RingLowering._take_shared``): regenerate it with a slot a reader, as
-    before."""
-
-    def report(self) -> str:
-        return f"gluon ring share fallback: {self}"
-
-
-class ReleasesInline(exc.Base):
-    """The gluon ring has no free warp for the publisher partition of its keyed
-    peer releases (``gluon_ring._publisher_warp``): regenerate the kernel with
-    those releases inline in the body, as without a ring."""
-
-    def report(self) -> str:
-        return f"gluon ring releases inline: {self}"
-
-
-class RingLaneFallback(exc.Base):
-    """The gluon ring cannot let a register read ride its MMA step's lane
-    (``RingLowering._lane_read``): regenerate it with that read on a step of
-    its own, as before."""
-
-    def report(self) -> str:
-        return f"gluon ring lane fallback: {self}"
-
-
-class RingFillFallback(exc.Base):
-    """The gluon ring cannot take this kernel's computed dot operands as body
-    fills (``RingLowering._fill``): regenerate it with the ring but no fills,
-    those dots issuing from the body."""
-
-    def report(self) -> str:
-        return f"gluon ring fill fallback: {self}"
 
 
 def _exact_thread_block_dims(
@@ -763,7 +733,7 @@ class DeviceFunction:
         self.pdl_trigger_placed = False
         self.ring: RingLowering | None = None
         env = CompileEnvironment.current()
-        if env.backend_name == "gluon" and not env.ring_disabled:
+        if env.backend_name == "gluon" and "ring" not in env.ring_off:
             # Gluon requires Triton >= 3.8: import only on the gluon backend.
             from ..autotuner.config_spec import ring_depth
             from .triton.gluon_ring import RingLowering

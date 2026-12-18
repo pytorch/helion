@@ -82,11 +82,7 @@ from ..cross_loop_dsmem import config_refusal
 from ..cross_loop_dsmem import dsmem_transports
 from ..device_function import AccRingsShort
 from ..device_function import DeviceFunction
-from ..device_function import ReleasesInline
 from ..device_function import RingFallback
-from ..device_function import RingFillFallback
-from ..device_function import RingLaneFallback
-from ..device_function import RingShareFallback
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import WhileLoopGraphInfo
@@ -1142,8 +1138,8 @@ def _publisher_warp(
     warpgroup more: the CTA's padding warp (its workers' warps short of whole
     warpgroups: None), else the gated producer's second warp (its index: it
     runs on one of its two, polling no tagged words); else none
-    (``ReleasesInline``: the kernel regenerates with the releases inline, its
-    warps and registers as they were)."""
+    (``RingFallback`` "releases": the kernel regenerates with the releases
+    inline, its warps and registers as they were)."""
     if sum(w for w, _ in workers) % 4:
         return None
     gated = f"producer{_GATED}"
@@ -1156,10 +1152,11 @@ def _publisher_warp(
         why = f"the gated producer runs on {workers[donor][0]} warp(s)"
         if polls[donor]:
             why += " polling tagged words"
-    raise ReleasesInline(
+    raise RingFallback(
         "the publisher takes the CTA's padding warp, else the gated producer's "
         "second warp (of 2, polling no tagged words); here the workers' warps "
-        f"{[w for w, _ in workers]} fill whole warpgroups and {why}"
+        f"{[w for w, _ in workers]} fill whole warpgroups and {why}",
+        "releases",
     )
 
 
@@ -1894,7 +1891,7 @@ class RingLowering:
         step's wait for its accumulator.  None in a loop issuing a carried dot
         too, whose fresh dots the MMA side issues a step ahead
         (``_rotate_loop``): their reads keep steps of their own."""
-        if CompileEnvironment.current().ring_lanes_disabled or tagged_access(state):
+        if "lanes" in CompileEnvironment.current().ring_off or tagged_access(state):
             return None
         nodes = list(node.graph.nodes)
         after = nodes[nodes.index(node) + 1 :]
@@ -2139,7 +2136,7 @@ class RingLowering:
         if any(node not in self.mma for node in self.dots):
             # (Only a lane's step names a dot ahead of its codegen, which then
             # issued from no ring.)
-            raise RingLaneFallback("the ring: a lane's dot is no ring dot")
+            raise RingFallback("the ring: a lane's dot is no ring dot", "lanes")
         issuer = {index: self.mma[node] for node, index in self.dots.items()}
         channels: dict[bool, int] = {}
         for site in self.sites.values():
@@ -2358,8 +2355,9 @@ class RingLowering:
             lanes = [p in self.lane_parts for p in parts]
             if any(lanes):
                 if not all(lanes):
-                    raise RingLaneFallback(
-                        "the ring: a cat of lane reads reads boxes of other steps"
+                    raise RingFallback(
+                        "the ring: a cat of lane reads reads boxes of other steps",
+                        "lanes",
                     )
                 return self._lane_stack(interp, node)
             return self._stack(interp, node)
@@ -2417,9 +2415,10 @@ class RingLowering:
             commits = done
         for name in names:
             if self.mma[node] != self.mma[self.shares[name].first]:
-                raise RingShareFallback(
+                raise RingFallback(
                     f"{self.shares[name].load.name}: its readers issue from "
-                    "different partitions"
+                    "different partitions",
+                    "shares",
                 )
         for step in commits:
             self._share_commit(cg, step)
@@ -2449,8 +2448,8 @@ class RingLowering:
         if (
             len(computed) != 1
             or not free
-            # A regeneration without fills (``RingFillFallback``).
-            or CompileEnvironment.current().ring_fills_disabled
+            # A regeneration without fills (``RingFallback`` "fills").
+            or "fills" in CompileEnvironment.current().ring_off
             # The body reads a joined register read's slot behind the step's
             # full barrier, which its own fill completes.
             or dot_index in self.joined
@@ -2749,15 +2748,17 @@ class RingLowering:
                 gluon_ops.copied_scale(node, i) for i in gluon_ops._SCALES[dot_scaled]
             )
         if (keep or step is not None) and carry is not None:
-            raise RingShareFallback(f"{node.name}: a carried dot reads a shared slot")
+            raise RingFallback(
+                f"{node.name}: a carried dot reads a shared slot", "shares"
+            )
         # The step's groups share its channel's slot: one commit frees it.
         counted = step is None
         empty, depth = (_link(dot_index, groups[0], n) for n in ("empty", "depth"))
         step = _link(dot_index, groups[0], "step") if step is None else step
         if counted and (tail := self._tail(interp, node, dot_index)) is not None:
             if keep:
-                raise RingShareFallback(
-                    f"{node.name}: a tail's dot reads a shared slot"
+                raise RingFallback(
+                    f"{node.name}: a tail's dot reads a shared slot", "shares"
                 )
             self.tails.append(tail)
         # A scaled dot's block scales: its channel's buffers, which every scaled
@@ -3150,9 +3151,9 @@ class RingLowering:
         on them ahead of the wait (pure statements): the reads overlap the
         accumulator's load.  The dot's take frees the lane's entry
         (``gluon_ops.acc_load``), then the lane's counter steps.  Regenerates
-        without lanes (``RingLaneFallback``) where a lane's dot did not issue
-        from the MMA partition at each step, its step holds no slot of its
-        own, or its take is not in the reads' block, after them."""
+        without lanes (``RingFallback`` "lanes") where a lane's dot did not
+        issue from the MMA partition at each step, its step holds no slot of
+        its own, or its take is not in the reads' block, after them."""
         lanes = [site for site in self.sites.values() if site.lane]
         if not lanes:
             return
@@ -3165,9 +3166,10 @@ class RingLowering:
                 and dot in self.per_step
                 and any(s.dot == site.dot and not s.lane for s in self.sites.values())
             ):
-                raise RingLaneFallback(
+                raise RingFallback(
                     f"the ring: a lane's step ({site.name}) is no MMA step of a "
-                    "dot the body takes at each step"
+                    "dot the body takes at each step",
+                    "lanes",
                 )
         seen: set[int] = set()
         for block in _blocks(body):
@@ -3194,9 +3196,10 @@ class RingLowering:
                     None,
                 )
                 if take is None or block.index(mine[-1]) > block.index(take):
-                    raise RingLaneFallback(
+                    raise RingFallback(
                         "the ring: a lane read is not ahead of its dot's take in "
-                        "one block"
+                        "one block",
+                        "lanes",
                     )
                 ready, wait = self._lane_wait(block, take, mark)
                 place = {id(st): i for i, st in enumerate(block)}
@@ -3214,9 +3217,10 @@ class RingLowering:
                             if isinstance(c, ast.Call)
                         )
                     ):
-                        raise RingLaneFallback(
+                        raise RingFallback(
                             "the ring: a lane read feeds "
-                            f"{ast.unparse(statement)} ahead of its step's wait"
+                            f"{ast.unparse(statement)} ahead of its step's wait",
+                            "lanes",
                         )
                     moved.add(id(statement))
                     defined |= _stored_names([statement])
@@ -3505,7 +3509,7 @@ class RingLowering:
         turned shared slots off."""
         if len(readers) < 2:
             return False
-        if (why := CompileEnvironment.current().ring_shares_disabled) is not None:
+        if (why := CompileEnvironment.current().ring_off.get("shares")) is not None:
             log.info("the ring: %s: a slot a reader (%s)", node.name, why)
             return False
         if any(d in self.register_dots or d.target is dot_scaled for d in readers):
@@ -3523,8 +3527,9 @@ class RingLowering:
         with no acquire.  The step's slot is freed once, after the last MMA
         reading any shared slot of the step: by that MMA, or a commit after it
         (a commit tracks every earlier MMA of the thread), in
-        ``codegen_node``, which falls back (RingShareFallback) where the readers
-        would deadlock or lose that order (``_share_bound``, partitions)."""
+        ``codegen_node``, which falls back (``RingFallback`` "shares") where
+        the readers would deadlock or lose that order (``_share_bound``,
+        partitions)."""
         load = self.deferred[name][0]
         share = self.shares.get(name)
         if share is None:
@@ -3555,8 +3560,8 @@ class RingLowering:
         return share.slot
 
     def _share_bound(self, share: _Share) -> None:
-        """RingShareFallback where a later reader could wait for a step the
-        producer cannot fill before the reader frees the shared slot: more
+        """``RingFallback`` "shares" where a later reader could wait for a step
+        the producer cannot fill before the reader frees the shared slot: more
         steps opened from the take's through the reader's own (its acquires
         done) than the ring's other slots, counted as the dots of the load's
         graph (a dot of another graph, an inner loop's or a branch's, opens
@@ -3566,13 +3571,15 @@ class RingLowering:
             not isinstance(d, torch.fx.Node) or d.graph is not share.load.graph
             for d in later
         ):
-            raise RingShareFallback(
-                f"{share.load.name}: ring steps of another block open under its slot"
+            raise RingFallback(
+                f"{share.load.name}: ring steps of another block open under its slot",
+                "shares",
             )
         if (opened := len(self.dots) - share.opened) > self.depth - 1:
-            raise RingShareFallback(
+            raise RingFallback(
                 f"{share.load.name}: {opened} ring steps open under its slot, "
-                f"{self.depth} slots"
+                f"{self.depth} slots",
+                "shares",
             )
 
     def _share_commit(self, cg: GenerateAST, step: int) -> None:
@@ -3959,14 +3966,16 @@ class RingLowering:
         for slot, share in self.shares.items():
             if share.seen != self.shared[slot]:
                 # (A reader never issued: nothing would free the slot.)
-                raise RingShareFallback(f"{share.load.name}: a reader never issued")
+                raise RingFallback(
+                    f"{share.load.name}: a reader never issued", "shares"
+                )
         # A tail's fill opens its steps in its root's task, ahead of its loop
         # (``_fill_point``): under a shared slot of that root's, maybe more than
         # the ring's other slots (``_share_bound``); another root's slots its
         # task freed.
         filled = {self._chain(t.load)[-1] for t in self.tails if t.tiles}
         if any(self._chain(s.first)[-1] in filled for s in self.shares.values()):
-            raise RingShareFallback("shared slots beside a tail's fill steps")
+            raise RingFallback("shared slots beside a tail's fill steps", "shares")
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
         pre_wait = _lift_pre_wait(body, df)
@@ -4091,8 +4100,9 @@ class RingLowering:
                 continue
             if not all(s.tagged for s in mine):
                 if any(s.lane for s in mine):
-                    raise RingLaneFallback(
-                        "the ring: a lane box beside its step's tagged operands"
+                    raise RingFallback(
+                        "the ring: a lane box beside its step's tagged operands",
+                        "lanes",
                     )
                 raise TaggedRefusal(
                     "T6: a ring step's operands of one group mix tagged and TMA ones"
@@ -4129,10 +4139,11 @@ class RingLowering:
             # (Known only here, once every root's sites and the body's loops
             # are: the kernel is generated again without fills.)
             if groups & dot_groups[dot] or (tagged and _GATED in groups):
-                raise RingFillFallback(
+                raise RingFallback(
                     "the ring: a filled operand's group streams on another step "
                     "of its channel (or tagged pollers arrive for it), where the "
-                    "body cannot arrive for it"
+                    "body cannot arrive for it",
+                    "fills",
                 )
             body_arrives[dot] = groups
         skips: dict[str, list[ast.stmt]] = {}
@@ -4144,9 +4155,10 @@ class RingLowering:
                 owner = group if group in group_puts else min(streamed[dot])
                 if owner != group and owner == _GATED and tagged:
                     # Each tagged poller would keep the stand-in arrival.
-                    raise RingFillFallback(
+                    raise RingFallback(
                         "the ring: tagged pollers would each arrive for a filled "
-                        "operand's group that no producer streams"
+                        "operand's group that no producer streams",
+                        "fills",
                     )
                 group_puts[owner].add(_link(dot, owner, "bytes"))
                 expects[(dot, group)] = 0
@@ -4945,8 +4957,8 @@ class RingLowering:
         """Each channel's lane (``_lane_read``): one buffer of its boxes, an
         entry a step with the most boxes, each step's boxes in their order;
         renames the lane sites to it.  A channel's lane boxes are of one
-        descriptor and box (else ``RingLaneFallback``).  Returns (channel, lane
-        helpers, boxes an entry) a lane."""
+        descriptor and box (else ``RingFallback`` "lanes").  Returns (channel,
+        lane helpers, boxes an entry) a lane."""
         lanes: dict[int, list[_Site]] = {}
         for site in self.sites.values():
             if site.lane:
@@ -4954,8 +4966,9 @@ class RingLowering:
         out: list[tuple[int, tuple[str, str], int]] = []
         for channel, sites in sorted(lanes.items()):
             if len({(s.lane_type, s.slot_type) for s in sites}) > 1:
-                raise RingLaneFallback(
-                    "the ring: a channel's lane boxes are of several descriptors"
+                raise RingFallback(
+                    "the ring: a channel's lane boxes are of several descriptors",
+                    "lanes",
                 )
             index: collections.Counter[int] = collections.Counter()
             for site in sites:
@@ -4966,8 +4979,9 @@ class RingLowering:
         for names in self.lane_stacks:
             boxes = [box[f"{name}_box"] for name in names]
             if boxes != list(range(boxes[0], boxes[0] + len(boxes))):
-                raise RingLaneFallback(
-                    "the ring: a cat's lane boxes are not consecutive in their entry"
+                raise RingFallback(
+                    "the ring: a cat's lane boxes are not consecutive in their entry",
+                    "lanes",
                 )
         return out
 
@@ -7484,18 +7498,30 @@ def _after_entry_prefetch(body: list[ast.stmt], state: set[str]) -> int:
 # ---- regeneration and finalization ------------------------------------------------
 
 
+# What a regeneration without a ring feature (``RingFallback.feature``,
+# ``env.ring_off``) does instead, as its log line says it, and the reason it
+# records for an empty message.
+RING_FEATURES = {
+    # The kernel's loads stay plain.
+    "ring": ("disabled", "rejected"),
+    # The ring stays; the dots of its operand fills issue from the body.
+    "fills": ("fills disabled", "rejected"),
+    # Each reader of an operand several dots read takes a slot of its own.
+    "shares": ("shared slots disabled", "rejected"),
+    # Each register read that rode its MMA step takes a step of its own.
+    "lanes": ("lanes disabled", "rejected"),
+    # Keyed peer releases whose publisher finds no free warp issue inline from
+    # the body.
+    "releases": ("releases inline", "no free warp"),
+}
+
+
 @dataclasses.dataclass(frozen=True)
 class GluonRegeneration(RetryPolicy):
     """Generate a gluon kernel again without what its codegen rejected.
 
-    - A ring the lowering rejects (``RingFallback``) leaves the kernel's loads
-      plain (``env.ring_disabled``, the rejection's reason).
-    - Operand fills the ring rejects (``RingFillFallback``) leave the ring and
-      issue those dots from the body (``env.ring_fills_disabled``).
-    - Shared slots the ring rejects (``RingShareFallback``) give each reader of
-      an operand several dots read a slot of its own (``env.ring_shares_disabled``).
-    - Lanes the ring rejects (``RingLaneFallback``) give each register read
-      that rode its MMA step a step of its own (``env.ring_lanes_disabled``).
+    - A ring feature the lowering rejects (``RingFallback``) is left out
+      (``env.ring_off``, the rejection's reason; ``RING_FEATURES``).
     - Mirrors' tagged words a rule only codegen checks refuses
       (``TaggedRefusal``), where the compiler picked them (no
       ``cross_loop_transport``), become keyed peer counters
@@ -7507,22 +7533,16 @@ class GluonRegeneration(RetryPolicy):
       short, they merge per row class (``env.acc_merged``); still short, or
       where no merge holds them, the per-step dots issue from the body
       (``env.acc_steps_body``) and the rest merge again.
-    - Keyed peer releases whose publisher finds no free warp
-      (``ReleasesInline``) issue inline from the body (``env.releases_inline``).
 
-    Each fires at most once per ``generate_ast`` call (its repair switches off
-    what raised it), ``AccRingsShort`` at most four times (step groups off,
-    merge, per-step dots to the body, merge).  (A dsmem entry a rule rejects is no repair:
-    the config is invalid, ``DsmemRefusal``.)
+    Each fires at most once per ``generate_ast`` call and feature (its repair
+    switches off what raised it), ``AccRingsShort`` at most four times (step
+    groups off, merge, per-step dots to the body, merge).  (A dsmem entry a
+    rule rejects is no repair: the config is invalid, ``DsmemRefusal``.)
     """
 
     signals: tuple[type[BaseException], ...] = (
         AccRingsShort,
-        ReleasesInline,
         RingFallback,
-        RingFillFallback,
-        RingShareFallback,
-        RingLaneFallback,
         TaggedRefusal,
     )
 
@@ -7530,29 +7550,21 @@ class GluonRegeneration(RetryPolicy):
     def scope(self) -> Iterator[None]:
         env = CompileEnvironment.current()
         saved = (
-            env.ring_disabled,
-            env.ring_fills_disabled,
-            env.ring_shares_disabled,
-            env.ring_lanes_disabled,
+            env.ring_off,
             env.tagged_mirrors_refused,
             env.acc_groups_disabled,
             env.acc_merged,
             env.acc_steps_body,
-            env.releases_inline,
         )
         try:
             yield
         finally:
             (
-                env.ring_disabled,
-                env.ring_fills_disabled,
-                env.ring_shares_disabled,
-                env.ring_lanes_disabled,
+                env.ring_off,
                 env.tagged_mirrors_refused,
                 env.acc_groups_disabled,
                 env.acc_merged,
                 env.acc_steps_body,
-                env.releases_inline,
             ) = saved
 
     def repair(
@@ -7579,41 +7591,20 @@ class GluonRegeneration(RetryPolicy):
             )
             env.tagged_mirrors_refused = str(signal)
             return config
-        if isinstance(signal, RingShareFallback):
-            if env.ring_shares_disabled:
-                return None
-            log.info("gluon ring shared slots disabled: %s", signal)
-            env.ring_shares_disabled = str(signal) or "rejected"
-            return config
-        if isinstance(signal, ReleasesInline):
-            if env.releases_inline:
-                return None
-            log.info("gluon ring releases inline: %s", signal)
-            env.releases_inline = str(signal) or "no free warp"
-            return config
-        if isinstance(signal, RingLaneFallback):
-            if env.ring_lanes_disabled:
-                return None
-            log.info("gluon ring lanes disabled: %s", signal)
-            env.ring_lanes_disabled = str(signal) or "rejected"
-            return config
-        if isinstance(signal, RingFillFallback):
-            if env.ring_fills_disabled:
-                return None
-            log.info("gluon ring fills disabled: %s", signal)
-            env.ring_fills_disabled = str(signal) or "rejected"
-            return config
-        if env.ring_disabled:
+        feature = cast("RingFallback", signal).feature
+        if feature in env.ring_off:
             return None
-        log.info("gluon ring disabled: %s", signal)
-        # The reason (finalize_ring names it), never empty: a set flag.
-        env.ring_disabled = str(signal) or "rejected"
-        if config.get("cross_loop_pipeline") is not None:
+        does, default = RING_FEATURES[feature]
+        log.info("gluon ring %s: %s", does, signal)
+        # The reason (finalize_ring names the ring's), never empty: a set flag.
+        # (A new dict: ``scope`` restores the one it saved.)
+        env.ring_off = {**env.ring_off, feature: str(signal) or default}
+        if feature == "ring" and config.get("cross_loop_pipeline") is not None:
             # A megakernel's ring: num_stages is its depth.
             warn_dropped(
                 "num_stages",
                 config.num_stages,
-                f"its Gluon ring falls back: {env.ring_disabled}",
+                f"its Gluon ring falls back: {env.ring_off[feature]}",
             )
         return config
 
@@ -7646,7 +7637,7 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
             ),
         ):
             if given:
-                fallback = CompileEnvironment.current().ring_disabled
+                fallback = CompileEnvironment.current().ring_off.get("ring")
                 raise exc.InvalidConfig(
                     f"{key} sets a Gluon ring's {what}, but this kernel lowers "
                     "no ring for this config"

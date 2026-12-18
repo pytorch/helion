@@ -28,7 +28,7 @@ import helion
 from helion._compat import gluon_api_available
 from helion._compiler import tile_dependency
 from helion._compiler.cross_loop_timeline import PART_NAMES
-from helion._compiler.device_function import ReleasesInline
+from helion._compiler.device_function import RingFallback
 from helion._testing import TestCase
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
@@ -1314,8 +1314,8 @@ class TestInbandCodegen(TestCase):
         The CTA never grows: the publisher takes its padding warp (beside the
         1-warp producer), else the gated producer's second warp (producers
         holding tensors, as Muse's: forced here), else none and the kernel
-        regenerates with its releases inline (``ReleasesInline``), as without
-        a ring.  Checked on the TTGIR compiled on the CPU."""
+        regenerates with its releases inline (``RingFallback`` "releases"), as
+        without a ring.  Checked on the TTGIR compiled on the CPU."""
         from helion._compiler.triton import gluon_ring
 
         world, m, k, n = 4, 1024, 64, 128
@@ -1377,7 +1377,7 @@ class TestInbandCodegen(TestCase):
             with patch.object(
                 gluon_ring,
                 "_publisher_warp",
-                side_effect=ReleasesInline("no free warp (forced)"),
+                side_effect=RingFallback("no free warp (forced)", "releases"),
             ):
                 full = bound.to_triton_code(helion.Config(**config))
         keyed = "_add_on_every_rank(tile_dependency_peer_keys_ptrs, "
@@ -1452,9 +1452,9 @@ class TestInbandCodegen(TestCase):
         # words, or none.
         whole = [(2, False), (2, False), (4, True)]
         roles = ["producer0", "producer1", "mma"]
-        with self.assertRaisesRegex(ReleasesInline, "polling tagged"):
+        with self.assertRaisesRegex(RingFallback, "polling tagged"):
             gluon_ring._publisher_warp(whole, roles, [False, True, False])
-        with self.assertRaisesRegex(ReleasesInline, "no gated producer"):
+        with self.assertRaisesRegex(RingFallback, "no gated producer"):
             gluon_ring._publisher_warp(
                 whole, ["producer0", "mma", "claimer"], [False] * 3
             )

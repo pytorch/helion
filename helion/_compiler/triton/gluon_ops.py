@@ -2951,10 +2951,10 @@ def codegen_tmem_dot(
         )
     else:
         if keep and sync:
-            from ..device_function import RingShareFallback
+            from ..device_function import RingFallback
 
-            raise RingShareFallback(
-                f"{node.name}: a synchronous MMA reads a shared slot"
+            raise RingFallback(
+                f"{node.name}: a synchronous MMA reads a shared slot", "shares"
             )
         call = expr_from_string(
             f"{ALIAS}.tmem_dot({{a}}, {{b}}, {tmem}, {sync}"

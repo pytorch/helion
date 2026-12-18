@@ -2473,8 +2473,8 @@ class TestFilledOperand(TestCase):
         streams (the first root's output through a projection, gated) is not
         filled: the body could not arrive for that group at the steps it
         passes.  The kernel is generated again with the ring but no fills
-        (``RingFillFallback``), that dot issuing from the body, whether the two
-        dots are roots of their own or share a K loop."""
+        (``RingFallback`` "fills"), that dot issuing from the body, whether the
+        two dots are roots of their own or share a K loop."""
         x = torch.empty([64, 1024], dtype=torch.bfloat16)
         g = torch.empty([1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)

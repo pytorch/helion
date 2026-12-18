@@ -1945,7 +1945,7 @@ def tagged_codegen_graph(device_function: DeviceFunction) -> TileDependencyGraph
         # A ring producer polls a mirror's words into its slots (``gluon_ring``
         # sizes the pollers' warps and registers).
         if graph.tagged_allocation_ids and device_function.ring is None:
-            fallback = CompileEnvironment.current().ring_disabled
+            fallback = CompileEnvironment.current().ring_off.get("ring")
             raise TaggedRefusal(f"no Gluon ring polls them (it fell back: {fallback})")
         if cluster := frozenset(dsmem_transports(device_function)):
             graph = dataclasses.replace(graph, dsmem_load_ids=cluster)
@@ -3987,9 +3987,11 @@ def emit_cross_loop_schedule(
     # inlines to a publisher partition, which issues it (the ring's
     # ``release_post``); an outlined task's stay inline (it holds none of the
     # ring's buffers), and so do all of a kernel whose ring has no free warp
-    # for the publisher (``ReleasesInline``).
+    # for the publisher (``RingFallback`` "releases").
     publisher = (
-        None if CompileEnvironment.current().releases_inline else device_function.ring
+        None
+        if "releases" in CompileEnvironment.current().ring_off
+        else device_function.ring
     )
 
     def peer_counter_publications(
@@ -4640,7 +4642,7 @@ def emit_cross_loop_schedule(
     if clusters and (uses_packet_dispatch or static_pipeline_plan.continuation_roots):
         # Of the whole config: every enabled entry is refused at once (with
         # the reason a ring that fell back to packets gave).
-        ring = CompileEnvironment.current().ring_disabled
+        ring = CompileEnvironment.current().ring_off.get("ring")
         raise config_refusal(
             clusters,
             ("C2: packet dispatch" + (f" (the ring fell back: {ring})" if ring else ""))
