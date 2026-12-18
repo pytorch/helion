@@ -2107,7 +2107,33 @@ class TestReportTrack4(unittest.TestCase):
                 Path("."),
                 "Apple M5 Max",
             )
+            # Prefill bars from prefill-only runs: the cooled clause; with the capped one
+            # too, the prefill sentence takes a line of its own.
+            cooled_runs = [{"checkpoints": ["qwen35-27b-gguf"], "prefill_depth": 1024}]
+            for capped_units in ({}, listed):
+                report.plot_transformers(
+                    {
+                        "numbers": {
+                            "rows": [
+                                qwen,
+                                {**qwen, **ranged, "checkpoint": qwen["checkpoint"]},
+                            ],
+                            "first_rep_capped": capped_units,
+                        },
+                        "prefill_runs": cooled_runs,
+                    },
+                    Path("."),
+                    "Apple M5 Max",
+                )
         gguf = report.T4_GGUF + "."
+        cooled = report.T4_COOLED.format(depth=1024)
+        long_chip = (
+            "Apple M5 Max; median of 3-5 rounds; thin lines: range."
+            + report.T4_GGUF
+            + report.T4_GDN
+            + "."
+        )
+        head, _, tail = report.T4_FOOTNOTE.rpartition(" Prefill:")
         self.assertEqual(
             [footnote(texts) for texts in seen],
             [
@@ -2134,11 +2160,77 @@ class TestReportTrack4(unittest.TestCase):
                     + report.T4_GDN
                     + ".",
                 ],
+                [report.T4_FOOTNOTE + cooled + ".", long_chip],
+                [head, "Prefill:" + tail + cooled + report.T4_CAPPED + ".", long_chip],
             ],
         )
         self.assertFalse(any("DECODE RULE." in t for t in seen[0]))
         # Every line fits the figure's width.
         self.assertTrue(all(fits))
+
+    def test_plot4_prefill_tick_names_its_context(self) -> None:
+        # With every drawn prefill bar from prefill-only runs, prefill's tick label takes a
+        # third line for the context; no two tick labels of a panel overlap, and no tick
+        # label reaches the footnote.
+        from benchmarks.metal.campaign import report
+        import matplotlib.pyplot as plt
+
+        rows = [
+            {
+                "panel": "gguf",
+                "checkpoint": "llama31-8b-gguf",
+                "label": label,
+                "system": system,
+                "baseline": "stock Transformers",
+                "speedup": 2.0,
+                "rounds": 3,
+                "status": "ok",
+            }
+            for label in report.T4_LABELS
+            for system in ("helion", "llamacpp")
+        ]
+        # A failing prefill row of a checkpoint no prefill-only run re-timed draws no bar,
+        # so it does not decide the label.
+        failed = {**rows[-1], "checkpoint": "gemma3-12b-gguf", "status": "fail"}
+        t4 = {
+            "numbers": {"rows": [*rows, failed]},
+            "prefill_runs": [
+                {"checkpoints": ["llama31-8b-gguf"], "prefill_depth": 1024}
+            ],
+        }
+        checked: list[bool] = []
+
+        def capture(fig: object, out: Path, name: str) -> str:
+            renderer = fig.canvas.get_renderer()  # type: ignore[attr-defined]
+            foot = min(
+                t.get_window_extent(renderer).y1
+                for t in fig.texts  # type: ignore[attr-defined]
+                if t.get_text().startswith(("Decode:", "Prefill:"))
+            )
+            # The lowest separator rule, above the footnote.
+            rule = min(
+                a.get_window_extent(renderer).y0
+                for a in fig.artists  # type: ignore[attr-defined]
+            )
+            for ax in fig.axes:  # type: ignore[attr-defined]
+                labels = [t for t in ax.get_xticklabels() if t.get_text()]
+                if not labels:
+                    continue
+                boxes = [t.get_window_extent(renderer) for t in labels]
+                self.assertIn(
+                    "Prefill\n2,048\nat 1,024", [t.get_text() for t in labels]
+                )
+                for a, b in itertools.pairwise(boxes):
+                    self.assertLess(a.x1, b.x0)
+                self.assertTrue(all(b.y0 > foot for b in boxes))
+                self.assertTrue(all(b.y0 > rule for b in boxes))
+                checked.append(True)
+            plt.close(fig)  # pyrefly: ignore[bad-argument-type]
+            return name
+
+        with patch.object(report, "save", side_effect=capture):
+            report.plot_transformers(t4, Path("."), "Apple M5 Max")
+        self.assertTrue(checked)
 
     def test_plot4_renders_from_track4_rows(self) -> None:
         from benchmarks import run_metal_campaign
@@ -2288,6 +2380,35 @@ class TestReportTrack4(unittest.TestCase):
             "Prefill is each round's first timed repetition.",
             (out / "report.md").read_text(),
         )
+        # Every drawn prefill bar from prefill-only runs: the prompt after its context, with
+        # the cooldown and the burst named when the summary records them, left unnamed when
+        # it does not (a summary from before them).
+        drawn = sorted(
+            {str(r["checkpoint"]) for r in rows if r.get("label") == "pp2048"}
+        )
+        for run, want in (
+            (
+                {"prefill_depth": 1024, "prefill_cool_s": 120, "clock_up_s": 1.0},
+                (
+                    "after a 120 s GPU cooldown, Transformers and mlx-lm run 1 s of dense "
+                    "float16 matmuls"
+                ),
+            ),
+            (
+                {"prefill_depth": 1024},
+                "after a GPU cooldown, Transformers and mlx-lm run a clock-up",
+            ),
+        ):
+            summary["prefill_runs"] = [
+                {"checkpoints": drawn, "helion_head": "e" * 40, "dir": "P/t4", **run}
+            ]
+            t4.write_text(json.dumps(summary))
+            report.main([str(out), "--t4", str(t4), "--out", str(out)])
+            text = (out / "report.md").read_text()
+            self.assertIn("Prefill is one 2,048-token prompt after a 1,024-token", text)
+            self.assertIn(want, text)
+        del summary["prefill_runs"]
+        t4.write_text(json.dumps(summary))
         # Track 4 from several run directories at different heads names each.
         two = {
             "helion_commit": "b" * 40,
@@ -2736,7 +2857,11 @@ class TestJoinedTrack4(unittest.TestCase):
         self.assertEqual(rmc.joined_run_directories(summary), [])
         summary.write_text(json.dumps({"runs": [{"dir": "a"}, {"dir": "b c"}]}))
         self.assertEqual(rmc.joined_run_directories(summary), ["a", "b c"])
-        # One run directory joined with a verify-only run is a join too.
+        # One run directory joined with a verify-only or prefill-only run is a join too.
+        summary.write_text(
+            json.dumps({"runs": [{"dir": "a"}], "prefill_runs": [{"dir": "p"}]})
+        )
+        self.assertEqual(rmc.joined_run_directories(summary), ["a"])
         summary.write_text(
             json.dumps({"runs": [{"dir": "a"}], "verify_runs": [{"dir": "v"}]})
         )
@@ -2976,6 +3101,17 @@ class TestTrack4Runs(unittest.TestCase):
         cmd = steps.cmds["t4 reduce"]
         self.assertEqual(cmd[cmd.index("--verify-run") + 1], str(v.resolve()))
         steps = Steps()
+        args = rmc.parse_args(
+            [*argv, "--t4-msl-identity", str(record), "--t4-prefill-run", str(v)]
+        )
+        rmc.report(args, self.out, steps)  # type: ignore[arg-type]
+        cmd = steps.cmds["t4 reduce"]
+        self.assertEqual(cmd[cmd.index("--prefill-run") + 1], str(v.resolve()))
+        steps = Steps()
+        args = rmc.parse_args(["report", str(self.out), "--t4-prefill-run", str(v)])
+        self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
+        self.assertIn("--t4-prefill-run needs --t4-run", steps.said[-1])
+        steps = Steps()
         args = rmc.parse_args(["report", str(self.out), "--t4-verify-run", str(v)])
         self.assertEqual(rmc.report(args, self.out, steps), 2)  # type: ignore[arg-type]
         self.assertIn("--t4-verify-run needs --t4-run", steps.said[-1])
@@ -3053,6 +3189,57 @@ class TestTrack4Runs(unittest.TestCase):
         self.assertIn(
             "except Plot 4's verify bars, which verify-only runs took", header
         )
+        # Prefill-only runs too: both commands, the two-step reduce, the header, the tick
+        # label and the prefill wording name them.
+        t4["prefill_runs"] = [
+            {
+                "dir": "P/t4",
+                "helion_head": "b" * 40,
+                "checkpoints": ["llama31-8b-gguf"],
+                "prefill_depth": 1024,
+            }
+        ]
+        text = "\n".join(report.reproduction_lines(pins, None, t4, False))
+        self.assertIn(
+            "--t4-verify-run VDIR1 --t4-prefill-run PDIR1 --t4-msl-identity", text
+        )
+        self.assertIn(
+            "reduce DIR1 DIR2 --verify-run VDIR1 --prefill-run PDIR1 --to OUT/report",
+            text,
+        )
+        self.assertIn("PDIR1 is P/t4.", text)
+        self.assertIn("takes its prefill rows from 1 prefill-only run", text)
+        header = "\n".join(report.header_lines(pins, "Apple M5 Max", t4))
+        self.assertIn(
+            "(Plot 4's prefill bars re-timed at bbbbbbbbb for Llama 3.1 8B GGUF)",
+            header,
+        )
+        self.assertIn(
+            "takes its verify and prefill bars from verify-only and prefill-only runs",
+            header,
+        )
+        self.assertEqual(report.t4_prefill_depths(t4), [1024])
+        self.assertEqual(report.t4_prefill_cooled(t4), {"llama31-8b-gguf"})
+        rows = {
+            "numbers": {
+                "rows": [
+                    {
+                        "baseline": "stock Transformers",
+                        "status": "ok",
+                        "speedup": 1.5,
+                        "checkpoint": "llama31-8b-gguf",
+                        "label": "pp2048",
+                    }
+                ]
+            }
+        }
+        self.assertEqual(
+            report.t4_label_name("pp2048", {**t4, **rows}), "Prefill\n2,048\nat 1,024"
+        )
+        self.assertEqual(
+            report.t4_label_name("verify4", {**t4, **rows}), "Verify\n4 tokens"
+        )
+        self.assertEqual(report.t4_label_name("pp2048", rows), "Prefill\n2,048")
 
     def test_reproduction_names_the_one_step_command(self) -> None:
         from benchmarks.metal.campaign import report

@@ -1939,16 +1939,87 @@ T4_NOTE_C = PLOT_NOTE_C
 # when the checkpoint of a drawn prefill bar has first repetitions listed as capped
 # (the summary's ``first_rep_capped``); then the chip and rounds, with the GGUF stock
 # path when a GGUF row is drawn and its Qwen3.5 clause.
-T4_FOOTNOTE = (
+T4_FOOTNOTE_DV = (
     "Decode: time per generated token. Verify: one forward pass over 1, 4 or 16 new "
-    "tokens at a 1,024-token context. Prefill: one 2,048-token prompt"
+    "tokens at a 1,024-token context."
 )
+T4_FOOTNOTE_PREFILL = "Prefill: one 2,048-token prompt"
+T4_FOOTNOTE = T4_FOOTNOTE_DV + " " + T4_FOOTNOTE_PREFILL
 T4_CAPPED = "; some ran partly thermally throttled (appendix)"
+# The prefill clause when every drawn prefill bar comes from a prefill-only run (the
+# summary's ``prefill_runs``): the prompt after its context, timed cooled with the clock up.
+T4_COOLED = " after a {depth:,}-token context, timed on a cooled GPU with its clock up"
 T4_GGUF = " Stock Transformers unpacks GGUF weights to float32 above 8 tokens"
 T4_GDN = " and runs PyTorch's gated delta net on Qwen3.5-27B GGUF"
 T4_FOOT_PT = 8
 # Plot 4's height in inches; the layout places everything in inches from the top.
 T4_FIG_H = 7.5
+
+
+def t4_prefill_cooled(t4: dict[str, Any] | None) -> set[str]:
+    """The checkpoints whose prefill rows come from a prefill-only run (the summary's
+    ``prefill_runs``: one prompt timed per round after a warm-up and a GPU cooldown)."""
+    return {
+        n for run in (t4 or {}).get("prefill_runs") or [] for n in run["checkpoints"]
+    }
+
+
+def t4_drawn_prefills(t4: dict[str, Any] | None) -> set[str]:
+    """The checkpoints of Plot 4's drawn prefill bars (rows over stock that ``t4_ok``)."""
+    return {
+        str(r.get("checkpoint"))
+        for r in t4_rows(t4)
+        if r.get("label") == "pp2048" and t4_ok(r)
+    }
+
+
+def t4_all_cooled(t4: dict[str, Any] | None) -> bool:
+    """Every drawn prefill bar comes from prefill-only runs at one context length."""
+    drawn = t4_drawn_prefills(t4)
+    return (
+        bool(drawn)
+        and drawn <= t4_prefill_cooled(t4)
+        and len(t4_prefill_depths(t4)) == 1
+    )
+
+
+def t4_label_name(label: str, t4: dict[str, Any] | None) -> str:
+    """A measurement's tick label; prefill's names its context on a third line when every
+    drawn prefill bar comes from prefill-only runs at one context length (``t4_all_cooled``:
+    "Prefill\n2,048\nat 1,024", narrow enough beside "16 tokens")."""
+    if label == "pp2048" and t4_all_cooled(t4):
+        return f"{T4_LABEL_NAME[label]}\nat {t4_prefill_depths(t4)[0]:,}"
+    return T4_LABEL_NAME[label]
+
+
+def t4_clock_up_s(t4: dict[str, Any] | None) -> float | None:
+    """The burst length of the summary's prefill-only runs (``clock_up_s``; None for a summary
+    without it, from before the burst)."""
+    runs = (t4 or {}).get("prefill_runs") or []
+    if not runs or any(run.get("clock_up_s") is None for run in runs):
+        return None
+    return max(float(run["clock_up_s"]) for run in runs)
+
+
+def t4_prefill_cools(t4: dict[str, Any] | None) -> list[float]:
+    """The cooldowns of the summary's prefill-only runs (``prefill_cool_s``)."""
+    return sorted(
+        {
+            float(run["prefill_cool_s"])
+            for run in (t4 or {}).get("prefill_runs") or []
+            if run.get("prefill_cool_s") is not None
+        }
+    )
+
+
+def t4_prefill_depths(t4: dict[str, Any] | None) -> list[int]:
+    """The context lengths of the summary's prefill-only runs (``prefill_depth``)."""
+    return sorted(
+        {
+            int(run.get("prefill_depth") or 0)
+            for run in (t4 or {}).get("prefill_runs") or []
+        }
+    )
 
 
 def t4_rows(t4: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -2206,7 +2277,10 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         handlelength=1.6,
         columnspacing=2.2,
     )
-    for y in (fy(1.42), fy(4.31), fy(6.96)):
+    # The prefill tick's third line (``t4_label_name``) reaches lower: the last rule and the
+    # footnote below it move down 0.05 in.
+    low = 0.05 if t4_all_cooled(t4) else 0.0
+    for y in (fy(1.42), fy(4.31), fy(6.96 + low)):
         fig.add_artist(Line2D([0.054, 0.95], [y, y], color="#dddddd", lw=1.0))
     x = list(range(len(T4_LABELS)))
     width = 0.42
@@ -2257,7 +2331,9 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
             ax.axhline(1.0, color="#555555", lw=1.1, ls="--", zorder=4)
             ax.set_xticks(x)
             ax.set_xticklabels(
-                [T4_LABEL_NAME[lab] for lab in T4_LABELS], fontsize=10, color=T4_INK
+                [t4_label_name(lab, t4) for lab in T4_LABELS],
+                fontsize=10,
+                color=T4_INK,
             )
             ax.tick_params(axis="both", length=0, labelsize=10, colors=T4_INK)
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}×"))
@@ -2352,8 +2428,22 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
         for u in us
     )
     gguf = {str(r.get("checkpoint")) for r in drawn if r.get("panel") == "gguf"}
+    cooled = t4_prefill_cooled(t4)
+    depths = t4_prefill_depths(t4)
+    prefill = (
+        T4_COOLED.format(depth=depths[0])
+        if prefills and prefills <= cooled and len(depths) == 1
+        else ""
+    ) + (T4_CAPPED if capped else "")
+    # The cooled and capped clauses together do not fit on the measurements' line: the
+    # prefill sentence then takes a line of its own.
+    split = bool(prefills and prefills <= cooled and capped)
     lines = [
-        T4_FOOTNOTE + (T4_CAPPED if capped else "") + ".",
+        *(
+            [T4_FOOTNOTE_DV, T4_FOOTNOTE_PREFILL + prefill + "."]
+            if split
+            else [T4_FOOTNOTE + prefill + "."]
+        ),
         f"{chip}{rounds}"
         + ("; thin lines: range" if ranges else "")
         + "."
@@ -2363,10 +2453,13 @@ def plot_transformers(t4: dict[str, Any] | None, out: Path, chip: str) -> str | 
             else ""
         ),
     ]
+    # Two lines 0.17 in apart, or three 0.15 in apart from a little higher.
+    top, step = (7.11, 0.17) if len(lines) == 2 else (7.08, 0.15)
+    top += low
     for i, line in enumerate(lines):
         fig.text(
             0.054,
-            fy(7.11 + 0.17 * i),
+            fy(top + step * i),
             line,
             fontsize=T4_FOOT_PT,
             color=T4_NOTE_C,
@@ -3034,7 +3127,8 @@ def machine_short(m: dict[str, Any]) -> str | None:
 
 def t4_heads(t4: dict[str, Any] | None, key: str = "runs") -> dict[str, list[str]]:
     """Track 4's Helion heads, each with its run directories' checkpoints, in order (``key``
-    "verify_runs": the verify-only runs whose verify rows the summary takes)."""
+    "verify_runs" or "prefill_runs": the verify-only or prefill-only runs whose rows of that
+    phase the summary takes)."""
     out: dict[str, list[str]] = {}
     for run in (t4 or {}).get(key) or []:
         out.setdefault(run["helion_head"], []).extend(run["checkpoints"])
@@ -3088,16 +3182,21 @@ def header_lines(
         )
     elif isinstance(t4c, str) and t4c and not (commit and t4c.startswith(commit[:9])):
         at += f" (Plot 4 at {t4c[:9]})"
-    verify = t4_heads(t4, "verify_runs")
-    if verify:
-        at += (
-            " (Plot 4's verify bars re-timed at "
-            + " and ".join(
-                f"{head[:9]} for {', '.join(t4_checkpoint_label(n) for n in names)}"
-                for head, names in verify.items()
+    retimed = {phase: t4_heads(t4, f"{phase}_runs") for phase in ("verify", "prefill")}
+    for phase, by in retimed.items():
+        if by:
+            at += (
+                f" (Plot 4's {phase} bars re-timed at "
+                + " and ".join(
+                    f"{head[:9]} for {', '.join(t4_checkpoint_label(n) for n in names)}"
+                    for head, names in by.items()
+                )
+                + ")"
             )
-            + ")"
-        )
+    kinds = [phase for phase, by in retimed.items() if by]
+    bars = " and ".join(kinds)
+    only_runs = " and ".join(f"{phase}-only" for phase in kinds)
+    only_cmds = ", ".join(f"`track4 run --{phase}-only`" for phase in kinds)
     at += rerun_clause(pins)
     return [
         f"# Helion on Metal on the {chip} (blog benchmarks)",
@@ -3110,15 +3209,14 @@ def header_lines(
                 f", except Plot 4, which joins {directories} Track 4 run directories, each "
                 "run on its own"
                 + (
-                    ", and takes its verify bars from verify-only runs "
-                    "(`track4 run --verify-only`)"
-                    if verify
+                    f", and takes its {bars} bars from {only_runs} runs ({only_cmds})"
+                    if kinds
                     else ""
                 )
                 if directories > 1
-                else ", except Plot 4's verify bars, which verify-only runs took "
-                "(`track4 run --verify-only`)"
-                if verify
+                else f", except Plot 4's {bars} bars, which {only_runs} runs took "
+                f"({only_cmds})"
+                if kinds
                 else ""
             )
             + (
@@ -3816,7 +3914,36 @@ def plots_section(
                         else ""
                     )
                     + (
-                        " Prefill is each round's first timed repetition."
+                        (
+                            " Prefill is one 2,048-token prompt after a "
+                            f"{(t4_prefill_depths(t4) or [0])[0]:,}"
+                            "-token context, timed once per round on a cooled GPU with "
+                            "its clock up: after a "
+                            + (
+                                f"{t4_prefill_cools(t4)[0]:g} s "
+                                if t4_prefill_cools(t4)
+                                else ""
+                            )
+                            + "GPU cooldown, Transformers and mlx-lm run "
+                            + (
+                                f"{t4_clock_up_s(t4):g} s of dense float16 matmuls"
+                                if t4_clock_up_s(t4) is not None
+                                else "a clock-up"
+                            )
+                            + " right before the timed prompt on their filled cache, and "
+                            "llama.cpp its own untimed fill of the context (Appendix: Prefill "
+                            "re-timed). This definition is new: "
+                            "prefill was a prompt into an empty cache, timed right after its "
+                            "untimed full-size repetition, which a slow engine's own heat "
+                            "could throttle."
+                            if t4_all_cooled(t4)
+                            else " Prefill is each round's first timed repetition, or, for "
+                            "the checkpoints re-timed in prefill-only runs, one prompt after "
+                            "a context, timed on a cooled GPU with its clock up (Appendix: "
+                            "Prefill re-timed)."
+                            if t4_prefill_cooled(t4)
+                            else " Prefill is each round's first timed repetition."
+                        )
                         if "first_rep_capped" in ((t4 or {}).get("numbers") or {})
                         else ""
                     )
@@ -4576,12 +4703,14 @@ def reproduction_lines(
     reruns = pins.get("t1_reruns") or []
     joined = (t4 or {}).get("runs") or []
     verify_runs = (t4 or {}).get("verify_runs") or []
-    multi = t4_present(t4) and len(joined) + len(verify_runs) > 1
-    # A joined Plot 4's arguments (its run directories and verify-only runs), which the
-    # Track 1 re-runs' report command carries too.
+    prefill_runs = (t4 or {}).get("prefill_runs") or []
+    multi = t4_present(t4) and len(joined) + len(verify_runs) + len(prefill_runs) > 1
+    # A joined Plot 4's arguments (its run directories, verify-only and prefill-only runs),
+    # which the Track 1 re-runs' report command carries too.
     t4_args = (
         " ".join(f"--t4-run DIR{i + 1}" for i in range(len(joined)))
         + "".join(f" --t4-verify-run VDIR{i + 1}" for i in range(len(verify_runs)))
+        + "".join(f" --t4-prefill-run PDIR{i + 1}" for i in range(len(prefill_runs)))
         + (
             " --t4-msl-identity MSL_IDENTITY.json"
             if (t4 or {}).get("msl_identity")
@@ -4597,11 +4726,14 @@ def reproduction_lines(
             (
                 f"Plot 4 joins {len(joined)} Track 4 run "
                 f"director{'ies' if len(joined) != 1 else 'y'}"
-                + (
-                    f" and takes its verify rows from {len(verify_runs)} verify-only "
-                    f"run{'s' if len(verify_runs) != 1 else ''} (`track4 run --verify-only`)"
-                    if verify_runs
-                    else ""
+                + "".join(
+                    f" and takes its {phase} rows from {len(phase_runs)} {phase}-only "
+                    f"run{'s' if len(phase_runs) != 1 else ''} (`track4 run --{phase}-only`)"
+                    for phase, phase_runs in (
+                        ("verify", verify_runs),
+                        ("prefill", prefill_runs),
+                    )
+                    if phase_runs
                 )
                 + ", each run on its own "
                 "(`python -m benchmarks.metal.campaign.track4 run DIR --expected-head SHA "
@@ -4629,6 +4761,7 @@ def reproduction_lines(
             "python -m benchmarks.metal.campaign.track4 reduce "
             + " ".join(f"DIR{i + 1}" for i in range(len(joined)))
             + "".join(f" --verify-run VDIR{i + 1}" for i in range(len(verify_runs)))
+            + "".join(f" --prefill-run PDIR{i + 1}" for i in range(len(prefill_runs)))
             + " --to OUT/report"
             + (" --msl-identity MSL_IDENTITY.json" if t4.get("msl_identity") else ""),
             "python -m benchmarks.metal.campaign.report OUT/report \\",
@@ -4650,6 +4783,10 @@ def reproduction_lines(
                 + [
                     f"VDIR{i + 1} is {shlex.quote(run['dir'])}"
                     for i, run in enumerate(verify_runs)
+                ]
+                + [
+                    f"PDIR{i + 1} is {shlex.quote(run['dir'])}"
+                    for i, run in enumerate(prefill_runs)
                 ]
             )
             + ".",

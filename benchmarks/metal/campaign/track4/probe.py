@@ -4,12 +4,15 @@ cooled GPU.
 ``python -m benchmarks.metal.campaign.track4.probe --cool-s S`` waits until the GPU has been idle
 for S seconds (``monitor.wait_gpu_idle``), then runs 4096 x 4096 float16 matmuls on MPS for 1.5 s
 while it samples the GPU every quarter second (IOReport), and prints JSON: the cooldown, the mean
-P-state and power over the burst's first second (``pstate_first_s``, ``power_w_first_s``) and
-over the whole burst.  The driver takes it before the first timing unit, ahead of that unit's
+P-state and power over the burst's first second (``pstate_first_s``, ``power_w_first_s``), over
+its last half second, the GPU's clock up (``pstate_last_half_s``: the full-clock level a
+prefill-only run's timed prefills are judged by, ``campaign.spoiled``), and over the whole
+burst.  The driver takes it before the first timing unit, ahead of that unit's
 gates (``campaign.probe_level``), and keeps it for the run unless it was not taken on a cool,
 uncapped GPU, in which case the next timing unit takes it again: a prefill measurement whose
 first second averages more than ``campaign.PROBE_MARGIN`` P-states below the kept probe's
-first second is spoiled (a unit judged before a probe is kept has no such check).
+first second is spoiled (a unit judged before a probe is kept has no such check, except in a
+prefill-only run, whose unit is then spoiled: its post-check needs the full-clock level).
 """
 
 from __future__ import annotations
@@ -61,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         samples.append(s)
     rec = {"gpu": samples, "foreign": []}
     first = monitor.window(rec, [[t0, t0 + 1.0]])
+    last = monitor.window(rec, [[t0 + BURST_S - 0.5, t0 + BURST_S]])
     whole = monitor.window(rec, [[t0, t0 + BURST_S]])
     print(
         json.dumps(
@@ -69,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
                 "pstate_first_s": first["gpu_mean_pstate"],
                 "power_w_first_s": first["gpu_power_w"],
                 "capped_s_first_s": first["gpu_capped_s"],
+                "pstate_last_half_s": last["gpu_mean_pstate"],
+                "capped_s_last_half_s": last["gpu_capped_s"],
                 "pstate": whole["gpu_mean_pstate"],
                 "power_w": whole["gpu_power_w"],
             }

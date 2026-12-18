@@ -163,6 +163,14 @@ DECODE_TOKENS_KEPT = 32
 # GPU.  Decode's forwards are one token each, and its repetitions run back to back by design.  A
 # run records it (its request's long_forward_s).
 LONG_FORWARD_S = 5.0
+# A prefill-only run's clock-up for Transformers and mlx-lm: after the cooldown, this many
+# seconds of dense float16 matmuls (``engines.measure_prefill_cooled``'s burst) right before the
+# timed prompt, the same matrix shape, dtype and length whatever the engine's speed (an engine's
+# own context forward takes 0.25 s for mlx-lm on Llama 3.1 8B, too short to bring the clock up,
+# and 4 s for stock Transformers on Qwen3.5-27B GGUF, whose heat capped most of its prompt).
+# llama.cpp's clock-up is its own fill of the context.  A prefill-only run records it (its
+# request's prefill_clock_up_s).
+CLOCK_UP_S = 1.0
 
 # The install pins (benchmarks/metal/campaign/pins.json's install_track4): llama.cpp's
 # release and build, the hub's commit, and the Transformers side's versions.

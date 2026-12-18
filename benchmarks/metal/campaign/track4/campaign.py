@@ -100,6 +100,11 @@ COOL_CAP_S = 300.0
 # A prefill measurement whose first second of timed repetitions averages more than this many
 # P-states below the run's probe (probe_level) did not start on a cool GPU: its unit is spoiled.
 PROBE_MARGIN = 1.0
+# A prefill-only run's timed prefill whose first second averages more than this many P-states
+# below the probe's full-clock level (its burst's last half second) did not start with the
+# GPU's clock up: its unit is spoiled (on the M5 Max a prefill timed right after its untimed
+# 1024-token context starts at P13.0, one timed from idle at P12.3-12.8).
+FULL_CLOCK_MARGIN = 0.15
 
 
 class RequestMismatch(RuntimeError):
@@ -126,15 +131,31 @@ def request(
     reps: int,
     verify_only: bool = False,
     head_note: str | None = None,
+    prefill_cool_s: int | None = None,
+    prefill_depth: int = 0,
 ) -> dict[str, Any]:
     """What a Track 4 directory measures; a resumption must ask for the same.  A verify-only
     run (``verify_only``) times the verify sizes alone, cooled after its fill
     (``engines.verify_block``), and runs no checks: a report takes its verify rows over
-    another run's of the same checkpoints (``reduction.reduce``'s ``verify_runs``).
-    ``head_note`` says how the Helion head was built when it is no branch's commit."""
+    another run's of the same checkpoints (``reduction.reduce``'s ``verify_runs``).  A
+    prefill-only run (``prefill_cool_s`` set) times the prefill alone on a cooled GPU with
+    its clock up: a 2048-token prompt after a context of ``prefill_depth`` tokens, after its
+    own cooldown of ``prefill_cool_s`` seconds and a clock-up of ``pins.CLOCK_UP_S`` seconds
+    of matmuls (``engines.measure_prefill_cooled``, whose ``Cooldown`` waits for that long a
+    GPU idle; llama-bench's sleep of as long and its own fill,
+    ``engines.llama_bench_prefill_cooled``), and runs no checks either.  Its directory holds
+    prefill rows alone and is no run directory of a reduction (``reduction.load_runs``
+    refuses it): its rows are for a report that replaces another run's prefill rows of the
+    same checkpoints with them, judged by that run's checks.  ``head_note`` says how the
+    Helion head was built when it is no branch's commit."""
     extra: dict[str, Any] = {}
     if verify_only:
         extra["verify_only"] = True
+    if prefill_cool_s is not None:
+        extra["prefill_only"] = True
+        extra["prefill_cool_s"] = prefill_cool_s
+        extra["prefill_depth"] = prefill_depth
+        extra["prefill_clock_up_s"] = pins.CLOCK_UP_S
     if head_note:
         extra["head_note"] = head_note
     return {
@@ -182,12 +203,13 @@ def engines_of(checkpoint: str) -> tuple[str, str, str]:
 
 
 def units_of(
-    checkpoints: list[str], rounds: int, verify_only: bool
+    checkpoints: list[str], rounds: int, verify_only: bool, prefill_only: bool = False
 ) -> list[dict[str, Any]]:
-    """The units a run's driver runs: ``plan``'s, but a verify-only run's checks (it runs
-    none)."""
+    """The units a run's driver runs: ``plan``'s, but a verify-only or prefill-only run's
+    checks (it runs none)."""
     units = plan(checkpoints, rounds)
-    return [u for u in units if not verify_only or u["phase"] in ("tune", "time")]
+    timing_only = verify_only or prefill_only
+    return [u for u in units if not timing_only or u["phase"] in ("tune", "time")]
 
 
 def plan(checkpoints: list[str], rounds: int) -> list[dict[str, Any]]:
@@ -509,8 +531,8 @@ def diagnostics(
                 "rep_starts": [start_of(mon, [s])["start_pstate"] for s in ss]
                 if label.startswith("pp")
                 else [],
-                # A verify measurement's timed forwards, each its GPU's mean P-state and
-                # seconds under a thermal cap over its own span (prorated GPU samples:
+                # A verify or prefill measurement's timed forwards, each its GPU's mean P-state
+                # and seconds under a thermal cap over its own span (prorated GPU samples:
                 # estimates for forwards shorter than a sample).
                 "rep_states": [
                     {
@@ -521,20 +543,44 @@ def diagnostics(
                     for s in ss
                     for w in [monitor.window(mon, [s])]
                 ]
-                if label.startswith("verify")
+                if label.startswith(("verify", "pp"))
                 else [],
-                # Each timed repetition a long-forward cooldown preceded: its own first second's
-                # P-state, which the prefill post-check judges too.
+                # A prefill-only run's timed prefill, clocked up right before it:
+                # ``spoiled`` judges its start against the probe's full-clock level.
+                "clock_up": bool(measurements[label].get("prefill_cooled")),
+                # Its clock-up bursts' P-state over their last half second (none for
+                # llama.cpp, whose clock-up is its own fill).
+                "clock_up_ends": [
+                    monitor.window(mon, [[max(b0, b1 - 0.5), b1]])["gpu_mean_pstate"]
+                    for b0, b1 in (
+                        c["span"]
+                        for c in measurements[label].get("clock_ups") or []
+                        if c.get("span")
+                    )
+                ],
+                # Each timed repetition a cooldown of its own preceded (the long-forward rule's,
+                # or every one of a prefill-only run's): its own first second's P-state, which
+                # the prefill post-check judges too.
                 "paced_starts": [
                     start_of(mon, [ss[i]])["start_pstate"]
-                    for i in (measurements[label].get("long_forward") or {}).get(
-                        "paced"
+                    for i in (
+                        range(len(ss))
+                        if measurements[label].get("prefill_cooled")
+                        else (measurements[label].get("long_forward") or {}).get(
+                            "paced"
+                        )
+                        or []
                     )
-                    or []
                 ],
             }
             for label, ss in spans.items()
         },
+        # A prefill-only run's timed prefills without a span (``spoiled`` runs them again).
+        "clock_up_unspanned": [
+            label
+            for label, m in measurements.items()
+            if m.get("prefill_cooled") and not m.get("spans")
+        ],
         # The measurements the long-forward rule acted on: cooldowns it ran, or (llama-bench)
         # a long forward it could not follow with one.
         "long_forward": {
@@ -570,9 +616,11 @@ def run_unit(
     reps: int,
     pass_fds: tuple[int, ...],
     verify_only: bool = False,
+    prefill_cool_s: int | None = None,
+    prefill_depth: int = 0,
 ) -> dict[str, Any]:
     """One unit in a fresh process, between the gates and under the monitor; returns its
-    record."""
+    record.  ``prefill_cool_s`` and ``prefill_depth``: a prefill-only run's (``request``)."""
     from .. import protocol
 
     path = unit_path(out, u)
@@ -595,12 +643,19 @@ def run_unit(
     if u["phase"] == "check":
         cmd += ["--dense", str(record_of(out, u["checkpoint"], "dense"))]
     probe = None
+    if prefill_cool_s is not None and u["phase"] in ("tune", "time"):
+        # The tune unit reaches the prompt after its context too (no shape is first tuned
+        # in a timing unit).
+        cmd += ["--prefill-only", "--depth", str(prefill_depth)]
     if u["phase"] == "time":
-        cmd += ["--cool-s", str(COOL_S), "--cool-cap-s", str(COOL_CAP_S)]
+        # A prefill-only run's cooldowns are its own length, for every engine alike
+        # (llama.cpp: llama-bench's sleep).
+        cool_s = COOL_S if prefill_cool_s is None else prefill_cool_s
+        cmd += ["--cool-s", str(cool_s), "--cool-cap-s", str(COOL_CAP_S)]
         if verify_only:
             cmd += ["--verify-only"]
         # Before the gates, so their verdicts are fresh when the engine starts.
-        probe = probe_level(out)
+        probe = probe_level(out, cool_s, full_clock=prefill_cool_s is not None)
     gates = {
         "thermal": protocol.cool_down(GATE_CAP_S),
         "foreign": protocol.wait_foreign_quiet(GATE_CAP_S),
@@ -692,20 +747,25 @@ def run_unit(
     return rec
 
 
-def probe_level(out: Path) -> dict[str, Any]:
+def probe_level(
+    out: Path, cool_s: float = COOL_S, full_clock: bool = False
+) -> dict[str, Any]:
     """The run's probe (``probe.py``: the P-state a fixed float16 matmul burst reaches on a GPU
-    cooled for ``COOL_S``), taken before the run's first timing unit, ahead of its gates, and
-    kept in ``gpu_probe.json``.  A probe that failed, whose cooldown gave up, that ran under a
-    thermal cap or that ended with the thermal state not nominal is not kept (its record says
-    why, in ``error``): the unit is judged without the post-check and the next timing unit
-    takes the probe again."""
+    cooled for ``cool_s``, the run's cooldown), taken before the run's first timing unit, ahead
+    of its gates, and kept in ``gpu_probe.json``.  A probe that failed, whose cooldown gave up,
+    that ran under a thermal cap or that ended with the thermal state not nominal is not kept
+    (its record says why, in ``error``): the unit is judged without the post-check (a
+    prefill-only run's unit is spoiled instead: ``spoiled`` needs the probe's full-clock
+    level) and the next timing unit takes the probe again.  ``full_clock`` (a prefill-only
+    run, whose post-check judges its timed prefills against the burst's last half second) also
+    refuses a probe whose last half second ran under a cap or has no P-state."""
     from .. import protocol
 
     path = out / "gpu_probe.json"
     if path.exists():
         return json.loads(path.read_text())
     cmd = [sys.executable, "-m", "benchmarks.metal.campaign.track4.probe"]
-    cmd += ["--cool-s", str(COOL_S), "--cool-cap-s", str(COOL_CAP_S)]
+    cmd += ["--cool-s", str(cool_s), "--cool-cap-s", str(COOL_CAP_S)]
     try:
         proc = subprocess.run(
             cmd,
@@ -728,6 +788,16 @@ def probe_level(out: Path) -> dict[str, Any]:
         or ("a thermal cap" if probe.get("capped_s_first_s") else None)
         or (f"the thermal state {thermal}" if thermal != "nominal" else None)
         or ("no P-state" if probe.get("pstate_first_s") is None else None)
+        or (
+            "a thermal cap at its end"
+            if full_clock and probe.get("capped_s_last_half_s")
+            else None
+        )
+        or (
+            "no full-clock P-state"
+            if full_clock and probe.get("pstate_last_half_s") is None
+            else None
+        )
     )
     if problem:
         return {**probe, "error": problem}
@@ -751,7 +821,10 @@ def spoiled(
     foreign process flagged (a failed reading counts as flagged) during one of its timed
     repetitions or first after one (during the whole unit when a measurement has no spans) or
     right after the unit, or ended with the thermal state not nominal, unless every timed
-    prefill repetition passed the post-check (``post_checked``)."""
+    prefill repetition passed the post-check (``post_checked``).  A prefill-only run's timed
+    prefills (``clock_up``; ``paced_starts`` holds every one's first second) must also each
+    start within ``FULL_CLOCK_MARGIN`` of the probe's full-clock level, with a span, a reading
+    and a kept probe."""
     windows = diag["measurements"]
     level = probe_pstate(probe)
     during = (
@@ -768,6 +841,29 @@ def spoiled(
         and p < level - PROBE_MARGIN
         for label, w in windows.items()
         for p in (w.get("start_pstate"), *(w.get("paced_starts") or []))
+    )
+    # A prefill-only run's timed prefill starts with the GPU's clock up (its clock-up right
+    # before it): its first second averages no more than ``FULL_CLOCK_MARGIN`` below the
+    # probe's full-clock level (``probe.py``'s ``pstate_last_half_s``), or the unit is
+    # spoiled, for every engine alike.
+    full = (
+        None
+        if not probe or probe.get("error") or probe.get("capped_s_last_half_s")
+        else probe.get("pstate_last_half_s")
+    )
+    # A prefill-only run's unit is judged only with readings: a timed prefill without a span
+    # or a first-second P-state, or one judged before a probe with its full-clock level was
+    # kept, is run again.
+    hot = (
+        hot
+        or bool(diag.get("clock_up_unspanned"))
+        or any(
+            full is None
+            or not w.get("paced_starts")
+            or any(p is None or p < full - FULL_CLOCK_MARGIN for p in w["paced_starts"])
+            for w in windows.values()
+            if w.get("clock_up")
+        )
     )
     return bool(
         hot
@@ -871,10 +967,12 @@ def campaign(
     budget_s: float,
     pass_fds: tuple[int, ...],
     verify_only: bool = False,
+    prefill_cool_s: int | None = None,
+    prefill_depth: int = 0,
 ) -> None:
     text = text_file(out)
     deadline = time.time() + budget_s
-    units = units_of(checkpoints, rounds, verify_only)
+    units = units_of(checkpoints, rounds, verify_only, prefill_cool_s is not None)
     # Units in plan order; a spoiled timing unit is the next one again (up to its attempts).
     while todo := left_over(out, units):
         if time.time() >= deadline:
@@ -894,7 +992,9 @@ def campaign(
         else:
             before = cache_keys(out / "hub-cache")
             write_json(snapshot, before)
-        rec = run_unit(out, u, text, reps, pass_fds, verify_only)
+        rec = run_unit(
+            out, u, text, reps, pass_fds, verify_only, prefill_cool_s, prefill_depth
+        )
         after = cache_keys(out / "hub-cache")
         # The keys this attempt (and any attempt interrupted before it) added to the hub
         # cache, read by the driver, so that an attempt killed before it wrote its record
@@ -946,11 +1046,39 @@ def run(
     budget_s: float = 24 * 3600,
     verify_only: bool = False,
     head_note: str | None = None,
+    prefill_cool_s: int | None = None,
+    prefill_depth: int = 0,
 ) -> int:
     """Track 4 in ``out``, resumable: refused (2) when a pin is not met, when another
     request's run is there, or while another driver writes it; 0 when every unit has run
-    (the done marker), 3 when the wall budget left units for a later run.  ``verify_only``
-    and ``head_note``: ``request``'s."""
+    (the done marker), 3 when the wall budget left units for a later run.  ``verify_only``,
+    ``head_note``, ``prefill_cool_s`` and ``prefill_depth`` (a prefill-only run):
+    ``request``'s."""
+    if verify_only and prefill_cool_s is not None:
+        print(
+            "track4: REFUSED: a run is verify-only or prefill-only, not both",
+            flush=True,
+        )
+        return 2
+    if prefill_cool_s is not None and reps != 1:
+        print(
+            "track4: REFUSED: a prefill-only run times one repetition per unit (--reps 1)",
+            flush=True,
+        )
+        return 2
+    if prefill_cool_s is not None and (
+        not COOL_S <= prefill_cool_s < COOL_CAP_S or prefill_depth <= 0
+    ):
+        # llama-bench's sleep is llama.cpp's only cooldown before its timed prompt, and the
+        # context is every engine's clock-up.
+        print(
+            f"track4: REFUSED: a prefill-only run needs a cooldown of {COOL_S:g} s or more, "
+            f"short of the {COOL_CAP_S:g} s cap (--prefill-cool-s), and a context of at least "
+            "one token (--prefill-depth)",
+            flush=True,
+        )
+        return 2
+    prefill_only = prefill_cool_s is not None
     names = checkpoints or list(pins.CHECKPOINTS)
     unknown = sorted(set(names) - set(pins.CHECKPOINTS))
     if unknown:
@@ -982,7 +1110,17 @@ def run(
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, _stop_engine_and_exit)
     try:
-        wanted = request(head, tree, names, rounds, reps, verify_only, head_note)
+        wanted = request(
+            head,
+            tree,
+            names,
+            rounds,
+            reps,
+            verify_only,
+            head_note,
+            prefill_cool_s,
+            prefill_depth,
+        )
         if (out / "settings.json").exists():
             try:
                 check_request(out, wanted)
@@ -990,7 +1128,7 @@ def run(
                 print(f"track4: REFUSED: {exc}", flush=True)
                 return 2
         if (out / DONE_MARKER).exists():
-            if not left_over(out, units_of(names, rounds, verify_only)):
+            if not left_over(out, units_of(names, rounds, verify_only, prefill_only)):
                 print(
                     f"track4 finished in an earlier run ({out / DONE_MARKER})",
                     flush=True,
@@ -1052,11 +1190,13 @@ def run(
                 budget_s=budget_s,
                 pass_fds=(lock.fileno(),),
                 verify_only=verify_only,
+                prefill_cool_s=prefill_cool_s,
+                prefill_depth=prefill_depth,
             )
         except Exception:
             traceback.print_exc()
             return 1
-        if left_over(out, units_of(names, rounds, verify_only)):
+        if left_over(out, units_of(names, rounds, verify_only, prefill_only)):
             return 3
         (out / DONE_MARKER).write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
         return 0

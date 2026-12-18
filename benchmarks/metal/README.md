@@ -257,7 +257,9 @@ machine with its Python and torch; its Helion commit may differ, and the
 report names each directory's (one directory alone must be at the
 campaign's commit). `--t4-verify-run DIR` (repeatable) adds a verify-only
 run (`track4 run --verify-only`, under "Track 4" below) whose verify rows
-replace those of its checkpoints, checked the same way:
+replace those of its checkpoints, and `--t4-prefill-run DIR` (repeatable) a
+prefill-only run (`track4 run --prefill-only`) whose prefill rows do,
+checked the same way:
 
 ```bash
 python benchmarks/run_metal_campaign.py report ~/metal-campaign \
@@ -492,7 +494,30 @@ every engine (the report's figure):
   engine; an engine whose first repetitions ran at least 5 % capped (the
   median over the rounds with a cap reading) is listed in the report's
   appendix: a capped stock repetition raises the engines' speedups over
-  stock, a capped engine repetition lowers its own.
+  stock, a capped engine repetition lowers its own. A prefill-only run
+  (`track4 run --prefill-only --prefill-depth 1024 --prefill-cool-s 120
+  --reps 1`) measures a different prompt instead, a 2048-token prompt after
+  a 1024-token context (verify's), timed on a cooled GPU with its clock up:
+  once per unit, Transformers and mlx-lm run the whole of it untimed, fill
+  the context into a cache untimed, wait for a 120 s GPU cooldown, run 1 s
+  of dense float16 matmuls (the GPU probe's 4096 x 4096; the same work for
+  every engine, which brings the GPU's clock up from idle), and time the
+  prompt on that cache right after; llama.cpp runs one llama-bench
+  invocation of the prompt test at depths 0 and 1024 (`-d 0,1024 -r 1
+  --no-warmup --delay 120`), the depth-0 test being the warm-up, and keeps
+  the second, whose own untimed fill of the context is its work right
+  before its timed prompt. Timed straight after a cooldown, a prefill starts
+  at the idle clocks and ramps up within the forward, which costs each
+  engine differently (on the M5 Max, 18 % for Transformers + Helion on
+  Gemma 3 12B GGUF, 2 % for llama.cpp); a unit whose timed prefill's first
+  second averages more than 0.15 P-states below the probe's full-clock
+  level (its burst's last half second) is redone. The context's own heat
+  stays out of the timed prompt (it runs before the cooldown): stock
+  Transformers' context on Qwen3.5-27B GGUF takes 4 s, and run right
+  before its prompt it capped most of it. It runs no checks:
+  `track4 reduce DIR... --prefill-run PDIR` takes its prefill rows over
+  those of the same checkpoints in the run directories, whose other rows
+  and checks stay theirs (the appendix names the run and the definition).
 
 Above 8 rows (transformers' GgufLinear, `MAX_GEMV_ROWS`) stock Transformers
 unpacks every GGUF linear's weight but the head's (which sees one row) to

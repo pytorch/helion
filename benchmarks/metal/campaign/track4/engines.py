@@ -92,6 +92,9 @@ if TYPE_CHECKING:
 # Cached tokens are filled in chunks of this many, as llama-bench's prompt batches (its
 # default -b) and mlx-lm's prompt loop (its prefill_step_size) do.
 FILL_CHUNK = 2048
+# A prefill-only run's clock-up burst: matmuls of one float16 matrix this many rows square, the
+# GPU probe's (``probe.py``).
+BURST_N = 4096
 # The check's parts, Helion against the dense fp32 reference's forward over the same tokens,
 # on the paths the timing takes: ``short`` decodes ``steps`` tokens one at a time after filling
 # ``depth`` (the timed decode's paths); ``verify`` fills ``depth`` and runs, for each of ``sizes``
@@ -384,6 +387,64 @@ class Transformers:
             elapsed = time.perf_counter() - t0
         forward_took(self.pacing, elapsed)
         return elapsed
+
+    def prefill_at(self, ids: list[int], depth: int) -> float:
+        """The timed prefill of ``ids[depth:]`` into a fresh cache that an untimed forward of
+        ``ids[:depth]`` filled first, right before it (a prefill-only run's untimed full
+        work, its tune step and its activation-range gate: ``measure_prefill_cooled``)."""
+        return self.prompt_on(self.fill_context(ids[:depth]), ids[depth:])
+
+    def fill_context(self, ids: list[int]) -> object:
+        """A fresh cache that an untimed forward of ``ids`` filled, its work finished (None
+        for no ids)."""
+        torch = self.torch
+        with torch.inference_mode():
+            cache = None
+            if ids:
+                out = self.model(
+                    torch.tensor([ids], device="mps"), use_cache=True, logits_to_keep=1
+                )
+                cache = self._cache_of(out)
+            self.sync()
+            return cache
+
+    def prompt_on(self, cache: object, ids: list[int]) -> float:
+        """The timed forward of ``ids`` on ``cache`` (``fill_context``'s) and the wait for its
+        result."""
+        torch = self.torch
+        with torch.inference_mode():
+            x = torch.tensor([ids], device="mps")
+            self.sync()
+            t0 = time.perf_counter()
+            self.model(x, past_key_values=cache, use_cache=True, logits_to_keep=1)
+            self.sync()
+            return time.perf_counter() - t0
+
+    def burst_ready(self) -> None:
+        """The clock-up burst's matrix (the probe's sizes, ``BURST_N``), made, and one batch
+        of its matmuls (first calls), untimed: before the cooldown, so that ``burst`` is
+        matmul time alone."""
+        torch = self.torch
+        with torch.inference_mode():
+            self.burst_matrix = torch.randn(
+                BURST_N, BURST_N, device="mps", dtype=torch.float16
+            )
+            for _ in range(4):
+                torch.mm(self.burst_matrix, self.burst_matrix)
+            self.sync()
+
+    def burst(self, seconds: float) -> list[float]:
+        """A prefill-only run's clock-up: dense float16 matmuls of ``burst_ready``'s matrix
+        until ``seconds`` have passed, finished at the end; its span (wall clock)."""
+        torch = self.torch
+        a = self.burst_matrix
+        start, t0 = time.time(), time.perf_counter()
+        with torch.inference_mode():
+            while time.perf_counter() - t0 < seconds:
+                for _ in range(4):
+                    torch.mm(a, a)
+                self.sync()
+        return [start, start + time.perf_counter() - t0]
 
     def decode(self, ids: list[int], depth: int, steps: int) -> float:
         torch = self.torch
@@ -972,6 +1033,48 @@ class MlxLm:
         forward_took(self.pacing, end - t1)
         return end - t0
 
+    def prefill_at(self, ids: list[int], depth: int) -> float:
+        """The timed prefill of ``ids[depth:]`` (as ``prefill`` times it) into a fresh cache
+        that ``ids[:depth]`` filled first, untimed, right before it (a prefill-only run's
+        untimed full work: ``measure_prefill_cooled``)."""
+        return self.prompt_on(self.fill_context(ids[:depth]), ids[depth:])
+
+    def fill_context(self, ids: list[int]) -> object:
+        """A fresh cache that ``ids`` filled, untimed, its state evaluated."""
+        cache = self.make_cache(self.model)
+        if ids:
+            self._fill(ids, cache)
+        return cache
+
+    def prompt_on(self, cache: object, ids: list[int]) -> float:
+        """The timed prefill of ``ids`` on ``cache`` (``fill_context``'s), as ``prefill``
+        times it."""
+        mx = self.mx
+        cache = cast("list[Any]", cache)
+        t0 = time.perf_counter()
+        self._fill(ids[:-1], cache)
+        logits = self.model(mx.array(ids[-1:])[None], cache=cache)[:, -1, :]
+        mx.eval(logits)
+        return time.perf_counter() - t0
+
+    def burst_ready(self) -> None:
+        """The clock-up burst's matrix (the probe's sizes, ``BURST_N``), made and evaluated,
+        and one batch of its matmuls (first calls), untimed: before the cooldown, so that
+        ``burst`` is matmul time alone."""
+        mx = self.mx
+        self.burst_matrix = mx.random.normal((BURST_N, BURST_N)).astype(mx.float16)
+        mx.eval([self.burst_matrix @ self.burst_matrix for _ in range(4)])
+
+    def burst(self, seconds: float) -> list[float]:
+        """A prefill-only run's clock-up: dense float16 matmuls of ``burst_ready``'s matrix
+        until ``seconds`` have passed, evaluated at the end; its span (wall clock)."""
+        mx = self.mx
+        a = self.burst_matrix
+        start, t0 = time.time(), time.perf_counter()
+        while time.perf_counter() - t0 < seconds:
+            mx.eval([a @ a for _ in range(4)])
+        return [start, start + time.perf_counter() - t0]
+
     @staticmethod
     def arrays_state(c: object) -> tuple[list[Any], object, object]:
         """A saved copy of an ArraysCache's state (Qwen3.5's gated delta net), whose arrays the
@@ -1262,6 +1365,8 @@ def llama_bench(
     reps: int,
     cool: Callable[[], dict[str, Any] | None] | None = None,
     verify_only: bool = False,
+    prefill_delay_s: int | None = None,
+    prefill_depth: int = 0,
 ) -> dict[str, Any]:
     """llama-bench's tests on the GGUF file, ``reps`` repetitions each after its warm-up run: one
     invocation per block of ``blocks()`` (decode; the verify sizes together; prefill), in
@@ -1272,7 +1377,13 @@ def llama_bench(
     Its decode is its own loop, so it stands for both modes.  Each test's ``spans`` are its kept
     repetitions' wall-clock spans (``run_jsonl``).  ``verify_only``: the verify block alone (a
     verify-only run; llama-bench restores the filled state for each repetition, so its timed
-    forwards follow no fill of their own but the first's)."""
+    forwards follow no fill of their own but the first's).  ``prefill_delay_s`` (a
+    prefill-only run, its context of ``prefill_depth`` tokens): the prefill alone, as
+    ``llama_bench_prefill_cooled`` runs it."""
+    if prefill_delay_s is not None:
+        return llama_bench_prefill_cooled(
+            checkpoint, reps, prefill_delay_s, prefill_depth
+        )
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
     model = str(root / checkpoint.gguf_file)
@@ -1339,6 +1450,73 @@ def llama_bench(
                 },
             )
     return out
+
+
+def llama_bench_prefill_cooled(
+    checkpoint: pins.Checkpoint, reps: int, delay_s: int, depth: int
+) -> dict[str, Any]:
+    """A prefill-only run's llama.cpp prefill, timed on a cooled GPU with its clock up: one
+    llama-bench invocation of the prompt test at depths 0 and ``depth``, one repetition each,
+    no warm-up run of its own and its sleep of ``delay_s`` seconds before each test
+    (``--delay``, after the test's context is made and cleared).  The depth-0 test is the
+    warm-up (pipelines compiled on the device, first calls), kept as ``warmup_s`` and not
+    timed.  The second runs in a fresh context of the same loaded model after its sleep: its
+    untimed fill of ``depth`` tokens (not cached: no earlier test ran at that depth) brings
+    the GPU's clock up right before its timed prompt at that depth: a 2048-token prompt after
+    a context of the same depth as the other engines' (llama-bench's tokens are random).  Its
+    clock-up is that one fill, not ``measure_prefill_cooled``'s matmul burst, which nothing
+    can run inside llama-bench between its fill and its prompt; a second test at the same
+    depth would restore the saved state and skip its fill, so one timed repetition
+    (``reps`` 1).  The post-check judges its start as theirs.  No cooldown of the driver's
+    precedes the invocation: the first test's sleep is the warm-up's."""
+    assert reps == 1, "a prefill-only llama.cpp unit times one repetition"
+    root = pins.checkpoint_dir(checkpoint)
+    assert root is not None, f"{checkpoint.repo} is not downloaded"
+    (block,) = [b for b in blocks() if b[0]["phase"] == "prefill"]
+    (m,) = block
+    cmd = [
+        str(pins.llama_cpp_dir() / "llama-bench"),
+        "-m",
+        str(root / checkpoint.gguf_file),
+        *pins.LLAMA_CPP["bench_args"],
+        "-r",
+        "1",
+        "--no-warmup",
+        "--delay",
+        str(delay_s),
+        "-o",
+        "jsonl",
+        "--progress",
+        "-p",
+        str(m["tokens"]),
+        "-n",
+        "0",
+        "-d",
+        f"0,{depth}",
+    ]
+    rows = run_jsonl(cmd)
+    assert [row["n_depth"] for row, _ in rows] == [0, depth], (
+        f"llama-bench ran depths {[row['n_depth'] for row, _ in rows]}, not [0, {depth}]"
+    )
+    (warm, _), (timed, spans) = rows
+    return {
+        "commands": [cmd],
+        "build": {
+            k: timed.get(k)
+            for k in ("build_commit", "build_number", "backends", "gpu_info")
+        },
+        "measurements": {
+            key(m): {
+                **summarize_reps([timed["samples_ns"][0] * 1e-9], m["tokens"]),
+                "spans": spans[:1],
+                "cooldown": None,
+                "prefill_cooled": True,
+                "depth": depth,
+                "delay_s": delay_s,
+                "warmup_s": warm["samples_ns"][0] * 1e-9,
+            }
+        },
+    }
 
 
 # llama-bench's --progress line written right after a timed repetition's clock starts (the
@@ -1894,6 +2072,66 @@ def measure_verify_cooled(
     }
 
 
+def measure_prefill_cooled(
+    engine: Transformers | MlxLm,
+    ids: list[int],
+    reps: int,
+    cool: Callable[[], dict[str, Any] | None] | None = None,
+    depth: int = 0,
+) -> dict[str, Any]:
+    """A prefill-only run's measurement (``--prefill-only``): the prefill alone, timed on a
+    cooled GPU with its clock up.  Its full-size work (``depth`` context tokens, then the
+    prompt) runs once untimed (compiles, allocation, first calls), and so does the clock-up
+    burst's set-up (``burst_ready``).  Each of ``reps`` timed repetitions then fills the
+    context into a kept cache, untimed, waits for its own cooldown (``cool``), brings the
+    GPU's clock up with ``pins.CLOCK_UP_S`` seconds of dense float16 matmuls (``burst``: the
+    same matrix shape, dtype and length for every Transformers and mlx-lm engine, whatever
+    its speed or shapes; llama.cpp's clock-up is its own fill,
+    ``llama_bench_prefill_cooled``) and times the prompt on the kept cache right after
+    (``prompt_on``).  The record keeps ``measure``'s form, with ``prefill_cooled`` and
+    ``depth`` set, every cooldown in ``cooldowns`` (the first also in ``cooldown``) and every
+    burst's seconds and span in ``clock_ups``.  A cooldown that gave up ends it, its record
+    in ``cooldown``."""
+    (block,) = [b for b in blocks() if b[0]["phase"] == "prefill"]
+    (m,) = block
+    label = key(m)
+    assert len(ids) >= depth + m["tokens"], (
+        f"{len(ids)} ids hold no {m['tokens']}-token prompt after {depth} tokens"
+    )
+    engine.pacing = None
+    x = ids[: depth + m["tokens"]]
+    engine.prefill_at(x, depth)
+    engine.burst_ready()
+    seconds: list[float] = []
+    spans: list[list[float]] = []
+    cooldowns: list[dict[str, Any]] = []
+    clock_ups: list[dict[str, Any]] = []
+    for _ in range(reps):
+        cache = engine.fill_context(x[:depth])
+        cooled = cool() if cool is not None else None
+        if cooled is not None:
+            cooldowns.append(cooled)
+            if not cooled["cooled"]:
+                return {label: {"cooldown": cooled, "cooldowns": cooldowns}}
+        burst = engine.burst(pins.CLOCK_UP_S)
+        s = engine.prompt_on(cache, x[depth:])
+        end = time.time()
+        seconds.append(s)
+        spans.append([end - s, end])
+        clock_ups.append({"seconds": burst[1] - burst[0], "span": burst})
+    return {
+        label: {
+            **summarize_reps(seconds, m["tokens"]),
+            "spans": spans,
+            "cooldown": cooldowns[0] if cooldowns else None,
+            "cooldowns": cooldowns,
+            "clock_ups": clock_ups,
+            "prefill_cooled": True,
+            "depth": depth,
+        }
+    }
+
+
 def measure(
     engine: Transformers | MlxLm,
     ids: list[int],
@@ -2051,11 +2289,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cool-cap-s", type=float, default=300.0)
     # A verify-only run's time phase: the verify sizes alone, timed cooled (``verify_block``).
     ap.add_argument("--verify-only", action="store_true")
+    # A prefill-only run's time phase: the prefill alone, each timed repetition after its own
+    # cooldown of ``--cool-s`` seconds and a clock-up of ``--depth`` context tokens
+    # (``measure_prefill_cooled``; llama.cpp: ``llama_bench_prefill_cooled``, whose sleep
+    # before each test is the same ``--cool-s``).
+    ap.add_argument("--prefill-only", action="store_true")
+    ap.add_argument("--depth", type=int, default=0)
     ap.add_argument("--reference", type=Path)
     ap.add_argument("--dense", type=Path)
     args = ap.parse_args(argv)
     c = pins.CHECKPOINTS[args.checkpoint]
     need = max(m["tokens"] + m["depth"] for m in pins.MEASUREMENTS) + 1
+    if args.prefill_only:
+        # A prefill-only run's prompt follows its context of ``--depth`` tokens.
+        need = max(need, args.depth + pins.MEASUREMENTS[-1]["tokens"] + 1)
     n_check = pins.TEXT["n_ctx"] * pins.TEXT["chunks"]
     rec: dict[str, Any] = {
         "engine": args.engine,
@@ -2068,9 +2315,24 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     side = args.out.with_suffix(".logprobs.npy")
     cool = Cooldown(args.cool_s, args.cool_cap_s) if args.phase == "time" else None
-    timing = measure_verify_cooled if args.verify_only else measure
+    timing = (
+        measure_verify_cooled
+        if args.verify_only
+        else partial(measure_prefill_cooled, depth=args.depth)
+        if args.prefill_only
+        else measure
+    )
     if (args.engine, args.phase) == ("llamacpp", "time"):
-        rec.update(llama_bench(c, args.reps, cool, verify_only=args.verify_only))
+        rec.update(
+            llama_bench(
+                c,
+                args.reps,
+                cool,
+                verify_only=args.verify_only,
+                prefill_delay_s=round(args.cool_s) if args.prefill_only else None,
+                prefill_depth=args.depth,
+            )
+        )
     elif (args.engine, args.phase) == ("llamacpp", "reference"):
         rec.update(llama_reference(c, args.text, args.out))
     elif args.engine == "mlxlm" and args.phase in ("time", "reference"):
@@ -2171,18 +2433,31 @@ def main(argv: list[str] | None = None) -> int:
                 # input of a packed linear over an untimed prefill, before the cooldowns.
                 inputs = eng.linear_inputs()
                 with inputs.watch():
-                    eng.prefill(ids[: pins.MEASUREMENTS[-1]["tokens"]])
+                    if args.prefill_only:
+                        # A prefill-only run's timed workload: the prompt after its context.
+                        eng.prefill_at(
+                            ids[: args.depth + pins.MEASUREMENTS[-1]["tokens"]],
+                            args.depth,
+                        )
+                    else:
+                        eng.prefill(ids[: pins.MEASUREMENTS[-1]["tokens"]])
                 rec["linear_inputs"] = linear_inputs_record(
                     inputs,
                     eng.linear_inputs(),
                     float16_operands(c, str(eng.model.dtype)),
                 )
-            # The tune phase runs every measurement once, verify-only run or not.
+            # The tune phase runs every measurement once, in every kind of run, and a
+            # prefill-only run's prompt after its context too, so that no shape of the time
+            # phase is first reached there.
             rec["measurements"] = (
                 measure(eng, ids, 1, cool)
                 if args.phase == "tune"
                 else timing(eng, ids, args.reps, cool)
             )
+            if args.phase == "tune" and args.prefill_only:
+                eng.prefill_at(
+                    ids[: args.depth + pins.MEASUREMENTS[-1]["tokens"]], args.depth
+                )
         after = cache_keys(cache_root)
         added = {
             f: sorted(set(keys) - set(before.get(f, []))) for f, keys in after.items()
