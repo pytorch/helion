@@ -17837,3 +17837,44 @@ these labelled lines.
   `test_nested_tensor_behind_the_front_goes_to_its_dispatch` (slow) and
   `test_nested_call_tries_only_the_bucket_it_walked_for` hold the walk
   behind the front.
+
+## triton-fixed-tile-block-not-a-power-of-two
+
+- Area: the Triton backend, a tile loop whose fixed block size is not a
+  power of two (`hl.tile(n, block_size=3)`), among them
+  `examples/paged_attention.py` at a head group that is not a power of two
+  (`hl.tile([num_q_blocks, num_heads], block_size=[1, num_queries_per_kv])`
+  at 24 query heads over 8 KV heads, 40 over 8, 12 over 2 or 28 over 4).
+- What is wrong: such a kernel does not compile. The tile's index renders
+  as `tl.arange(0, _BLOCK_SIZE_k)` (`TritonBackend.arange_expr`) with
+  `_BLOCK_SIZE_k = tl.constexpr(3)`, and Triton refuses the range:
+
+  ```python
+  @helion.kernel(autotune_effort="none")
+  def add_one(x):
+      out = torch.empty_like(x)
+      for tile in hl.tile(x.size(0), block_size=3):
+          out[tile] = x[tile] + 1
+      return out
+
+  add_one(torch.randn(12, device="cuda"))
+  ```
+
+  `CompilationError: arange's range must be a power of 2`. On `main` at
+  "[autotuner] Give each render worker a supervisor that owns its process
+  group (#5409)", on a B200: this kernel, the same body over
+  `hl.tile([m, n], block_size=[1, 3])`, and the paged attention example at
+  24/8 heads with `block_sizes=[1, 1, 1]` all fail so. (`hl.arange(3)` is
+  padded to `tl.arange(0, 4)` under a mask and compiles; the CuTe
+  backend's lowerings take such a tile.)
+- Since: on `main` when the entry was added.
+- Why deferred: the index of such a tile would have to run over the next
+  power of two with a mask of the lanes past the block size, which every
+  access, reduction, view and dot over the tile then carries as it
+  carries the mask of a partial last tile. The paged example flattens
+  such a tile through a view into the `G * q_block` rows of its dots, and
+  the padded rows inside that view would have to be kept out of its
+  masks, row reductions and dots: a lowering of padded rows through views
+  and dots that the Triton backend does not have, judged on its own.
+- Pinned by: none (the head-group tests in `test/test_examples.py` run on
+  CuTe only).

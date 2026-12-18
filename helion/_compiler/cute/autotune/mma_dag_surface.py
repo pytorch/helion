@@ -319,8 +319,8 @@ def owner_lowers_nothing(facts: CuteMmaDagFacts) -> bool:
     default tiles and only the MMA dataflow owner was to run
     (``CuteMmaDagFacts.owner_only``), but the owner lowers no config of it
     at the bound inputs (``mma_dag_lowers_some_config``: a folded tile it
-    cannot stage at a base the binding keys, or a fixed tile axis no tile
-    admits).  Such a binding offers the owner's modes to configs that
+    cannot stage at any config, or an admission that refuses every tile
+    of both modes).  Such a binding offers the owner's modes to configs that
     name them; its domain leads with ``off``
     (``enable_cute_mma_dag_search``), and its reference, default and seed
     are the ordinary lowering at the smallest tiles
@@ -332,10 +332,9 @@ def ordinary_smallest_tiles(config_spec: ConfigSpec) -> list[int]:
     """The block sizes of the ordinary lowering's config for a binding the
     owner lowers nothing of (``owner_lowers_nothing``): every block at its
     smallest size.  The paged attention example over dynamic shapes, with
-    a head group of three queries per KV head or a query 2 bytes off a
-    16-byte boundary, runs at block sizes [1, 1, 1], decode and prefill;
-    at its default tiles the ordinary lowering refuses it or renders code
-    that names a block size it does not define."""
+    a query 2 bytes off a 16-byte boundary, runs at block sizes [1, 1, 1],
+    decode and prefill; at its default tiles the ordinary lowering refuses
+    it or renders code that names a block size it does not define."""
     return [block.min_size for block in config_spec.block_sizes]
 
 

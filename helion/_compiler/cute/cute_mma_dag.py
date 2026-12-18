@@ -4527,6 +4527,23 @@ def fixup_admitted(facts: CuteMmaDagFacts) -> bool:
     return kinds.count(AXIS_ROOT) == 1 and AXIS_LEAD not in kinds
 
 
+def head_group(axis: AxisFacts) -> bool:
+    """Whether ``axis`` is a group of leading coordinates of a fixed size G
+    (the query heads of one KV head, ``block_size=[1, num_queries_per_kv]``),
+    whose size need not be a power of two: the group is no tile dim.  The
+    matcher admits it only where every access folds it into the rows of a
+    tile (``RowMap``), whose ``G * q_block`` rows are an rdim the config
+    sizes; such rows are computed over the next power of two
+    (``mma_dag_padded_row``), the extra rows dead (``padded_fragment_rows``).
+    The emitters render every quotient and remainder by G as integer
+    division (``row_index``, a limit's ``row // G``, ``repeat_interleave``,
+    a scalar ``tile.begin // G``), and the grid holds whole groups (the
+    matcher requires G to divide the extent).  The tensor-memory mode
+    fetches such rows as one box and keeps the rows past it dead
+    (``padded_folded_rows``)."""
+    return axis.kind == AXIS_LEAD and axis.fixed is not None
+
+
 def apply_mma_dag_cluster(
     facts: CuteMmaDagFacts,
     sizes: dict[int, object],
@@ -4672,7 +4689,7 @@ def mma_dag_config_reason(
             return Reason(
                 f"the block size of tile axis {axis.block_id} must be an integer"
             )
-        if size <= 0 or size & (size - 1):
+        if size <= 0 or (size & (size - 1) and not head_group(axis)):
             return Reason(
                 f"block size {size} of tile axis {axis.block_id} must be a power of two"
             )
@@ -5504,12 +5521,16 @@ def mma_dag_configured_ladder(facts: CuteMmaDagFacts, block_id: int) -> list[int
     every such rdim of a fragment on the tile ladder (a ``q_block`` of 4 to
     32 for rows of ``4 * q_block``), or the largest size it may take where
     none does (a decode bucket's ``q_block`` of one: four rows of a padded
-    sixteen-row fragment)."""
+    sixteen-row fragment).  A multiplier that is not a power of two puts the
+    rdim's padded row on the ladder (``mma_dag_padded_row``): rows of ``3 *
+    q_block`` take a ``q_block`` of 4 to 32 as well, 12 rows of a 16-row
+    fragment to 96 of a 128-row one, the next power of two of the
+    multiplier times the size."""
     low, high = next(
         (low, high) for block, low, high in facts.configured_ranges if block == block_id
     )
     multipliers = [
-        axis.configured[1]
+        1 << (axis.configured[1] - 1).bit_length()
         for index, axis in enumerate(facts.axes)
         if axis.configured is not None
         and axis.configured[0] == block_id
@@ -11414,6 +11435,17 @@ def padded_fragment_rows(program: MmaDagProgram) -> frozenset[int]:
     return frozenset(padded)
 
 
+def padded_folded_rows(access: Access) -> bool:
+    """Whether the folded rows of ``access`` (``RowMap``) are padded under
+    every config: a multiple of a block size by a factor that is not a power
+    of two (``3 * q_block`` for a head group of three, ``head_group``), on
+    a tile of the next power of two (``mma_dag_padded_row``)."""
+    if access.row_map is None:
+        return False
+    configured = access.dims[0].configured
+    return configured is not None and bool(configured[1] & (configured[1] - 1))
+
+
 def padded_rows_zero_filled(program: MmaDagProgram) -> bool:
     """Whether every padded row of ``program`` (``padded_row_axes``) only
     contracts dots over tiles loaded from memory, which the staging
@@ -12418,7 +12450,13 @@ def declined_folded_tile_reason(
     ``async_route_reason``: the dtypes, the contiguous columns, and the base
     residues and strides the binding keys.  A pointwise or converting pass
     over a staged folded tile addresses an element of its source by two
-    tile dims (``pass_source_dims``)."""
+    tile dims (``pass_source_dims``).  Rows padded under every config
+    (``folded_rows_padded_at_every_config``: a head group that is not a
+    power of two, or a group of four whose bucket or lead holds one token)
+    are staged under a row predicate in the warp mode and as one box in
+    tensor memory; neither takes a table of int64 indices (the warp emitter
+    declines a predicated read of one, ``row_offset``, and a read through
+    a table is a box per table row)."""
     for dot in program.dots:
         for operand in (dot.a, dot.b):
             load = operand.load
@@ -12433,6 +12471,11 @@ def declined_folded_tile_reason(
                 and pass_source_dims(env, program, load.node) != 2
             ):
                 return "a pass over a folded operand tile of other than two dims"
+            if folded_rows_padded_at_every_config(env, program, load) and any(
+                part.table is not None and part.table.dtype != torch.int32
+                for part in load.row_map.parts
+            ):
+                return "padded folded rows read through a table of int64 indices"
     return None
 
 
@@ -12483,6 +12526,35 @@ def pass_source_dims(
     return dims
 
 
+def folded_rows_padded_at_every_config(
+    env: CompileEnvironment, program: MmaDagProgram, access: Access
+) -> bool:
+    """Whether the folded rows of ``access`` (``RowMap``), ``multiplier *
+    q_block`` for the configured block ``q_block``, are padded
+    (``mma_dag_padded_row``) at every size the binding lets the block
+    take: a multiplier that is not a power of two (``padded_folded_rows``),
+    or four rows of a bucket whose blocks hold one token or of a block that
+    a lead axis owns as well, which normalization pins to one row (as
+    ``CuteMmaDagFacts.configured_ranges`` does)."""
+    configured = access.dims[0].configured
+    if access.row_map is None or configured is None:
+        return False
+    block_id, multiplier = configured
+    if block_id not in env.config_spec.block_sizes.valid_block_ids():
+        return False
+    spec = env.config_spec.block_sizes.block_id_lookup(block_id)
+    size, largest = spec.min_size, spec.max_size
+    if any(
+        axis.kind == AXIS_LEAD and axis.block_id == block_id for axis in program.axes
+    ):
+        size = largest = 1
+    while size <= largest:
+        if mma_dag_padded_row(multiplier * size) == multiplier * size:
+            return False
+        size *= 2
+    return True
+
+
 class MmaDagWitness(NamedTuple):
     """A config the owner lowers (``mma_dag_witness``): its mode, the
     sizes of its blocks, its warps and its stages."""
@@ -12507,9 +12579,9 @@ def mma_dag_witness(facts: CuteMmaDagFacts) -> MmaDagWitness | None:
     the tensor-memory mode, then the first seed of either mode's ladder
     (``mma_dag_seed_configs``, ``tcgen05_seed_configs``), from which the
     seed planner ranks its seeds.  Without a witness neither the
-    normalizer nor the seeds find a config the owner lowers: a fixed tile
-    axis whose block size is no power of two (a head group of three
-    queries per KV head) fails at every tile of both modes.  The warp
+    normalizer nor the seeds find a config the owner lowers: its admission
+    refuses every tile of both modes (the registers or the tile shape, as
+    for a small paged attention batch bound at static shapes).  The warp
     repair comes first: where it succeeds, the answer costs a fraction of
     a millisecond.  The warp repair only shrinks a tile (the tensor-memory
     one walks its ladders), so a ladder can hold alone: at head dim 512,

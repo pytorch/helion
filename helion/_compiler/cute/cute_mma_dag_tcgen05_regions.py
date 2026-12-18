@@ -111,6 +111,7 @@ from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import cluster_split_axis
+from .cute_mma_dag import padded_folded_rows
 from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
@@ -274,6 +275,15 @@ def region_program_reason(program: MmaDagProgram) -> str | None:
                 # tile whose boxes and their rows both change with the
                 # config.)
                 return "a folded operand tile without tensor-map boxes of a fixed form"
+            if (
+                load is not None
+                and padded_folded_rows(load)
+                and folded_boxes(load) != (0, 0)
+            ):
+                # Padded rows are one box, the tile's first rows
+                # (``mapped_box``): boxes of the leading parts would stack
+                # past the rows of a whole tile.
+                return "a folded operand tile of padded rows that is not one box"
     return None
 
 
@@ -2587,7 +2597,13 @@ def mapped_box(
     parts ahead of them -- a page of ``key_cache[page_ids, ...]`` -- lands
     as a box of its own, ``group_rows`` rows below the previous one.  Those
     rows must be whole swizzle periods (``SLAB_ALIGNMENT`` bytes of an
-    atom-wide slab), since the tensor core reads the tile as one layout."""
+    atom-wide slab), since the tensor core reads the tile as one layout.
+
+    Parts that span fewer rows than the tile (``3 * q_block`` query rows of
+    a head group of three on a power-of-two tile, ``padded_folded_rows``)
+    are one box, which fills the tile's first rows: the rows past it are
+    dead (``Tcgen05MmaDagEmitter.row_limits_guard``) and no box writes
+    them."""
     row_map = access.row_map
     assert row_map is not None
     parts = row_map.parts
@@ -2600,7 +2616,7 @@ def mapped_box(
         if part.divisor != divisor:
             return None
         divisor *= part.extent
-    if divisor != rows:
+    if divisor > rows:
         return None
     covered = 0
     last = 0
@@ -2610,13 +2626,13 @@ def mapped_box(
             break
         last = position
         covered += 1
-    if covered == 0:
+    if covered == 0 or (divisor < rows and covered < len(parts)):
         return None
     leading, trailing = parts[: len(parts) - covered], parts[len(parts) - covered :]
     group_rows = 1
     for part in trailing:
         group_rows *= part.extent
-    groups = rows // group_rows
+    groups = divisor // group_rows
     if groups > 1 and (group_rows * atom_bytes) % SLAB_ALIGNMENT:
         return None
     part_box = {positions[part.position]: part.extent for part in trailing}
@@ -2811,6 +2827,13 @@ def plan_tcgen05_regions(
         assert slab_dim is not None
         slabs = col_count // slab_elems
         slab_bytes = row_count * slab_elems * elem_bytes
+        # A padded folded tile's box fills the rows of its parts alone
+        # (``mapped_box``): the slab's other rows are not written.
+        box_bytes = (
+            groups * group_rows * slab_elems * elem_bytes
+            if group_rows and groups * group_rows < row_count
+            else 0
+        )
         key = (access.fake, dims, tuple(box), swizzle, elem_bytes)
         shared = shared_maps.get(key)
         if shared is not None:
@@ -2830,6 +2853,7 @@ def plan_tcgen05_regions(
                 group_parts=group_parts,
                 groups=groups,
                 group_rows=group_rows,
+                box_bytes=box_bytes,
             )
         spec = TmaSpec(
             index=len(tma),
@@ -2847,6 +2871,7 @@ def plan_tcgen05_regions(
             group_parts=group_parts,
             groups=groups,
             group_rows=group_rows,
+            box_bytes=box_bytes,
         )
         tma.append(spec)
         shared_maps[key] = spec
@@ -5299,7 +5324,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             access = store.access
             if store in tma and access.row_map is not None and access.row_map.limits:
                 rows = self.slot(self.program.frag_slots[store.frag]).rows
-                guard = self.row_limits_guard(access, str(rows - 1), dict(values))
+                guard = self.row_limits_guard(
+                    access, str((self.row_extent(access) or rows) - 1), dict(values)
+                )
                 assert guard is not None
                 whole[access.node] = self.bind("md_whole", self.warp_flag(guard))
         for store, parity, values in self.drains:
