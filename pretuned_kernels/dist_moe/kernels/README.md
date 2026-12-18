@@ -86,6 +86,11 @@ for each group of eight. Both router docstrings describe the current
 implementation, including when `bf16_peer_offsets_checked` issues its
 device assertion. The captured shapes retain their original launch code.
 
+At exactly 128 chunks, `snapshot_chunks` uses a 2 × 64 grid. A grid
+axis of size 128 makes it ambiguous which axis owns the 128-lane
+reduction. The original split by rank left a 1 × 128 grid on one rank.
+The linear chunk order is unchanged.
+
 ## Identity with the measured kernels
 
 The source comparison used a Helion tree with grouped M,N worklist panels
@@ -133,12 +138,12 @@ Dist-MoE's tuning store keys each binding by the kernel's module path, its
 function's source hash (`inspect.getsource`), the settings and the argument
 facts. The packaged kernel uses `helion.dist_moe.kernels.<module>`,
 so loading a function from the packaged module yields a different key.
-The capture's original module path and identical function text reproduce
-the historical binding key. For the six BF16 peer-router and eight padded
-chunk-router bindings, the tables now contain keys formed from the
-corrected function text and the original recorded settings and argument
-facts. The executable CuTe program matches for each of those 14
-configurations. A matching key alone does not make the original store's
+The original module path and function text reproduce the historical key.
+The tables use the corrected function text with the original settings
+and argument facts for six BF16 peer-router bindings, eight padded
+chunk-placement bindings and two `snapshot_chunks` bindings. The
+generated CuTe device functions and launch geometry match the originals
+for all 16 routing configurations. A matching key alone does not make the original store's
 entries usable: the store also records the git tree of the `dist_moe`
 package and checks each winner's generated-source hash, and both change with
 the pruned files (the line numbers above).

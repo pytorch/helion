@@ -47,10 +47,9 @@ def snapshot_chunks(
         (world * chunks, experts), dtype=torch.int32, device=bases.device
     )
     valid = torch.empty(world, dtype=torch.bool, device=bases.device)
-    # One CTA a chunk. A grid of exactly 128 chunks would share its extent with
-    # the 128 lanes of a chunk, which the compiler then takes for the grid's
-    # axis: such a route counts its chunks rank by rank instead.
-    outer = world if world * chunks == 128 else 1
+    # A 128-chunk grid would share its extent with the 128-lane reduction.
+    # Split it into two halves even when every chunk belongs to one rank.
+    outer = 2 if world * chunks == 128 else 1
     for major, minor in hl.grid([outer, world * chunks // outer]):
         c = major * (world * chunks // outer) + minor
         src = c // chunks
