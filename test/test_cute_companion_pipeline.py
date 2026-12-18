@@ -2428,6 +2428,26 @@ def test_a_launch_finds_its_number_and_clears_nothing() -> None:
         assert retired not in joined
 
 
+def _wait_interval(
+    joined: str, *, start: int, rows: int, tile: int = 0
+) -> tuple[int, int]:
+    """Evaluate the two bounds the generated TMA warp uses for one work tile."""
+    names: dict[str, Any] = {
+        "cutlass": SimpleNamespace(Int32=int),
+        "tcgen05_grouped_global_m_start": start,
+        "tcgen05_grouped_problem_m": rows,
+        "tcgen05_grouped_cta_tile_idx_m": tile,
+    }
+    for field in ("companion_wait_first", "companion_wait_end"):
+        (line,) = (
+            s.strip()
+            for s in joined.splitlines()
+            if s.strip().startswith(f"{field} = ")
+        )
+        exec(line, names)
+    return names["companion_wait_first"], names["companion_wait_end"]
+
+
 @cpu_render
 @pytest.mark.parametrize(
     ("consumer", "row_operand", "row_tile"),
@@ -2441,11 +2461,13 @@ def test_wait_covers_the_rows_of_the_work_tile(
         "companion_wait_first = tcgen05_grouped_global_m_start + "
         f"tcgen05_grouped_cta_tile_idx_m * cutlass.Int32({row_tile})" in joined
     )
-    # The tile's live rows, and of those only the rows the producer writes.
-    assert (
-        f"companion_wait_end = min(tcgen05_grouped_global_m_start + min(("
-        f"tcgen05_grouped_cta_tile_idx_m + cutlass.Int32(1)) * cutlass.Int32({row_tile}), "
-        f"tcgen05_grouped_problem_m), cutlass.Int32({ROWS}))" in joined
+    # A full-allocation TensorMap reads the next group's rows in the tail
+    # of the box. A per-group TensorMap zero-fills those lanes instead.
+    end = row_tile if consumer == "mn" else 64
+    assert _wait_interval(joined, start=0, rows=64) == (0, end)
+    assert _wait_interval(joined, start=17, rows=row_tile + 64, tile=1) == (
+        17 + row_tile,
+        17 + row_tile + end,
     )
     tile = next(
         line
@@ -2468,13 +2490,14 @@ def test_placed_work_tiles_wait_only_for_rows_of_the_operand(
         "companion_wait_first = max(tcgen05_grouped_global_m_start + "
         f"tcgen05_grouped_cta_tile_idx_m * cutlass.Int32({row_tile}), cutlass.Int32(0))"
     ) in joined
-    # Each end is the signed start plus its own tile extent: a tile wholly
-    # before row zero waits for nothing, a crossing tile waits for its suffix.
-    assert (
-        "companion_wait_end = min(tcgen05_grouped_global_m_start + min(("
-        f"tcgen05_grouped_cta_tile_idx_m + cutlass.Int32(1)) * cutlass.Int32({row_tile}), "
-        f"tcgen05_grouped_problem_m), cutlass.Int32({PLACED_ROWS}))"
-    ) in joined
+    if consumer["tcgen05_grouped_full_allocation_a"]:
+        # The first box is wholly before row zero. The second starts
+        # two rows before it and reads through row 125, past the group.
+        assert _wait_interval(joined, start=-130, rows=135) == (0, -2)
+        assert _wait_interval(joined, start=-130, rows=135, tile=1) == (0, 126)
+    else:
+        assert _wait_interval(joined, start=-130, rows=135) == (0, 5)
+    assert _wait_interval(joined, start=500, rows=40) == (500, PLACED_ROWS)
 
 
 @cpu_render
@@ -2495,7 +2518,7 @@ def test_wait_ends_at_the_last_row_a_task_writes() -> None:
         "for companion_task in range(companion_first, min(companion_first + "
         f"cutlass.Int32(5), cutlass.Int32({CAPACITY}))):" in joined
     )
-    assert f"tcgen05_grouped_problem_m), cutlass.Int32({CAPACITY}))" in joined
+    assert _wait_interval(joined, start=512, rows=64) == (512, CAPACITY)
 
 
 def _lines_before(source: str, marker: str) -> list[str]:
