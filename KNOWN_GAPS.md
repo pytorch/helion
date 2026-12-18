@@ -17747,3 +17747,31 @@ these labelled lines.
   out the signal for a worker that was reaped would leave alive what
   the worker started.
 - Pinned by: none.
+
+## autodiff-reverse-cumsum-loses-suffix-values
+
+- Area: experimental autodiff, the backward of a floating-point
+  `torch.cumsum` across a full dimension.
+- What is wrong: `_rewrite_reverse_cumsum` in
+  `helion/experimental/autodiff.py` replaces a reverse scan with
+  `g.sum(d, keepdim=True) - g.cumsum(d) + g`. A value before a suffix
+  can contaminate that suffix. On PyTorch 2.17.0.dev20261218, the FX
+  backward returned by `differentiate_graph` for `x.cumsum(1)` on a
+  1 by 4 float32 input has the following error.
+
+  ```python
+  g = torch.tensor([[float("nan"), 1.0, 2.0, 3.0]])
+  eager = g.flip([1]).cumsum(1).flip([1])  # [[nan, 6, 5, 3]]
+  actual = g.sum(1, keepdim=True) - g.cumsum(1) + g  # all NaNs
+  ```
+
+  A leading positive infinity also gives all NaNs. With a leading
+  `1e20`, cancellation leaves the last three values at 1, 2 and 3.
+- Since: eb1867f09, Add multi tile loop support to autodiff (#2338).
+- Why deferred: the rewrite avoids a tiled flip with incorrect indexing.
+  A fix needs a reverse scan in generated backward kernels as well as
+  the executable FX graph. It changes generated gradients and their
+  reduction order independently of the nightly type annotations. It
+  needs separate numerical and device checks for the scan axis, tile
+  boundaries and accumulation dtypes on each supported backend.
+- Pinned by: none.

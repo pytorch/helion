@@ -21,6 +21,9 @@ from helion._testing import onlyBackends
 from helion._testing.cuda_context import clear_current_context
 from helion._testing.cuda_context import current_context
 from helion._testing.cuda_context import on_new_thread
+from helion._testing.cute_mxfp8 import native_config as _mxfp8_config
+from helion._testing.cute_mxfp8 import packed_mxfp8 as _packed_mxfp8
+from helion._testing.cute_mxfp8 import packed_mxfp8_case as _mxfp8_case
 import helion.language as hl
 from helion.runtime.cute import launcher as cute_launcher
 from helion.runtime.cute.compile_cache import CompiledCuteLauncher
@@ -366,6 +369,55 @@ class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(static_out, static_x + static_y)
+
+    def test_block_scaled_relaunch_reads_the_tensors_of_each_launch(self) -> None:
+        """The SM100 block-scaled entry encodes the TensorMaps of its
+        operands in the compiled host function, from the tensors of each
+        launch.  A relaunch with other tensors is therefore the fast
+        relaunch's, which only pokes their pointers into the packed
+        arguments, and it multiplies those tensors: eagerly, and replayed
+        from a CUDA graph that captured it."""
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("SM100-family native MXFP8 required")
+        m, n, k = 128, 256, 512
+        values, expected = _mxfp8_case(m, n, k, seed=0)
+        bound = _packed_mxfp8._bind_isolated(values)
+        config = _mxfp8_config(
+            bound,
+            cute_scaled_tile_n=128,
+            cute_scaled_tile_k=128,
+            cute_scaled_cluster_m=1,
+            cute_scaled_stages=2,
+            cute_scaled_fused_scales=True,
+        )
+        self.assertIn("'kind': 'block_scaled_mma'", bound.to_code(config))
+        compiled = bound.compile_config(config)
+
+        def check(actual: torch.Tensor, wanted: torch.Tensor) -> None:
+            torch.cuda.synchronize()
+            torch.testing.assert_close(actual, wanted, atol=0.02, rtol=0.016)
+
+        check(compiled(*values), expected)
+        cute_kernel = compiled.__globals__[f"_helion_{_packed_mxfp8.name}"]
+        fastpath = cute_kernel._helion_cute_fastpath
+        self.assertIsInstance(fastpath, cute_launcher._CuteFastRelaunch)
+        with patch.object(
+            cute_launcher,
+            "_launch_cute_marshalled",
+            side_effect=AssertionError("the relaunch was marshalled again"),
+        ):
+            for seed in (1, 2, 3):
+                others, wanted = _mxfp8_case(m, n, k, seed)
+                check(compiled(*others), wanted)
+            static, _ = _mxfp8_case(m, n, k, seed=4)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                compiled(*static)
+        replacement, wanted = _mxfp8_case(m, n, k, seed=5)
+        for held, value in zip(static[:-1], replacement[:-1], strict=True):
+            held.copy_(value)
+        graph.replay()
+        check(static[-1], wanted)
 
     def test_first_launch_inside_capture_defers_the_relaunch_build(self) -> None:
         """A fresh compile's first launch inside CUDA-graph capture neither

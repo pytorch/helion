@@ -15,6 +15,7 @@ import textwrap
 import threading
 import types
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Callable
 from typing import Iterator
 from typing import NamedTuple
@@ -417,7 +418,9 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
             "device assertions in hl.reduce or hl.associative_scan combine functions"
         )
 
-    table = select_decomp_table().copy()
+    # Inductor also keys the table by higher-order operators. Keep those
+    # entries when copying it for FX, which expects OpOverload on older torch.
+    table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
     table[torch.ops.aten._assert_async.default] = reject_assertion
     table[torch.ops.aten._assert_async.msg] = reject_assertion
     return table
@@ -426,7 +429,7 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
 def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
     from ..language._gelu_tanh_approx import install_gelu_decomp
 
-    decomp_table = select_decomp_table().copy()
+    decomp_table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
     # An inherited no-op for the message overload would erase both checks.
     # Keep FX's effectful message form unless the backend explicitly overrides it.
     decomp_table.pop(torch.ops.aten._assert_async.msg, None)
