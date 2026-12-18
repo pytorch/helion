@@ -10,10 +10,12 @@ from helion._compiler.cute.autotune.heuristics.cute_block_scaled import (
     CuteBlockScaledMmaHeuristic,
 )
 from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
+from helion._compiler.cute.block_scaled_config import nvfp4_stage_bytes
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan
+from helion._testing.cute_nvfp4 import fused_plan
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -288,6 +290,60 @@ def _dot_scaled_fp4_2d_dtype(
         acc = hl.dot_scaled(a[tile_m, :], la, "e2m1", b[tile_n, :].T, lb, "e2m1")
         out[tile_m, tile_n] = acc.to(out_dtype)
     return out
+
+
+def test_nvfp4_narrow_tile_stages_a_full_b_scale_chunk() -> None:
+    # A and B each need 128 rows of scales. Eight input stages already
+    # occupy 224 KiB before the 4 KiB BF16 epilogue and the barriers.
+    assert nvfp4_stage_bytes(64, 256, 1) == 28672
+    config = helion.Config(
+        block_sizes=[16, 16],
+        cute_scaled_mma=True,
+        cute_scaled_prepare="fused",
+        cute_scaled_cluster_m=1,
+        cute_scaled_tile_n=64,
+        cute_scaled_tile_k=256,
+        cute_scaled_stages=8,
+        cute_scaled_epilogue_n=16,
+        cute_scaled_tma_output=False,
+    )
+    with cpu_target():
+        bound = cpu_bind(_dot_scaled_fp4_2d, _fp4_args(256, 256, 2048, fmt="nvfp4"))
+        generic = config.config | {"cute_scaled_mma": False}
+        bound.config_spec.normalize(generic)
+        assert generic["cute_scaled_stages"] == 8
+        with pytest.raises(InvalidConfig, match="fit shared memory"):
+            bound.to_code(config)
+        repaired = dict(config.config)
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        plan = sole_block_scaled_plan(bound.to_code(helion.Config.from_dict(repaired)))
+    assert (plan["bn"], plan["bk"], plan["stages"]) == (64, 256, 7)
+
+
+def test_nvfp4_narrow_transposed_tile_keeps_its_six_stages() -> None:
+    # A transposed weight uses one additional raw tile.
+    plan = fused_plan((256, 128, 256), cute_scaled_stages=6, cute_scaled_epilogue_n=32)
+    assert plan["fused"]["rhs"][0] == "transpose"
+    assert (plan["bn"], plan["bk"], plan["stages"]) == (64, 256, 6)
+
+
+def test_nvfp4_narrow_tile_rechecks_the_fp32_epilogue() -> None:
+    # Seven input stages fit beside 64 BF16 columns but not 64 FP32 columns.
+    config = helion.Config(
+        block_sizes=[16, 16],
+        cute_scaled_mma=True,
+        cute_scaled_prepare="fused",
+        cute_scaled_cluster_m=1,
+        cute_scaled_tile_n=64,
+        cute_scaled_tile_k=256,
+        cute_scaled_stages=7,
+        cute_scaled_epilogue_n=64,
+    )
+    args = (*_fp4_args(256, 256, 2048, fmt="nvfp4"), torch.float32)
+    with cpu_target():
+        bound = cpu_bind(_dot_scaled_fp4_2d_dtype, args)
+        with pytest.raises(BackendUnsupported, match="at most 6 fit"):
+            bound.to_code(config)
 
 
 @pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32])

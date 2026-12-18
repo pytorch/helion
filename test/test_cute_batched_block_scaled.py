@@ -1651,6 +1651,29 @@ def test_batched_decline_names_what_the_plan_lacks() -> None:
         assert "; " not in layout.splitlines()[0]
 
 
+def test_generic_batch_ignores_the_native_ring_depth() -> None:
+    # An older saved config can carry a nine-stage ring. The generic path
+    # allocates no native shared storage, even when those stages would overflow.
+    config = batched_config().config | {
+        "cute_scaled_mma": False,
+        "cute_scaled_cluster_m": 2,
+        "cute_scaled_tile_n": 64,
+        "cute_scaled_tile_k": 256,
+        "cute_scaled_stages": 9,
+        "cute_scaled_epilogue_n": 32,
+    }
+    with cpu_target():
+        args = batched_operands("cpu", m=256, columns=256, groups=16)
+        bound = cpu_bind(batched_contraction, (*args, "plain"))
+        source = bound.to_code(Config.from_dict(config))
+        repaired = dict(config)
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["cute_scaled_stages"] == 9
+        assert source == bound.to_code(
+            Config.from_dict(config | {"cute_scaled_stages": 4})
+        )
+
+
 def test_search_repairs_a_dense_batch_to_what_its_plan_needs() -> None:
     """A search proposal for a dense batch is rewritten to the conditions no
     batched plan does without, and keeps the rest of what it proposed.
