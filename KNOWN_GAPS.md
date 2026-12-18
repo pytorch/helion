@@ -3923,16 +3923,12 @@ these labelled lines.
 - Why deferred: the rule stands in the five places above, which have to
   agree, and the views, reshapes and reductions of every backend read it.
   A correction alters results of programs that work today, in subsystems
-  that the lowering in which this entry was found does not touch. Two
-  kernels are right through the first match: another pass has dropped a
+  that the lowering in which this entry was found does not touch. A
+  kernel is right through the first match: another pass has dropped a
   `None` of a subscript and typed the operand without it, and the first
-  match puts the operand where the `None` had it. With the operand placed
-  as it is typed, the gradient of `x` that `helion.experimental.backward`
-  gives for `acc = acc + (x[tile_k, tile_m] * c[tile_k, None]).sum(0)`
-  with `x` of 64 x 32 turns wrong
-  (`autodiff-subscript-entries-by-position`; its gradient of `c` is wrong
-  either way). And a Pallas kernel with `pallas_pre_broadcast=True` that
-  is right today no longer compiles: a `running` of [b, 2], carried
+  match puts the operand where the `None` had it. A Pallas kernel with
+  `pallas_pre_broadcast=True` that is right today no longer compiles
+  with the operand placed as it is typed: a `running` of [b, 2], carried
   through an inner loop that uses `running[:, :, None]`, is added after
   that loop to an `acc` of [b, 2, 128] as `acc[:, None, :, :] +
   running[:, None, :, None]`, and the sum is expanded to [b, 2, 2, 128];
@@ -3941,9 +3937,9 @@ these labelled lines.
   pre-broadcast kernels that `pallas-subscript-entries-by-position`
   calls right today at the end of its form 16, where the pass drops both
   `None`s of `running[:, None, :, None]`; it is not that form's own
-  kernel, which fails already. Those two passes have to keep the `None`
-  they drop before the placement can follow the typed operand; after
-  that it has to be judged on each backend's suite.
+  kernel, which fails already. That pass has to keep the `None` it drops
+  before the placement can follow the typed operand; after that it has
+  to be judged on each backend's suite.
 - Pinned by: `test/test_padded_range_variance.py::test_a_value_with_two_dims_of_one_size_keeps_its_padded_buffer`
   (the `ShapeMismatch` of the variance of 3 x 3).
 
@@ -4188,85 +4184,96 @@ these labelled lines.
   through `hl.load` with a `None`.
 - Pinned by: none.
 
-## autodiff-subscript-entries-by-position
+## autodiff-backward-generation-pairs-dims-by-position
 
-- Area: `helion/experimental/autodiff.py` (`helion.experimental.backward`):
-  forward kernels with a `None` or a bare int in the subscript of a load or
-  a store. Triton backend.
-- What is wrong: the analysis of the forward graph takes the position of a
-  subscript entry for the host tensor's dim, and a load stands for its
-  whole host tensor. A `None` (a value dim, no host dim) or an int (a host
-  dim, no value dim) moves every dim behind it and changes the value's
-  rank, which the placeholder that stands for the load does not follow.
+- Area: `helion/experimental/autodiff.py` (`helion.experimental.backward`),
+  the generation of the backward kernel from the analysed graph: inputs
+  of the rank of the backward's iteration, and a forward reduction over a
+  value that a `None` of a load gave more dims than its tensor. Triton
+  backend.
+- What is wrong: the generation pairs dims of its inputs with dims of the
+  iteration by position where the analysis has the pairing.
 
-  Measured on upstream main at a2f18c2d0, on CPU tensors: the generated
-  backward kernels ran through Triton's CPU interpreter
-  (`TRITON_INTERPRET=1`) and were compared with `torch.autograd`. No GPU
-  was used.
+  1. `_match_dims` pairs an input whose rank is the iteration's with it
+     dim by dim, without reading which forward subscript made a dim:
 
-  1. Wrong gradients without an error.
-     `GraphAnalyzer.extract_computation_graph` turns a load into a
-     placeholder that has the host tensor's dims:
+     ```python
+     for tile_m in hl.tile(m):
+         out[tile_m] = (x[tile_m, :] * t[:, 0]).sum(-1)
+     ```
+
+     With `x` of 8 x 8 and `t` of 8 x 1 the backward loads
+     `t[tile_0, :]`, the column factors by the tile of the rows, and the
+     gradient of `x` is wrong by 11.5 on upstream main at 4b62566c7 and
+     with the subscript model of `GraphAnalyzer._as_loaded` alike (the
+     gradient of `t`, wrong by 9.03 on main, is right with it). With `x`
+     of 8 x 12 and `t` of 12 x 1 the backward is refused.
+  2. `_extract_forward_reduce_dims` takes a reduction's `dim` for a dim
+     of the iteration, "with at most a sign flip" (its docstring: the
+     load has the iteration's rank), and `grad_out` is placed on the
+     iteration's dims that are left (`_map_param_to_iter_dims`,
+     `non_reduced_dims`). A `None` of a load gives the value a dim more:
 
      ```python
      for tile_m in hl.tile(m):
          out[tile_m, None] = x[tile_m, :, None].sum(-2)
      ```
 
-     With `x` of 8 x 12 the generated backward loads
-     `grad_out[None, tile_1]`, the rows' gradient by the tile of the
-     columns, where the twin `out[tile_m] = x[tile_m, :].sum(-1)` loads
-     `grad_out[tile_0, None]`. `grad_out` has 8 elements and the
-     columns' tile 12 lanes, so the load reads 4 lanes of memory behind
-     `grad_out`. The gradient of `x` is wrong in every run, by an amount
-     that differs from run to run of one generated backward: 3.69 where
-     the 4 lanes hold small numbers (the error of the 8 columns read
-     inside `grad_out`), and 1.5e+03, 1.22e+08, 2.14e+17 and 8.69e+19
-     in four of eight runs (upstream main at 9f249f95a among them).
-     With `x` of 8 x 8 no lane lies behind `grad_out`, and the gradient
-     is wrong by 2.76 in every run. Two more: `out[tile_m, tile_n] = x[tile_m,
-     tile_n] * t[3, None, tile_n]` with `x` and `t` of 4 x 12 takes
-     `t[3]` for every row of `t`, and both gradients are wrong (by up to
-     4.57 and 4.8); `acc = acc + (x[tile_k, tile_m] * c[tile_k,
-     None]).sum(0)` in a nested tile loop, with `x` of 64 x 32 and `c` of
-     64, gives a wrong gradient of `c` (by up to 21.6). With `x` of
-     8 x 12 and `t` of 4 x 12, or `x` of 64 x 16, the last two are
-     refused (`AutodiffNotSupported: ... scan-based autodiff failed
-     during AOT differentiation: Attempting to broadcast a dimension
-     ...`).
-  2. `IndexError: tuple index out of range` out of `backward()`.
-     `GraphAnalyzer._subscript_tile_dim` returns the position of the
-     scanned tile, and `_emit_scan_form_reshape` reads the host's shape
-     there: in the loop
+     `sum(-2)` reduces dim 1 of a value of three dims, the columns, and is
+     read as dim 0 of the iteration over the two dims of `x` (`-2 % 2`):
+     the backward loads `grad_out[None, tile_1]`, the rows' gradient by
+     the tile of the columns. On upstream main at 4b62566c7 the gradient
+     of `x` is wrong by 5.39 for `x` of 8 x 12 and by 2.63 for 8 x 8;
+     with `GraphAnalyzer._as_loaded` the generated backward does not
+     compile (`RankMismatch`, a value of three dims stored to `grad_x`).
+     A leading `None` before a positive dim,
+     `out[tile_m] = x[None, tile_m, :].sum(2).squeeze(0)`, fails as well
+     and gives no wrong gradient: on main the analysis raises an
+     `IndexError` (`sum(2)` of the placeholder of two dims), and with
+     `_as_loaded` the generated backward does not compile (`ShapeMismatch`
+     for `x` of 8 x 12, a Triton interpreter error for 8 x 8).
 
-     ```python
-     for tile_m in hl.tile(m):
-         acc = hl.zeros([tile_m], dtype=torch.float32)
-         for tile_k in hl.tile(k):
-             acc = acc + (x[tile_m, tile_k] * w[tile_k]).sum(-1)
-         out[tile_m] = acc
-     ```
-
-     (`x` of 8 x 64, `w` of 64, gradients right) with `w[None, tile_k]`
-     for `w[tile_k]`, or with `x[tile_m, None, tile_k]` and an `acc` of
-     `[tile_m, 1]`.
-  3. The same error from `GraphAnalyzer._resolve_block_size_to_input_dim`:
-     the loop of form 2 with `out[None, tile_m] = acc[None, :]` for its
-     store.
-  4. `_validate_no_subscript_permutation` compares the positions of the
-     tiles between accesses: `out[tile_m, tile_n] = x[None, tile_m,
-     tile_n].squeeze(0) * y[tile_m, tile_n]` is refused as a "load/store
-     subscript permutation ... the same tile dims ['block_size_0',
-     'block_size_1'] are indexed in different orders". With the check
-     replaced by a no-op both gradients equal autograd's. The refusal is
-     the module's own error, for a permutation the kernel does not have.
+  Measured on CPU tensors under Triton's CPU interpreter, against
+  `torch.autograd`.
 - Since: on `main` when this entry was added.
-- Why deferred: the backward generator models a load as its whole host
-  tensor and reads subscript positions as host dims at four places. New
-  axes and integer subscripts need a model of the subscript in that
-  analysis (which dim of the value each entry makes), with the gradient
-  checks of the experimental autodiff over its forms: a rework of the
-  analysis, not a local correction.
+- Why deferred: the generation keeps no record of which dim of the
+  analysis a dim of its inputs and of the forward's reductions is; both
+  corrections need that record from the analysis into the generation, a
+  rework of the generation's model of its inputs.
+- Pinned by: none.
+
+## autodiff-carry-of-a-single-step-scan-read-on-the-host
+
+- Area: `helion/experimental/autodiff.py` (`helion.experimental.backward`),
+  the generation of the backward kernel for a nested tile loop whose
+  inner loop runs in one block (`scan_n_blocks == 1`, the inlined scan),
+  when the gradient of a carry flows on into host code after the scan.
+  Triton backend.
+- What is wrong: the inlined scan names its final carry by the device
+  value that computes it (`node_to_var[gi] = nv`), and host code after
+  the device loop reads that name (`loaded_26 = add_22[:]`); compiling
+  the backward raises `CannotReadDeviceVariableOnHost`:
+
+  ```python
+  for tile_m in hl.tile(m):
+      factor = x[tile_m, :].sum(-1)
+      acc = hl.zeros([tile_m], dtype=torch.float32)
+      for tile_k in hl.tile(k):
+          acc = acc + factor * w[tile_k].sum()
+      out[tile_m] = acc
+  ```
+
+  With `x` of 8 x 12 and `w` of 32 (one block of 32); with `w` of 64 or
+  256, two or more blocks, both gradients equal autograd's. On upstream
+  main at 4b62566c7, on CPU tensors under Triton's CPU interpreter.
+- Since: on `main` when this entry was added.
+- Why deferred: the generation keeps one name per node. A buffer for the
+  final carry, as the multi-step scan has, is the name host code needs,
+  and the device code of a later inlined scan reads the same carry as its
+  init by that name: with the buffer, `test_softmax_two_pass_multi_tile_loops`
+  fails to compile (`NameError` for the buffer's unloaded host tensor in
+  device code; tried). A fix names a carry per scope, device or host, in
+  the generation's renderer.
 - Pinned by: none.
 
 ## cute-free-range-matched-to-a-tile-by-size

@@ -34,6 +34,7 @@ from .._compiler.fx_side_effects import is_impure_node
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .._compiler.device_ir import GraphInfo
     from .._compiler.host_function import HostFunction
@@ -48,6 +49,32 @@ if TYPE_CHECKING:
 # AOT-autograd compilation, which has internal mutable state that is not
 # thread-safe.
 _backward_cache_lock: threading.Lock = threading.Lock()
+
+
+def _tensor_dim_entries(subscript: Sequence[object]) -> list[tuple[int, object]]:
+    """The entries of a load's or store's ``subscript`` that index a dim of
+    its tensor, each with that dim."""
+    return list(enumerate(idx for idx in subscript if idx is not None))
+
+
+def _rank(node: Node) -> int:
+    """The rank of the value of the forward graph's ``node``: 0 for a scalar."""
+    value = node.meta["val"]
+    return value.dim() if isinstance(value, torch.Tensor) else 0
+
+
+def _integer_index(idx: object, scalar_values: dict[str, object]) -> int | None:
+    """The integer that the subscript entry ``idx`` is: a literal, or a
+    scalar argument of the kernel."""
+    if isinstance(idx, int):
+        return idx
+    if isinstance(idx, Node) and getattr(idx.target, "__name__", "") == "_get_symnode":
+        sym_name = idx.args[0]
+        assert isinstance(sym_name, str)
+        value = _resolve_symnode_expr(sym_name, scalar_values)
+        if isinstance(value, int):
+            return value
+    return None
 
 
 def _validate_required_tensor_arguments(
@@ -222,21 +249,26 @@ class GraphAnalyzer:
 
                 if tensor_name in tensor_current_value:
                     stored_value_node = tensor_current_value[tensor_name]
-                    node_map[node] = node_map[stored_value_node]
-                elif tensor_name in tensor_to_placeholder:
-                    node_map[node] = tensor_to_placeholder[tensor_name]
-                else:
-                    ph_name = f"tile_{tensor_name}"
-                    ph = compute_graph.placeholder(ph_name)
-                    tensor_to_placeholder[tensor_name] = ph
-                    node_map[node] = ph
-
-                    input_mappings.append(
-                        InputMapping(
-                            placeholder_name=ph.name,
-                            tensor_name=tensor_name,
-                            fake_tensor=fake_tensor,
+                    node_map[node] = (
+                        self._as_loaded(
+                            compute_graph, node_map[stored_value_node], node
                         )
+                        if _rank(stored_value_node) > 0
+                        else node_map[stored_value_node]
+                    )
+                else:
+                    if tensor_name not in tensor_to_placeholder:
+                        ph = compute_graph.placeholder(f"tile_{tensor_name}")
+                        tensor_to_placeholder[tensor_name] = ph
+                        input_mappings.append(
+                            InputMapping(
+                                placeholder_name=ph.name,
+                                tensor_name=tensor_name,
+                                fake_tensor=fake_tensor,
+                            )
+                        )
+                    node_map[node] = self._as_loaded(
+                        compute_graph, tensor_to_placeholder[tensor_name], node
                     )
 
             elif target_name == "store":
@@ -245,6 +277,11 @@ class GraphAnalyzer:
                 tensor_name = self._get_tensor_name(host_tensor_node)
                 value_node = node.args[2]
                 if isinstance(value_node, Node):
+                    stored = self._as_stored(compute_graph, node_map[value_node], node)
+                    if stored is not node_map[value_node]:
+                        stored.meta["val"] = host_tensor_node.meta["val"]
+                        node_map[stored] = stored
+                        value_node = stored
                     tensor_current_value[tensor_name] = value_node
                 # Track host tensor shape for output reshape canonicalization.
                 host_fake = host_tensor_node.meta.get("val")
@@ -612,7 +649,7 @@ class GraphAnalyzer:
                     continue
                 tname = host.args[0]
                 assert isinstance(tname, str)
-                for d, idx in enumerate(sub):
+                for d, idx in _tensor_dim_entries(sub):
                     if (
                         isinstance(idx, Node)
                         and getattr(idx.target, "__name__", "") == "_get_symnode"
@@ -684,7 +721,7 @@ class GraphAnalyzer:
                             sub_use = use.args[1]
                             if not isinstance(sub_use, (list, tuple)):
                                 continue
-                            for use_d, idx in enumerate(sub_use):
+                            for use_d, idx in _tensor_dim_entries(sub_use):
                                 if idx is sub_n:
                                     host = use.args[0]
                                     assert isinstance(host, Node)
@@ -1155,19 +1192,68 @@ class GraphAnalyzer:
         bs_name: str,
         bs_equiv_nodes: set[Node] | None = None,
     ) -> int | None:
+        """The tensor dim that ``subscript`` indexes with the scanned tile."""
         if not isinstance(subscript, (list, tuple)):
             return None
-        for d, idx in enumerate(subscript):
+        for dim, idx in _tensor_dim_entries(subscript):
             if not isinstance(idx, Node):
                 continue
             if (
                 getattr(idx.target, "__name__", "") == "_get_symnode"
                 and idx.args[0] == bs_name
             ):
-                return d
+                return dim
             if bs_equiv_nodes is not None and idx in bs_equiv_nodes:
-                return d
+                return dim
         return None
+
+    def _as_loaded(self, graph: torch.fx.Graph, tensor: Node, load: Node) -> Node:
+        """``tensor``, which stands for the tensor of ``load``, with the dims
+        its subscript takes away and adds: an integer index drops its dim of
+        size 1, a ``None`` adds one."""
+        host, subscript = load.args[0], load.args[1]
+        assert isinstance(host, Node)
+        assert isinstance(subscript, (list, tuple))
+        shape = host.meta["val"].shape
+        for dim, idx in _tensor_dim_entries(subscript):
+            integer = _integer_index(idx, self.scalar_values)
+            if integer is not None and shape[dim] != 1:
+                raise exc.AutodiffNotSupported(
+                    f"load of {host.args[0]!r} with the integer index {integer} "
+                    f"into dim {dim} of {shape[dim]} elements"
+                )
+        value, position = tensor, 0
+        for idx in subscript:
+            if _integer_index(idx, self.scalar_values) is not None:
+                value = graph.call_function(
+                    torch.ops.aten.squeeze.dim, (value, position)
+                )
+                continue
+            if idx is None:
+                value = graph.call_function(
+                    torch.ops.aten.unsqueeze.default, (value, position)
+                )
+            position += 1
+        return value
+
+    @staticmethod
+    def _as_stored(graph: torch.fx.Graph, value: Node, store: Node) -> Node:
+        """``value``, which stands for the value of ``store``, with the dims of
+        its tensor. The value broadcasts to its region, so its dims meet the
+        subscript's last ones: it takes a dim of one for each entry before
+        them, and loses the dim each ``None`` of the subscript adds. A scalar
+        stays one, as it broadcasts to any region."""
+        subscript, stored = store.args[1], store.args[2]
+        assert isinstance(subscript, (list, tuple)) and isinstance(stored, Node)
+        rank = _rank(stored)
+        if rank == 0:
+            return value
+        for _ in range(len(subscript) - rank):
+            value = graph.call_function(torch.ops.aten.unsqueeze.default, (value, 0))
+        new_axes = [position for position, idx in enumerate(subscript) if idx is None]
+        if not new_axes:
+            return value
+        return graph.call_function(torch.ops.aten.squeeze.dims, (value, new_axes))
 
     @staticmethod
     def _subscript_has_tile_id(subscript: object) -> bool:
@@ -1655,7 +1741,11 @@ class GraphAnalyzer:
             mask_ph = cg.placeholder("scan_mask")
             # The first tiled load's index on the scanned block holds its size.
             load, _, tile_dim = tiled_loads[0]
-            scan_block = load.args[1][tile_dim].meta.get("val")
+            subscript = load.args[1]
+            assert isinstance(subscript, (list, tuple))
+            scan_index = dict(_tensor_dim_entries(subscript))[tile_dim]
+            assert isinstance(scan_index, Node)
+            scan_block = scan_index.meta.get("val")
         for i, ai in enumerate(additional_indices):
             add_ph = cg.placeholder(f"add_outer_{i}")
             sub_node_map[sub_phs[ai]] = add_ph
@@ -1667,16 +1757,18 @@ class GraphAnalyzer:
             bcast_placeholders.append(cg.placeholder(f"add_load_{i}"))
 
         for i, (ln, _, _) in enumerate(tiled_loads):
-            sub_node_map[ln] = xs_placeholders[i]
+            sub_node_map[ln] = self._as_loaded(cg, xs_placeholders[i], ln)
             # xs dtype from the load node's fake tensor.
             load_fake = ln.meta.get("val") if ln.meta else None
             if isinstance(load_fake, torch.Tensor):
                 node_dtype_map[xs_placeholders[i]] = load_fake.dtype
+                node_dtype_map[sub_node_map[ln]] = load_fake.dtype
         for i, (ln, _) in enumerate(bcast_loads):
-            sub_node_map[ln] = bcast_placeholders[i]
+            sub_node_map[ln] = self._as_loaded(cg, bcast_placeholders[i], ln)
             load_fake = ln.meta.get("val") if ln.meta else None
             if isinstance(load_fake, torch.Tensor):
                 node_dtype_map[bcast_placeholders[i]] = load_fake.dtype
+                node_dtype_map[sub_node_map[ln]] = load_fake.dtype
 
         # Matmul-family ops that require all tensor operands to share a dtype
         # in standard PyTorch (unlike Triton which allows mixed precision).
@@ -1757,7 +1849,7 @@ class GraphAnalyzer:
             if v is carry_phs_in_cg[i]:
                 v = cg.call_function(torch.ops.aten.clone.default, (v,))
             new_carry.append(v)
-        ys = [sub_node_map[s[3]] for s in stores]
+        ys = [self._as_stored(cg, sub_node_map[s[3]], s[0]) for s in stores]
         # Add a dummy scalar ys (index n_carry + 0) so the backward scan always
         # has at least one grad_ys element.  scan_op backward builds
         # bw_xs = [grad_ys, saved_fw_xs, saved_intermediates]; if grad_ys is
@@ -5168,12 +5260,32 @@ def _extract_forward_reduce_dims(forward_graph: torch.fx.Graph) -> tuple[int, ..
     return tuple(sorted(common_dims))
 
 
+def _validate_no_store_integer_index(
+    graphs: list, scalar_values: dict[str, object]
+) -> None:
+    """Reject a store with an integer index in its subscript: the analysis
+    takes the value a store writes for its tensor, and the dim an integer
+    index takes away is not in that value."""
+    for gi in graphs:
+        for n in gi.graph.nodes:
+            if n.op != "call_function" or getattr(n.target, "__name__", "") != "store":
+                continue
+            host, sub = n.args[0], n.args[1]
+            assert isinstance(host, Node)
+            if isinstance(sub, (list, tuple)) and any(
+                _integer_index(idx, scalar_values) is not None for idx in sub
+            ):
+                raise exc.AutodiffNotSupported(
+                    f"store to {host.args[0]!r} with an integer index in its subscript"
+                )
+
+
 def _validate_no_subscript_permutation(graphs: list) -> None:
     """Reject kernels whose load/store subscripts index the *same set* of tile
     dimensions in *different* orders (e.g. a transposed load ``y[tn, tm]``).
 
-    ``extract_computation_graph`` maps each load to a bare placeholder and
-    discards the subscript order, so a permuted (transposed) load would
+    ``extract_computation_graph`` maps each load to its placeholder in the
+    tensor's dim order, so a permuted (transposed) load would
     silently differentiate the un-permuted expression and return a WRONG
     gradient. Detect the permutation up-front and raise rather than return a
     wrong answer. Matmul-style loads whose operands use *different* tile-dim
@@ -5194,7 +5306,7 @@ def _validate_no_subscript_permutation(graphs: list) -> None:
             if not isinstance(sub, (list, tuple)):
                 continue
             pos_to_name: dict[int, str] = {}
-            for d, idx in enumerate(sub):
+            for d, idx in _tensor_dim_entries(sub):
                 if (
                     isinstance(idx, Node)
                     and getattr(idx.target, "__name__", "") == "_get_symnode"
@@ -6314,6 +6426,7 @@ def backward(
         _validate_no_subscript_permutation(list(graphs))
 
         scalar_values = _resolve_scalar_values(kernel, inputs, host_function)
+        _validate_no_store_integer_index(list(graphs), scalar_values)
         return_order = _extract_return_order(host_function)
         if return_order is None and len(grad_outs) > 1:
             # Without return-order info we can't pair multi-output grads
