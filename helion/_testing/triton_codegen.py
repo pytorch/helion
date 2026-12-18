@@ -131,6 +131,60 @@ SM100_DEVICE_PROPERTIES: Mapping[str, int] = MappingProxyType(
 
 
 @contextmanager
+def forbid_fake_cuda_indexing_in_codegen() -> Generator[None, None, None]:
+    """Fail ``t[...]`` and ``t[...] = v`` on a fake CUDA tensor while
+    ``generate_ast`` runs.
+
+    torch's subscript makes the tensor's device the current one before it
+    looks at the tensor (the device guard of ``THPVariable_getitem`` and
+    ``_setitem``), for a fake tensor too: a call into the CUDA runtime that a
+    process with CUDA does not notice and that fails a forked render worker
+    ("CUDA error: initialization error"), which cannot use CUDA. A method
+    (``select``, ``reshape``, ``squeeze``) makes no such call. Tracing
+    subscripts fake tensors as the kernel's source does, in the searching
+    process; code generation is what a worker runs."""
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    from .._compiler import generate_ast as generate_ast_module
+
+    generating = 0
+    generate = generate_ast_module.generate_ast
+
+    def counted(*args: object, **kwargs: object) -> object:
+        nonlocal generating
+        generating += 1
+        try:
+            return generate(*args, **kwargs)  # pyrefly: ignore[bad-argument-type]
+        finally:
+            generating -= 1
+
+    def checked(name: str) -> Callable[..., object]:
+        subscript = getattr(torch.Tensor, name)
+
+        def check(self: torch.Tensor, *args: object) -> object:
+            if generating and isinstance(self, FakeTensor) and self.is_cuda:
+                raise AssertionError(
+                    f"code generation subscripts a fake CUDA tensor ({name}), "
+                    "which reaches CUDA and fails a forked render worker: use "
+                    "a method (select, reshape, squeeze)"
+                )
+            return subscript(self, *args)
+
+        return check
+
+    with ExitStack() as stack:
+        for target in (
+            "helion._compiler.generate_ast.generate_ast",
+            "helion.runtime.kernel.generate_ast",
+        ):
+            stack.enter_context(patch(target, counted))
+        for name in ("__getitem__", "__setitem__"):
+            stack.enter_context(patch.object(torch.Tensor, name, checked(name)))
+        yield
+
+
+@contextmanager
 def gluon_cpu_codegen() -> Generator[None, None, None]:
     """Generate Gluon (``backend="gluon"``) source in a CPU-only process for a
     148-SM sm100 target: kernels trace on ``cuda:0`` as on the GPU
@@ -140,10 +194,12 @@ def gluon_cpu_codegen() -> Generator[None, None, None]:
     ``SM100_DEVICE_PROPERTIES``, the driver's cluster occupancy query sees
     every SM in clusters of any size (``_cluster_capacity``; the launcher's
     ``get_cluster_capacity`` applies its rule on top), and initializing CUDA
-    fails the test."""
+    fails the test, as does a subscript of a fake CUDA tensor in code
+    generation (``forbid_fake_cuda_indexing_in_codegen``)."""
     device = SimpleNamespace(**SM100_DEVICE_PROPERTIES)
     with ExitStack() as stack:
         stack.enter_context(cuda_metadata_trace())
+        stack.enter_context(forbid_fake_cuda_indexing_in_codegen())
         for name, value in (
             ("torch.cuda.get_device_properties", device),
             ("helion._compat.supports_gluon", True),
