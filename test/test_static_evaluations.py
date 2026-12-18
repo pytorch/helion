@@ -149,3 +149,58 @@ def test_a_slice_operand_broadcasts_by_the_guards_of_the_bind() -> None:
             **(bound.config_spec.default_config().config | {"block_sizes": [8, 16]})
         )
         assert "out2" in bound.to_code(config)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("The reduction schedule is selected during binding")
+@pytest.mark.parametrize("computed", [False, True])
+def test_a_reshape_cancels_both_tile_factors(computed: bool) -> None:
+    @helion.kernel(static_shapes=True)
+    def row_sum(x: torch.Tensor, use_block: hl.constexpr) -> torch.Tensor:
+        out = torch.empty([x.size(0), x.size(1), 1], device=x.device, dtype=x.dtype)
+        width = 2 * hl.register_block_size(1, 16) if use_block else None
+        for batch, row in hl.tile(x.shape[:2], block_size=[1, width]):
+            out[batch, row, :] = x[batch, row, :].reshape(batch, row, 1, 64).sum(-1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(row_sum, (torch.empty(3, 37, 64), computed))
+        # The literal 64 fixes the whole reduction. Splitting it into
+        # smaller blocks would change the number of elements in the view.
+        assert not bound.config_spec.reduction_loops.valid_block_ids()
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("The reduction schedule is selected during binding")
+def test_a_reshape_cancels_a_host_block_width() -> None:
+    @helion.kernel(static_shapes=False)
+    def row_sum(x: torch.Tensor, width: int) -> torch.Tensor:
+        hl.specialize(x.size(2))
+        out = torch.empty([x.size(0), x.size(1), 1], device=x.device, dtype=x.dtype)
+        # A second literal block can make ShapeEnv resolve the first block
+        # to the host argument. Both symbols must have a positive range.
+        for batch, row in hl.tile(x.shape[:2], block_size=[width, 2]):
+            out[batch, row, :] = x[batch, row, :].reshape(batch, row, 1, 64).sum(-1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(row_sum, (torch.empty(8, 6, 64), 4))
+        assert not bound.config_spec.reduction_loops.valid_block_ids()
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("Shape assertions are applied during binding")
+def test_equal_filtered_lists_do_not_unify_input_sizes() -> None:
+    @helion.kernel(static_shapes=False)
+    def add_difference(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        assert [n for n in (a.size(0),) if n > 8] == [n for n in (b.size(0),) if n > 8]
+        out = torch.empty_like(a)
+        for tile in hl.tile(a.size(0)):
+            out[tile] = a[tile] + (b.size(0) - a.size(0))
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(add_difference, (torch.zeros(3), torch.zeros(5)))
+        a, b = bound.fake_args
+        assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)
+        assert not bound.env.known_equal(a.size(0), b.size(0))

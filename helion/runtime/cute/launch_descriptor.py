@@ -286,7 +286,13 @@ STAGED_OPERAND_ALIGNMENT = 16
 # pointers, so patching only the ordinary tensor-pointer slots would leave a
 # fast relaunch aimed at the first invocation's buffers; they stay on the
 # pointer-keyed launch cache until the fastpath can also rebuild or patch raw
-# TensorMap descriptors.
+# TensorMap descriptors.  The SM100 block-scaled entry (``block_scaled_mma``)
+# is not one of them, and its launch holds no state of one call that the
+# relaunch's guards do not see: it takes its tensors as tensors (the
+# workspace among them) and encodes their TensorMaps in the compiled host
+# function, at every launch, and an operand below its alignment misses the
+# relaunch's guard, so the marshalled path stages it as before.  The SM120
+# entry stays listed until a relaunch of it has been run on that hardware.
 FASTPATH_EXCLUDED_KINDS = frozenset(
     {
         "chunk_prepare_tma",
@@ -294,7 +300,6 @@ FASTPATH_EXCLUDED_KINDS = frozenset(
         "chunk_recurrence_warp_dv4",
         "gdn_recurrence_sm100",
         "gathered_mma_tma",
-        "block_scaled_mma",
         "block_scaled_warp_mma_sm120",
     }
 )
