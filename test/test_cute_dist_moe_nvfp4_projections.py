@@ -84,6 +84,7 @@ def test_w13_is_a_gated_two_accumulator_batched_contraction(clamped: bool) -> No
     }
     assert {key: plan.get(key) for key in expected} == expected
     assert plan.get("gated_clamp") == ((1.702, 7.0) if clamped else None)
+    assert plan.get("gated_clamp_propagates_nan", False) is clamped
     assert "row_placement_slots" not in plan
     assert "(196608,)" in source and "block=(192, 1, 1)" in source
     # The gate divides: the launch asks for IEEE division.

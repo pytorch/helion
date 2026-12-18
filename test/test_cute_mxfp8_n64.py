@@ -10,7 +10,6 @@ import sys
 import pytest
 import torch
 
-from test.test_cute_mxfp8_mma import _config
 from test.test_cute_mxfp8_mma import _cpu_inputs
 from test.test_cute_mxfp8_mma import _mxfp8
 from test.test_cute_mxfp8_mma import _wrapper_plan
@@ -21,6 +20,7 @@ from helion._compiler.cute.block_scaled_config import normalize_block_scaled_con
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_mxfp8 import native_config as _config
 from helion.runtime import cute_cuda_graph
 
 pytestmark = skipUnlessBackends(["cute"])
