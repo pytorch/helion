@@ -7436,6 +7436,41 @@ def _index_entries(
     return [entry for entry, _ in kept], [sizes for _, sizes in kept]
 
 
+def without_zeros(value: object) -> object:
+    """``value`` without the integer zeros added to it (``x + y * 0``, which
+    broadcasts ``x`` alone: lane for lane the same values; a zero is the
+    literal or an integer product with it): the form of a broadcast index the
+    barrier walk compares (``loop_dependency_checker._mask_comparison``)."""
+
+    def zero(term: object) -> bool:
+        if type(term) is int:
+            return term == 0
+        fake = term.meta.get("val") if isinstance(term, torch.fx.Node) else None
+        return (
+            isinstance(term, torch.fx.Node)
+            and term.target in (_ATEN.mul.Tensor, _ATEN.mul.Scalar)
+            and isinstance(fake, torch.Tensor)
+            and not fake.dtype.is_floating_point
+            and not fake.dtype.is_complex
+            and any(type(a) is int and a == 0 for a in term.args)
+        )
+
+    while (
+        isinstance(value, torch.fx.Node)
+        and value.target in (_ATEN.add.Tensor, _ATEN.add.Scalar)
+        and len(value.args) == 2
+        and value.kwargs.get("alpha", 1) == 1
+    ):
+        first, second = value.args
+        if zero(second):
+            value = first
+        elif zero(first):
+            value = second
+        else:
+            break
+    return value
+
+
 def _index_range(
     evaluator: _Evaluator,
     node: torch.fx.Node,
