@@ -290,13 +290,14 @@ def main(verbose: bool = True) -> dict:
         reference.fill(ran, SEED)
         reference.fill(baseline, SEED)
         kernel = kernel_of(binding)
-        label = f"{binding.name.removeprefix('helion_')} {binding.cell}"
+        # One step can call the same kernel with several operand layouts.
+        label = f"{binding.name.removeprefix('helion_')} {binding.cell} {binding.binding[:8]}"
         for name in reference.pointer_fields:
             label += f" {name}={ran[name].numel()}"
         return (
             lambda: kernel(*ran.values),
             [("torch_eager", reference.eager(baseline))],
-            f"{label:<112s}",
+            f"{label:<128s}",
         )
 
     return run_sweep(
@@ -304,7 +305,7 @@ def main(verbose: bool = True) -> dict:
         make_calls,
         use_cudagraph=use_cudagraph(),
         verbose=verbose,
-        shape_header=f"{'kernel and cell':<112s}",
+        shape_header=f"{'kernel and cell':<128s}",
     )
 
 

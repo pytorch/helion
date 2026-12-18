@@ -54,6 +54,109 @@ def _encode(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return payload.flatten(-2), code.to(torch.uint8)
 
 
+def _fill_factors(arguments: Arguments, seed: int, names: tuple[str, ...]) -> None:
+    gen = torch.Generator().manual_seed(seed + 1)
+    for name in names:
+        table = arguments[name]
+        values = torch.randint(-64, 65, table.shape, dtype=torch.int16, generator=gen)
+        table.copy_(values.float() * 0.125)
+
+
+def _table_product(
+    x: torch.Tensor, y: torch.Tensor, arguments: Arguments
+) -> torch.Tensor:
+    gate = arguments["gate_table"][x.view(torch.int16).int() & 65535]
+    up = arguments["up_table"][y.view(torch.int16).int() & 65535]
+    return gate * up
+
+
+@_bindings.register
+class GateQuantAtoms(_bindings.Reference):
+    """Gate canonical BF16 W13 rows and write E4M3 payloads and scale bytes."""
+
+    kernel = "helion_mxfp8_batched._gate_quant_atoms"
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        xy = arguments["xy"].view(torch.bfloat16)
+        xy.copy_(torch.randint(-8, 9, xy.shape, dtype=torch.int8, generator=gen))
+        # This gate tests pointers for nonzero and never dereferences them.
+        pointers = arguments.binding.tensors[arguments.binding.args[4]["id"]]
+        assert pointers is not None
+        if "values" not in pointers:
+            # Exercise writes and skips throughout the slab in the check.
+            arguments["ptrs"].fill_(1)
+            arguments["ptrs"][::5].zero_()
+        arguments["q"].view(torch.uint8).fill_(42)
+        arguments["sf"].fill_(165)
+
+    def timing_binding(self, binding: Binding) -> Binding | None:
+        # The gate captures the pointer layout but no pointer values. In
+        # these balanced calls the active rows per rank equal the number
+        # of W2 destination slots. The activation does not affect routing.
+        cell = binding.cell.rsplit("/", 1)[0]
+        if "/balanced/" not in cell:
+            return None
+        for peer in load(binding.module):
+            if (
+                peer.kernel == "_mxfp8_batched_peer_rows"
+                and peer.cell.rsplit("/", 1)[0] == cell
+            ):
+                owners = peer.tensors[peer.args[6]["id"]]
+                atoms = binding.tensors[binding.args[3]["id"]]
+                index = binding.args[4]["id"]
+                pointers = binding.tensors[index]
+                assert owners is not None and atoms is not None and pointers is not None
+                active = [i for i, base in enumerate(atoms["values"]) if base >= 0]
+                count, tail = divmod(owners["shape"][1], len(active))
+                assert tail == 0 and 0 < count <= 128
+                values = [0] * pointers["shape"][0]
+                for atom in active:
+                    values[atom * 128 : atom * 128 + count] = [1] * count
+                tensors = list(binding.tensors)
+                tensors[index] = {**pointers, "values": values}
+                return replace(binding, tensors=tuple(tensors))
+        return None
+
+    def _activate(
+        self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
+    ) -> torch.Tensor:
+        return _gate.forward(x.float(), y.float(), *arguments.values[5:])
+
+    def eager(self, arguments: Arguments) -> Callable[[], None]:
+        xy = arguments["xy"].view(torch.bfloat16).flatten(2)
+        q, sf = arguments["q"], arguments["sf"]
+        bases, ptrs = arguments["atom_rows"], arguments["ptrs"]
+        # Pointers are in atom order. Each nonnegative base is the physical
+        # destination of that atom's first row, possibly after a gap.
+        live = ptrs[: bases.numel() * 128].view(-1, 128) != 0
+        positions = bases[:, None] + torch.arange(128, device=bases.device)
+        rows = positions[live & (bases[:, None] >= 0)]
+        scales = _scale_indices(q.size(0), q.size(1), q.device)[rows]
+
+        def program() -> None:
+            x, y = xy[rows].unbind(1)
+            payload, codes = _encode(self._activate(x, y, arguments))
+            q[rows] = payload.view(torch.int32).view(-1, *q.shape[1:])
+            sf[scales] = codes
+
+        return program
+
+
+@_bindings.register
+class GateTableAtoms(GateQuantAtoms):
+    kernel = "helion_mxfp8_batched._gate_table_atoms"
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        super().fill(arguments, seed)
+        _fill_factors(arguments, seed, ("gate_table", "up_table"))
+
+    def _activate(
+        self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
+    ) -> torch.Tensor:
+        return _table_product(x, y, arguments)
+
+
 def _fill_operands(arguments: Arguments, seed: int) -> None:
     """Use exactly representable FP8 inputs with powers of two for the scales."""
     gen = torch.Generator().manual_seed(seed)
@@ -231,20 +334,12 @@ class BatchedTableRows(BatchedGatedRows):
 
     def fill(self, arguments: Arguments, seed: int) -> None:
         super().fill(arguments, seed)
-        gen = torch.Generator().manual_seed(seed + 1)
-        for name in self.factor_names:
-            table = arguments[name]
-            values = torch.randint(
-                -64, 65, table.shape, dtype=torch.int16, generator=gen
-            )
-            table.copy_(values.float() * 0.125)
+        _fill_factors(arguments, seed, self.factor_names)
 
     def _activate(
         self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
     ) -> torch.Tensor:
-        gate = arguments["gate_table"][x.view(torch.int16).int() & 65535]
-        up = arguments["up_table"][y.view(torch.int16).int() & 65535]
-        return gate * up
+        return _table_product(x, y, arguments)
 
 
 @_bindings.register
