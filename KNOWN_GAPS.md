@@ -3921,25 +3921,11 @@ these labelled lines.
   sizes.
 - Since: on `main` when this entry was added.
 - Why deferred: the rule stands in the five places above, which have to
-  agree, and the views, reshapes and reductions of every backend read it.
-  A correction alters results of programs that work today, in subsystems
-  that the lowering in which this entry was found does not touch. A
-  kernel is right through the first match: another pass has dropped a
-  `None` of a subscript and typed the operand without it, and the first
-  match puts the operand where the `None` had it. A Pallas kernel with
-  `pallas_pre_broadcast=True` that is right today no longer compiles
-  with the operand placed as it is typed: a `running` of [b, 2], carried
-  through an inner loop that uses `running[:, :, None]`, is added after
-  that loop to an `acc` of [b, 2, 128] as `acc[:, None, :, :] +
-  running[:, None, :, None]`, and the sum is expanded to [b, 2, 2, 128];
-  with 8 rows in one block JAX raises `ValueError` for [8, 8, 2, 128]
-  against [8, 2, 2, 128]. It is one of the
-  pre-broadcast kernels that `pallas-subscript-entries-by-position`
-  calls right today at the end of its form 16, where the pass drops both
-  `None`s of `running[:, None, :, None]`; it is not that form's own
-  kernel, which fails already. That pass has to keep the `None` it drops
-  before the placement can follow the typed operand; after that it has
-  to be judged on each backend's suite.
+  agree, and the views, reshapes and reductions of every backend read it;
+  the broadcast checks of the pointwise lowerings
+  (`inductor_lowering.py`) assume the alignment from the right instead. A
+  correction is one rule that all of them share, a redesign of how the
+  lowering places an operand rather than a local change.
 - Pinned by: `test/test_padded_range_variance.py::test_a_value_with_two_dims_of_one_size_keeps_its_padded_buffer`
   (the `ShapeMismatch` of the variance of 3 x 3).
 
@@ -4110,15 +4096,15 @@ these labelled lines.
 
 ## pallas-subscript-entries-by-position
 
-- Area: Pallas backend: two analyses of a subscript with a `None`, in
-  `helion/_compiler/pallas/` `backend.py` and `tracing_ops.py`. Forms 14
-  and 17 at the default config; form 16 needs `pallas_pre_broadcast=True`.
+- Area: Pallas backend: two walks of one analysis of a subscript with a
+  `None`, in `helion/_compiler/pallas/backend.py`. Forms 14 and 17, at the
+  default config.
 - What is wrong: these sites take the position of a subscript entry for a
   dim of the value or of the tensor. The two differ behind a `None` (a
   position and a value dim, no tensor dim) and behind a scalar index (a
   position and a tensor dim, no value dim). An audit of the backend found
-  sixteen forms; 14 and 16 below are the ones that are left, under the
-  audit's numbers. The backend answers the other fourteen. It places
+  sixteen forms; 14 below is the one that is left, under the audit's
+  numbers. The backend answers the other fifteen. It places
   what stands behind a subscript entry by the dims of the value that the
   entry makes, which corrects eight (1 to 3, 7 to 10 and 12) and, for an
   int32 table, 13; it declines 11 and, for a float table, 13 with
@@ -4129,15 +4115,16 @@ these labelled lines.
   drops its subscript's new axes from the value it writes, which
   corrects 5 and 6, and the backend declines 15, a store with a `None`
   on a row tile that the ordered carry stitches, with an error of its
-  own (`ordered_carry.emit_carry_store`): a limit as well. Form 17 is
-  from an audit of every reader of a subscript in the compiler, and is
-  form 14's analysis again. None of the three below returns a wrong
-  result: forms 14 and 17 are another block-size space, form 16 an
-  error on a valid program.
+  own (`ordered_carry.emit_carry_store`): a limit as well. The
+  pre-broadcast rewrites of `tracing_ops` drop only the trailing `None`
+  of a subscript, the one that stands for the pre-broadcast dim, which
+  corrects 16. Form 17 is from an audit of every reader of a subscript in
+  the compiler, and is form 14's analysis again. Neither of the two below
+  returns a wrong result: they are another block-size space.
 
   Measured under `pallas-interpret` (JAX's interpret mode on the CPU),
   with fp32 inputs of 128 x 128 where no shape is given; reproduced on
-  upstream main at a2f18c2d0, and the same with the other fourteen
+  upstream main at a2f18c2d0, and the same with the other fifteen
   answered as above.
   There is no TPU on the machine: nothing was compiled for one, and what
   form 14's block does there is not known.
@@ -4156,27 +4143,9 @@ these labelled lines.
   `x[tile_m, tile_n]` give [8, 128] and [32, 128]. With no subscript in
   the source, form 14's walk reads `hl.load(x, [None, tile_m, tile_n])`
   as the minimums [128, 1] and the default blocks [128, 32]. Bind only.
-
-  Form 16. `tracing_ops._annotate_pre_broadcast` and
-  `_rewrite_outer_subscripts_for_pre_broadcast` drop every `None` of a
-  subscript that ends in one. With a carried `running` of [b, 2],
-  `acc + running[:, None, :, None]` (also `[:, :, None, None]`) for an
-  `acc` of [b, 2, 2, 128] raises `ShapeMismatch: Shape mismatch between
-  [u0, 2, 2, 128] and [1, u0, 2, 128]` in the loop; the same add after
-  the loop raises `InductorLoweringError: AssertionError: expect_true
-  failed for Eq(2, u0)`. Both are right with `pallas_pre_broadcast=False`,
-  and the one after the loop also with the axes added in two steps
-  (`running[:, :, None][:, None, :, :]`). Dropping only the trailing
-  `None`, the one that stands for the pre-broadcast dim, makes the three
-  kernels right (tried). It also changes the code of kernels that are
-  right today: where the sizes tell the dims apart, a later step puts the
-  dropped axis back (`x[:, :]`, then `[:, None, :, :]`), and those
-  kernels would load `x[:, None, :]` instead.
 - Since: on `main` when this entry was added.
 - Why deferred: each of the corrections is a few lines, and each changes
-  what kernels that work today get. Form 16's changes the code of
-  kernels that are right today in the pre-broadcast path, an optimization
-  for the TPU that cannot be judged without one. Form 14's moves the
+  what kernels that work today get. Form 14's moves the
   block-size space, the minimum and the default, of every kernel whose
   helper function loads with a `None`, which is a question of what a TPU
   block may be and not of what the kernel computes. Form 17's does the
