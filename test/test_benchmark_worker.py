@@ -76,6 +76,7 @@ from helion.autotuner.benchmark_worker import _set_job_phase
 from helion.autotuner.benchmark_worker import job_phase
 from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
 from helion.autotuner.benchmarking import KernelTraceUnreadable
+from helion.autotuner.benchmarking import _allocated_bytes
 from helion.autotuner.benchmarking import _bytes_taken_from_device
 from helion.autotuner.benchmarking import _estimate_runtime_and_warmup
 from helion.autotuner.benchmarking import do_bench
@@ -2140,6 +2141,21 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         # two probes, four launches, one warm-up call and three samples
         self.assertEqual(fn.call_count, 2 + 4 + 1 + 3)
 
+    def test_timer_reads_only_aggregate_allocator_counters(self) -> None:
+        """Read current and cumulative bytes without expanding per-pool statistics."""
+        stats = {
+            "allocated_bytes": {"all": {"current": 13, "allocated": 29}},
+            "reserved_bytes": {"all": {"current": 31, "allocated": 47}},
+        }
+        with (
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="native"),
+            patch("torch.cuda.memory_stats", side_effect=AssertionError),
+            patch("torch.cuda.memory_stats_as_nested_dict", return_value=stats),
+        ):
+            self.assertEqual(_allocated_bytes(), (13, 29))
+            self.assertEqual(_bytes_taken_from_device(), 47)
+
     def test_bytes_taken_from_device_ask_the_native_allocator_only(self) -> None:
         """CUDA before it is initialized has no count, and neither has
         another allocator, which is not asked for its statistics: a
@@ -2158,7 +2174,9 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                 patch(
                     "torch.cuda.get_allocator_backend", return_value=backend
                 ) as asked,
-                patch("torch.cuda.memory_stats", side_effect=unsupported) as stats,
+                patch(
+                    "torch.cuda.memory_stats_as_nested_dict", side_effect=unsupported
+                ) as stats,
             ):
                 self.assertEqual(_bytes_taken_from_device(), 0)
                 stats.assert_not_called()
@@ -2168,8 +2186,8 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             patch("torch.cuda.is_initialized", return_value=True),
             patch("torch.cuda.get_allocator_backend", return_value="native"),
             patch(
-                "torch.cuda.memory_stats",
-                return_value={"reserved_bytes.all.allocated": 1 << 30},
+                "torch.cuda.memory_stats_as_nested_dict",
+                return_value={"reserved_bytes": {"all": {"allocated": 1 << 30}}},
             ),
         ):
             self.assertEqual(_bytes_taken_from_device(), 1 << 30)
@@ -2183,7 +2201,9 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             _scripted_event_timer(elapsed_times),
             patch("torch.cuda.is_initialized", return_value=True),
             patch("torch.cuda.get_allocator_backend", return_value="pluggable"),
-            patch("torch.cuda.memory_stats", side_effect=RuntimeError) as stats,
+            patch(
+                "torch.cuda.memory_stats_as_nested_dict", side_effect=RuntimeError
+            ) as stats,
         ):
             result = do_bench(fn, warmup=1, rep=3, return_mode="median")
 
