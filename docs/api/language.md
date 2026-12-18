@@ -31,7 +31,7 @@ The `tile()` function is the primary way to create parallel loops in Helion kern
 for tile in hl.tile(1000):
     # tile.begin, tile.end, tile.block_size are available
     # Load entire tile (not just first element)
-    data = tensor[tile]  # or hl.load(tensor, tile) for explicit loading
+    data = tensor[tile]  # or hl.load(tensor, [tile]) for explicit loading
 ```
 
 ```python
@@ -47,11 +47,13 @@ for tile in hl.tile(0, 1000, block_size=64):
     pass
 ```
 
-When a tile indexes a dimension known to have size one, Triton and CuTe
-broadcast the input value across the live lanes. An explicit lane mask still
-applies to each lane: with four live lanes, an all-true mask and input
-`torch.ones(1)`, the sum is four. Eager reference mode slices the input and can
-instead produce one. This rule describes loads.
+When a tile directly indexes an input dimension of size one, eager
+reference mode broadcasts the value across the live lanes, as Triton
+and CuTe do for a known singleton. An explicit mask still applies to
+each lane. With four live lanes, an all-true mask and input
+`torch.ones(1)`, the sum is four. This rule covers loads through a bare
+tile such as `x[tile]` or `hl.load(x, [tile])`. Explicit coordinates
+such as `tile.index` and stores have separate bounds rules.
 
 A shifted or strided root grid counts the coordinates reachable on each axis.
 A literal zero stride raises `helion.exc.InvalidAPIUsage` when the kernel is

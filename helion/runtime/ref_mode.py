@@ -97,7 +97,8 @@ def device_load(value: torch.Tensor) -> torch.Tensor:
     so a store into it can be refused, as compiled code refuses a store into
     a device tensor.
     """
-    if not value._is_view():
+    # Inference tensors do not track views, even for a zero-stride expand.
+    if not value._is_view() and not value.is_inference():
         return value
     copy = value.clone()
     setattr(copy, _DEVICE_LOAD_ATTR, True)
@@ -470,6 +471,40 @@ def entry_dims(tensor: torch.Tensor, indices: list[Any]) -> list[int | None]:
             spread.append(idx)
     dims = indexed_dims(tensor.ndim, spread)
     return [dims[position] for position in first]
+
+
+def broadcast_singleton_tile_load(
+    tensor: torch.Tensor, indices: list[Any]
+) -> tuple[torch.Tensor, list[Any]]:
+    """Expand a singleton input axis to the live lanes of its bare tile.
+
+    Keep a tile as a tile so the other index tensors still follow their
+    own broadcast rules. Rebase just this read to zero, even when a
+    later tile starts past the source or the final tile is short.
+    """
+    from ..language.ref_tile import RefTile
+
+    if not any(isinstance(idx, RefTile) for idx in indices):
+        return tensor, indices
+    shape = list(tensor.shape)
+    rebased = indices
+    for position, dim in enumerate(entry_dims(tensor, indices)):
+        tile = indices[position]
+        if (
+            isinstance(tile, RefTile)
+            and dim is not None
+            and 0 <= dim < len(shape)
+            and shape[dim] == 1
+        ):
+            length = tile._slice.stop - tile._slice.start
+            shape[dim] = length
+            if tile._slice.start != 0:
+                if rebased is indices:
+                    rebased = list(indices)
+                rebased[position] = RefTile(0, length, tile._block_size, 0, length)
+    if shape != list(tensor.shape):
+        tensor = tensor.expand(shape)
+    return tensor, rebased
 
 
 def _zero_dim_index(idx: object) -> bool:
@@ -1242,6 +1277,7 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
         if in_device_code:
             refuse_none_between_index_tensors(tensor, index_list)
             refuse_index_tensor_past_last_dim(tensor, index_list)
+            tensor, index_list = broadcast_singleton_tile_load(tensor, index_list)
             index_list = enclosed_slice_indices(tensor, index_list)
         indices_list = cartesian_indices(index_list)
         refuse_bool_before_index_tensors(tensor, indices_list)
