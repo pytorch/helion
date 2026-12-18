@@ -1,6 +1,16 @@
 from __future__ import annotations
 
+import importlib
+from typing import TYPE_CHECKING
+
 from .autodiff import backward as backward
+
+if TYPE_CHECKING:
+    from .artifact import ArtifactCase as ArtifactCase
+    from .artifact import export_artifact as export_artifact
+    from .artifact import load_artifact as load_artifact
+
+_ARTIFACT_EXPORTS = {"ArtifactCase", "export_artifact", "load_artifact"}
 
 # ``aot_kernel`` and friends moved out of ``helion.experimental`` into
 # ``helion.autotuner`` (the decorator is also exposed as ``helion.aot_kernel``).
@@ -29,10 +39,11 @@ def _warn_aot_moved(stacklevel: int = 2) -> None:
 
 
 def __getattr__(name: str) -> object:
+    if name in _ARTIFACT_EXPORTS:
+        # Artifact support depends on the compiler; let Helion initialize first.
+        return getattr(importlib.import_module(".artifact", __name__), name)
     if name in _DEPRECATED_AOT:
         _warn_aot_moved()
-        import importlib
-
         _aot_mod = importlib.import_module("helion.autotuner.aot_kernel")
         return getattr(_aot_mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

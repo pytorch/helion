@@ -886,6 +886,7 @@ class Sm100BlockScaledGemm:
         epilogue_n: int = 64,
         gated_columns: int = 0,
         gated_clamp: tuple[float, float] | None = None,
+        gated_clamp_propagates_nan: bool = False,
         row_prefix_indices: tuple[int, int | None] | None = None,
         block_scaled_batch_size: int | None = None,
         row_prefix_comparison_int32: bool = False,
@@ -1071,6 +1072,7 @@ class Sm100BlockScaledGemm:
         )
         self.gated_columns = gated_columns
         self.gated_clamp = gated_clamp
+        self.gated_clamp_propagates_nan = gated_clamp_propagates_nan
         # A gate quantized again in windows (``block_scaled_window_program``):
         # the lane that owns a row of an epilogue chunk holds a whole window
         # of gated values, half the chunk's columns, and stores its bytes and
@@ -1094,7 +1096,7 @@ class Sm100BlockScaledGemm:
         # ``cute_scaled_reuse_row_scale='tile'``: the lane that owns a row
         # loads what the tile's chunks share before the accumulator arrives.
         assert type(row_scale_per_tile) is bool and (
-            not row_scale_per_tile or reuse_row_scale
+            not row_scale_per_tile or reuse_row_scale or warp_route
         )
         self.row_scale_per_tile = row_scale_per_tile
         # A lane that owns a row of an epilogue chunk (32 or 64 columns)
@@ -2474,9 +2476,11 @@ class Sm100BlockScaledGemm:
             if cutlass.const_expr(self.gated_clamp is not None):
                 assert self.gated_clamp is not None
                 _, limit = self.gated_clamp
-                y = cute.arch.fmax(y, cutlass.Float32(-limit), nan=False)
+                y = cute.arch.fmax(
+                    y, cutlass.Float32(-limit), nan=self.gated_clamp_propagates_nan
+                )
                 y = cute.arch.fmin(
-                    y, cutlass.Float32(limit), nan=False
+                    y, cutlass.Float32(limit), nan=self.gated_clamp_propagates_nan
                 ) + cutlass.Float32(1.0)
             return factor * y
         x = cutlass.Float32(raw)
@@ -2486,10 +2490,11 @@ class Sm100BlockScaledGemm:
             alpha, limit = self.gated_clamp
             hi = cutlass.Float32(limit)
             lo = cutlass.Float32(-limit)
-            # The matched ordered where selects the numeric limit for NaN.
-            x = cute.arch.fmin(x, hi, nan=False)
-            y = cute.arch.fmax(y, lo, nan=False)
-            y = cute.arch.fmin(y, hi, nan=False) + cutlass.Float32(1.0)
+            x = cute.arch.fmin(x, hi, nan=self.gated_clamp_propagates_nan)
+            y = cute.arch.fmax(y, lo, nan=self.gated_clamp_propagates_nan)
+            y = cute.arch.fmin(
+                y, hi, nan=self.gated_clamp_propagates_nan
+            ) + cutlass.Float32(1.0)
             arg = cutlass.Float32(alpha) * x
         sig = cutlass.Float32(1.0) / (cute.math.exp(-arg) + cutlass.Float32(1.0))
         return (x * sig) * y
@@ -3125,12 +3130,19 @@ class Sm100BlockScaledGemm:
             defer_sync=True,
         )
         pipeline.pipeline_init_arrive(cluster_shape_mn=cluster, is_relaxed=True)
+        # Every warp but the producer (warp 5) meets on the allocation: the
+        # producer needs no tensor memory, and its first loads are the
+        # longest wait of a tile whose operands L2 does not hold.
         allocator = utils.TmemAllocator(
             barrier_for_retrieve=pipeline.NamedBarrier(
-                barrier_id=1, num_threads=self.threads
+                barrier_id=1, num_threads=self.threads - 32
             ),
             is_two_cta=self.cluster_m == 2,
         )
+        # The barriers are visible to the block (and to its pair) from here
+        # on, before tensor memory is asked for: the producer issues its
+        # first stages while the allocation is in flight.
+        pipeline.pipeline_init_wait(cluster_shape_mn=cluster)
         c_layout = mma.make_fragment_C(mma.partition_shape_C((self.bm, self.bn))).layout
         sa_layout = blockscaled_layout.make_tmem_layout_sfa(
             mma,
@@ -3155,8 +3167,15 @@ class Sm100BlockScaledGemm:
         columns = max(32, 1 << (c_columns + total_sf_columns - 1).bit_length())
         assert columns <= 512
         allocator.allocate(columns)
-        allocator.wait_for_alloc()
-        tmem = allocator.retrieve_ptr(cutlass.Float32)
+        # The producer neither waits for the allocation nor reads its slot:
+        # the tensors below are built from a null pointer there, and the
+        # producer's role touches none of them.
+        tmem = cute.make_ptr(
+            cutlass.Float32, 0, cute.AddressSpace.tmem, assumed_align=16
+        )
+        if warp != 5:
+            allocator.wait_for_alloc()
+            tmem = allocator.retrieve_ptr(cutlass.Float32)
         acc = cute.make_tensor(tmem, c_layout)
         tsa = cute.make_tensor(
             cute.recast_ptr(tmem + c_columns, dtype=self.scale_dtype), sa_layout
@@ -3182,7 +3201,6 @@ class Sm100BlockScaledGemm:
         assert tcgen05.find_tmem_tensor_col_offset(tsb) == sb_columns, (
             f"SFB columns {tcgen05.find_tmem_tensor_col_offset(tsb)} != {sb_columns}"
         )
-        pipeline.pipeline_init_wait(cluster_shape_mn=cluster)
         if cutlass.const_expr(self.pdl and self.in_place_operands):
             # Let the next grid in the stream launch now so its launch and
             # prologue overlap this kernel's mainloop and tail.  Measured
@@ -3198,13 +3216,15 @@ class Sm100BlockScaledGemm:
             # ``allocator.allocate`` / ``wait_for_alloc`` above: released
             # earlier, a grid N+2 CTA could take the TMEM columns a grid N+1
             # CTA on the same SM has not allocated yet while N+1 waits for
-            # N, and the chain would hang.  The two-kernel form keeps the
-            # implicit release at grid completion: its own chain gains
-            # nothing (the preparation kernel launches without the PDL
-            # attribute, so the stream serializes behind this grid either
-            # way) and a release ahead of foreign dependents is unmeasured
-            # there.
-            cute.arch.griddepcontrol_launch_dependents()
+            # N, and the chain would hang.  The producer warp does not wait
+            # for the allocation, so the release is the other warps'.  The
+            # two-kernel form keeps the implicit release at grid completion:
+            # its own chain gains nothing (the preparation kernel launches
+            # without the PDL attribute, so the stream serializes behind
+            # this grid either way) and a release ahead of foreign
+            # dependents is unmeasured there.
+            if warp != 5:
+                cute.arch.griddepcontrol_launch_dependents()
         if warp == 5:
             # One policy per producer, created outside both tile loops.
             rhs_cache_policy = None
@@ -4191,10 +4211,11 @@ class Sm100BlockScaledGemm:
             one_row_per_lane = cutlass.const_expr(self.reuse_row_scale and owned_rows)
             # A global load that follows this warp's stores waits for them:
             # the two multipliers of every chunk after the first, and the
-            # next tile's route. With per-tile loads the lane issues all
-            # three while the accumulator is still being computed.
+            # next tile's route. Issue the shared loads during the multiply.
+            # Without multipliers only the route and its owner are needed.
             tile_loads = cutlass.const_expr(
-                self.row_scale_per_tile and one_row_per_lane
+                self.row_scale_per_tile
+                and (one_row_per_lane or (share_routes and len(output_scales) == 0))
             )
             lane_pair_store = cutlass.const_expr(requested_pair and owned_rows)
             # A window program runs where a lane holds its row of a chunk.
@@ -4351,9 +4372,10 @@ class Sm100BlockScaledGemm:
                         )
                 tile_post, tile_factor = cutlass.Float32(0), cutlass.Float32(0)
                 if cutlass.const_expr(tile_loads):
-                    tile_post = tile_scales[1][0]
-                    if m_start + tid < tile_live:
-                        tile_factor = tile_scales[0][m_start + tid]
+                    if cutlass.const_expr(one_row_per_lane):
+                        tile_post = tile_scales[1][0]
+                        if m_start + tid < tile_live:
+                            tile_factor = tile_scales[0][m_start + tid]
                     c_pipe.consumer_wait(cstate)
                 slot = (
                     cstate.count % 2

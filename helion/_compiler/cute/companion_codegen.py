@@ -685,10 +685,17 @@ def join_roots(
         # A placed group can begin before the row operand. Those TMA rows
         # are zero-filled and have no producer ticket or count word.
         first_row = f"max({first_row}, cutlass.Int32(0))"
-    end_row = (
-        "tcgen05_grouped_global_m_start + min((tcgen05_grouped_cta_tile_idx_m + "
-        f"cutlass.Int32(1)) * cutlass.Int32({row_tile}), tcgen05_grouped_problem_m)"
+    tile_end = (
+        "(tcgen05_grouped_cta_tile_idx_m + cutlass.Int32(1)) * "
+        f"cutlass.Int32({row_tile})"
     )
+    # A TensorMap offset by the global row start spans the allocation.
+    # Its last box can read rows the mover is writing for the next group,
+    # even though the store drops them. Only a per-group map zero-fills
+    # that tail. wait_lines clips either interval to the producer's tasks.
+    if "tcgen05_grouped_global_m_start" not in descriptors:
+        tile_end = f"min({tile_end}, tcgen05_grouped_problem_m)"
+    end_row = f"tcgen05_grouped_global_m_start + {tile_end}"
     # A consumer launched as a programmatic dependent waits for the kernel
     # before it in the roles that touch global memory.  The code joined in
     # runs on threads and at places of its own, so it waits itself (the TMA

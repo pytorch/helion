@@ -427,6 +427,7 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             fused=cast("dict[str, tuple[str, int]] | None", plan.get("fused")),
             gated_columns=cast("int", plan.get("gated_columns", 0)),
             gated_clamp=cast("tuple[float, float] | None", plan.get("gated_clamp")),
+            gated_clamp_propagates_nan=plan.get("gated_clamp_propagates_nan") is True,
             accumulator_stages=cast("int", plan.get("accumulator_stages", 1)),
             scale_fold_threads=cast("int", plan.get("scale_fold_threads", 256)),
             reuse_row_scale=plan.get("reuse_row_scale") is True,

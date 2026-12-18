@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion._compiler.generate_ast import generate_ast
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
@@ -38,12 +39,23 @@ _NUM_SM = 256
 
 @contextlib.contextmanager
 def _rocm(enabled: bool = True) -> Generator[None, None, None]:
-    with cpu_render_target(), patch("helion._compat.is_hip", return_value=enabled):
+    with (
+        cpu_render_target(),
+        patch("helion._compat._is_hip", return_value=enabled),
+        # Binding here must not populate the device probes' process caches.
+        patch("helion._compat._amd_base_arch", return_value=None),
+        patch("helion._compat._is_amd_cdna", return_value=False),
+    ):
         yield
 
 
 def _bind(kernel: object, *args: object) -> helion.runtime.kernel.BoundKernel:
-    return cpu_bind(kernel, args, num_sm=_NUM_SM)  # pyrefly: ignore[bad-argument-type]
+    return cpu_bind(
+        kernel,  # pyrefly: ignore[bad-argument-type]
+        args,
+        num_sm=_NUM_SM,
+        is_hip=_compat.is_hip(),
+    )
 
 
 @helion.kernel(backend="triton", static_shapes=True)

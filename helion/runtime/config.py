@@ -288,8 +288,11 @@ class Config(Mapping[str, object]):
                 ``st.global.cs`` for outputs written once, or "l2_evict_last").
                 The packets ``cute_staged_store`` flushes are not covered:
                 they keep the default policy.
-                The paired paged-attention schedule, which stores its outputs
-                itself, takes "streaming" and "l2_evict_last" for them as well.
+                The paired paged-attention schedule also honors these policies
+                for its outputs. With ``cute_ragged_k_gemm=True``, grouped GEMM
+                can stream its TMA output stores. The "l2_evict_last" choice
+                for those stores requires SM103 and CUDA 13. Stores that zero
+                empty groups keep the default policy.
             cute_compiler_pipeline: CuTe compiler optimization pipeline. "default"
                 leaves SDK options unchanged; "opt2" requests optimization level 2.
                 Explicit SDK compiler environment overrides still take precedence.

@@ -108,8 +108,8 @@ becomes 129 in `helion_routing.py`), and by nothing else.
 taken from an earlier Dist-MoE commit and used by `benchmarks/cute/dist_moe/bench.py`,
 `benchmarks/cute/dist_moe/nvfp4_projections.md` and `test/test_cute_dist_moe_nvfp4_projections.py`.
 The note records the projections' searched configurations and historical
-binaries (and nothing for `layout_kernel.py`); both files are left as they
-are.
+binaries. The benchmark and packaged W13 now both propagate NaNs through
+clamped SwiGLU. The configurations and launch geometry are unchanged.
 
 ## Running them end to end
 

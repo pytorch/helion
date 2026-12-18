@@ -178,6 +178,7 @@ class BlockScaledMmaPlan:
     gated_columns: int = 0
     # A table supplies the gate factor; its clamp uses only the up-panel limit.
     gated_clamp: tuple[float, float] | None = None
+    gated_clamp_propagates_nan: bool = False
     gate_table: torch.Tensor | None = None
     warp_route: bool = False
     reuse_row_scale: bool = False
@@ -430,6 +431,8 @@ class BlockScaledMmaPlan:
             wrapper_plan["gated_columns"] = self.gated_columns
             if self.gated_clamp is not None:
                 wrapper_plan["gated_clamp"] = self.gated_clamp
+                if self.gated_clamp_propagates_nan:
+                    wrapper_plan["gated_clamp_propagates_nan"] = True
             if self.gate_table is not None:
                 wrapper_plan["gate_table_name"] = names[-1]
         if self.window_program is not None:
@@ -472,7 +475,7 @@ class BlockScaledMmaPlan:
             assert self.batch_size is not None and len(self.output_scales) == 2
             wrapper_plan["reuse_row_scale"] = True
         if self.row_scale_per_tile:
-            assert self.reuse_row_scale
+            assert self.reuse_row_scale or (self.warp_route and not self.output_scales)
             wrapper_plan["row_scale_per_tile"] = True
         if self.output_scales:
             wrapper_plan["row_multiplier_name"] = names[5]
@@ -2505,6 +2508,7 @@ def _plan_block_scaled(
         batch_size=batches if batch is not None else None,
         gated_columns=gated.group if gated else 0,
         gated_clamp=gated.clamp if gated else None,
+        gated_clamp_propagates_nan=gated.clamp_propagates_nan if gated else False,
         gate_table=gated.table if gated else None,
         accumulator_stages=accumulator_stages,
         scale_fold_threads=fold_threads,
@@ -2535,7 +2539,8 @@ def _plan_block_scaled(
         mixed_rows=pooled and df.config.get(MIXED_ROWS_KEY) is True,
         epilogue_teams=teams,
         reuse_row_scale=reuse_row_scale,
-        row_scale_per_tile=reuse_row_scale and reuse == ROW_SCALE_PER_TILE,
+        row_scale_per_tile=reuse == ROW_SCALE_PER_TILE
+        and (reuse_row_scale or (warp_route and not output_scales)),
         placement=placement,
         warp_route=warp_route,
         window_program=program.literals if program else None,
