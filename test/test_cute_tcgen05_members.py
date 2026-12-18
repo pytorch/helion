@@ -804,17 +804,23 @@ def members2_t(
 
 
 def test_the_member_axis_exists_only_where_member_major_tiles_run() -> None:
-    # A member whose base is off 16 bytes (only the binding knows it) keeps
-    # the loop's lowering, and its grid gets no member axis: the fallback
+    # An unstaged member whose base is off 16 bytes (only the binding knows it)
+    # keeps the loop's lowering, and its grid gets no member axis: the fallback
     # runs the root's own tiles, not G copies of them.
+    unstaged_members2_t = helion.kernel(
+        members2_t.fn,
+        backend="cute",
+        static_shapes=True,
+        cute_stage_unaligned_operands=False,
+    )
     with gb300_target(), forbid_cuda_work():
         x = torch.empty(32, 1024, dtype=torch.bfloat16)
         w0 = torch.empty(512, 1024, dtype=torch.bfloat16)
         shifted = torch.empty(512 * 1024 + 1, dtype=torch.bfloat16)[1:]
-        bound = members2_t._bind_isolated((x, w0, shifted.view(512, 1024)))
+        bound = unstaged_members2_t._bind_isolated((x, w0, shifted.view(512, 1024)))
         code = bound.to_code(bound.config_spec.default_config())
         assert "tcgen05_member_idx" not in code
-        bound = members2_t._bind_isolated((x, w0, torch.empty_like(w0)))
+        bound = unstaged_members2_t._bind_isolated((x, w0, torch.empty_like(w0)))
         code = bound.to_code(bound.config_spec.default_config())
         assert "tcgen05_member_idx" in code
 

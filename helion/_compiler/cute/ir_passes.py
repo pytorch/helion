@@ -14,7 +14,13 @@ that.
 
 from __future__ import annotations
 
+import dataclasses
+import operator
 from typing import TYPE_CHECKING
+from typing import Any
+from typing import cast
+
+import torch
 
 from ..backend import DeviceIRStage
 from ..compile_environment import CompileEnvironment
@@ -31,8 +37,6 @@ from .state import cute_env_state
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Literal
-
-    import torch
 
     from ..device_ir import DeviceIR
     from ..device_ir_analysis import DeviceIRAnalysis
@@ -230,12 +234,12 @@ def canonicalize_traced_graphs_pass(
     exposure, the no-op store / accumulation / u32-multiply peepholes, the
     flat gather lane's place in its index's add chain, the whole-root plan
     exposures (the first that matches stops the rest, in this order: SM120
-    NVFP4-KV attention, SM120 BF16-KV attention, MXFP8, batched whole-K MXFP8,
+    NVFP4-KV attention, BF16-KV attention, MXFP8, batched whole-K MXFP8,
     SM120 NVFP4, SM120 W4A8), affine-reduction factoring under ``fast_math`` and
     the half-precision atomic output promotion (a host-AST rewrite as well as a
     graph one).  The nested graphs' arguments follow the values the rewrites
     replace (``_remap_node_args``)."""
-    from .bf16_kv_attention_sm120 import expose_bf16_kv_attention_sm120
+    from .bf16_kv_attention import expose_bf16_kv_attention
     from .block_scaled_dot import expose_scaled_dot
     from .canonicalize_reductions import canonicalize_reductions
     from .elide_split_join import elide_split_join_roundtrips
@@ -268,7 +272,7 @@ def canonicalize_traced_graphs_pass(
         )
     if (
         not expose_nvfp4_attention_sm120(device_ir)
-        and not expose_bf16_kv_attention_sm120(device_ir)
+        and not expose_bf16_kv_attention(device_ir)
         and not expose_mxfp8(device_ir)
         and not expose_scaled_dot(device_ir)
         and not expose_nvfp4_sm120(device_ir)
@@ -402,6 +406,528 @@ def cse_device_graphs_pass(
         cse_device_ir(device_ir)
 
 
+def collapse_unit_m_shared_weight_batch_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Collapse a unit-extent M tile paired with a ``block_size=1`` batch axis
+    when a contraction shares its RHS weight across the batch.
+
+    Rewrites ``for tb, ts, tn in hl.tile([B, 1, N], block_size=[1, None, None]):``
+    (where ``S == 1`` and the contraction's RHS does not depend on ``tb`` or
+    ``ts``) into a 2-D ``[B, N]`` grid by swapping every ``(tb.begin, ts)``
+    subscript pair on rank->=2 tensors into ``(ts, 0)`` and promoting ``ts``'s
+    extent from ``1`` to ``B``.  All B batch rows then share one pass over the
+    weight tensor via ordinary 2-D tcgen05 (including ``swap_ab`` and
+    ``split_k``) or any fallback lowering.
+    """
+    from ... import language as hl
+    from ...autotuner.config_spec import FlattenLoopSpec
+    from ...autotuner.config_spec import L2GroupingSpec
+    from ...autotuner.config_spec import LoopOrderSpec
+    from ...autotuner.config_spec import next_power_of_2
+    from ...language import _tracing_ops
+    from ...language import creation_ops
+    from ...language import memory_ops
+    from ...language import tile_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..active_blocks import active_block_ids
+    from ..compile_environment import FixedBlockSizeSource
+    from ..variable_origin import GridOrigin
+    from ..variable_origin import TileBeginOrigin
+    from .cute_mma import _decode_cute_mma_target
+
+    assert func is not None
+    env = CompileEnvironment.current()
+    if not env.settings.static_shapes or env._is_distributed:
+        return
+    if len(device_ir.grid_block_ids) != 1 or len(device_ir.root_ids) != 1:
+        return
+    root_bids = list(device_ir.grid_block_ids[0])
+    if len(root_bids) != 3:
+        return
+    noncanonical = device_ir.noncanonical_task_origin_block_ids
+    if any(env.canonical_block_id(b) in noncanonical for b in root_bids):
+        return
+    if any(
+        env.block_sizes[b].retired or env.block_sizes[b].reduction for b in root_bids
+    ):
+        return
+    b_candidates: list[int] = []
+    m_candidates: list[int] = []
+    n_candidates: list[int] = []
+    for pos, bid in enumerate(root_bids):
+        info = env.block_sizes[bid]
+        size = info.size
+        if type(size) is not int:
+            return
+        src = info.block_size_source
+        if isinstance(src, FixedBlockSizeSource):
+            if type(src.value) is int and src.value == 1 and size >= 2:
+                b_candidates.append(pos)
+            else:
+                return
+        elif size == 1:
+            m_candidates.append(pos)
+        elif size >= 16:
+            n_candidates.append(pos)
+        else:
+            return
+    if len(b_candidates) != 1 or len(m_candidates) != 1 or len(n_candidates) != 1:
+        return
+    b_pos = b_candidates[0]
+    m_pos = m_candidates[0]
+    b_bid = root_bids[b_pos]
+    m_bid = root_bids[m_pos]
+    b_size = env.block_sizes[b_bid].size
+    assert type(b_size) is int
+    # Do not override explicit user register_block_size bounds on m_bid.
+    m_spec = next(
+        (bs for bs in env.config_spec.block_sizes if bs.block_id == m_bid), None
+    )
+    if (
+        m_spec is None
+        or m_spec.registered_bounds is not None
+        or m_spec.declared_max_size is not None
+    ):
+        return
+
+    canon = env.canonical_block_id
+    c_b = canon(b_bid)
+    c_m = canon(m_bid)
+
+    def _node_block_id(n: object) -> int | None:
+        if not isinstance(n, torch.fx.Node):
+            return None
+        val = n.meta.get("val")
+        if isinstance(val, torch.SymInt):
+            return env.get_block_id(val)
+        return None
+
+    def _is_b_sym(n: object) -> bool:
+        return (
+            isinstance(n, torch.fx.Node)
+            and n.op == "call_function"
+            and n.target is _tracing_ops._get_symnode
+            and (bid := _node_block_id(n)) is not None
+            and canon(bid) == c_b
+        )
+
+    def _is_b_begin(n: object) -> bool:
+        return (
+            isinstance(n, torch.fx.Node)
+            and n.op == "call_function"
+            and n.target is tile_ops.tile_begin
+            and len(n.args) == 1
+            and _is_b_sym(n.args[0])
+        )
+
+    def _is_m_sym_node(n: object) -> bool:
+        return (
+            isinstance(n, torch.fx.Node)
+            and n.op == "call_function"
+            and n.target in (_tracing_ops._get_symnode, torch.ops.aten.sym_size.int)
+            and (bid := _node_block_id(n)) is not None
+            and canon(bid) == c_m
+        )
+
+    # Reject CTA-count-dependent / side-effecting ops and non-root stores.
+    rejected_ops: set[object] = {
+        *ATOMIC_OPS,
+        hl.barrier,
+        hl.remote_barrier,
+        hl.make_async_remote_copy,
+        hl.inline_asm_elementwise,
+        hl.inline_triton,
+        hl.triton_kernel,
+        hl.device_print,
+        hl.breakpoint,
+        hl.pdl_wait,
+        hl.pdl_launch_dependents,
+    }
+    root_graph = device_ir.graphs[device_ir.root_ids[0]].graph
+    for gi in device_ir.graphs:
+        for n in gi.graph.nodes:
+            if n.op != "call_function":
+                continue
+            if n.target in rejected_ops:
+                return
+            if n.target is memory_ops.store and gi.graph is not root_graph:
+                return
+
+    # Verify whole-IR soundness for every use of b_bid, m_bid, and every load/store.
+    rewritable_mem_ops: list[tuple[torch.fx.Node, int, int]] = []
+    b_nodes_to_erase: list[torch.fx.Node] = []
+    for gi in device_ir.graphs:
+        for n in gi.graph.nodes:
+            if _is_b_sym(n):
+                for u in n.users:
+                    if not (
+                        _is_b_begin(u)
+                        or (
+                            u.op == "call_function"
+                            and u.target in (memory_ops.load, memory_ops.store)
+                            and len(u.args) >= 2
+                            and isinstance(u.args[1], (list, tuple))
+                            and n in u.args[1]
+                        )
+                    ):
+                        return
+                b_nodes_to_erase.append(n)
+            elif _is_b_begin(n):
+                for u in n.users:
+                    if not (
+                        u.op == "call_function"
+                        and u.target in (memory_ops.load, memory_ops.store)
+                        and len(u.args) >= 2
+                        and isinstance(u.args[1], (list, tuple))
+                        and n in u.args[1]
+                    ):
+                        return
+                b_nodes_to_erase.append(n)
+            elif _is_m_sym_node(n):
+                for u in n.users:
+                    if u.op != "call_function":
+                        return
+                    if u.target is creation_ops.full:
+                        if not (
+                            u.args
+                            and isinstance(u.args[0], (list, tuple))
+                            and n in u.args[0]
+                            and n not in u.args[1:]
+                            and n not in u.kwargs.values()
+                        ):
+                            return
+                    elif u.target in (memory_ops.load, memory_ops.store):
+                        if not (
+                            len(u.args) >= 2
+                            and isinstance(u.args[1], (list, tuple))
+                            and n in u.args[1]
+                            and u.args[0] is not n
+                            and n not in u.args[2:]
+                            and n not in u.kwargs.values()
+                        ):
+                            return
+                    else:
+                        return
+            if (
+                n.op == "call_function"
+                and n.target in (memory_ops.load, memory_ops.store)
+                and len(n.args) >= 2
+                and isinstance(n.args[1], (list, tuple))
+            ):
+                subs = n.args[1]
+                b_dims = [
+                    d for d, s in enumerate(subs) if _is_b_begin(s) or _is_b_sym(s)
+                ]
+                m_dims = [d for d, s in enumerate(subs) if _is_m_sym_node(s)]
+                if not b_dims and not m_dims:
+                    continue
+                if len(b_dims) != 1 or len(m_dims) != 1 or b_dims[0] == m_dims[0]:
+                    return
+                # Reject masked loads/stores.
+                extra_mask = (
+                    n.args[2]
+                    if n.target is memory_ops.load and len(n.args) > 2
+                    else n.args[3]
+                    if n.target is memory_ops.store and len(n.args) > 3
+                    else None
+                )
+                if extra_mask is not None:
+                    return
+                t_node = n.args[0]
+                t_val = (
+                    t_node.meta.get("val")
+                    if isinstance(t_node, torch.fx.Node)
+                    else None
+                )
+                if not isinstance(t_val, torch.Tensor):
+                    return
+                d_b, d_m = b_dims[0], m_dims[0]
+                if (
+                    d_b >= t_val.ndim
+                    or d_m >= t_val.ndim
+                    or t_val.size(d_b) != b_size
+                    or t_val.size(d_m) != 1
+                    or any(type(st) is not int for st in t_val.stride())
+                ):
+                    return
+                # Swapping subs[d_b] and subs[d_m] preserves the loaded/stored
+                # tile's axis order only when every subscript strictly between
+                # d_b and d_m is scalar (produces no output dim — an int,
+                # tile_begin, or GridOrigin symbol from ``hl.grid``; never a
+                # dim-producing tile such as ``hl.tile(k, block_size=1)``).
+                expr_to_origin = func.expr_to_origin
+                lo, hi = (d_b, d_m) if d_b < d_m else (d_m, d_b)
+                for between in subs[lo + 1 : hi]:
+                    if type(between) is int:
+                        continue
+                    if (
+                        isinstance(between, torch.fx.Node)
+                        and between.op == "call_function"
+                        and between.target is tile_ops.tile_begin
+                    ):
+                        continue
+                    if (
+                        isinstance(between, torch.fx.Node)
+                        and between.op == "call_function"
+                        and between.target is _tracing_ops._get_symnode
+                        and isinstance((bval := between.meta.get("val")), torch.SymInt)
+                        and (orig := expr_to_origin.get(bval._sympy_())) is not None
+                        and isinstance(orig.origin, (GridOrigin, TileBeginOrigin))
+                    ):
+                        continue
+                    return
+                rewritable_mem_ops.append((n, d_b, d_m))
+
+    if not rewritable_mem_ops:
+        return
+
+    # Verify every op consuming a tensor shaped by m_bid is per-row independent
+    # along m_bid (no cross-row reductions, views/reshapes, scans, or softmax
+    # that would combine distinct batch elements after collapse).
+    safe_m_ops: set[object] = {
+        _tracing_ops._new_var,
+        _tracing_ops._phi,
+        _tracing_ops._for_loop,
+        operator.getitem,
+        creation_ops.full,
+        memory_ops.load,
+        memory_ops.store,
+        torch.ops.aten.sym_size.int,
+        torch.ops.aten.permute.default,
+        torch.ops.aten.transpose.int,
+        torch.ops.aten.t.default,
+        torch.ops.prims.convert_element_type.default,
+        torch.ops.aten.to.dtype,
+        torch.ops.aten.add.Tensor,
+        torch.ops.aten.sub.Tensor,
+        torch.ops.aten.mul.Tensor,
+        torch.ops.aten.div.Tensor,
+        torch.ops.aten.neg.default,
+        torch.ops.aten.abs.default,
+        torch.ops.aten.relu.default,
+        torch.ops.aten.silu.default,
+        torch.ops.aten.gelu.default,
+        torch.ops.aten.sigmoid.default,
+        torch.ops.aten.tanh.default,
+        torch.ops.aten.exp.default,
+        torch.ops.aten.log.default,
+        torch.ops.aten.sqrt.default,
+        torch.ops.aten.rsqrt.default,
+        torch.ops.aten.clamp.default,
+        torch.ops.aten.where.self,
+        torch.ops.aten.maximum.default,
+        torch.ops.aten.minimum.default,
+    }
+
+    def _m_axis_positions(val: object) -> tuple[int, ...] | None:
+        if not isinstance(val, torch.Tensor):
+            return None
+        return tuple(
+            idx
+            for idx, dim in enumerate(val.shape)
+            if isinstance(dim, torch.SymInt)
+            and (db := env.get_block_id(dim)) is not None
+            and canon(db) == c_m
+        )
+
+    for gi in device_ir.graphs:
+        for n in gi.graph.nodes:
+            if n.op != "call_function":
+                continue
+            in_m_axes = [
+                ax
+                for arg in n.all_input_nodes
+                if (ax := _m_axis_positions(arg.meta.get("val")))
+            ]
+            if not in_m_axes:
+                continue
+            target = _decode_cute_mma_target(n, device_ir=device_ir)
+            if target is not None:
+                # Contraction is row-independent along m_bid only when m_bid
+                # sits on lhs dim 0 (and acc dim 0) and NEVER on K or rhs.
+                lhs_axes = _m_axis_positions(target.lhs.meta.get("val"))
+                rhs_axes = _m_axis_positions(target.rhs.meta.get("val"))
+                acc_axes = (
+                    _m_axis_positions(target.acc.meta.get("val"))
+                    if target.acc is not None
+                    else ()
+                )
+                if (
+                    lhs_axes != (0,)
+                    or bool(rhs_axes)
+                    or (target.acc is not None and acc_axes != (0,))
+                ):
+                    return
+                continue
+            if n.target not in safe_m_ops:
+                return
+            # Elementwise ops must preserve m_bid at the exact same axis.
+            if n.target not in (
+                _tracing_ops._new_var,
+                _tracing_ops._phi,
+                _tracing_ops._for_loop,
+                operator.getitem,
+                creation_ops.full,
+                memory_ops.load,
+                memory_ops.store,
+                torch.ops.aten.sym_size.int,
+                torch.ops.aten.permute.default,
+                torch.ops.aten.transpose.int,
+                torch.ops.aten.t.default,
+            ):
+                out_axes = _m_axis_positions(n.meta.get("val"))
+                if not out_axes or any(ax != out_axes for ax in in_m_axes):
+                    return
+
+    # Require at least one contraction whose LHS uses (b_bid, m_bid) on row dim
+    # m_bid and whose RHS is shared (does not reference b_bid or m_bid), AND
+    # require every rewritable load to feed such a contraction's LHS (so
+    # batched epilogue auxiliary loads like ``prev[tb.begin, ts, tn]`` decline
+    # cleanly instead of leaving an unsupported rank-3 aux load).
+    rewritable_set = {op for op, _, _ in rewritable_mem_ops}
+    rewritable_loads = {
+        op for op, _, _ in rewritable_mem_ops if op.target is memory_ops.load
+    }
+
+    def _collect_deps(root_n: torch.fx.Node) -> set[torch.fx.Node]:
+        seen: set[torch.fx.Node] = set()
+        stack = [root_n]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            # ``sym_size.int(acc, 1)`` extracts only one dimension's block-size
+            # symbol (e.g. tile_n); do not follow its tensor operand ``acc``.
+            if cur.op == "call_function" and cur.target is torch.ops.aten.sym_size.int:
+                continue
+            stack.extend(cur.all_input_nodes)
+        return seen
+
+    matched_lhs_loads: set[torch.fx.Node] = set()
+    for gi in device_ir.graphs:
+        for n in gi.graph.nodes:
+            target = _decode_cute_mma_target(n, device_ir=device_ir)
+            if target is None:
+                continue
+            lhs_val = target.lhs.meta.get("val")
+            if not (
+                isinstance(lhs_val, torch.Tensor)
+                and lhs_val.ndim == 2
+                and isinstance(lhs_val.shape[0], torch.SymInt)
+                and (lhs_r0 := env.get_block_id(lhs_val.shape[0])) is not None
+                and canon(lhs_r0) == c_m
+            ):
+                continue
+            lhs_deps = _collect_deps(target.lhs)
+            rhs_deps = _collect_deps(target.rhs)
+            lhs_rewritable = lhs_deps & rewritable_loads
+            if not lhs_rewritable:
+                continue
+            if any(
+                d in rewritable_set
+                or _is_b_sym(d)
+                or _is_b_begin(d)
+                or _is_m_sym_node(d)
+                for d in rhs_deps
+            ):
+                continue
+            # Also confirm rhs does not capture a tile shaped by b_bid or m_bid.
+            if any(
+                isinstance((v := d.meta.get("val")), torch.Tensor)
+                and any(
+                    isinstance(dim, torch.SymInt)
+                    and (db := env.get_block_id(dim)) is not None
+                    and canon(db) in (c_b, c_m)
+                    for dim in v.shape
+                )
+                for d in rhs_deps
+            ):
+                continue
+            matched_lhs_loads |= lhs_rewritable
+    if not matched_lhs_loads or matched_lhs_loads != rewritable_loads:
+        return
+
+    # Apply atomic FX DeviceIR rewrite: swap (b_bid, m_bid) -> (m_bid, 0).
+    for op_node, d_b, d_m in rewritable_mem_ops:
+        raw_subs = op_node.args[1]
+        assert isinstance(raw_subs, (list, tuple))
+        new_subs: list[Any] = list(raw_subs)
+        new_subs[d_b] = new_subs[d_m]
+        new_subs[d_m] = 0
+        args_list: list[Any] = list(op_node.args)
+        args_list[1] = new_subs
+        op_node.args = tuple(args_list)
+    for dead in reversed(b_nodes_to_erase):
+        if not dead.users:
+            dead.graph.erase_node(dead)
+
+    # Promote m_bid's extent from 1 to B and drop b_bid from the root grid.
+    new_root = [bid for bid in root_bids if bid != b_bid]
+    env.block_sizes[m_bid].size = b_size
+    m_spec.size_hint = b_size
+    m_spec.dim_max_size = next_power_of_2(b_size)
+    m_spec.max_size = m_spec.dim_max_size
+    m_spec.pads_unit_extent = False
+    spec = env.config_spec
+    had_flatten = [
+        item
+        for item in spec.flatten_loops
+        if set(item.block_ids).intersection(root_bids)
+    ]
+    was_flatten_pinned = any(item.pinned for item in had_flatten)
+    for sequence in (spec.loop_orders, spec.flatten_loops, spec.l2_groupings):
+        for block_id in root_bids:
+            sequence.disable_block_id(block_id)
+    spec.loop_orders.append(LoopOrderSpec(new_root))
+    if had_flatten:
+        new_flatten = FlattenLoopSpec(new_root)
+        new_flatten.pinned = was_flatten_pinned
+        spec.flatten_loops.append(new_flatten)
+    spec.l2_groupings.append(L2GroupingSpec(new_root))
+    for sequence in (
+        spec.range_unroll_factors,
+        spec.range_warp_specialize,
+        spec.range_num_stages,
+        spec.range_multi_buffers,
+        spec.range_flattens,
+        spec.static_ranges,
+    ):
+        for index, item in enumerate(sequence):
+            if b_bid in item.block_ids:
+                item.block_ids = new_root.copy()
+                cast("list[object]", sequence)[index] = item
+                break
+    spec.cute_reflatten_candidates = [
+        candidate
+        for candidate in spec.cute_reflatten_candidates
+        if not set(candidate.block_ids).intersection(root_bids)
+    ]
+    spec.grid_block_ids = [bid for bid in spec.grid_block_ids if bid != b_bid]
+    device_ir.grid_block_ids[0] = new_root
+    if device_ir.task_families:
+        from ..tile_dependency import TaskAxis
+
+        family = device_ir.task_families[0]
+        b_canon = env.canonical_block_id(b_bid)
+        m_canon = env.canonical_block_id(m_bid)
+        new_axes = tuple(
+            TaskAxis(ax.block_id, env.block_sizes[m_bid].numel, ax.canonical_origin)
+            if env.canonical_block_id(ax.block_id) == m_canon
+            else ax
+            for ax in family.axes
+            if env.canonical_block_id(ax.block_id) != b_canon
+        )
+        device_ir.task_families[0] = dataclasses.replace(family, axes=new_axes)
+    device_ir.codegen_active_block_ids = active_block_ids(
+        device_ir.graphs,
+        (block_id for ids in device_ir.grid_block_ids for block_id in ids),
+        env,
+    )
+    cute_env_state(env).unit_m_batch_collapse[tuple(root_bids)] = (b_pos, m_pos)
+
+
 def refresh_active_blocks_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -452,6 +978,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION: (
         search_surface.detect_collective_knobs,
         cse_device_graphs_pass,
+        collapse_unit_m_shared_weight_batch_pass,
         refresh_active_blocks_pass,
     ),
     DeviceIRStage.REDUCTION_ROLLING_BEGIN: (mark_rolled_graph_nodes_pass,),

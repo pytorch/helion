@@ -88,7 +88,8 @@ _PAYLOAD_MAX = 448.0
 def _operands(entry: tuple) -> tuple[int, ...]:
     """The earlier entries one entry reads."""
     name, _, *rest = entry
-    if name in ("in", "const"):
+    # A lookup reads the original BF16 lane directly, before its FP32 input entry.
+    if name in ("in", "const", "lookup_bf16"):
         return ()
     if name == "asm":
         return tuple(rest[2])
@@ -117,11 +118,11 @@ def converted_entry(ops: tuple, payload: int) -> int:
 
 
 def run_window_program(
-    ops: tuple, payload: int, code: int, panels: tuple[list, list]
+    ops: tuple, payload: int, code: int, panels: tuple[list, list], tables: tuple = ()
 ) -> tuple[list, object]:
     """The W values the payload's cast rounds and the window's code, of the
     two panels of the W pairs of one window."""
-    element = window_op_rates(ops)
+    element = window_op_rates(ops, len(tables))
     assert element is not None and element[payload] and not element[code]
     assert ops[payload][:2] == ("cast", PAYLOAD_DTYPE)
     width = len(panels[0])
@@ -136,7 +137,16 @@ def run_window_program(
         if position not in live:
             results.append(None)
         elif name == "in":
-            results.append(list(panels[position]))
+            results.append([cutlass.Float32(value) for value in panels[position]])
+        elif name == "lookup_bf16":
+            # Use the original BF16 bits; a round trip through FP32 can quiet a NaN.
+            side, slot = rest
+            results.append(
+                [
+                    tables[slot][cutlass.Int32(value.bitcast(cutlass.Uint16))]
+                    for value in panels[side]
+                ]
+            )
         elif name == "const":
             literal = float.fromhex(rest[0]) if dtype == "float32" else rest[0]
             results.append(_TYPES[dtype](literal))
@@ -181,20 +191,22 @@ def store_gate_window(
     codes: cute.Tensor,
     row: cutlass.Int32,
     window: cutlass.Int32 | int,
+    tables: tuple = (),
 ) -> None:
     """Replay the program on the pairs of this lane's row of a chunk
     (``narrowed``, the rounded accumulators in column order) and store the
     bytes of the gated window at ``output[row]`` and its code in the atom of
-    ``(row, window)``. ``window`` counts the windows of the whole row."""
+    ``(row, window)``. ``window`` counts the windows of the whole row. The
+    read-only ``tables`` are indexed by the BF16 encodings in ``narrowed``."""
     width, ops, payload, code = gemm.window_program
     group = gemm.gated_columns
     assert cute.size(narrowed) == 2 * width and output.element_type is not None
     first = [(f // group) * (2 * group) + f % group for f in range(width)]
     panels = (
-        [cutlass.Float32(narrowed[index]) for index in first],
-        [cutlass.Float32(narrowed[index + group]) for index in first],
+        [narrowed[index] for index in first],
+        [narrowed[index + group] for index in first],
     )
-    lanes, value = run_window_program(ops, payload, code, panels)
+    lanes, value = run_window_program(ops, payload, code, panels, tables)
     pointer = output.iterator
     column = cutlass.Int64(window) * width
     if pointer.alignment >= 16:

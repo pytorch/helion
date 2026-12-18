@@ -18,7 +18,7 @@ itself rounds for some offsets (an fp16 offset carries bits down to 2**-24, a co
 
 ``decode_chunk`` decodes the 8 elements of one 32-bit code word (dims ``8j .. 8j + 7`` of a row, all in one group) with
 its group's pair word to the 4 bf16x2 words a 16-byte BF16 row chunk holds, for a runtime to store as a BF16 tile's
-chunk (the BF16-KV attention plan's q4 mode, ``sm120_bf16_kv_attention_runtime``) or to keep in registers.  Its results
+chunk (the BF16-KV attention plan's q4 mode, ``bf16_kv_attention_runtime``) or to keep in registers.  Its results
 are the PyTorch definition's, bit for bit, for every code and every finite scale and offset: ``offset * 2**-24`` and
 ``scale * 2**24`` are exact; ``code + offset`` is 0 or at least 2**-24 in magnitude (an fp16 offset's grain), so the
 scaled sum is 0 or a normal fp32 of at least 2**-48 and rounds as the unscaled sum times 2**-24 (signed zeros alike);

@@ -124,12 +124,13 @@ def test_capability_markers_keep_their_module_name_and_value() -> None:
         (block_scaled_row_prefix, "BLOCK_SCALED_BATCHED_ROW_PREFIX_ABI"),
         (block_scaled_gated_columns, "BLOCK_SCALED_PAIRED_COLUMNS_ABI"),
         (block_scaled_gated_columns, "BLOCK_SCALED_CLAMPED_PAIRED_COLUMNS_ABI"),
+        (block_scaled_gated_columns, "BLOCK_SCALED_DENSE_BF16_LOOKUP_ABI"),
         (block_scaled_row_placement, "BLOCK_SCALED_OWNED_ROW_PLACEMENT_ABI"),
         (block_scaled_config, "BLOCK_SCALED_NVFP4_ACCUMULATOR_OVERLAP_ABI"),
         (block_scaled_config, "BLOCK_SCALED_RHS_STREAM_ABI"),
         (block_scaled_config, "BLOCK_SCALED_MIXED_ROWS_ABI"),
     )
-    assert [vars(module)[name] for module, name in markers] == [1] * 9
+    assert [vars(module)[name] for module, name in markers] == [1] * len(markers)
 
 
 @cache
@@ -265,9 +266,12 @@ def test_batched_consumer_names_the_operands_it_needs() -> None:
                 bound.to_code(batched_config())
 
 
-def _batched_schema(plan, args):
-    schema = [()] * (len(_ROLES) + 1)
-    for role, tensor in zip(_ROLES, args, strict=True):
+def _batched_schema(plan, args, *, gate_table=None):
+    roles = dict(zip(_ROLES, args, strict=True))
+    if gate_table is not None:
+        roles["gate_table"] = gate_table
+    schema = [()] * (len(roles) + 1)
+    for role, tensor in roles.items():
         schema[plan[role + "_idx"]] = (
             "tensor",
             str(tensor.dtype),
@@ -278,6 +282,48 @@ def _batched_schema(plan, args):
         )
 
     return schema
+
+
+def test_scalar_store_does_not_offer_gated_lane_pairs() -> None:
+    with cpu_target():
+        bound = cpu_bind(
+            batched_contraction, (*batched_operands("cpu"), "scalar_store")
+        )
+    assert not bound.config_spec.tcgen05.gated_lane_pairs_available
+
+
+def test_dense_gate_requires_a_complete_bf16_table() -> None:
+    args = list(batched_operands("cpu"))
+    args[4] = args[4][:, :, :64].contiguous()
+    table = torch.empty(65536)
+    # The indexed product has no floating division.
+    kernel = helion.kernel(
+        batched_contraction.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        fast_math=False,
+        cute_exact_division=False,
+    )
+    with cpu_target():
+        values = kernel.normalize_args(*args, "clamped_glu", gate_table=table)
+        bound = cpu_bind(kernel, values)
+        assert bound.config_spec.tcgen05.gated_lane_pairs_available
+        (plan,) = wrapper_plans(bound.to_code(batched_config()))
+        assert plan["gated_columns"] == 8 and plan["gated_clamp"] == (1.0, 4.75)
+        schema = _batched_schema(plan, args, gate_table=table)
+        emit_block_scaled(
+            HostWrapperContext([], [], plan, None, schema, None, None), plan
+        )
+        for index in (-1, len(schema), plan["out_idx"]):
+            wrong = plan | {"gate_table_idx": index}
+            with pytest.raises(exc.BackendUnsupported, match="table layout"):
+                emit_block_scaled(
+                    HostWrapperContext([], [], wrong, None, schema, None, None), wrong
+                )
+        short = kernel.normalize_args(*args, "clamped_glu", gate_table=table[:-1])
+        with pytest.raises(exc.BackendUnsupported):
+            cpu_bind(kernel, short).to_code(batched_config())
 
 
 def test_host_rejects_unowned_batch_geometry() -> None:
@@ -1087,8 +1133,8 @@ _LAYOUT = whole_refusal(
     "multiplier, a (batches,) batch multiplier and a dense output"
 )
 _GATE_ARITHMETIC = whole_refusal(
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and into a BF16 output"
+    "a gated epilogue requires fast_math=False and a BF16 output. "
+    "A computed sigmoid gate also requires cute_exact_division=True"
 )
 
 

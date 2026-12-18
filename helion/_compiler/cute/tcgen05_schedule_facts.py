@@ -270,6 +270,15 @@ def analyze_native_gemm(
     state = env.config_spec._cute_tcgen05_config
     shape = state.matmul_compile_time_static_extents
     axes = state.matmul_block_ids
+    # Local imports avoid a circular import through
+    # tcgen05_config -> one_cta_pipeline -> tcgen05_schedule_facts -> device_ir.
+    from .materialized_fission import MaterializedFissionPlan
+    from .materialized_fission_codegen import stage1_graphs_and_reduction_block_ids
+
+    fission = cute_env_state(env).fission_plan
+    is_row_stats_fission = isinstance(fission, MaterializedFissionPlan) and bool(
+        fission.row_stats_region_indices
+    )
     if (
         not state.search_enabled
         or device_ir.host_function is None
@@ -279,17 +288,32 @@ def analyze_native_gemm(
         or axes is None
         or not state.matmul_operands_tma_provable
         or state.materialized_matmul_block_ids
-        or len(device_ir.root_ids) != 1
-        or env.config_spec.reduction_block_ids - {axes[2]}
     ):
         return None
+    if is_row_stats_fission:
+        assert fission is not None
+        stage1 = stage1_graphs_and_reduction_block_ids(device_ir, fission)
+        if stage1 is None:
+            return None
+        target_graphs, stage1_red_bids = stage1
+        if stage1_red_bids - {axes[2]}:
+            return None
+        owns_output_ring = True
+    else:
+        if len(device_ir.root_ids) != 1 or env.config_spec.reduction_block_ids - {
+            axes[2]
+        }:
+            return None
+        target_graphs = device_ir.graphs
+        owns_output_ring = fission is None
     return _analyze_native_gemm_in(
         env,
         device_ir,
-        device_ir.graphs,
+        target_graphs,
         cast("tuple[int, int, int]", shape),
         axes,
-        owns_output_ring=cute_env_state(env).fission_plan is None,
+        owns_output_ring=owns_output_ring,
+        allow_swapped_grid=is_row_stats_fission,
     )
 
 
@@ -325,6 +349,7 @@ def _analyze_native_gemm_in(
     axes: tuple[int, int, int],
     *,
     owns_output_ring: bool,
+    allow_swapped_grid: bool = False,
 ) -> NativeGemm | None:
     """The native GEMM of ``graphs`` (its one MMA node), ``owns_output_ring``
     false where the launch shares a materialized chain's outputs."""
@@ -342,6 +367,27 @@ def _analyze_native_gemm_in(
     host = device_ir.host_function
     assert host is not None
     nodes = _tcgen05_aux_detector_mma_nodes(graphs)
+    k_parts_anchor: torch.fx.Node | None = None
+    if len(nodes) > 1:
+        with ExitStack() as kstack:
+            if CompileEnvironment.has_current():
+                assert CompileEnvironment.current() is env
+            else:
+                kstack.enter_context(env)
+            kstack.enter_context(host)
+            node_set = set(nodes)
+            for n in nodes:
+                cand_k = analyze_cute_mma_node(n, device_ir=device_ir)
+                if (
+                    cand_k is not None
+                    and cand_k.k_parts is not None
+                    and cand_k.k_parts.anchor_dot is n
+                    and ({n} | set(cand_k.k_parts.absorbed_dots)) == node_set
+                ):
+                    k_parts_anchor = n
+                    break
+        if k_parts_anchor is not None:
+            nodes = [k_parts_anchor]
     if len(nodes) != 1:
         return None
     (node,) = nodes
@@ -352,13 +398,32 @@ def _analyze_native_gemm_in(
             stack.enter_context(env)
         stack.enter_context(host)
         candidate = analyze_cute_mma_node(node, device_ir=device_ir)
-        if (
-            candidate is None
-            or candidate.requires_accumulator_seed
-            or candidate.operands.output_block_ids
-            not in {tuple(ids) for ids in device_ir.grid_block_ids}
+        if candidate is None or (
+            candidate.requires_accumulator_seed
+            and not (
+                k_parts_anchor is not None
+                and candidate.k_parts is not None
+                and candidate.k_parts.anchor_dot is node
+            )
         ):
             return None
+        grid_key = (
+            candidate.operands.grid_block_ids
+            if allow_swapped_grid
+            else candidate.operands.output_block_ids
+        )
+        if grid_key not in {tuple(ids) for ids in device_ir.grid_block_ids}:
+            return None
+        if (
+            k_parts_anchor is not None
+            and candidate.k_parts is not None
+            and candidate.k_parts.anchor_dot is node
+        ):
+            shape = (
+                shape[0],
+                shape[1],
+                sum(part.k_size for part in candidate.k_parts.parts),
+            )
         stores = analyze_tcgen05_matmul_store_chains(graphs, node)
         if not stores:
             return None
@@ -432,10 +497,17 @@ def _analyze_native_gemm_in(
             # specialization, recorded after seed registration: prove it as
             # the direct-entry seed gate does, over the active runtime
             # arguments.
+            is_store_transposed = (
+                candidate.output_store_analysis is not None
+                and candidate.output_store_analysis.store_transposed
+            )
             with _host_function_tma_proof_scope(env, host):
                 owns_output_ring = all(
                     _tcgen05_tma_destination_is_legal(
-                        env, s, output_column_major=candidate.output_column_major
+                        env,
+                        s,
+                        output_column_major=candidate.output_column_major,
+                        transposed=candidate.operands.swapped or is_store_transposed,
                     )
                     for s, _ in stores
                 )
@@ -443,6 +515,7 @@ def _analyze_native_gemm_in(
                     owns_output_ring
                     and output_count == 1
                     and not candidate.operands.swapped
+                    and not is_store_transposed
                 ):
                     transposed_output_ring = _tcgen05_tma_destination_is_legal(
                         env,

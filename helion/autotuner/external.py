@@ -34,6 +34,12 @@ class UserConfigSpec(ConfigSpec):
     defined, keeping the search space minimal and DSL-agnostic.
     """
 
+    @staticmethod
+    def _config_from_requested_values(values: dict[str, object]) -> Config:
+        # External names and values belong to the supplied fragments. They
+        # can also be Python parameter names or explicitly include None.
+        return Config.from_dict(values)
+
     def _flat_fields(
         self,
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:

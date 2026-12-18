@@ -34,8 +34,9 @@ from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._subclasses import FakeTensor
 import torch.distributed as dist
 from torch.fx.experimental.symbolic_shapes import DimDynamic
+from torch.fx.experimental.symbolic_shapes import RuntimeAssert
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.fx.experimental.symbolic_shapes import StatelessSymbolicContext
+from torch.fx.experimental.symbolic_shapes import StatefulSymbolicContext
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.functions import FloorDiv
@@ -75,9 +76,26 @@ PreparedGuardFactory = typing.Callable[
     ],
     typing.Callable[[typing.Sequence[object]], bool],
 ]
+# (source projections, expected classifier result, another specialization's
+# source projections and expected result) -> predicate over call args
+GivenPreparedGuardFactory = typing.Callable[
+    [
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+    ],
+    typing.Callable[[typing.Sequence[object]], bool],
+]
 # CUDA TMA limits each box dimension to 256 elements. Other descriptor
 # backends have their own legality checks and must not inherit this cap.
 CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE = 256
+# Set while Inductor lowering (``lower_helion_kernel``) binds example inputs
+# whose storage offsets reflect Inductor's coarse unaligned-buffer tracking
+# rather than Dynamo capture's outer FakeTensor offsets.
+_IN_INDUCTOR_LOWERING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_in_inductor_lowering", default=False
+)
 
 
 @dataclasses.dataclass(eq=False)
@@ -220,6 +238,18 @@ class RuntimeInputSpecialization:
     prepared_guard_factory: PreparedGuardFactory | None = dataclasses.field(
         default=None, compare=False, repr=False
     )
+    # The key of another specialization of the kernel, and a factory of this
+    # one's prepared guard that may assume that one holds: a prepared call
+    # checks every specialization of its key on each call, so this guard
+    # need only read the facts that one's expected result leaves open.  It
+    # gets that one's source projections and expected result after its own,
+    # and raises ValueError where it does not apply.  Where the call has no
+    # specialization of the key, or that one assumes another in turn (whose
+    # check would then not be whole), ``prepared_guard_factory`` builds the
+    # guard.
+    prepared_guard_given: tuple[str, GivenPreparedGuardFactory] | None = (
+        dataclasses.field(default=None, compare=False, repr=False)
+    )
     # Captured objects distinguish otherwise identical classifiers between
     # bindings. Retain them, compare only identity, and never serialize them.
     binding_anchors: tuple[object, ...] = dataclasses.field(
@@ -270,27 +300,41 @@ def _is_supported_tensor_input_source(source: Source) -> bool:
 
 
 # Set by the torch.compile HOP lowering on its example inputs: the dims
-# Dynamo's graph keeps static, which the captured trace bound as literals.
+# and non-unit strides Dynamo's graph keeps static, which the captured
+# trace bound as literals.
 HELION_STATIC_DIMS_ATTR = "_helion_static_dims"
+HELION_STATIC_STRIDES_ATTR = "_helion_static_strides"
 
 
 def _static_dims_symbolic_context(
-    tensor: torch.Tensor,
-) -> StatelessSymbolicContext | None:
+    tensor: torch.Tensor, source: Source, shape_env: ShapeEnv
+) -> StatefulSymbolicContext | None:
     """A dynamic-shape fakeification of ``tensor`` that keeps its
-    ``HELION_STATIC_DIMS_ATTR`` dims static (None: the default context)."""
-    static_dims = getattr(tensor, HELION_STATIC_DIMS_ATTR, None)
-    if not static_dims:
+    ``HELION_STATIC_DIMS_ATTR`` dims and ``HELION_STATIC_STRIDES_ATTR``
+    strides static (None: the default context)."""
+    static_dims = getattr(tensor, HELION_STATIC_DIMS_ATTR, None) or ()
+    static_strides = getattr(tensor, HELION_STATIC_STRIDES_ATTR, None) or ()
+    if not static_dims and not static_strides:
         return None
     ndim = tensor.dim()
-    return StatelessSymbolicContext(
+    return StatefulSymbolicContext(
         dynamic_sizes=[
             DimDynamic.STATIC if i in static_dims else DimDynamic.DUCK
             for i in range(ndim)
         ],
-        dynamic_strides=[DimDynamic.INFER_STRIDE] * ndim,
-        constraint_sizes=[None] * ndim,
-        constraint_strides=[None] * ndim,
+        dynamic_strides=[
+            DimDynamic.DYNAMIC if i in static_strides else DimDynamic.INFER_STRIDE
+            for i in range(ndim)
+        ],
+        tensor_source=source,
+        shape_env_to_source_to_symbol_cache={
+            id(shape_env): {
+                TensorPropertySource(
+                    source, TensorProperty.STRIDE, i
+                ).name: sympy.Integer(tensor.stride(i))
+                for i in static_strides
+            }
+        },
     )
 
 
@@ -750,6 +794,46 @@ class _GuardAxioms(dict):
             self._shape_env._version_counter += 1
 
 
+@dataclasses.dataclass(frozen=True)
+class _GuardState:
+    """What a ``_GuardedShapeEnv``'s guards have taught it, as of one moment
+    (``_GuardedShapeEnv.guard_state``): the symbols' replacements and
+    ranges, the axioms, divisibility facts and deferred runtime asserts, the
+    guards' per-symbol counts, and how many guards there are."""
+
+    replacements: dict[sympy.Symbol, sympy.Expr]
+    var_to_range: dict[sympy.Symbol, ValueRanges]
+    axioms: dict[sympy.Expr, sympy.Expr]
+    divisible: frozenset[sympy.Expr]
+    deferred_runtime_asserts: dict[sympy.Symbol | None, tuple[RuntimeAssert, ...]]
+    num_deferred_runtime_asserts: int
+    symbol_guard_counter: dict[sympy.Symbol, int]
+    guards: int
+    #: The symbols known to be sizes (``ShapeEnv.size_like``, before torch
+    #: 2.16), to which an equality adds the symbol it equates.
+    size_like: frozenset[sympy.Symbol]
+    #: The replacements' version counter (torch 2.12 on), which the symbolic
+    #: op memo's keys hold on some torch versions (``restore_guard_state``).
+    replacements_version: int = dataclasses.field(compare=False)
+    #: The symbolic op memo (``ShapeEnv._symop_cache``, torch 2.15 on), whose
+    #: results name the fresh symbols of float arithmetic: an operation must
+    #: keep giving the symbol Helion recorded for it (``tunable_symbols``).
+    symop_cache: dict[tuple[object, ...], object] = dataclasses.field(compare=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class CodegenFacts:
+    """The shape facts a bound kernel's code generation starts from
+    (``CompileEnvironment.codegen_facts``): its ShapeEnv's guard state and
+    the sizes and strides the binding keys on."""
+
+    guards: _GuardState
+    specialized_vars: frozenset[sympy.Symbol]
+    singleton_vars: frozenset[sympy.Symbol]
+    keyed_size_equalities: frozenset[tuple[sympy.Symbol, sympy.Expr]]
+    specialized_strides: frozenset[TensorPropertySource]
+
+
 class _GuardedShapeEnv(ShapeEnv):
     """A ShapeEnv whose cached evaluations are decided by every guard added
     before them.
@@ -769,6 +853,136 @@ class _GuardedShapeEnv(ShapeEnv):
     def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:  # noqa: ANN401
         super().__init__(*args, **kwargs)
         self.axioms = _GuardAxioms(self)
+
+    def guard_state(self) -> _GuardState:
+        """What the guards have taught so far (``restore_guard_state``)."""
+        return _GuardState(
+            replacements=dict(self.replacements),
+            var_to_range=dict(self.var_to_range),
+            axioms=dict(self.axioms),
+            divisible=frozenset(self.divisible),
+            deferred_runtime_asserts={
+                symbol: tuple(asserts)
+                for symbol, asserts in self.deferred_runtime_asserts.items()
+            },
+            num_deferred_runtime_asserts=self.num_deferred_runtime_asserts,
+            symbol_guard_counter=dict(self.symbol_guard_counter),
+            guards=len(self.guards),
+            size_like=frozenset(getattr(self, "size_like", ())),
+            replacements_version=getattr(self, "_replacements_version_counter", 0),
+            symop_cache=dict(getattr(self, "_symop_cache", {})),
+        )
+
+    def learned_since(self, state: _GuardState) -> bool:
+        """Whether a guard since ``state`` taught something: a replacement or
+        range of a symbol ``state`` knew, an axiom, divisibility fact,
+        runtime assert or guard.  Symbols created since, and the caches,
+        don't count."""
+        known = state.var_to_range.keys() | state.replacements.keys()
+        return (
+            len(self.guards) != state.guards
+            or {s: e for s, e in self.replacements.items() if s in known}
+            != state.replacements
+            or {s: self.var_to_range.get(s) for s in state.var_to_range}
+            != state.var_to_range
+            or dict(self.axioms) != state.axioms
+            or self.divisible != state.divisible
+            or self.num_deferred_runtime_asserts != state.num_deferred_runtime_asserts
+            or dict(self.symbol_guard_counter) != state.symbol_guard_counter
+            or {s for s in getattr(self, "size_like", ()) if s in known}
+            != state.size_like
+        )
+
+    def restore_guard_state(self, state: _GuardState) -> None:
+        """Forget what the guards since ``state`` taught: the replacements and
+        ranges they gave the symbols ``state`` knew, and every axiom,
+        divisibility fact, runtime assert and guard added since.  A symbol
+        created since keeps its own entries, which objects made with it may
+        still read, and its name, which no later symbol takes.
+
+        Every result derived since may rest on what is forgotten, so each
+        cache of them starts over: the version counters advance past every
+        value they have had (a SymNode keeps its resolved expression under
+        the counters it saw), the fake tensors' dispatch cache is emptied,
+        and so are ShapeEnv's method caches.  The symbolic op memo goes back
+        to its entries of ``state``, which hold under its replacements: an
+        operation keeps giving the result it gave then."""
+        known = state.var_to_range.keys() | state.replacements.keys()
+        created = {
+            symbol: expr
+            for symbol, expr in self.replacements.items()
+            if symbol not in known
+        }
+        self.replacements.clear()
+        self.replacements.update(state.replacements)
+        self.replacements.update(created)
+        for symbol in [
+            s for s in self.replacements_slocs if s not in self.replacements
+        ]:
+            del self.replacements_slocs[symbol]
+        ranges = {
+            symbol: bound
+            for symbol, bound in self.var_to_range.items()
+            if symbol not in known
+        }
+        self.var_to_range.clear()
+        self.var_to_range.update(state.var_to_range)
+        self.var_to_range.update(ranges)
+        dict.clear(self.axioms)
+        dict.update(self.axioms, state.axioms)
+        self.divisible.clear()
+        self.divisible.update(state.divisible)
+        self.deferred_runtime_asserts.clear()
+        self.deferred_runtime_asserts.update(
+            {
+                symbol: list(asserts)
+                for symbol, asserts in state.deferred_runtime_asserts.items()
+            }
+        )
+        self.num_deferred_runtime_asserts = state.num_deferred_runtime_asserts
+        self.symbol_guard_counter.clear()
+        self.symbol_guard_counter.update(state.symbol_guard_counter)
+        del self.guards[state.guards :]
+        self.fake_tensor_cache.clear()
+        self._resimplify_floor_div_axioms = True
+        # The attributes below differ between the torch versions Helion
+        # supports (2.9 on): the size-like symbols (before 2.16), the
+        # replacements' counter (2.12 on), the ranges' (2.16 on), canonical
+        # forms of unbacked expressions rebuilt from None (2.12 on), and the
+        # symbolic op memo (2.15 on), keyed on the operands and emptied when
+        # the replacements' counter moves, or keyed on that counter too.
+        if hasattr(self, "size_like"):
+            size_like = state.size_like | {
+                symbol for symbol in self.size_like if symbol not in known
+            }
+            self.size_like.clear()
+            self.size_like.update(size_like)
+        if hasattr(self, "_replacements_version_counter"):
+            self._replacements_version_counter += 1
+        if hasattr(self, "_var_to_range_version_counter"):
+            self._var_to_range_version_counter += 1
+        if hasattr(self, "_unbacked_replacements"):
+            self._equality_graph = None
+            self._unbacked_replacements = None
+        self._version_counter += 1
+        self._prev_cache_key = self._get_key()
+        if hasattr(self, "_symop_cache_version"):
+            self._symop_cache = dict(state.symop_cache)
+            self._symop_cache_version = self._replacements_version_counter
+        elif hasattr(self, "_symop_cache"):
+            self._symop_cache = {
+                (*key[:-1], self._replacements_version_counter): value
+                for key, value in state.symop_cache.items()
+                if key[-1] == state.replacements_version
+            }
+        # Some of ShapeEnv's method caches keep a decision for good, keyed on
+        # no version (``_cached_evaluate_expr``, ``_maybe_guard_rel``): one
+        # that a forgotten guard made would skip making the guard again.  The
+        # caches are shared by every ShapeEnv, which recompute what they held.
+        for member in vars(ShapeEnv).values():
+            clear = getattr(member, "cache_clear", None)
+            if callable(clear):
+                clear()
 
     def _create_symbolic_sizes_strides_storage_offset(
         self,
@@ -840,6 +1054,7 @@ class CompileEnvironment:
         index_dtype: torch.dtype | None = None,
         wide_empty_grid: bool = False,
         is_distributed: bool = False,
+        symbolic_storage_offsets: bool = False,
     ) -> None:
         from ..autotuner.config_spec import ConfigSpec
 
@@ -847,6 +1062,15 @@ class CompileEnvironment:
         # pyrefly: ignore [read-only]
         self.device = device
         self.settings = settings
+        # Trace each tensor argument that would be traced at a concrete storage
+        # offset (every one with static shapes; with dynamic shapes, one whose
+        # dims are all static, and one that starts its storage on a PyTorch
+        # that keeps a zero offset static) at a symbolic storage offset
+        # instead, its sizes and strides the argument's: a proof then holds at
+        # every offset a call's tensor may start at, which the binding does not
+        # key (``_at_symbolic_storage_offset``).  A probe binding sets it,
+        # never a binding that compiles.
+        self.symbolic_storage_offsets = symbolic_storage_offsets
         self.index_dtype: torch.dtype = (
             index_dtype or settings.index_dtype or torch.int32
         )
@@ -1055,6 +1279,10 @@ class CompileEnvironment:
         # its hints are the ones that trace chose, recorded here so that code
         # generation refuses them whether or not the FakeTensor is still alive.
         self._binds_outer_trace_inputs = False
+        # Set when bound inside Inductor lowering (``inductor_lowering_context``)
+        # so runtime-only pointer-alignment rewrites stay consistent with Dynamo
+        # capture's host semantic fingerprint.
+        self._binds_inductor_lowering = _IN_INDUCTOR_LOWERING.get()
         # With ``Backend.orders_overlapping_inputs``: the fake storage id of
         # each tensor argument that overlaps an earlier one at runtime, mapped
         # to that one's, for the barrier walks (``_storage_ids``) and the tile
@@ -2959,6 +3187,15 @@ class CompileEnvironment:
         owner = self.tensor_alignment_owner(tensor)
         return owner is not None and owner[0] not in symbolic
 
+    @staticmethod
+    @contextlib.contextmanager
+    def inductor_lowering_context() -> typing.Iterator[None]:
+        token = _IN_INDUCTOR_LOWERING.set(True)
+        try:
+            yield
+        finally:
+            _IN_INDUCTOR_LOWERING.reset(token)
+
     def exact_input_metadata_holds(self) -> bool:
         """Whether the binding's exact input sizes and strides hold in every
         call the code being generated serves, so that their trace hints are
@@ -4473,6 +4710,8 @@ class CompileEnvironment:
         assert outer_se is not None
         expr = s.node.expr
         assert isinstance(expr, sympy.Expr)
+        if isinstance(expr, sympy.Integer):
+            return int(expr)
         cache_key = (id(outer_se), expr)
         cached = self._foreign_symint_cache.get(cache_key)
         if cached is not None:
@@ -4544,14 +4783,25 @@ class CompileEnvironment:
                 dtype=tensor.dtype,
                 device=tensor.device,
             )
+            if self.symbolic_storage_offsets:
+                result = self._at_symbolic_storage_offset(result, source)
         else:
             result = self.fake_mode.fake_tensor_converter.from_real_tensor(
                 self.fake_mode,
                 tensor,
                 shape_env=self.shape_env,
                 source=source,
-                symbolic_context=_static_dims_symbolic_context(tensor),
+                symbolic_context=_static_dims_symbolic_context(
+                    tensor, source, self.shape_env
+                ),
             )
+            # a concrete offset: the tensor's dims are all static (or it has
+            # none), or it starts its storage on a PyTorch that keeps a zero
+            # offset static with dynamic sizes (pytorch/pytorch#208616)
+            if self.symbolic_storage_offsets and not isinstance(
+                result.storage_offset(), torch.SymInt
+            ):
+                result = self._at_symbolic_storage_offset(result, source)
         result = self.backend.normalize_input_fake_tensor(result)
         previous_source = self.input_sources.get(result)
         if previous_source is not None and previous_source != source:
@@ -4568,6 +4818,40 @@ class CompileEnvironment:
                         f"{source.local_name}_size{i}", integer=True
                     )
         return result
+
+    def _at_symbolic_storage_offset(
+        self, tensor: torch.Tensor, source: Source
+    ) -> torch.Tensor:
+        """``tensor``'s sizes and strides at a storage offset that is a symbol
+        of its own (``symbolic_storage_offsets``): a view of a fresh storage
+        that holds it past that many elements.  The symbol's hint is 16 bytes
+        in, an aligned offset other than 0, which guards on it evaluate at;
+        the symbol admits 0 (it is not declared positive)."""
+        hint = max(1, 16 // tensor.element_size())
+        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+        offset = self.shape_env.create_symintnode(
+            self.shape_env.create_symbol(
+                hint,
+                offset_source,
+                dynamic_dim=DimDynamic.DYNAMIC,
+                # not positive: offset 0 is one of the offsets, so a comparison
+                # with it records a guard rather than folding to False
+                positive=None,
+                do_not_specialize_zero_one=True,
+            ),
+            hint=hint,
+            source=offset_source,
+        )
+        extent = (
+            1
+            + sum(
+                (n - 1) * s for n, s in zip(tensor.size(), tensor.stride(), strict=True)
+            )
+            if tensor.numel()
+            else 0
+        )
+        storage = torch.empty(offset + extent, dtype=tensor.dtype, device=tensor.device)
+        return storage.as_strided(tensor.size(), tensor.stride(), offset)
 
     def try_concretize_symint(self, size: int | torch.SymInt) -> int | torch.SymInt:
         """Convert a SymInt to a plain int when the value is provably concrete.
@@ -5070,6 +5354,41 @@ class CompileEnvironment:
         assert isinstance(n, int)
         return n
 
+    def codegen_facts(self) -> CodegenFacts:
+        """The shape facts as they are, for ``restore_codegen_facts``."""
+        assert isinstance(self.shape_env, _GuardedShapeEnv)
+        return CodegenFacts(
+            guards=self.shape_env.guard_state(),
+            specialized_vars=frozenset(self.specialized_vars),
+            singleton_vars=frozenset(self.singleton_vars),
+            keyed_size_equalities=frozenset(self.keyed_size_equalities),
+            specialized_strides=frozenset(self.specialized_strides),
+        )
+
+    def restore_codegen_facts(self, facts: CodegenFacts) -> None:
+        """Return the shape facts to ``facts``: the guards recorded since, and
+        the sizes and strides they keyed (``resolve_broadcast_dim``'s size 1,
+        ``is_singleton_size``), are forgotten.  Facts as they were are left
+        alone, the ShapeEnv's caches with them."""
+        assert isinstance(self.shape_env, _GuardedShapeEnv)
+        if not self.shape_env.learned_since(facts.guards) and (
+            self.specialized_vars,
+            self.singleton_vars,
+            self.keyed_size_equalities,
+            self.specialized_strides,
+        ) == (
+            facts.specialized_vars,
+            facts.singleton_vars,
+            facts.keyed_size_equalities,
+            facts.specialized_strides,
+        ):
+            return
+        self.shape_env.restore_guard_state(facts.guards)
+        self.specialized_vars = set(facts.specialized_vars)
+        self.singleton_vars = set(facts.singleton_vars)
+        self.keyed_size_equalities = set(facts.keyed_size_equalities)
+        self.specialized_strides = set(facts.specialized_strides)
+
     def is_singleton_size(self, size: int | torch.SymInt) -> bool:
         """Specialize input singletons without fixing configurable tile extents.
 
@@ -5252,6 +5571,25 @@ class CompileEnvironment:
     @staticmethod
     def has_current() -> bool:
         return tls.env is not None
+
+    def fixed_block_id(self, size: sympy.Symbol) -> int | None:
+        """The block whose fixed size is the host value ``size`` -- a tile
+        loop over an int argument or a global, ``hl.tile(n,
+        block_size=block)`` -- when exactly one block has it.
+
+        The size of such a tile is its block's own symbol to the tracer,
+        and PyTorch 2.16 hands the lowering the host value's symbol
+        instead (its ``SymNode.expr`` replaces through the shape
+        environment before caching): ``get_block_id`` knows the first
+        alone.  Two blocks of one host value are not told apart here."""
+        blocks = [
+            info.block_id
+            for info in self.block_sizes
+            if isinstance(info.block_size_source, FixedBlockSizeSource)
+            and isinstance(info.block_size_source.value, torch.SymInt)
+            and _symint_expr(info.block_size_source.value) == size
+        ]
+        return blocks[0] if len(blocks) == 1 else None
 
     def get_block_id(self, size: int | torch.SymInt | sympy.Basic) -> int | None:
         """
@@ -5688,6 +6026,11 @@ class BlockSizeInfo:
         spec = CompileEnvironment.current().config_spec
         with contextlib.suppress(KeyError):
             spec.block_sizes.block_id_lookup(self.block_id).update_max(value)
+
+    def update_default_floor(self, value: int) -> None:
+        spec = CompileEnvironment.current().config_spec
+        with contextlib.suppress(KeyError):
+            spec.block_sizes.block_id_lookup(self.block_id).update_default_floor(value)
 
 
 class BlockSizeSource:

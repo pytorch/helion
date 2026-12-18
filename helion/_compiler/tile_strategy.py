@@ -43,6 +43,7 @@ from .device_function import DeviceFunction
 from .device_function import TensorArg
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
+from .loop_bounds import whole_tile_loops
 from .program_id import FlatProgramIDs
 from .program_id import ForEachProgramID
 from .program_id import L2GroupingProgramIDs
@@ -1439,10 +1440,12 @@ class TileStrategy:
 
     @staticmethod
     def get_tl_range_options(
-        config: Config, block_idx: int
+        config: Config, block_idx: int, *, program_ids: bool = False
     ) -> list[tuple[str, object]]:
         """The ``tl.range`` options (name, value) of the loop over ``block_idx``:
-        unroll factor, warp specialization, num_stages and the rest, from config."""
+        unroll factor, warp specialization, num_stages and the rest, from config.
+        ``program_ids``: the loop is a persistent kernel's range over its
+        program ids (``get_range_call_str``)."""
         env = CompileEnvironment.current()
         kwargs: list[tuple[str, object]] = []
 
@@ -1511,6 +1514,15 @@ class TileStrategy:
                         max(1, unrolled_iterations), range_num_stages
                     )
 
+        if TileStrategy.takes_loop_num_stages(block_idx):
+            stages = range_num_stages or num_stages
+            if (
+                adjusted := env.backend.loop_pipeline_stages(
+                    config, block_idx, stages, program_ids=program_ids
+                )
+            ) != stages:
+                range_num_stages = adjusted
+
         if range_unroll_factor > 0:
             kwargs.append(("loop_unroll_factor", range_unroll_factor))
         if range_warp_specialize is not None:
@@ -1546,11 +1558,27 @@ class TileStrategy:
         return kwargs
 
     @staticmethod
-    def get_tl_range_kwargs(config: Config, block_idx: int) -> list[str]:
+    def takes_loop_num_stages(block_idx: int) -> bool:
+        """Whether a device loop over ``block_idx`` can get a per-loop
+        ``num_stages``: its block has a ``range_num_stages`` slot, and the
+        slot is not pinned for triton#8259 (a loop that reads and writes
+        argument storage; ``RangeNumStagesSpec.pinned``)."""
+        specs = CompileEnvironment.current().config_spec.range_num_stages
+        return (
+            block_idx in specs.valid_block_ids()
+            and not specs.block_id_lookup(block_idx).pinned
+        )
+
+    @staticmethod
+    def get_tl_range_kwargs(
+        config: Config, block_idx: int, *, program_ids: bool = False
+    ) -> list[str]:
         """``get_tl_range_options`` as ``tl.range`` keyword arguments."""
         return [
             f"{name}={value}"
-            for name, value in TileStrategy.get_tl_range_options(config, block_idx)
+            for name, value in TileStrategy.get_tl_range_options(
+                config, block_idx, program_ids=program_ids
+            )
         ]
 
     @staticmethod
@@ -1558,7 +1586,9 @@ class TileStrategy:
         """The stages of the ``tl.range`` loop over ``block_idx``: its
         ``num_stages`` option, else the kernel's."""
         options = dict(TileStrategy.get_tl_range_options(config, block_idx))
-        return cast("int", options.get("num_stages", config.num_stages))
+        if "num_stages" in options:
+            return cast("int", options["num_stages"])
+        return CompileEnvironment.current().backend.kernel_num_stages(config)
 
     @staticmethod
     def get_range_call_str(
@@ -1598,7 +1628,9 @@ class TileStrategy:
         if use_static_range:
             return f"tl.static_range({', '.join(range_args)})"
 
-        range_kwargs = TileStrategy.get_tl_range_kwargs(config, block_ids[0])
+        range_kwargs = TileStrategy.get_tl_range_kwargs(
+            config, block_ids[0], program_ids=program_ids
+        )
         return f"tl.range({', '.join(range_args + range_kwargs)})"
 
     def user_size(self, block_index: int) -> sympy.Expr:
@@ -3796,6 +3828,20 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             return expr_from_string(x)
         raise NotImplementedError(f"{type(x)} is not implemented.")
 
+    @staticmethod
+    def _whole_tile_loops(
+        state: CodegenState, block_sizes: Sequence[SymIntLike]
+    ) -> list[bool]:
+        """Per loop dim, whether the arithmetic computing the device loop's
+        bounds proves every tile whole (``loop_bounds``), so its mask can go
+        although the extent is not static; False where the backend does not
+        take that proof or the loop's node is not at hand."""
+        if not CompileEnvironment.current().backend.elides_tile_masks_by_loop_bounds():
+            return [False] * len(block_sizes)
+        return whole_tile_loops(
+            state.fx_node, block_sizes, CompileEnvironment.current().index_dtype
+        )
+
     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
         # TODO(jansel): refactor this to share code with codegen_grid
         block_ids = self.block_ids
@@ -3818,12 +3864,32 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             steps = [None] * len(block_ids)
         assert isinstance(steps, list)
         assert isinstance(proxy_ends, list)
+        whole_tiles = self._whole_tile_loops(state, block_sizes)
         block_id_to_info = {}
         tracker = ThreadAxisTracker()
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
-        for block_idx, block_size, begin, end, step, proxy_end in self._reorder(
-            [*zip(block_ids, block_sizes, begins, ends, steps, proxy_ends, strict=True)]
+        for (
+            block_idx,
+            block_size,
+            begin,
+            end,
+            step,
+            proxy_end,
+            whole_tile,
+        ) in self._reorder(
+            [
+                *zip(
+                    block_ids,
+                    block_sizes,
+                    begins,
+                    ends,
+                    steps,
+                    proxy_ends,
+                    whole_tiles,
+                    strict=True,
+                )
+            ]
         ):
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
@@ -3904,6 +3970,8 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 loop_origin=offset_var,
                 thread_axis=axis if uses_thread_axis else None,
                 block_size_var=bs if uses_thread_axis else None,
+                # The proof is of tiles a block apart.
+                whole_tiles=whole_tile and _unit_grid_step(step),
             )
             if mask_statement is not None:
                 extra_body.append(mask_statement)
@@ -3969,12 +4037,17 @@ class NDTileStrategy(_BaseNDTileStrategy):
         thread_axis: int | None = None,
         block_size_var: str | None = None,
         loop_origin: str | None = None,
+        whole_tiles: bool = False,
     ) -> ast.stmt | None:
-        """Build the bounds mask for one tile axis."""
+        """Build the bounds mask for one tile axis.
+
+        ``whole_tiles``: a device loop's bounds prove its extent a multiple
+        of ``block_size`` (``_whole_tile_loops``) where the extent itself is
+        not a known one."""
         env = CompileEnvironment.current()
         if (
             not env.backend.force_tile_mask()
-            and env.block_sizes[block_idx].known_multiple(block_size)
+            and (whole_tiles or env.block_sizes[block_idx].known_multiple(block_size))
             and not env.is_jagged_tile(block_idx)
             and not (
                 env.backend.launches_surplus_tile_threads()
@@ -4180,13 +4253,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         # when the block has a lane loop and its ``elements_per_thread`` is
         # divisible by the picked V (``codegen_device_loop`` then partitions
         # the lane loop into outer (epT/V) x inner constexpr V so memory_ops
-        # can hoist a single ``cute.arch.load(..., V)`` per outer-lane iter),
-        # the V-loop and lane body the memory emitters splice packets into,
-        # and the thread-block-cluster split of the axis (``cute_cluster_n``:
-        # the axis's elements are divided across ``cl`` cluster CTAs in
-        # addition to the CTA's own threads, applied only to a single
-        # lane-looped axis when the tile covers the full extent and all
-        # sibling axes have thread extent 1; see ``_maybe_apply_cluster_split``).
+        # can hoist a single ``cute.arch.load(..., V)`` per outer-lane iter)
+        # and the V-loop and lane body the memory emitters splice packets
+        # into.
         for block_id in block_ids:
             fn.register_lane(block_id)
         # Per-block lane layout ("blocked" | "strided") from the
@@ -4195,6 +4264,17 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         self._cute_lane_layout_by_block: dict[int, str] = {}
         # Lazy one-shot guard for ``_maybe_apply_cluster_split``.
         self._cute_cluster_checked: bool = False
+        # The thread-block-cluster split of this strategy's loops
+        # (``cute_cluster_n``), block id -> cluster width: the axis's
+        # elements are divided across that many cluster CTAs in addition to
+        # the CTA's own threads, applied only to a single lane-looped axis
+        # when the tile covers the full extent and all sibling axes have
+        # thread extent 1 (see ``_maybe_apply_cluster_split``).  It is kept
+        # here and not in the block's ``LaneLoopContext``, which the
+        # strategies of ``hl.tile(n, block_size=bn)`` and ``hl.tile([n, k],
+        # block_size=[bn, bk])`` share: the split was checked for the loops
+        # of one strategy, and every CTA runs the other's whole.
+        self._cute_cluster_n_by_block: dict[int, int] = {}
         if not mma_mode:
             env_local = CompileEnvironment.current()
             cute_vec_widths_cfg = cast(
@@ -4363,6 +4443,11 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             return
         env.backend.apply_lane_cluster_split(self, state)
 
+    def lane_cluster_n(self, block_id: int) -> int:
+        """Thread-block-cluster width this strategy's loops divide
+        ``block_id`` by, or 1 when they are not cluster-split."""
+        return self._cute_cluster_n_by_block.get(block_id, 1)
+
     def _elements_per_thread_for_block(self, block_id: int) -> int:
         """Elements per thread for *block_id* (derived from num_threads and
         the cluster split)."""
@@ -4379,7 +4464,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             return 1
         bs = self._configured_block_size_int(self.block_size[idx])
         assert isinstance(bs, int)  # validated by _thread_extent_for_axis
-        return max(1, bs // nt) // self.lane_context(block_id).cluster_n
+        return max(1, bs // nt) // self.lane_cluster_n(block_id)
 
     def _thread_extent_for_axis(
         self, block_id: int, block_size: SymIntLike
@@ -4477,7 +4562,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             self.mma_mode
             or block_id not in self.block_ids
             or block_id in self.inactive_block_ids
-            or self.lane_context(block_id).cluster_n > 1
+            or self.lane_cluster_n(block_id) > 1
         ):
             return None
         block_size = self.block_size[self.block_ids.index(block_id)]
@@ -5130,7 +5215,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             # layout applies within the slice unchanged
             # (``_elements_per_thread_for_block`` already divides by the
             # cluster width).
-            lane_cluster_n = self.lane_context(block_idx).cluster_n
+            lane_cluster_n = self.lane_cluster_n(block_idx)
             if lane_cluster_n > 1:
                 assert uses_thread_axis and isinstance(static_extent, int)
                 cluster_block = self._configured_block_size_int(block_size)

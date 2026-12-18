@@ -180,6 +180,15 @@ def _(state: CodegenState) -> ast.AST:
             raise exc.InvalidIndexingType(repr(val))
     output = state.fake_value
     assert isinstance(output, torch.Tensor)
+    value = state.proxy_arg(0)
+    assert isinstance(value, torch.Tensor)
+    # A value of one element may be a scalar in the code, which takes no
+    # subscript by its typed dims
+    block = state.tile_strategy.one_element_block(
+        state.ast_arg(0), value.shape, output.size()
+    )
+    if block is not None:
+        return block
     keys = state.tile_strategy.physical_keys(output.size(), output_keys)
     return expr_from_string(
         f"{{base}}[{', '.join(keys)}]",

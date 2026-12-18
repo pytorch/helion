@@ -6991,7 +6991,10 @@ def test_a_search_told_the_pipeline_returns_a_joined_launch_on_device() -> None:
         static_shapes=True,
         index_dtype=torch.int32,
         autotune_effort="quick",
-        autotune_budget_seconds=150,
+        # The default search at this effort (HeuristicSearch) times up to 100
+        # configs, compiled and timed here one after another, for as long as
+        # its time budget lasts: the budget ends it after about a minute.
+        autotune_budget_seconds=60,
         autotune_benchmark_subprocess=False,
         autotune_config_overrides={"cross_loop_pipeline": "companion"},
     )

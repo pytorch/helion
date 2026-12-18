@@ -9,6 +9,8 @@ dtypes are checked against eager's by the harness.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import field
+from typing import Any
 
 import torch
 from torch.utils._pytree import tree_flatten
@@ -27,6 +29,9 @@ class Check:
     max_rel: float = 0.0
     mismatches: int = 0
     numel: int = 0
+    # Further references the output was checked against (an operator's
+    # second gate), each as its own Check's fields; ``passed`` covers them.
+    gates: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def compare(actual: object, expected: object, rtol: float, atol: float) -> Check:

@@ -323,7 +323,11 @@ def prepare_cute_simt_gemm_loads(cg: GenerateAST, graph: torch.fx.Graph) -> None
     env = CompileEnvironment.current()
     for node in graph.nodes:
         candidate = analyze_cute_mma_node(node, graphs=cg.codegen_graphs)
-        if candidate is None or candidate.requires_accumulator_seed:
+        if (
+            candidate is None
+            or candidate.requires_accumulator_seed
+            or candidate.operands.requires_pure_tma_tcgen05
+        ):
             continue
         operands = candidate.operands
         if operands.lhs.source_fake.dtype != torch.float32:

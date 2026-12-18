@@ -346,7 +346,11 @@ class SearchSpaceTracker:
         self._seen_keys.add(canonical_config_id(config))
         for name, dim in self._dimensions.items():
             value = _extract_feature_value(config, name)
-            if value is not None:
+            # None is "not applicable", except where it is one of the
+            # dimension's choices (maxnreg: no limit).
+            if value is not None or (
+                dim.possible_values is not None and None in dim.possible_values
+            ):
                 dim.observe(value)
 
     def record_invalid(self, count: int = 1) -> None:
@@ -380,11 +384,14 @@ def _extract_feature_value(config: Config, feature_name: str) -> object:
     # List-valued config attributes are coerced to a hashable tuple.
     if feature_name in ("block_sizes", "loop_orders", "l2_groupings", "flatten_loops"):
         return tuple(getattr(config, feature_name))
-    # ``pallas_loop_type`` is stored in the config dict, not as an attribute.
-    if feature_name == "pallas_loop_type":
-        return config.get("pallas_loop_type")
-    # Generic scalar tunables (pid_type, num_warps, num_stages, maxnreg, ...).
-    return getattr(config, feature_name, None)
+    # Generic tunables (pid_type, num_warps, num_stages, maxnreg, ...).
+    value = getattr(config, feature_name, None)
+    if value is None:
+        # A backend's own keys (per-block lists among them) have no
+        # attribute on Config: they are only in its dict, and would
+        # otherwise count as never tested.
+        value = config.get(feature_name)
+    return value
 
 
 def analyze_search_space(

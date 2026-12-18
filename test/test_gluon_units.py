@@ -46,6 +46,7 @@ from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
 from helion._testing.gluon_kernels import nvfp4_mm
+from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import scale_then_chunked_wx
 from helion._testing.gluon_kernels import scale_then_nested_wx
 from helion._testing.gluon_kernels import scale_then_two_wx
@@ -2980,6 +2981,32 @@ class TestPacedFill(TestCase):
         # No put (a claimer): unchanged.
         self.assertEqual(run("w = 0"), ["w = 0"])
 
+    def test_a_channel_without_a_paced_put_owes_nothing(self) -> None:
+        """A channel whose puts all follow the kept wait (or that only skips in
+        the paced run) gets no flush and no counters: its pace barrier, which
+        nothing would then wait on or arrive at, is not declared.  Declared, its
+        one use was its init: Triton's allocator gave those bytes, an mbarrier
+        never invalidated, to slot 0 of a ring buffer, whose row 0 then read
+        back as barrier words (the ring row-0 NaN)."""
+
+        def put(c: int) -> str:
+            return f"_helion_ring.ring_put(r, _helion_ring_full{c}, e, s, 2, d, c, True, 8, b)"
+
+        skip1 = "_helion_ring.ring_skip(_helion_ring_full1, e, s, 2, 8)"
+        body = ast.parse(
+            f"{put(0)}\nfor j in y:\n    {skip1}\n{put(0)}\nw = 0\n{put(1)}"
+        ).body
+        out = gluon_ring._paced_fill(body, [0, 1], 1, {"w"}, ast.Constant(True))
+        code = "\n".join(ast.unparse(st) for st in out)
+        self.assertEqual(code.count("ring_put_paced("), 2)
+        self.assertIn("_helion_ring_full0, _helion_ring_pace0", code)
+        for name in ("_helion_ring_pace1", "_helion_ring_paced1", "_helion_ring_run1"):
+            self.assertNotIn(name, code)
+        # The skip stays (a flush of channel 0 ahead of it would forward a step);
+        # the plain put after the wait is channel 1's only put.
+        self.assertIn(f"for j in y:\n    {skip1}", code)
+        self.assertTrue(code.endswith(f"w = 0\n{put(1)}"))
+
 
 class TestLayoutSemantic(TestCase):
     def test_an_op_consumes_its_operands_once(self) -> None:
@@ -3011,6 +3038,20 @@ class TestLayoutSemantic(TestCase):
             self.assertIsNot(consume([own], fresh=True)[0], own)
             self.assertIsNot(consume([other])[0], other)
         self.assertEqual(copies, [own, other])
+
+    def test_product_with_zero_is_constant(self) -> None:
+        """As Triton's axis info (``MulIOp``'s constant value), a product with a
+        zero is the constant 0 over its whole shape: ``h + cols[None, :] * 0`` (a
+        scalar index spread over a row) stays constant along the row, so an
+        address adding ``cols`` keeps the row's contiguous run."""
+        ai, binary = gluon_layout._AI, gluon_layout._binary_ai
+        shape = [1, 256]
+        cols = ai((1, 256), (1, 1 << 62), (1, 1))  # cols[None, :]
+        spread = binary("mul", cols, ai.constant(0, shape), 1, shape)
+        self.assertEqual(spread, ai.constant(0, shape))
+        index = binary("add", spread, ai.unknown([]).splat(shape), 1, shape)
+        self.assertEqual(index.const, (1, 256))
+        self.assertEqual(binary("add", index, cols, 1, shape).contig, (1, 256))
 
     def test_reduction_takes_lane_rows_into_registers(self) -> None:
         """A [128, 16] tensor-memory tile (a row per thread, warps along the
@@ -3097,6 +3138,54 @@ def _gather_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     for tile_b in hl.tile(rows.size(0), block_size=1):
         out[tile_b.begin, :, :] = cache[:64, rows[tile_b.begin, :]]
     return out
+
+
+class TestLoopDots(TestCase):
+    @skipIfRefEager("generates code")
+    def test_flash_loop_dots(self) -> None:
+        """Flash attention's loop dots (``paired_attention``) issue
+        asynchronously: each score is read (waiting on its MMA's barrier, its
+        restaged operands live until then) at its first use; the rescaled
+        accumulator is read at the next step's rescale and after the loop (only
+        that read waits: in the loop the score reads already did, as the step's
+        score MMAs issue after the previous step's P V products, and so did the
+        P restages' waits); the second P V product accumulates onto the first's
+        tensor memory (no read or put between them); and both score MMAs read
+        one staged Q."""
+        args = (
+            torch.empty([128, 128], dtype=torch.bfloat16),
+            torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
+            torch.empty([5, 2, 64, 128], dtype=torch.bfloat16),
+        )
+        config = helion.Config(block_sizes=[], num_warps=4, indexing="pointer")
+        with gluon_cpu_codegen():
+            code = paired_attention.bind(args).to_triton_code(config)
+        mmas = re.findall(r"tmem_dot\((.*), (\w+)\)\n", code)
+        self.assertEqual([sync for _, sync in mmas], ["False"] * 4)
+        self.assertEqual(code.count("acc_alloc(64, 128)"), 1)
+        self.assertRegex(code, r"acc_put\(tmem_acc\w*, acc\)\n(\s*#.*\n)*\s*for ")
+        reads = re.findall(
+            r"(\w+) = _helion_gluon\.acc_get\((\w+)(?:, (\w+), (\w+))?(?:, (\w+))?\)",
+            code,
+        )
+        self.assertEqual([r[0] for r in reads], ["s_a", "s_b", "acc_copy_0", "acc"])
+        # Each read waits on the barrier and count its MMA arrives on (the last
+        # two: the second P V product's), after the second score MMA issues.
+        for (call, _), (_, tm, done, count, ops) in zip(
+            mmas[:2], reads[:2], strict=True
+        ):
+            self.assertIn(f", {tm}, 1, {done}, {count}, 1", call)
+            self.assertIn(f"{ops} = _helion_gluon.tmem_dot({call}", code)
+            self.assertNotIn(done, call.split(tm)[0])
+        self.assertEqual(reads[2][2:], ("", "", ""))
+        self.assertEqual(reads[3][4], "")
+        self.assertIn(f", {reads[3][2]}, {reads[3][3]}, 1", mmas[3][0])
+        self.assertEqual([m.count(", 0, 1)") for m, _ in mmas[2:]], [2, 2])
+        self.assertEqual(code.count("stage(q_tile"), 1)
+        self.assertLess(code.index(mmas[1][0]), code.index("s_a = _helion_gluon"))
+        pv = code[code.index(mmas[2][0]) : code.index(mmas[3][0])]
+        self.assertNotIn("acc_get(", pv)
+        self.assertNotIn("acc_put(", pv)
 
 
 class TestRowGathers(TestCase):

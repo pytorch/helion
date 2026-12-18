@@ -5325,6 +5325,7 @@ class AllocationRegion:
     # Distinct coordinates of ``layout`` are distinct addresses in every call
     # (``TileAccess.layout_is_injective``).
     injective: bool = False
+    element_size: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -8637,6 +8638,7 @@ def _allocation_region_from_bounds(
 ) -> AllocationRegion:
     shape = access.tensor_shape
     strides = access.tensor_strides
+    element_size = _element_size(access)
     if any(begin >= end for begin, end in bounds):
         return AllocationRegion(
             (access.storage_offset, access.storage_offset),
@@ -8645,6 +8647,7 @@ def _allocation_region_from_bounds(
             bounds,
             all(exact_dimensions),
             access.layout_is_injective,
+            element_size=element_size,
         )
 
     address_begin = access.storage_offset
@@ -8677,6 +8680,79 @@ def _allocation_region_from_bounds(
         bounds,
         coordinates_are_exact,
         access.layout_is_injective,
+        element_size=element_size,
+    )
+
+
+def disjoint_2d_row_major_column_slices(
+    *,
+    left_row_stride_bytes: int,
+    left_offset_bytes: int,
+    left_col_begin_bytes: int,
+    left_col_end_bytes: int,
+    right_row_stride_bytes: int,
+    right_offset_bytes: int,
+    right_col_begin_bytes: int,
+    right_col_end_bytes: int,
+) -> bool:
+    """Prove two 2-D row-major column slices sharing an outer byte row stride
+    touch disjoint column byte intervals modulo ``row_stride_bytes``.
+
+    Both slices must stay within a single row (no wraparound past
+    ``row_stride_bytes``), so disjoint residue intervals guarantee no common
+    byte across any pair of rows.
+    """
+    if (
+        left_row_stride_bytes <= 0
+        or left_row_stride_bytes != right_row_stride_bytes
+        or left_offset_bytes < 0
+        or right_offset_bytes < 0
+        or not (0 <= left_col_begin_bytes <= left_col_end_bytes)
+        or not (0 <= right_col_begin_bytes <= right_col_end_bytes)
+    ):
+        return False
+    row_bytes = left_row_stride_bytes
+    l_base = left_offset_bytes % row_bytes
+    r_base = right_offset_bytes % row_bytes
+    l_start = l_base + left_col_begin_bytes
+    l_end = l_base + left_col_end_bytes
+    r_start = r_base + right_col_begin_bytes
+    r_end = r_base + right_col_end_bytes
+    return (
+        l_end <= row_bytes
+        and r_end <= row_bytes
+        and (l_end <= r_start or r_end <= l_start)
+    )
+
+
+def _comparable_intervals(
+    left: AllocationRegion,
+    right: AllocationRegion,
+) -> tuple[tuple[int, int], tuple[int, int], int | None] | None:
+    """Return ``(left_interval, right_interval, unit_bytes)`` in common units.
+
+    Regions with equal ``element_size`` (including synthetic untyped regions
+    where both are ``None``) stay in their shared element units; regions with
+    distinct positive element sizes are scaled to byte intervals
+    (``unit_bytes=1``); comparing a typed region against an untyped one
+    declines (``None``).
+    """
+    left_interval = left.address_interval
+    right_interval = right.address_interval
+    if left_interval is None or right_interval is None:
+        return None
+    l_es = left.element_size
+    r_es = right.element_size
+    if l_es is None and r_es is None:
+        return left_interval, right_interval, None
+    if l_es is None or r_es is None or l_es <= 0 or r_es <= 0:
+        return None
+    if l_es == r_es:
+        return left_interval, right_interval, l_es
+    return (
+        (left_interval[0] * l_es, left_interval[1] * l_es),
+        (right_interval[0] * r_es, right_interval[1] * r_es),
+        1,
     )
 
 
@@ -8684,17 +8760,51 @@ def allocation_regions_may_overlap(
     left: AllocationRegion,
     right: AllocationRegion,
 ) -> bool:
-    left_interval = left.address_interval
-    right_interval = right.address_interval
-    if left_interval is not None and right_interval is not None:
+    comparable = _comparable_intervals(left, right)
+    if comparable is not None:
+        left_interval, right_interval, _unit = comparable
         if (
             left_interval[1] <= right_interval[0]
             or right_interval[1] <= left_interval[0]
         ):
             return False
+    if (
+        left.layout is not None
+        and right.layout is not None
+        and left.element_size is not None
+        and right.element_size is not None
+        and left.element_size > 0
+        and right.element_size > 0
+        and len(left.coordinate_bounds) == 2
+        and len(right.coordinate_bounds) == 2
+    ):
+        _ls, left_strides, left_offset = left.layout
+        _rs, right_strides, right_offset = right.layout
+        if (
+            len(left_strides) == 2
+            and len(right_strides) == 2
+            and left_strides[1] == 1
+            and right_strides[1] == 1
+        ):
+            l_es = left.element_size
+            r_es = right.element_size
+            l_col_begin, l_col_end = left.coordinate_bounds[1]
+            r_col_begin, r_col_end = right.coordinate_bounds[1]
+            if disjoint_2d_row_major_column_slices(
+                left_row_stride_bytes=left_strides[0] * l_es,
+                left_offset_bytes=left_offset * l_es,
+                left_col_begin_bytes=l_col_begin * l_es,
+                left_col_end_bytes=l_col_end * l_es,
+                right_row_stride_bytes=right_strides[0] * r_es,
+                right_offset_bytes=right_offset * r_es,
+                right_col_begin_bytes=r_col_begin * r_es,
+                right_col_end_bytes=r_col_end * r_es,
+            ):
+                return False
     return not (
         left.layout is not None
         and left.layout == right.layout
+        and left.element_size == right.element_size
         and left.injective
         and right.injective
         and left.coordinate_bounds
@@ -8711,20 +8821,19 @@ def allocation_regions_may_overlap(
 
 
 def _region_must_cover(cover: AllocationRegion, target: AllocationRegion) -> bool:
-    cover_interval = cover.address_interval
-    target_interval = target.address_interval
-    if (
-        cover.is_exact_contiguous
-        and cover_interval is not None
-        and target_interval is not None
-        and cover_interval[0] <= target_interval[0]
-        and target_interval[1] <= cover_interval[1]
-    ):
-        return True
+    comparable = _comparable_intervals(cover, target)
+    if cover.is_exact_contiguous and comparable is not None:
+        cover_interval, target_interval, _unit = comparable
+        if (
+            cover_interval[0] <= target_interval[0]
+            and target_interval[1] <= cover_interval[1]
+        ):
+            return True
     return (
         cover.coordinates_are_exact
         and cover.layout is not None
         and cover.layout == target.layout
+        and cover.element_size == target.element_size
         and len(cover.coordinate_bounds) == len(target.coordinate_bounds)
         and all(
             cover_begin <= target_begin and target_end <= cover_end
@@ -8737,23 +8846,25 @@ def _region_must_cover(cover: AllocationRegion, target: AllocationRegion) -> boo
     )
 
 
-def _linear_region(begin: int, end: int) -> AllocationRegion:
-    return AllocationRegion((begin, end), True)
+def _linear_region(
+    begin: int, end: int, *, element_size: int | None = None
+) -> AllocationRegion:
+    return AllocationRegion((begin, end), True, element_size=element_size)
 
 
 def _intersect_regions(
     left: AllocationRegion,
     right: AllocationRegion,
 ) -> AllocationRegion:
-    left_interval = left.address_interval
-    right_interval = right.address_interval
-    if left_interval is None or right_interval is None:
+    comparable = _comparable_intervals(left, right)
+    if comparable is None:
         return AllocationRegion(None, False)
+    left_interval, right_interval, unit = comparable
     begin = max(left_interval[0], right_interval[0])
     end = min(left_interval[1], right_interval[1])
     if left.is_exact_contiguous and right.is_exact_contiguous:
-        return _linear_region(begin, end)
-    return AllocationRegion((begin, end), False)
+        return _linear_region(begin, end, element_size=unit)
+    return AllocationRegion((begin, end), False, element_size=unit)
 
 
 def _subtract_regions(
@@ -8767,24 +8878,27 @@ def _subtract_regions(
         for piece in pieces:
             if _region_must_cover(cover, piece):
                 continue
-            piece_interval = piece.address_interval
-            cover_interval = cover.address_interval
+            comparable = _comparable_intervals(piece, cover)
             if (
                 piece.is_exact_contiguous
                 and cover.is_exact_contiguous
-                and piece_interval is not None
-                and cover_interval is not None
+                and comparable is not None
             ):
+                piece_interval, cover_interval, unit = comparable
                 overlap_begin = max(piece_interval[0], cover_interval[0])
                 overlap_end = min(piece_interval[1], cover_interval[1])
                 if overlap_begin < overlap_end:
                     if piece_interval[0] < overlap_begin:
                         next_pieces.append(
-                            _linear_region(piece_interval[0], overlap_begin)
+                            _linear_region(
+                                piece_interval[0], overlap_begin, element_size=unit
+                            )
                         )
                     if overlap_end < piece_interval[1]:
                         next_pieces.append(
-                            _linear_region(overlap_end, piece_interval[1])
+                            _linear_region(
+                                overlap_end, piece_interval[1], element_size=unit
+                            )
                         )
                     continue
             next_pieces.append(piece)
@@ -9043,7 +9157,11 @@ def _inband_store_region(store: TileAccess, family: TaskFamily) -> AllocationReg
         _concrete_integer(extent, description="inband shape")
         for extent in store.tensor_shape
     ]
-    return _linear_region(0, math.prod(shape))
+    return _linear_region(
+        0,
+        math.prod(shape),
+        element_size=_element_size(store),
+    )
 
 
 def _surely_read_in_full(
@@ -9081,7 +9199,10 @@ def _misses_a_polled_rank(
             whole = region.address_interval
             assert whole is not None
             reads = [
-                _linear_region(*(read.address_interval or whole)) for read in reads
+                _linear_region(*read.address_interval, element_size=read.element_size)
+                if read.address_interval is not None
+                else _linear_region(*whole, element_size=region.element_size)
+                for read in reads
             ]
         if _subtract_regions(region, tuple(reads)):
             return True

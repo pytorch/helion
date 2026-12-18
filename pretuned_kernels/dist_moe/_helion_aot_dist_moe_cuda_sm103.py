@@ -4,14 +4,29 @@ expert-parallel MoE layer (``helion.dist_moe.kernels``) on the Helion
 CuTe backend.
 Backend: explicit per-binding tables (``bindings/<module>.json``)
 
-The 362 bindings were captured on an NVIDIA GB300 (sm103) in two-rank
-BF16, MXFP8 and NVFP4 inference and training runs. Searches selected the configs
-for 282 bindings in their benchmark cells' cache regimes. Of these, 281
-bindings still use their original selections. The BF16 decode W2 weight-gradient binding now uses two
-A/B stages following a later comparison of balanced and concentrated
-two-rank training. The other 80 bindings still use their original
-unsearched configs, 52 declared by the kernel and 28 selected by
-Helion's default. ``helion.dist_moe._bindings`` describes the tables.
+The initial 362 bindings came from two-rank BF16, MXFP8 and NVFP4 runs
+on NVIDIA GB300 (sm103). Those runs recorded 282 search selections, 52
+kernel-declared configs and 28 Helion defaults. Subsequent measurements
+selected two A/B stages for the BF16 decode W2 weight gradient and tuned
+the G8 MXFP8 W13 projection for smoke and decode inference. The G8 W13
+that reads prepared SiTU factors has smoke, decode, upstream and large-batch
+presets. At 128 tokens per rank, Helion selected a five-stage schedule in a
+full search over six balanced, concentrated and padded rank inputs.
+Six input layouts use the W13 that reads an ordinary or clamped SwiGLU
+gate factor during smoke, decode and upstream inference. At 128 tokens per
+rank, the two upstream layouts reuse their direct G8 configurations, 7
+and 8 respectively.
+The clamped NVFP4 G8 W13 has a 128-token-per-rank binding.
+The BF16 clamped SwiGLU training projection also has a binding for a
+compact gather table with one pointer per received row.
+For inference, GB300 measurements selected five stages for canonical
+MXFP8 W13 at 128 tokens per rank and for peer W2 at 8 tokens per rank.
+For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
+improved the projection and the full step. One additional binding uses five
+stages for the W2 projection into peer slots at 16 tokens per rank and 256 features.
+At that size, three fused W13 bindings share one configuration for SwiGLU,
+clamped SwiGLU and SiTU.
+``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment
 of an argument, another scalar) has no config here: ``autotune_dist_moe``

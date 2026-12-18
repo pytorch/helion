@@ -33,6 +33,7 @@ from ...._compiler.cute.tcgen05_constants import (
 from ..arg_signature import schema_layout_facts
 from ..arg_signature import schema_pointer_alignment
 from ..occupancy import get_max_active_clusters
+from ..plan_facts import plan_optional_merge_k_dims
 from ..plan_facts import tcgen05_grouped_dynamic_ab_tensormap_rank
 from ..plan_facts import tcgen05_grouped_scheduler_mode
 from ..plan_facts import tcgen05_has_worklist_tensormaps
@@ -40,6 +41,7 @@ from ..plan_facts import tcgen05_plan_orientation
 from ..plan_facts import tcgen05_static_tensor_maps
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
+from .context import permuted_layout_shape_stride
 from .grouped_static import RESIDENT_GRID_PLAN_KEY
 from .grouped_static import grouped_static_active_clusters
 from .grouped_static import grouped_static_quotas
@@ -314,33 +316,52 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
                 f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
             )
+    elif (d_rg := plan.get("d_row_group")) is not None:
+        # Row-grouped destination (tma_shifted): view [M, N] as
+        # (M // g, N, g) with stride (g * N, 1, N) so each M-tile writes
+        # sub-row j = 0..g-1 via 3-D TMA store.
+        d_rg_int = int(cast("int", d_rg))
+        d_tensor_name = f"{kernel_args[0]}_d_rg"
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
+            "layout=cute.make_layout("
+            f"(arg{d_idx}_shape0 // {d_rg_int}, arg{d_idx}_shape1, {d_rg_int}), "
+            f"stride=(arg{d_idx}_stride0 * {d_rg_int}, arg{d_idx}_stride1, arg{d_idx}_stride0)))"
+        )
     elif bool(plan.get("d_leading_passthrough")):
         d_tensor_name = f"{kernel_args[0]}_d_tma"
+        d_lp_count = int(cast("int", plan.get("d_leading_passthrough_count", 1)))
+        d_batch_dim = int(cast("int", plan.get("d_batch_dim", 0)))
+        d_order: tuple[int, ...] = (
+            (2, 3, 1, 0)
+            if d_lp_count == 2
+            else ((0, 2, 1) if d_batch_dim == 1 else (1, 2, 0))
+        )
         if (d_extents := plan.get("d_extents")) is None:
             if d_bool_storage:
+                shape_expr = ", ".join(f"arg{d_idx}_shape{a}" for a in d_order)
+                stride_expr = ", ".join(f"arg{d_idx}_stride{a}" for a in d_order)
                 ctx.body.append(
                     f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
-                    f"layout=cute.make_layout("
-                    f"(arg{d_idx}_shape1, arg{d_idx}_shape2, arg{d_idx}_shape0), "
-                    f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
-                    f"arg{d_idx}_stride0)))"
+                    f"layout=cute.make_layout(({shape_expr}), "
+                    f"stride=({stride_expr})))"
                 )
             else:
-                ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
+                ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, d_order)
         else:
-            # A batched destination larger than the GEMM: its (M, N, L) view
+            # A batched destination larger than the GEMM: its (M, N, L...) view
             # stops at the GEMM's (M, N), as a rank-2 one's does below. Keep
             # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
             # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
             rows, cols = cast("list[int]", d_extents)
             rows_expr = _dynamic_size_one_extent(rows)
             cols_expr = _dynamic_size_one_extent(cols)
+            batch_shapes = ", ".join(f"arg{d_idx}_shape{a}" for a in d_order[2:])
+            stride_expr = ", ".join(f"arg{d_idx}_stride{a}" for a in d_order)
             ctx.body.append(
                 f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
-                f"layout=cute.make_layout(({rows_expr}, {cols_expr}, "
-                f"arg{d_idx}_shape0), "
-                f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
-                f"arg{d_idx}_stride0)))"
+                f"layout=cute.make_layout(({rows_expr}, {cols_expr}, {batch_shapes}), "
+                f"stride=({stride_expr})))"
             )
     elif (chunk_slot := plan.get("d_chunk_slot")) is not None:
         # Chunk pre-activation destination [M, 2, I]: expose slot 0 or 1 as
@@ -594,6 +615,141 @@ def emit_grouped_static_persistent(
     ctx.call_args.extend(f"cutlass.Int32({quota})" for quota in quotas)
 
 
+def _build_prologue_tma_lines(
+    *,
+    atom_name: str,
+    tensor_name: str,
+    arg_idx: int,
+    side: str,
+    mode: str,
+    raw_dtype: str,
+    tma_order: list[int] | None,
+    mn_major: bool,
+    bm: int,
+    bn: int,
+    bk: int,
+    bk_raw: int,
+    use_2cta_instrs: bool,
+    tiled_mma: str,
+    smem_layout: str,
+    b_stage_select: bool,
+    tma_internal_type_arg: str,
+    coop_n: int = 1,
+    coop_slice_layout: str = "",
+    merge_k_dims: tuple[int, int] | None = None,
+    src_override: str = "",
+    tmem_a_mcast_cluster_vmnk: str = "",
+    sw128_mn8: bool = False,
+    mcast_compact: bool = False,
+) -> tuple[str, ...]:
+    """Emit unified host-wrapper TensorMap lines for one operand-A or operand-B
+    prologue tensor (primary raw or side-2D) across ``inplace``/``sw128`` and
+    ``compact_tma`` (K-major, MN-major, packed int4, 2-D/3-D/4-D, bool->Uint8)."""
+    is_bool = raw_dtype == "cutlass.Boolean"
+    ptr_expr = (
+        f"cute.recast_ptr(arg{arg_idx}.iterator, dtype=cutlass.Uint8)"
+        if is_bool
+        else f"arg{arg_idx}.iterator"
+    )
+    setup: list[str] = []
+    if src_override:
+        src = src_override
+    elif is_bool or tma_order is not None or merge_k_dims is not None:
+        src = f"{atom_name}_src"
+        order = tma_order if tma_order is not None else [0, 1]
+        shapes, strides = permuted_layout_shape_stride(
+            arg_idx, order, merge_k_dims=merge_k_dims
+        )
+        setup.append(
+            f"    {src} = cute.make_tensor({ptr_expr}, "
+            f"layout=cute.make_layout(({shapes}), stride=({strides})))"
+        )
+    else:
+        src = f"arg{arg_idx}"
+
+    cta_mn = (
+        ((bm // 2 if use_2cta_instrs else bm) // coop_n)
+        if side == "A"
+        else (bn // 2 if use_2cta_instrs else bn)
+    )
+    if mode == "compact_tma":
+        if mn_major and sw128_mn8:
+            raw_layout = (
+                "cute.make_composed_layout("
+                "cute.make_swizzle(3, 4, 3), 0, "
+                f"cute.make_layout(({bk_raw}, {cta_mn}), stride=({cta_mn}, 1)))"
+            )
+            tiler = f"({bk_raw}, {cta_mn})"
+        elif mn_major:
+            raw_layout = f"cute.make_layout(({bk_raw}, {cta_mn}), stride=({cta_mn}, 1))"
+            tiler = f"({bk_raw}, {cta_mn})"
+        else:
+            raw_layout = f"cute.make_layout(({cta_mn}, {bk_raw}), stride=({bk_raw}, 1))"
+            tiler = f"({cta_mn}, {bk_raw})"
+        if (sw128_mn8 or mcast_compact) and tmem_a_mcast_cluster_vmnk:
+            copy_op_c = (
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SMulticastOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            )
+            mcast_kw = (
+                f", num_multicast=cute.size({tmem_a_mcast_cluster_vmnk}, mode=[2])"
+            )
+        else:
+            copy_op_c = (
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            )
+            mcast_kw = ""
+        setup.extend(
+            (
+                f"    {atom_name}_raw_layout = {raw_layout}",
+                (
+                    f"    {atom_name}, {tensor_name} = cute.nvgpu.cpasync.make_tiled_tma_atom("
+                    f"{copy_op_c}"
+                    f"{src}, {atom_name}_raw_layout, {tiler}{mcast_kw})"
+                ),
+            )
+        )
+    elif side == "A":
+        if coop_n > 1:
+            assert coop_slice_layout
+            setup.append(
+                f"    {atom_name}, {tensor_name} = cute.nvgpu.cpasync.make_tiled_tma_atom("
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+                f"{src}, {coop_slice_layout}, ({cta_mn}, {bk}))"
+            )
+        else:
+            copy_op = (
+                "cute.nvgpu.cpasync.CopyBulkTensorTileG2SMulticastOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+                if tmem_a_mcast_cluster_vmnk
+                else "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
+                "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            )
+            cluster_arg = (
+                f", {tmem_a_mcast_cluster_vmnk}.shape"
+                if tmem_a_mcast_cluster_vmnk
+                else ""
+            )
+            setup.append(
+                f"    {atom_name}, {tensor_name} = cute.nvgpu.make_tiled_tma_atom_A("
+                f"{copy_op}"
+                f"{src}, cute.slice_({smem_layout}, (None, None, None, 0)), "
+                f"({bm}, {bn}, {bk}), {tiled_mma}{cluster_arg}{tma_internal_type_arg})"
+            )
+    else:
+        setup.append(
+            f"    {atom_name}, {tensor_name} = cute.nvgpu.make_tiled_tma_atom_B("
+            "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp("
+            "cute.nvgpu.tcgen05.CtaGroup.ONE), "
+            f"{src}, "
+            + tcgen05_smem_stage_expr(smem_layout, select=b_stage_select)
+            + f", ({bm}, {bn}, {bk}), {tiled_mma}{tma_internal_type_arg})"
+        )
+    return tuple(setup)
+
+
 def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     """``tcgen05_ab_tma`` / ``tcgen05_grouped_rna`` / ``tcgen05_grouped_tma_rn``:
     the tiled MMA, the A/B SMEM layouts and the A/B TMA atoms."""
@@ -664,7 +820,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # (row-major B) default path.
     b_k_major = bool(plan.get("b_k_major"))
     lhs_tma_order = ctx.plan_optional_order("lhs_tma_order")
-    rhs_tma_order = ctx.plan_optional_order("rhs_tma_order")
+    rhs_merge_k_dims = plan_optional_merge_k_dims(plan, "rhs_merge_k_dims")
+    rhs_skip_dims: tuple[int, ...] = (
+        (rhs_merge_k_dims[0],) if rhs_merge_k_dims is not None else ()
+    )
+    rhs_tma_order = ctx.plan_optional_order("rhs_tma_order", skip_dims=rhs_skip_dims)
     # A grouped B whose rows are a permuted view of the stored rows: every
     # mode of the row axis is a TensorMap dimension of its own, and a tile is
     # one box over them (no copy of the operand in the paired order).
@@ -851,12 +1011,75 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     rhs_slot_rank: int | None = (
         ctx.plan_int("rhs_slot_rank") if rhs_slot_axis is not None else None
     )
-    # Sequential K-parts (``tcgen05/k_parts.py``): one full-tile A atom and one
-    # full-tile B atom per K-part, all sharing the same (sA, sB) ring.
-    k_parts = bool(plan.get("k_parts"))
+    # Unified operand-A / operand-B prologue TMA metadata.
+    prologue_side = cast("str | None", plan.get("prologue_side"))
+    prologue_raw_mode = cast("str", plan.get("prologue_raw_mode") or "inplace")
+    prologue_raw_major = cast("str", plan.get("prologue_raw_major") or "k")
+    prologue_raw_dtype = cast("str", plan.get("prologue_raw_dtype") or input_dtype)
+    prologue_raw_arg_idx = (
+        ctx.plan_int("prologue_raw_arg_idx") if prologue_side is not None else -1
+    )
+    prologue_raw_tma_order = cast(
+        "list[int] | None", plan.get("prologue_raw_tma_order")
+    )
+    prologue_raw_merge_k_dims = plan_optional_merge_k_dims(
+        plan, "prologue_raw_merge_k_dims"
+    )
+    prologue_b_raw_dtype = cast("str", plan.get("prologue_b_raw_dtype") or input_dtype)
+    prologue_b_raw_arg_idx = (
+        ctx.plan_int("prologue_b_raw_arg_idx") if prologue_side == "AB" else -1
+    )
+    prologue_b_raw_tma_order = cast(
+        "list[int] | None", plan.get("prologue_b_raw_tma_order")
+    )
+    prologue_is_packed_int4 = bool(plan.get("prologue_is_packed_int4"))
+    prologue_coop_n = int(cast("int", plan.get("prologue_coop_n") or 1))
+    a_source_tmem = bool(plan.get("a_source_tmem"))
+    prologue_side_2d = cast(
+        "list[dict[str, object]]", plan.get("prologue_side_2d") or []
+    )
+    prologue_a_kvecs = cast(
+        "list[dict[str, object]]", plan.get("prologue_a_kvecs") or []
+    )
+    a_tmem_tma_raw = (
+        a_source_tmem
+        and prologue_side == "A"
+        and prologue_raw_mode in ("ldg", "compact_tma")
+        and prologue_raw_major != "mn"
+        and not prologue_is_packed_int4
+    )
+    a_tmem_mn8_raw = (
+        a_source_tmem
+        and prologue_side == "A"
+        and prologue_raw_mode == "compact_tma"
+        and prologue_raw_major == "mn"
+        and prologue_raw_dtype in ("cutlass.Int8", "cutlass.Float8E4M3FN")
+        and not prologue_is_packed_int4
+    )
+    a_tmem_i4_raw = (
+        a_source_tmem
+        and prologue_side == "A"
+        and prologue_raw_mode == "compact_tma"
+        and prologue_is_packed_int4
+        and prologue_raw_major != "mn"
+        and input_dtype == "cutlass.BFloat16"
+    )
+    a_no_tma = a_cp_async or (
+        prologue_side == "A"
+        and prologue_raw_mode in ("ldg", "row_gather")
+        and not a_tmem_tma_raw
+    )
+    b_no_tma = prologue_side == "B" and prologue_raw_mode in ("ldg", "row_gather")
     tma_atom_b2 = ""
     tma_tensor_b2 = ""
     rhs2_idx: int | None = None
+    n_extra_args = 2 * len(prologue_side_2d) + 2 * len(prologue_a_kvecs)
+    base_kernel_args = (
+        kernel_args[: len(kernel_args) - n_extra_args] if n_extra_args else kernel_args
+    )
+    # Sequential K-parts (``tcgen05/k_parts.py``): one full-tile A atom and one
+    # full-tile B atom per K-part, all sharing the same (sA, sB) ring.
+    k_parts = bool(plan.get("k_parts"))
     if k_parts:
         if (
             lhs_member_idxs is None
@@ -879,40 +1102,42 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         )
     elif member_idxs is not None:
         if (
-            a_cp_async
+            a_no_tma
             or swapped_nm
             or row_profile is not None
-            or len(kernel_args) != 2 + 2 * len(member_idxs)
+            or len(base_kernel_args) != 2 + 2 * len(member_idxs)
         ):
             raise exc.BackendUnsupported(
                 "cute", "member B descriptors require the plain M,N A/B TMA plan"
             )
-        tma_atom_a, tma_tensor_a = kernel_args[:2]
-        tma_atom_b, tma_tensor_b = kernel_args[2:4]
+        tma_atom_a, tma_tensor_a = base_kernel_args[:2]
+        tma_atom_b, tma_tensor_b = base_kernel_args[2:4]
     elif lhs_member_idxs is not None:
         if (
-            a_cp_async
+            a_no_tma
             or swapped_nm
             or row_profile is not None
-            or len(kernel_args) != 2 + 2 * len(lhs_member_idxs)
+            or len(base_kernel_args) != 2 + 2 * len(lhs_member_idxs)
         ):
             raise exc.BackendUnsupported(
                 "cute", "member A descriptors require the plain M,N A/B TMA plan"
             )
-        tma_atom_a, tma_tensor_a = kernel_args[:2]
-        tma_atom_b, tma_tensor_b = kernel_args[-2:]
-    elif a_cp_async:
-        assert len(kernel_args) == 2
-        tma_atom_b, tma_tensor_b = kernel_args
-        # No A atom: the wrapper locals below (``{tma_atom_a}_tiled_mma``, ...)
-        # take a prefix of their own.
+        tma_atom_a, tma_tensor_a = base_kernel_args[:2]
+        tma_atom_b, tma_tensor_b = base_kernel_args[-2:]
+    elif a_no_tma:
+        assert len(base_kernel_args) == 2
+        tma_atom_b, tma_tensor_b = base_kernel_args
         tma_atom_a, tma_tensor_a = f"{tma_atom_b}_cpa", ""
     elif b_cp_async:
         assert len(kernel_args) == 2
         tma_atom_a, tma_tensor_a = kernel_args
         tma_atom_b, tma_tensor_b = f"{tma_atom_a}_cpb", ""
+    elif b_no_tma:
+        assert len(base_kernel_args) == 2
+        tma_atom_a, tma_tensor_a = base_kernel_args
+        tma_atom_b, tma_tensor_b = f"{tma_atom_a}_notma_b", ""
     elif dual_b:
-        assert len(kernel_args) == 6
+        assert len(base_kernel_args) == 6
         (
             tma_atom_a,
             tma_tensor_a,
@@ -920,11 +1145,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             tma_tensor_b,
             tma_atom_b2,
             tma_tensor_b2,
-        ) = kernel_args
+        ) = base_kernel_args
         rhs2_idx = None if rhs_slot_axis is not None else ctx.plan_int("rhs2_idx")
     else:
-        assert len(kernel_args) == 4
-        tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = kernel_args
+        assert len(base_kernel_args) == 4
+        tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = base_kernel_args
     _refuse_layouts_off_their_tensor_maps(ctx)
 
     # CtaGroup.TWO is selected when ``cluster_m == 2 and bm == 256`` —
@@ -955,6 +1180,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     cluster_layout_vmnk = f"{tma_atom_a}_cluster_layout_vmnk"
     smem_a_layout = f"{tma_atom_a}_smem_layout"
     smem_b_layout = f"{tma_atom_b}_smem_layout"
+    lhs_hier_k_view = plan.get("lhs_hier_k_view")
+    lhs_flat_view = plan.get("lhs_flat_view")
     lhs_tma = f"{tma_atom_a}_lhs_tma"
     lhs_tma_arg = (
         lhs_tma
@@ -964,6 +1191,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or swapped_nm
             or lhs_tma_order is not None
             or lhs_tma_flat is not None
+            or lhs_hier_k_view is not None
+            or lhs_flat_view is not None
         )
         else f"arg{lhs_idx}"
     )
@@ -1120,7 +1349,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         bm=bm,
         bn=bn,
         bk=bk,
-        dtype_str=input_dtype,
+        dtype_str=(prologue_raw_dtype if a_tmem_tma_raw else input_dtype),
         num_stages=ab_stage_count,
         operand="a",
         swizzle_override=smem_swizzle_a,
@@ -1137,6 +1366,51 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         swizzle_override=smem_swizzle_b,
         k_major=b_k_major,
     )
+
+    def _append_hier_k_view(target: str, arg_idx: int, view: dict[str, object]) -> None:
+        mn_sz = int(cast("int", view["mn_size"]))
+        k_in = int(cast("int", view["k_in"]))
+        k_out = int(cast("int", view["k_out"]))
+        mn_d = int(cast("int", view["mn_dim"]))
+        kin_d = int(cast("int", view["k_in_dim"]))
+        kout_d = int(cast("int", view["k_out_dim"]))
+        b_sz = view.get("batch_size")
+        b_d = view.get("batch_dim")
+        has_batch = isinstance(b_sz, int) and isinstance(b_d, int)
+        s_mn = f"arg{arg_idx}_stride{mn_d}"
+        s_kin = f"arg{arg_idx}_stride{kin_d}"
+        s_kout = f"arg{arg_idx}_stride{kout_d}"
+        if bool(view.get("padded")):
+            if has_batch:
+                shape_expr = f"({mn_sz}, {k_in}, ({k_out}, {b_sz}))"
+                stride_expr = f"({s_mn}, {s_kin}, ({s_kout}, arg{arg_idx}_stride{b_d}))"
+            else:
+                shape_expr = f"({mn_sz}, {k_in}, {k_out})"
+                stride_expr = f"({s_mn}, {s_kin}, {s_kout})"
+        elif has_batch:
+            shape_expr = f"({mn_sz}, ({k_in}, {k_out}), {b_sz})"
+            stride_expr = f"({s_mn}, ({s_kin}, {s_kout}), arg{arg_idx}_stride{b_d})"
+        else:
+            shape_expr = f"({mn_sz}, ({k_in}, {k_out}))"
+            stride_expr = f"({s_mn}, ({s_kin}, {s_kout}))"
+        ctx.body.append(
+            f"    {target} = cute.make_tensor(arg{arg_idx}.iterator, "
+            f"layout=cute.make_layout({shape_expr}, stride={stride_expr}))"
+        )
+
+    if isinstance(lhs_hier_k_view, dict):
+        _append_hier_k_view(lhs_tma, lhs_idx, lhs_hier_k_view)
+    rhs_hier_k_view = plan.get("rhs_hier_k_view")
+    if isinstance(rhs_hier_k_view, dict):
+        _append_hier_k_view(rhs_tma, rhs_idx, rhs_hier_k_view)
+    if isinstance(lhs_flat_view, dict):
+        lshape = cast("list[int]", lhs_flat_view["shape"])
+        lsdims = cast("list[int]", lhs_flat_view["stride_dims"])
+        ctx.body.append(
+            f"    {lhs_tma} = cute.make_tensor(arg{lhs_idx}.iterator, "
+            f"layout=cute.make_layout(({lshape[0]}, {lshape[1]}), "
+            f"stride=(arg{lhs_idx}_stride{lsdims[0]}, arg{lhs_idx}_stride{lsdims[1]})))"
+        )
     rhs_flat_view = plan.get("rhs_flat_view")
     if isinstance(rhs_flat_view, dict):
         rshape = cast("list[int]", rhs_flat_view["shape"])
@@ -1146,15 +1420,25 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"layout=cute.make_layout(({rshape[0]}, {rshape[1]}), "
             f"stride=(arg{rhs_idx}_stride{rsdims[0]}, arg{rhs_idx}_stride{rsdims[1]})))"
         )
-    if lhs_tma_order is not None and lhs_member_idxs is None:
+    if (
+        lhs_tma_order is not None
+        and lhs_member_idxs is None
+        and prologue_side not in ("A", "AB")
+        and lhs_hier_k_view is None
+        and lhs_flat_view is None
+    ):
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
     if (
         rhs_tma_order is not None
         and member_idxs is None
         and rhs_slot_axis is None
         and rhs_flat_view is None
+        and prologue_side not in ("B", "AB")
+        and rhs_hier_k_view is None
     ):
-        ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
+        ctx.append_permuted_cute_tensor_view(
+            rhs_tma, rhs_idx, rhs_tma_order, merge_k_dims=rhs_merge_k_dims
+        )
     rhs2_tma = f"{tma_atom_b2}_rhs_tma" if dual_b else ""
     rhs2_tma_setup_lines: tuple[str, ...] = ()
     if dual_b and rhs_slot_axis is not None:
@@ -1186,13 +1470,44 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     f"stride=(arg{rhs2_idx}_stride1, arg{rhs2_idx}_stride0)))"
                 ),
             )
+    lhs_shifted_tma_setup: tuple[str, ...] = ()
+    if prologue_side == "A" and prologue_raw_mode == "tma_shifted":
+        tma_shift_rg = ctx.plan_int("prologue_tma_row_group")
+        tma_shift_base = ctx.plan_int("prologue_tma_base_shift")
+        if tma_shift_rg == 1:
+            lhs_shifted_tma_setup = (
+                (
+                    f"    {lhs_tma} = cute.make_tensor("
+                    f"cute.make_ptr({input_dtype}, "
+                    f"arg{lhs_idx}.iterator.toint() - cutlass.Int64({2 * tma_shift_base}), "
+                    "cute.AddressSpace.gmem, assumed_align=16), "
+                    f"layout=cute.make_layout((arg{lhs_idx}_shape0, "
+                    f"arg{lhs_idx}_shape1 + {tma_shift_base}), "
+                    f"stride=(arg{lhs_idx}_stride0, arg{lhs_idx}_stride1)))"
+                ),
+            )
+        else:
+            lhs_shifted_tma_setup = (
+                (
+                    f"    {lhs_tma} = cute.make_tensor(arg{lhs_idx}.iterator, "
+                    f"layout=cute.make_layout((arg{lhs_idx}_shape0 // {tma_shift_rg}, "
+                    f"arg{lhs_idx}_shape1 * {tma_shift_rg}), "
+                    f"stride=(arg{lhs_idx}_shape1 * {tma_shift_rg}, 1)))"
+                ),
+            )
     if lhs_tma_flat is not None:
         ctx.append_flat_matrix_view(lhs_tma, lhs_idx, lhs_tma_flat)
     if rhs_tma_flat is not None and rhs_flat_view is None:
         ctx.append_flat_matrix_view(rhs_tma, rhs_idx, rhs_tma_flat)
     lhs_tma_setup_lines = (
         ()
-        if lhs_tma_order is not None or lhs_tma_flat is not None or a_cp_async
+        if (
+            lhs_tma_order is not None
+            or lhs_tma_flat is not None
+            or lhs_hier_k_view is not None
+            or lhs_flat_view is not None
+            or a_cp_async
+        )
         else lhs_tma_setup
     )
     rhs_tma_setup_lines = (
@@ -1203,6 +1518,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         or rhs_flat_view is not None
         or b_cp_async
         or gather4_operand == "b"
+        or rhs_hier_k_view is not None
         else rhs_tma_setup
     )
     ctx.body.extend(
@@ -1224,7 +1540,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 + f"{acc_dtype}, "
                 f"{cta_group}, "
                 f"({bm}, {bn}), "
-                "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                + (
+                    "cute.nvgpu.tcgen05.OperandSource.TMEM)"
+                    if a_source_tmem
+                    else "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                )
             ),
             (
                 f"    {cluster_layout_vmnk} = cute.tiled_divide("
@@ -1232,171 +1552,288 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             ),
             f"    {smem_a_layout} = {smem_a_layout_expr}",
             f"    {smem_b_layout} = {smem_b_layout_expr}",
-            *lhs_tma_setup_lines,
-            *rhs_tma_setup_lines,
+            *(() if prologue_side in ("A", "AB") else lhs_tma_setup_lines),
+            *(() if prologue_side in ("B", "AB") else rhs_tma_setup_lines),
             *rhs2_tma_setup_lines,
-            # ``make_tiled_tma_atom_A`` vs ``_B`` asymmetry:
-            # - ``_B`` always passes ``cluster_layout_vmnk.shape`` as
-            #   its trailing arg (CuTe's signature for B requires the
-            #   cluster shape; the cluster_m=1 cluster_n=1 case still
-            #   passes the 1x1x1 shape harmlessly).
-            # - ``_A`` only adds the same trailing arg when
-            #   ``cluster_n > 1``. For the validated cluster_n=1
-            #   paths, A's atom is constructed without the cluster
-            #   shape while B still receives it. The asymmetry is
-            #   intentional: A only needs the cluster shape when N
-            #   multicast is active (cluster_n>1). The cluster_n=1
-            #   form is pinned by
-            #   ``test_tcgen05_role_local_monolithic_codegen_markers``.
-            *(
-                ()
-                if a_cp_async or lhs_member_idxs is not None
-                else (
-                    (
-                        f"    {tma_atom_a}, {tma_tensor_a} = cute.nvgpu.make_tiled_tma_atom_A("
-                        "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_A("
-                        f"{cluster_shape}, {tiled_mma}.thr_id), "
-                        f"{lhs_tma_arg}, "
-                        f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
-                        f"({bm}, {bn}, {bk}), {tiled_mma}"
-                        + (
-                            f", cute.tiled_divide(cute.make_layout({row_profile.producer_cluster!r}), ({tiled_mma}.thr_id.shape,)).shape"
-                            if row_profile is not None
-                            else f", {cluster_layout_vmnk}.shape"
-                            if cluster_n > 1
-                            else ""
-                        )
-                        + tma_internal_type_arg
-                        + ")"
-                    ),
-                )
+        )
+    )
+    # ``make_tiled_tma_atom_A`` vs ``_B`` asymmetry:
+    # - ``_B`` always passes ``cluster_layout_vmnk.shape`` as
+    #   its trailing arg (CuTe's signature for B requires the
+    #   cluster shape; the cluster_m=1 cluster_n=1 case still
+    #   passes the 1x1x1 shape harmlessly).
+    # - ``_A`` only adds the same trailing arg when
+    #   ``cluster_n > 1``. For the validated cluster_n=1
+    #   paths, A's atom is constructed without the cluster
+    #   shape while B still receives it. The asymmetry is
+    #   intentional: A only needs the cluster shape when N
+    #   multicast is active (cluster_n>1). The cluster_n=1
+    #   form is pinned by
+    #   ``test_tcgen05_role_local_monolithic_codegen_markers``.
+    coop_slice_layout = ""
+    coop_slice_lines: tuple[str, ...] = ()
+    if prologue_side == "A" and prologue_coop_n > 1:
+        coop_slice_layout = f"{tma_atom_a}_coop_slice_layout"
+        cta_m_half = (bm // 2 if use_2cta_instrs else bm) // prologue_coop_n
+        coop_slice_lines = (
+            (
+                f"    {coop_slice_layout} = cute.make_composed_layout("
+                f"cute.make_swizzle(3, 4, 3), 0, "
+                f"cute.make_layout(({cta_m_half}, {bk}), stride=({bk}, 1)))"
             ),
-            # See the asymmetry comment above ``make_tiled_tma_atom_A``
-            # for why ``_B`` always passes the cluster shape and ``_A``
-            # only does at cluster_n>1.
+        )
+    prologue_bk_raw = bk // 2 if prologue_is_packed_int4 else bk
+    tmem_a_mcast_vmnk = (
+        cluster_layout_vmnk
+        if (a_source_tmem or bool(plan.get("a_side_k_mcast_n"))) and cluster_n > 1
+        else ""
+    )
+    a_tma_lines: tuple[str, ...]
+    if a_no_tma or lhs_member_idxs is not None:
+        a_tma_lines = coop_slice_lines
+    elif prologue_side in ("A", "AB"):
+        a_tma_lines = (
+            *(lhs_shifted_tma_setup if prologue_raw_mode == "tma_shifted" else ()),
+            *coop_slice_lines,
+            *_build_prologue_tma_lines(
+                atom_name=tma_atom_a,
+                tensor_name=tma_tensor_a,
+                arg_idx=prologue_raw_arg_idx,
+                side="A",
+                mode=("inplace" if a_tmem_tma_raw else prologue_raw_mode),
+                raw_dtype=prologue_raw_dtype,
+                tma_order=prologue_raw_tma_order,
+                mn_major=(prologue_raw_major == "mn"),
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                bk_raw=prologue_bk_raw,
+                use_2cta_instrs=use_2cta_instrs,
+                tiled_mma=tiled_mma,
+                smem_layout=smem_a_layout,
+                b_stage_select=False,
+                tma_internal_type_arg=tma_internal_type_arg,
+                coop_n=prologue_coop_n,
+                coop_slice_layout=coop_slice_layout,
+                merge_k_dims=prologue_raw_merge_k_dims,
+                src_override=(lhs_tma if prologue_raw_mode == "tma_shifted" else ""),
+                tmem_a_mcast_cluster_vmnk=tmem_a_mcast_vmnk,
+                sw128_mn8=a_tmem_mn8_raw,
+                mcast_compact=a_tmem_i4_raw,
+            ),
+        )
+    else:
+        a_tma_lines = (
+            f"    {tma_atom_a}, {tma_tensor_a} = cute.nvgpu.make_tiled_tma_atom_A("
+            "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_A("
+            f"{cluster_shape}, {tiled_mma}.thr_id), "
+            f"{lhs_tma_arg}, "
+            f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
+            f"({bm}, {bn}, {bk}), {tiled_mma}"
+            + (
+                f", cute.tiled_divide(cute.make_layout({row_profile.producer_cluster!r}), ({tiled_mma}.thr_id.shape,)).shape"
+                if row_profile is not None
+                else f", {cluster_layout_vmnk}.shape"
+                if cluster_n > 1
+                else ""
+            )
+            + tma_internal_type_arg
+            + ")",
+        )
+    b_tma_lines: tuple[str, ...]
+    if member_idxs is not None or b_no_tma or b_cp_async:
+        b_tma_lines = ()
+    elif gather4_operand == "b":
+        b_tma_lines = (
+            (
+                f"    {tma_atom_b} = _helion_tc_gprod.make_gather4_atom("
+                f"arg{rhs_idx}, 64, {smem_b_layout}.inner)"
+            ),
+            f"    {tma_tensor_b} = arg{rhs_idx}",
+        )
+    elif prologue_side in ("B", "AB"):
+        b_tma_lines = _build_prologue_tma_lines(
+            atom_name=tma_atom_b,
+            tensor_name=tma_tensor_b,
+            arg_idx=(
+                prologue_b_raw_arg_idx
+                if prologue_side == "AB"
+                else prologue_raw_arg_idx
+            ),
+            side="B",
+            mode="inplace" if prologue_side == "AB" else prologue_raw_mode,
+            raw_dtype=(
+                prologue_b_raw_dtype if prologue_side == "AB" else prologue_raw_dtype
+            ),
+            tma_order=(
+                prologue_b_raw_tma_order
+                if prologue_side == "AB"
+                else prologue_raw_tma_order
+            ),
+            mn_major=(False if prologue_side == "AB" else prologue_raw_major == "mn"),
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            bk_raw=bk if prologue_side == "AB" else prologue_bk_raw,
+            use_2cta_instrs=use_2cta_instrs,
+            tiled_mma=tiled_mma,
+            smem_layout=smem_b_layout,
+            b_stage_select=bool(plan.get("b_stage_select")),
+            tma_internal_type_arg=tma_internal_type_arg,
+        )
+    elif grouped_dual_b:
+        b_tma_lines = (
+            (
+                f"    {tma_atom_b}_sub_mma = "
+                "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                f"{input_dtype}, {input_dtype}, "
+                + (
+                    "cute.nvgpu.OperandMajorMode.K, "
+                    if a_k_major
+                    else "cute.nvgpu.OperandMajorMode.MN, "
+                )
+                + (
+                    "cute.nvgpu.OperandMajorMode.K, "
+                    if b_k_major
+                    else "cute.nvgpu.OperandMajorMode.MN, "
+                )
+                + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
+                f"({bm // 2 if cluster_m == 2 else bm}, {bn // 2}), "
+                "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+            ),
             *(
-                ()
-                if member_idxs is not None or b_cp_async
-                else (
+                (
                     (
-                        f"    {tma_atom_b} = _helion_tc_gprod.make_gather4_atom("
-                        f"arg{rhs_idx}, 64, {smem_b_layout}.inner)"
-                    ),
-                    f"    {tma_tensor_b} = arg{rhs_idx}",
-                )
-                if gather4_operand == "b"
-                else (
-                    (
-                        # 2-CTA dual-B: CTA 0 loads all of B0 (bn // 2 cols)
-                        # and CTA 1 loads all of B1 (1 B TMA per CTA into the
-                        # full per-CTA smem_b_layout). 1-CTA dual-B reuses
-                        # ``_emit_member_b_atoms`` via ``rhs_member_idxs``.
-                        f"    {tma_atom_b}_sub_mma = "
-                        "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
-                        f"{input_dtype}, {input_dtype}, "
-                        + (
-                            "cute.nvgpu.OperandMajorMode.K, "
-                            if a_k_major
-                            else "cute.nvgpu.OperandMajorMode.MN, "
-                        )
-                        + (
-                            "cute.nvgpu.OperandMajorMode.K, "
-                            if b_k_major
-                            else "cute.nvgpu.OperandMajorMode.MN, "
-                        )
-                        + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
-                        f"({bm // 2}, {bn // 2}), "
-                        "cute.nvgpu.tcgen05.OperandSource.SMEM)"
-                    ),
-                    *(
-                        (
-                            f"    {atom_name}, {tensor_name} = cute.nvgpu.make_tiled_tma_atom_B("
-                            "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
-                            f"{cluster_shape}, {tiled_mma}.thr_id), "
-                            f"{rhs_expr}, "
-                            + tcgen05_smem_stage_expr(
-                                smem_b_layout,
-                                select=bool(plan.get("b_stage_select")),
-                            )
-                            + f", ({bm // 2}, {bn // 2}, {bk}), "
-                            f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
-                        )
-                        for atom_name, tensor_name, rhs_expr in (
-                            (tma_atom_b, tma_tensor_b, rhs_tma),
-                            (tma_atom_b2, tma_tensor_b2, rhs2_tma),
-                        )
+                        f"    {tma_atom_b}_smem_half = "
+                        "cutlass.utils.blackwell_helpers.make_smem_layout_b("
+                        f"{tma_atom_b}_sub_mma, "
+                        f"({bm}, {bn // 2}, {bk}), "
+                        f"{input_dtype}, 1, is_k_major={b_k_major})"
                     ),
                 )
-                if dual_b
-                else (
-                    (
-                        f"    {tma_atom_b}_sub_mma = "
-                        "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
-                        f"{input_dtype}, {input_dtype}, "
-                        + (
-                            "cute.nvgpu.OperandMajorMode.K, "
-                            if a_k_major
-                            else "cute.nvgpu.OperandMajorMode.MN, "
-                        )
-                        + (
-                            "cute.nvgpu.OperandMajorMode.K, "
-                            if b_k_major
-                            else "cute.nvgpu.OperandMajorMode.MN, "
-                        )
-                        + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
-                        f"({bm // 2 if cluster_m == 2 else bm}, {bn // 2}), "
-                        "cute.nvgpu.tcgen05.OperandSource.SMEM)"
-                    ),
-                    *(
-                        (
-                            (
-                                f"    {tma_atom_b}_smem_half = "
-                                "cutlass.utils.blackwell_helpers.make_smem_layout_b("
-                                f"{tma_atom_b}_sub_mma, "
-                                f"({bm}, {bn // 2}, {bk}), "
-                                f"{input_dtype}, 1, is_k_major={b_k_major})"
-                            ),
-                        )
-                        if cluster_m == 1
-                        else ()
-                    ),
-                    (
-                        f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
-                        "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
-                        f"{cluster_shape}, {tiled_mma}.thr_id), "
-                        f"{rhs_tma}, "
-                        + (
-                            f"cute.slice_({tma_atom_b}_smem_half, (None, None, None, 0))"
-                            if cluster_m == 1
-                            else tcgen05_smem_stage_expr(
-                                smem_b_layout,
-                                select=bool(plan.get("b_stage_select")),
-                            )
-                        )
-                        + f", ({bm // 2 if cluster_m == 2 else bm}, {bn // 2}, {bk}), "
-                        f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
-                    ),
+                if cluster_m == 1
+                else ()
+            ),
+            (
+                f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
+                "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                f"{cluster_shape}, {tiled_mma}.thr_id), "
+                f"{rhs_tma}, "
+                + (
+                    f"cute.slice_({tma_atom_b}_smem_half, (None, None, None, 0))"
+                    if cluster_m == 1
+                    else tcgen05_smem_stage_expr(
+                        smem_b_layout,
+                        select=bool(plan.get("b_stage_select")),
+                    )
                 )
-                if grouped_dual_b
-                else (
-                    (
-                        f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
-                        "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
-                        f"{cluster_shape}, {tiled_mma}.thr_id), "
-                        f"{rhs_tma}, "
-                        + tcgen05_smem_stage_expr(
-                            smem_b_layout,
-                            select=row_profile is not None
-                            or bool(plan.get("b_stage_select")),
-                        )
-                        + ", "
-                        + f"({bm}, {bn}, {bk}), {tiled_mma}, {cluster_layout_vmnk}.shape"
-                        f"{tma_internal_type_arg})"
-                    ),
+                + f", ({bm // 2 if cluster_m == 2 else bm}, {bn // 2}, {bk}), "
+                f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
+            ),
+        )
+    elif dual_b:
+        b_tma_lines = (
+            (
+                f"    {tma_atom_b}_sub_mma = "
+                "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                f"{input_dtype}, {input_dtype}, "
+                + (
+                    "cute.nvgpu.OperandMajorMode.K, "
+                    if a_k_major
+                    else "cute.nvgpu.OperandMajorMode.MN, "
+                )
+                + (
+                    "cute.nvgpu.OperandMajorMode.K, "
+                    if b_k_major
+                    else "cute.nvgpu.OperandMajorMode.MN, "
+                )
+                + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
+                f"({bm // 2}, {bn // 2}), "
+                "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+            ),
+            *(
+                (
+                    f"    {atom_name}, {tensor_name} = cute.nvgpu.make_tiled_tma_atom_B("
+                    "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                    f"{cluster_shape}, {tiled_mma}.thr_id), "
+                    f"{rhs_expr}, "
+                    + tcgen05_smem_stage_expr(
+                        smem_b_layout,
+                        select=bool(plan.get("b_stage_select")),
+                    )
+                    + f", ({bm // 2}, {bn // 2}, {bk}), "
+                    f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
+                )
+                for atom_name, tensor_name, rhs_expr in (
+                    (tma_atom_b, tma_tensor_b, rhs_tma),
+                    (tma_atom_b2, tma_tensor_b2, rhs2_tma),
                 )
             ),
         )
-    )
+    else:
+        b_tma_lines = (
+            f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
+            "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+            f"{cluster_shape}, {tiled_mma}.thr_id), "
+            f"{rhs_tma}, "
+            + tcgen05_smem_stage_expr(
+                smem_b_layout,
+                select=row_profile is not None or bool(plan.get("b_stage_select")),
+            )
+            + ", "
+            + f"({bm}, {bn}, {bk}), {tiled_mma}, {cluster_layout_vmnk}.shape"
+            f"{tma_internal_type_arg})",
+        )
+    side_tma_lines: list[str] = []
+    if prologue_side is not None:
+        for s_entry in prologue_side_2d:
+            entry_side = str(s_entry.get("side") or prologue_side)
+            side_tma_lines.extend(
+                _build_prologue_tma_lines(
+                    atom_name=str(s_entry["atom_name"]),
+                    tensor_name=str(s_entry["tensor_name"]),
+                    arg_idx=int(cast("int", s_entry["arg_idx"])),
+                    side=entry_side,
+                    mode=str(s_entry["mode"]),
+                    raw_dtype=str(s_entry["raw_dtype"]),
+                    tma_order=cast("list[int] | None", s_entry.get("tma_order")),
+                    mn_major=bool(s_entry.get("mn_major")),
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    bk_raw=bk,
+                    use_2cta_instrs=use_2cta_instrs,
+                    tiled_mma=tiled_mma,
+                    smem_layout=smem_a_layout if entry_side == "A" else smem_b_layout,
+                    b_stage_select=bool(plan.get("b_stage_select")),
+                    tma_internal_type_arg=tma_internal_type_arg,
+                    coop_n=prologue_coop_n if entry_side == "A" else 1,
+                    coop_slice_layout=coop_slice_layout,
+                    tmem_a_mcast_cluster_vmnk=(
+                        tmem_a_mcast_vmnk if prologue_side == "A" else ""
+                    ),
+                )
+            )
+        if prologue_a_kvecs:
+            if not a_source_tmem or prologue_side != "A":
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "TMA-staged prologue k-vectors require TMEM-A (a_source_tmem)",
+                )
+            for kv_entry in prologue_a_kvecs:
+                kv_atom = str(kv_entry["atom_name"])
+                kv_tensor = str(kv_entry["tensor_name"])
+                kv_idx = int(cast("int", kv_entry["arg_idx"]))
+                side_tma_lines.append(
+                    f"    {kv_atom}, {kv_tensor} = "
+                    "cute.nvgpu.cpasync.make_tiled_tma_atom("
+                    "cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), "
+                    f"cute.make_tensor(arg{kv_idx}.iterator, "
+                    f"cute.make_layout((arg{kv_idx}.shape[0], cutlass.Int32(1)), "
+                    f"stride=(1, {bk}))), "
+                    f"cute.make_layout(({bk}, 1)), ({bk}, 1))"
+                )
+    ctx.body.extend((*a_tma_lines, *b_tma_lines, *side_tma_lines))
     if lhs_tma_flat is not None:
         ctx.append_flat_matrix_coordinates(tma_tensor_a, lhs_tma_flat)
     if rhs_tma_flat is not None:

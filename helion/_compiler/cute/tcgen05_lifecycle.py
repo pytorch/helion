@@ -82,6 +82,17 @@ class Tcgen05LifecycleContext:
     # Without it that tail could read an empty barrier before the init that
     # another warp issued is visible to it (only the join orders the two).
     tma_role_first_tile_join: str = ""
+    # Blackwell TMEM-A (``tcgen05_a_source='tmem'``): split ``a_pipe``
+    # (TMA -> xform warps) and ``t_pipe`` (xform warps -> MMA warp via TMEM),
+    # plus optional overlapping TMEM accumulators (early ``acc_pipeline``
+    # release after draining the overlapped subtiles).
+    tmem_a_pipe: str = ""
+    tmem_a_producer_state: str = ""
+    tmem_t_pipe: str = ""
+    tmem_t_producer_state: str = ""
+    tmem_xform_active: str = ""
+    acc_overlap_cols: int = 0
+    acc_total_cols: int = 0
 
     def _allocator_with_columns_line(self) -> str:
         return (
@@ -143,14 +154,27 @@ class Tcgen05LifecycleContext:
                 if self.tma_role_first_tile_join
                 else ""
             )
+            a_pipe_tail = (
+                f"    {self.tmem_a_pipe}.producer_tail({self.tmem_a_producer_state})\n"
+                if self.tmem_a_pipe
+                else ""
+            )
             post_loop_lines.append(
                 f"if {self.tma_warp}:\n"
                 + late_join
+                + a_pipe_tail
                 + emit_producer_tail_tma_umma(
                     self.tma_pipeline,
                     self.tma_producer_state,
                     indent="    ",
                 )
+            )
+        if self.tmem_t_pipe:
+            assert self.tmem_xform_active
+            post_loop_lines.append(
+                f"if {self.tmem_xform_active}:\n"
+                f"    {self.tmem_t_pipe}.producer_tail({self.tmem_t_producer_state})\n"
+                f"    {self.tmem_alloc_barrier}.arrive()"
             )
         if self.is_two_cta or self.pdl_release:
             # PDL parity with Quack/CUTLASS: after all MMAs are issued, hint

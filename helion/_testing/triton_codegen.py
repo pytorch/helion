@@ -385,7 +385,7 @@ def interpret_triton_selection(
     of ``_INTERPRETED_LIBDEVICE`` with numpy.  The interpreter truncates
     where a cast to bfloat16 rounds.
     """
-    from triton.runtime.interpreter import interpreter_builder
+    from triton.runtime import interpreter
 
     if libdevice:
         _interpret_libdevice(monkeypatch)
@@ -393,11 +393,20 @@ def interpret_triton_selection(
     # Compiled kernels check integer overflow only in debug mode, and the
     # ordered images (_emit_ordered_image) rely on unsigned wraparound. The
     # interpreter checks by default, so turn that off to run the body as
-    # compiled.
+    # compiled. Newer Triton builds fresh InterpreterOptions on every launch
+    # (InterpretedFunction.run), so the default changes as well as the
+    # builder's current options.
+    @dataclasses.dataclass(frozen=True)
+    class UncheckedOverflowOptions(interpreter.InterpreterOptions):
+        sanitize_overflow: bool = False
+
+    monkeypatch.setattr(interpreter, "InterpreterOptions", UncheckedOverflowOptions)
     monkeypatch.setattr(
-        interpreter_builder,
+        interpreter.interpreter_builder,
         "options",
-        dataclasses.replace(interpreter_builder.options, sanitize_overflow=False),
+        dataclasses.replace(
+            interpreter.interpreter_builder.options, sanitize_overflow=False
+        ),
     )
     return _host_wrapper(source, path)(
         *inputs, _launcher=partial(interpret_triton_kernel, selected_ops=selected_ops)

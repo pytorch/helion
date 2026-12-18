@@ -176,7 +176,9 @@ class BlockScaledMmaPlan:
     placement: RowPlacement | None = None
     scale_fold_threads: int = 256
     gated_columns: int = 0
+    # A table supplies the gate factor; its clamp uses only the up-panel limit.
     gated_clamp: tuple[float, float] | None = None
+    gate_table: torch.Tensor | None = None
     warp_route: bool = False
     reuse_row_scale: bool = False
     row_scale_per_tile: bool = False
@@ -213,6 +215,7 @@ class BlockScaledMmaPlan:
     # the (batches, atoms) plane that takes one code per row and window.
     window_program: tuple[object, ...] | None = None
     window_codes: torch.Tensor | None = None
+    window_tables: tuple[torch.Tensor, ...] = ()
 
     # Ordered FP32 loads: one value per logical output row and one per tensor.
     output_scales: tuple[torch.Tensor, ...] = ()
@@ -257,7 +260,8 @@ class BlockScaledMmaPlan:
         ``names`` are the lhs / rhs / lhs scale / rhs scale / output tensor
         argument names, then, where the plan has them, the row and the
         per-product multiplier (5, 6) and a row placement's route table,
-        inverse owner table and second destination (7 to 9); ``alpha`` the
+        inverse owner table and second destination (7 to 9). Read-only gate
+        tables follow all other tensor arguments. ``alpha`` is the
         scale's literal expression (an identifier binds ``scale_name``, a
         float literal ``scale_value``).
         The key set and insertion order are part of the rendered module (the
@@ -426,11 +430,17 @@ class BlockScaledMmaPlan:
             wrapper_plan["gated_columns"] = self.gated_columns
             if self.gated_clamp is not None:
                 wrapper_plan["gated_clamp"] = self.gated_clamp
+            if self.gate_table is not None:
+                wrapper_plan["gate_table_name"] = names[-1]
         if self.window_program is not None:
             assert self.gated_columns and self.window_codes is not None
             assert self.placement is None
             wrapper_plan["window_program"] = self.window_program
             wrapper_plan["window_codes_name"] = names[5 + len(self.output_scales)]
+            if self.window_tables:
+                wrapper_plan["window_table_names"] = list(
+                    names[-len(self.window_tables) :]
+                )
         if self.scale_fold_threads != 256:
             wrapper_plan["scale_fold_threads"] = self.scale_fold_threads
         if self.retain_rhs:
@@ -531,8 +541,9 @@ class BlockScaledMmaPlan:
         return padded_rows * padded_k // 2 + padded_rows * padded_k // 16
 
     def argument_tensors(self) -> tuple[torch.Tensor, ...]:
-        """The lhs, rhs, lhs scale, rhs scale and output tensors (``NativeBlockScaledPlan``), then
-        the multipliers, a placement's tensors and a window's codes ``to_wrapper_dict`` names after them."""
+        """The five contraction operands, followed by the optional multipliers,
+        placement, window codes, second RHS and its scales. The read-only gate
+        table or window tables come last, in the order used by ``to_wrapper_dict``."""
         return (
             self.lhs.source.tensor,
             self.rhs.source.tensor,
@@ -551,6 +562,8 @@ class BlockScaledMmaPlan:
                 if self.rhs1 is not None
                 else ()
             ),
+            *self.window_tables,
+            *((self.gate_table,) if self.gate_table is not None else ()),
         )
 
 
@@ -1207,10 +1220,9 @@ _WHOLE_K_EPILOGUE = (
     "gate exactly one, to BF16"
 )
 _WHOLE_K_GATE_ARITHMETIC = (
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and, where the gate itself is "
-    "stored, into an output of its type: BF16 for the rounded gate, FP32 for "
-    "its product"
+    "a gated epilogue requires fast_math=False. Computed sigmoid gates and "
+    "window programs also require cute_exact_division=True. A dense gate "
+    "store requires BF16 for a rounded gate or FP32 for its unrounded product"
 )
 _ROW_BASE = (
     "the one index of a flat destination is not rows behind a device offset "
@@ -1232,8 +1244,8 @@ _BATCH_OPERANDS = (
 )
 _BATCH_BOUND = "a batched whole-K contraction needs a row prefix bound"
 _GATE_ARITHMETIC = (
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and into a BF16 output"
+    "a gated epilogue requires fast_math=False and a BF16 output. "
+    "A computed sigmoid gate also requires cute_exact_division=True"
 )
 _GATE_PANELS = (
     "a gated epilogue stores whole gate and value panels: the column block "
@@ -1707,7 +1719,7 @@ def _plan_block_scaled(
     )
     gated = None
     if batch is not None and not placement and not row_base:
-        gated = program.gated if program else match_gated_columns(store)
+        gated = program.gated if program else match_gated_columns(store, env)
     if program and not gated:
         return None
     if gated and gated.dtype != torch.bfloat16 and scaled_dot is None:
@@ -1716,7 +1728,7 @@ def _plan_block_scaled(
         # its BF16 gate. Either gate reads panels rounded to BF16.
         return decline(_GATE_ARITHMETIC)
     if gated and (
-        not env.settings.cute_exact_division
+        (gated.table is None and not env.settings.cute_exact_division)
         or env.settings.fast_math
         or (not program and output.dtype != gated.dtype)
     ):
@@ -1999,6 +2011,8 @@ def _plan_block_scaled(
         *((row_base.base,) if row_base is not None else ()),
         *output_scales,
         *((placement.routes, placement.owners, placement.other) if placement else ()),
+        *(program.tables if program else ()),
+        *((gated.table,) if gated is not None and gated.table is not None else ()),
         *((program.codes,) if program else ()),
         output,
     )
@@ -2491,6 +2505,7 @@ def _plan_block_scaled(
         batch_size=batches if batch is not None else None,
         gated_columns=gated.group if gated else 0,
         gated_clamp=gated.clamp if gated else None,
+        gate_table=gated.table if gated else None,
         accumulator_stages=accumulator_stages,
         scale_fold_threads=fold_threads,
         output_scales=output_scales,
@@ -2525,6 +2540,7 @@ def _plan_block_scaled(
         warp_route=warp_route,
         window_program=program.literals if program else None,
         window_codes=program.codes if program else None,
+        window_tables=program.tables if program else (),
     )
 
 

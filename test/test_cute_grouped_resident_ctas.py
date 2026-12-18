@@ -165,7 +165,8 @@ def test_real_grid_expression_has_complete_disjoint_role_coverage(sm_count, tile
         plan = SimpleNamespace(
             row_union=GroupedRowUnionPlan(
                 8, 2560, 512, 512, 0, 1, 2, "offsets", "union", ctas
-            )
+            ),
+            tmem_a_two_cta_per_sm=False,
         )
         strategy = _grid_strategy_stub(cluster_m=1, cluster_n=1, plan=plan, pid_axes=3)
         grid = _grid_work_clusters(strategy, tile_count, sm_count, max_active_clusters)

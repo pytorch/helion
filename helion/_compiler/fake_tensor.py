@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+from itertools import starmap
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -41,10 +42,19 @@ _SCALAR_OPERAND_OF_A_POWER = {
 }
 
 
+def _is_scalar_type(schema_type: object) -> bool:
+    """Whether an operator's schema types an argument ``Scalar`` (or
+    ``Scalar?``)."""
+    if isinstance(schema_type, torch.OptionalType):
+        schema_type = schema_type.getElementType()
+    return isinstance(schema_type, torch.NumberType)
+
+
 def create_fake_tensor_mode(shape_env: ShapeEnv) -> FakeTensorMode:
     """A fake tensor mode that keeps tile provenance when it rebuilds cached
     tensor metadata, and that computes the metadata of a subtraction scaled
-    by a symbolic ``alpha`` and of a power by a bool."""
+    by a symbolic ``alpha``, of a power by a bool, and of an elementwise
+    operation with a symbolic bool as a scalar operand."""
     mode = FakeTensorMode(shape_env=shape_env)
     # PyTorch's higher-order operators dispatch on the exact mode type, so
     # customize this instance instead of subclassing FakeTensorMode.
@@ -140,7 +150,7 @@ def create_fake_tensor_mode(shape_env: ShapeEnv) -> FakeTensorMode:
         # traced operation keeps the symbolic operand.
         operand = _SCALAR_OPERAND_OF_A_POWER.get(func)
         if operand is None or len(args) <= operand:
-            return dispatch_with_a_number_for_alpha(func, types, args, kwargs)
+            return dispatch_with_true_for_a_bool_operand(func, types, args, kwargs)
         scalar, base = args[operand], args[0]
         if (
             func is torch.ops.aten.pow.Tensor_Scalar
@@ -153,8 +163,55 @@ def create_fake_tensor_mode(shape_env: ShapeEnv) -> FakeTensorMode:
             args = (*args[:operand], True, *args[operand + 1 :])
             result = dispatch(func, types, args, kwargs or {})
         else:
-            return dispatch_with_a_number_for_alpha(func, types, args, kwargs)
+            return dispatch_with_true_for_a_bool_operand(func, types, args, kwargs)
         if isinstance(result, FakeTensor):
+            # Constant operands would have folded with that value.
+            result.constant = None
+        return result
+
+    def dispatch_with_true_for_a_bool_operand(
+        func: OpOverload,
+        types: Sequence[type],
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        # A symbolic bool as a scalar operand of an elementwise operation
+        # (``mask & (row < rows)``, ``mask == flag``).
+        #
+        # PyTorch's reference converts the scalar to the operation's
+        # computation dtype with a Python conversion (``bool()`` for a bool
+        # tensor): a guard that a symbolic bool of a kernel argument cannot
+        # answer, and that Helion refuses for a bool that compares a loop
+        # symbol in a function the kernel calls, although the operation
+        # itself is traced and keeps the symbol.  An elementwise
+        # operation's metadata (the broadcast shape and the promoted dtype)
+        # depends on the scalar's type and not on its value, so it is
+        # computed with True in its place; the traced operation keeps the
+        # symbolic operand.
+        kwargs = kwargs or {}
+        if torch.Tag.pointwise not in func.tags or not any(
+            isinstance(value, torch.SymBool) for value in (*args, *kwargs.values())
+        ):
+            return dispatch_with_a_number_for_alpha(func, types, args, kwargs)
+        scalars = {
+            argument.name
+            for argument in func._schema.arguments
+            if _is_scalar_type(argument.type)
+        }
+        names = [argument.name for argument in func._schema.arguments]
+        replaced = False
+
+        def concrete(name: str, value: object) -> object:
+            nonlocal replaced
+            if name in scalars and isinstance(value, torch.SymBool):
+                replaced = True
+                return True
+            return value
+
+        args = tuple(starmap(concrete, zip(names, args, strict=False)))
+        kwargs = {name: concrete(name, value) for name, value in kwargs.items()}
+        result = dispatch_with_a_number_for_alpha(func, types, args, kwargs)
+        if replaced and isinstance(result, FakeTensor):
             # Constant operands would have folded with that value.
             result.constant = None
         return result

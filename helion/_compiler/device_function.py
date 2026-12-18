@@ -107,6 +107,39 @@ class _ModuleHelperName(str):
     __slots__ = ()
 
 
+#: The libdevice functions the Triton backend imports by name for
+#: ``fast_math`` (``TritonBackend.library_imports``, ``libdevice_import``).
+_LIBDEVICE_IMPORTS = frozenset({"fast_expf", "fast_dividef"})
+
+
+def compiler_libdevice_function(name: str) -> str | None:
+    """The libdevice function (``fast_expf``, ``fast_dividef``) that a call
+    of ``name`` in the device code is the compiler's own call of, the
+    fast_math exp's wrapper counting as ``fast_expf``; None for any other
+    call.
+
+    The compiler calls them by those names, except where ``libdevice_import``
+    and the exp's wrapper reserve other names, recording the function each
+    calls (``reserve_module_helper_name``): in a kernel with raw
+    ``hl.inline_triton`` code these are markers (``_ModuleHelperName``); in
+    one without, plain names, which only the compiler calls there.  A plain
+    call of a name in a kernel with raw code may be that code's own: its
+    local ``fast_expf`` can be ``tl.atomic_add``, and so can a local spelled
+    like a reserved name.
+    """
+    # Each of those names is the function's name or a reserved name that
+    # ends in it and underscores; other calls need no device function.
+    if not name.rstrip("_").endswith(tuple(_LIBDEVICE_IMPORTS)):
+        return None
+    owner = DeviceFunction.current().codegen.device_function
+    if isinstance(name, _ModuleHelperName) or not owner._has_raw_inline:
+        if function := owner._libdevice_helpers.get(name):
+            return function
+    if name not in _LIBDEVICE_IMPORTS or name in owner._raw_inline_names:
+        return None
+    return name
+
+
 class RingFallback(exc.Base):
     """The gluon ring cannot lower this kernel: regenerate it without the ring."""
 
@@ -509,6 +542,9 @@ class DeviceFunction:
         self._has_raw_inline = False
         self._raw_inline_names: set[str] = set()
         self._module_helper_markers: dict[str, _ModuleHelperName] = {}
+        # The libdevice function each reserved helper name calls
+        # (``compiler_libdevice_function``).
+        self._libdevice_helpers: dict[str, str] = {}
         self.namespace._used_names.update(reserved_names())
         self.namespace._used_names.update(
             CompileEnvironment.current().backend.reserved_device_names()
@@ -619,6 +655,10 @@ class DeviceFunction:
         # The roots before which the megakernel codegen ran hl.prefetch_code()
         # (``CompileEnvironment.prefetch_code_sites``); the others run at entry.
         self.prefetch_code_placed: set[int] = set()
+        # The transposes whose loads emit the tile transposed themselves, so
+        # they pass it through (Triton's ``transposed_dot_loads``:
+        # ``memory_ops._dot_operand_load_order``).
+        self.load_folded_permutes: set[torch.fx.Node] = set()
         # How the megakernel schedule dispatches its tasks (None: barrier phases
         # or no megakernel schedule): static and claimed dispatch run each
         # resident root's tasks as a block of their own on a resident persistent
@@ -1551,18 +1591,27 @@ class DeviceFunction:
             )
 
     def tensor_arg(
-        self, fake_value: torch.Tensor, prefer_name: str | None = None
+        self,
+        fake_value: torch.Tensor,
+        prefer_name: str | None = None,
+        host_str: str | None = None,
     ) -> TensorArg:
+        """The device argument of ``fake_value``, passed from the host expression that supplies it, or, ``host_str``,
+        from a host variable the caller defines in the host statements before the launch."""
         if fake_value not in self._tensor_args:
             origin = HostFunction.current().tensor_argument_origin(fake_value)
             arg = TensorArg(
                 self.new_var(prefer_name or origin.suggest_var_name()),
                 fake_value,
-                origin.host_str(),
+                origin.host_str() if host_str is None else host_str,
             )
             self.arguments.append(arg)
             self._tensor_args[fake_value] = arg
-        return self._tensor_args[fake_value]
+        arg = self._tensor_args[fake_value]
+        assert host_str is None or arg.host_str() == host_str, (
+            "a device argument already passed from another host expression"
+        )
+        return arg
 
     def module_helper_name(self, name: str, alternate: str) -> str:
         """An imported helper must survive both the generated host and device
@@ -1592,8 +1641,12 @@ class DeviceFunction:
         key: object,
         *,
         source_names: frozenset[str] = frozenset(),
+        libdevice: str | None = None,
     ) -> str:
-        """Reserve a generated module helper against host and inline device names."""
+        """Reserve a generated module helper against host and inline device
+        names.  ``libdevice`` names the libdevice function the helper calls
+        (``compiler_libdevice_function``); the first request of a reservation
+        (``key``, ``preferred``) records it."""
         # A temporary callback DeviceFunction emits into the kernel's module.
         owner = self.codegen.device_function
         reservation = (key, preferred)
@@ -1613,6 +1666,8 @@ class DeviceFunction:
         ):
             candidate += "_"
         name = owner.namespace.create_name(candidate, reservation)
+        if libdevice is not None:
+            owner._libdevice_helpers[name] = libdevice
         if owner._has_raw_inline:
             marker = _ModuleHelperName(name)
             owner._module_helper_markers[name] = marker
@@ -1620,7 +1675,8 @@ class DeviceFunction:
         return name
 
     def mark_generated_module_statement(self, statement: ast.stmt) -> ast.stmt:
-        """Keep generated callee and definition names through AST cloning."""
+        """Keep generated callee, definition and import alias names through AST
+        cloning."""
         markers = self.codegen.device_function._module_helper_markers
         if markers:
             for node in ast.walk(statement):
@@ -1629,6 +1685,8 @@ class DeviceFunction:
                 elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     if node.func.id in markers:
                         node.func.id = markers[node.func.id]
+                elif isinstance(node, ast.alias) and node.asname in markers:
+                    node.asname = markers[node.asname]
         return statement
 
     def finish_module_helper_names(self, module: ast.Module) -> None:
@@ -1661,6 +1719,10 @@ class DeviceFunction:
                 node.name = final[node.name]
             elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
                 node.id = final[node.id]
+            elif isinstance(node, ast.alias) and isinstance(
+                node.asname, _ModuleHelperName
+            ):
+                node.asname = final[node.asname]
 
     def described_tensors(self) -> list[torch.Tensor]:
         """The tensors a tensor descriptor reaches: host descriptor arguments'

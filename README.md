@@ -311,11 +311,12 @@ Sets the number of warps the kernel will use.
 * **num\_stages** (`int`):
 Defines the number of pipeline stages to be passed to Triton.
 
-* **load_eviction_policies** (`list[str]`):
-Controls eviction policy used for loads discovered in device loops. Each entry
-corresponds to a load site; allowed values are `""` (no policy), `"first"`
-(maps to Triton `evict_first`), and `"last"` (maps to Triton `evict_last`).
-Explicit `eviction_policy=...` on `hl.load` overrides this config.
+* **load_eviction_policies** (`str` or `list[str]`):
+One value applies to every tunable device load. A list sets one value per site.
+The common values are `""`, `"first"`, and `"last"`. CuTe also supports
+`"streaming"`, `"l2_last"`, `"l1_l2_first"`, `"l1_l2_last"`, and
+`"nc_l2_first"` on eligible load forms. An explicit `eviction_policy` on
+`hl.load` takes precedence.
 
 Changing these options results in often significantly different
 output Triton code, allowing the autotuner to explore a wide range of

@@ -44,8 +44,8 @@ def bf16_peer_offsets_checked(
 ):
     """``bf16_peer_offsets`` that fails the run itself on a bad header or an exceeded capacity.
 
-    The body is that kernel's, statement for statement (a scan cannot move into a shared
-    helper); the device assertion follows the last write of the routing block.
+    Count and scan groups of experts in the same word. The last group can
+    have fewer experts. The device assertion follows the route-table writes.
     """
     world, local = bases.size(0), sizes.size(0)
     # With ``peer_rows`` the launch has more blocks than the one that routes: each of their
@@ -109,30 +109,32 @@ def bf16_peer_offsets_checked(
                     totals = torch.sum(packed, dim=0)
                     if other == rank:
                         ranks = torch.cumsum(packed, dim=0)
-                    for field in hl.static_range(width):
-                        n = ((totals >> (field * bits)) & ((1 << bits) - 1)).to(
-                            torch.int32
-                        )
-                        received = received + n
-                        if other == rank:
-                            expert = word * per + field
-                            order = ((ranks >> (field * bits)) & ((1 << bits) - 1)).to(
+                    # The unroll count is the same for every packed word.
+                    for field in hl.static_range(min(per, local)):
+                        if word * per + field < local:
+                            n = ((totals >> (field * bits)) & ((1 << bits) - 1)).to(
                                 torch.int32
                             )
-                            pos = torch.where(digit == field, base + order - 1, pos)
-                            hl.store(
-                                sizes,
-                                [lane * 0 + expert],
-                                n.expand_as(lane),
-                                extra_mask=lane == 0,
-                            )
-                            base = base + n
-                            hl.store(
-                                offsets,
-                                [lane * 0 + expert + 1],
-                                base.to(torch.int64).expand_as(lane),
-                                extra_mask=lane == 0,
-                            )
+                            received = received + n
+                            if other == rank:
+                                expert = word * per + field
+                                order = ((ranks >> (field * bits)) & ((1 << bits) - 1)).to(
+                                    torch.int32
+                                )
+                                pos = torch.where(digit == field, base + order - 1, pos)
+                                hl.store(
+                                    sizes,
+                                    [lane * 0 + expert],
+                                    n.expand_as(lane),
+                                    extra_mask=lane == 0,
+                                )
+                                base = base + n
+                                hl.store(
+                                    offsets,
+                                    [lane * 0 + expert + 1],
+                                    base.to(torch.int64).expand_as(lane),
+                                    extra_mask=lane == 0,
+                                )
                 hl.store(
                     recv,
                     [lane * 0 + other],

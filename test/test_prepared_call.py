@@ -357,7 +357,13 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
 
         constexpr_nan = float("nan")
         self.assertTrue(torch.isnan(scale_constexpr(x, constexpr_nan)).all())
-        self.assertIsNone(scale_constexpr._prepared_call)  # type: ignore[attr-defined]
+        # The NaN cannot be prepared; the other values' prepared calls stay.
+        self.assertFalse(
+            any(
+                prepared.matches(scale_constexpr, (x, constexpr_nan))
+                for prepared in scale_constexpr._prepared_calls  # type: ignore[attr-defined]
+            )
+        )
 
     def test_nested_constexpr_values_do_not_reuse_preparation(self) -> None:
         @helion.kernel(
@@ -1877,29 +1883,48 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         prepare.assert_called_once()
         torch.testing.assert_close(out, x + 1)
 
-    def test_alternating_cached_specializations_prepare_latest(self) -> None:
+    def test_alternating_specializations_keep_their_prepared_calls(self) -> None:
+        """A kernel called with two specializations in turn (a backward's two
+        matmuls) builds each one's prepared call once, not on every call; the
+        oldest leaves past ``_PREPARED_CALL_CACHE_SIZE``."""
         add_one = _make_add_one()
         x64 = torch.randn(64, device=DEVICE)
         x65 = torch.randn(65, device=DEVICE)
-        add_one(x64)
-        add_one(x65)
-
-        first_64 = torch.randn_like(x64)
         with patch.object(
-            add_one,
-            "_fast_dispatch_key_and_guards",
-            wraps=add_one._fast_dispatch_key_and_guards,  # type: ignore[attr-defined]
-        ) as fast_key:
-            torch.testing.assert_close(add_one(first_64), first_64 + 1)
-        fast_key.assert_called()
+            kernel_module,
+            "_make_prepared_arg_guard",
+            wraps=kernel_module._make_prepared_arg_guard,
+        ) as build:
+            add_one(x64)
+            add_one(x65)
+            builds = build.call_count
+            self.assertGreaterEqual(builds, 2)
+            with patch.object(
+                add_one,
+                "_fast_dispatch_key_and_guards",
+                side_effect=AssertionError(
+                    "an alternating call missed its prepared call"
+                ),
+            ):
+                for _ in range(3):
+                    for x in (x64, x65):
+                        other = torch.randn_like(x)
+                        torch.testing.assert_close(add_one(other), other + 1)
+            self.assertEqual(build.call_count, builds)
+        prepared_64, prepared_65 = reversed(add_one._prepared_calls)  # type: ignore[attr-defined]
 
-        second_64 = torch.randn_like(x64)
-        with patch.object(
-            add_one,
-            "_fast_dispatch_key_and_guards",
-            side_effect=AssertionError("latest specialization was not prepared"),
-        ):
-            torch.testing.assert_close(add_one(second_64), second_64 + 1)
+        with patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 2):
+            x66 = torch.randn(66, device=DEVICE)
+            torch.testing.assert_close(add_one(x66), x66 + 1)
+        prepared_66 = add_one._prepared_call  # type: ignore[attr-defined]
+        self.assertEqual(
+            add_one._prepared_calls,  # type: ignore[attr-defined]
+            (prepared_66, prepared_65),
+        )
+        self.assertNotIn(prepared_64.bound, {prepared_66.bound, prepared_65.bound})
+        # The dropped specialization dispatches again and is prepared again.
+        torch.testing.assert_close(add_one(x64), x64 + 1)
+        self.assertIs(add_one._prepared_call.bound, prepared_64.bound)  # type: ignore[attr-defined]
 
     def test_dispatch_hit_prepares_without_repeating_extractors(self) -> None:
         add_one = _make_add_one()

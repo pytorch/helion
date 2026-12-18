@@ -1856,10 +1856,13 @@ class TestCuteLowerings(unittest.TestCase):
                     with_acc=True,
                     is_dot=False,
                     requires_scalar_fallback=False,
+                    side_k_reduction=None,
                     operands=SimpleNamespace(
                         output_block_ids=(0, 1),
                         grid_block_ids=(0, 1),
                         k_block_id=2,
+                        requires_pure_tma_tcgen05=False,
+                        prologue=None,
                     ),
                 ),
             ),
@@ -13716,6 +13719,10 @@ class TestCuteLowerings(unittest.TestCase):
                     with_acc=True,
                     is_dot=False,
                     requires_scalar_fallback=False,
+                    side_k_reduction=None,
+                    operands=SimpleNamespace(
+                        requires_pure_tma_tcgen05=False, prologue=None
+                    ),
                 ),
             ),
         ):
@@ -16040,8 +16047,10 @@ class TestCuteLowerings(unittest.TestCase):
             SimpleNamespace(
                 requires_fragment_epilogue=True,
                 output_store_analysis=None,
+                side_k_reduction=None,
                 operands=SimpleNamespace(
                     output_block_ids=(),
+                    prologue=None,
                     lhs=SimpleNamespace(
                         source_fake=torch.empty([], dtype=torch.bfloat16),
                         is_leading_passthrough=False,

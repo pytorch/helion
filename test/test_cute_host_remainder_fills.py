@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,6 +24,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
 
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
@@ -192,6 +195,18 @@ def _fill_under_runtime_flag(x: torch.Tensor, flag: int) -> torch.Tensor:
         out[i, j] = x[i, j] + 1
     if flag:
         out[-1, :] = 0
+    return out
+
+
+def _last_row_loaded_before_its_fill(x: torch.Tensor) -> torch.Tensor:
+    tmp = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0) - 1):
+        tmp[tile] = x[tile] * 2
+    hl.barrier()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = tmp[tile]
+    tmp[-1] = 0
     return out
 
 
@@ -630,3 +645,41 @@ def test_device_fill_of_a_row_past_32_bit_offsets() -> None:
     chunk = 4096
     for start in range(0, rows, chunk):
         assert torch.equal(result[start : start + chunk], x[start : start + chunk] + 1)
+
+
+@contextlib.contextmanager
+def _unfilled_allocations_hold_nan() -> Iterator[None]:
+    """``torch.empty`` and ``torch.empty_like`` return NaN, which is what an
+    element that nothing wrote then reads.  For calls of a kernel that is
+    bound already: tracing a wrapper needs the factories themselves."""
+    empty, empty_like = torch.empty, torch.empty_like
+
+    def nan_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        return empty(*args, **kwargs).fill_(float("nan"))
+
+    def nan_empty_like(*args: Any, **kwargs: Any) -> torch.Tensor:
+        return empty_like(*args, **kwargs).fill_(float("nan"))
+
+    with (
+        patch.object(torch, "empty", nan_empty),
+        patch.object(torch, "empty_like", nan_empty_like),
+    ):
+        yield
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_later_phase_reads_zeros_in_the_rows_the_host_fills_afterwards() -> None:
+    """The second phase loads the last element of ``tmp`` before the host's
+    fill of it runs, so ``tmp`` keeps the zeros it is allocated with.
+
+    The fill stays on the host here (the kernel loads ``tmp`` behind a
+    barrier); what the test holds is the zero-fill proof's reading of that
+    host fill, on the device, beside this module's other device tests
+    (``test_cute_host_zero_fills.py`` is CPU only)."""
+    x = torch.randn(33, device=DEVICE)
+    kernel = _kernel(_last_row_loaded_before_its_fill, autotune_effort="none")
+    expected = torch.cat([x[:-1] * 2, x.new_zeros(1)])
+    assert torch.equal(kernel(x), expected)
+    with _unfilled_allocations_hold_nan():
+        assert torch.equal(kernel(x), expected)

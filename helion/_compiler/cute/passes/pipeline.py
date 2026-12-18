@@ -127,6 +127,11 @@ class PassContext:
     # ``env.config_spec.matmul_facts`` is set: the tcgen05 scheduling passes
     # pin exact statement sequences, so the scalar contractions stay off.
     matmul_kernel: bool
+    # The kernel offers ``cute_pair_lane_math``, its search surface has the
+    # field (``cute_flat_fields``): a config that leaves the knob out has it
+    # on.  A kernel with lanes to pair on another surface (a top-k kernel's)
+    # has it off unless its config sets it.
+    pair_lane_math_offered: bool
     # Float scalar kernel parameters (``SymFloat`` expression arguments and
     # host floats passed as numeric arguments).
     float_scalar_names: frozenset[str]
@@ -373,6 +378,7 @@ def build_pass_context(ctx: DeviceBodyContext) -> PassContext:
         exact_division=env.settings.cute_exact_division,
         target_device_capability=env.config_spec.target_device_capability,
         matmul_kernel=bool(env.config_spec.matmul_facts),
+        pair_lane_math_offered="cute_pair_lane_math" in env.config_spec._flat_fields(),
         float_scalar_names=_float_scalar_names(fn),
         constexpr_values=constexpr_values,
         tensor_dtypes_str_skip=_tensor_dtypes_str_skip(fn, env),
@@ -474,6 +480,27 @@ def _config_flag(key: str) -> Callable[[_DeviceBodyState | _KernelDefState], boo
         return bool(s.ctx.config.get(key, False))
 
     return gate
+
+
+def _pair_lane_math_on(s: _DeviceBodyState | _KernelDefState) -> bool:
+    """``cute_pair_lane_math``, which a kernel that offers it has on unless
+    its config says otherwise (``PassContext.pair_lane_math_offered``); any
+    other kernel has it where its config sets it, which the normalization
+    allows where the kernel has lanes to pair.  Not under
+    ``cute_guarded_lanes``: that pass moves a region's statements under the
+    stores' guard and leaves a packed pair's where it is, so the lanes it is
+    to move stay scalar.  Nor for a kernel whose host function has the name
+    of a helper the two passes call, or of another of the module's names
+    they read: the module defines that function, by the user's name for
+    it, after its imports."""
+    from ..pair_lane_math import binds_module_name
+
+    config = s.ctx.config
+    if config.get("cute_guarded_lanes", False):
+        return False
+    if binds_module_name((HostFunction.current().name,)):
+        return False
+    return bool(config.get("cute_pair_lane_math", s.ctx.pair_lane_math_offered))
 
 
 def _fast_math(s: _DeviceBodyState) -> bool:
@@ -1895,11 +1922,18 @@ def _pack_half_extremum_folds(s: _KernelDefState) -> None:
 
 
 def _pair_lane_math(s: _KernelDefState) -> None:
+    from .._ast_pass_utils import call_path_str
     from ..pair_lane_math import pair_lane_math
 
     # After the renames: each running value is one name, so the pairing sees
     # which lane statements are ordered by it.
     renames = s.ctx.rename_groups
+    arguments = (
+        *s.definition.args.posonlyargs,
+        *s.definition.args.args,
+        *s.definition.args.kwonlyargs,
+    )
+    constexpr = s.ctx.env.backend.constexpr_type
     s.definition.body = pair_lane_math(
         s.definition.body,
         fast_math=s.ctx.fast_math,
@@ -1909,13 +1943,13 @@ def _pair_lane_math(s: _KernelDefState) -> None:
             for name, dtype in s.ctx.tensor_dtypes_str_skip.items()
         },
         constants=s.ctx.constexpr_values,
-        parameters=frozenset(
+        parameters=frozenset(argument.arg for argument in arguments),
+        # ``ConstExprArg.arg_def_node`` annotates these.
+        constexpr_parameters=frozenset(
             argument.arg
-            for argument in (
-                *s.definition.args.posonlyargs,
-                *s.definition.args.args,
-                *s.definition.args.kwonlyargs,
-            )
+            for argument in arguments
+            if argument.annotation is not None
+            and call_path_str(argument.annotation) == constexpr
         ),
     )
 
@@ -2053,6 +2087,14 @@ def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
     tensors, disjoint = _renamed_tensors_and_disjoint(s)
     return {
         "tensors": tensors,
+        # Every parameter of the definition: the two passes take the packed
+        # calls of ``pair_lane_math`` where that pass takes the body, whose
+        # parameters it is given too (``staged_stores.lane_pair_packets``).
+        "parameters": frozenset(
+            node.arg
+            for node in ast.walk(s.definition.args)
+            if isinstance(node, ast.arg)
+        ),
         "base_aligned": lambda tensor: cute_tensor_base_is_aligned(
             ctx.env, tensor, PACKET_BYTES
         ),
@@ -2564,13 +2606,13 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
     ),
     KernelDefPass(
         "pack_half_extremum_folds",
-        _config_flag("cute_pair_lane_math"),
+        _pair_lane_math_on,
         _pack_half_extremum_folds,
         requires=(RENAMED,),
     ),
     KernelDefPass(
         "pair_lane_math",
-        _config_flag("cute_pair_lane_math"),
+        _pair_lane_math_on,
         _pair_lane_math,
         requires=(RENAMED,),
     ),
@@ -2594,7 +2636,9 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _stage_cta_loads,
         # Where ``stage_cta_stores`` runs, and before it: its effects proof
         # takes no barrier or shared memory, so a kernel staged here keeps
-        # its direct stores.
+        # its direct stores.  Both run after ``pair_lane_math``, and their
+        # effects proofs take its packed calls
+        # (``staged_stores.effect_free_call``).
         requires=(RENAMED,),
     ),
     KernelDefPass(

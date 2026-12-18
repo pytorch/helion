@@ -208,8 +208,53 @@ def _flattened_tile_shares(
     return centered, shares
 
 
+_HOST_BLOCK = 256
+
+
+@helion.kernel(static_shapes=False)
+def _sum_squares_per_host_block(x: torch.Tensor, block: int) -> torch.Tensor:
+    hl.specialize(x.size(0))
+    n = x.size(0)
+    out = torch.empty([(n + block - 1) // block], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(n, block_size=block):
+        values = x[tile].to(torch.float32)
+        out[tile.id] = torch.sum(values * values, dim=-1)
+    return out
+
+
+@helion.kernel(static_shapes=False)
+def _sum_squares_per_global_block(x: torch.Tensor) -> torch.Tensor:
+    hl.specialize(x.size(0))
+    n = x.size(0)
+    out = torch.empty(
+        [(n + _HOST_BLOCK - 1) // _HOST_BLOCK], dtype=torch.float32, device=x.device
+    )
+    for tile in hl.tile(n, block_size=_HOST_BLOCK):
+        values = x[tile].to(torch.float32)
+        out[tile.id] = torch.sum(values * values, dim=-1)
+    return out
+
+
 @onlyBackends(["triton", "cute", "pallas", "metal"])
 class TestReductions(RefEagerTestBase, TestCase):
+    @onlyBackends(["triton"])
+    def test_reduction_over_a_tile_of_a_host_block_size(self):
+        """A tile whose block size is an int argument or a global, over a
+        specialized extent of a dynamic-shape kernel: its dim reaches the
+        reduction lowering as the host value's symbol, which is the tile's
+        block all the same (a megakernel's per-chunk sums of squares).
+        (The cute backend refuses the form: its combine across the tile's
+        threads needs a static extent.)"""
+        x = torch.randn([1280], device=DEVICE)
+        expected = (x * x).reshape(-1, _HOST_BLOCK).sum(-1)
+        for kernel, args in (
+            (_sum_squares_per_host_block, (x, _HOST_BLOCK)),
+            (_sum_squares_per_global_block, (x,)),
+        ):
+            with self.subTest(kernel=kernel.name):
+                result = output_only(kernel, args)
+                torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+
     @skipUnlessBackends(["cute", "triton"])
     def test_factored_reductions_preserve_computed_coordinates(self):
         @helion.kernel(static_shapes=True)
@@ -2106,6 +2151,70 @@ class TestReductions(RefEagerTestBase, TestCase):
         self.assertEqual(code.count("tl.load(x"), 1)
         torch.testing.assert_close(mean, x.mean(-1), rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(var, (x * x).mean(-1), rtol=1e-4, atol=1e-4)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("asserts generated Triton source, which ref eager does not emit")
+    @skipIfTileIR("the fold runs on the Triton backend; TileIR keeps the loops")
+    def test_online_softmax_fold_keeps_special_values(self):
+        # Under fast_math, reduction_fusion folds the max loop and the exp-sum
+        # loop into one online softmax (test_triton_online_softmax.py): its
+        # max is that of the two loops and its sums are theirs and eager's,
+        # NaN and inf where they have them.  The dtype-asserts job's checks
+        # would keep the two loops.
+        @helion.kernel(
+            autotune_effort="none",
+            static_shapes=True,
+            debug_dtype_asserts=False,
+            fast_math=True,
+        )
+        def row_stats(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            n, _v = x.size()
+            row_max = torch.empty([n], dtype=torch.float32, device=x.device)
+            row_sum = torch.empty([n], dtype=torch.float32, device=x.device)
+            for tile_n in hl.tile(n):
+                rows = x[tile_n, :]
+                m = torch.amax(rows, dim=-1, keepdim=True)
+                row_max[tile_n] = m.squeeze(-1)
+                row_sum[tile_n] = torch.exp(rows - m).sum(-1)
+            return row_max, row_sum
+
+        # Four chunks of 256, the last one masked.
+        x = torch.randn([12, 1000], device=DEVICE)
+        x[0] = float("-inf")  # the sum of exp(-inf - -inf): NaN
+        x[1, :300] = float("-inf")  # every lane starts at -inf
+        x[2, 5] = float("nan")  # while its lane's max is -inf
+        x[3, 900] = float("nan")  # in the masked chunk
+        x[4, 7] = float("inf")  # exp(inf - inf): NaN
+        x[5, ::2] = float("-inf")
+        x[6] = 3.0e38  # near the largest float32
+        x[7] = 0.0  # every element the max
+        m_ref = x.amax(-1)
+        s_ref = torch.exp(x - m_ref[:, None]).sum(-1)
+        results = []
+        # Tiles of 8 rows over 12 mask the rows past the end, on every trip;
+        # the stores mask them too, so this checks the rows before the end
+        # (test_triton_online_softmax.py pins the select of masked terms).
+        for block_size, fusion, loops in ((1, False, 2), (1, True, 1), (8, True, 1)):
+            code, (m, s) = code_and_output(
+                row_stats,
+                (x,),
+                block_size=block_size,
+                reduction_loop=256,
+                reduction_fusion=fusion,
+            )
+            self.assertEqual(code.count("for roffset"), loops)
+            torch.testing.assert_close(s, s_ref, equal_nan=True)
+            results.append((m, s))
+        # fast_math's max drops a NaN (rows 2 and 3) that eager's keeps, and
+        # the sums keep: the fold's max is the two loops', bit for bit.
+        (m_loops, s_loops), *folded = results
+        rows = ~x.isnan().any(-1)
+        torch.testing.assert_close(m_loops[rows], m_ref[rows], rtol=0, atol=0)
+        for m, s in folded:
+            torch.testing.assert_close(
+                m.view(torch.int32), m_loops.view(torch.int32), rtol=0, atol=0
+            )
+            torch.testing.assert_close(s, s_loops, equal_nan=True)
 
     @onlyBackends(["triton"])
     @skipIfRefEager("asserts generated Triton source, which ref eager does not emit")

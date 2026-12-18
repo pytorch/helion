@@ -57,6 +57,7 @@ from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import restored_triton_libdevice
+from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion._testing.inductor_cpu import symbolic_size
 
 if not requires_torch_version("2.16"):
@@ -111,6 +112,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _stock_inductor_fusion() -> Iterator[None]:
+    # The tests expect Inductor's fusion at its open-source defaults, which
+    # fbcode's builds of PyTorch change (stock_inductor_fusion()).
+    with stock_inductor_fusion():
+        yield
 
 
 aten = torch.ops.aten

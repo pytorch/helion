@@ -479,6 +479,26 @@ class BooleanFragment(ConfigSpecFragment):
 
 
 class BlockSizeFragment(PowerOfTwoFragment):
+    #: The least default, above ``low`` where a block's search goes below its
+    #: default's floor (``BlockSizeSpec.default_floor``).  An instance holds
+    #: its own only then, so every other fragment keeps its fields.
+    default_floor: int = 1
+
+    def __init__(
+        self,
+        low: int,
+        high: int,
+        default_val: int | None = None,
+        *,
+        default_floor: int = 1,
+    ) -> None:
+        super().__init__(low, high, default_val)
+        if default_floor > low:
+            self.default_floor = default_floor
+
+    def default(self) -> int:
+        return self.clamp(max(self.default_val, self.default_floor))
+
     def category(self) -> Category:
         return Category.BLOCK_SIZE
 
@@ -565,6 +585,27 @@ class ListOf(ConfigSpecFragment):
 
     inner: ConfigSpecFragment
     length: int
+
+    def _tuple_is_per_slot(self, value: tuple[object, ...]) -> bool:
+        """A tuple of recognized entries is per-slot unless it is itself an inner choice."""
+        if isinstance(self.inner, EnumFragment):
+            choices = self.inner.choices
+        elif type(self.inner) in _BUILTIN_TUNABLE_FRAGMENTS:
+            # The remaining built-in scalar fragments describe numbers.
+            return True
+        else:
+            available = self.inner.search_values()
+            if available is None:
+                return False
+            choices = tuple(available)
+        # An enum's declared domain can be wider than its active choices.
+        # A donor suffix beyond this binding's slots cannot disqualify its prefix.
+        if any(_same_search_value(value, choice) for choice in choices):
+            return False
+        return all(
+            any(_same_search_value(item, choice) for choice in choices)
+            for item in value[: self.length]
+        )
 
     def default(self) -> list[object]:
         """Return a list of default values."""
@@ -797,11 +838,14 @@ def _fragment_domain_fields(
     in their existing fingerprint() implementation.
     """
     if isinstance(fragment, BaseIntegerFragment):
-        return (
+        fields: tuple[tuple[str, object], ...] = (
             ("low", fragment.low),
             ("high", fragment.high),
             ("default_val", fragment.default_val),
         )
+        if isinstance(fragment, BlockSizeFragment) and fragment.default_floor > 1:
+            fields += (("default_floor", fragment.default_floor),)
+        return fields
     if isinstance(fragment, NumThreadsFragment):
         return (("high", fragment.high),)
     if isinstance(fragment, BooleanFragment):

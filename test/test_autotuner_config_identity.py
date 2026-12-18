@@ -13,21 +13,35 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import torch
 
 import helion
 from helion._compiler.backend_registry import get_backend
+from helion._compiler.triton.backend import TritonBackend
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import IntegerFragment
+from helion.autotuner.config_fragment import ListOf
+from helion.autotuner.config_fragment import NumWarpsFragment
+from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
+from helion.autotuner.config_spec import RangeNumStagesSpec
+from helion.autotuner.config_spec import ReductionLoopSpec
+from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.handoff import HandoffPolicy
 from helion.autotuner.handoff import _HandoffSession
+from helion.autotuner.llm.configs import parse_response_configs
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import PatternSearch
 from helion.autotuner.surrogate_pattern_search import LFBOPatternSearch
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
+import helion.language as hl
 from helion.runtime.config_cache import ConfigCache
 from helion.runtime.config_cache import ConfigSet
 from helion.runtime.settings import _get_backend
@@ -195,6 +209,212 @@ def test_lfbo_tree_reencodes_typed_conditional_neighbor() -> None:
     )
     (neighbor,) = search._generate_neighbors(["a", 0.0])
     assert neighbor[0] == "b" and _tag(neighbor[1]) == _tag(-0.0)
+
+
+@skipUnlessBackends(["cute"])
+def test_user_seed_accepts_a_directly_callable_short_block_sequence() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def copy_rect(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for r, c in hl.tile(x.shape):
+            out[r, c] = x[r, c]
+        return out
+
+    x = torch.empty(32, 256)
+    seed = helion.Config(block_sizes=[8, 64], cute_vector_widths=[1])
+    with cpu_target():
+        bound = cpu_bind(copy_rect, (x, torch.empty_like(x)))
+        with bound.env:
+            spec = bound.env.config_spec
+            generation = ConfigGeneration(spec)
+            canonical = spec.normalized_config(seed)
+            (item,) = generation.user_seed_flat_config_pairs([seed])
+            _, transferred = item
+            assert transferred["cute_vector_widths"] == [1, 1]
+            assert generation.user_seed_flat_config_pairs([seed, canonical]) == [item]
+            forced = ConfigGeneration(spec, overrides={"cute_vector_widths": [1, 2]})
+            ((_, overridden),) = forced.user_seed_flat_config_pairs([seed])
+            assert overridden["cute_vector_widths"] == [1, 2]
+            assert (
+                generation.transfer_seed(
+                    helion.Config(block_sizes=[8, 64], cute_vector_widths=[3])
+                )
+                is None
+            )
+        assert bound.to_code(seed) == bound.to_code(transferred)
+    assert seed["cute_vector_widths"] == [1]
+
+
+@skipUnlessBackends(["triton"])
+def test_triton_seed_spelling_matches_direct_reduction_and_stage_choices() -> None:
+    with cpu_target():
+        spec = ConfigSpec(backend=TritonBackend())
+        pinned = RangeNumStagesSpec([1])
+        pinned.pinned = True
+        spec.range_num_stages.extend(
+            [RangeNumStagesSpec([0]), pinned, RangeNumStagesSpec([2])]
+        )
+        spec.reduction_loops.append(ReductionLoopSpec(block_id=3, size_hint=8192))
+        seed = helion.Config(range_num_stages=[2, 3])
+        expanded = helion.Config(range_num_stages=[2, 0, 3])
+        generation = ConfigGeneration(spec)
+        ((_, transferred),) = generation.user_seed_flat_config_pairs([seed, expanded])
+        assert transferred["range_num_stages"] == [2, 0, 3]
+        assert transferred["reduction_loops"] == [None]
+        singular = helion.Config.from_dict({"range_num_stage": 2})
+        ((_, alias),) = generation.user_seed_flat_config_pairs([singular])
+        assert alias["range_num_stages"] == [2, 0, 0]
+        reduction = ConfigSpec(backend=TritonBackend())
+        reduction.reduction_loops.append(ReductionLoopSpec(block_id=0, size_hint=64))
+        ((_, rounded),) = ConfigGeneration(reduction).user_seed_flat_config_pairs(
+            [helion.Config(reduction_loops=[1])]
+        )
+        assert rounded["reduction_loops"] == [8]
+    assert seed["range_num_stages"] == [2, 3]
+
+
+@skipUnlessBackends(["triton"])
+def test_ordinary_seed_projects_donor_fields_outside_its_search() -> None:
+    with cpu_target():
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=128))
+        generation = ConfigGeneration(spec)
+        tile = {"block_sizes": [64], "num_warps": 8}
+        donor = helion.Config.from_dict({"self": 2, **tile})
+        (pair,) = generation.user_seed_flat_config_pairs([donor])
+        assert pair == generation.transfer_seed(helion.Config.from_dict(tile))
+        assert {key: pair[1][key] for key in tile} == tile
+
+
+@skipUnlessBackends(["triton"])
+def test_search_warp_counts_are_plain_positive_integers() -> None:
+    with (
+        cpu_target(),
+        patch("helion.autotuner.config_spec.supports_maxnreg", return_value=True),
+    ):
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.range_num_stages.extend([RangeNumStagesSpec([0]), RangeNumStagesSpec([1])])
+        bad = [
+            helion.Config.from_dict({"range_num_stages": [2, 3], **warps})
+            for warps in (
+                {"num_warps": 0},
+                {"num_warps": 0, "maxnreg": 32},
+                {"num_warps": 0.0, "maxnreg": 32, "pid_type": "persistent_blocked"},
+            )
+        ]
+        for value in bad:
+            with pytest.raises(helion.exc.InvalidConfig, match="positive integer"):
+                spec.normalized_config(value)
+        good = [
+            helion.Config.from_dict({"num_warps": True}),
+            helion.Config.from_dict({"num_warps": np.int64(4)}),
+        ]
+        generation = ConfigGeneration(spec)
+        messages: list[str] = []
+        pairs = generation.user_seed_flat_config_pairs(
+            [*bad, *good], log_func=messages.append
+        )
+        assert len(messages) == len(bad)
+        assert [cfg["num_warps"] for _, cfg in pairs] == [1, 4]
+        for flat, cfg in pairs:
+            assert type(cfg["num_warps"]) is int
+            for fragment, value in zip(generation.flat_spec, flat, strict=True):
+                if isinstance(fragment, NumWarpsFragment):
+                    assert fragment.pattern_neighbors(value)
+        assert generation.transfer_seed(
+            helion.Config.from_dict({"num_warps": None})
+        ) == generation.transfer_seed(helion.Config())
+
+
+def test_external_seed_treats_user_tunable_names_as_mapping_keys() -> None:
+    with cpu_target():
+        spec = create_user_config_spec(
+            {
+                "self": EnumFragment((1, 2)),
+                "maxnreg": EnumFragment((64, None)),
+            }
+        )
+        explicit = helion.Config.from_dict({"self": 2, "maxnreg": None})
+        assert spec.normalized_config(explicit).config == explicit.config
+        generation = ConfigGeneration(spec)
+        pairs = generation.user_seed_flat_config_pairs([explicit, helion.Config()])
+        assert [cfg.config for _, cfg in pairs] == [
+            {"self": 2, "maxnreg": None},
+            {"self": 1, "maxnreg": 64},
+        ]
+        for held in ({"maxnreg": 64}, {"self": 1}):
+            pinned = ConfigGeneration(spec, overrides=held)
+            result = pinned.unflatten(pinned.flatten(explicit))
+            assert result.config == explicit.config | held
+        # A donor can have dimensions outside this search's own fragments.
+        narrowed = create_user_config_spec({"maxnreg": EnumFragment((64, None))})
+        (pair,) = ConfigGeneration(narrowed).user_seed_flat_config_pairs([explicit])
+        assert pair[1].config == {"maxnreg": None}
+        policies = create_user_config_spec(
+            {"load_eviction_policies": EnumFragment((1, 7))}
+        )
+        (proposal,) = parse_response_configs(
+            '{"configs": [{"load_eviction_policies": 7}]}',
+            config_spec=policies,
+            default_config_dict={},
+            log=Mock(),
+        )
+        assert proposal.config == {"load_eviction_policies": 7}
+
+
+def test_tuple_seed_entries_preserve_per_slot_and_scalar_enum_meanings() -> None:
+    class FilteredEnum(EnumFragment):
+        pass
+
+    class SmallInteger(IntegerFragment):
+        pass
+
+    scalar = ("x", "y")
+    other = ("y", "x")
+    with cpu_target():
+        spec = create_user_config_spec(
+            {
+                "numbers": ListOf(IntegerFragment(1, 1024), length=2),
+                "filtered": ListOf(
+                    FilteredEnum((scalar, "x", "y"), search_choices=("x", "y")),
+                    length=2,
+                ),
+                "truncated": ListOf(SmallInteger(1, 2), length=2),
+                "policies": ListOf(EnumFragment(("", "first", "last")), length=2),
+                "composite": ListOf(EnumFragment((scalar, other)), length=2),
+            }
+        )
+        gen = ConfigGeneration(spec)
+        for inputs, expected in (
+            ((("last",), scalar), (["last", ""], [scalar, scalar])),
+            (
+                (("first", "last", ""), (scalar, other)),
+                (["first", "last"], [scalar, other]),
+            ),
+        ):
+            donor = helion.Config.from_dict(
+                dict(zip(("policies", "composite"), inputs, strict=True))
+            )
+            donor.config.update(numbers=(7, 33), filtered=scalar, truncated=(1, 2, 99))
+            pair = gen.transfer_seed(donor)
+            assert pair is not None
+            flat, decoded = pair
+            assert (decoded["policies"], decoded["composite"]) == expected
+            assert decoded["numbers"] == [7, 33]
+            assert decoded["filtered"] == [scalar, scalar]
+            assert decoded["truncated"] == [1, 2]
+            assert gen.unflatten(flat) == decoded
+        # An unretained opaque suffix does not participate in slot comparison.
+        result = gen.transfer_seed(
+            helion.Config.from_dict({"policies": ("last", "first", bytearray())})
+        )
+        assert result is not None and result[1]["policies"] == ["last", "first"]
+        # External callers can also seed an unlisted tuple-shaped scalar.
+        unknown = ("other", "pair")
+        result = gen.transfer_seed(
+            helion.Config.from_dict({"policies": unknown, "composite": unknown})
+        )
+        assert result is not None
+        assert result[1]["composite"] == result[1]["policies"] == [unknown, unknown]
 
 
 def test_seed_transfer_retains_scalar_type_and_zero_sign() -> None:
