@@ -1362,10 +1362,11 @@ def autotune_foo(*args) -> dict:
     return _C[key_foo(*args)]
 ```
 
-`key_foo` doubles as the runtime *cache key*: the
-`AOTAutotuneCache` stores compiled artifacts keyed on its return value,
-so once a config has been compiled for a given key the kernel call is
-just `dict-lookup → cached compiled function`.
+In evaluate mode, `key_foo` contributes to the kernel's specialization
+key. Calls with the same specialization can reuse a bound kernel and its
+compiled code. When `AOTAutotuneCache` needs a config, it runs the
+selector from the cached Python module. Equal shapes can select different
+configs, for example when the model uses tensor strides.
 
 Because the file is plain Python, it is easy to inspect, hand-edit, or
 regenerate.  Helion ignores `_helion_aot_*.py` for ruff and pyrefly so
