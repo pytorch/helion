@@ -35,7 +35,6 @@ from .ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from .ast_read_writes import _carries_a_value
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
-from .compile_environment import _constrain_unify
 from .compile_environment import warning
 from .fragment_comparison import guard_fragment_comparison
 from .fragment_comparison import guard_fragment_sequence_equality
@@ -1084,15 +1083,23 @@ class TypePropagation(ast.NodeVisitor):
         if isinstance(left, SymIntType) and isinstance(right, SymIntType):
             left_symbol = left.to_sympy()
             right_symbol = right.to_sympy()
-            env = CompileEnvironment.current()
-            if (
-                left_symbol.is_Symbol
-                and right_symbol.is_Symbol
-                and env.shape_env.replace(left_symbol)
-                != env.shape_env.replace(right_symbol)
+            if isinstance(left_symbol, sympy.Symbol) and isinstance(
+                right_symbol, sympy.Symbol
             ):
-                _constrain_unify(env.shape_env, left.value, right.value)
+                # A later tile can read both sizes before any range changes.
+                # Invalidate cached resolutions when the assertion unifies them.
+                shape_env = CompileEnvironment.current().shape_env
+                shape_env._set_replacement(
+                    right_symbol, shape_env.replace(left_symbol), "assert"
+                )
         elif isinstance(left, SequenceType) and isinstance(right, SequenceType):
+            # Two filtered lists may both be empty. Their representative
+            # elements need never have been compared at runtime.
+            if (
+                left.contains_approximate_contents()
+                or right.contains_approximate_contents()
+            ):
+                return
             if len(left.element_types) == len(right.element_types):
                 for left_element, right_element in zip(
                     left.unpack(), right.unpack(), strict=True
