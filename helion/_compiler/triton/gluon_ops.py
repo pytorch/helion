@@ -1982,7 +1982,7 @@ class WaitRecord:
     for) might wait.  The step of argument ``counter`` (the next statement)
     moves with it.  ``back_edge``: the MMA side's wait for the body's step,
     which the next step's independent MMAs pass across the loop's back edge
-    instead (mmaloop C5, ``gluon_ring._rotate_loop``)."""
+    instead (``gluon_ring._rotate_loop``)."""
 
     blocking: bool = False
     counter: int | None = None
