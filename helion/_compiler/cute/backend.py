@@ -3289,7 +3289,7 @@ class CuteBackend(Backend):
         return rewritten
 
     def decomp_table_overrides(
-        self, table: dict[torch._ops.OpOverload, Callable[..., object]]
+        self, table: dict[torch._ops.OperatorBase, Callable[..., object]]
     ) -> None:
         # CuTe lowers these native numeric extrema directly. Preserve their
         # distinction from NaN-propagating minimum/maximum during tracing.

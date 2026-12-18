@@ -3589,7 +3589,7 @@ class Backend(abc.ABC):
         return NO_RETRY
 
     def decomp_table_overrides(
-        self, table: dict[torch._ops.OpOverload, Callable[..., object]]
+        self, table: dict[torch._ops.OperatorBase, Callable[..., object]]
     ) -> None:
         """Customize the copied decomposition table before other device rewrites.
 

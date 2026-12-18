@@ -149,7 +149,7 @@ def gelu_erf_epilogue_unary_step_template() -> str:
 
 
 def install_gelu_decomp(
-    decomp_table: dict[torch._ops.OpOverload, Callable[..., object]],
+    decomp_table: dict[torch._ops.OperatorBase, Callable[..., object]],
 ) -> None:
     """Route GELU overloads through single-node internal ops.
 
