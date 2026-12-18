@@ -37,8 +37,11 @@ from .gluon_ring import _arg_index
 from .gluon_ring import _blocks
 from .gluon_ring import _call
 from .gluon_ring import _given
+from .gluon_ring import _iteration
+from .gluon_ring import _load_args
 from .gluon_ring import _name
 from .gluon_ring import _names
+from .gluon_ring import _pure
 from .gluon_ring import _slice
 
 if TYPE_CHECKING:
@@ -550,8 +553,7 @@ def _pipelined(
     def issue(at: str, step: int | None, suffix: str, alloc: bool) -> list[ast.stmt]:
         """The copies of step number ``step`` (the loop's: None; ``iv`` = ``at``)."""
         renames = {v: v + suffix for v in {iv.id, *_stored_names(needed)}}
-        out = [statement_from_string(f"{iv.id}{suffix} = {at}")]
-        out += [ast_rename(cast("ast.stmt", clone_ast(s)), renames) for s in needed]
+        out = _iteration(needed, iv.id, expr_from_string(at), renames)
         for ring, (_, load, _) in zip(rings, pipes, strict=True):
             ptr, mask = (
                 ast_rename(cast("ast.expr", clone_ast(a)), renames)
@@ -625,15 +627,6 @@ def _replaced(tree: _Node, old: ast.AST, new: ast.expr) -> _Node:
     return cast("_Node", Replace().visit(tree))
 
 
-def _load_args(load: ast.Call) -> list[ast.expr]:
-    """A ``tl.load``'s pointer, mask and other (None if not given), positional
-    or keyword."""
-    names = ["pointer", "mask", "other"]
-    given = dict(zip(names, load.args, strict=False))
-    given.update({k.arg: k.value for k in load.keywords if k.arg in names})  # pyrefly: ignore [no-matching-overload]
-    return [given.get(name, ast.Constant(None)) for name in names]
-
-
 def _plan(load: ast.AST) -> tuple[bool | None] | None:
     """A load's ``gluon_ops.dot_input`` (``plan_load`` put it on the load's code)."""
     return cast("tuple[bool | None] | None", getattr(load, "_plan", None))
@@ -680,15 +673,6 @@ def _is_mma(statement: ast.stmt) -> bool:
     read that frees them, ``gluon_ops.acc_get``, or not)."""
     return isinstance(statement, ast.Expr | ast.Assign) and _is_tl_call(
         statement.value, frozenset(["tmem_dot", "tmem_dot_scaled"]), _MODULES
-    )
-
-
-def _pure(statement: ast.stmt) -> bool:
-    """Whether ``statement`` assigns pure calls."""
-    return isinstance(statement, ast.Assign) and all(
-        _effect_kind(c) == "pure"
-        for c in ast.walk(statement.value)
-        if isinstance(c, ast.Call)
     )
 
 
