@@ -91,6 +91,8 @@ def layer_norm_bwd(
     rstd: torch.Tensor,
     weight: torch.Tensor,
     compute_bias_grad: hl.constexpr = True,  # type: ignore[valid-type]
+    # pyrefly: ignore [bad-function-definition]
+    bias_dtype: hl.constexpr = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """
     Compute gradients for weight (dW) and optionally bias (dB) parameters.
@@ -103,8 +105,10 @@ def layer_norm_bwd(
         x: Original input tensor [M, N]
         mean: Per-sample mean computed in forward pass [M]
         rstd: Per-sample reciprocal standard deviation from forward pass [M]
-        weight: Weight parameter (used only for dtype/device info) [N]
+        weight: Scale applied to the output gradient when computing grad_x [N]
         compute_bias_grad: Whether to compute bias gradient (default: True)
+        bias_dtype: Bias gradient dtype, defaulting to the weight's dtype.
+            Pass the bias's dtype when the two parameters differ.
 
     Returns:
         (grad_x, grad_weight, grad_bias): Gradients for input, weight, and bias (if computed)
@@ -147,9 +151,16 @@ def layer_norm_bwd(
         if compute_bias_grad:
             grad_bias_blocks[mb_cta.id, :] = grad_b_acc  # type: ignore[index]
 
+    # A named condition lets CuTe fold the default branch and pair the
+    # two adjacent sums when both cast to the weight dtype.
+    use_weight_dtype = bias_dtype is None
     grad_weight = grad_weight_blocks.sum(0).to(weight.dtype)
     if compute_bias_grad:
-        grad_bias = grad_bias_blocks.sum(0).to(weight.dtype)
+        if use_weight_dtype:
+            grad_bias = grad_bias_blocks.sum(0).to(weight.dtype)
+        else:
+            # pyrefly: ignore [no-matching-overload]
+            grad_bias = grad_bias_blocks.sum(0).to(bias_dtype)
         return grad_x, grad_weight, grad_bias
     return grad_x, grad_weight, None
 
@@ -163,6 +174,8 @@ def layer_norm_bwd_one_sum(
     rstd: torch.Tensor,
     weight: torch.Tensor,
     compute_bias_grad: hl.constexpr = True,  # type: ignore[valid-type]
+    # pyrefly: ignore [bad-function-definition]
+    bias_dtype: hl.constexpr = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """
     ``layer_norm_bwd`` with one host sum for the weight and bias gradients.
@@ -172,10 +185,9 @@ def layer_norm_bwd_one_sum(
     ``.sum(1)`` after the kernel reduces both: one launch where
     ``layer_norm_bwd`` takes two.
 
-    Args and returns are those of ``layer_norm_bwd``, except that the weight
-    and bias gradients are views of the rows of the summed tensor: with
-    ``compute_bias_grad`` the two share its storage, where ``layer_norm_bwd``
-    returns two separate tensors.
+    Args and returns are those of ``layer_norm_bwd``. When the weight and
+    bias gradients have the same dtype, they share the summed tensor's
+    storage. With different dtypes, each row is converted separately.
     """
 
     m_block = hl.register_block_size(x.size(0))
@@ -223,6 +235,12 @@ def layer_norm_bwd_one_sum(
             # pyrefly: ignore [unbound-name]
             grad_bias_blocks[mb_cta.id, :] = grad_b_acc
 
+    if compute_bias_grad and bias_dtype is not None and bias_dtype != weight.dtype:
+        # Convert each row directly from FP32 so a narrow weight cannot
+        # round or overflow the bias gradient first.
+        sums = grad_blocks.sum(1)
+        # pyrefly: ignore [no-matching-overload]
+        return grad_x, sums[0, :].to(weight.dtype), sums[1, :].to(bias_dtype)
     grads = grad_blocks.sum(1).to(weight.dtype)
     if compute_bias_grad:
         return grad_x, grads[0, :], grads[1, :]
@@ -466,7 +484,9 @@ class LayerNormFunction(torch.autograd.Function):
         torch.Tensor | None, None, torch.Tensor | None, torch.Tensor | None, None
     ]:
         """Backward pass for layer normalization split into two separate kernels for efficiency."""
-        grad_out = grad_output  # Use common name internally
+        # A raw kernel pointer sees the underlying storage of a lazy
+        # negative view. All three gradients need its logical values.
+        grad_out = grad_output.resolve_neg()
         x, weight, bias, mean, rstd = ctx.saved_tensors  # type: ignore[attr-defined]
 
         # Check if bias gradient is needed
@@ -486,15 +506,24 @@ class LayerNormFunction(torch.autograd.Function):
                 grad_weight_blocks, grad_bias_blocks, weight, bias
             )
         else:
-            # These kernels take the weight alone and return the bias gradient
-            # in its dtype; for a bias of another dtype, its gradient (the
-            # column sums of grad_out) is taken here in FP32 instead.
-            bias_in_kernel = compute_bias_grad and bias.dtype == weight.dtype
-            grad_x, grad_weight, grad_bias = _layer_norm_bwd_kernel()(
-                grad_out, x, mean, rstd, weight, bias_in_kernel
+            # The default preserves CuTe's paired sums and pretuned configs.
+            bias_dtype = (
+                bias.dtype if bias is not None and bias.dtype != weight.dtype else None
             )
-            if compute_bias_grad and not bias_in_kernel:
-                grad_bias = grad_out.sum(0, dtype=torch.float32).to(bias.dtype)
+            # Keep the differentiable sum for callers that request a graph
+            # through the mixed-dtype bias gradient.
+            eager_bias = bias_dtype is not None and torch.is_grad_enabled()
+            grad_x, grad_weight, grad_bias = _layer_norm_bwd_kernel()(
+                grad_out,
+                x,
+                mean,
+                rstd,
+                weight,
+                compute_bias_grad and not eager_bias,
+                bias_dtype,
+            )
+            if eager_bias:
+                grad_bias = grad_out.sum(0, dtype=torch.float32).to(bias_dtype)
 
         return grad_x, None, grad_weight, grad_bias, None
 

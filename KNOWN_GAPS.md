@@ -17444,33 +17444,6 @@ these labelled lines.
   `test_row_statistics_beside_a_padded_factory` and the RMSNorm backward
   test in `test/test_examples.py` cover the corrected statistics.
 
-## layer-norm-bwd-returns-the-bias-gradient-in-the-weights-dtype
-
-- Area: `examples/layer_norm.py`'s `layer_norm_bwd` called directly, on
-  every backend. `LayerNormFunction` does not reach it: for a bias of
-  another dtype than the weight's it asks its backward kernel for no bias
-  gradient and takes the column sums of `grad_out` itself, and
-  `layer_norm_bwd_sum_partials` takes the bias's dtype.
-- What is wrong: the kernel receives the weight but not the bias, and
-  returns the bias gradient in the weight's dtype
-  (`grad_bias_blocks.sum(0).to(weight.dtype)`), so for a bias of another
-  dtype the gradient is rounded to the weight's: with FP16 `x` of
-  [65536, 16] and weight of [16] and an all-ones FP16 output gradient,
-  `layer_norm_bwd(dy, x, mean, rstd, weight, True)` returns an FP16 bias
-  gradient of `inf` where each column sums to 65536, which an FP32 bias
-  would hold (default config, Triton interpreter on CPU, origin/main).
-- Since: on `main` (`4c10a917f`) when this entry was added.
-- Why deferred: the fix gives `layer_norm_bwd` the bias or its dtype, a
-  new argument and another host sum, in a kernel whose signature and host
-  sums the CuTe backend's host partial sums
-  (`test/test_cute_host_partial_sums.py`), the CuTe pretuned kernel
-  `pretuned_kernels/layer_norm_bwd_cute` and the Metal benchmark read, so
-  it alters the generated code of programs that work today in backends
-  this change does not otherwise touch, and judging it takes their
-  hardware: the second meaning of too large in `AGENTS.md` (Fix What You
-  Find).
-- Pinned by: none.
-
 ## fp8-conversions-before-triton-3-9
 
 - Area: the Triton backend's conversions to `float8_e5m2` and
