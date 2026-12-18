@@ -83,7 +83,7 @@ ROW_SCALE_REUSE_KEY = "cute_scaled_reuse_row_scale"
 # column chunk): the lane loads it, the batch's multiplier and a placement's
 # route once per tile, before it waits for the accumulator. No global load
 # then follows the tile's stores in the chunk loop, where each one waits
-# for them.
+# for them. A placement without multipliers can preload just the shared route.
 ROW_SCALE_PER_TILE = "tile"
 # One and a half 128-row scale chunks: every other tile starts mid-chunk, as
 # every other 64-column tile does. The batched one-CTA direct consumer only.
@@ -1752,7 +1752,7 @@ def normalize_block_scaled_config(
                 )
             config.pop(GATED_LANE_PAIRS_KEY)
     # Leave the old normalized configuration untouched when reuse is off.
-    # The batched pattern must independently prove both FP32 multipliers.
+    # The plan proves the multipliers or the independent warp-shared route.
     if ROW_SCALE_REUSE_KEY in config:
         value = config[ROW_SCALE_REUSE_KEY]
         if not (

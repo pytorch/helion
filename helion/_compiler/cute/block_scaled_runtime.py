@@ -1094,7 +1094,7 @@ class Sm100BlockScaledGemm:
         # ``cute_scaled_reuse_row_scale='tile'``: the lane that owns a row
         # loads what the tile's chunks share before the accumulator arrives.
         assert type(row_scale_per_tile) is bool and (
-            not row_scale_per_tile or reuse_row_scale
+            not row_scale_per_tile or reuse_row_scale or warp_route
         )
         self.row_scale_per_tile = row_scale_per_tile
         # A lane that owns a row of an epilogue chunk (32 or 64 columns)
@@ -4191,10 +4191,11 @@ class Sm100BlockScaledGemm:
             one_row_per_lane = cutlass.const_expr(self.reuse_row_scale and owned_rows)
             # A global load that follows this warp's stores waits for them:
             # the two multipliers of every chunk after the first, and the
-            # next tile's route. With per-tile loads the lane issues all
-            # three while the accumulator is still being computed.
+            # next tile's route. Issue the shared loads during the multiply.
+            # Without multipliers only the route and its owner are needed.
             tile_loads = cutlass.const_expr(
-                self.row_scale_per_tile and one_row_per_lane
+                self.row_scale_per_tile
+                and (one_row_per_lane or (share_routes and len(output_scales) == 0))
             )
             lane_pair_store = cutlass.const_expr(requested_pair and owned_rows)
             # A window program runs where a lane holds its row of a chunk.
@@ -4351,9 +4352,10 @@ class Sm100BlockScaledGemm:
                         )
                 tile_post, tile_factor = cutlass.Float32(0), cutlass.Float32(0)
                 if cutlass.const_expr(tile_loads):
-                    tile_post = tile_scales[1][0]
-                    if m_start + tid < tile_live:
-                        tile_factor = tile_scales[0][m_start + tid]
+                    if cutlass.const_expr(one_row_per_lane):
+                        tile_post = tile_scales[1][0]
+                        if m_start + tid < tile_live:
+                            tile_factor = tile_scales[0][m_start + tid]
                     c_pipe.consumer_wait(cstate)
                 slot = (
                     cstate.count % 2

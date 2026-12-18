@@ -965,6 +965,16 @@ def test_a_row_placement_takes_two_ctas_a_tile() -> None:
     assert (plan["cluster_m"], plan["bn"], plan["stages"]) == (2, 256, 3)
     assert plan["accumulator_stages"] == 2 and plan["pooled"] is True
     assert plan["warp_route"] is True and plan["row_placement_slots"] == 139
+    early = _plan(
+        "placed",
+        (
+            *paired,
+            ("cute_scaled_mixed_rows", True),
+            ("cute_scaled_reuse_row_scale", "tile"),
+        ),
+        shape,
+    )
+    assert early == plan | {"mixed_rows": True, "row_scale_per_tile": True}
     # One accumulator and a grid of workers per batch take the pair as well.
     grid = _plan("placed", (*paired[:3], paired[4]), shape)
     assert (grid["cluster_m"], grid["warp_route"]) == (2, True)
@@ -1291,7 +1301,7 @@ def test_row_indices_of_64_bits_keep_the_form_and_decline_a_gate(form: str) -> N
         assert default.config["cute_scaled_mma"] is True
         assert default == narrow.default_config()
         assert seeds == list(narrow.compiler_seed_configs)
-        assert len(seeds) == {"placed": 5, "k_prefix": 3, "glu8": 3}.get(form, 4)
+        assert len(seeds) == {"placed": 6, "k_prefix": 3, "glu8": 3}.get(form, 4)
         if form == "glu8":
             with pytest.raises(exc.BackendUnsupported, match="proof declined"):
                 bound.to_code(default)
@@ -1310,7 +1320,7 @@ def test_row_indices_of_64_bits_keep_the_form_and_decline_a_gate(form: str) -> N
 _ROWS: dict[str, tuple[str, tuple[str, ...], int]] = {
     "product": ("plain", ("product",), 4),
     "multipliers": ("scaled", ("product",), 4),
-    "placement": ("placed", (), 5),
+    "placement": ("placed", (), 6),
     "gate": ("glu8", ("gate",), 3),
     "window": ("glu8_mx", ("payload", "codes"), 5),
     "k_prefix": ("k_prefix", ("product",), 3),
@@ -2659,6 +2669,49 @@ def test_search_starts_are_native_and_follow_the_binding() -> None:
         )
 
 
+def test_per_tile_loads_without_output_multipliers_need_a_warp_route() -> None:
+    route = (("cute_scaled_warp_route", True),)
+    per_tile = (("cute_scaled_reuse_row_scale", "tile"),)
+    late = _plan("placed", route)
+    early = _plan("placed", (*route, *per_tile))
+    assert "row_multiplier_idx" not in late
+    assert "row_scale_per_tile" not in late and "reuse_row_scale" not in early
+    assert early == late | {"row_scale_per_tile": True}
+    assert "row_scale_per_tile" not in _plan("placed", per_tile)
+    _, args = _bound("placed")
+    schema = _schema(early, _roles(early, args))
+    _emit(early, schema)
+    without_route = {k: v for k, v in early.items() if k != "warp_route"}
+    with pytest.raises(exc.BackendUnsupported, match="per-tile loads"):
+        _emit(without_route, schema)
+    with pytest.raises(exc.BackendUnsupported, match="row-scale reuse"):
+        _emit(without_route | {"reuse_row_scale": True}, schema)
+
+
+@pytest.mark.slow
+def test_warp_route_loads_can_precede_the_accumulator_wait(tmp_path: Path) -> None:
+    route = (("cute_scaled_warp_route", True),)
+    for early in (False, True):
+        options = (*route, ("cute_scaled_reuse_row_scale", "tile")) if early else route
+        directory = tmp_path / ("early" if early else "late")
+        directory.mkdir()
+        ptx = _entry_ir(_plan("placed", options), "placed", (), ptx=directory)
+        # The epilogue's persistent tile loop ends its setup at the first
+        # TMEM read. Ignore the producer and MMA warps' loads and barriers.
+        prefix = ptx[: ptx.index("tcgen05.ld.sync.aligned")]
+        epilogue = prefix[prefix.rindex('.pragma "nounroll";') :]
+        route_load, owner_load = [
+            m.start() for m in re.finditer(r"\bld\.global\.(?:b|s|u)32\s", epilogue)
+        ]
+        (wait,) = [
+            m.start() for m in re.finditer(r"mbarrier\.try_wait\.parity", epilogue)
+        ]
+        if early:
+            assert route_load < owner_load < wait
+        else:
+            assert wait < route_load < owner_load
+
+
 def test_search_starts_of_placed_rows() -> None:
     """The starts of a row placement follow its rows and tiles: one route
     lookup per warp, the pool and the second accumulator where the
@@ -2668,6 +2721,7 @@ def test_search_starts_of_placed_rows() -> None:
     assert _schedule(placed[0]) == (1, 128, 128, 4, True)
     assert placed[0]["cute_scaled_warp_route"] is True
     assert placed[1] | {"cute_scaled_warp_route": True} == placed[0]
+    assert placed[0] | {"cute_scaled_reuse_row_scale": "tile"} in placed
     assert not any(seed["cute_scaled_cluster_m"] == 2 for seed in placed)
     routed = _seeds("placed", _ROUTED)
     assert [

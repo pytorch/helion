@@ -23,6 +23,8 @@ from ...block_scaled_config import POOLED_MAX_BATCHES
 from ...block_scaled_config import POOLED_SCHEDULE
 from ...block_scaled_config import RETAIN_RHS_KEY
 from ...block_scaled_config import ROUTE_WARP_KEY
+from ...block_scaled_config import ROW_SCALE_PER_TILE
+from ...block_scaled_config import ROW_SCALE_REUSE_KEY
 from ...block_scaled_config import ROWS_FIRST_KEY
 from ...block_scaled_config import launch_within_reservation
 from ...block_scaled_config import mxfp8_direct_stage_bytes
@@ -223,6 +225,9 @@ def batched_dot_seeds(
         if share is not None:
             seeds.append(ring | share)
         seeds += [ring, routed, start]
+        # A route and its inverse owner are independent of the accumulator.
+        # Try the same leading placement with those loads ahead of its wait.
+        seeds.append(seeds[0] | {ROW_SCALE_REUSE_KEY: ROW_SCALE_PER_TILE})
     else:
         if window:
             # The lane that owns a row gates and encodes every chunk of it:

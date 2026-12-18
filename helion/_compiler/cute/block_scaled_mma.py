@@ -472,7 +472,7 @@ class BlockScaledMmaPlan:
             assert self.batch_size is not None and len(self.output_scales) == 2
             wrapper_plan["reuse_row_scale"] = True
         if self.row_scale_per_tile:
-            assert self.reuse_row_scale
+            assert self.reuse_row_scale or (self.warp_route and not self.output_scales)
             wrapper_plan["row_scale_per_tile"] = True
         if self.output_scales:
             wrapper_plan["row_multiplier_name"] = names[5]
@@ -2535,7 +2535,8 @@ def _plan_block_scaled(
         mixed_rows=pooled and df.config.get(MIXED_ROWS_KEY) is True,
         epilogue_teams=teams,
         reuse_row_scale=reuse_row_scale,
-        row_scale_per_tile=reuse_row_scale and reuse == ROW_SCALE_PER_TILE,
+        row_scale_per_tile=reuse == ROW_SCALE_PER_TILE
+        and (reuse_row_scale or (warp_route and not output_scales)),
         placement=placement,
         warp_route=warp_route,
         window_program=program.literals if program else None,
