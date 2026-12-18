@@ -217,16 +217,28 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             "cute", "a mixed row order is an order of the pooled walk"
         )
     if "reuse_row_scale" in plan and (
-        plan["reuse_row_scale"] is not True or "block_scaled_batch_size" not in plan
+        plan["reuse_row_scale"] is not True
+        or "block_scaled_batch_size" not in plan
+        or "row_multiplier_idx" not in plan
+        or "post_multiplier_idx" not in plan
     ):
         raise exc.BackendUnsupported(
-            "cute", "row-scale reuse requires a batched projection"
+            "cute", "row-scale reuse requires both multipliers of a batched projection"
         )
     if "row_scale_per_tile" in plan and not (
-        plan["row_scale_per_tile"] is True and plan.get("reuse_row_scale") is True
+        plan["row_scale_per_tile"] is True
+        and (
+            plan.get("reuse_row_scale") is True
+            or (
+                batched_mxfp8
+                and plan.get("warp_route") is True
+                and "row_multiplier_idx" not in plan
+                and "post_multiplier_idx" not in plan
+            )
+        )
     ):
         raise exc.BackendUnsupported(
-            "cute", "per-tile row scales are a row-scale reuse"
+            "cute", "per-tile loads need shared row scales or an unscaled warp route"
         )
 
     if "gated_clamp" in plan and not (
@@ -235,6 +247,10 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and valid_gate_clamp(plan["gated_clamp"])
     ):
         raise exc.BackendUnsupported("cute", "invalid paired gate clamp")
+    if "gated_clamp_propagates_nan" in plan and not (
+        plan["gated_clamp_propagates_nan"] is True and "gated_clamp" in plan
+    ):
+        raise exc.BackendUnsupported("cute", "invalid paired gate clamp NaN mode")
 
     if "gated_columns" in plan and "block_scaled_batch_size" not in plan:
         raise exc.BackendUnsupported(

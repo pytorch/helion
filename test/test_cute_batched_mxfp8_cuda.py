@@ -120,6 +120,21 @@ _CASES = [
         },
         id="placed-two-cta-pooled",
     ),
+    # Three live row tiles make the mixed order visit tiles 0, 2, 1.
+    pytest.param(
+        "placed",
+        _DEEP | {"m": 768, "slots": 1536, "k": 1024},
+        _POOLED
+        | _PAIR
+        | _OVERLAP
+        | {
+            "cute_scaled_mixed_rows": True,
+            "cute_scaled_warp_route": True,
+            "cute_scaled_reuse_row_scale": "tile",
+            "cute_scaled_stages": 6,
+        },
+        id="placed-two-cta-pooled-early-route",
+    ),
     pytest.param(
         "placed",
         _SHAPE | {"m": 512, "slots": 1100},

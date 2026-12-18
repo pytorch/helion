@@ -17,9 +17,13 @@ from ...autotuner.config_fragment import EnumFragment
 from ...autotuner.config_fragment import IntegerFragment
 from ...autotuner.config_fragment import PowerOfTwoFragment
 from ...exc import InvalidConfig
+from .grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
+from .grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from .strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from .strategies import TCGEN05_LEGAL_L2_SWIZZLE_SIZES
 from .tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 
@@ -87,7 +91,28 @@ def companion_offered(config_spec: ConfigSpec) -> bool:
     return state is not None and state.roots is not None
 
 
-def _root_configs(state: CompanionState, value: object, *, fix_invalid: bool) -> list:
+def _worklist_panel_overrides(
+    config: Mapping[str, object], overrides: Mapping[str, object]
+) -> dict[str, object]:
+    # The alternate width and M/N ratio are valid only together on an M,N
+    # worklist. Let the actual worklist validate the panel as a whole.
+    if config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM:
+        return {}
+    keys = (
+        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY,
+        GROUPED_PANEL_ALTERNATE_KEY,
+        GROUPED_PANEL_RATIO_KEY,
+    )
+    return {key: overrides[key] for key in keys if key in overrides}
+
+
+def _root_configs(
+    state: CompanionState,
+    value: object,
+    *,
+    fix_invalid: bool,
+    overrides: Mapping[str, object] | None = None,
+) -> list:
     """``value`` as the roots' normalized configs."""
     assert state.roots is not None
     producers = state.roots.producers
@@ -108,12 +133,19 @@ def _root_configs(state: CompanionState, value: object, *, fix_invalid: bool) ->
     for index, (root, item) in enumerate(
         zip((*producers, state.roots.consumer), value, strict=True)
     ):
+        requested = dict(item)
+        if overrides:
+            held = _root_overrides(root, overrides, task=index < len(producers))
+            if index == len(producers):
+                held.update(_worklist_panel_overrides(item, overrides))
+            if held:
+                requested.update(copy.deepcopy(held))
+                root.config_spec.prepare_override_normalization(requested, held)
         # A producer task runs inside the consumer's launch: it has no grid
         # dependency of its own to wait for.  The consumer keeps its choice.
         # And a task is the row of its ticket: no order of a flat grid's
         # tiles (``cute_mixed_tile_order``) may remap the task it is told,
         # or the warp would write one row and count another as complete.
-        requested = dict(item)
         if index < len(producers):
             requested["cute_pdl"] = False
             # Absent means off.
@@ -326,17 +358,45 @@ def default_root_configs(state: CompanionState) -> list[dict[str, object]]:
     return [*result, dict(consumer.config_spec.default_config().config)]
 
 
-def _root_overrides(root: BoundKernel[Any]) -> dict[str, object]:
+def _root_overrides(
+    root: BoundKernel[Any], overrides: Mapping[str, object], *, task: bool = False
+) -> dict[str, object]:
     """The settings' ``autotune_config_overrides`` that a config of ``root``
     takes.  The overrides are the owner's: the pipeline's own knobs and a list
     over both loops' blocks name nothing a root has, and stay the owner's."""
-    overrides = root.settings.autotune_config_overrides
-    if not isinstance(overrides, dict):
+    # The launch shape belongs to the pipeline. A producer runs one warp
+    # per task and the consumer's MMA schedule assigns its own threads.
+    skipped = COMPANION_CONFIG_KEYS | {
+        PIPELINE_KEY,
+        "num_threads",
+        GROUPED_PANEL_ALTERNATE_KEY,
+        GROUPED_PANEL_RATIO_KEY,
+    }
+    if task:
+        # The search selects a producer *after* _producer_forms has given
+        # each warp a whole row and chosen how to move its packets.
+        skipped |= {
+            "block_sizes",
+            "cute_lane_layouts",
+            "cute_lane_unroll",
+            "cute_proven_bounds",
+            "cute_vector_widths",
+            "cute_pointer_packets",
+            "cute_mixed_tile_order",
+            LAUNCH_PDL_KEY,
+        }
+        if root.config_spec.cute_pointer_packet_itemsize:
+            from .autotune.config_keys import CUTE_LOAD_HINT_FORM_KEYS
+
+            skipped |= {LOAD_POLICIES_KEY, *CUTE_LOAD_HINT_FORM_KEYS}
+    if not (overrides.keys() - skipped):
         return {}
     spec = root.config_spec
     default = dict(spec.default_config().config)
     taken = {}
     for key, value in overrides.items():
+        if key in skipped:
+            continue
         config = {**copy.deepcopy(default), key: copy.deepcopy(value)}
         spec.prepare_override_normalization(config, {key: value})
         if _normalized_seeds(root, [config]):
@@ -363,7 +423,7 @@ def _searched(root: BoundKernel[Any]) -> list[dict[str, object]]:
     """
     spec = root.config_spec
     fields = {key for key, _count, _sequence in spec.flat_key_layout()}
-    overrides = _root_overrides(root)
+    overrides = _root_overrides(root, root.settings.autotune_config_overrides)
     result = []
     for seed in spec.compiler_seed_configs:
         config = {key: value for key, value in seed.config.items() if key in fields}
@@ -400,16 +460,18 @@ def _row_ordered(
     group's rows (measured on 24,576 rows of four groups: 70 us of a 1,200 us
     call, against 25 to 30 in a panel).  In a panel of column tiles
     (``tcgen05_l2_swizzle_size``) a row tile's columns go first; at the
-    widest panel a wave asks for the fewest row tiles.  A config that names a
-    panel keeps it, and so does a worklist whose config spec takes none.
+    widest panel a wave asks for the fewest row tiles.  Search overrides
+    take precedence over the seed's panel width and adaptive settings.
+    A width override of 1 keeps the primary order unpaneled. An adaptive
+    schedule can still select its alternate panel width.
     """
-    if config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1) != 1:
-        return dict(config)
-    panel = {
-        **config,
-        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: max(TCGEN05_LEGAL_L2_SWIZZLE_SIZES),
-    }
-    return (_normalized_seeds(root, [panel]) or [dict(config)])[0]
+    key = TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
+    fixed = _worklist_panel_overrides(config, root.settings.autotune_config_overrides)
+    requested = {**config, **fixed}
+    if key in fixed or requested.get(key, 1) != 1:
+        return requested
+    panel = {**requested, key: max(TCGEN05_LEGAL_L2_SWIZZLE_SIZES)}
+    return (_normalized_seeds(root, [panel]) or [requested])[0]
 
 
 def _tile(config: Mapping[str, object], index: int) -> tuple[object, ...]:
@@ -510,6 +572,32 @@ def seed_root_configs(
                 shown = min(SEEDS_MAX, shown)
             state.seeds_shown = shown
     return state.seeds[: state.seeds_shown if limit is None else limit]
+
+
+def override_companion_roots(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Apply the search's fixed values to the roots, including user seeds.
+
+    Transfer the overrides before ``enter_companion_config`` restores the
+    owner's defaults. Direct calls with explicit configs bypass this hook.
+    """
+    if config.get(PIPELINE_KEY) != PIPELINE or not (
+        overrides.keys() - COMPANION_CONFIG_KEYS - {PIPELINE_KEY}
+    ):
+        return
+    state = companion_state_of(config_spec)
+    if state is None or state.roots is None:
+        return
+    roots = config.get(CONFIGS_KEY)
+    fixed = _root_configs(state, roots, fix_invalid=False, overrides=overrides)
+    if CONFIGS_KEY in overrides and fixed != _root_configs(
+        state, roots, fix_invalid=False
+    ):
+        raise InvalidConfig(f"Fixed {CONFIGS_KEY} conflicts with the search overrides")
+    config[CONFIGS_KEY] = fixed
 
 
 def enter_companion_config(config_spec: ConfigSpec, config: dict[str, object]) -> None:

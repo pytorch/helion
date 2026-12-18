@@ -1942,7 +1942,8 @@ class CuteBackend(Backend):
         the elements of its O output itself, with the streaming operator of
         its own template (``_paged_attention_io.store_output_rows``), and
         the same reader knows that kernel by the policy its call of the body
-        names.
+        names. Ragged-K grouped GEMM also follows the rule when its
+        embedded TMA output copy requests L2 evict-first.
 
         The direction is fixed, so this is a tie break with a bounded loss
         and not a claim that default stores are faster: it acts only

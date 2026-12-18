@@ -41,7 +41,7 @@ def _amd_cdna(enabled: bool = True) -> Generator[None, None, None]:
             return_value=enabled,
         ),
         # flatten_dot_stores follows the compile device (here the CPU).
-        patch("helion._compat.is_hip", return_value=enabled),
+        patch("helion._compat._is_hip", return_value=enabled),
         patch("helion.autotuner.config_spec.is_amd_cdna_device", return_value=enabled),
         # Both probes are cached: patched, neither runs under is_hip with
         # CUDA mocked away (and keeps "no CDNA device" for the later tests of
@@ -222,7 +222,7 @@ def _matmul_args(m: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
 
 def test_flat_store_of_a_dot_result() -> None:
     with _amd_cdna():
-        bound = cpu_bind(_matmul, _matmul_args())
+        bound = cpu_bind(_matmul, _matmul_args(), is_hip=True)
         assert bound.config_spec.has_dot_stores
         assert isinstance(
             bound.config_spec._flat_fields()["flatten_dot_stores"], BooleanFragment
@@ -240,7 +240,7 @@ def test_flat_store_of_a_dot_result() -> None:
 def test_config_without_the_option_keeps_the_mfma_layout_store() -> None:
     # A config saved before the option existed lowers as it did then.
     with _amd_cdna():
-        bound = cpu_bind(_matmul, _matmul_args())
+        bound = cpu_bind(_matmul, _matmul_args(), is_hip=True)
         old = helion.Config(**_CONFIG, store_cache_modifiers=[""])
         assert bound.config_spec.normalized_config(old).flatten_dot_stores is False
         code = bound.to_code(old)
@@ -255,7 +255,7 @@ def test_config_without_the_option_keeps_the_mfma_layout_store() -> None:
 
 def test_flat_store_expands_a_partial_tile_mask() -> None:
     with _amd_cdna():
-        bound = cpu_bind(_matmul, _matmul_args(m=100))
+        bound = cpu_bind(_matmul, _matmul_args(m=100), is_hip=True)
         code = bound.to_code(helion.Config(**_CONFIG, flatten_dot_stores=True))
     flat = "[_BLOCK_SIZE_0 * _BLOCK_SIZE_1]"
     mask = "tl.broadcast_to(mask_0[:, None], [_BLOCK_SIZE_0, _BLOCK_SIZE_1])"
@@ -269,7 +269,7 @@ def test_flat_store_pads_a_lower_rank_extra_mask() -> None:
     # would broadcast it, but tl.broadcast_to needs the tile's rank.
     args = (*_matmul_args(), torch.empty(256, dtype=torch.bool))
     with _amd_cdna():
-        bound = cpu_bind(_matmul_column_mask, args)
+        bound = cpu_bind(_matmul_column_mask, args, is_hip=True)
         code = bound.to_code(helion.Config(**_CONFIG, flatten_dot_stores=True))
     flat = "[_BLOCK_SIZE_0 * _BLOCK_SIZE_1]"
     mask = "tl.broadcast_to(load_2[None, :], [_BLOCK_SIZE_0, _BLOCK_SIZE_1])"
@@ -288,7 +288,7 @@ def test_flat_store_pads_a_mask_of_a_flattened_tile() -> None:
     )
     config = {"block_sizes": [1, 32, 32, 32, 16], "flatten_loops": [True]}
     with _amd_cdna():
-        bound = cpu_bind(_matmul_masked_by_outer_tile, args)
+        bound = cpu_bind(_matmul_masked_by_outer_tile, args, is_hip=True)
         code = bound.to_code(helion.Config(**config, flatten_dot_stores=True))
     (store,) = _stores(code)
     assert store.startswith("tl.store(tl.reshape(out + ")
@@ -301,7 +301,7 @@ def test_mask_of_a_one_element_slice_keeps_the_plain_store() -> None:
     # and tl.store broadcasts the scalar.
     args = (*_matmul_args(), torch.empty(4, dtype=torch.bool))
     with _amd_cdna():
-        bound = cpu_bind(_matmul_masked_by_one_element, args)
+        bound = cpu_bind(_matmul_masked_by_one_element, args, is_hip=True)
         flat = bound.to_code(helion.Config(**_CONFIG, flatten_dot_stores=True))
         plain = bound.to_code(helion.Config(**_CONFIG))
     (store,) = _stores(flat)
@@ -314,7 +314,7 @@ def test_constexpr_mask_keeps_the_plain_store() -> None:
     # as its mask and tl.broadcast_to rejects ("'constexpr_type' object has
     # no attribute 'is_block'"): the store stays plain.
     with _amd_cdna():
-        bound = cpu_bind(_matmul_masked_by_a_tunable, _matmul_args())
+        bound = cpu_bind(_matmul_masked_by_a_tunable, _matmul_args(), is_hip=True)
         flat = bound.to_code(
             helion.Config(**_CONFIG, keep=True, flatten_dot_stores=True)
         )
@@ -336,7 +336,7 @@ def test_broadcast_store_keeps_its_extra_mask() -> None:
     )
     config = {"block_sizes": [2, 4, 32, 32, 16], "flatten_loops": [True]}
     with _amd_cdna():
-        bound = cpu_bind(_matmul_into_batches, args)
+        bound = cpu_bind(_matmul_into_batches, args, is_hip=True)
         flat = bound.to_code(helion.Config(**config, flatten_dot_stores=True))
         plain = bound.to_code(helion.Config(**config))
     (store,) = _stores(flat)
@@ -350,7 +350,7 @@ def test_flat_store_of_a_3d_tile() -> None:
         torch.empty(4, 32, 64, dtype=torch.float16),
     )
     with _amd_cdna():
-        bound = cpu_bind(_bmm, args)
+        bound = cpu_bind(_bmm, args, is_hip=True)
         code = bound.to_code(
             helion.Config(block_sizes=[2, 32, 32, 16], flatten_dot_stores=True)
         )
@@ -372,7 +372,7 @@ def test_only_stores_of_dot_results_are_flattened() -> None:
         torch.empty(128, dtype=torch.float16),
     )
     with _amd_cdna():
-        bound = cpu_bind(_dot_bias_and_sum, args)
+        bound = cpu_bind(_dot_bias_and_sum, args, is_hip=True)
         code = bound.to_code(
             helion.Config(block_sizes=[64, 32], num_warps=4, flatten_dot_stores=True)
         )
@@ -387,7 +387,7 @@ def test_flat_store_beside_a_rolled_reduction() -> None:
     # of the graphs hold; every store's walk must read those.
     args = (*_matmul_args(), torch.empty(64, 1024, dtype=torch.float16))
     with _amd_cdna():
-        bound = cpu_bind(_matmul_and_row_sum, args)
+        bound = cpu_bind(_matmul_and_row_sum, args, is_hip=True)
         code = bound.to_code(
             helion.Config(
                 block_sizes=[64, 64, 32, 16],
@@ -407,7 +407,7 @@ def test_flat_store_beside_a_rolled_reduction() -> None:
 def test_kernel_without_dot_stores_ignores_the_option() -> None:
     args = (torch.empty(64, 64), torch.empty(64, 64))
     with _amd_cdna():
-        bound = cpu_bind(_add, args)
+        bound = cpu_bind(_add, args, is_hip=True)
         spec = bound.config_spec
         assert not spec.has_dot_stores
         assert "flatten_dot_stores" not in spec._flat_fields()
@@ -427,7 +427,7 @@ def test_option_follows_the_compile_device() -> None:
             return_value=False,
         ),
     ):
-        spec = cpu_bind(_matmul, _matmul_args()).config_spec
+        spec = cpu_bind(_matmul, _matmul_args(), is_hip=True).config_spec
         assert "flatten_dot_stores" in spec._flat_fields()
         config = helion.Config(**_CONFIG, flatten_dot_stores=True)
         assert spec.normalized_config(config).flatten_dot_stores
@@ -438,7 +438,7 @@ def test_is_amd_cdna_device_reads_that_device() -> None:
     _compat._amd_base_arch_for_index.cache_clear()
     try:
         with (
-            patch("helion._compat.is_hip", return_value=True),
+            patch("helion._compat._is_hip", return_value=True),
             patch(
                 "torch.cuda.get_device_properties",
                 side_effect=lambda i: SimpleNamespace(gcnArchName=arches[i]),
@@ -474,11 +474,11 @@ def test_saved_amd_tunables_keep_loading_on_a_gcn5_apu() -> None:
     try:
         with (
             cpu_render_target(),
-            patch("helion._compat.is_hip", return_value=True),
+            patch("helion._compat._is_hip", return_value=True),
             patch("torch.cuda.current_device", return_value=0),
             patch("torch.cuda.get_device_properties", return_value=props),
         ):
-            spec = cpu_bind(_matmul, _matmul_args()).config_spec
+            spec = cpu_bind(_matmul, _matmul_args(), is_hip=True).config_spec
             config = helion.Config(**_CONFIG, matrix_instr_nonkdim=0)
             assert spec.normalized_config(config).config["matrix_instr_nonkdim"] == 0
             assert not _compat.is_amd_cdna_device(torch.device("cuda", 0))

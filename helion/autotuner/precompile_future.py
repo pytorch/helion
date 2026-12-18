@@ -110,6 +110,14 @@ def _write_result_file(result_path: str, message: dict[str, object]) -> None:
     os.replace(tmp_path, result_path)
 
 
+def _remove_result_file(result_path: str) -> None:
+    """Remove a worker's result, and what a worker that was killed while
+    writing it left."""
+    for path in (result_path, f"{result_path}.tmp"):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 class _ExtractedLaunchArgs(Exception):
     """Exception that carries kernel launch arguments for precompiler extraction."""
 

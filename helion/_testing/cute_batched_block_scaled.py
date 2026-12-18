@@ -115,6 +115,7 @@ def batched_contraction(
             "other_half",
             "product_glu",
             "clamped_glu",
+            "clamp_up",
             "unequal_clamp",
         ):
             group = 4 if form == "glu4" else 16 if form == "glu16" else 8
@@ -123,7 +124,11 @@ def batched_contraction(
             raw_x = x.reshape(m.block_size, n.block_size // 2)
             x = raw_x.float()
             y = y.reshape(m.block_size, n.block_size // 2).float()
-            if form in ("clamped_glu", "unequal_clamp"):
+            if form == "clamp_up":
+                # A table supplies the full gate. A direct gate has an
+                # ordered upper bound, which disagrees on NaN inputs.
+                y = torch.clamp(y, -4.75, 4.75) + 1.0
+            elif form in ("clamped_glu", "unequal_clamp"):
                 lo = torch.where(y > -4.75, y, -4.75)
                 y = (
                     torch.where(lo < 4.75, lo, 5.0 if form == "unequal_clamp" else 4.75)
@@ -133,7 +138,7 @@ def batched_contraction(
                 index = raw_x.view(torch.int16).to(torch.int32) & 65535
                 factor = hl.load(gate_table, [index])
             else:
-                if form in ("clamped_glu", "unequal_clamp"):
+                if form in ("clamped_glu", "clamp_up", "unequal_clamp"):
                     x = torch.where(x < 4.75, x, 4.75)
                     sig = 1.0 / (1.0 + torch.exp(-(1.625 * x)))
                 else:
