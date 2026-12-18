@@ -18,7 +18,6 @@ import threading
 import types
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import NamedTuple
 from typing import cast
 
 import torch
@@ -91,7 +90,6 @@ from . import gluon_layout
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
-    from collections.abc import Mapping
 
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
@@ -2248,34 +2246,24 @@ def reaches(node: torch.fx.Node) -> set[torch.fx.Node]:
     return seen
 
 
-class LoadPlan(NamedTuple):
-    """How a load feeds its graph's dots (``dot_input``), on the load's code."""
-
-    # ``stage``'s TRANSPOSED where MMAs read it in place, else None.
-    transposed: bool | None
-    # ``loaded_index``: its index loads by depth, or None.
-    index: Mapping[torch.fx.Node, int] | None = None
-
-
-def dot_input(device_function: DeviceFunction, node: torch.fx.Node) -> LoadPlan | None:
+def dot_input(
+    device_function: DeviceFunction, node: torch.fx.Node
+) -> tuple[bool | None] | None:
     """How load ``node`` feeds its graph's dots (``gluon_pipeline.software_pipeline``
     reads it off the load's code): None if it feeds none (a load's index or a
-    stored value is no feed); TRANSPOSED if every use is an operand an MMA
+    stored value is no feed); ``(TRANSPOSED,)`` if every use is an operand an MMA
     reads in place (``stage``'s orientation), directly or through one 2-D
-    transpose; False (the memory as is) if MMAs read it in place in both
-    orders, which tcgen05 reads but of a ``_k_major`` dtype; else None.  With
-    its index loads (``loaded_index``)."""
+    transpose; ``(False,)`` (the memory as is) if MMAs read it in place in both
+    orders, which tcgen05 reads but of a ``_k_major`` dtype; else ``(None,)``."""
     if not any(map(is_dot, reaches(node))):
         return None
-    index = loaded_index(device_function, node)
     orientations = {
         _read_in_place(device_function, node, *use) for use in dot_operands(node) or ()
     }
     if orientations == {False, True}:
         value = cast("torch.Tensor", node.meta["val"])
-        transposed = None if _k_major(_tl_type(value, [1]).element_ty) else False
-        return LoadPlan(transposed, index)
-    return LoadPlan(orientations.pop() if len(orientations) == 1 else None, index)
+        return (None if _k_major(_tl_type(value, [1]).element_ty) else False,)
+    return (orientations.pop(),) if len(orientations) == 1 else (None,)
 
 
 # The op modules an index computation may not pass through (effects;
@@ -2294,9 +2282,8 @@ def loaded_index(
     ``node``'s indices; 2: by an index load's; ...), through pure ops and the
     inputs a loop captures from its parent; {} if they read none, None if
     they read a value through anything else (a loop-carried or branch result,
-    a store, an atomic, a collective).  One fact for the issuers of a
-    loaded-index load: a ring producer replays any depth (``gluon_ring``), a
-    cp.async pipe issues depth 1 (``gluon_pipeline``)."""
+    a store, an atomic, a collective).  A ring producer replays a
+    loaded-index load's index loads at any depth (``gluon_ring``)."""
     loads: dict[torch.fx.Node, int] = {}
     todo = [(arg, 1) for arg in _address_nodes(node)]
     seen: set[tuple[torch.fx.Node, int]] = set()
