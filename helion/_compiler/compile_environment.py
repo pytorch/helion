@@ -1216,24 +1216,11 @@ class CompileEnvironment:
         self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
             contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
         )
-        # Set while ``generate_ast`` regenerates a kernel whose gluon ring the
-        # lowering rejected (``RingFallback``): the rejection's reason.
-        self.ring_disabled: str | None = None
-        # Set while ``generate_ast`` regenerates a kernel whose ring's operand
-        # fills the lowering rejected (``RingFillFallback``): the reason.
-        self.ring_fills_disabled: str | None = None
-        # Set while ``generate_ast`` regenerates a kernel whose ring has no free
-        # warp for the publisher of its keyed peer releases (``ReleasesInline``):
-        # the reason; the body issues those releases inline.
-        self.releases_inline: str | None = None
-        # Set while ``generate_ast`` regenerates a kernel whose shared ring slots
-        # (an operand several dots read, ``RingShareFallback``) the lowering
-        # rejected: the reason; each reader then takes a slot of its own.
-        self.ring_shares_disabled: str | None = None
-        # Set while ``generate_ast`` regenerates a kernel whose register reads
-        # riding their MMA steps' lanes (``RingLaneFallback``) the lowering
-        # rejected: the reason; each such read then takes a step of its own.
-        self.ring_lanes_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel without what its gluon
+        # ring lowering rejected (``RingFallback``): each such feature's reason
+        # (``gluon_ring.RING_FEATURES``: "ring", "fills", "shares", "lanes",
+        # "releases").
+        self.ring_off: dict[str, str] = {}
         # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
         # overfilled tensor memory (``AccRingsShort``): whether the dots a step
         # issues keep a ring each (no step groups), each ring's merged ring, and

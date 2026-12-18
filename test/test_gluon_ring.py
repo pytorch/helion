@@ -3911,7 +3911,7 @@ class TestGluonRing(TestCase):
     def test_lanes_of_two_descriptors_fall_back(self) -> None:
         """Register reads of two descriptors ahead of one step's dot: a
         channel's lane boxes are of one descriptor, so the kernel regenerates
-        without lanes (``RingLaneFallback``), each read a step of its own.
+        without lanes (``RingFallback`` "lanes"), each read a step of its own.
         Exactly the pointer-loaded rows' results."""
         x = torch.randn([384, 64], device=DEVICE, dtype=torch.bfloat16)
         w = torch.randn([64, 512], device=DEVICE, dtype=torch.bfloat16)
@@ -3934,7 +3934,7 @@ class TestGluonRing(TestCase):
     def test_lane_of_a_register_dot_falls_back(self) -> None:
         """A register read ahead of a dot whose operands the ring does not
         take (tf32 reads K-major slots only: register operands, no MMA step):
-        the read rides no step (``RingLaneFallback``).  Exactly the
+        the read rides no step (``RingFallback`` "lanes").  Exactly the
         pointer-loaded scales' results."""
         x = torch.randn([384, 64], device=DEVICE)
         w = torch.randn([64, 512], device=DEVICE)
