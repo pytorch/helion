@@ -424,11 +424,48 @@ def test_an_unedited_variant_is_proved(tmp_path: Path) -> None:
         assert bound.config_spec.cute_bf16_kv_attention_available
 
 
+def test_runtime_length_with_wide_nvfp4_pool(tmp_path: Path) -> None:
+    # A large pool selects int64 even for a short query. The same pool with a query of 2^31 elements must
+    # neither reuse that plan nor run through its exported host function. Use meta to avoid multi-GiB allocations.
+    rows = 17 * (1 << 20)
+    meta = torch.device("meta")
+    k, v = (torch.empty(rows, 2, 72, dtype=torch.uint8, device=meta) for _ in range(2))
+    info = torch.empty(32, 4, dtype=torch.int32, device=meta)
+    args = (k, v, *varlen_arguments(info, 17), 0.125)
+    q = torch.empty(32, 512, 128, dtype=torch.bfloat16, device=meta)
+    wide = q.new_empty((32, 1 << 19, 128))
+    kernel = _kernel(nvfp4_pool_varlen_prefill_attention, static_shapes=False)
+    with sm120_render_target():
+        bound = kernel.bind((q, *args))
+        assert bound.env.index_dtype == torch.int64
+        with bound.env.without_dispatch_guards():
+            source = bound.to_code(_config())
+        (plan,) = _plans(source)
+        assert plan["rows"] == rows and plan["lq"] is None
+        assert plan["kv_format"] == KV_FORMAT_NVFP4
+        assert not kernel.bind(
+            (wide, *args)
+        ).config_spec.cute_bf16_kv_attention_available
+        path = tmp_path / "wide_pool.py"
+        path.write_text(source)
+        entry = load_generated_module(path).nvfp4_pool_varlen_prefill_attention
+        with pytest.raises(
+            RuntimeError, match="attention query exceeds int32 indexing"
+        ):
+            entry(wide, *args)
+        with (
+            bound.env.without_per_call_facts(),
+            pytest.raises(helion.exc.BackendUnsupported),
+        ):
+            bound.to_code(_config())
+
+
 def test_varlen_pool_rows_limit() -> None:
     # The source computes the pool row kv_base + slot * stride in int32: the flat view's rows stay below 2^31.
     for slots, proved in (((1 << 31) - 1, True), (1 << 31, False)):
-        plan = _bind_plan(_SEG, _meta_varlen_args(slots=slots), False)
-        assert (plan is not None) is proved
+        for dynamic in (False, True):
+            plan = _bind_plan(_SEG, _meta_varlen_args(slots=slots), dynamic)
+            assert (plan is not None) is proved
 
 
 def test_varlen_spelling_compiles_for_sm120a() -> None:
