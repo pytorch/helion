@@ -125,6 +125,83 @@ class TestAutotunerConfigs(AutotunerTestCase):
         configs = ConfigGeneration(spec, overrides=overrides).random_population(10)
         self.assertExpectedJournal("\n".join(map(repr, configs)))
 
+    def test_warp_specialize_reserves_thread_and_register_headroom(self):
+        from helion._compiler.triton.backend import TritonBackend
+        from helion.autotuner.config_spec import ConfigSpec
+        from helion.autotuner.config_spec import RangeWarpSpecializeSpec
+
+        with (
+            patch("helion.autotuner.config_spec.supports_maxnreg", return_value=True),
+            patch("helion.autotuner.config_spec._regs_per_block", return_value=65536),
+            patch(
+                "helion.autotuner.config_spec._max_threads_per_block",
+                return_value=1024,
+            ),
+            patch(
+                "helion.autotuner.config_spec.warps_to_threads",
+                side_effect=lambda num_warps: num_warps * 32,
+            ),
+        ):
+            spec = ConfigSpec(backend=TritonBackend())
+            spec.range_warp_specialize.append(RangeWarpSpecializeSpec([0]))
+
+            # 32 warps saturates a 1024-thread CTA; repair halves num_warps.
+            cfg_32 = helion.Config(
+                pid_type="flat", num_warps=32, range_warp_specializes=[True]
+            )
+            spec.normalize(cfg_32, _fix_invalid=True)
+            self.assertEqual(cfg_32.num_warps, 16)
+
+            # 16 warps * 128 regs and 8 warps * 256 regs saturate 65536 regs.
+            cfg_16 = helion.Config(
+                pid_type="persistent_blocked",
+                num_warps=16,
+                maxnreg=128,
+                range_warp_specializes=[True],
+            )
+            spec.normalize(cfg_16, _fix_invalid=True)
+            self.assertEqual(cfg_16.num_warps, 16)
+            self.assertEqual(cfg_16.maxnreg, 64)
+
+            cfg_8 = helion.Config(
+                pid_type="persistent_blocked",
+                num_warps=8,
+                maxnreg=256,
+                range_warp_specializes=[True],
+            )
+            spec.normalize(cfg_8, _fix_invalid=True)
+            self.assertEqual(cfg_8.maxnreg, 128)
+
+            # 4 warps * 256 regs leaves room for extra specialized warps.
+            cfg_4 = helion.Config(
+                pid_type="persistent_blocked",
+                num_warps=4,
+                maxnreg=256,
+                range_warp_specializes=[True],
+            )
+            spec.normalize(cfg_4, _fix_invalid=True)
+            self.assertEqual(cfg_4.maxnreg, 256)
+
+            # Explicit user configs (_fix_invalid=False) and non-WS configs stay unchanged.
+            explicit = helion.Config(
+                pid_type="persistent_blocked",
+                num_warps=32,
+                maxnreg=32,
+                range_warp_specializes=[True],
+            )
+            spec.normalize(explicit, _fix_invalid=False)
+            self.assertEqual(explicit.num_warps, 32)
+            self.assertEqual(explicit.maxnreg, 32)
+
+            no_ws = helion.Config(
+                pid_type="persistent_blocked",
+                num_warps=16,
+                maxnreg=128,
+                range_warp_specializes=[False],
+            )
+            spec.normalize(no_ws, _fix_invalid=True)
+            self.assertEqual(no_ws.maxnreg, 128)
+
     def test_shared_kernels_are_bound_afresh_in_each_test(self):
         """A bind of a shared kernel made before an ``AutotunerTestCase`` test
         does not reach the test, and one the test makes does not outlive it."""
