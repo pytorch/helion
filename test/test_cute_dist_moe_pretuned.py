@@ -446,6 +446,35 @@ def test_clamped_bf16_training_uses_its_preset_with_compact_gather_pointers() ->
     assert selected.settings == original.settings
 
 
+@pytest.mark.parametrize(
+    ("previous", "compact"),
+    [
+        ("796a9595b70df50677e34378", "d39df73ebb3f1fb58e4f735d"),
+        ("019faa549d4cd26949e7352e", "4a45a54d28c8bc3ef705ae68"),
+    ],
+    ids=["swiglu", "clamped"],
+)
+def test_bf16_inference_uses_the_live_gather_layout(
+    previous: str, compact: str
+) -> None:
+    original = next(row for row in ROWS if row.binding == previous)
+    arguments = bindings.Arguments(original, "cpu")
+    values = list(arguments.values)
+    values[2] = torch.from_numpy(arguments["ptrs"][: arguments["capacity"]].numpy())
+    table = TABLES["sm103"]
+    # Give a separate storage the same size, stride and address residue
+    # as the view below so that only the alias distinguishes them.
+    offsets = arguments["offsets"]
+    residue = offsets.data_ptr() % bindings._RESIDUE
+    values[5] = bindings._room(8, residue, torch.device("cpu")).view(torch.int64)
+    assert table.find(original.name, *values) is None
+    # With saved activations disabled the offset argument is a view of
+    # the first expert offset, whereas the original used separate storage.
+    values[5] = offsets[:1]
+    selected = table.find(original.name, *values)
+    assert selected is not None and selected.binding == compact
+
+
 @pytest.mark.parametrize("tcgen05", [True, False])
 def test_grouped_tma_operand_policies_survive_search_repair(tcgen05: bool) -> None:
     row = next(row for row in ROWS if row.binding == "9f58bf5c828071ed182b4f47")
@@ -902,6 +931,10 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
     assert not row.has_pointers or reference.writes_pointers
     one, two = (bindings.Arguments(row, "cpu") for _ in range(2))
     for arguments in (one, two):
+        # The smallest gather has 24,576 rows. Keep a live prefix and
+        # an empty expert without running a full prefill on CPU.
+        for offsets in reference.pointer_fields.values():
+            arguments[offsets].copy_(torch.tensor([0, 2, 2, 5, 8]))
         reference.fill(arguments, entry.SEED)
 
     def fields(arguments: Arguments) -> dict[str, torch.Tensor]:
@@ -960,6 +993,23 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
         ), name
     else:
         assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+
+
+def test_gathered_w13_reference_checks_addresses_and_clamp_bounds() -> None:
+    row = next(row for row in ROWS if row.binding == "019faa549d4cd26949e7352e")
+    args = bindings.Arguments(row, "cpu")
+    assert args.holds_pointers("ptrs")
+    args["offsets"].copy_(torch.tensor([0, 2, 2, 5, 8]))
+    reference = entry.REFERENCES[row.name]
+    reference.fill(args, entry.SEED)
+    source, index = args.extra["source"], args.extra["index"]
+    assert args["ptrs"][:8].tolist() == [source[i].data_ptr() for i in index.tolist()]
+    assert not args["ptrs"][8:].any()
+    output = reference.eager(args)()
+    assert torch.equal(args["dense"][:8], source[index])
+    assert (args["dense"][8:] == 37).all()
+    # With gate and up clamped to 7 and ±7, BF16 rounds to 7 × (±7 + 1).
+    assert output[index.tolist().index(0), :2].tolist() == [56.0, -42.0]
 
 
 @pytest.mark.parametrize("target", ["unowned argument", "unowned result", "routed row"])
