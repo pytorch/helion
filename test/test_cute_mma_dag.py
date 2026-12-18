@@ -72,6 +72,7 @@ from helion import exc
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import pairwise
+from helion._testing import patch_target_facts
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_mma_dag import DETERMINISM_LAUNCHES
@@ -1706,6 +1707,51 @@ def test_delta_state_kernels_are_admitted_when_d_equals_c() -> None:
     assert loop.count(f"{RT}.ldmatrix_x4(") == 16
     assert loop.count(f"{RT}.ldmatrix_x4_trans(") == 16
     assert loop.count(f"{RT}.mma_bf16(") == 16 + 16
+
+
+def test_a_tma_ring_whose_barriers_do_not_fit_keeps_its_packets() -> None:
+    # kda's du state pass at an [8] tile, 4 warps, 6 stages, the shared-
+    # memory exchange and direct stores: the plan's buffer takes the B200's
+    # whole 232448 B, and the TMA ring's six 8-byte mbarriers, allocated
+    # beside it, would not fit.  The ring keeps its cp.async packets there;
+    # at four stages it is fetched by tensor map.
+    bf16, f32 = torch.bfloat16, torch.float32
+
+    def e(*shape: int, dtype: torch.dtype = bf16) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype, device=CPU_DEVICE)
+
+    bh, n, c, d, dv = 2, 8, 64, 64, 64
+    bound = _bind(
+        "chunk_bwd_state_du_kda_helion",
+        (
+            e(bh, n, c, d),
+            e(bh, n, c, d),
+            e(bh, n, c, d, dtype=f32),
+            e(bh, n, c, dv, dtype=f32),
+            e(bh, n, d, dv, dtype=f32),
+            e(bh, d, dv, dtype=f32),
+        ),
+    )
+    configs = {
+        stages: _config(
+            8,
+            warps=4,
+            stages=stages,
+            cute_mma_dag_exchange="smem",
+            cute_mma_dag_store="direct",
+            cute_mma_dag_loads="tma",
+        )
+        for stages in (6, 4)
+    }
+    for stages, tma in ((6, False), (4, True)):
+        body = _kernel_body(_source(bound, configs[stages]))
+        assert ("md_full" in body) is tma
+        if stages == 6:
+            assert _smem_bytes(body) == 232448
+    # Where the device's capacity cannot be read, the final check holds the
+    # kernel to the target's largest block, and so does the fit.
+    with patch_target_facts(smem_capacity_bytes=0):
+        assert "md_full" not in _kernel_body(_source(bound, configs[6]))
 
 
 def test_anchored_fwd_h_reads_the_decay_row_from_the_ring_slot() -> None:

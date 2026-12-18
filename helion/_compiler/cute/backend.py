@@ -2518,6 +2518,16 @@ class CuteBackend(Backend):
                 priors["cute_mma_dag"] = weighted_choice({"warp": 4.0, "off": 1.0})
         return priors
 
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        # CuTe's options change with its design: a winner that an earlier
+        # version saved and this one refuses is a cache miss, which is tuned
+        # again, rather than a config that fails every call.
+        try:
+            spec.normalized_config(config)
+        except exc.InvalidConfig:
+            return True
+        return False
+
     def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
         from .autotune.config_keys import GRID_INIT_KEY
         from .cooperative_grid_init import grid_init_schedule

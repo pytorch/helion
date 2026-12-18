@@ -2847,7 +2847,9 @@ class CuteMmaDagFacts:
     native_s2f6_operands: bool = False
     # The blocks the configured rdims are multiples of
     # (``AxisFacts.configured``) with the sizes a config may give them:
-    # ``(block id, smallest, largest)``.
+    # ``(block id, smallest, largest)``.  A block that a lead axis owns is
+    # that axis's one row, which normalization pins, so the seeds and the
+    # reference do not size it as a configured block.
     configured_ranges: tuple[tuple[int, int, int], ...] = ()
     # The program has a row-mapped access (``RowMap``): a view folds tile
     # dims into its rows, which the ordinary lowering refuses (it would
@@ -11813,6 +11815,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                     for axis in program.axes
                     if axis.configured is not None
                 }
+                - {axis.block_id for axis in program.axes if axis.kind == AXIS_LEAD}
             )
             if block_id in env.config_spec.block_sizes.valid_block_ids()
         ),
@@ -11954,6 +11957,53 @@ def staged_store_reason(env: CompileEnvironment, store: Store, bn: int) -> str |
         if stride != 1 and (stride * es) % 16:
             return "a non-contiguous stride is not a multiple of 16 bytes"
     return None
+
+
+def tensor_memory_folded_pass_reason(program: MmaDagProgram) -> str | None:
+    """Why the tensor-memory mode lowers no config of ``program`` (None: no
+    such reason; ``tcgen05_facts`` admits no program with one): a folded
+    operand tile with row limits that a conversion or pointwise pass
+    rewrites (a query scaled after its flatten).  The passes rewrite the
+    landed box whole, and only the direct route zeroes the rows a limit
+    drops; the synchronous route stages no folded tile (``plan_mma_dag``)."""
+    for dot in program.dots:
+        for operand in (dot.a, dot.b):
+            load = operand.load
+            if (
+                operand.kind != "frag"
+                and load is not None
+                and load.row_map is not None
+                and load.row_map.limits
+                and not operand.register_convert
+                and (load.dtype != operand.dtype or operand.pointwise)
+            ):
+                return (
+                    "a tensor-memory pass over a folded tile does not apply "
+                    "its row limit"
+                )
+    return None
+
+
+def pass_source_dims(
+    env: CompileEnvironment, program: MmaDagProgram, node: Node
+) -> int:
+    """How many dims of ``node``, the source tile of an operand's pointwise
+    or converting pass, the pass addresses an element by
+    (``MmaDagEmitterBase.tile_coords``, which takes two): every dim but
+    those of one element and those of a leading tile axis.  The query of a
+    head group, [q_block, G, head_dim], has three."""
+    val = node.meta.get("val")
+    assert isinstance(val, torch.Tensor)
+    lead = {axis.block_id for axis in program.axes if axis.kind == AXIS_LEAD}
+    dims = 0
+    for size in val.shape:
+        if isinstance(size, int) and size == 1:
+            continue
+        block_id = env.resolve_block_id(size)
+        if block_id is not None and env.canonical_block_id(block_id) in lead:
+            continue
+        dims += 1
+    return dims
 
 
 def frag_register_route(
@@ -12539,6 +12589,17 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
                     "a tensor-memory pass over a folded tile does not apply "
                     "its row limit"
                 )
+            if (
+                row_map is not None
+                and route in (ROUTE_INPLACE, ROUTE_CONVERT)
+                and pass_source_dims(env, program, operand.load.node) != 2
+            ):
+                # The passes address an element of their source by two tile
+                # dims (``tile_coords``); a query folded from its tokens and
+                # a head group, [q_block, G, head_dim], has three.
+                raise _decline(
+                    "a pass over a folded operand tile of other than two dims"
+                )
             routes[(dot.node, operand.role)] = route
     staged = tuple(
         store
@@ -12785,12 +12846,13 @@ def mma_dag_tma_slots(program: MmaDagProgram) -> tuple[int, ...]:
     """The ``load_eviction_policies`` slots of the staged tile loads a tensor
     map may fetch under ``cute_mma_dag_loads='tma'`` (``mma_dag_tma_ring``'s
     per-load test: a ring operand's own tile -- not a converted operand's
-    raw source -- or a derived value's ring load, with contiguous columns
-    and 16-byte strides; the emitter's alignment, box and slot checks are
-    per config).  A hinted slot keeps its cp.async packets whatever the
-    loads knob says (``plan_tma``), so a ``lane`` config hinting every one
-    of these slots renders the ``tma`` config's kernel: the normalizer pins
-    the route to ``tma`` there."""
+    raw source; a byte tile rewritten in registers (``register_convert``)
+    is the operand's own tile -- or a derived value's ring load, with
+    contiguous columns and 16-byte strides; the emitter's alignment, box
+    and slot checks are per config).  A hinted slot keeps its cp.async
+    packets whatever the loads knob says (``plan_tma``), so a ``lane``
+    config hinting every one of these slots renders the ``tma`` config's
+    kernel: the normalizer pins the route to ``tma`` there."""
     slots: set[int] = set()
     for dot in program.dots:
         for operand in (dot.a, dot.b):
@@ -12798,7 +12860,7 @@ def mma_dag_tma_slots(program: MmaDagProgram) -> tuple[int, ...]:
             if (
                 load is None
                 or load.eviction_slot is None
-                or load.dtype != operand.dtype
+                or (load.dtype != operand.dtype and not operand.register_convert)
                 or not program.is_ring(dot, operand)
             ):
                 continue

@@ -109,8 +109,10 @@ class RemoteAutotuneCache(LocalAutotuneCache):
             record = json.loads(data)
             self._validate_config_policy(record)
             config = Config.from_json(record["config"])
-            # Local writes normalize the config, so validate it before copying.
-            if self._can_reuse(config):
+            # Local writes normalize the config, so validate it before
+            # copying; an entry the backend refuses (``_refused``) is left
+            # behind, and the lookup falls back to the local cache.
+            if self._can_reuse(config) and not self._refused(config):
                 super().put(config)
                 log.debug("remote cache hit: %s", cache_hash)
                 return config
@@ -150,8 +152,10 @@ class StrictRemoteAutotuneCache(StrictLocalAutotuneCache):
             record = json.loads(data)
             self._validate_config_policy(record)
             config = Config.from_json(record["config"])
-            # Local writes normalize the config, so validate it before copying.
-            if self._can_reuse(config):
+            # Local writes normalize the config, so validate it before
+            # copying; an entry the backend refuses (``_refused``) is left
+            # behind, and the lookup falls back to the local cache.
+            if self._can_reuse(config) and not self._refused(config):
                 super().put(config)
                 log.debug("remote cache hit: %s", cache_hash)
                 return config

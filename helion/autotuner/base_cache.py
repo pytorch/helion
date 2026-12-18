@@ -349,10 +349,21 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         options = config.config if isinstance(config, StructuralConfig) else config
         return spec.backend.can_reuse_autotune_result(spec, options)
 
+    def _refused(self, config: Config) -> bool:
+        """Whether the backend refuses the entry as stored
+        (``Backend.refuses_cached_config``): one that an earlier version
+        saved, of options that changed since."""
+        spec = self.autotuner.config_spec
+        options = config.config if isinstance(config, StructuralConfig) else config
+        return spec.backend.refuses_cached_config(spec, options)
+
     def _get_usable_config(self) -> Config | None:
         config = self.get()
         if config is not None and not self._can_reuse(config):
             log.info("Ignoring a cached schedule that is unusable on this host")
+            return None
+        if config is not None and self._refused(config):
+            log.info("Ignoring a cached schedule that the backend refuses")
             return None
         return config
 

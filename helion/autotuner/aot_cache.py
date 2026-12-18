@@ -768,6 +768,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
     def _get_usable_config(self) -> Config | None:
         # In evaluate/compile mode get() selects a heuristic or a default.
         # A missing compiler capability must never turn that into search.
+        # The collect mode screens its own entries in get().
         return self.get()
 
     def get(self) -> Config | None:
@@ -782,9 +783,11 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     and tc.cute_structural_policy
                     == bound_structural_policy(self.kernel)
                     and self._can_reuse(tc.config)
-                    # Not a config that only the caller may name here: the
-                    # shape is tuned instead.
+                    # Not a config that only the caller may name here, nor
+                    # one that an earlier version tuned and the backend
+                    # refuses now (``_refused``): the shape is tuned instead.
                     and self._tuner_may_apply(tc.config)
+                    and not self._refused(tc.config)
                 ):
                     log.info(f"AOT collect: Using existing config for {kernel_name}")
                     return (
