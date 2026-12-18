@@ -773,6 +773,7 @@ def generate_standalone_file(
     structural_policy: StructuralPolicy | None = None,
     user_key: Callable[..., object] | None = None,
     _key_source: tuple[str, str] | None = None,
+    _variants_only: bool = False,
     dynamic_groups: list[tuple[tuple[object, ...], list[int]]] | None = None,
     index_limit: int | None = None,
     expected_width: int | None = None,
@@ -814,6 +815,9 @@ def generate_standalone_file(
             ``("exact" | "dynamic", (plan, call_key, guard_key))``. Every key's
             plan must be listed. Do not combine explicit plans with nonempty
             ``runtime_guards``.
+
+        _variants_only: Emit only the ordered private children so the artifact
+            loader can dispatch after validating its full input contract.
 
     Returns:
         Path to the generated file.
@@ -1014,7 +1018,7 @@ def generate_standalone_file(
     selector_name = "_helion_aot_select"
     while kernel_name.startswith(selector_name):
         selector_name += "_"
-    if n > 1 and dispatch_keys is None:
+    if n > 1 and dispatch_keys is None and not _variants_only:
         # The selector is a separate Python module. Its imports and builtins
         # must not resolve against the publicly named kernel or its children.
         # Its text is compiled as the AOT cache compiles the heuristic it
@@ -1092,7 +1096,7 @@ def generate_standalone_file(
                 "",
             ]
         )
-    else:
+    elif not _variants_only:
         select_expr = "0" if n == 1 else f"{selector_name}(*args)"
         guard_name = "_helion_aot_width_guard"
         while kernel_name.startswith(guard_name):

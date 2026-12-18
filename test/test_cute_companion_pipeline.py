@@ -1978,6 +1978,143 @@ def test_pipeline_is_seeded_from_the_roots() -> None:
 
 
 @cpu_render
+@pytest.mark.parametrize("panel", [1, 16])
+def test_companion_keeps_a_fixed_worklist_panel(panel: int) -> None:
+    key = "tcgen05_l2_swizzle_size"
+    overrides: dict[str, object] = {key: panel, "cute_pdl": False}
+    kernel = helion.kernel(
+        _gather_project_fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int32,
+        autotune_config_overrides=overrides,
+    )
+    spec = _bind(kernel, _args((*SEEDED[:3], 4096))).config_spec
+    choices = spec._flat_fields()[CONFIGS_KEY].choices
+    assert choices and all(consumer[key] == panel for _, consumer in choices)
+    search = ConfigGeneration(spec, overrides=overrides)
+    joined = [
+        config.config[CONFIGS_KEY]
+        for _, config in search.seed_flat_config_pairs()
+        if config.config["cross_loop_pipeline"] == "companion"
+    ]
+    assert joined == list(choices)
+    # An existing config is still usable as given. As a seed it must take
+    # the same fixed panel as the compiler seeds, without changing the donor.
+    roots = copy.deepcopy(joined[0])
+    roots[-1][key] = 32
+    roots[-1]["cute_pdl"] = True
+    donor = spec.normalized_config(
+        {"cross_loop_pipeline": "companion", CONFIGS_KEY: roots}
+    )
+    ((flat, transferred),) = search.user_seed_flat_config_pairs([donor])
+    assert transferred.config[CONFIGS_KEY] == joined[0]
+    assert transferred.config["cute_pdl"] is False
+    assert not any(root["cute_pdl"] for root in transferred.config[CONFIGS_KEY])
+    assert search.unflatten(flat) == search.layer_overrides(donor) == transferred
+    assert donor.config[CONFIGS_KEY][-1][key] == 32
+    assert donor.config[CONFIGS_KEY][-1]["cute_pdl"] is donor.config["cute_pdl"] is True
+    # A fixed list of roots is a second constraint, not a seed to replace.
+    fixed = {"cross_loop_pipeline": "companion", CONFIGS_KEY: roots}
+    for option in ({key: panel}, {"cute_pdl": False}):
+        conflict = ConfigGeneration(spec, overrides={**fixed, **option})
+        with pytest.raises(InvalidConfig, match=CONFIGS_KEY):
+            conflict.layer_overrides(donor)
+        assert not conflict.user_seed_flat_config_pairs([donor])
+    matching = ConfigGeneration(spec, overrides={**overrides, CONFIGS_KEY: joined[0]})
+    assert matching.layer_overrides(donor) == transferred
+    # The other orientation supports only the unpaneled order.
+    other = spec.normalized_config(_config(consumer=CONSUMER_NM))
+    assert bool(search.user_seed_flat_config_pairs([other])) == (panel == 1)
+
+
+@cpu_render
+def test_companion_keeps_an_adaptive_worklist_panel() -> None:
+    alternate = "tcgen05_grouped_l2_swizzle_alternate"
+    ratio = "tcgen05_grouped_l2_swizzle_mn_ratio"
+    overrides: dict[str, object] = {
+        "cross_loop_pipeline": "companion",
+        alternate: 4,
+        ratio: 1,
+    }
+    kernel = helion.kernel(
+        _gather_project_fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int32,
+        autotune_config_overrides=overrides,
+    )
+    bound = _bind(kernel, _args(SEEDED))
+    spec = bound.config_spec
+    starts = [
+        seed.config[CONFIGS_KEY]
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cross_loop_pipeline") == "companion"
+    ]
+    assert starts and all((c[alternate], c[ratio]) == (4, 1) for _, c in starts)
+    search = ConfigGeneration(spec, overrides=overrides)
+    assert [c.config[CONFIGS_KEY] for _, c in search.seed_flat_config_pairs()] == starts
+
+    roots = copy.deepcopy(starts[0])
+    roots[-1].update({alternate: 8, ratio: 2})
+    donor = spec.normalized_config(
+        {"cross_loop_pipeline": "companion", CONFIGS_KEY: roots}
+    )
+    ((flat, transferred),) = search.user_seed_flat_config_pairs([donor])
+    assert transferred.config[CONFIGS_KEY] == starts[0]
+    assert search.unflatten(flat) == search.layer_overrides(donor) == transferred
+    assert donor.config[CONFIGS_KEY] == roots
+    (source,) = stage_sources(bound.to_code(transferred))
+    assert "tcgen05_grouped_panel_choice_m_clusters" in source
+
+    fixed = ConfigGeneration(spec, overrides={**overrides, CONFIGS_KEY: roots})
+    with pytest.raises(InvalidConfig, match=CONFIGS_KEY):
+        fixed.layer_overrides(donor)
+    assert not fixed.user_seed_flat_config_pairs([donor])
+    matching = ConfigGeneration(spec, overrides={**overrides, CONFIGS_KEY: starts[0]})
+    assert matching.layer_overrides(donor) == transferred
+
+
+@cpu_render
+def test_companion_transfer_keeps_the_producer_warp() -> None:
+    # These are settings of the standalone loops. A companion producer
+    # still holds the entire row in one warp, with its own packet layout.
+    overrides: dict[str, object] = {
+        "cross_loop_pipeline": "companion",
+        "num_threads": [64],
+        "block_sizes": [SEEDED[1] // 2],
+        "load_eviction_policies": "first",
+        "cute_proven_bounds": False,
+        "cute_lane_unroll": 1,
+    }
+    kernel = helion.kernel(
+        _gather_project_fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int32,
+        autotune_config_overrides=overrides,
+    )
+    bound = _bind(kernel, _args(SEEDED))
+    spec = bound.config_spec
+    expected = [
+        seed.config[CONFIGS_KEY]
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cross_loop_pipeline") == "companion"
+    ]
+    search = ConfigGeneration(spec, overrides=overrides)
+    seeds = [config for _, config in search.seed_flat_config_pairs()]
+    assert [config.config[CONFIGS_KEY] for config in seeds] == expected
+    producer, _ = expected[0]
+    assert producer["num_threads"] == [32]
+    assert producer["block_sizes"] == [SEEDED[1]]
+    assert producer["cute_proven_bounds"]
+    assert "load_eviction_policies" not in producer
+    assert producer["cute_lane_unroll"] > 1
+    (source,) = stage_sources(bound.to_code(seeds[0]))
+    assert "_helion_companion_producer._helion_companion_task(" in source
+
+
+@cpu_render
 def test_a_search_takes_an_alias_guard_only_where_it_is_told() -> None:
     """A mover that reads at addresses beside a worklist that stores into a
     tensor of the caller's: only the launch's comparison of the addresses
@@ -2428,6 +2565,26 @@ def test_a_launch_finds_its_number_and_clears_nothing() -> None:
         assert retired not in joined
 
 
+def _wait_interval(
+    joined: str, *, start: int, rows: int, tile: int = 0
+) -> tuple[int, int]:
+    """Evaluate the two bounds the generated TMA warp uses for one work tile."""
+    names: dict[str, Any] = {
+        "cutlass": SimpleNamespace(Int32=int),
+        "tcgen05_grouped_global_m_start": start,
+        "tcgen05_grouped_problem_m": rows,
+        "tcgen05_grouped_cta_tile_idx_m": tile,
+    }
+    for field in ("companion_wait_first", "companion_wait_end"):
+        (line,) = (
+            s.strip()
+            for s in joined.splitlines()
+            if s.strip().startswith(f"{field} = ")
+        )
+        exec(line, names)
+    return names["companion_wait_first"], names["companion_wait_end"]
+
+
 @cpu_render
 @pytest.mark.parametrize(
     ("consumer", "row_operand", "row_tile"),
@@ -2441,11 +2598,13 @@ def test_wait_covers_the_rows_of_the_work_tile(
         "companion_wait_first = tcgen05_grouped_global_m_start + "
         f"tcgen05_grouped_cta_tile_idx_m * cutlass.Int32({row_tile})" in joined
     )
-    # The tile's live rows, and of those only the rows the producer writes.
-    assert (
-        f"companion_wait_end = min(tcgen05_grouped_global_m_start + min(("
-        f"tcgen05_grouped_cta_tile_idx_m + cutlass.Int32(1)) * cutlass.Int32({row_tile}), "
-        f"tcgen05_grouped_problem_m), cutlass.Int32({ROWS}))" in joined
+    # A full-allocation TensorMap reads the next group's rows in the tail
+    # of the box. A per-group TensorMap zero-fills those lanes instead.
+    end = row_tile if consumer == "mn" else 64
+    assert _wait_interval(joined, start=0, rows=64) == (0, end)
+    assert _wait_interval(joined, start=17, rows=row_tile + 64, tile=1) == (
+        17 + row_tile,
+        17 + row_tile + end,
     )
     tile = next(
         line
@@ -2468,13 +2627,14 @@ def test_placed_work_tiles_wait_only_for_rows_of_the_operand(
         "companion_wait_first = max(tcgen05_grouped_global_m_start + "
         f"tcgen05_grouped_cta_tile_idx_m * cutlass.Int32({row_tile}), cutlass.Int32(0))"
     ) in joined
-    # Each end is the signed start plus its own tile extent: a tile wholly
-    # before row zero waits for nothing, a crossing tile waits for its suffix.
-    assert (
-        "companion_wait_end = min(tcgen05_grouped_global_m_start + min(("
-        f"tcgen05_grouped_cta_tile_idx_m + cutlass.Int32(1)) * cutlass.Int32({row_tile}), "
-        f"tcgen05_grouped_problem_m), cutlass.Int32({PLACED_ROWS}))"
-    ) in joined
+    if consumer["tcgen05_grouped_full_allocation_a"]:
+        # The first box is wholly before row zero. The second starts
+        # two rows before it and reads through row 125, past the group.
+        assert _wait_interval(joined, start=-130, rows=135) == (0, -2)
+        assert _wait_interval(joined, start=-130, rows=135, tile=1) == (0, 126)
+    else:
+        assert _wait_interval(joined, start=-130, rows=135) == (0, 5)
+    assert _wait_interval(joined, start=500, rows=40) == (500, PLACED_ROWS)
 
 
 @cpu_render
@@ -2495,7 +2655,7 @@ def test_wait_ends_at_the_last_row_a_task_writes() -> None:
         "for companion_task in range(companion_first, min(companion_first + "
         f"cutlass.Int32(5), cutlass.Int32({CAPACITY}))):" in joined
     )
-    assert f"tcgen05_grouped_problem_m), cutlass.Int32({CAPACITY}))" in joined
+    assert _wait_interval(joined, start=512, rows=64) == (512, CAPACITY)
 
 
 def _lines_before(source: str, marker: str) -> list[str]:

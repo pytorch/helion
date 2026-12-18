@@ -83,7 +83,7 @@ ROW_SCALE_REUSE_KEY = "cute_scaled_reuse_row_scale"
 # column chunk): the lane loads it, the batch's multiplier and a placement's
 # route once per tile, before it waits for the accumulator. No global load
 # then follows the tile's stores in the chunk loop, where each one waits
-# for them.
+# for them. A placement without multipliers can preload just the shared route.
 ROW_SCALE_PER_TILE = "tile"
 # One and a half 128-row scale chunks: every other tile starts mid-chunk, as
 # every other 64-column tile does. The batched one-CTA direct consumer only.
@@ -1611,6 +1611,10 @@ def normalize_block_scaled_config(
     )
     if repair_batch and owned_rows:
         repair_owned_row_schedule(config, paired=paired_owned_rows, mxfp8=batched_mxfp8)
+    # For a non-batched product, name the two supported batched formats.
+    batch_format = "NVFP4 or MXFP8"
+    if batched:
+        batch_format = "MXFP8" if batched_mxfp8 else "NVFP4"
     if ROUTE_WARP_KEY in config:
         value = config[ROUTE_WARP_KEY]
         if not (
@@ -1630,7 +1634,7 @@ def normalize_block_scaled_config(
         ):
             if value is not False and not fix_invalid:
                 raise InvalidConfig(
-                    "warp route sharing requires a batched NVFP4 row placement "
+                    f"warp route sharing requires a batched {batch_format} row placement "
                     "with a fused preparation, at cute_scaled_cluster_m=1 or on "
                     "a paired schedule (cute_scaled_cluster_m=2 on complete "
                     "tile pairs of 128 or 256 columns and K elements, M a "
@@ -1674,7 +1678,7 @@ def normalize_block_scaled_config(
         if not (value is True and fused_batched_nvfp4):
             if not fix_invalid and value is not False:
                 raise InvalidConfig(
-                    "idle workers exit early in a native batched fused NVFP4 "
+                    f"idle workers exit early in a native batched fused {batch_format} "
                     "contraction only"
                 )
             config.pop(IDLE_EXIT_KEY)
@@ -1708,7 +1712,7 @@ def normalize_block_scaled_config(
             if not fix_invalid:
                 raise InvalidConfig(
                     "epilogue teams drain the column chunks of a native batched "
-                    "fused NVFP4 tile: at most cute_scaled_tile_n / "
+                    f"fused {batch_format} tile: at most cute_scaled_tile_n / "
                     "cute_scaled_epilogue_n of them, and no more than leave "
                     "every thread of the CTA the registers that load a chunk "
                     f"(cute_scaled_epilogue_n + {ACCUMULATOR_LOAD_REGISTERS} of "
@@ -1748,7 +1752,7 @@ def normalize_block_scaled_config(
                 )
             config.pop(GATED_LANE_PAIRS_KEY)
     # Leave the old normalized configuration untouched when reuse is off.
-    # The batched pattern must independently prove both FP32 multipliers.
+    # The plan proves the multipliers or the independent warp-shared route.
     if ROW_SCALE_REUSE_KEY in config:
         value = config[ROW_SCALE_REUSE_KEY]
         if not (
@@ -1756,7 +1760,7 @@ def normalize_block_scaled_config(
         ):
             if not fix_invalid and value is not False:
                 raise InvalidConfig(
-                    "row-scale reuse requires a batched NVFP4 contraction"
+                    f"row-scale reuse requires a batched {batch_format} contraction"
                 )
             config.pop(ROW_SCALE_REUSE_KEY)
     stages = config["cute_scaled_stages"]
@@ -1818,7 +1822,7 @@ def normalize_block_scaled_config(
         if deepest != stages:
             if not fix_invalid:
                 raise InvalidConfig(
-                    "NVFP4 rings deeper than five stages require a direct "
+                    f"{fmt.upper()} rings deeper than five stages require a direct "
                     "consumer whose stages fit shared memory"
                 )
             config["cute_scaled_stages"] = deepest if deepest >= 2 else 4
@@ -1851,7 +1855,9 @@ def normalize_block_scaled_config(
         if fix_invalid:
             config["cute_scaled_prepare"] = "tiled"
         else:
-            raise InvalidConfig("the fused preparation applies to NVFP4 only")
+            raise InvalidConfig(
+                "the dedicated MXFP8 consumer does not support fused preparation"
+            )
     if mxfp8 and config["cute_scaled_tile_k"] == 64:
         if fix_invalid:
             config["cute_scaled_tile_k"] = 128

@@ -215,6 +215,20 @@ def test_2d_dot_scaled_fp4_rejects_mismatched_scales_and_k_leading_rhs() -> None
         assert not bound_kl.config_spec.cute_scaled_mma_available
 
 
+@pytest.mark.parametrize("fmt", ["mxfp4", "mxfp8"])
+def test_2d_row_scale_reuse_names_the_supported_batches(fmt: str) -> None:
+    with pytest.raises(InvalidConfig, match="batched NVFP4 or MXFP8 contraction"):
+        normalize_block_scaled_config(
+            {"cute_scaled_mma": True, "cute_scaled_reuse_row_scale": "tile"},
+            available=True,
+            capability=(10, 0),
+            fix_invalid=False,
+            single_output=True,
+            direct_2d=True,
+            direct_2d_dot=fmt,
+        )
+
+
 def test_2d_direct_config_validation_rejects_invalid_l2_group_and_smem_overflow() -> (
     None
 ):

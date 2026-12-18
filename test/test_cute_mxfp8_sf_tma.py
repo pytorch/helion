@@ -9,11 +9,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from test.test_cute_mxfp8_mma import _config
 from test.test_cute_mxfp8_mma import _cpu_inputs
 from test.test_cute_mxfp8_mma import _mxfp8
 from test.test_cute_mxfp8_mma import _wrapper_plan
-from test.test_cute_mxfp8_packed_provenance import _packed_mxfp8
 
 import helion
 from helion._compiler.cute.autotune.heuristics.cute_block_scaled import (
@@ -24,6 +22,8 @@ from helion._compiler.cute.block_scaled_config import block_scaled_choices
 from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_mxfp8 import native_config as _config
+from helion._testing.cute_mxfp8 import packed_mxfp8 as _packed_mxfp8
 from helion.runtime.cute.launcher import _cute_stage_under_aligned_operands
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]

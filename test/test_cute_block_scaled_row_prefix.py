@@ -1217,13 +1217,20 @@ def test_gated_epilogue_teams_replay(
 
 @pytest.mark.cuda
 @pytest.mark.parametrize(
-    ("grain", "lane_pairs", "clamped"), [(4, False, False), (8, True, True)]
+    ("grain", "lane_pairs", "clamped", "propagate_nan"),
+    [(4, False, False, False), (8, True, True, False), (8, True, True, True)],
 )
 def test_dense_gate_reads_live_table_after_capture(
-    grain: int, lane_pairs: bool, clamped: bool
+    grain: int, lane_pairs: bool, clamped: bool, propagate_nan: bool
 ) -> None:
     _check_gated_c_slots(
-        grain, lane_pairs, 1, clamped, accumulators=1, indexed_gate=True
+        grain,
+        lane_pairs,
+        1,
+        clamped,
+        accumulators=1,
+        indexed_gate=True,
+        propagate_nan=propagate_nan,
     )
 
 
@@ -1241,6 +1248,7 @@ def _check_gated_c_slots(
     reuse: bool | str = False,
     policy: str = "shared",
     indexed_gate: bool = False,
+    propagate_nan: bool = False,
 ) -> None:
     """``stages`` is the ring of a wide panel (256 columns on two CTAs)."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -1309,7 +1317,7 @@ def _check_gated_c_slots(
         row,
         post,
         edges,
-        "clamped_glu" if clamped else f"glu{grain}",
+        "clamp_up" if propagate_nan else "clamped_glu" if clamped else f"glu{grain}",
     )
     table = None
     if indexed_gate:
@@ -1391,7 +1399,9 @@ def _check_gated_c_slots(
             y = y.float()
             if table is not None:
                 index = x.view(torch.int16).int().bitwise_and(65535)
-                if clamped:
+                if propagate_nan:
+                    y = torch.clamp(y, -4.75, 4.75) + 1.0
+                elif clamped:
                     hi = torch.full_like(y, 4.75)
                     y = torch.fmin(torch.fmax(y, -hi), hi) + 1.0
                 return (table[index] * y).to(torch.bfloat16)
@@ -1408,8 +1418,14 @@ def _check_gated_c_slots(
         if sizes[0]:
             xx, yy = raw.chunk(2, dim=-1)
             unrounded = activate(x if table is not None else xx, yy)
-            assert (ref != unrounded).any() and (ref != 0).any()
+            finite = ref.isfinite() & unrounded.isfinite()
+            assert (finite & (ref != unrounded)).any() and (finite & (ref != 0)).any()
         live = torch.arange(m, device=device)[None, :] < counts[:, None]
+        if propagate_nan and sizes[0]:
+            # The table factors are finite. Compare the NaN up row by
+            # classification, and every other BF16 value by its bits.
+            assert out[0, 1].isnan().all()
+            ref[0, 1] = out[0, 1]
         assert torch.equal(
             out.view(torch.int16),
             torch.where(live[:, :, None], ref.view(torch.int16), gu),

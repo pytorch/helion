@@ -30,6 +30,7 @@ from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute import ragged_k_gemm_codegen
 from helion._compiler.cute import target_facts
 from helion._compiler.cute import thread_budget
+from helion._compiler.cute.packet_flush_names import streaming_store_rendered
 from helion._compiler.cute.ragged_k_gemm import RaggedKGemmSchedule
 from helion._compiler.cute.ragged_k_gemm import analyze_ragged_k_gemm
 from helion._compiler.cute.ragged_k_gemm import max_ragged_k_stages
@@ -59,6 +60,7 @@ from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.autotuner.aot_cache import TunedConfig
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.pattern_search import PatternSearch
@@ -2057,7 +2059,11 @@ def test_rowless_tiles_compile_to_16_byte_stores_of_zero(tmp_path: Path) -> None
         pytest.skip("nvdisasm is not installed")
     args = _args()
     with cute_epilogue.gb300_render_target():
-        code = _bind(_row_contraction, args).to_code(_config())
+        # Compile a hinted TMA store and check the spare warp still zeros
+        # empty groups with its ordinary 16-byte global stores.
+        code = _bind(_row_contraction, args).to_code(
+            _config(cute_store_policy="streaming")
+        )
     source = tmp_path / "row_contraction.py"
     source.write_text(code)
     workspace = torch.empty((152, 3, 128), dtype=torch.uint8).as_subclass(HostStorage)
@@ -2247,6 +2253,44 @@ def test_epilogue_follows_the_knobs(rows: int, ring: int) -> None:
     assert store["c_stage_count"] == ring
     assert wrapper_plans(plain)[2]["c_stage_count"] == 2
     assert wrapper_plans(plain)[2]["epi_tile_n"] == 32
+
+
+@cpu_render
+def test_tma_store_priority() -> None:
+    # GB300 offers all three policies. On B200 l2_evict_last normalizes to default.
+    with _gb300():
+        bound = _bind(_window_row_contraction, _window_args())
+        search = ConfigGeneration(bound.config_spec)
+        for policy, priority in (
+            ("default", None),
+            ("streaming", "evict_first"),
+            ("l2_evict_last", "evict_last"),
+        ):
+            request = _config(cute_store_policy=policy, cute_pdl=False)
+            config = search.unflatten(search.flatten(request))
+            source = bound.to_code(config)
+            (native,) = _embedded_sources(source)
+            streaming = policy == "streaming"
+            assert streaming_store_rendered(source) is streaming
+            if streaming:
+                # A priority on an operand descriptor does not penalize the store.
+                assert not streaming_store_rendered(
+                    source.replace("grouped_d_tensormap", "grouped_a_tensormap")
+                )
+            rank = bound.env.backend.finalist_preference(
+                config, lambda source=source: source
+            )
+            assert rank == (5 if streaming else 2)
+            # The regular and cut-row loops write the same output plane.
+            copies = [line for line in native.splitlines() if "cache_policy=" in line]
+            if priority is None:
+                assert not copies
+                continue
+            assert len(copies) == 2
+            assert all("cute.copy(tcgen05_tma_store_atom," in line for line in copies)
+            assert all(
+                f"cache_policy=_cute_tma_l2_{priority}()" in line for line in copies
+            )
 
 
 @cpu_render

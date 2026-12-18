@@ -3958,7 +3958,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
     def _render_jobs(self) -> int:
         """Render workers alive at once (but for workers given up after
-        their kill: ``RenderFuture._reap_killed``).
+        their kill: ``RenderFuture._warn_of``).
 
         The precompile job setting when given; otherwise the CPUs this
         process may run on, shared between the autotuning processes of the
