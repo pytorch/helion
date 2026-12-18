@@ -972,8 +972,27 @@ def test_a_row_placement_takes_two_ctas_a_tile() -> None:
     odd = (("m", 300), ("k", 256), ("columns", 256))
     bound, _ = _bound("placed", odd)
     assert bound.config_spec.cute_scaled_owned_row_extents == (300, 256, 256)
-    with cpu_target(), pytest.raises(exc.InvalidConfig, match="warp route sharing"):
+    with (
+        cpu_target(),
+        pytest.raises(
+            exc.InvalidConfig, match="warp route sharing requires a batched MXFP8"
+        ),
+    ):
         bound.to_code(batched_mxfp8_config(**dict(paired)))
+
+
+def test_row_scale_reuse_requires_the_native_mxfp8_batch() -> None:
+    bound, _ = _bound("scaled")
+    config = batched_mxfp8_config(
+        cute_scaled_mma=False, cute_scaled_reuse_row_scale="tile"
+    )
+    with (
+        cpu_target(),
+        pytest.raises(
+            exc.InvalidConfig, match="row-scale reuse requires a batched MXFP8"
+        ),
+    ):
+        bound.config_spec.normalize(dict(config))
 
 
 def test_a_placement_whose_batch_count_is_a_device_value_binds() -> None:
@@ -2429,7 +2448,7 @@ def test_search_vocabulary_of_the_batched_format() -> None:
     }
     assert normalize(dict(six), fix=False)["cute_scaled_stages"] == 6
     deep = six | {"cute_scaled_tile_k": 256}
-    with pytest.raises(exc.InvalidConfig, match="fit shared memory"):
+    with pytest.raises(exc.InvalidConfig, match="MXFP8 rings .* fit shared memory"):
         normalize(dict(deep), fix=False)
     assert normalize(dict(deep), fix=True)["cute_scaled_stages"] == 3
     assert normalize(dict(deep), fix=True, mxfp8=False)["cute_scaled_stages"] == 5
