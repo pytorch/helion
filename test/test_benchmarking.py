@@ -4489,7 +4489,7 @@ def test_attention_bound_varied_b200_compiler_seed_order_and_population(
     monkeypatch.setattr(
         compat_module,
         "_min_dot_size",
-        lambda _device, _lhs, _rhs: (16, 16, 16),
+        lambda _device, _lhs, _rhs, _backend: (16, 16, 16),
     )
     monkeypatch.setattr(compat_module, "_is_hip", lambda: False)
     monkeypatch.setattr(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 from typing import cast
 import unittest
@@ -279,6 +281,33 @@ def _bind_cute_strategy_kernel():
 
 @onlyBackends(["triton", "cute"])
 class TestDotRequirements(RefEagerTestDisabled, TestCase):
+    @patch.dict("os.environ", HELION_BACKEND="triton")
+    def test_min_dot_size_uses_kernel_backend(self) -> None:
+        cpu = torch.device("cpu")
+        dtype = torch.float32
+        self.assertEqual(
+            _compat.min_dot_size(cpu, dtype, dtype, "pallas"), (8, 128, 128)
+        )
+        self.assertEqual(
+            _compat.min_dot_size(cpu, dtype, dtype, "triton"), (16, 16, 16)
+        )
+
+    @patch.dict(
+        "os.environ",
+        {"HELION_BACKEND": "triton", "HELION_PALLAS_INTERPRET": "1"},
+    )
+    def test_pallas_extent_96_floors_at_128(self) -> None:
+        """N=96 is not a power of two. The Pallas floor is 128, so the
+        extent is rounded up to one covering tile instead of failing the bind."""
+        cpu = torch.device("cpu")
+        args = (
+            torch.randn([128, 128], device=cpu, dtype=torch.float32),
+            torch.randn([128, 96], device=cpu, dtype=torch.float32),
+        )
+        kernel = helion.kernel(_matmul_kernel.fn, backend="pallas")
+        spec = kernel.bind(args).config_spec
+        self.assertEqual([x.min_size for x in spec.block_sizes], [8, 128, 128])
+
     @patch.object(_compat, "_min_dot_size", lambda *args: (2, 8, 16))
     def test_hl_dot_sets_min_size(self) -> None:
         @helion.kernel
@@ -3255,16 +3284,58 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
             self.assertIn("make_tma_umma_pipeline(", code)
             self.assertIn("PipelineTmaStore.create", code)
 
+    def test_xpu_min_dot_size_reads_the_requested_device(self) -> None:
+        """The XPU minimum is cached on the device it was asked about."""
+        requested = torch.device("xpu", 1)
+        seen: list[torch.device] = []
+
+        class _Props:
+            vendor = "test"
+
+            def __dir__(self) -> list[str]:
+                return ["vendor"]
+
+        def get_device_properties(device: torch.device) -> _Props:
+            seen.append(device)
+            return _Props()
+
+        def min_dot_size_xpu(info: dict[str, object]) -> object:
+            self.assertEqual(info.get("vendor"), "test")
+
+            def sizes(lhs: object, rhs: object) -> tuple[int, int, int]:
+                return (4, 8, 16)
+
+            return sizes
+
+        intel = ModuleType("triton.backends.intel.compiler")
+        intel.min_dot_size = min_dot_size_xpu  # type: ignore[attr-defined]
+        _compat._min_dot_size.cache_clear()
+        try:
+            with (
+                patch.object(torch.xpu, "is_available", lambda: True),
+                patch.object(torch.xpu, "get_device_properties", get_device_properties),
+                patch.dict(sys.modules, {"triton.backends.intel.compiler": intel}),
+            ):
+                got = _compat.min_dot_size(
+                    requested, torch.float32, torch.float32, "triton"
+                )
+            self.assertEqual(seen, [requested])
+            self.assertEqual(got, (4, 8, 16))
+        finally:
+            _compat._min_dot_size.cache_clear()
+
 
 @onlyBackends(["pallas"])
 class TestDotRequirementsPallas(RefEagerTestDisabled, TestCase):
+    @patch.dict("os.environ", HELION_BACKEND="triton")
     def test_tpu_min_dot_size_constrains_matmul(self) -> None:
         """Verify that TPU min_dot_size (8, 128, 128) is applied to matmul block sizes."""
         args = (
             torch.randn([1024, 1024], device=DEVICE, dtype=torch.float32),
             torch.randn([1024, 1024], device=DEVICE, dtype=torch.float32),
         )
-        spec = _matmul_kernel.bind(args).config_spec
+        kernel = helion.kernel(_matmul_kernel.fn, backend="pallas")
+        spec = kernel.bind(args).config_spec
         self.assertEqual([x.min_size for x in spec.block_sizes], [8, 128, 128])
 
 
