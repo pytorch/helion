@@ -2307,6 +2307,47 @@ class TestExamples(RefEagerTestBase, TestCase):
         """Regression test: large batch, small dim."""
         self._run_layernorm_bwd(batch_size=1152 * 1000, dim=16, seed=1)
 
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("large reduction tests the compiled partial sums")
+    def test_layernorm_bwd_mixed_bias_dtype(self):
+        # The FP32 bias gradient of 65536 overflows the FP16 weight dtype.
+        mod = import_example("layer_norm")
+        m, n = 65536, 16
+        x = torch.zeros((m, n), device=DEVICE, dtype=torch.float16)
+        weight = torch.ones_like(x[0])
+        args = (
+            torch.ones_like(x),
+            x,
+            torch.zeros(m, device=DEVICE),
+            torch.ones(m, device=DEVICE),
+            weight,
+            True,
+            torch.float32,
+        )
+        kernels = [mod.layer_norm_bwd]
+        if _get_backend() == "triton":
+            kernels.append(mod.layer_norm_bwd_one_sum)
+        for kernel in kernels:
+            with self.subTest(kernel=kernel.name):
+                dx, dw, db = output_only(kernel, args, block_sizes=[64, 16])
+                torch.testing.assert_close(dx, x)
+                torch.testing.assert_close(dw, torch.zeros_like(weight))
+                torch.testing.assert_close(
+                    db, torch.full((n,), float(m), device=DEVICE)
+                )
+                reverse = (
+                    args[0][:64],
+                    x[:64],
+                    args[2][:64],
+                    args[3][:64],
+                    weight.float(),
+                    True,
+                    torch.float16,
+                )
+                _, dw, db = output_only(kernel, reverse, block_sizes=[64, 16])
+                self.assertEqual(dw.dtype, torch.float32)
+                torch.testing.assert_close(db, torch.full_like(weight, 64))
+
     @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
     @skipIfA10G("accuracy check fails on A10G GPUs")
     def test_layernorm_bwd_one_sum(self):
@@ -2415,7 +2456,7 @@ class TestExamples(RefEagerTestBase, TestCase):
     @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
     def test_layernorm_function_bias_of_another_dtype(self):
         """LayerNormFunction below 16 MiB, with a HALF_DTYPE weight and an
-        FP32 bias: the bias gradient comes in FP32, at column sums of 65536,
+        FP32 bias: the bias gradient comes in FP32, at column sums of -65536,
         which HALF_DTYPE would round (float16 to infinity)."""
         mod = import_example("layer_norm")
         m, n = 65536, 16
@@ -2441,9 +2482,15 @@ class TestExamples(RefEagerTestBase, TestCase):
                 configured(mod.layer_norm_bwd_one_sum, block_sizes=[64, 16]),
             ),
         ):
-            mod.layer_norm(x, [n], weight, bias, 1e-5).backward(torch.ones_like(x))
+            result = mod.layer_norm(x, [n], weight, bias, 1e-5)
+            result.backward(torch._neg_view(torch.ones_like(x)))
+            grad = torch.ones_like(x, requires_grad=True)
+            result = mod.layer_norm(x, [n], weight, bias, 1e-5)
+            (db,) = torch.autograd.grad(result, bias, grad, create_graph=True)
+            (dgrad,) = torch.autograd.grad(db.sum(), grad)
+            torch.testing.assert_close(dgrad, torch.ones_like(grad))
         self.assertEqual(bias.grad.dtype, torch.float32)
-        torch.testing.assert_close(bias.grad, torch.full_like(bias, float(m)))
+        torch.testing.assert_close(bias.grad, torch.full_like(bias, -float(m)))
 
     def test_softmax_bwd(self):
         m, n = 2048, 2048

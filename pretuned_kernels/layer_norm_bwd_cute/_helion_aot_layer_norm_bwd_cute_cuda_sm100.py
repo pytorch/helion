@@ -449,10 +449,11 @@ _INDEX_layer_norm_bwd_cute = {
 
 
 def key_layer_norm_bwd_cute(*args) -> int | None:
-    """Config index of ``(grad_out, x, mean, rstd, weight[, compute_bias_grad])``,
-    or None for an input that was not tuned."""
+    """Config index for the tuned FP32 backward with a bias gradient."""
     tensors = args[:5]
     if len(args) > 5 and args[5] is not True:
+        return None
+    if len(args) > 6 and args[6] is not None:
         return None
     if any(
         str(tensor.dtype) != "torch.float32" or not tensor.is_contiguous()
