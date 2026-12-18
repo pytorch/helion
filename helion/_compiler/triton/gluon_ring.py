@@ -4683,7 +4683,10 @@ class RingLowering:
         ``slot // a step's bytes`` steps where that divides ``s``.  Returns it,
         ``m``, an iteration's bytes, its sites' offsets in an iteration (each
         step's widest first) and its statements by step."""
-        if not isinstance(loop.target, ast.Name) or _range_args(loop.iter) is None:
+        call = loop.iter  # (range([begin,] end[, step]))
+        if not isinstance(loop.target, ast.Name) or not (
+            isinstance(call, ast.Call) and 1 <= len(call.args) <= 3
+        ):
             return None
         links = {n for n in rename if n.startswith("_helion_ring_")}
         mine = {_channel(c, channel) for c in ("full", "empty", "step", _DEPTH_NAME)}
@@ -4807,9 +4810,10 @@ class RingLowering:
         keeps the slot, the last frees it."""
         df = self.device_function
         var = cast("ast.Name", loop.target).id
-        lo, hi, st = map(
-            ast.unparse, cast("tuple[ast.expr, ...]", _range_args(loop.iter))
+        bounds = range_bounds(
+            cast("ast.Call", loop.iter).args, ast.Constant(0), ast.Constant(1)
         )
+        lo, hi, st = map(ast.unparse, bounds)
         counter = cast("str", _step_of(steps[0][-1]))
         n, j, g, count, last = (
             df.new_var(f"pack_{x}") for x in ("n", "j", "g", "count", "last")
@@ -5805,21 +5809,6 @@ def _grouped_steps(
     return grouped
 
 
-def _range_args(call: ast.expr) -> tuple[ast.expr, ast.expr, ast.expr] | None:
-    """A ``range([begin,] end[, step])`` call's begin, end and step, else None."""
-    if not (isinstance(call, ast.Call) and 1 <= len(call.args) <= 3):
-        return None
-    zero, one = (cast("ast.expr", create(ast.Constant, value=v)) for v in (0, 1))
-    args = call.args
-    return (
-        (zero, args[0], one)
-        if len(args) == 1
-        else (args[0], args[1], one)
-        if len(args) == 2
-        else (args[0], args[1], args[2])
-    )
-
-
 def _ring_call(node: ast.AST, attribute: str) -> ast.Call | None:
     return next(iter(_ring_calls(node, attribute)), None)
 
@@ -6119,7 +6108,7 @@ def _rotate_loop(
             for st in statements
         )
         else "its range is not range([begin,] end[, step])"
-        if _range_args(call) is None
+        if not (isinstance(call, ast.Call) and 1 <= len(call.args) <= 3)
         else "the body steps their channels, in the order it keeps"
         if any(
             _names(st) & channels
@@ -6177,7 +6166,9 @@ def _rotate_loop(
     first_renames = {
         n: fresh(n, "_first") for n in sorted(_stored_names([*deps, *moved]) - counters)
     }
-    lo, hi, step = cast("tuple[ast.expr, ast.expr, ast.expr]", _range_args(call))
+    lo, hi, step = range_bounds(
+        cast("ast.Call", call).args, ast.Constant(0), ast.Constant(1)
+    )
 
     def copy(node: ast.expr) -> ast.expr:
         return cast("ast.expr", clone_ast(node))
