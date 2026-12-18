@@ -823,6 +823,16 @@ def _unmemoized_key(
 
 
 class TestFastDispatchKey(unittest.TestCase):
+    def _defer_collection_at_recursion_limit(self) -> None:
+        # These tests intentionally run out of Python frames. A cyclic
+        # collection there can fail to enter a GC callback, leaving pytest
+        # an unraisable RecursionError unrelated to the argument refusal.
+        # Run the callbacks with room on the stack, even if a test fails.
+        if gc.isenabled():
+            self.addCleanup(gc.collect)
+            self.addCleanup(gc.enable)
+            gc.disable()
+
     def test_argument_device_discovery_preserves_precedence(self) -> None:
         cpu = torch.device("cpu")
         meta = torch.device("meta")
@@ -1504,6 +1514,7 @@ class TestFastDispatchKey(unittest.TestCase):
         autotune and the construction of a bound kernel refuse.  So does a
         container nested deeper than a read goes.  A container that two
         items hold, without a cycle, keys."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1642,6 +1653,7 @@ class TestFastDispatchKey(unittest.TestCase):
         bind and the call of a kernel, keyed or not, refuse the second.
         The same value again is found, since a lookup compares by identity
         first."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1698,6 +1710,7 @@ class TestFastDispatchKey(unittest.TestCase):
         ahead of the key and reads every argument at once: a bind, the bind
         of a capture and the call of a keyed kernel that was called before
         refuse without a name."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1729,6 +1742,8 @@ class TestFastDispatchKey(unittest.TestCase):
         The same dataclass without the cycle is typed.  The call of a bound
         kernel compares the arguments with those it was bound for, and
         refuses another list, one that holds itself, there."""
+
+        self._defer_collection_at_recursion_limit()
 
         @dataclasses.dataclass(eq=False)
         class Link:
@@ -1790,6 +1805,7 @@ class TestFastDispatchKey(unittest.TestCase):
         more bind.  A constexpr whose hash raises another error raises it,
         and an unhashable constexpr raises that it is unhashable, also one
         that holds itself: at the first lookup of the key, as before."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1885,6 +1901,7 @@ class TestFastDispatchKey(unittest.TestCase):
         the kernel's result, or is refused before the kernel runs.  So for a
         dispatch cache whose store does not end: nothing is published and
         the call returns."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         runs: list[int] = []
 
@@ -2676,6 +2693,7 @@ class TestFastDispatchKey(unittest.TestCase):
         the default holds: in a ``collections.deque``, which those walks do
         not enter, and a holder that holds itself beside an unhashable
         item, on which its hash ends."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
 
         def full(default: object) -> Hashable:
@@ -2739,6 +2757,7 @@ class TestFastDispatchKey(unittest.TestCase):
         call stands: a read by recursion ended where the stack ended,
         which is another holder or function from a call that stands
         deeper, down to the last frames of the stack."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         limit = sys.getrecursionlimit()
         room = limit - len(inspect.stack(0))
@@ -3033,6 +3052,7 @@ class TestFastDispatchKey(unittest.TestCase):
         stands beside it is.  Lists nested half as deep as the read enters
         are read; nested as deep as the frames that are left let the
         constexpr rules go ahead of the read, they have a key."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
 
         def full(default: object) -> Hashable:
@@ -3137,6 +3157,7 @@ class TestFastDispatchKey(unittest.TestCase):
         as it was: the same functions key once the list no longer holds
         itself, where a function left in the walk would be refused as one
         that reaches itself."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
