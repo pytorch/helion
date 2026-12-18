@@ -6263,12 +6263,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def _rank_compiler_seeds(self, device_ir: DeviceIR) -> None:
         """Rank this binding's compiler seeds, the user's autotune seeds after
         them (``compiler_seed_configs``)."""
-        spec = self.env.config_spec
-        spec.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
+        seeds = self.env.config_spec.seeds
+        seeds.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
         if not self.env.settings.disable_autotuner_heuristics:
-            for seed_config in spec.autotune_seed_configs():
-                if seed_config not in spec.compiler_seed_configs:
-                    spec.compiler_seed_configs.append(seed_config)
+            for seed_config in self.env.config_spec.autotune_seed_configs():
+                if seed_config not in seeds.compiler_seed_configs:
+                    seeds.compiler_seed_configs.append(seed_config)
 
     def _rank_deferred_compiler_seeds(
         self, device_ir: DeviceIR, other_args: dict[str, object]
