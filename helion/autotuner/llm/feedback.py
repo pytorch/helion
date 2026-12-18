@@ -60,14 +60,27 @@ def finite_results(results: list[BenchmarkResult]) -> list[tuple[Config, float]]
     )
 
 
+_NON_FAILURE_STATUSES = frozenset({"skipped", "filtered", "deduplicated"})
+
+
 def failed_benchmark_results(results: list[BenchmarkResult]) -> list[BenchmarkResult]:
-    """Return configs that failed or produced non-finite perf values."""
+    """Return configs that failed to compile, timed out, or failed validation."""
     return [
         result
         for result in results
-        if result.status in {"error", "timeout", "peer_compilation_fail"}
-        or not math.isfinite(result.perf)
+        if result.status not in _NON_FAILURE_STATUSES
+        and (result.status != "ok" or not math.isfinite(result.perf))
     ]
+
+
+def _failure_group_label(result: BenchmarkResult) -> str:
+    if result.status != "error":
+        return result.status
+    if result.failure_reason:
+        head, sep, _ = result.failure_reason.partition(": ")
+        if sep and head.isidentifier():
+            return head
+    return "error"
 
 
 def format_results_for_llm(
@@ -136,24 +149,32 @@ def summarize_failed_configs_for_llm(
     if not failed:
         return "  No failed configs yet."
 
-    counts = collections.Counter(
-        "timeout" if result.status == "timeout" else "error" for result in failed
-    )
+    counts = collections.Counter(_failure_group_label(result) for result in failed)
     count_summary = ", ".join(
-        f"{label}={counts[label]}" for label in ("error", "timeout") if counts[label]
+        f"{label}={count}"
+        for label, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     )
     lines = [f"  Counts: {count_summary}"]
 
-    seen: set[str] = set()
+    seen: set[tuple[str, str, str]] = set()
     for result in failed:
-        label = "timeout" if result.status == "timeout" else "error"
+        label = _failure_group_label(result)
+        detail = result.failure_reason or ""
+        if detail.startswith(f"{label}: "):
+            detail = detail[len(label) + 2 :]
         diff_text = format_config_diff(default_config_dict, result.config)
-        key = f"{label}:{diff_text}"
+        key = (label, detail, diff_text)
         if key in seen:
             continue
         seen.add(key)
-        lines.append(f"  {label}: {diff_text}")
-        if len(lines) >= 5:
+        detail_str = f" ({detail})" if detail else ""
+        compile_str = (
+            f" [compile={result.compile_time:.2f}s]"
+            if result.compile_time is not None and math.isfinite(result.compile_time)
+            else ""
+        )
+        lines.append(f"  {label}{detail_str}{compile_str}: {diff_text}")
+        if len(lines) >= 6:
             break
     return "\n".join(lines)
 
