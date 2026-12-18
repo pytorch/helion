@@ -1600,5 +1600,15 @@ def test_the_kernel_binds_a_refused_layout_anew_and_proves_no_map_over_it() -> N
                 assert (plan.get("a_k_major", True), plan.get("b_k_major", False)) == (
                     (False, False) if name.startswith("A") else (True, True)
                 ), name
+            elif name in ("A one element on", "A four elements on"):
+                # A misaligned-base 2-D K-major 16-bit A beside N-major B now
+                # lowers via the boundary-masked ``tma_shifted`` prologue
+                # (16B-aligned backed-up TensorMap + SMEM boundary zero-mask).
+                (plan,) = ab
+                assert plan.get("prologue_raw_mode") == "tma_shifted", name
+                assert plan.get("prologue_tma_row_group") == 1, name
+                assert plan.get("prologue_tma_base_shift") == (
+                    1 if "one" in name else 4
+                ), name
             else:
                 assert ab == [], name

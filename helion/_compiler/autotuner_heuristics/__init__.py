@@ -234,12 +234,14 @@ def rank_compiler_seed_configs(
 ) -> list[Config]:
     """Rank every eligible heuristic's seeds: the second half of
     :func:`compiler_seed_configs`, after the facts are registered.  Sets the
-    config spec's seed fields (``autotuner_heuristics``, the promoted
-    ``compiler_default_config``) and returns the deduplicated seeds."""
+    config spec's seed fields (``autotuner_heuristics``,
+    ``autotuner_lead_seeds``, the promoted ``compiler_default_config``) and
+    returns the deduplicated seeds."""
     configs: list[Config] = []
     heuristics = get_heuristics(env.backend_name)
     backend = env.backend
     env.config_spec.autotuner_heuristics = []
+    env.config_spec.autotuner_lead_seeds = []
     env.config_spec.compiler_default_config = None
     env.config_spec.compiler_seed_timeout_retry_repetitions = None
     if env.settings.disable_autotuner_heuristics:

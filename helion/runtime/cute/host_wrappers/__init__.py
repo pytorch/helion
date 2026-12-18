@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from . import bf16_kv_attention_sm120
+from . import bf16_kv_attention
 from . import block_scaled
 from . import block_scaled_sm120
 from . import flash
@@ -37,7 +37,7 @@ for _module in (
     block_scaled,
     block_scaled_sm120,
     nvfp4_attention_sm120,
-    bf16_kv_attention_sm120,
+    bf16_kv_attention,
     flash,
     gathered,
     mma_dag,

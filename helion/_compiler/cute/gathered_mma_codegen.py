@@ -7,12 +7,16 @@ import dataclasses
 from typing import TYPE_CHECKING
 from typing import cast
 
+from ._ast_pass_utils import scalar_index_cast_arg
 from .gathered_mma import _clone
 from .gathered_mma import _conjuncts
+from .gathered_mma import _expr
+from .gathered_mma import _is_load
 from .gathered_mma import _normalize
 from .gathered_mma import _read_names
 from .gathered_mma import _replace
 from .gathered_mma import _same
+from .gathered_mma import _unguarded
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -197,6 +201,13 @@ allocator.free(tmem)
 """
 
 
+def _has_row(region: GatheredMmaRegion) -> ast.expr:
+    """Whether the kernel's M loop, which starts at zero, has an iteration."""
+    return ast.Compare(
+        left=ast.Constant(0), ops=[ast.Lt()], comparators=[_clone(region.m_extent)]
+    )
+
+
 def _hoist_group_metadata_loads(
     region: GatheredMmaRegion,
     site: CollectiveMmaSite,
@@ -213,18 +224,29 @@ def _hoist_group_metadata_loads(
     moe_matmul_ogs (256 tokens, 128 x 128, 4 experts), where the scatter of
     a 128 x 128 tile took 1.1 us of a 3.4 us kernel.  The producer's row
     chain read the offset and count twice per row as well.  Each distinct
-    coordinate-free load becomes one local ahead of the pipeline (the
-    region's admission proved the metadata tensors are only read), and the
-    recipe, the predicate and the row limit derived from them use the local.
+    coordinate-free load that the kernel issues in every row becomes one
+    local ahead of the pipeline (the region's admission proved the metadata
+    tensors are only read), and the recipe, the predicate and the row limit
+    derived from them use the local.
     When the kernel already binds the value ahead of the region (its
     ``if count != 0`` guard loaded the group's count and offset; the region's
     expressions were expanded through those definitions,
     ``GatheredMmaRegion.scalar_aliases``) the local is that register: a
     fresh load ahead of the pipeline's barrier init would hold the CTA-wide
     sync for its latency (0.5 us of the 0.64 us prologue on moe s0).
+
+    A load is issued here only where the kernel issues it in every row: some
+    occurrence in the recipe or the predicate is unguarded (``_unguarded``),
+    and the M loop has a row; the local is zero when it has none.  A load
+    that occurs only under a guard, such as a masked read of the next
+    group's count, ``x.load() if group + 1 < groups else zero``, stays where
+    it is, under its guard, unless a register of the kernel already holds it.
     """
     hoisted: list[ast.stmt] = []
     values: list[ast.expr] = []
+    unguarded = _unguarded(region.row, _is_load) | _unguarded(
+        region.row_predicate, _is_load
+    )
 
     class Hoist(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.expr:
@@ -234,6 +256,9 @@ def _hoist_group_metadata_loads(
                 and not node.args
                 and not node.keywords
                 and site.m_index not in _read_names(node)
+                and (
+                    (key := ast.dump(node)) in region.scalar_aliases or key in unguarded
+                )
             ):
                 index = next(
                     (i for i, value in enumerate(values) if _same(value, node)),
@@ -242,7 +267,7 @@ def _hoist_group_metadata_loads(
                 if index is None:
                     index = len(values)
                     values.append(node)
-                    alias = region.scalar_aliases.get(ast.dump(node))
+                    alias = region.scalar_aliases.get(key)
                     hoisted.append(
                         ast.Assign(
                             targets=[
@@ -253,7 +278,14 @@ def _hoist_group_metadata_loads(
                             ],
                             value=ast.Name(id=alias, ctx=ast.Load())
                             if alias is not None
-                            else _clone(node),
+                            # The kernel's M loop issues no load when it has
+                            # no row.  The metadata the integer recipe admits
+                            # is Int32.
+                            else ast.IfExp(
+                                test=_has_row(region),
+                                body=_clone(node),
+                                orelse=_expr("cutlass.Int32(0)"),
+                            ),
                         )
                     )
                 target = cast("ast.Assign", hoisted[index]).targets[0]
@@ -283,9 +315,18 @@ def _row_limit(
 
     A bound is used only if its expression also occurs in the already proved
     integer gather recipe. Arbitrary extra store predicates remain at each
-    scatter; a false predicate at one row does not cull other rows.
+    scatter; a false predicate at one row does not cull other rows. The limit
+    is evaluated once, ahead of the pipeline, whether or not the M loop has a
+    row. So a bound that still holds a load (one
+    ``_hoist_group_metadata_loads`` left under its guard) is not used, and a
+    bound that computes anything is evaluated only where the loop has a row:
+    the kernel computes no ``128 // count`` for an empty loop, where the
+    count may be zero, as a local the pipeline loads is. That limit is
+    ``cutlass.Int32(cutlass.max(0, ...)) if 0 < extent else
+    cutlass.Int32(0)``: the rows ``live_rows`` makes of it, in one type.
     """
     result = _clone(region.m_extent)
+    computes = False
     for predicate in _conjuncts(region.row_predicate):
         normalized = _normalize(predicate, constants, thread_dims)
         if not (
@@ -308,6 +349,7 @@ def _row_limit(
         if (
             bound is None
             or site.m_index in _read_names(bound)
+            or any(_is_load(node) for node in ast.walk(bound))
             or not any(_same(bound, node) for node in ast.walk(region.row))
         ):
             continue
@@ -319,6 +361,22 @@ def _row_limit(
             ),
             args=[result, _clone(bound)],
             keywords=[],
+        )
+        while (value := scalar_index_cast_arg(bound)) is not None:
+            bound = value
+        computes |= not isinstance(bound, (ast.Name, ast.Constant))
+    if computes:
+        # CuTe wants one type of both branches, and a bound may be an Int64
+        # beside an Int32 extent (a literal past Int32 makes it one).  Both
+        # are Int32: ``live_rows`` counts a limit below zero as no row, the
+        # limit of a loop with a row is at most its extent, and the
+        # pipeline's rows are Int32.
+        result = ast.IfExp(
+            test=_has_row(region),
+            body=_replace(
+                _expr("cutlass.Int32(cutlass.max(0, _limit))"), {"_limit": result}
+            ),
+            orelse=_expr("cutlass.Int32(0)"),
         )
     return result
 

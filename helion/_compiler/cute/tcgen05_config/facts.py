@@ -64,6 +64,7 @@ from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
+from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
@@ -619,6 +620,25 @@ def materialized_operand_pdl_supported(
     # the plain one-CTA family) emit a TMA-role dependency wait before all
     # initial/refill operand reads. Alternative/fused schedules do not
     # inherit this proof or the separate producer launch.
+    #
+    # Three requests that the emitter refuses on those schedules are refused
+    # here as well:
+    # - the paired family's 2x2 cluster (``tcgen05_cluster_n`` 2). Its
+    #   consumer keeps the separate launch and the role's wait, but
+    #   ``materialized_fission_codegen`` accepts the dependent launch at
+    #   ``cluster_n`` 1 only, which the one-CTA family's parameters require
+    #   already;
+    # - the paired family's 4x1 cluster (``tcgen05_cluster_m`` 4): that
+    #   emitter accepts the pair's dependent launch at ``cluster_m`` 2 only
+    #   (and the one-CTA family's at 1, which its parameters require);
+    # - two A/B-load warps: ``cute_mma`` admits their shared-ring producer
+    #   without ``tcgen05_materialized_pdl`` only.
+    if (
+        config.get("tcgen05_cluster_n", 1) != 1
+        or config.get("tcgen05_cluster_m", 1) not in (1, 2)
+        or config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
+    ):
+        return False
     parameters = seeds._paired_pipeline_parameters(state, config)
     tiles = (
         parameters[:3]
@@ -1819,6 +1839,7 @@ def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
         dense is None
         or bounds is None
         or not state.search_enabled
+        or state.prologue_active
         or not dense_aligned_n_sixteen_bit(dense.input_dtype)
         or dense.output_dtype not in (torch.float16, torch.bfloat16)
         or dense.has_2d_aux
@@ -2858,6 +2879,62 @@ def _config_is_two_cta_mma(
         and bm == TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
         and state.matmul_input_dtype == torch.float8_e4m3fn
     )
+
+
+PROLOGUE_PERSISTENT_PID_REASON = "operand prologues lower on persistent schedules"
+
+
+def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
+    """Whether static extents and per-axis block bounds admit at least one
+    persistent operand-prologue tile supported by
+    ``_tcgen05_operand_prologue_planned``."""
+    specs = _matmul_axis_specs(state)
+    ext = state.matmul_compile_time_static_extents
+    mb = state.matmul_block_ids
+    if (
+        specs is None
+        or mb is None
+        or ext is None
+        or not all(isinstance(v, int) and v > 0 for v in ext)
+    ):
+        return False
+    _m_dim, _n_dim, k_dim = cast("tuple[int, int, int]", ext)
+
+    def _axis_admits(axis: int, candidates: tuple[int, ...]) -> list[int]:
+        raw_idx, fixed = specs[axis]
+        if raw_idx is None:
+            return [fixed] if fixed in candidates else []
+        try:
+            blk_spec = state.config_spec.block_sizes.block_id_lookup(mb[axis])
+        except KeyError:
+            return []
+        return [v for v in candidates if blk_spec.min_size <= v <= blk_spec.max_size]
+
+    valid_ms = _axis_admits(0, (64, 128, 256))
+    if not valid_ms:
+        return False
+    n_candidates = (64, 128, 256) if valid_ms == [256] else (8, 16, 32, 64, 128, 256)
+    if not _axis_admits(1, n_candidates):
+        return False
+    if state.prologue_fixed_k:
+        fixed_bk = specs[2][1]
+        return fixed_bk in (64, 128) and (
+            state.prologue_raw_mode == "tma_shifted"
+            or (isinstance(fixed_bk, int) and k_dim % fixed_bk == 0)
+        )
+    if state.prologue_paired_k:
+        hk = state.prologue_paired_half_k
+        return (
+            hk in (32, 64)
+            and bool(_axis_admits(2, (hk,)))
+            and (state.prologue_raw_mode == "tma_shifted" or k_dim % (2 * hk) == 0)
+        )
+    valid_ks = [
+        bk
+        for bk in _axis_admits(2, (64, 128))
+        if state.prologue_raw_mode == "tma_shifted" or k_dim % bk == 0
+    ]
+    return bool(valid_ks)
 
 
 def _tcgen05_min_block_n(state: CuteTcgen05Config) -> int:

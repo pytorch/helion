@@ -241,6 +241,7 @@ def test_persistent_packets_keep_their_alignment_proof() -> None:
             cute_vector_widths=[8, 4, 1, 1],
             num_threads=[4, 2, 2, 0],
             reduction_loops=[256],
+            cute_pair_lane_math=False,
         ),
     )
     # The q and weight halves load as branch-local packets.

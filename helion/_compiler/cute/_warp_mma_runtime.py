@@ -30,7 +30,11 @@ from .device.ptx import ldmatrix_x4_trans  # noqa: F401
 from .device.ptx import lds_bf16_as_f32  # noqa: F401
 from .device.ptx import lds_f16_as_f32  # noqa: F401
 from .device.ptx import lds_s32  # noqa: F401
+from .device.ptx import lds_v2_b32  # noqa: F401
 from .device.ptx import lds_v4_b32  # noqa: F401
+from .device.ptx import mask_bool_zero_false_u4_b16  # noqa: F401
+from .device.ptx import mask_bool_zero_true_u4_b16  # noqa: F401
+from .device.ptx import mask_range_u4_b16  # noqa: F401
 from .device.ptx import mma_e4m3  # noqa: F401
 from .device.ptx import mma_tf32  # noqa: F401
 from .device.ptx import round_bf16_f32  # noqa: F401

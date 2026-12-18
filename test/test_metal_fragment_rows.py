@@ -198,10 +198,11 @@ class TestFragmentRows(TestCase):
             self.assertRegex(msl, rf"    _early_\d+_next = {tensor}\[.*offset_2")
 
     def test_computed(self) -> None:
-        """Computed operands (fp32 cast to half) read a row past M's end, or
-        a column past N's, at the tile's first, unmasked; the K tail keeps
-        its mask, and so its zeros."""
-        msl = render_msl(k_from_16, _xy(F32), fragment_config([16, 16, 16]))
+        """Computed operands (bfloat cast to half) read a row past M's end,
+        or a column past N's, at the tile's first, unmasked; the K tail
+        keeps its mask, and so its zeros.  (A float32 tensor cast to half is
+        the view it rounds, ``test_metal_narrowed_operands.py``.)"""
+        msl = render_msl(k_from_16, _xy(torch.bfloat16), fragment_config([16, 16, 16]))
         self.assertIn("auto _clamped_indices_0 = (mask_0 ? indices_0 : offset_0);", msl)
         self.assertIn("auto _clamped_indices_1 = (mask_1 ? indices_1 : offset_1);", msl)
         self.assertIn(
@@ -277,11 +278,15 @@ class TestFragmentRows(TestCase):
             ),
             fragment_config([16, 16, 16]),
         )
-        self.assertIn(
-            "x[((static_cast<long>((((offset_0 + _e_m) < m) ? (offset_0 + _e_m) : "
-            "offset_0)) * 32) + static_cast<long>((offset_2 + _e_k)))]",
-            msl,
+        # Each element's address is the lane base plus its constant
+        # (``element_offsets``): element 1 of the first step adds 2.
+        base = (
+            "(static_cast<long>((((offset_0 + _e_m) < m) ? (offset_0 + _e_m) : "
+            "offset_0)) * 32) + static_cast<long>((offset_2 + "
+            "static_cast<int>((2 * _fn)))))"
         )
+        self.assertIn(f"x[({base}]", msl)
+        self.assertIn(f"x[(({base} + 2)]", msl)
 
     def test_derived_index(self) -> None:
         """A load whose address reaches the M or N position through a name

@@ -481,9 +481,16 @@ def caller_components(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
 def _config(
     block: int = 256, threads: int = 64, width: int = 4, **knobs: object
 ) -> helion.Config:
+    """One tile of ``block`` elements on ``threads`` threads of ``width``
+    lanes.  The tests that count one lane's stores or appends in a V-loop
+    body pass ``**_SCALAR_LANES``: the body of a paired loop holds two."""
     return helion.Config(
         block_sizes=[block], num_threads=[threads], cute_vector_widths=[width], **knobs
     )
+
+
+# ``cute_pair_lane_math`` off (it is on where a config leaves it out).
+_SCALAR_LANES: dict[str, object] = {"cute_pair_lane_math": False}
 
 
 def _lane_config(
@@ -618,7 +625,7 @@ def test_sibling_stores_share_one_packet(
 
 
 def test_components_over_two_trailing_dims() -> None:
-    code = _code(quads, (torch.empty(4096),), _config(width=2))
+    code = _code(quads, (torch.empty(4096),), _config(width=2, **_SCALAR_LANES))
     assert _stores(code) == (1, 0)
     values = _appends_per_lane(code, "_tile_store_vals_0_0")
     assert [value.split("(")[1].split(")")[0] for value in values] == [
@@ -708,10 +715,11 @@ def test_masked_tail_tile_predicates_the_flush() -> None:
         ),
         # The trailing dims transposed: the components are contiguous, but
         # not in the order of their indices.
+        # (four scalar stores a lane)
         (
             caller_quads,
             (torch.empty(4096), torch.empty(4096, 2, 2).transpose(1, 2)),
-            _config(width=2),
+            _config(width=2, **_SCALAR_LANES),
             (10, 0),
             4,
         ),
@@ -888,10 +896,12 @@ def test_unproven_group_restores_scalar_stores(
     reason: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # (the two kernels whose lanes pair: the scalar stores of one lane)
+    scalar = _SCALAR_LANES if kernel in (repeated_component, store_between) else {}
     config = (
         _COLUMN_SUM_CONFIG
         if kernel is column_sum_pairs
-        else _config(width=2 if kernel is triples else 4)
+        else _config(width=2 if kernel is triples else 4, **scalar)
     )
     with caplog.at_level(logging.DEBUG, logger=_MEMORY_OPS_LOG):
         code = _code(kernel, args, config)
@@ -937,7 +947,7 @@ def _refusal(
     if other_store is not None:
         context.vec_stores.append(
             CuteTileVecStoreSite(
-                "others", "y", statements[other_store], None, None, placeholder
+                "others", "y", statements[other_store], placeholder, None, placeholder
             )
         )
     for name in packets:
@@ -960,11 +970,27 @@ c = b + 1
 """
 
 
+# A pointer that is no tensor argument's, offset by an element of ``x``.
+_POINTER_OFFSET_BY_X = "(pointer + int((x.iterator + i).load()))"
+
+
 def test_group_refusal_accepts_a_whole_group() -> None:
     # Register work and loads of a disjoint tensor around and between the
     # siblings, and a packet of that tensor above the V-loop.
     assert _refusal(_WHOLE_GROUP) is None
     assert _refusal(_WHOLE_GROUP, packets=("x",)) is None
+    # A load ahead of the last sibling through a pointer whose offset names
+    # ``x``, before the siblings or between them: a scalar store would run
+    # ahead of it in the lane's next elements, so the group stays as it
+    # was, whatever follows the siblings.
+    behind = ("c = b + 1", f"c = {_POINTER_OFFSET_BY_X}.load()")
+    for old, new in (
+        ("a = (x.iterator + i).load()", f"a = {_POINTER_OFFSET_BY_X}.load()"),
+        ("b = a * 2", f"b = {_POINTER_OFFSET_BY_X}.load()"),
+    ):
+        ahead = _WHOLE_GROUP.replace(old, new)
+        assert _refusal(ahead) is None
+        assert _refusal(ahead.replace(*behind)) is None
 
 
 # One mutation of the whole group per condition of the proof.
@@ -1021,6 +1047,18 @@ def test_group_refusal_accepts_a_whole_group() -> None:
             {},
             "a load in its lane loop names no tensor",
         ),
+        # Behind the siblings, through an address that is not built on a
+        # tensor argument, whatever tensor its offset loads from.
+        (
+            _WHOLE_GROUP.replace("c = b + 1", f"c = {_POINTER_OFFSET_BY_X}.load()"),
+            {},
+            "an address that is no tensor argument's accessed behind its sibling",
+        ),
+        (
+            _WHOLE_GROUP.replace("c = b + 1", f"{_POINTER_OFFSET_BY_X}.store(b)"),
+            {},
+            "an address that is no tensor argument's accessed behind its sibling",
+        ),
         (
             _WHOLE_GROUP.replace("c = b + 1", "c = helper(pointer)"),
             {},
@@ -1063,8 +1101,9 @@ def test_outputs_sharing_storage_restore_scalar_stores(
     # One tensor passed for both outputs: the second group's stores must
     # land after the first's, element by element.
     out = torch.empty(4096, 2)
+    # (the four scalar stores of one lane)
     with caplog.at_level(logging.DEBUG, logger=_MEMORY_OPS_LOG):
-        code = _code(caller_two_groups, (x, out, out), _config())
+        code = _code(caller_two_groups, (x, out, out), _config(**_SCALAR_LANES))
     assert _stores(code) == (0, 4)
     assert "accessed in its lane loop" in caplog.text
 

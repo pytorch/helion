@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ from helion._testing import skipIfRefEager
 from helion._testing.held_overrides import hold_block_sizes
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_provider as benchmark_provider_module
+from helion.autotuner import benchmarking
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
@@ -296,6 +298,10 @@ def _runtime_settings(**overrides: object) -> SimpleNamespace:
         "autotune_baseline_fn": None,
         "autotune_baseline_accuracy_check_fn": None,
         "autotune_benchmark_fn": None,
+        "autotune_benchmark_subprocess": True,
+        "autotune_handoff": False,
+        "autotune_effort": "full",
+        "autotune_budget_seconds": None,
         "autotune_benchmark_input_banks": 1,
         "autotune_l2_flush_sweep": False,
         "autotune_config_filter": None,
@@ -493,6 +499,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
         kernel._annotations = [object, object]
+        kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -532,6 +539,45 @@ class TestMultiShapeRuntime(unittest.TestCase):
             bound.set_config.assert_called_once_with(winner)
             self.assertIs(bound.set_config.call_args.args[0], winner)
 
+        # A callback-normalized search that can change timers must not load a
+        # winner from an event-only search with otherwise identical inputs.
+        kernel.settings.autotune_baseline_fn = lambda *args: None
+        for batched, key in (
+            (True, "multi_shape:resident_baseline_v2"),
+            (False, "multi_shape:v1"),
+        ):
+            kernel.bind.side_effect = bounds
+            kernel._base_specialization_key.side_effect = [("shape", 8), ("shape", 16)]
+            kernel._get_bound_kernel_cache_key.side_effect = case_keys
+            with patch.object(
+                benchmark_provider_module,
+                "_resident_baseline_graphs",
+                return_value=batched,
+            ):
+                kernel.autotune_multi(
+                    [("case-a", 8), ("case-b", 16)],
+                    relative_to="baseline",
+                    cache_tag="numeric-shapes-v1",
+                )
+            self.assertEqual(backend.autotune_calls[-1][1].workload_key[0], key)
+
+        # Automatic handoff opens its context after building the cache key.
+        kernel.settings.autotune_handoff = True
+        kernel.settings.autotune_benchmark_subprocess = False
+        kernel.bind.side_effect = bounds
+        kernel._base_specialization_key.side_effect = [("shape", 8), ("shape", 16)]
+        kernel._get_bound_kernel_cache_key.side_effect = case_keys
+        with patch.dict(os.environ, {"HELION_AUTOTUNE_L2_FLUSH": "off"}):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            kernel.autotune_multi(
+                [("case-a", 8), ("case-b", 16)],
+                relative_to="baseline",
+                cache_tag="numeric-shapes-v1",
+            )
+        self.assertEqual(
+            backend.autotune_calls[-1][1].workload_key[0], "multi_shape:v1"
+        )
+
     def _structurally_mismatched_kernel(
         self, settings: SimpleNamespace
     ) -> tuple[Kernel[object], _RuntimeBackend]:
@@ -559,6 +605,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
         kernel._annotations = [object]
+        kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -965,6 +1012,8 @@ class _Log:
     def debug(self, message: object) -> None:
         self.debug_messages.append(message)
 
+    __call__ = debug
+
     def register_config(self, config: Config) -> None:
         return None
 
@@ -992,9 +1041,12 @@ class _FakeBoundKernel:
         self.config_spec = config_spec
         self.settings = SimpleNamespace(
             autotune_baseline_fn=None,
+            autotune_benchmark_subprocess=True,
+            autotune_handoff=False,
+            autotune_l2_flush_sweep=False,
             autotune_ignore_errors=False,
         )
-        self.env = SimpleNamespace(process_group_name=None)
+        self.env = SimpleNamespace(process_group_name=None, device=torch.device("cpu"))
         self.timings = timings
         self.statuses = statuses or ["ok"] * len(timings)
         self.compile_times = compile_times or [None] * len(timings)
@@ -1013,6 +1065,12 @@ class _FakeBoundKernel:
 
 class _FakeLocalBenchmarkProvider:
     mutated_arg_indices: tuple[int, ...] = ()
+    resident_baseline: bool = False
+    fresh_benchmark_args = LocalBenchmarkProvider.fresh_benchmark_args
+    resident_batch_latency = LocalBenchmarkProvider.resident_batch_latency
+
+    def _probe_long_kernel(self) -> bool:
+        return False
 
     def __init__(
         self,
@@ -1709,6 +1767,91 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         self.assertEqual(windows, [(1, 37)])
         self.assertEqual(provider.args.reference_latencies, (3.0,))
 
+    def test_explicit_graph_opt_out_keeps_the_short_baseline_timer(self) -> None:
+        settings = Settings(
+            autotune_benchmark_subprocess=False,
+            autotune_effort="full",
+            autotune_budget_seconds=None,
+            autotune_l2_flush_sweep=False,
+            autotune_handoff=False,
+        )
+        with (
+            patch.dict(os.environ, {"HELION_AUTOTUNE_L2_FLUSH": "off"}),
+            patch.object(
+                benchmark_provider_module,
+                "_cudagraph_unavailable_reason",
+                return_value=None,
+            ),
+            # (an NVIDIA build, whatever the host's)
+            patch.object(torch.version, "hip", None),
+        ):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            self.assertTrue(
+                benchmark_provider_module._resident_baseline_graphs(
+                    settings, torch.device("cuda"), None
+                )
+            )
+            # ROCm captures graphs too, but keeps the ordinary timers here
+            with patch.object(torch.version, "hip", "7.0"):
+                self.assertFalse(
+                    benchmark_provider_module._resident_baseline_graphs(
+                        settings, torch.device("cuda"), None
+                    )
+                )
+            for value in ("0", "1", ""):
+                with self.subTest(value=value):
+                    os.environ["HELION_BENCHMARK_CUDAGRAPH"] = value
+                    self.assertFalse(
+                        benchmark_provider_module._resident_baseline_graphs(
+                            settings, torch.device("cuda"), None
+                        )
+                    )
+
+    def test_resident_baseline_and_candidates_keep_the_same_timer(self) -> None:
+        spec = _make_config_spec()
+        cases = [_FakeBoundKernel(spec, [1.0]) for _ in range(3)]
+        for case in cases:
+            case.env.device = torch.device("cuda")
+            case.settings.autotune_baseline_fn = lambda *args: None
+            case.settings.autotune_benchmark_subprocess = False
+        provider, _ = self._make_provider(cases, relative_to="baseline")
+        provider.args.allow_resident_timing = True
+        # A capturable short baseline, one without a batched reading, and a
+        # long baseline. Reusing the references must restore the per-case
+        # timer as well, without measuring any of them again.
+        bench = Mock(side_effect=[0.02, 0.002, 0.03, math.inf, 2.0])
+        with (
+            patch.dict(
+                os.environ,
+                {"HELION_AUTOTUNE_L2_FLUSH": "off"},
+            ),
+            patch.object(
+                benchmark_provider_module,
+                "_cudagraph_unavailable_reason",
+                return_value=None,
+            ),
+            patch.object(benchmark_provider_module, "do_bench", bench),
+        ):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            provider.setup()
+            later, _ = self._make_provider(
+                cases, relative_to="baseline", carrier=provider.args
+            )
+            later.setup()
+        self.assertEqual(provider.args.reference_latencies, (0.002, 0.03, 2.0))
+        for p in (provider, later):
+            self.assertEqual(
+                [child.resident_baseline for child in p.children],
+                [True, False, False],
+            )
+        self.assertEqual(
+            [
+                call.kwargs.get("replay_batch_only", False)
+                for call in bench.call_args_list
+            ],
+            [False, True, False, True, False],
+        )
+
     def test_reference_failure_names_shape_and_cleans_up(self) -> None:
         spec = _make_config_spec()
         provider, _ = self._make_provider(
@@ -2186,6 +2329,109 @@ class TestMultiShapeAutotuneIntegration(unittest.TestCase):
         )
 
         self.assertIn(winner.block_sizes[0], (64, 128))
+        for args in arg_sets:
+            torch.testing.assert_close(add(*args), args[0] + args[1])
+
+    @onlyOn(["cuda"])
+    def test_a_candidate_that_cannot_batch_restarts_on_one_clock(self) -> None:
+        configured, arg_sets = self._make_add_case()
+        configs = configured.configs
+        # Explicit decorator configs take the uncached finite-search path.
+        # Select the registered FiniteSearch through the normal cache.
+        add = Kernel(configured.fn, settings=configured.settings)
+        add.settings.autotune_baseline_fn = torch.add
+        add.settings.autotune_effort = "full"
+        add.settings.autotune_budget_seconds = None
+        rejected = set()
+        attempts = []
+        misses = []
+        compile_fn = BoundKernel.bench_compile_config
+        build_batch = benchmarking._build_batched_replays
+        setup = MultiShapeBenchmarkProvider.setup
+
+        def remember_candidate(bound, config, *args, **kwargs):
+            fn = compile_fn(bound, config, *args, **kwargs)
+            if config.block_sizes == [128]:
+                rejected.add(fn)
+            return fn
+
+        def build(fns, *args, **kwargs):
+            call = fns[0]
+            if isinstance(call, functools.partial) and call.func in rejected:
+                # This simulates a capture error without stalling the host or
+                # slowing the same candidate's ordinary event timing.
+                misses.append(call.func)
+                raise benchmarking.BatchedReplayUnavailable
+            return build_batch(fns, *args, **kwargs)
+
+        def observe(provider):
+            setup(provider)
+            attempts.append(provider.args)
+
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.dict(
+                os.environ,
+                {
+                    "HELION_AUTOTUNE_L2_FLUSH": "off",
+                    "HELION_SKIP_CACHE": "0",
+                    "HELION_CACHE_DIR": cache_dir,
+                    "HELION_AUTOTUNER": "FiniteSearch",
+                },
+            ),
+            patch.object(BoundKernel, "bench_compile_config", remember_candidate),
+            patch.object(benchmarking, "_build_batched_replays", build),
+            patch.object(MultiShapeBenchmarkProvider, "setup", observe),
+        ):
+            os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
+            winner = add.autotune_multi(
+                arg_sets,
+                relative_to="baseline",
+                force=False,
+                cache_tag="one-clock",
+                configs=configs,
+            )
+            # A fresh kernel with the same inputs must hit the completed
+            # search directly, even when the caller requires a cache hit.
+            fresh = Kernel(add.fn, configs=add.configs, settings=add.settings)
+            with (
+                patch.dict(os.environ, {"HELION_ASSERT_CACHE_HIT": "1"}),
+                patch.object(
+                    MultiShapeBenchmarkProvider,
+                    "setup",
+                    side_effect=AssertionError("cached search was run again"),
+                ),
+            ):
+                cached = fresh.autotune_multi(
+                    arg_sets,
+                    relative_to="baseline",
+                    force=False,
+                    cache_tag="one-clock",
+                    configs=configs,
+                )
+            self.assertEqual(cached, winner)
+        self.assertTrue(misses)
+        self.assertTrue(attempts[0].batched_reference_cases)
+        completed = attempts[-1]
+        self.assertFalse(completed.allow_resident_timing)
+        self.assertEqual(completed.batched_reference_cases, ())
+        self.assertEqual(completed.workload_key, attempts[0].workload_key)
+        self.assertEqual(completed.workload_key[0], "multi_shape:resident_baseline_v2")
+        self.assertEqual(len(completed.measurements), 2)
+        objectives = {}
+        for config, (timings, objective, _) in completed.measurements.items():
+            self.assertAlmostEqual(
+                objective,
+                math.sqrt(
+                    (timings[0] / completed.reference_latencies[0])
+                    * (timings[1] / completed.reference_latencies[1])
+                ),
+            )
+            objectives[config] = objective
+        materialized = _materialize_multi_shape_config(
+            add.bind(arg_sets[0]).config_spec, winner
+        )
+        self.assertEqual(objectives[repr(materialized)], min(objectives.values()))
         for args in arg_sets:
             torch.testing.assert_close(add(*args), args[0] + args[1])
 

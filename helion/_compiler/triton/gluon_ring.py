@@ -908,13 +908,6 @@ def _channel(name: str, channel: int) -> str:
     return f"_helion_ring_{name}{channel}"
 
 
-def _beside(full: ast.expr, name: str) -> ast.Name:
-    """The ``_channel`` ``name`` (``pace``, ``paced``, ``run``, ``S``) beside
-    ``full``."""
-    assert isinstance(full, ast.Name) and full.id.startswith(_channel("full", 0)[:-1])
-    return create(ast.Name, id=full.id.replace("_full", f"_{name}"), ctx=ast.Load())
-
-
 def _link(dot: int, group: int, name: str) -> str:
     """The body's name for a link of ``dot``'s ``group`` operands (resolved by ``emit``)."""
     return f"_helion_ring_{name}_{dot}_{group}"
@@ -1457,7 +1450,7 @@ class RingLowering:
             statement_from_string(
                 f"{ALIAS}.ring_fill({name}, {links}, {{value}}, {name}_box, "
                 f"{name}_arrivals)",
-                value=cast("ast.AST", env[source]),
+                value=gluon_ops.computed_operand(source, cast("ast.AST", env[source])),
             )
         )
         # The MMA side's acquire (no producer puts it: no bytes link).
@@ -4079,16 +4072,29 @@ def _paced_fill(
     if isinstance(busy, ast.Constant) and not busy.value:
         return body  # no first fill to pace
 
-    def flush(full: ast.expr) -> ast.stmt:
-        run, paced_ = _beside(full, "run").id, _beside(full, "paced").id
+    # The channel of each full barrier a step names.
+    channel_of = {_channel("full", c): c for c in channels}
+
+    def channel(call: ast.Call) -> int:
+        return channel_of[cast("ast.Name", _arg(call, "full")).id]
+
+    def flush(c: int) -> ast.stmt:
+        names = [_channel(n, c) for n in ("full", "pace", "step", _DEPTH_NAME)]
+        run = _channel("run", c)
         return statement_from_string(
-            f"{run} = {ALIAS}.ring_pace_flush({ast.unparse(full)}, "
-            f"{_beside(full, 'pace').id}, {_beside(full, 'step').id}, "
-            f"{_beside(full, _DEPTH_NAME).id}, "
-            f"{paced_}, {run}, {K})"
+            f"{run} = {ALIAS}.ring_pace_flush({', '.join(names)}, "
+            f"{_channel('paced', c)}, {run}, {K})"
         )
 
-    flushes = [flush(_name(_channel("full", c))) for c in channels]
+    def flushed(st: ast.stmt) -> int | None:
+        """The channel a flush statement flushes (else None)."""
+        if isinstance(st, ast.Assign) and _is_tl_call(
+            st.value, frozenset(["ring_pace_flush"]), _MODULES
+        ):
+            return channel(st.value)
+        return None
+
+    flushes = [flush(c) for c in channels]
 
     def paced(block: list[ast.stmt]) -> list[ast.stmt]:
         out: list[ast.stmt] = []
@@ -4096,14 +4102,14 @@ def _paced_fill(
             if (nested := _rebuilt(st, paced)) is not None:
                 st = nested
             elif put := _ring_call(st, "ring_put"):
-                full = _arg(put, "full")
-                state = [_beside(full, "paced"), _beside(full, "run")]
+                c = channel(put)
+                state = [_name(_channel(n, c)) for n in ("paced", "run")]
                 st = statement_from_string(f"{state[0].id}, {state[1].id} = 0")
                 paced_put = _call(
                     "ring_put_paced",
                     [  # pyrefly: ignore [bad-argument-type]
                         *put.args[:2],
-                        _beside(full, "pace"),
+                        _name(_channel("pace", c)),
                         *put.args[2:],
                         *state,
                         clone_ast(busy),
@@ -4113,7 +4119,7 @@ def _paced_fill(
                 paced_put.keywords = _keywords(put, "HEAD")
                 cast("ast.Assign", st).value = paced_put
             elif skip := _ring_call(st, "ring_skip"):
-                out.append(flush(_arg(skip, "full")))
+                out.append(flush(channel(skip)))
             out.append(st)
         return out
 
@@ -4129,17 +4135,37 @@ def _paced_fill(
         if _ring_calls(st, "ring_put"):
             kept += [cast("ast.stmt", clone_ast(f)) for f in flushes]
         issued |= steps
-    if not any(_ring_calls(st, "ring_put_paced") for st in kept):
+    paced_channels = {
+        channel(put) for st in kept for put in _ring_calls(st, "ring_put_paced")
+    }
+    if not paced_channels:
         return body
+    # A channel none of whose puts is paced owes no arrivals: its flushes would
+    # forward nothing, and Triton, folding them, would find its pace barrier dead
+    # after its init and give those bytes, an mbarrier still, to a ring buffer.
+    channels = [c for c in channels if c in paced_channels]
+
+    def unowed(st: ast.stmt) -> bool:
+        return any(
+            channel(f) not in paced_channels for f in _ring_calls(st, "ring_pace_flush")
+        )
+
+    def owed(block: list[ast.stmt]) -> list[ast.stmt]:
+        """``block`` without those flushes (a statement holding none unchanged)."""
+        out: list[ast.stmt] = []
+        for st in block:
+            if not unowed(st):
+                out.append(st)
+            elif (nested := _rebuilt(st, owed)) is not None:
+                out.append(nested)
+        return out
+
+    kept = owed(kept)
     # A flush right after the same flush has nothing left to forward.
     kept = [
         st
         for i, st in enumerate(kept)
-        if not (
-            i
-            and _ring_call(st, "ring_pace_flush")
-            and ast.unparse(st) == ast.unparse(kept[i - 1])
-        )
+        if not (i and (c := flushed(st)) is not None and c == flushed(kept[i - 1]))
     ]
     counters = [_channel(n, c) for c in channels for n in ("paced", "run")]
     inits = [statement_from_string(f"{c} = tl.full([], 0, tl.int32)") for c in counters]

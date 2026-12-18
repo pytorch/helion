@@ -10,7 +10,8 @@ its nibble), which the Metal compiler can't simplify without knowing that
 the K tile's offset is a multiple of 8 and that ``_fn`` is even.  With
 those facts, element ``e`` of step ``s`` at K ``offset + 8 * (_fn + e) + s``
 reads word ``offset / 8 + _fn + e`` and nibble ``s``: the same word
-expression at every step, whose loads the compiler then shares.
+expression at every step, whose loads the compiler then shares.  A lane
+loop's positions fold the same way (``lane_index_fold``).
 
 An integer is affine, ``c + sum(a_i * x_i)``, over names ``x_i`` with a
 :class:`Fact` each.  ``(D + R) // d`` is ``D / d + q`` when every term of
@@ -27,8 +28,10 @@ import math
 from typing import TYPE_CHECKING
 
 from .mpp_matmul import BIND
+from .mpp_matmul import assigned_names
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
 
 
@@ -37,12 +40,13 @@ class Fact:
     """What codegen knows of an integer name: a multiple of ``multiple``,
     at least ``lo`` and at most ``hi`` (None: unbounded).  A floor term's
     ``depends`` holds the names it is computed from, its own floor terms'
-    included."""
+    included, and ``dividend`` the value it divides."""
 
     multiple: int = 1
     lo: int | None = None
     hi: int | None = None
     depends: frozenset[str] = frozenset()
+    dividend: Affine | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,16 +101,31 @@ def value_range(
     return lo, hi
 
 
-def floor_divide(value: Affine, divisor: int, facts: dict[str, Fact]) -> Affine | None:
+def floor_divide(
+    value: Affine, divisor: int, facts: dict[str, Fact], coarse: bool = False
+) -> Affine | None:
     """``value // divisor`` as an affine value, or None.  ``value`` is ``D +
     T + c``: ``D`` the terms that are multiples of ``divisor``, ``T`` the
     others, ``c`` the constant.  When ``T + c`` stays within one multiple of
     ``divisor``, the quotient is ``D / divisor`` plus that multiple's index.
+    Otherwise, with *coarse*, when some of ``T``'s terms are multiples of an
+    ``m`` dividing ``divisor`` and the others with ``c`` stay within one
+    multiple of ``m``, the quotient leaves the others out
+    (:func:`_coarse_quotient`): only for a caller that checks every value
+    it writes (:func:`fold` with a check), as values built on it may
+    compute past ``int`` where nothing built on the dividend did.
     Otherwise, if ``T``'s terms are multiples of some ``g`` dividing
     ``divisor``, ``c``'s remainder mod ``g`` can't carry ``T + c`` across a
     multiple of ``divisor``: the quotient is ``D / divisor + q + F``, ``F =
     (T + c') / divisor`` with ``c = q * divisor + c' + c mod g``, a new name
     (added to ``facts``) that two values differing in ``c mod g`` share."""
+    return _floor_divide(value, divisor, facts, coarse)[0]
+
+
+def _floor_divide(
+    value: Affine, divisor: int, facts: dict[str, Fact], coarse: bool
+) -> tuple[Affine | None, bool]:
+    """:func:`floor_divide`, and whether its quotient is the coarse split's."""
     whole: list[tuple[str, Fraction]] = []
     rest: list[tuple[str, Fraction]] = []
     for name, coeff in value.terms:
@@ -119,16 +138,27 @@ def floor_divide(value: Affine, divisor: int, facts: dict[str, Fact]) -> Affine 
     if lo is not None and hi is not None:
         quotient = math.floor(lo / divisor)
         if math.floor(hi / divisor) == quotient:
-            return base + Affine.of(quotient)
+            return base + Affine.of(quotient), False
     steps = [coeff * facts[name].multiple for name, coeff in rest]
     if value.const.denominator != 1 or any(st.denominator != 1 for st in steps):
-        return None
+        return None, False
+    split = _coarse_quotient(value.const, rest, divisor, facts) if coarse else None
+    if split is not None and renders_within_int(base + split, facts):
+        return base + split, True
     g = math.gcd(*(int(st) for st in steps))
     const = int(value.const)
     quotient, kept = divmod(const - const % g, divisor)
     if divisor % g:
-        return None
-    inner = Affine(Fraction(kept), tuple(rest))
+        return None, False
+    term = _floor_term(Affine(Fraction(kept), tuple(rest)), divisor, facts)
+    if term is None:
+        return None, False
+    return base + Affine.of(quotient) + term, False
+
+
+def _floor_term(inner: Affine, divisor: int, facts: dict[str, Fact]) -> Affine | None:
+    """``inner // divisor`` as a new name, its fact added to ``facts``; None
+    when ``inner`` may be negative (C's ``/`` truncates)."""
     lo, hi = value_range(inner, facts)
     if lo is None or lo < 0:
         return None
@@ -138,17 +168,103 @@ def floor_divide(value: Affine, divisor: int, facts: dict[str, Fact]) -> Affine 
         1,
         math.floor(lo / divisor),
         None if hi is None else math.floor(hi / divisor),
-        frozenset().union(*({n} | facts[n].depends for n, _ in rest)),
+        frozenset().union(*({n} | facts[n].depends for n, _ in inner.terms)),
+        inner,
     )
-    return base + Affine.of(quotient) + Affine.term(name)
+    return Affine.term(name)
 
 
-def remainder(value: Affine, divisor: int, facts: dict[str, Fact]) -> Affine | None:
-    """``value % divisor``: ``value - divisor * (value // divisor)``."""
-    quotient = floor_divide(value, divisor, facts)
+def _coarse_quotient(
+    const: Fraction,
+    rest: list[tuple[str, Fraction]],
+    divisor: int,
+    facts: dict[str, Fact],
+) -> Affine | None:
+    """``(C + F) // divisor`` for ``rest`` and ``const`` split into a coarse
+    part ``C``, the terms whose steps are multiples of some ``m`` dividing
+    ``divisor``, and a fine part ``F``, the other terms and the constant,
+    whose range lies within one window ``[q * m, q * m + m)``.  ``C + q * m``
+    is a multiple of ``m``, so its remainder mod ``divisor`` is at most
+    ``divisor - m``, and ``F - q * m``, in ``[0, m)``, can't carry the sum
+    past the next multiple of ``divisor``: the quotient is ``(C + q * m) //
+    divisor``, a name that every fine part in the window shares (a K tile
+    offset that is a multiple of 128, plus a lane's position within the
+    tile, below 128: one super-block index for all of a lane's elements).
+    The largest such ``m`` is taken; None when there is none, or when the
+    floor term's dividend may not compute within ``int``
+    (:func:`renders_within_int`): it leaves out terms of the dividend it was
+    split from, which bounded it."""
+    steps = {name: int(coeff * facts[name].multiple) for name, coeff in rest}
+    for m in sorted({math.gcd(st, divisor) for st in steps.values()}, reverse=True):
+        if m == 1:
+            break
+        coarse = tuple((n, c) for n, c in rest if steps[n] % m == 0)
+        fine = tuple((n, c) for n, c in rest if steps[n] % m)
+        if not fine:
+            continue
+        lo, hi = value_range(Affine(const, fine), facts)
+        if lo is None or hi is None or math.floor(hi / m) != math.floor(lo / m):
+            continue
+        whole, kept = divmod(math.floor(lo / m) * m, divisor)
+        inner = Affine(Fraction(kept), coarse)
+        if not renders_within_int(inner, facts):
+            continue
+        term = _floor_term(inner, divisor, facts)
+        if term is not None:
+            return Affine.of(whole) + term
+    return None
+
+
+def remainder(
+    value: Affine, divisor: int, facts: dict[str, Fact], coarse: bool = False
+) -> Affine | None:
+    """``value % divisor``: ``value - divisor * (value // divisor)``.  From
+    the coarse split's quotient, which *coarse* allows as in
+    :func:`floor_divide`, only where it computes within ``int``
+    (:func:`renders_within_int`)."""
+    quotient, split = _floor_divide(value, divisor, facts, coarse)
     if quotient is None:
         return None
-    return value + quotient.scale(Fraction(-divisor))
+    folded = value + quotient.scale(Fraction(-divisor))
+    if split and not renders_within_int(folded, facts):
+        return None
+    return folded
+
+
+#: The range of Metal's ``int``, in which index arithmetic runs.
+_INT_MIN, _INT_MAX = -(2**31), 2**31 - 1
+
+
+def renders_within_int(value: Affine, facts: dict[str, Fact]) -> bool:
+    """Whether every value ``render(value)`` computes lies within ``int``
+    for all values of its names, each bounded by its fact: every literal,
+    every product, every partial sum (the positive terms first, then the
+    negative terms, then the constant) and the dividend of every floor term
+    in it.  A name unbounded either way makes it False."""
+    if abs(value.const) > _INT_MAX:
+        return False
+    low = high = Fraction(0)
+    for name, coeff in sorted(value.terms, key=lambda t: t[1] < 0):
+        fact = facts[name]
+        if fact.lo is None or fact.hi is None:
+            return False
+        if fact.dividend is not None and not renders_within_int(fact.dividend, facts):
+            return False
+        times, over = abs(coeff.numerator), coeff.denominator
+        if times > _INT_MAX or over > _INT_MAX:
+            return False
+        # ``name / over`` truncates; then the product by ``times``.
+        lo, hi = (int(Fraction(b, over)) * times for b in (fact.lo, fact.hi))
+        if min(lo, hi) < _INT_MIN or max(lo, hi) > _INT_MAX:
+            return False
+        lo, hi = min(lo, hi), max(lo, hi)
+        if coeff < 0:
+            lo, hi = -hi, -lo
+        low, high = low + lo, high + hi
+        if low < _INT_MIN or high > _INT_MAX:
+            return False
+    low, high = low + value.const, high + value.const
+    return low >= _INT_MIN and high <= _INT_MAX
 
 
 #: Calls the walker prints as floor division and remainder.
@@ -164,9 +280,13 @@ def _callee(node: ast.AST) -> str | None:
 
 
 class _Evaluator:
-    def __init__(self, facts: dict[str, Fact], env: dict[str, object]) -> None:
+    def __init__(
+        self, facts: dict[str, Fact], env: dict[str, object], coarse: bool = False
+    ) -> None:
         self.facts = facts
         self.env = env
+        #: Whether quotients may take the coarse split (``floor_divide``).
+        self.coarse = coarse
         #: Whether the value evaluated last read a signed ``int``: a
         #: ``static_cast<int>`` or a name assigned from one.
         self.signed = False
@@ -223,7 +343,7 @@ class _Evaluator:
             if value is None or d is None or d <= 0:
                 return None
             fold = floor_divide if name == FLOOR_DIVIDE else remainder
-            return fold(value, d, self.facts)
+            return fold(value, d, self.facts, self.coarse)
         return None
 
     def _binop(self, node: ast.BinOp) -> Affine | None:
@@ -249,9 +369,9 @@ class _Evaluator:
         if isinstance(op, (ast.Div, ast.FloorDiv)) and (
             isinstance(op, ast.FloorDiv) or self.nonnegative(left)
         ):
-            return floor_divide(left, d, self.facts)
+            return floor_divide(left, d, self.facts, self.coarse)
         if isinstance(op, ast.Mod) and self.nonnegative(left):
-            return remainder(left, d, self.facts)
+            return remainder(left, d, self.facts, self.coarse)
         if isinstance(op, ast.BitAnd) and left.constant is not None:
             return Affine.of(left.constant & d)
         if isinstance(op, ast.RShift) and left.constant is not None:
@@ -297,14 +417,25 @@ def evaluate(
 
 
 def fold(
-    stmts: list[ast.stmt], env: dict[str, object], facts: dict[str, Fact]
+    stmts: list[ast.stmt],
+    env: dict[str, object],
+    facts: dict[str, Fact],
+    check: Callable[[Affine, dict[str, Fact]], bool] | None = None,
 ) -> list[ast.stmt]:
     """``stmts`` with each assignment or element binding whose value divides
     or takes a remainder, and is affine over ``env`` (names' affine values,
     or tuples of them for a ``uint3``) and ``facts``, rewritten to its
     folded form.  ``env`` gains the statements' affine values, and ``facts``
-    the facts of the floor terms in them (``floor_divide``)."""
-    evaluate = _Evaluator(facts, env)
+    the facts of the floor terms in them (``floor_divide``).  Any other
+    statement (a nested loop or branch, an in-place or tuple assignment)
+    leaves the names it binds without a value in ``env``.  The names that
+    ``facts`` describe, and the names their terms read (``tid`` of
+    ``tid[0]``), must not be rebound in ``stmts``: a value folded over a
+    fact would read the new binding.  With *check*, a statement is rewritten
+    only where *check* accepts its folded value (``lane_index_fold`` passes
+    :func:`renders_within_int`), and quotients may take the coarse split
+    (:func:`floor_divide`)."""
+    evaluate = _Evaluator(facts, env, coarse=check is not None)
     out: list[ast.stmt] = []
     for stmt in stmts:
         if isinstance(stmt, ast.Expr) and _callee(stmt.value) == BIND:
@@ -321,14 +452,22 @@ def fold(
                     out.append(stmt)
                     continue
                 args = [
-                    render(v) if v is not None and _divides(a) else a
+                    render(v)
+                    if v is not None
+                    and _divides(a)
+                    and (check is None or check(v, facts))
+                    else a
                     for a, v in zip(value.args, parts, strict=True)
                 ]
                 out.append(_rebind(stmt, name, ast.Call(value.func, args, [])))
                 continue
             folded = _value(evaluate, name, value)
             env[name] = folded
-            if folded is not None and _divides(value):
+            if (
+                folded is not None
+                and _divides(value)
+                and (check is None or check(folded, facts))
+            ):
                 out.append(_rebind(stmt, name, _render(folded, evaluate.signed)))
                 continue
         elif (
@@ -339,11 +478,23 @@ def fold(
             name = stmt.targets[0].id
             folded = _value(evaluate, name, stmt.value)
             env[name] = folded
-            if folded is not None and _divides(stmt.value):
+            if (
+                folded is not None
+                and _divides(stmt.value)
+                and (check is None or check(folded, facts))
+            ):
                 value = _render(folded, evaluate.signed)
                 new = ast.Assign([ast.Name(name, ast.Store())], value)
                 out.append(ast.fix_missing_locations(ast.copy_location(new, stmt)))
                 continue
+        else:
+            # Any other statement (a nested loop or branch, an in-place or
+            # tuple assignment) may rebind names: their values are unknown
+            # from here on.
+            for node in ast.walk(stmt):
+                for name in assigned_names(node):
+                    env.pop(name, None)
+                    evaluate.signed_names.discard(name)
         out.append(stmt)
     return out
 

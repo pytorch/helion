@@ -365,6 +365,17 @@ def _(
         for i, idx in enumerate(indices):
             if isinstance(idx, torch.Tensor):
                 mask = mask & (idx >= 0) & (idx < tensor.shape[i])
+        if isinstance(value, torch.Tensor):
+            # A value with dims of one element ahead of the stored elements'
+            # is taken without them, like the mask above and as compiled
+            # code takes the value (``flags[row, :, :] + 1`` beside
+            # ``out[tile]``): it is indexed with the mask below.  The stored
+            # elements have the dims of the mask, which the index tensors
+            # have broadcast to theirs, and the dims that the index leaves
+            # without an entry.
+            stored_rank = mask.dim() + tensor.dim() - len(indices)
+            while value.dim() > stored_rank and value.size(0) == 1:
+                value = value.squeeze(0)
         mask_count = int(mask.sum().item())
         if mask_count == 0:
             return
@@ -600,6 +611,12 @@ def _(
         )
 
     extra_mask = without_new_axes(extra_mask, new_axes, rank)
+    # A mask with dims of one element ahead of the loaded elements' is taken
+    # without them, as the store takes its mask and as compiled code takes
+    # this one: the loaded value has the elements' dims.
+    region_rank = rank - len(new_axes)
+    while extra_mask.dim() > region_rank and extra_mask.size(0) == 1:
+        extra_mask = extra_mask.squeeze(0)
     if masked_out:
         extra_mask = torch.zeros_like(extra_mask)
     # Create zero result matching mask shape

@@ -554,7 +554,11 @@ def _bind(kernel: helion.Kernel, args: tuple[object, ...]) -> BoundKernel:
 
 
 def _render(kernel: helion.Kernel, args: tuple[object, ...], **config: Any) -> str:
-    return _kernel_body(_bind(kernel, args).to_code(helion.Config(**config)))
+    """The device function at ``config`` with ``cute_pair_lane_math`` off:
+    the pins spell the scalar lanes (``test_cute_pair_lane_math.py`` has the
+    packed ones)."""
+    scalar = helion.Config(**config, cute_pair_lane_math=False)
+    return _kernel_body(_bind(kernel, args).to_code(scalar))
 
 
 @functools.cache

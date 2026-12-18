@@ -2043,7 +2043,7 @@ def computed_fragment_specialization_facts(
         return frozenset()
     attention = cute_env_state(env).bf16_kv_attention_match
     if attention is not None and attention.lq is None:
-        # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``); its
+        # A proved BF16-KV attention replaces its whole root (``plan_bf16_kv_attention``); its
         # runtime-length launch reads the query length at run time and no fragment capacity is generated.  The
         # plan's own layout facts are the source's specializations.
         return frozenset()

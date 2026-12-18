@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -167,6 +168,151 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(strict, welford.tolerance["bfloat16"])
         self.assertGreater(manifest.tolerance(welford, "mlx", "bfloat16")[1], strict[1])
 
+    def test_rope_checks_every_provider_at_its_contract_bound(self) -> None:
+        """At 16K positions the fp32 tables, and an angle computed in fp32 in
+        the kernel as mx.fast.rope computes it, both stay within the bound
+        against RoPE as exact math; a rotation one position off does not."""
+        from benchmarks.metal.ops import rope
+
+        rope_kernel = manifest.kernel("rope")
+        self.assertTrue(rope_kernel.op_tolerance)
+        t, hd = 16384, 64
+        gen = torch.Generator().manual_seed(0)
+        q = torch.randn(1, 1, t, hd, generator=gen)
+        k = torch.randn(1, 1, t, hd, generator=gen)
+        # The tables eager, torch.compile and Helion read (rope.inputs).
+        inv = 1.0 / rope.THETA ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd)
+        freqs = torch.arange(t, dtype=torch.float32)[:, None] * inv[None, :]
+        emb = torch.cat((freqs, freqs), dim=-1)[None]
+        cos, sin = emb.cos(), emb.sin()
+        host = {"q": q, "k": k, "cos": cos, "sin": sin}
+        expected = rope.reference(q, k, cos, sin)
+        rtol, atol = harness.check_tolerance(rope_kernel, rope, "mlx", "float32", host)
+        self.assertEqual(rtol, 0.0)
+
+        def rotate(c: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return tuple(x * c + rope._rotate_half(x) * s for x in (q, k))
+
+        tables = compare(rotate(cos[:, None], sin[:, None]), expected, rtol, atol)
+        self.assertTrue(tables.passed, tables.reason)
+        # The manifest's FP32 tolerance would fail the tables themselves.
+        self.assertGreater(tables.max_abs, 1e-4)
+        # An angle evaluated in the kernel: its own fp32 inverse frequency
+        # (exp2 of a logarithm), times the position, in fp32.
+        inv_kernel = torch.exp2(
+            -math.log2(rope.THETA) * torch.arange(0, hd, 2, dtype=torch.float32) / hd
+        )
+        ang = torch.arange(t, dtype=torch.float32)[:, None] * inv_kernel[None, :]
+        ang = torch.cat((ang, ang), dim=-1)
+        kernel = compare(rotate(ang.cos(), ang.sin()), expected, rtol, atol)
+        self.assertTrue(kernel.passed, kernel.reason)
+        # One position off: far outside the bound.
+        off = torch.cat((emb[:, 1:], emb[:, -1:] + inv.repeat(2)), dim=1)
+        wrong = compare(
+            rotate(off.cos()[:, None], off.sin()[:, None]), expected, rtol, atol
+        )
+        self.assertFalse(wrong.passed)
+        # The table readers also pass the product of their own tables at
+        # FP32: an error at position 0, where no angle error exists, passes
+        # the analytic bound but fails that gate. mx.fast.rope reads no
+        # tables, so it has only the analytic gate.
+        gates = harness.check_gates(rope_kernel, rope, host)
+        self.assertEqual(set(gates), {"tables"})
+        dtypes = [torch.float32, torch.float32]
+        exact = rotate(cos[:, None], sin[:, None])
+        clean = harness.gated_compare(
+            exact, expected, rtol, atol, dtypes, "helion", gates
+        )
+        self.assertTrue(clean.passed, clean.reason)
+        self.assertLess(clean.gates["tables"]["max_abs"], 1e-5)
+        bumped = (exact[0].clone(), exact[1])
+        bumped[0][..., 0, 0] += 1e-3
+        for provider, passes, checked in (
+            ("helion", False, {"tables"}),
+            ("torch_eager", False, {"tables"}),
+            ("mlx", True, set()),
+        ):
+            check = harness.gated_compare(
+                bumped, expected, rtol, atol, dtypes, provider, gates
+            )
+            self.assertEqual(check.passed, passes, provider)
+            self.assertEqual(set(check.gates), checked, provider)
+        self.assertIsNone(check.reason)
+        # Other kernels keep the manifest's tolerance.
+        softmax = manifest.kernel("softmax")
+        self.assertEqual(
+            harness.check_tolerance(softmax, rope, "mlx", softmax.dtype, {}),
+            manifest.tolerance(softmax, "mlx", softmax.dtype),
+        )
+
+    def test_q6k_bound_follows_llama_cpp_precision(self) -> None:
+        """Every provider takes fp32's bound up to 16 rows, where llama.cpp
+        b13311 multiplies in float32, and fp16's past them, where it rounds
+        the weights to half, each scaled by a bound of the products' size;
+        the float64 reference covers every weight row when it takes them a
+        few at a time."""
+        from benchmarks.metal.ops import q6k_matmul
+
+        kernel = manifest.kernel("q6k_matmul")
+        self.assertTrue(kernel.op_tolerance)
+        self.assertEqual(kernel.dtype, "float32")
+        k = 512
+        for m in (1, 16, 17):
+            case = Case("q6k_matmul", 0, "", "float32", {"M": m, "N": 3, "K": k})
+            host = q6k_matmul.inputs(case, generator(case))
+            x, weight = host["x"], host["weight"]
+            self.assertEqual(x.dtype, torch.float32)
+            # The size bound holds the products' root-sum-square.
+            w = q6k_matmul.dequantize(weight, torch.float64)
+            size = ((x.double() ** 2) @ (w**2).T).sqrt().max().item()
+            scale = q6k_matmul.magnitude(x, weight)
+            self.assertLessEqual(size, scale)
+            expected = (
+                (0.0, 2.0**-23 * k**0.5 * scale)
+                if m <= 16
+                else (2.0**-10, 2.0**-9 * scale)
+            )
+            for provider in ("helion", "mlx", "torch_eager"):
+                self.assertEqual(
+                    harness.check_tolerance(
+                        kernel, q6k_matmul, provider, "float32", host
+                    ),
+                    expected,
+                )
+        whole = x.double() @ w.T
+        with patch.object(q6k_matmul, "REFERENCE_WEIGHTS", 512):
+            stepped = q6k_matmul.reference(x, weight)
+        torch.testing.assert_close(stepped, whole, rtol=1e-12, atol=1e-12)
+
+    def test_q6k_baseline_is_llama_cpp_b13311(self) -> None:
+        """The Q6_K port names the llama.cpp commit pins.json pins, takes its
+        16-row cutoff where the cell's bound does, and tiles the 8-row cells
+        as b13311's host code does."""
+        from benchmarks.metal.ops import _llama_q6k
+        from benchmarks.metal.ops import q6k_matmul
+
+        pins = json.loads(
+            (Path(manifest.__file__).parent / "campaign" / "pins.json").read_text()
+        )
+        self.assertIn(
+            _llama_q6k.LLAMA_CPP_COMMIT, pins["pinned_versions"]["llama_cpp_q6k"]
+        )
+        self.assertEqual(_llama_q6k.MMA_ROWS_MAX, q6k_matmul.FP32_ROWS)
+        self.assertEqual(_llama_q6k.mma_tiling(4096, 14336, 8), (16, 4, 1))
+        self.assertEqual(_llama_q6k.mma_tiling(128256, 4096, 8), (8, 4, 1))
+        self.assertEqual(_llama_q6k.mma_tiling(4096, 14336, 16), (16, 2, 2))
+
+    @_requires_mlx
+    def test_q6k_mat_vec_takes_n_a_multiple_of_4(self) -> None:
+        """The mat-vec reads its threadgroup's every row, which an MLX array
+        whose N is not a multiple of 4 does not hold: it is refused."""
+        from benchmarks.metal.ops import _llama_q6k
+        import mlx.core as mx
+
+        x = mx.zeros((1, 256), dtype=mx.float32)
+        with self.assertRaisesRegex(ValueError, "multiple of 4"):
+            _llama_q6k.q6k_linear(x, mx.zeros((6, 210), dtype=mx.uint8))
+
     def test_mlx_compile_takes_mlx_tolerance(self) -> None:
         welford = manifest.kernel("welford")
         self.assertEqual(
@@ -193,6 +339,19 @@ class TestManifest(unittest.TestCase):
             self.assertNotEqual(manifest.manifest_hash(), before)
 
 
+def _int4pack_weight(
+    w_int4: torch.Tensor, scales_and_zeros: torch.Tensor, group: int
+) -> torch.Tensor:
+    """The [N, K] float64 weight that ``torch._weight_int4pack_mm`` reads from
+    its inputs: codes two per byte, code 2i high, dequantized per group as
+    (q - 8) * scale + zero."""
+    q = torch.stack([w_int4 >> 4, w_int4 & 0xF], dim=-1).reshape(w_int4.shape[0], -1)
+    scale, zero = (
+        scales_and_zeros[..., i].double().T.repeat_interleave(group, 1) for i in (0, 1)
+    )
+    return (q.double() - 8) * scale + zero
+
+
 class TestInputs(unittest.TestCase):
     def test_inputs_are_deterministic_and_keep_dtype_and_layout(self) -> None:
         from benchmarks.metal.ops import gemm
@@ -208,6 +367,45 @@ class TestInputs(unittest.TestCase):
             input_hash(first), input_hash(gemm.inputs(other, generator(other)))
         )
 
+    def test_int4_gemm_eager_takes_the_examples_dequantize_past_its_cutoff(
+        self,
+    ) -> None:
+        """At int4_gemm's eager cutoff, torch eager's inputs carry the int4pack
+        weight (``to_mps`` converts the codes); one row past it, eager calls
+        the example's reference_matmul_bf16_int4, not ``_unpack``, and its
+        weight stays unconverted."""
+        from benchmarks.metal.ops import int4_gemm
+
+        def host(rows: int) -> dict[str, torch.Tensor]:
+            params = {"B": 1, "L": rows, "K": 128, "N": 64}
+            case = Case("int4_gemm", 0, "", "bfloat16", params)
+            return int4_gemm.inputs(case, generator(case))
+
+        at = host(int4_gemm.EAGER_MAX_ROWS)
+        packed = torch.zeros(1)
+        with patch.object(
+            torch, "_convert_weight_to_int4pack", return_value=packed
+        ) as convert:
+            self.assertIs(int4_gemm.to_mps(at, "torch_eager")["w_int4"], packed)
+        convert.assert_called_once()
+        past = host(int4_gemm.EAGER_MAX_ROWS + 1)
+        self.assertIs(int4_gemm.to_mps(past, "torch_eager")["w_int4"], past["w_int4"])
+        with (
+            patch.object(
+                int4_gemm,
+                "reference_matmul_bf16_int4",
+                wraps=int4_gemm.reference_matmul_bf16_int4,
+            ) as example,
+            patch.object(int4_gemm, "_unpack", side_effect=AssertionError),
+        ):
+            out = int4_gemm.eager(*past.values())
+        example.assert_called_once()
+        x2d = past["x"].reshape(-1, 128)
+        expected = (
+            x2d.float() @ int4_gemm._unpack(past["w_packed"]).float()
+        ).bfloat16()
+        torch.testing.assert_close(out, expected, rtol=2e-2, atol=1e-3)
+
     def test_int4_packings_hold_the_same_weights(self) -> None:
         from benchmarks.metal.ops import int4_gemm
 
@@ -220,6 +418,9 @@ class TestInputs(unittest.TestCase):
         self.assertTrue(
             torch.equal(unpacked.float(), (nibbles.reshape(64, 128).T - 8).float())
         )
+        # torch's int4pack input: (q - 8) * 1 + 0 per group of 64.
+        weight = _int4pack_weight(host["w_int4"], host["scales_and_zeros"], 64)
+        self.assertTrue(torch.equal(weight, unpacked.double().T))
 
     def test_quantized_weights_decode_to_their_codes(self) -> None:
         from benchmarks.metal.ops import q6k_matmul
@@ -242,8 +443,16 @@ class TestInputs(unittest.TestCase):
         halves = host["w"].view(torch.int16).to(torch.int64) & 0xFFFF
         codes16 = (halves[..., None] >> (4 * torch.arange(4))) & 0xF
         self.assertTrue(torch.equal(codes16.reshape(3, 128), codes.reshape(3, 128)))
+        # torch's int4pack input holds the same weights: the same codes, the
+        # same scales, zero = bias + 8 * scale rounded once to fp16.
+        sz = host["scales_and_zeros"]
+        self.assertEqual((sz.shape, sz.dtype), ((2, 3, 2), torch.float16))
+        self.assertTrue(torch.equal(sz[..., 0].T, host["scales"]))
+        weight = _int4pack_weight(host["w_int4"], sz, 64)
+        zero_ulp = torch.finfo(torch.float16).eps * sz[..., 1].double().abs().max()
+        torch.testing.assert_close(weight, expected, rtol=0, atol=float(zero_ulp))
 
-        case = Case("q6k_matmul", 0, "", "float16", {"M": 1, "N": 2, "K": 512})
+        case = Case("q6k_matmul", 0, "", "float32", {"M": 1, "N": 2, "K": 512})
         weight = q6k_matmul.inputs(case, generator(case))["weight"]
         got = q6k_matmul.dequantize(weight, torch.float64)
         raw = weight.reshape(2, 2, 210)
@@ -260,6 +469,20 @@ class TestInputs(unittest.TestCase):
 
 
 class TestReference(unittest.TestCase):
+    def test_rms_norm_check_sees_the_weight(self) -> None:
+        """rms_norm's weight is not ones: a provider that drops its multiply
+        fails the strict check."""
+        from benchmarks.metal.ops import rms_norm
+
+        kernel, case = manifest.case("rms_norm", 0)
+        case = dataclasses.replace(case, params={"M": 8, "H": 64})
+        x, weight = rms_norm.inputs(case, generator(case)).values()
+        rtol, atol = kernel.tolerance["float32"]
+        expected = rms_norm.reference(x, weight)
+        self.assertTrue(compare(rms_norm.eager(x, weight), expected, rtol, atol).passed)
+        dropped = rms_norm.eager(x, torch.ones_like(weight))
+        self.assertFalse(compare(dropped, expected, rtol, atol).passed)
+
     def test_hand_computed_values(self) -> None:
         from benchmarks.metal.ops import cross_entropy
         from benchmarks.metal.ops import jsd
@@ -792,7 +1015,12 @@ _TINY_ROWS = {
     "rope": [{"hidden": 256, "T": 16}],
     "gemm": [{"M": 32, "N": 16, "K": 64}],
     "grouped_gemm": [{"G": 2, "N": 32}],
-    "int4_gemm": [{"B": 1, "L": 2, "K": 128, "N": 64}],
+    # torch's arms take PyTorch's int4 kernel at few rows and dequantize past
+    # them (int4_gemm.EAGER_MAX_ROWS in eager): one row count on each side.
+    "int4_gemm": [
+        {"B": 1, "L": 2, "K": 128, "N": 64},
+        {"B": 1, "L": 96, "K": 128, "N": 64},
+    ],
     "flash_attention": [{"B": 1, "H": 2, "S": 32, "D": 64}],
     "gdn_fwd_h": [{"B": 1, "H": 2, "T": 128, "chunk": 64, "K": 64, "V": 64}],
     "mamba2_chunk_state": [
@@ -801,11 +1029,24 @@ _TINY_ROWS = {
     "mamba2_chunk_scan": [
         {"B": 1, "H": 2, "G": 1, "L": 128, "chunk": 64, "P": 16, "N": 16}
     ],
-    # Both of affine_qmm_rounded's operand types: fp32 up to 32 rows, fp16 past.
-    "qmm_affine4": [{"M": 2, "N": 64, "K": 128}, {"M": 40, "N": 64, "K": 128}],
-    "qmv_affine4": [{"M": 1, "N": 64, "K": 128}],
-    # Two super-blocks per row; one row runs llama.cpp's mat-vec kernel.
-    "q6k_matmul": [{"M": 2, "N": 32, "K": 512}, {"M": 1, "N": 32, "K": 512}],
+    # Both of affine_qmm_rounded's operand types (fp32 below 4 rows, fp16
+    # from 4) and both of torch's routes (int4pack up to 64 rows).
+    "qmm_affine4": [
+        {"M": 2, "N": 64, "K": 128},
+        {"M": 8, "N": 64, "K": 128},
+        {"M": 96, "N": 64, "K": 128},
+    ],
+    # Both forms of the provider's kernel (qmm_affine4's): the mat-vec one at
+    # 1 row, the product one from 4.
+    "qmv_affine4": [{"M": 1, "N": 64, "K": 128}, {"M": 4, "N": 64, "K": 128}],
+    # Two super-blocks per row, at each of llama.cpp b13311's forms and
+    # q6k_qmm's: the mat-vecs at one row, the few-row MMA kernel and the
+    # float32 matmul at 2, the tensor mat-mat and the half matmul at 17.
+    "q6k_matmul": [
+        {"M": 2, "N": 32, "K": 512},
+        {"M": 1, "N": 32, "K": 512},
+        {"M": 17, "N": 32, "K": 512},
+    ],
     "rms_norm_add_rms_norm": [{"M": 4, "H": 64}],
     "qk_norm_rope": [{"R": 4, "H": 2, "D": 32, "start": 5}],
     "decode_attention": [
@@ -1004,34 +1245,40 @@ class TestHarness(unittest.TestCase):
                     args = (t.to("mps") for t in (x, w, scales, biases))
                     got = kernel(*args).cpu().double()
                 torch.testing.assert_close(got, expected, rtol=1e-2, atol=2e-2)
-            # Past 32 rows, the copied decode feeds fp16 operands.
+            # Below 4 rows the benchmark's kernel takes the mat-vec form; from
+            # 4, the copied decode feeds fp16 operands.
             rounded = _affine_qmm_rounded.affine_qmm_rounded
-            x40 = x.repeat(20, 1)
-            with patch.object(rounded.settings, "autotune_effort", "none"):
-                args = (t.to("mps") for t in (x40, w, scales, biases))
-                got = rounded(*args).cpu().double()
-            torch.testing.assert_close(
-                got, expected.repeat(20, 1), rtol=1e-2, atol=2e-2
-            )
+            for reps in (1, 2):
+                xr = x.repeat(reps, 1)
+                with patch.object(rounded.settings, "autotune_effort", "none"):
+                    args = (t.to("mps") for t in (xr, w, scales, biases))
+                    got = rounded(*args).cpu().double()
+                torch.testing.assert_close(
+                    got, expected.repeat(reps, 1), rtol=1e-2, atol=2e-2
+                )
 
-    def test_qmm_affine4_rounds_its_weight_past_32_rows(self) -> None:
-        """qmm_affine4's kernel multiplies x by the weight rounded to fp16 past
-        32 rows, as MLX's mat-mat kernels do, and by the float weight up to
-        them, as MLX's mat-vec kernels do: its output is the closer to that
-        product."""
+    def test_qmm_affine4_rounds_its_weight_from_4_rows(self) -> None:
+        """qmm_affine4's kernel multiplies x by the weight rounded to fp16 from
+        4 rows, as MLX's neural-accelerator kernels do on an M5, and by the
+        float weight below them, as MLX's mat-vec kernels do: its output is
+        the closer to that product."""
         from benchmarks.metal.ops import qmm_affine4
 
         kernel = qmm_affine4.affine_qmm_rounded
-        for m, rounded in ((32, False), (33, True)):
+        for m, rounded in ((3, False), (4, True)):
             case = Case("qmm_affine4", 0, "", "float16", {"M": m, "N": 64, "K": 1024})
             args = qmm_affine4.inputs(case, torch.Generator().manual_seed(0))
-            x, w, scales, biases = (args[key].to("mps") for key in args)
+            x, w, scales, biases = (
+                args[key].to("mps") for key in ("x", "w", "scales", "biases")
+            )
             weight = qmm_affine4.dequantize(w, scales, biases, torch.float32)
             products = [x.float() @ weight.T, x.float() @ weight.half().float().T]
             with patch.object(kernel.settings, "autotune_effort", "none"):
                 got = qmm_affine4.helion(x, w, scales, biases).float()
             near = [(got - p).abs().mean().item() for p in products]
-            self.assertEqual(near[1] < near[0], rounded, (m, near))
+            # Strictly closer to the product it takes, on either side.
+            closer, farther = (near[1], near[0]) if rounded else (near[0], near[1])
+            self.assertLess(closer, farther, (m, near))
 
     def test_helion_runs_metal_code_and_is_timed(self) -> None:
         from benchmarks.metal.ops import softmax

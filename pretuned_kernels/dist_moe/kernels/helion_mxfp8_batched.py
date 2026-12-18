@@ -502,3 +502,107 @@ def _mxfp8_batched_peer_rows(a, w, sa, sw, edges, routes, owners, dest0, dest1):
             belongs = (code // slots == peer) & (owners[peer, offset] == tag)
             hl.store(dest, [offset, n], value, extra_mask=live & belongs[:, None])
     return dest0, dest1
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    fast_math=False,
+    cute_exact_division=True,
+    config=_W13_GATED_CONFIG,
+)
+def _mxfp8_batched_table_rows(a, w, sa, sw, q, sf, edges, gate_table, up_table):
+    """Project G8-ordered W13 and requantize its BF16-indexed activation.
+
+    Each table holds one FP32 factor for every BF16 bit pattern. The output
+    bytes and scale atoms have the layout consumed by the peer W2 projection.
+    """
+    groups = a.size(2) // 32
+    for batch, m, n in hl.tile(
+        (a.size(0), a.size(1), w.size(1)), block_size=(1, None, None)
+    ):
+        e = batch.begin
+        g = hl.arange(groups)
+        left = sa[e, _atom_offset(m.index[:, None], g[None, :], groups)]
+        right = sw[e, _atom_offset(n.index[:, None], g[None, :], groups)]
+        acc = hl.dot_scaled(a[e, m, :], left, "e4m3", w[e, n, :].T, right, "e4m3")
+        pairs = acc.to(torch.bfloat16).reshape(m.block_size, n.block_size // 16, 2, 8)
+        x, y = hl.split(pairs.permute(0, 1, 3, 2))
+        x = x.reshape(m.block_size, n.block_size // 2).view(torch.int16).to(torch.int32)
+        y = y.reshape(m.block_size, n.block_size // 2).view(torch.int16).to(torch.int32)
+        gate = hl.load(gate_table, [x & 65535]) * hl.load(up_table, [y & 65535])
+        windows = n.block_size // 64
+        payload, code = _quant_mx_group(gate.reshape(m.block_size * windows, 32))
+        live = (m.index < edges[e + 1] - edges[e])[:, None]
+        col = n.begin // 2 + hl.arange(n.block_size // 2)
+        hl.store(q, [e, m, col], payload.reshape(m.block_size, n.block_size // 2), extra_mask=live)
+        window = n.begin // 64 + hl.arange(windows)
+        hl.store(
+            sf,
+            [e, _atom_offset(m.index[:, None], window[None, :], q.size(2) // 32)],
+            code.reshape(m.block_size, windows),
+            extra_mask=live,
+        )
+    return q
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    fast_math=False,
+    cute_exact_division=True,
+    config=_W13_GATED_CONFIG,
+)
+def _mxfp8_batched_gate_table_rows(
+    a,
+    w,
+    sa,
+    sw,
+    q,
+    sf,
+    edges,
+    gate_table,
+    clamped: hl.constexpr = False,
+    limit: hl.constexpr = SWIGLU_CLAMP_LIMIT_DEFAULT,
+):
+    """Encode the G8 product using a table from `_fill_swiglu_bf16_gate`.
+
+    Prepare the table with the activation's alpha and this projection's
+    clamped flag and limit. The rounded BF16 gate indexes its FP32 factor.
+    Clamped SwiGLU clips the up operand to [-limit, limit] and adds one.
+    """
+    groups = a.size(2) // 32
+    for batch, m, n in hl.tile(
+        (a.size(0), a.size(1), w.size(1)), block_size=(1, None, None)
+    ):
+        e = batch.begin
+        g = hl.arange(groups)
+        left = sa[e, _atom_offset(m.index[:, None], g[None, :], groups)]
+        right = sw[e, _atom_offset(n.index[:, None], g[None, :], groups)]
+        acc = hl.dot_scaled(a[e, m, :], left, "e4m3", w[e, n, :].T, right, "e4m3")
+        pairs = acc.to(torch.bfloat16).reshape(m.block_size, n.block_size // 16, 2, 8)
+        x, y = hl.split(pairs.permute(0, 1, 3, 2))
+        x = x.reshape(m.block_size, n.block_size // 2).view(torch.int16).to(torch.int32)
+        up = y.reshape(m.block_size, n.block_size // 2).float()
+        if clamped:
+            lo = torch.where(up > -limit, up, -limit)
+            up = torch.where(lo < limit, lo, limit) + 1.0
+        value = hl.load(gate_table, [x & 65535]) * up
+        windows = n.block_size // 64
+        payload, code = _quant_mx_group(value.reshape(m.block_size * windows, 32))
+        live = (m.index < edges[e + 1] - edges[e])[:, None]
+        col = n.begin // 2 + hl.arange(n.block_size // 2)
+        hl.store(
+            q,
+            [e, m, col],
+            payload.reshape(m.block_size, n.block_size // 2),
+            extra_mask=live,
+        )
+        window = n.begin // 64 + hl.arange(windows)
+        hl.store(
+            sf,
+            [e, _atom_offset(m.index[:, None], window[None, :], q.size(2) // 32)],
+            code.reshape(m.block_size, windows),
+            extra_mask=live,
+        )
+    return q

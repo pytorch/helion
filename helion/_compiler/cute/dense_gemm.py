@@ -275,6 +275,13 @@ def _general_aux_leaf_supported(
             )
         )
     if axis == 2:
+        if leaf.colvec_row_reduce is not None:
+            return (
+                tensor.ndim == 2
+                and tensor.shape == (m, leaf.colvec_row_reduce[1])
+                and tensor.dtype == torch.float32
+                and tensor.stride(1) == 1
+            )
         return tensor.shape == (m,) or (
             tensor.ndim == 2
             and tensor.shape[0] == m

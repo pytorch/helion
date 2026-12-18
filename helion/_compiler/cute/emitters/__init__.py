@@ -282,9 +282,9 @@ NVFP4_ATTENTION_ROOT = PlannedRootEmitter(
     clears_slot=False,
 )
 BF16_KV_ATTENTION_ROOT = PlannedRootEmitter(
-    "bf16_kv_attention_sm120",
+    "bf16_kv_attention",
     slot="bf16_kv_attention_plan",
-    module="bf16_kv_attention_sm120",
+    module="bf16_kv_attention",
     entry="codegen_bf16_kv_attention",
     failure=_late_validation("BF16-KV attention"),
     clears_slot=False,

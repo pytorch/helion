@@ -52,7 +52,7 @@ def _activation_terms(x, y, clamped, alpha, limit, situ, gate_beta, up_beta, fas
         u = y
         sigmoid_arg = x
     if situ and gate_beta == 4.0:
-        s = 0.5 + tg / (1.0 + tg * tg)
+        s = 0.5 + tg / torch.addcmul(torch.full_like(tg, 1.0), tg, tg)
     elif fast:
         # Helion's FP32 sigmoid lowers to ex2.approx/rcp.approx.ftz.
         # Avoid globally enabling fast math: SiTU's tanhs are always precise.
@@ -84,6 +84,30 @@ def _fill_situ_bf16_factors(
         )
         gate_table[i] = g
         up_table[i] = u
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    fast_math=False,
+    cute_exact_division=True,
+    config=helion.Config(block_sizes=[]),
+)
+def _fill_swiglu_bf16_gate(
+    domain, gate_table, clamped: hl.constexpr, alpha: hl.constexpr, limit: hl.constexpr
+):
+    """Fill the FP32 gate factors read by the G8 projection.
+
+    `domain` holds all 65,536 BF16 encodings, with bit pattern i at
+    position i. The projection uses the same clamped mode and coefficients.
+    """
+    for i in hl.tile(domain.numel(), block_size=256):
+        value = domain[i].float()
+        # The SiTU coefficients are unused for ordinary and clamped SwiGLU.
+        _, _, gate, _, _, _ = _activation_terms(
+            value, value, clamped, alpha, limit, False, 4.0, 25.0, False
+        )
+        gate_table[i] = gate
 
 
 def _gradient_pair(x, y, dz, u, s, gate, sigmoid_arg, tg, tu, clamped, limit, situ):

@@ -19,8 +19,11 @@ from helion import exc
 from helion._compiler.metal.fragment_mma import MMA_FENCE
 from helion._compiler.metal.search_surface import METAL_FRAGMENT_SHARE
 from helion._compiler.metal.search_surface import kernel_facts
+from helion._compiler.metal.share_matmul_heuristic import MetalShareMatmulHeuristic
 from helion._testing import TestCase
+from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm_f16
@@ -48,6 +51,40 @@ def invariant_rhs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
             out[tile_m, tile_n] = torch.addmm(acc, x[tile_m, :], w * 2)
     return out
+
+
+#: int4_gemm: a bfloat activation times 4-bit codes two to a byte along K
+#: ([K / 2, N]), a K held as two per-thread parts (``MppGroup.k_factor``).
+matmul_bf16_int4 = helion.kernel(
+    import_example("int4_gemm").matmul_bf16_int4.fn, backend="metal", static_shapes=True
+)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def int4_side(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """int4_gemm's product beside a store outside its fragment element loops
+    (``side``), which keeps the SIMD groups from splitting its rows
+    (``fragment_mma.row_split_refusal``)."""
+    m, k = a.shape
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=a.device)
+    side = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    packed = hl.register_block_size(k // 2)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        side[tile_m, tile_n] = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k // 2, block_size=packed):
+            begin = tile_k.begin * 2
+            a_tile = a[tile_m, begin : begin + packed * 2]
+            codes = b[tile_k, tile_n]
+            lo = (codes & 0xF).to(torch.int32)
+            lo = torch.where(lo >= 8, lo - 16, lo)
+            hi = (codes >> 4).to(torch.int32)
+            both = torch.stack([lo.to(a.dtype), hi.to(a.dtype)], dim=1)
+            unpacked = both.reshape(tile_k.block_size * 2, tile_n.block_size)
+            acc = hl.dot(a_tile, unpacked, acc=acc)
+        out[tile_m, tile_n] = acc.to(torch.bfloat16)
+    return out, side
 
 
 def _share(block_sizes: list[int], split: int, **knobs: object) -> helion.Config:
@@ -143,6 +180,131 @@ class TestFragmentShare(TestCase):
         self.assertEqual(odd.count("threadgroup_barrier("), 1)
         self.assertEqual(odd.count("_frag_phase ^= 1;"), 1)
         self.assertLess(odd.index("ushort _frag_phase = 0;"), odd.index("for ("))
+
+    def test_factored_k(self) -> None:
+        """int4_gemm's weight, a K held as two parts, shared in 64 x 64 tiles
+        of 32 packed K (64 of the op's K positions) over 4 SIMD groups: the
+        tiles hold the op's K positions, 72 to a padded row; two threads a
+        tile row each build 32 adjacent ones from their 16 bytes, loaded
+        once, each element the code of its byte that its K position's parity
+        picks, written eight at a time; and both sides take K in natural
+        order (no ``kperm``), the lanes reading B four adjacent K positions
+        at a time.  Loading a tile ahead, the next tile's bytes load under
+        the loop's next-tile test.  The search offers the key, and repairs a
+        config whose packed K tile of 8 gives the 16x16 atom 16 of the op's
+        K positions, under its 32-deep step.  A tile that doesn't split into
+        whole row runs is built by fragment."""
+        a = torch.randn(100, 512, dtype=torch.bfloat16)
+        b = torch.randint(-128, 127, (256, 128), dtype=torch.int8)
+        msl = render_msl(matmul_bf16_int4, (a, b), _share([32, 64, 64], 4))
+        self.assertFalse(fragment_transposed(msl))
+        self.assertIn("threadgroup bfloat _frag_share[9216];", msl)
+        self.assertEqual(msl.count("threadgroup_barrier("), 1)
+        thread = "(_frag_sg * 32 + _frag_lane)"
+        self.assertIn(f"const short _frag_br = {thread} / 2;", msl)
+        self.assertIn(f"const short _frag_bk = ({thread} % 2) * 32;", msl)
+        loads = re.findall(r"const auto _frag_pf\d+ = (\w+)\[", msl)
+        self.assertEqual(loads, ["B"] * 16)
+        self.assertIn("(((_e_k % 2) == 0) ? _mpp_fv_0 : _mpp_fv_1)", msl)
+        at = "_frag_share[(_frag_phase) * 4608 + _frag_br * 72 + _frag_bk + {}]"
+        for first in (0, 8, 16, 24):
+            self.assertIn(f"&{at.format(first)}) = _sv;", msl)
+        self.assertNotIn("2 * _fm + ((_fi >> 2) & 1)", msl)
+        self.assertNotIn("4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)", msl)
+        piped = render_msl(
+            matmul_bf16_int4, (a, b), _share([32, 64, 64], 4, range_num_stages=[2])
+        )
+        loop = piped[piped.index("for (int offset_0") :]
+        fetch = loop.index("if (offset_0 + 32 < 256) {")
+        self.assertIn("_frag_pf", loop[fetch : fetch + 400])
+        self.assertIn("(_frag_phase ^ 1) * 4608 + _frag_br * 72", loop)
+        spec = matmul_bf16_int4.bind((a, b)).config_spec
+        self.assertTrue(kernel_facts(spec).fragment_sharing)
+        self.assertIn(METAL_FRAGMENT_SHARE, spec._flat_fields())
+        for blocks, kept in (([16, 64, 64], True), ([8, 64, 64], False)):
+            with self.subTest(blocks=blocks):
+                config = _share(blocks, 4)
+                spec.normalize(config, _fix_invalid=True)
+                self.assertEqual(METAL_FRAGMENT_SHARE in config.config, kept)
+        # A tile whose elements don't split into whole row runs (16 x 32 of
+        # the op's K over 8 SIMD groups' 256 threads, runs of 2) is built by
+        # fragment (``_share_writes``), each element picking its byte's code
+        # by its K position's parity too.
+        rows = render_msl(
+            matmul_bf16_int4, (a.repeat(2, 1)[:128], b), _share([16, 128, 16], 8)
+        )
+        self.assertIn("threadgroup bfloat _frag_share[", rows)
+        self.assertNotIn("_frag_br", rows)
+        self.assertIn("if (_frag_sg == ", rows)
+        self.assertIn("(((_e_k % 2) == 0) ? _mpp_fv_0 : _mpp_fv_1)", rows)
+
+    def test_seeds(self) -> None:
+        """MLX's shared quantized-matmul tile seeds a matmul over a K held as
+        parts whose rhs can share, past 32 rows (``share_matmul_heuristic``):
+        int4_gemm at 64 rows takes 64 x 64 and 64 x 32 tiles of 64 K
+        positions (a packed K block of 32) over 4 SIMD groups of 16 rows, the
+        rhs shared, each built a K tile ahead and at its own K tile, the
+        column tiles first, which render with and without the next tile's
+        build; at 128 rows the 64-column tile alone, both ways.  No seed at
+        32 rows, where the SIMD groups can't split the rows (a store outside
+        the element loops), over a K held as one block (a 4-bit affine
+        weight), or on the 8x8 atom."""
+        a = torch.randn(64, 512, dtype=torch.bfloat16)
+        b = torch.randint(-128, 127, (256, 128), dtype=torch.int8)
+        seeds = heuristic_seeds(
+            MetalShareMatmulHeuristic, matmul_bf16_int4.bind((a, b))
+        )
+        tiles = [
+            (seed.config["block_sizes"], seed.config["range_num_stages"])
+            for seed in seeds
+        ]
+        self.assertEqual(
+            tiles,
+            [
+                ([32, 64, 64], [2]),
+                ([32, 64, 64], [0]),
+                ([32, 64, 32], [2]),
+                ([32, 64, 32], [0]),
+            ],
+        )
+        for seed in seeds:
+            self.assertTrue(seed.config[METAL_FRAGMENT_SHARE])
+            self.assertEqual(seed.config["metal_fragment_row_split"], 4)
+            self.assertEqual(seed.config["metal_matmul"], "fragment")
+            # MLX's grid order: the column tiles (N) first.
+            self.assertEqual(seed.config["loop_orders"], [[1, 0]])
+            msl = render_msl(matmul_bf16_int4, (a, b), seed)
+            ahead = seed.config["range_num_stages"] == [2]
+            self.assertEqual("(_frag_phase ^ 1) * " in msl, ahead)
+        # Past one row block, the 64-column tile alone: the 32-column twin
+        # would read the activation twice as often.
+        tall = matmul_bf16_int4.bind((a.repeat(2, 1), b))
+        tall_seeds = heuristic_seeds(MetalShareMatmulHeuristic, tall)
+        self.assertEqual(
+            [
+                (s.config["block_sizes"], s.config["range_num_stages"])
+                for s in tall_seeds
+            ],
+            [([32, 64, 64], [2]), ([32, 64, 64], [0])],
+        )
+        for seed in tall_seeds:
+            msl = render_msl(matmul_bf16_int4, (a.repeat(2, 1), b), seed)
+            ahead = seed.config["range_num_stages"] == [2]
+            self.assertEqual("(_frag_phase ^ 1) * " in msl, ahead)
+        few = matmul_bf16_int4.bind((a[:32], b))
+        self.assertEqual(heuristic_seeds(MetalShareMatmulHeuristic, few), [])
+        # A store outside the element loops keeps the rows unsplit, which
+        # sharing needs.
+        side = int4_side.bind((a, b))
+        self.assertIsNotNone(kernel_facts(side.config_spec).fragment_share_rows)
+        self.assertIsNone(kernel_facts(side.config_spec).fragment_row_block)
+        self.assertEqual(heuristic_seeds(MetalShareMatmulHeuristic, side), [])
+        affine = affine_mm_f16.bind(affine_args(4, 32, 64, 128, 256))
+        self.assertEqual(heuristic_seeds(MetalShareMatmulHeuristic, affine), [])
+        with fragment_atom(False):
+            # Another shape: a binding keeps the atom it was bound under.
+            eight = matmul_bf16_int4.bind((a, b[:, :96]))
+            self.assertEqual(heuristic_seeds(MetalShareMatmulHeuristic, eight), [])
 
     def test_fragment_build(self) -> None:
         """A tile whose elements don't split into whole row runs, 128 rows of
@@ -270,7 +432,7 @@ class TestFragmentShare(TestCase):
         spec = tile_products.bind(args).config_spec
         tiles = kernel_facts(spec).fragment_share_tiles
         self.assertTrue(tiles)
-        self.assertTrue(all(k is not None for _, k in tiles))
+        self.assertTrue(all(k is not None and factor == 1 for _, k, factor in tiles))
         config = _share([64, 64, 16], 4)
         spec.normalize(config, _fix_invalid=True)
         self.assertNotIn(METAL_FRAGMENT_SHARE, config.config)

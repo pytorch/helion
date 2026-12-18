@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
     from .search_surface import ConfigGenerationExtension
 
 FlatConfig = list[object]
+
+_SEED_ERRORS = (InvalidConfig, ValueError, TypeError, KeyError, AssertionError)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -398,6 +401,8 @@ class ConfigGeneration:
                 assert len(indices) == 1
                 field = self.flat_spec[indices[0]]
                 if isinstance(field, ListOf):
+                    if isinstance(value, tuple) and field._tuple_is_per_slot(value):
+                        value = list(value)
                     if not isinstance(value, list):
                         value = [
                             _copy_config_structure(value) for _ in range(field.length)
@@ -712,6 +717,10 @@ class ConfigGeneration:
                 flash_pipeline_family=self._flash_pipeline_family_override,
             )
         assert next(count) == len(flat_values)
+        if self._override_values:
+            self.config_spec.search_surface.prepare_decoded_overrides(
+                self, config, flat_values
+            )
         config = self._apply_overrides(config)
         # Overrides may reintroduce pointer stores that break subtiled outputs
         self.config_spec.fix_epilogue_subtile_store_indexing(config.config)
@@ -866,10 +875,15 @@ class ConfigGeneration:
         defends its title in the final selection
         (``PopulationBasedSearch._resolve_defending_default``) share this
         transfer, so that default resolves to the config of the seed it is.
+        A directly callable seed starts from its ordinary normalized values.
         """
         try:
+            # A donor that fails direct-call normalization can still project
+            # onto this search's fields and fixed overrides.
+            with contextlib.suppress(*_SEED_ERRORS):
+                config = self.config_spec.normalized_config(config)
             return self.canonicalize_flat(self.flatten(config))
-        except (InvalidConfig, ValueError, TypeError, KeyError, AssertionError) as e:
+        except _SEED_ERRORS as e:
             if log_func is not None:
                 log_func(f"Failed to transfer {label}: {e}")
             return None
@@ -903,8 +917,8 @@ class ConfigGeneration:
         """Return ConfigSpec-provided seeds as flat and normalized configs.
 
         ``ConfigSpec.compiler_seed_configs`` is compiler-owned and must
-        contain configs that match the live spec structurally. Invalid seeds
-        are skipped with the same transfer policy as user-provided seed configs.
+        contain configs for the live operations. Invalid seeds are skipped
+        with the same transfer policy as user-provided seed configs.
         """
         result: list[tuple[FlatConfig, Config]] = []
         seen: MutableSet[Config] = ConfigSet()

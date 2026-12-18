@@ -26,6 +26,7 @@ from torch._inductor.lowering import lowerings
 from torch._inductor.utils import fresh_cache
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
+from torch.fx.immutable_collections import immutable_list
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
 from torch.utils._ordered_set import OrderedSet
@@ -126,6 +127,15 @@ def k_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 def k_add_ref(x, y):  # noqa: FURB118
     return x + y
+
+
+@helion.kernel(autotune_effort="none")
+def k_add_list_arg(x: torch.Tensor, y: torch.Tensor, shape: list[int]) -> torch.Tensor:
+    assert shape[0] == x.size(1), f"{shape} for columns {x.size(1)}"
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + y[tile]
+    return out
 
 
 @helion.kernel(autotune_effort="none")
@@ -1003,6 +1013,53 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             kernels_ref=[k_add_ref],
             expected_num_kernels_ref=1,
         )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_constant_list_arg(self):
+        """A list argument reaches the kernel as the list it was called with,
+        where FX holds it as an immutable_list: in Inductor's lowering, and
+        in the dense HOP that runs an autograd.Function's forward graph."""
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+        from helion._compiler._dynamo.higher_order_ops import plain_constant_args
+
+        # Lists come back plain, also inside tuples; a call with a container
+        # argument keeps its constants as captured.
+        plain = plain_constant_args(
+            {"shape": immutable_list([8]), "dims": (immutable_list([1]),)}
+        )
+        self.assertIs(type(plain["shape"]), list)
+        self.assertIs(type(plain["dims"][0]), list)
+        kept = plain_constant_args(
+            {"shape": immutable_list([8]), "__container_specs": {"arg": ""}}
+        )
+        self.assertIs(type(kept["shape"]), immutable_list)
+
+        class AddListArg(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx: object, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return k_add_list_arg(x, y, [x.size(1)])
+
+            @staticmethod
+            def backward(ctx: object, grad: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                return grad, grad
+
+        x = torch.randn(4, 8, device=DEVICE, dtype=torch.float32)
+        y = torch.randn(4, 8, device=DEVICE, dtype=torch.float32)
+        torch._dynamo.reset()
+        with fresh_cache():
+            compiled = torch.compile(
+                lambda x, y: k_add_list_arg(x, y, [8]) + 1.0,
+                fullgraph=True,
+                backend="inductor",
+            )
+            torch.testing.assert_close(compiled(x, y), x + y + 1.0)
+        x.requires_grad_()
+        y.requires_grad_()
+        out = torch.compile(AddListArg.apply, fullgraph=True, backend="eager")(x, y)
+        torch.testing.assert_close(out, x + y)
+        out.sum().backward()
+        torch.testing.assert_close(x.grad, torch.ones_like(x))
 
     @skipUnlessBackendFuses
     def test_prologue_fusion_survives_a_codegen_retry(self):
@@ -3396,6 +3453,68 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                         dynamic=dynamic,
                         allow_torch_compile_fusion=allow_torch_compile_fusion,
                     )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_specialize(self):
+        """hl.specialize on dynamic dims installs Dynamo guards and matches lowering."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_add_d(x: torch.Tensor) -> torch.Tensor:
+            m, d = x.shape
+            d = hl.specialize(d)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = x[tile_m, :] + d
+            return out
+
+        compile_dynamic = functools.partial(
+            torch.compile, fullgraph=True, backend="inductor", dynamic=True
+        )
+        torch._dynamo.reset()
+        with fresh_cache():
+            # Start at d=64 (Inductor's placeholder default), then d=32 to catch
+            # both missing Dynamo guards (stale 64) and capture/lowering mismatch.
+            compiled = compile_dynamic(k_add_d)
+            for m, d in ((4, 64), (7, 32)):
+                x = torch.randn(m, d, device=DEVICE)
+                torch.testing.assert_close(compiled(x), x + d)
+
+            compiled_sliced = compile_dynamic(lambda x: k_add_d(x[:, 1:].contiguous()))
+            for m, d in ((4, 17), (6, 33)):
+                x = torch.randn(m, d, device=DEVICE)
+                torch.testing.assert_close(compiled_sliced(x), x[:, 1:] + (d - 1))
+
+            @helion.kernel(autotune_effort="none", static_shapes=False)
+            def k_add_stride(x: torch.Tensor) -> torch.Tensor:
+                m, n = x.shape
+                s0 = hl.specialize(x.stride(0))
+                out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+                for tile_m, tile_n in hl.tile([m, n]):
+                    out[tile_m, tile_n] = x[tile_m, tile_n] + s0
+                return out
+
+            compiled_stride = compile_dynamic(
+                lambda backing: k_add_stride(backing[:, :16])
+            )
+            for m, cols in ((8, 32), (10, 48)):
+                backing = torch.randn(m, cols, device=DEVICE)
+                torch.testing.assert_close(
+                    compiled_stride(backing), backing[:, :16] + cols
+                )
+
+            @helion.kernel(autotune_effort="none", static_shapes=False)
+            def k_add_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+                total = hl.specialize(a.size(0) + b.size(0))
+                out = torch.empty_like(a)
+                for tile_n in hl.tile(a.size(0)):
+                    out[tile_n] = a[tile_n] + total
+                return out
+
+            compiled_sum = compile_dynamic(k_add_sum)
+            for na, nb in ((10, 20), (12, 25)):
+                a = torch.randn(na, device=DEVICE)
+                b = torch.randn(nb, device=DEVICE)
+                torch.testing.assert_close(compiled_sum(a, b), a + (na + nb))
 
     @parametrize("allow_torch_compile_fusion", (True, False))
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")

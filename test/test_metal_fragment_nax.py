@@ -22,6 +22,7 @@ from helion._compiler.metal.search_surface import MetalSearchSurface
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm_f16
@@ -31,6 +32,8 @@ from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
 from helion._testing.metal_fragment import grouped_scale_args
 from helion._testing.metal_fragment import grouped_scale_attention_2d
+from helion._testing.metal_fragment import jagged_args
+from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import views_epilogue
@@ -104,6 +107,40 @@ def _views(k_unit_rhs: bool = False) -> tuple[torch.Tensor, ...]:
 
 def _attention_args(dtype: torch.dtype = BF16) -> tuple[torch.Tensor, ...]:
     return tuple(torch.randn(1, 2, 128, 64, dtype=dtype) for _ in range(3))
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _named_like_the_packed_read(
+    _helion_packed4: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """``helion._testing.metal.addmm_k_loop`` with its lhs named like the
+    guarded vector read's helper (``fragment_mma.PACKED_READ``)."""
+    m, k = _helion_packed4.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=y.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, _helion_packed4[tm, tk], y[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def _named_like_a_packed_type(
+    packed_ushort4: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """``helion._testing.metal.addmm_k_loop`` with its lhs named like the
+    packed vector type its four-element reads spell."""
+    m, k = packed_ushort4.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=y.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, packed_ushort4[tm, tk], y[tk, tn])
+        out[tm, tn] = acc
+    return out
 
 
 class TestFragmentNax(TestCase):
@@ -389,35 +426,124 @@ class TestFragmentNax(TestCase):
         self.assertNotIn("_rs_o", small)
 
     def test_vector_reads(self) -> None:
-        """A half view whose fragment elements lie four at a time along a
+        """A view whose fragment elements lie four at a time along a
         unit-stride dim it doesn't mask (x's K, its rows clamped past an M
         tail) reads each four as one vector load, at the 2-byte alignment
-        any half view has (``packed_half4``, ``fragment_mma.vector_view``);
-        a bfloat view keeps its element loads, as does a K tail's masked K."""
-        vector = (
-            r"const half4 _fv = half4\(\*reinterpret_cast<device const "
-            r"packed_half4\*>\(x \+ "
-        )
+        any 16-bit view has (``packed_half4``, ``fragment_mma.vector_view``);
+        a bfloat view loads its bits (``packed_ushort4``).  A K tail's masked
+        K reads each four as one vector where all four lie inside K, in the
+        pointer's own address space (``fragment_mma.PACKED_READ``: MLX binds
+        a short input in constant memory), and its elements on their own,
+        masked, elsewhere."""
+
+        def vector(storage: str) -> str:
+            return (
+                rf"const {storage}4 _fv = {storage}4\(\*reinterpret_cast<device "
+                rf"const packed_{storage}4\*>\(x \+ "
+            )
+
         config = fragment_config([64, 64, 64], metal_fragment_row_split=4)
         args = affine_args(4, 32, 100, 256, 512)
-        msl = _render(affine_mm_f16, args, config)
-        loop = msl[msl.index("for (int offset_2") :]
-        # Two steps of 64 elements a lane, read four at a time.
-        self.assertEqual(len(re.findall(vector, loop)), 32)
-        self.assertIsNone(re.search(r"\bx\[", loop))
-        self.assertIn(
-            "(((offset_0 + _e_m) < 100) ? (offset_0 + _e_m) : offset_0)", loop
-        )
         x, *weight = args
-        for name, case in (
-            ("bfloat", (x.to(torch.bfloat16), *weight)),
-            ("K tail", affine_args(4, 32, 100, 256, 480)),
+        for name, case, storage in (
+            ("half", args, "half"),
+            ("bfloat", (x.to(torch.bfloat16), *weight), "ushort"),
         ):
             with self.subTest(case=name):
                 msl = _render(affine_mm_f16, case, config)
                 loop = msl[msl.index("for (int offset_2") :]
-                self.assertIsNone(re.search(vector, loop))
-                self.assertIsNotNone(re.search(r"\bx\[", loop))
+                # Two steps of 64 elements a lane, read four at a time.
+                self.assertEqual(len(re.findall(vector(storage), loop)), 32)
+                self.assertIsNone(re.search(r"\bx\[", loop))
+                self.assertIn(
+                    "(((offset_0 + _e_m) < 100) ? (offset_0 + _e_m) : offset_0)", loop
+                )
+        msl = _render(affine_mm_f16, affine_args(4, 32, 100, 256, 480), config)
+        loop = msl[msl.index("for (int offset_2") :]
+        guarded = r"const half4 _fv = half4\(_helion_packed4<packed_half4>\(x \+ "
+        self.assertEqual(len(re.findall(guarded, loop)), 32)
+        # Each four's guard: its last K position inside K.
+        self.assertEqual(loop.count("if (((offset_2 + (_e_k + 3)) < 480)) {"), 32)
+        self.assertIsNotNone(re.search(r"\bx\[", loop))
+        # Read in the pointer's own address space, the helper declared once.
+        self.assertEqual(msl.count("inline V _helion_packed4(constant E* p)"), 1)
+
+    def test_masked_vector_reads(self) -> None:
+        """A jagged grouped GEMM (``jagged_rows``) masks a's rows at their
+        group's end, which is data, and b's columns at N: both views read
+        each four of a lane's elements, which run along K in a's rows and
+        along N in b's, as one vector where all four are live, under a
+        guard of the rows' tests (one row for all four) and of the first
+        column's lower and the last column's upper bounds; elsewhere each
+        element loads on its own, masked, as before.  Half and bfloat
+        operands alike."""
+        for dtype, storage in ((torch.float16, "half"), (torch.bfloat16, "ushort")):
+            with self.subTest(dtype=dtype):
+                args, _ = jagged_args((40, 0, 64, 29), 64, 72, dtype, "cpu")
+                config = fragment_config(
+                    [64, 64, 32], metal_fragment_row_split=4, loop_orders=[[2, 0, 1]]
+                )
+                msl = _render(jagged_rows, args, config)
+                loop = msl[msl.index("for (int offset_5") :]
+                for tensor in ("a_packed", "b"):
+                    reads = re.findall(
+                        rf"const {storage}4 _fv = {storage}4\(_helion_packed4<"
+                        rf"packed_{storage}4>\({tensor} \+ ",
+                        loop,
+                    )
+                    # Per step, a's 16 elements and b's 64, four at a time.
+                    self.assertEqual(len(reads), 4 if tensor == "a_packed" else 16)
+                rows = re.search(
+                    r"if \(\(\(0 <= \((\w+) \+ _e_m\)\) && \(\(\1 \+ _e_m\) < "
+                    r"\w+\) && \(\(\1 \+ _e_m\) < 133\)\)\) \{",
+                    loop,
+                )
+                self.assertIsNotNone(rows, loop[:4000])
+                columns = (
+                    "if (((0 <= ((_BLOCK_SIZE_1 * offset_4) + _e_n)) && "
+                    "(((_BLOCK_SIZE_1 * offset_4) + (_e_n + 3)) < 72))) {"
+                )
+                self.assertEqual(loop.count(columns), 16)
+                # The elements past a group's end or N load masked.
+                self.assertIn("_helion_masked(a_packed[", loop)
+                self.assertIn("_helion_masked(b[", loop)
+
+    def test_packed_read_names_reserved(self) -> None:
+        """An argument named like the guarded read's helper, or like the
+        packed vector type a four-element read spells, reaches the kernel
+        renamed, so the reads still name the helper and the type."""
+        args = (torch.randn(20, 40, dtype=BF16), torch.randn(40, 16, dtype=BF16))
+        for kernel, name in (
+            (_named_like_the_packed_read, "_helion_packed4"),
+            (_named_like_a_packed_type, "packed_ushort4"),
+        ):
+            with self.subTest(name=name):
+                msl = _render(kernel, args, fragment_config([16, 16, 32]))
+                self.assertIn("inline V _helion_packed4(constant E* p)", msl)
+                operands = set(
+                    re.findall(r"_helion_packed4<packed_ushort4>\((\w+) \+ ", msl)
+                )
+                # Both operands' reads (K = 40 has a tail), the lhs renamed.
+                self.assertEqual(len(operands), 2)
+                self.assertIn("y", operands)
+                self.assertNotIn(name, operands)
+                self.assertIsNone(re.search(rf"\b{name}\s*\[", msl))
+
+    def test_vector_reads_pick_the_run_s_dim(self) -> None:
+        """A view whose dims both have unit stride (an overlapping
+        ``as_strided`` view) reads along the dim a lane's four run along, K,
+        unguarded, its rows clamped past M as each element's load takes
+        them: the other dim's mask needs no guard."""
+        x = torch.randn(64, dtype=torch.float16).as_strided((20, 32), (1, 1))
+        y = torch.randn(32, 32, dtype=torch.float16)
+        msl = _render(addmm_k_loop, (x, y), fragment_config([32, 32, 32]))
+        reads = re.findall(
+            r"const half4 _fv = half4\(\*reinterpret_cast<device const "
+            r"packed_half4\*>\(x \+ ",
+            msl,
+        )
+        self.assertEqual(len(reads), 8)
+        self.assertNotIn("_helion_packed4", msl)
 
     def test_early_loads(self) -> None:
         """A K loop that loads a tile ahead (``range_num_stages=2``) over whole
@@ -444,6 +570,16 @@ class TestFragmentNax(TestCase):
         )
         for tensor in ("w", "scales", "biases", "x"):
             self.assertTrue(early(msl, tensor), tensor)
+        # A bfloat x loads no vectors a tile ahead (``prefetch_loads``): its
+        # elements load early on their own, as before.
+        x, *weight = affine_args(4, 32, 32, 128, 512)
+        msl = _render(
+            affine_mm_f16,
+            (x.to(torch.bfloat16), *weight),
+            fragment_config([32, 64, 32], range_num_stages=[2]),
+        )
+        self.assertTrue(early(msl, "x"))
+        self.assertNotIn("_early_v", msl)
         args = affine_args(6, 128, 32, 128, 512)
         _, w, scales, biases = args
         y = torch.randn(512, 32)

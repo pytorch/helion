@@ -66,6 +66,7 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
             or state.n_edge_cluster_schedule_facts is not None
             or state.dense_gemm_facts is not None
             or state.one_cta_pipeline_facts is not None
+            or state.prologue_active
         )
 
     @classmethod
@@ -80,12 +81,19 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
         state = env.config_spec._cute_tcgen05_config
-        return [
-            *seeds.full_tile_schedule_seed_configs(state),
-            *seeds.n_edge_cluster_schedule_seed_configs(state),
-            *seeds.dense_aligned_n_seed_configs(state),
-            *seeds.dense_aligned_n_search_seed_configs(state),
-            *seeds.swapped_dense_aligned_n_seed_configs(state),
-            *seeds.one_cta_aligned_n_seed_configs(state),
-            *seeds.one_cta_pipeline_seed_configs(state),
-        ]
+        if state.prologue_active:
+            pro_seeds = seeds.prologue_seed_configs(state)
+            if pro_seeds:
+                return seeds.size_row_stats_seeds(state, pro_seeds)
+        return seeds.size_row_stats_seeds(
+            state,
+            [
+                *seeds.full_tile_schedule_seed_configs(state),
+                *seeds.n_edge_cluster_schedule_seed_configs(state),
+                *seeds.dense_aligned_n_seed_configs(state),
+                *seeds.dense_aligned_n_search_seed_configs(state),
+                *seeds.swapped_dense_aligned_n_seed_configs(state),
+                *seeds.one_cta_aligned_n_seed_configs(state),
+                *seeds.one_cta_pipeline_seed_configs(state),
+            ],
+        )

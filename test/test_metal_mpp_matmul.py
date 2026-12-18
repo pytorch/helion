@@ -4962,6 +4962,67 @@ class TestMppStaging(_MppCase):
                 )
                 self.assertIn("spaces=[1, 1]", code)
 
+    def test_factored_k_fragments(self) -> None:
+        """:meth:`test_factored_k`'s K held as parts on fragments
+        (``metal_matmul="fragment"``), against float64: a computed lhs from a
+        merged stack, a stacked rhs of 3 parts, two widened views through
+        hl.dot (with a K tail) and torch.addmm, and a stacked rhs beside a
+        NaN-padded widened lhs, on the 8x8 atom and, on an M5, the 16x16
+        atom where the operands are half and the K tiles whole 32-deep
+        steps; there a K of 2 parts takes its permuted order
+        (``FragmentAtom.side_decls``' ``kperm``) and one of 3 its natural
+        order."""
+        f16 = torch.float16
+        x = torch.randn(32, 48, device=DEVICE, dtype=f16)
+        w = torch.randn(96, 40, device=DEVICE, dtype=f16)
+        stacked = torch.stack([x, x * 2], dim=2).reshape(32, 96)
+        a3 = torch.randn(16, 96, device=DEVICE, dtype=f16)
+        bs = [torch.randn(32, 32, device=DEVICE, dtype=f16) for _ in range(3)]
+        rhs3 = torch.stack([bs[0], bs[1], bs[2] * 2], dim=1).reshape(96, 32)
+        a2, w2 = (
+            torch.randn(*s, device=DEVICE, dtype=f16) for s in ((48, 128), (128, 40))
+        )
+        at, wt = (
+            torch.randn(*s, device=DEVICE, dtype=f16) for s in ((16, 74), (74, 64))
+        )
+        ae, be = torch.randn(16, 74, device=DEVICE), torch.randn(37, 40, device=DEVICE)
+        parts = torch.stack([torch.exp(be * 0.1), torch.sigmoid(be)], dim=1)
+        # Kernel, arguments, block sizes, reference, its K's parts, and
+        # whether the 16x16 atom runs it.
+        cases = (
+            (stacked_into_dot, (x, w), [16, 16, 32], _mm(stacked, w), 2, True),
+            (dot_parts_c3, (a3, *bs), [32, 16, 32], _mm(a3, rhs3), 3, True),
+            (dot_two_widened, (a2, w2), [16, 16, 32], _mm(a2, w2), 2, True),
+            (dot_two_widened, (at, wt), [16, 16, 32], _mm(at, wt), 2, True),
+            (addmm_two_widened_root, (a2, w2), [16, 16, 32], _mm(a2, w2), 2, True),
+            (
+                parts_exp_rhs,
+                (_nan_padded(ae), be),
+                [16, 16, 16],
+                _mm(ae, parts.reshape(74, 40)),
+                2,
+                False,
+            ),
+        )
+        for nax in (False, True) if fast_half_inputs() else (False,):
+            for i, (kernel, args, blocks, ref, factor, on_nax) in enumerate(cases):
+                if nax and not on_nax:
+                    # The same 8x8 kernel as the first pass's.
+                    continue
+                config = fragment_config(blocks)
+                with (
+                    self.subTest(kernel=kernel.name, case=i, nax=nax),
+                    fragment_atom(nax),
+                ):
+                    out, _, msl = _run(kernel, args, config, f"fk{int(nax)}{i}")
+                    _close(out, ref)
+                    nax_run = "_nax_op.run(_nax_a, _nax_b, _nax_c);" in msl
+                    self.assertEqual(nax_run, nax)
+                    if not nax_run:
+                        self.assertIn("simdgroup_multiply_accumulate", msl)
+                    permuted = "4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)" in msl
+                    self.assertEqual(permuted, nax_run and factor == 2)
+
     def test_factored_k(self) -> None:
         """A K held as parts beyond int4_gemm: a stacked lhs, c = 3, two
         widened views through hl.dot and torch.addmm (under hl.grid and at

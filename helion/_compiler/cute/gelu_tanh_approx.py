@@ -81,6 +81,7 @@ FAST_MATH_UNARY_OPS = frozenset(
         "log",
         "log1p",
         "sqrt",
+        "rsqrt",
         "erf",
         "gelu_erf",
         "gelu_tanh_approx",

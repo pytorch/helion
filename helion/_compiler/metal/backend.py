@@ -17,6 +17,10 @@ from typing import cast
 import sympy
 import torch
 from torch.utils._pytree import tree_leaves
+from torch.utils._sympy.functions import Max as TorchMax
+from torch.utils._sympy.functions import Min as TorchMin
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from ... import exc
 from ..ast_extension import convert
@@ -98,7 +102,7 @@ if TYPE_CHECKING:
 
 #: Metal's scalar and vector type names, which generated code declares with.
 _MSL_TYPE_NAMES = frozenset(
-    scalar + width
+    prefix + scalar + width
     for scalar in (
         "bool",
         "char",
@@ -113,7 +117,11 @@ _MSL_TYPE_NAMES = frozenset(
         "float",
         "bfloat",
     )
-    for width in ("", "2", "3", "4")
+    for prefix, width in (
+        *(("", w) for w in ("", "2", "3", "4")),
+        # The packed vectors that unaligned vector loads spell.
+        *(("packed_", w) for w in ("2", "3", "4")),
+    )
 )
 
 #: Words the generated MSL spells unqualified, which a parameter or local of
@@ -366,6 +374,82 @@ def _share_rows(plan: MppPlan) -> tuple[int, int | None] | None:
     (block,) = blocks
     size = env.block_sizes[block].size
     return block, size if isinstance(size, int) else None
+
+
+#: The most Add-into-Min distributions one :func:`_upper_bound` makes: a sum
+#: of k independent minima would distribute into 2**k terms.
+_MAX_DISTRIBUTIONS = 8
+#: sympy's and torch's (``torch.sym_min``, ``torch.sym_max``) minimum and
+#: maximum.
+_MINS = (sympy.Min, TorchMin)
+_MAXES = (sympy.Max, TorchMax)
+
+
+def _upper_bound(expr: sympy.Expr, budget: list[int] | None = None) -> int | None:
+    """An upper bound of the integer *expr* that codegen can prove, or None:
+    a literal; a minimum's least provable argument bound; a maximum's
+    greatest, when each argument has one; an Add over a minimum distributed
+    into its arguments (``min(begin + span, n) - begin`` is at most
+    ``span``), up to :data:`_MAX_DISTRIBUTIONS` times; else the value ranges
+    of its symbols."""
+    from ..compile_environment import CompileEnvironment
+
+    if budget is None:
+        budget = [_MAX_DISTRIBUTIONS]
+    if expr.is_Integer:
+        return int(expr)
+    args = [cast("sympy.Expr", a) for a in expr.args]
+    if isinstance(expr, _MINS):
+        bounds = [b for a in args if (b := _upper_bound(a, budget)) is not None]
+        return min(bounds, default=None)
+    if isinstance(expr, _MAXES):
+        bounds = [_upper_bound(a, budget) for a in args]
+        return None if None in bounds else max(b for b in bounds if b is not None)
+    if isinstance(expr, sympy.Add) and budget[0] > 0:
+        for term in args:
+            if isinstance(term, _MINS):
+                budget[0] -= 1
+                rest = [a for a in args if a is not term]
+                return _upper_bound(
+                    sympy.Min(
+                        *(sympy.Add(a, *rest) for a in term.args), evaluate=False
+                    ),
+                    budget,
+                )
+    ranges = CompileEnvironment.current().shape_env.var_to_range
+    symbols = [cast("sympy.Symbol", s) for s in expr.free_symbols]
+    try:
+        upper = bound_sympy(
+            expr, {s: ranges.get(s, ValueRanges.unknown_int()) for s in symbols}
+        ).upper
+    except (KeyError, AttributeError, NotImplementedError):
+        # A function bound_sympy has no rule for proves nothing.
+        return None
+    return int(upper) if upper.is_Integer else None
+
+
+def extent_bound(size: object) -> int | None:
+    """An upper bound of a loop's extent *size* that codegen can prove
+    (:func:`_upper_bound`): a ``hl.tile(begin, end)`` whose end is
+    ``min(begin + span, n)`` has at most ``span``; None where none is."""
+    if isinstance(size, int):
+        return size
+    if not isinstance(size, torch.SymInt) or not isinstance(size.node.expr, sympy.Expr):
+        return None
+    return _upper_bound(size.node.expr)
+
+
+def _once_k(config: Config, block: int) -> bool:
+    """Whether the config's tile of the loop over ``block`` covers the
+    loop's whole extent (:func:`extent_bound`), so the loop runs at most one
+    trip each time it is entered."""
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
+    size = env.block_sizes[block].from_config(config)
+    bound = extent_bound(env.block_sizes[block].size)
+    # A positive tile: a descending ``hl.grid``'s step is negative.
+    return isinstance(size, int) and size > 0 and bound is not None and bound <= size
 
 
 def _nibble_k(config: Config, block: int) -> bool:
@@ -815,9 +899,23 @@ class MetalBackend(Backend):
     def device_code_in_strings(self) -> bool:
         return True
 
+    def min_dot_search_size(self, floor: tuple[int, int, int]) -> tuple[int, int, int]:
+        """M and N down to 8: the scalar path takes any block, the 8x8
+        ``simdgroup_matrix`` atom any multiple of 8 (a fragment group that
+        isn't a multiple of 16 keeps off the 16x16 atom,
+        ``fragment_mma.nax_refusal``), and MPP M and N multiples of 8, one of
+        them of 16 (``MetalSearchSurface`` raises a draw with both at 8).  K
+        keeps *floor*: MPP takes K in multiples of 16.  On the M5 Max the
+        decode partial at 4 query rows over 1024 keys ran 6% faster on an
+        8-row MPP tile than on the best 16-row tile."""
+        m, n, k = floor
+        return min(m, 8), min(n, 8), k
+
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
+        from .merge_rows_heuristic import MetalMergeRowsHeuristic
+        from .mpp_chain_heuristic import MetalMppChainHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .nibble_stage_heuristic import MetalNibbleStageHeuristic
@@ -825,11 +923,13 @@ class MetalBackend(Backend):
         from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
         from .pointwise_heuristic import MetalNDPointwiseHeuristic
         from .pointwise_heuristic import MetalPointwiseHeuristic
+        from .row_carry_heuristic import MetalRowCarryHeuristic
         from .row_reduction_heuristic import MetalCountedRowScanHeuristic
         from .row_reduction_heuristic import MetalRereadRowHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
         from .row_reduction_heuristic import MetalStrictRowScanHeuristic
+        from .share_matmul_heuristic import MetalShareMatmulHeuristic
         from .slice_epilogue_heuristic import MetalSliceEpilogueHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
@@ -855,10 +955,14 @@ class MetalBackend(Backend):
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
+            MetalShareMatmulHeuristic,
             MetalMppMatmulHeuristic,
+            MetalMppChainHeuristic,
             MetalSplitReductionHeuristic,
             MetalSliceEpilogueHeuristic,
             MetalThreadedPartialReductionHeuristic,
+            MetalRowCarryHeuristic,
+            MetalMergeRowsHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {
@@ -897,6 +1001,15 @@ class MetalBackend(Backend):
         self.mpp_plan: MppPlan | None = None
         #: Whether this pass's MPP planner raised (``MatmulFallback``).
         self.mpp_plan_refused = False
+        #: Whether this pass's fragment planner may read rounded float32
+        #: loads as their views (``FragmentLowering.narrow``), whether its
+        #: plan read one so (``reads_narrowed_views``), and whether this pass
+        #: plans them computed (``MetalRetry``, set after a refused pass that
+        #: read them or whose planner refused with them on, as the search's
+        #: facts are planned then).
+        self.mpp_plan_narrow = False
+        self.mpp_plan_views = False
+        self.fragment_views_off = False
         #: Whether this pass reads the loads before their loops that MPP ops
         #: take as device views at the ops (``MetalRetry``, set after a pass
         #: that staged them needed too much threadgroup memory).
@@ -970,6 +1083,7 @@ class MetalBackend(Backend):
         # an argument or local of such a name reaches the kernel renamed, so
         # it can't hide them.
         from .fragment_mma import LANE
+        from .fragment_mma import PACKED_READ
         from .lane_vectors import RUN_LOADS
         from .lane_vectors import RUN_STORE
         from .lane_vectors import VECTOR_ALIGNED
@@ -993,6 +1107,7 @@ class MetalBackend(Backend):
                 FLAT_TID,
                 BF16_CAST,
                 BF16_TRUNC,
+                PACKED_READ,
                 MASKED_LOAD,
                 PHILOX_UNIFORM,
                 ROUND,
@@ -1013,6 +1128,11 @@ class MetalBackend(Backend):
     @property
     def name(self) -> str:
         return "metal"
+
+    def renders_start_alike(self) -> bool:
+        # Every render runs in this process (no render workers off CUDA): a
+        # config's MSL is the one it gets rendered first, after any other.
+        return True
 
     @property
     def float_floor_division(self) -> FloorDivision:
@@ -1363,7 +1483,9 @@ class MetalBackend(Backend):
         ``hl.barrier()`` separates two roots, one per phase
         (``MetalKernelFacts.tile_barrier``, which exposes ``metal_barrier``
         to the search)."""
+        from ..compile_environment import CompileEnvironment
         from .lane_alias import register_lane_argument_overlap
+        from .row_reduction_heuristic import sibling_tile_loops
         from .search_surface import kernel_facts
 
         register_lane_argument_overlap(device_ir)
@@ -1387,6 +1509,10 @@ class MetalBackend(Backend):
                 kernel_facts(config_spec),
                 atomic_adds=True,
                 atomic_collisions=atomic_collisions,
+            )
+        if sibling_tile_loops(CompileEnvironment.current(), device_ir):
+            config_spec.backend_facts = dataclasses.replace(
+                kernel_facts(config_spec), tile_stash=True
             )
 
     def _register_search_surface(
@@ -1423,9 +1549,11 @@ class MetalBackend(Backend):
         from .fragment_mma import row_split_refusal
         from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
+        from .mpp_matmul import Graphs
         from .mpp_matmul import has_matmuls
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_registers import takes_register_runs
         from .operand_elements import split_refusal
         from .search_surface import FragmentNumStagesSpec
         from .search_surface import MetalKernelFacts
@@ -1478,7 +1606,18 @@ class MetalBackend(Backend):
                     fragment_graphs, set(), FragmentLowering(hoist=True)
                 )
             except exc.BackendUnsupported:
-                plan = None
+                # Reading rounded float32 loads as views must not cost a
+                # kernel the fragment search it had with them computed; its
+                # configs' passes plan them computed again (``MetalRetry``).
+                fragment_graphs = [i.copy() for i in device_ir.graphs]
+                try:
+                    plan = plan_mpp_matmuls(
+                        fragment_graphs,
+                        set(),
+                        FragmentLowering(hoist=True, narrow=False),
+                    )
+                except exc.BackendUnsupported:
+                    plan = None
             splits = plan is not None and split_refusal(plan, fragment_graphs) is None
             # Register runs exist under an MPP config only, whose plan decides
             # whether their K loops split (``mpp_registers.register_split``),
@@ -1488,8 +1627,36 @@ class MetalBackend(Backend):
                 and bool(mpp.by_matmul)
                 and split_refusal(mpp, mpp_graphs) is None
             )
+            # Every group's op takes a register run, which an MPP config
+            # launching one SIMD group splits (``mpp_registers``).
+            register_runs = False
+            if register_splits:
+                assert mpp is not None
+                known = Graphs(mpp_graphs)
+                register_runs = all(
+                    takes_register_runs(g, mpp, known) for g in mpp.by_matmul.values()
+                )
+            # The plan with every rounded float32 load computed
+            # (``FragmentLowering.narrow``), where this plan reads some as
+            # the views they round: a config that splits the grid rows takes
+            # it, so the row and share facts come from it, and so do the K
+            # loops' stage slots, which count as they did before views were
+            # read so.
+            row_plan, row_graphs = plan, fragment_graphs
+            if plan is not None and any(
+                o.view is not None and o.narrowed is not None
+                for g in plan.by_matmul.values()
+                for o in (g.lhs, g.rhs)
+            ):
+                row_graphs = [i.copy() for i in device_ir.graphs]
+                try:
+                    row_plan = plan_mpp_matmuls(
+                        row_graphs, set(), FragmentLowering(hoist=True, narrow=False)
+                    )
+                except exc.BackendUnsupported:
+                    row_plan = None
             row_splits = (
-                plan is not None and row_split_refusal(plan, fragment_graphs) is None
+                row_plan is not None and row_split_refusal(row_plan, row_graphs) is None
             )
             free = free_arange_blocks()
         # The MPP matmuls that stage an operand per K tile, which the staged
@@ -1502,6 +1669,7 @@ class MetalBackend(Backend):
             and not any(
                 op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
             ),
+            register_runs=register_runs,
             nibble_matmuls=()
             if mpp is None
             else tuple(
@@ -1582,8 +1750,10 @@ class MetalBackend(Backend):
         # hoisted one, which loads per lane where hoisting is off).
         bounds = _loop_bounds(device_ir)
 
+        pipe_groups = groups if row_plan is None else list(row_plan.by_matmul.values())
+
         def tiles_pipe(block: int) -> bool:
-            runs = [g for g in groups if g.k_block == block]
+            runs = [g for g in pipe_groups if g.k_block == block]
             return all(
                 any(can_stage(g, side) for side in (0, 1))
                 and all(
@@ -1597,7 +1767,10 @@ class MetalBackend(Backend):
         tile_pipes = {b for b in carried - known if tiles_pipe(b)}
         # The row block and its static extent, which an op over it cuts the
         # block to (``mpp_matmul.op_dims``).
-        rows = row_block(plan) if row_splits else None
+        rows = None
+        if row_splits:
+            assert row_plan is not None
+            rows = row_block(row_plan)
         row_extent = (
             None
             if rows is None
@@ -1623,6 +1796,10 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     if g.levels
                 ),
+                fragment_k_factor=max(
+                    (g.k_factor for g in plan.by_matmul.values() if g.levels),
+                    default=1,
+                ),
                 fragment_column_loops=column_loops(plan),
                 fragment_row_block=rows,
                 fragment_row_extent=row_extent if isinstance(row_extent, int) else None,
@@ -1631,11 +1808,15 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     for side in (0, 1)
                 ),
-                fragment_sharing=any(can_share(g) for g in plan.by_matmul.values()),
-                fragment_share_rows=_share_rows(plan),
-                fragment_share_tiles=tuple(
-                    (g.n_block, None if whole_k(g) else g.k_block)
-                    for g in plan.by_matmul.values()
+                # Sharing needs split rows (``metal_fragment_share``).
+                fragment_sharing=row_plan is not None
+                and any(can_share(g) for g in row_plan.by_matmul.values()),
+                fragment_share_rows=None if row_plan is None else _share_rows(row_plan),
+                fragment_share_tiles=()
+                if row_plan is None
+                else tuple(
+                    (g.n_block, None if whole_k(g) else g.k_block, g.k_factor)
+                    for g in row_plan.by_matmul.values()
                 ),
                 tile_pipelined_loops=frozenset(tile_pipes),
                 fragment_hoists=any(
@@ -1798,7 +1979,11 @@ class MetalBackend(Backend):
         tile kept for the whole loop should not be what keeps larger tiles
         from fitting.  One whose row values in registers take exchanges
         that leave too little asks for a pass without them
-        (``MppLinesUnavailable``), as before they were kept so.  A pass that
+        (``MppLinesUnavailable``), as before they were kept so.  A fragment
+        pass that read rounded float32 loads as their views, whose buffers
+        MSL assembly would not fit, is refused here, so that ``MetalRetry``
+        generates it again with them computed, as they staged no tile before
+        they were views.  A pass that
         reads loads at the op names their tensors
         (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
         shares its storage with a tensor the kernel writes.  The operands the
@@ -1806,9 +1991,11 @@ class MetalBackend(Backend):
         (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
         from .lane_reduction import record_alias_checks
         from .metal_jit import assembled_buffers_fit
+        from .metal_jit import fragment_tile_bytes
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
         from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
+        from .mpp_matmul import metal_unsupported
         from .repeated_loop import register_repeated_stores
 
         register_repeated_stores(ctx.device_function, fn_def)
@@ -1840,6 +2027,19 @@ class MetalBackend(Backend):
         # The line reductions' exchanges, which MSL emission declares, count
         # too (``mpp_lines.publish_lines``).
         exchange = plan.line_exchange_bytes
+        # The fragment runs' tiles reach the body only inside the run markers,
+        # so they go in as reserved bytes beside the exchanges, and the rest
+        # is sized as MSL assembly sizes it at this launch.
+        if self.mpp_plan_views and not assembled_buffers_fit(
+            fn_def.body,
+            statements,
+            self._launch_dims(),
+            fragment_tile_bytes(fn_def.body, statements) + exchange,
+        ):
+            raise metal_unsupported(
+                "the threadgroup buffers, with rounded float32 loads read as views, "
+                f"would not fit the threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
+            )
         if not tiles and not exchange:
             return []
         staged = least_threadgroup_bytes(fn_def.body, statements) + exchange
@@ -1890,6 +2090,7 @@ class MetalBackend(Backend):
         from .mpp_matmul import metal_unsupported
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_matmul import reads_narrowed_views
         from .mpp_registers import REGISTER_LOWERING
         from .mpp_registers import register_split
         from .mpp_support import mpp_available
@@ -1925,12 +2126,19 @@ class MetalBackend(Backend):
             for block in range(len(CompileEnvironment.current().block_sizes))
             if (tile_strategy.thread_extent_for_block_id(block) or 1) > 1
         }
+        self.mpp_plan_narrow = self.mpp_plan_views = False
         if metal_matmul(config) == "scalar":
             # Every matmul lowers on the scalar contraction (matmul_ops).
             self.mpp_plan = MppPlan()
         else:
             # MatmulFallback reads whether a failed pass's planner raised.
             self.mpp_plan_refused = True
+            self.mpp_plan_narrow = (
+                metal_matmul(config) == "fragment"
+                and metal_fragment_row_split(config) == 1
+                and not metal_fragment_share(config)
+                and not self.fragment_views_off
+            )
             # MPP builds the computed operands of ops one SIMD group runs in
             # registers (``mpp_registers``), which decides per group at codegen.
             self.mpp_plan = plan_mpp_matmuls(
@@ -1939,6 +2147,7 @@ class MetalBackend(Backend):
                 FragmentLowering(
                     hoist=metal_fragment_hoist(config),
                     share=metal_fragment_share(config),
+                    narrow=self.mpp_plan_narrow,
                 )
                 if metal_matmul(config) == "fragment"
                 else None,
@@ -1953,8 +2162,12 @@ class MetalBackend(Backend):
                 and not self.mpp_lines_off
                 and has_row_reductions(graphs)
                 else None,
+                functools.partial(_once_k, config),
             )
             self.mpp_plan_refused = False
+            self.mpp_plan_views = self.mpp_plan_narrow and reads_narrowed_views(
+                self.mpp_plan
+            )
             if (
                 metal_mpp_stage_nibbles(config)
                 and metal_matmul(config) == "mpp"
@@ -2742,6 +2955,8 @@ class MetalBackend(Backend):
         from .free_arange import check_free_arange_launch
         from .mpp_matmul import check_mpp_launch
         from .search_surface import metal_flat_threadgroup
+        from .search_surface import metal_tile_stash
+        from .tile_stash import TILE_STASH_GLOBAL
 
         if CompileEnvironment.current().settings.fast_math:
             # MSL emission takes the setting's max, min and folds.
@@ -2751,6 +2966,12 @@ class MetalBackend(Backend):
         if not CompileEnvironment.current().settings.fp_contraction:
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{NO_FP_CONTRACTION_GLOBAL} = True"
+            )
+        if metal_tile_stash(config.config):
+            # MSL emission stashes a tile loop's loads for the next loop over
+            # its tiles (``tile_stash``).
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{TILE_STASH_GLOBAL} = True"
             )
         # Static shapes only: a kernel compiled with dynamic ones runs one
         # shader at many sizes (an export's included), whose spans the

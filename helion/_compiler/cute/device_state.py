@@ -432,6 +432,13 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # it through the destination's transposed view, whose (rows, columns)
     # are the MMA's (M, N), the program's (N, M).
     transposed_output: bool = False
+    # Number of leading passthrough (block_size=1) batch axes on the output
+    # store (0 for rank-2, 1 for rank-3, 2 for rank-4 nested [1, 1] batches).
+    leading_passthrough_count: int = 0
+    # Row-group factor ``g > 1`` when ``tma_shifted`` groups contiguous odd-K
+    # rows of A as ``(M // g, g * K)`` and stores D as ``(M // g, N, g)``.
+    tma_shifted_row_group: int = 1
+    tma_shifted_m_size: int | None = None
     # Hybrid ``(128, 32) x 2 + (128, 16) x 1`` column-major TMA-store epilogue
     # for 16-bit CtaGroup.TWO tiles with ``bn % 32 == 16`` (``bn >= 48``).
     col_major_hybrid_32_16: bool = False
@@ -589,6 +596,15 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # per-CTA, 2 = cluster_n=2 half-row split + DSMEM peer broadcast with warp 7
     # forwarding a_coop_rx -> M-pair leader a_full).
     grouped_a_coop_n: int = 1
+    # Dedicated transform warps (4 or 8, starting at warp 8) for unified
+    # operand-A / operand-B prologues, plus optional cooperative N-cluster
+    # DSMEM A-sharing (``prologue_coop_n == 2``) using an idle control warp.
+    prologue_xform_warp_count: int = 0
+    prologue_coop_n: int = 1
+    # True when a 1-CTA TMEM-A launch allocates 256 TMEM columns and runs
+    # without ``setmaxregister`` so 2 CTAs co-reside per SM.
+    tmem_a_two_cta_per_sm: bool = False
+    has_side_k_reduction: bool = False
     persistence_model: str = "static_persistent"
     cluster_n: int = 1
     # K splits per output tile on the cluster's N lanes
@@ -848,7 +864,7 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         return self.grouped_a_producer_warp_begin + self.grouped_a_producer_warp_count
 
     @property
-    def role_warp_count(self) -> int:
+    def _base_ctrl_warp_end(self) -> int:
         return (
             self.epi_warp_count
             + 1
@@ -856,12 +872,52 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
             + self.scheduler_warp_count
             + self.c_input_warp_count
             + self.store_warp_count
+        )
+
+    @property
+    def has_prologue_coop_fwd_warp(self) -> bool:
+        return self.prologue_coop_n > 1
+
+    @property
+    def prologue_coop_fwd_warp_id(self) -> int:
+        assert self.has_prologue_coop_fwd_warp, (
+            "prologue_coop_fwd_warp_id requires prologue_coop_n > 1"
+        )
+        ctrl_end = self._base_ctrl_warp_end
+        assert ctrl_end < self.epi_warp_count + 4, (
+            "prologue_coop_fwd_warp_id requires a free slot in the control warpgroup"
+        )
+        return ctrl_end
+
+    @property
+    def has_prologue_xform_warps(self) -> bool:
+        return self.prologue_xform_warp_count > 0
+
+    @property
+    def prologue_xform_warp_begin(self) -> int:
+        base_ctrl = self._base_ctrl_warp_end + (
+            1 if self.has_prologue_coop_fwd_warp else 0
+        )
+        return ((base_ctrl + 3) // 4) * 4
+
+    @property
+    def prologue_xform_warp_end(self) -> int:
+        return self.prologue_xform_warp_begin + self.prologue_xform_warp_count
+
+    @property
+    def role_warp_count(self) -> int:
+        return (
+            self._base_ctrl_warp_end
             + (1 if self.has_grouped_a_coop_fwd_warp else 0)
             + self.grouped_a_producer_warp_count
+            + (1 if self.has_prologue_coop_fwd_warp else 0)
+            + self.prologue_xform_warp_count
         )
 
     @property
     def launched_warp_count(self) -> int:
+        if self.has_prologue_xform_warps:
+            return self.prologue_xform_warp_end
         # ``setmaxregister`` is warpgroup-uniform on Blackwell: all 4 warps in a
         # warpgroup must request a compatible register budget. Scheduler-backed
         # kernels therefore round the role count up to a full warpgroup. With
@@ -1480,6 +1536,26 @@ class CuteDeviceFunctionState:
     @property
     def tcgen05_grouped_a_producer_role_stmt_ids(self) -> frozenset[int]:
         return frozenset(self.tcgen05.grouped_a_producer_role_stmt_ids)
+
+    def register_tcgen05_prologue_xform_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark unified operand-A / operand-B prologue transform-warp work."""
+        self.tcgen05.prologue_xform_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    @property
+    def tcgen05_prologue_xform_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.prologue_xform_role_stmt_ids)
+
+    def register_tcgen05_prologue_coop_fwd_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark cooperative N-cluster DSMEM A-forwarding warp work."""
+        self.tcgen05.prologue_coop_fwd_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    @property
+    def tcgen05_prologue_coop_fwd_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.prologue_coop_fwd_role_stmt_ids)
 
     def register_tcgen05_epi_role_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Mark acc consumer and TMEM-to-GMEM store work for epilogue warps."""
