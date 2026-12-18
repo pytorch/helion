@@ -1246,6 +1246,19 @@ def _links(dot: int, group: int, *names: str) -> str:
     return ", ".join(_link(dot, group, name) for name in names)
 
 
+def _ring_skip(dot: int, group: int, owner: int, arrive: bool) -> ast.stmt:
+    """``group``'s producers' skip of ``dot``'s step (``ring_skip``), its
+    bytes counted under ``owner``'s; not ``arrive``: it only waits.  Its
+    record (``ExtendedAST._plan``) is ``group`` (``_pack_rewrite``)."""
+    links = _links(dot, group, "full", "empty", "step", "depth")
+    waits = "" if arrive else ", False"
+    skip = statement_from_string(
+        f"{ALIAS}.ring_skip({links}, {_link(dot, owner, 'bytes')}{waits})"
+    )
+    skip._plan = group  # pyrefly: ignore [missing-attribute]
+    return skip
+
+
 # The task channel: the weight producer claims each task once it issued the
 # previous one's loads, else a claimer partition claims one task ahead.
 _TASKS, _TASK_FULL, _TASK_EMPTY, _TASK_STEP = (
@@ -1266,6 +1279,25 @@ _RELEASE_DEPTH = 32
 def _acc(index: int) -> tuple[str, ...]:
     """Buffers, full and empty barriers and tile counter of accumulator ring."""
     return tuple(f"_helion_acc{k}{index}" for k in ("", "_full", "_empty", "_tile"))
+
+
+def _acc_wait(df: DeviceFunction, args: str) -> tuple[str, ast.stmt]:
+    """A split take's wait (``acc_take`` into ``acc_wait`` and ``acc_load``,
+    ``_acc_load``) for accumulator tiles ``args`` (``acc_wait``'s): its
+    result's name and statement."""
+    ready = df.new_var("acc_ready")
+    wait = gluon_ops.waiting(
+        f"{gluon_ops.ALIAS}.acc_wait({args})", gluon_ops.WaitRecord()
+    )
+    return ready, statement_from_string(f"{ready} = {{call}}", call=wait)
+
+
+def _acc_load(take: ast.Call, args: list[ast.expr]) -> None:
+    """``take`` (``acc_take``) as its split's load, ``acc_load`` of ``args``
+    (``_acc_wait``): a blocking wait whose counter steps next."""
+    cast("ast.Attribute", take.func).attr = "acc_load"
+    take.args = args
+    take._plan = gluon_ops.WaitRecord(blocking=True, counter=2)  # pyrefly: ignore [missing-attribute]
 
 
 def _held(index: int) -> tuple[str, ...]:
@@ -3084,14 +3116,7 @@ class RingLowering:
             # lands (``gluon_pipeline.sink_waits`` moves the wait to the first
             # statement reading it): a wait beside each load costs that load's
             # epilogue its overlap.
-            ready = self.device_function.new_var("acc_ready")
-            wait = statement_from_string(
-                f"{ready} = {{call}}",
-                call=gluon_ops.waiting(
-                    f"{gluon_ops.ALIAS}.acc_wait({full}, {tile})",
-                    gluon_ops.WaitRecord(),
-                ),
-            )
+            ready, wait = _acc_wait(self.device_function, f"{full}, {tile}")
             block.insert(block.index(marks[nodes[0]]["take"]), wait)
             last = len(nodes) - 1
             for i, (node, ring) in enumerate(zip(nodes, rings, strict=True)):
@@ -3105,14 +3130,8 @@ class RingLowering:
                     if i == 0
                     else f"{target} = {gluon_ops.ALIAS}.acc_slot({_acc(ring)[0]}, {tile})"
                 )
-                take = _ring_call(roles["take"], "acc_take")
-                assert take is not None
-                cast("ast.Attribute", take.func).attr = "acc_load"
-                take.args = [
-                    cast("ast.expr", expr_from_string(n))
-                    for n in (_acc(ring)[0], empty, tile, ready)
-                ]
-                take._plan = gluon_ops.WaitRecord(blocking=True, counter=2)  # pyrefly: ignore [missing-attribute]
+                take = cast("ast.Call", _ring_call(roles["take"], "acc_take"))
+                _acc_load(take, [_name(n) for n in (_acc(ring)[0], empty, tile, ready)])
                 for role in ("commit", "tile"):
                     if i == last:
                         ast_rename(roles[role], names)
@@ -3206,7 +3225,7 @@ class RingLowering:
                 # ``gluon_pipeline.sink_waits``): the take reads it.
                 counter = _link(mark.step, mark.group, "lstep")
                 at = block.index(take) + 1
-                tile = cast("ast.Call", _ring_call(take, "acc_load")).args[2]
+                tile = _arg(cast("ast.Call", _ring_call(take, "acc_load")), "tile")
                 if at < len(block) and _stored_names([block[at]]) == _names(tile):
                     at += 1
                 block.insert(at, statement_from_string(f"{counter} = {counter} + 1"))
@@ -3220,44 +3239,26 @@ class RingLowering:
         ``acc_wait`` and ``acc_load``).  The take frees the step's lane entry:
         its arguments positional (``sink_waits`` stops it at the counter's
         step, which reads one)."""
-        call = _ring_call(take, "acc_load")
-        if call is None:
-            call = _ring_call(take, "acc_take")
-            assert call is not None
-            buffers, full, empty, tile, *rest = call.args
-            ready = self.device_function.new_var("acc_ready")
-            keywords = {k.arg: k.value for k in call.keywords}
-            tiles = rest[1] if len(rest) > 1 else keywords.get("TILES", ast.Constant(1))
-            wait = statement_from_string(
-                f"{ready} = {{call}}",
-                call=gluon_ops.waiting(
-                    f"{gluon_ops.ALIAS}.acc_wait({ast.unparse(full)}, "
-                    f"{ast.unparse(tile)}, {ast.unparse(tiles)})",
-                    gluon_ops.WaitRecord(),
-                ),
-            )
+        call = _ring_call(take, "acc_load") or _ring_call(take, "acc_take")
+        assert call is not None
+        n, tiles = (
+            _given(call, k) or ast.Constant(v) for k, v in (("N", 0), ("TILES", 1))
+        )
+        if (given := _given(call, "ready")) is None:
+            full, tile = (ast.unparse(_arg(call, k)) for k in ("full", "tile"))
+            args = f"{full}, {tile}, {ast.unparse(tiles)}"
+            ready, wait = _acc_wait(self.device_function, args)
             block.insert(block.index(take), wait)
-            cast("ast.Attribute", call.func).attr = "acc_load"
-            call.args = [buffers, empty, tile, ast.Name(ready, ast.Load()), *rest]
-            call._plan = gluon_ops.WaitRecord(blocking=True, counter=2)  # pyrefly: ignore [missing-attribute]
         else:
-            ready = ast.unparse(call.args[3])
+            ready = ast.unparse(given)
             wait = next(
                 st
                 for st in block
                 if isinstance(st, ast.Assign) and _stored_names([st]) == {ready}
             )
-        keywords = {k.arg: k.value for k in call.keywords}
-        args = call.args
-        call.args = [
-            *args[:4],
-            args[4] if len(args) > 4 else keywords.get("N", ast.Constant(0)),
-            args[5] if len(args) > 5 else keywords.get("TILES", ast.Constant(1)),
-            *(
-                cast("ast.expr", expr_from_string(_link(mark.step, mark.group, link)))
-                for link in ("lempty", "lstep", "L")
-            ),
-        ]
+        kept = [_arg(call, k) for k in ("buffers", "empty", "tile")]
+        links = [_link(mark.step, mark.group, k) for k in ("lempty", "lstep", "L")]
+        _acc_load(call, [*kept, _name(ready), n, tiles, *map(_name, links)])
         call.keywords = []
         return ready, wait
 
@@ -4145,13 +4146,9 @@ class RingLowering:
                 group_puts[owner].add(_link(dot, owner, "bytes"))
                 expects[(dot, group)] = 0
                 # (Where the body passes, it arrives for a filled group.)
-                waits = ", False" if group in body_arrives.get(dot, ()) else ""
+                arrive = group not in body_arrives.get(dot, ())
                 skips.setdefault(_link(dot, lead, "step"), []).append(
-                    statement_from_string(
-                        f"{ALIAS}.ring_skip("
-                        f"{_links(dot, group, 'full', 'empty', 'step', 'depth')}, "
-                        f"{_link(dot, owner, 'bytes')}{waits})"
-                    )
+                    _ring_skip(dot, group, owner, arrive)
                 )
         # A filled step's own group's producers wait for its slot without
         # arriving (the body arrives): each producer stays in phase.
@@ -4160,13 +4157,7 @@ class RingLowering:
                 group_puts[site.group].add(_link(site.dot, site.group, "bytes"))
                 skips.setdefault(
                     _link(site.dot, min(dot_groups[site.dot]), "step"), []
-                ).append(
-                    statement_from_string(
-                        f"{ALIAS}.ring_skip("
-                        f"{_links(site.dot, site.group, 'full', 'empty', 'step', 'depth')}, "
-                        f"{_link(site.dot, site.group, 'bytes')}, False)"
-                    )
-                )
+                ).append(_ring_skip(site.dot, site.group, site.group, False))
         for step in sorted(passing):
             dot = passed[step]
             arrivals = len(body_arrives[dot])
@@ -4873,9 +4864,9 @@ class RingLowering:
             call = cast("ast.Call", cast("ast.Expr", statement).value)
             keys: dict[str, str] = {"J": j, "N": count, "PACK": str(k)}
             if _ring_call(statement, "ring_skip") is call:
-                # (The group it arrives for, by its links: a stand-in skip of a
+                # (The group it arrives for, its record: a stand-in skip of a
                 # group without producer counts its bytes under its owner's.)
-                group = int(cast("ast.Name", _arg(call, "full")).id.rsplit("_", 1)[1])
+                group = cast("int", statement._plan)  # pyrefly: ignore [missing-attribute]
                 if (key := (i // m, group)) in nbytes or key in skips:
                     continue
                 skips[key] = statement
