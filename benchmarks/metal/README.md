@@ -518,7 +518,11 @@ every engine (the report's figure):
   window at its end). The prompt's own first second is the workload's (a
   mixture-of-experts prefill runs below the top P-state even warm), so the
   appendix compares it with the same engine's first second on the run
-  directories' empty-cache prompt instead of judging it. The context's own heat
+  directories' empty-cache prompt instead of judging it, and names any
+  engine more than 0.15 P-states below, with its burst's end, the gap to
+  its prompt and its prompt's seconds (where an engine's clock fell, its
+  prompt ran slower and its own speedup over stock reads lower; where
+  stock's fell, the engines' read higher). The context's own heat
   stays out of the timed prompt (it runs before the cooldown): stock
   Transformers' context on Qwen3.5-27B GGUF takes 4 s, and run right
   before its prompt it capped most of it. It runs no checks:

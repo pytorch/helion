@@ -2778,11 +2778,28 @@ class TestReduction(unittest.TestCase):
                             "pp2048": {"start_pstate": starts[u["engine"]]}
                         }
                     }
+                    # The main run's Transformers + Helion units record each repetition's
+                    # own first second: the warm level takes the first's (P13.00, P12.90),
+                    # not the combined P12.80, and drops round 3, whose first has none.
+                    if d == main and u["engine"] == "helion":
+                        rec["diagnostics"]["measurements"]["pp2048"] = {
+                            "start_pstate": 12.8 if u["round"] < 3 else 12.0,
+                            "rep_starts": {
+                                1: [13.0, 12.6],
+                                2: [12.9, 12.6],
+                                3: [None, 12.0],
+                            }[u["round"]],
+                        }
                     if d == pdir:
+                        # Uneven burst ends and gaps, their medians (P13.00, 8 ms) in
+                        # different rounds: neither a mean nor one round's value.
                         rec["diagnostics"]["measurements"]["pp2048"] |= {
                             "clock_up": True,
                             "burst": True,
-                            "clock_up_ends": [13.0],
+                            "clock_up_ends": [{1: 13.0, 2: 12.9, 3: 13.1}[u["round"]]],
+                            "clock_up_gaps": [
+                                {1: 0.002, 2: 0.030, 3: 0.008}[u["round"]]
+                            ],
                         }
                 # One counted prefill-only unit ended hot (waived by its clock-up's end).
                 if d == pdir and u["engine"] == "stock" and u["round"] == 2:
@@ -2828,11 +2845,24 @@ class TestReduction(unittest.TestCase):
         )
         self.assertIn("wait for a 90 s GPU cooldown", md)
         self.assertIn(
-            "Llama-3.1-8B Q4_K_M Transformers + Helion P12.70 (warm P13.00)", md
+            "Llama-3.1-8B Q4_K_M Transformers + Helion P12.70 (warm P12.95)", md
         )
+        # The listed engine comes with its burst's end and gap to the prompt, and the bias's
+        # direction.
         self.assertEqual(
             summary["prefill_cold_starts"],
-            ["Llama-3.1-8B Q4_K_M Transformers + Helion P12.70 (warm P13.00)"],
+            [
+                (
+                    "Llama-3.1-8B Q4_K_M Transformers + Helion P12.70 (warm P12.95; burst end "
+                    "P13.00, 8 ms before the prompt; prompt 0.931 s)"
+                )
+            ],
+        )
+        self.assertIn(
+            "Where a listed engine's clock fell, its prompt ran slower and its own speedup "
+            "over stock reads lower; where stock's fell, the engines' read higher; where both "
+            "are listed, their relative slowdowns decide the net direction.",
+            md,
         )
         self.assertIn("More than 0.15 P-states below its warm start (a difference", md)
         self.assertIn("prompts' own difference): Llama-3.1-8B Q4_K_M", md)
@@ -2849,7 +2879,7 @@ class TestReduction(unittest.TestCase):
         # against that directory's.
         self.assertIn(
             "stock Transformers, round 2 of the prefill-only run (ended fair; pp2048 "
-            "clock-up end P13.00, probe P12.70, full-clock level P13.00).",
+            "clock-up end P12.90, probe P12.70, full-clock level P13.00).",
             md,
         )
         with self.assertRaisesRegex(ValueError, "is no prefill-only run"):

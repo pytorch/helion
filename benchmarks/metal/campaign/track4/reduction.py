@@ -70,8 +70,9 @@ CHECK_PHASES = ("reference", "dense", "check")
 # under a thermal cap (median over the counted rounds; ``first_rep_capped``).
 CAPPED_SHARE = 0.05
 # A re-timed prefill whose prompt's first second averages more than this many P-states below
-# the same engine's warm first repetition on the same checkpoint is named in the appendix
-# (``cold_prefill_starts``).
+# the same engine's warm first repetition on the same checkpoint (its own first second, or the
+# first second of its timed repetitions where the unit recorded no repetition's own) is named
+# in the appendix (``cold_prefill_starts``).
 COLD_START_MARGIN = 0.15
 # Megabytes per page of vm_stat's counters (16 KiB pages on Apple silicon).
 PAGE_MB = 16384 / 1e6
@@ -771,22 +772,43 @@ def first_rep_capped(
     (``share``); ``listed`` when that reaches ``CAPPED_SHARE``.  An engine none of whose rounds
     has a span and a cap reading is kept with ``rounds`` 0, unjudged.  A capped repetition runs
     slower than at full clocks.  ``start_pstate``: the median over the counted rounds of the
-    repetition's first-second P-state (``campaign.start_of``), where the unit recorded it."""
+    repetition's own first-second P-state (``rep_starts``; for a unit without them, the first
+    second of its timed repetitions together, ``campaign.start_of``), where the unit recorded
+    it.  ``prompt_s``: the median of the repetition's seconds over the counted rounds.  For a
+    prefill-only run's burst engines, the medians of the burst's end P-state
+    (``clock_up_end``) and of its gap to the prompt (``clock_up_gap_s``)."""
     out = []
     counted = [x["round"] for x in rounds]
     for engine in engines_of(name):
         for label in sorted(FIRST_REP):
-            capped, seconds, starts = [], [], []
+            capped, seconds, starts, ends, gaps, prompts = [], [], [], [], [], []
             for r in counted:
                 rec = recs["time"][r][engine][-1]
+                diag = ((rec.get("diagnostics") or {}).get("measurements") or {}).get(
+                    label
+                ) or {}
+                # The first repetition's own first second; the combined first second only for
+                # a unit that records no repetition's own (a round whose first has no reading
+                # is left out).
                 start = (
-                    ((rec.get("diagnostics") or {}).get("measurements") or {}).get(
-                        label
-                    )
-                    or {}
-                ).get("start_pstate")
+                    diag["rep_starts"][0]
+                    if diag.get("rep_starts")
+                    else diag.get("start_pstate")
+                )
                 if start is not None:
                     starts.append(start)
+                # A prefill-only run's burst: its end P-state and its gap to the prompt.
+                end = (diag.get("clock_up_ends") or [None])[0]
+                if end is not None:
+                    ends.append(end)
+                gap = (diag.get("clock_up_gaps") or [None])[0]
+                if gap is not None:
+                    gaps.append(gap)
+                prompt = (
+                    rec["result"]["measurements"][label].get("seconds") or [None]
+                )[0]
+                if prompt is not None:
+                    prompts.append(prompt)
                 spans = rec["result"]["measurements"][label].get("spans")
                 if not spans:
                     continue
@@ -810,6 +832,9 @@ def first_rep_capped(
                     "rounds": len(capped),
                     "listed": share is not None and share >= CAPPED_SHARE,
                     "start_pstate": statistics.median(starts) if starts else None,
+                    "clock_up_end": statistics.median(ends) if ends else None,
+                    "clock_up_gap_s": statistics.median(gaps) if gaps else None,
+                    "prompt_s": statistics.median(prompts) if prompts else None,
                 }
             )
     return out
@@ -1020,8 +1045,9 @@ def with_phase_run(
     units = v[capped]
     if phase == "prefill":
         # Each engine's warm level: its first repetition's first-second P-state in the run
-        # directory (``warm_start_pstate``), beside the prefill-only run's prompt start, whose
-        # clock-up the post-check judged but not the prompt itself.
+        # directory (``warm_start_pstate``; ``first_rep_capped``'s ``start_pstate``), beside the
+        # prefill-only run's prompt start, whose clock-up the post-check judged but not the
+        # prompt itself.
         warm = {(u["engine"], u["label"]): u.get("start_pstate") for u in p[capped]}
         units = [
             {**u, "warm_start_pstate": warm.get((u["engine"], u["label"]))}
@@ -2103,7 +2129,8 @@ def prefill_runs_text(
         "full-clock level is the probe burst's last half second"
         + (f": P{', '.join(f'{x:.2f}' for x in fulls)}" if fulls else "")
         + ". Median first-second P-state of the timed prompts, against the same engine's "
-        "first second of timed prompts in the run directories (warm"
+        "first timed prompt's own first second in the run directories (where not recorded, "
+        "the first second of its timed prompts together; warm"
         + (
             f", on a different prompt: the first 2048 tokens into an empty cache, where the "
             f"prefill-only run's follow a {context}-token context"
@@ -2117,7 +2144,11 @@ def prefill_runs_text(
         + (
             f" More than {COLD_START_MARGIN:g} P-states below its warm start (a difference "
             "to look into: a clock that fell between the clock-up and the prompt, or the "
-            "prompts' own difference): " + "; ".join(cold) + "."
+            "prompts' own difference): "
+            + "; ".join(cold)
+            + ". Where a listed engine's clock fell, its prompt ran slower and its own speedup "
+            "over stock reads lower; where stock's fell, the engines' read higher; where both "
+            "are listed, their relative slowdowns decide the net direction."
             if cold
             else (
                 f" No engine started more than {COLD_START_MARGIN:g} P-states below its warm "
@@ -2130,15 +2161,22 @@ def prefill_runs_text(
     )
 
 
-def prefill_start_text(p: dict[str, Any], u: dict[str, Any]) -> str:
-    """A re-timed prefill's prompt start, with its warm start when the run directory has it."""
+def prefill_start_text(
+    p: dict[str, Any], u: dict[str, Any], more: tuple[str, ...] = ()
+) -> str:
+    """A re-timed prefill's prompt start, with its warm start when the run directory has it
+    and the ``more`` parts, in one parenthesis."""
+    parts = [
+        *(
+            [f"warm P{u['warm_start_pstate']:.2f}"]
+            if u.get("warm_start_pstate") is not None
+            else []
+        ),
+        *more,
+    ]
     return (
         f"{p['check']['model']} {ENGINE_NAMES[u['engine']]} P{u['start_pstate']:.2f}"
-        + (
-            f" (warm P{u['warm_start_pstate']:.2f})"
-            if u.get("warm_start_pstate") is not None
-            else ""
-        )
+        + (f" ({'; '.join(parts)})" if parts else "")
     )
 
 
@@ -2146,9 +2184,27 @@ def cold_prefill_starts(per: list[dict[str, Any]]) -> list[str]:
     """The re-timed prefills whose prompt started more than ``COLD_START_MARGIN`` P-states
     below the same engine's warm start on the same checkpoint (the run directory's empty-cache
     prompt): a difference to look into, as a clock that fell between the clock-up and the
-    prompt, which the post-check would not see, would show here."""
+    prompt, which the post-check would not see, would show here.  Each with its warm start,
+    its burst's end and gap to the prompt (burst engines) and its median prompt seconds."""
     return [
-        prefill_start_text(p, u)
+        prefill_start_text(
+            p,
+            u,
+            tuple(
+                x
+                for x in (
+                    f"burst end P{u['clock_up_end']:.2f}, "
+                    f"{u['clock_up_gap_s'] * 1000:.0f} ms before the prompt"
+                    if u.get("clock_up_end") is not None
+                    and u.get("clock_up_gap_s") is not None
+                    else "",
+                    f"prompt {u['prompt_s']:.3f} s"
+                    if u.get("prompt_s") is not None
+                    else "",
+                )
+                if x
+            ),
+        )
         for p in per
         if p.get("prefill_run")
         for u in p["first_rep_capped"]
