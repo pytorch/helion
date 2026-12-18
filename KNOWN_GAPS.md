@@ -9893,6 +9893,14 @@ these labelled lines.
   Reference mode does not follow: it stores the elements in range only, and
   a load returns the edge element.
 
+  Explicit coordinates on a size-one input can also disagree. For a
+  four-lane `hl.arange(4)`, Triton and ordinary CuTe can broadcast the
+  only element. CuTe computed fragments and masked eager loads check
+  physical bounds. Computed-fragment stores also check physical bounds.
+  Bare tile loads in eager mode broadcast the singleton to each live
+  lane and apply the per-lane mask, as compiled tile loads do. Triton
+  and eager already differed on singleton loads at `362b7b182`.
+
   CuTe also checks an index as the kernel's index type holds it, after the
   arithmetic that made it. Under the default 32-bit index type a flat index
   far outside a tensor wraps and can land on elements the tensor holds: the
@@ -9954,7 +9962,9 @@ these labelled lines.
   load and store of every backend, whose generated code and timing change.
 - Pinned by: reference mode's side only (no test holds the compiled store),
   in
-  `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`;
+  `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`
+  and `test_singleton_tile_load_does_not_expand_explicit_coordinates`
+  in the same class;
   the placed worklist's rows in
   `test/test_cute_grouped_row_placement.py::test_placed_rows_are_the_rows_of_the_source`;
   the wrapped flat index in
@@ -11789,34 +11799,14 @@ these labelled lines.
   Which of the two `autotune_multi` should do is the user's decision.
 - Pinned by: none.
 
-## ref-eager-singleton-tile-load
-
-- Area: Eager indexing and Triton and CuTe loads of a statically known
-  size-one axis, including CuTe computed fragments.
-- What is wrong: With `x = torch.ones(1)` and `hl.tile(4, block_size=4)`,
-  the compiled bare-tile load broadcasts across all four live lanes and
-  sums to 4. Eager mode slices the tensor and sums to 1. An explicit
-  all-true lane mask gives the same discrepancy. With an explicit coordinate
-  tensor such as `hl.arange(4)`, Triton and ordinary CuTe can still broadcast
-  a singleton, whereas computed fragments and masked eager loads check
-  physical bounds. Computed-fragment tile stores also check physical bounds.
-- Since: Triton and eager already differed on main at `362b7b182`.
-  Ordinary CuTe already broadcast these loads. Computed CuTe fragments
-  now use the same rule when the input extent is provably one.
-- Why deferred: Matching the documented compiled load requires changing
-  eager tile slicing and explicit-mask evaluation together. It would
-  change the ref-mode results of existing programs; the user asked to
-  keep the documented compiled rule and track the eager change separately.
-- Pinned by: `test_singleton_tile_broadcast_feeds_fragment_sum_and_scan`
-  and `test_masked_singleton_tile_applies_each_lane_mask` in
-  `test/test_cute_fragment_value_codegen.py` check the compiled rule.
-  No test requires the eager discrepancy.
-
 ## ref-eager-block-sized-accumulator-beside-a-clipped-tile
 
 - Area: ref-eager mode (`HELION_INTERPRET=1`, `helion.RefMode.EAGER`), every
-  backend: an element-wise op between a tensor sized by a registered block
-  size and the tile of a loop over that block size.
+  backend: combining a tensor sized by a registered block or by
+  `tile.block_size` with a value holding only the tile's live lanes,
+  including masked and unmasked loads. This affects element-wise
+  operations and consumers that require equal lengths on a shared
+  axis, including `torch.stack` and `torch.cat`.
 - What is wrong: in ref mode `hl.register_block_size(n)` is the whole extent
   `n`, while a tile of `hl.tile(0, end, block_size=block)` stops at `end`.
   `RefModeTorchFunctionMode._handle_binary_op` adds such operands over
@@ -11839,6 +11829,37 @@ these labelled lines.
   non-singleton dimension 1`, and with `lengths = [1, 16, 0, 16]` the row of
   length 1 broadcasts its one element across the accumulator and sums to 16
   times its value. Compiled code computes the masked sums.
+
+  The same happens in a one-lane tail with a fixed block size. For
+  `x = torch.ones(5)` and `out = torch.empty_like(x)`:
+
+  ```python
+  for t in hl.tile(5, block_size=4):
+      lane = hl.arange(t.block_size)
+      out[t] = (x[t] * (lane + 1)).sum()
+  ```
+
+  The last element is 10 instead of 1, reproduced at `ab8b7aabb`.
+  A masked read `hl.load(x, [t], extra_mask=t.begin + lane < 5)`
+  now also has the one live lane. A block-wide mask used to give
+  that read four elements, the last three zero, making the product
+  sum to 1 by cancellation. Keeping such zeros in the load gives
+  `v.amin()` of 0 instead of 1 at the same revision. Accumulators
+  such as `hl.zeros([t.block_size])` also trigger the broadcast.
+
+  Where the operation needs equal lengths, it raises. With the same
+  loop, `out = torch.empty(2, 5)` and `v = x[t]`, either of
+
+  ```python
+  out[:, t] = torch.stack((v, lane.float()))
+  out[:, t] = torch.cat((v[None, :], lane[None, :].float()), dim=0)
+  ```
+
+  raises for lengths 1 and 4 on the last tile, measured at `aba75086d`.
+  The masked read above now does too. It used to stack or concatenate
+  four elements and let the store drop the last three. A reshape of
+  the live value to the tile can fail for the same reason
+  (`ref-eager-partial-tile-size-sums-padding`).
 - Since: reproduced on `main` at `4c10a917f`.
 - Why deferred: ref mode infers tiling from tensor shapes, and a tile
   clipped to one element is indistinguishable from a broadcast dimension.
@@ -15627,7 +15648,12 @@ these labelled lines.
   elements) turns `x[tile][:, None].expand(tile, 8).reshape(tile, -1)`
   from an error into rows sorted wrongly (sums of 6, 10, 14 for 8, 16, 24),
   and `x[row][:, None].expand(row, col).view(row, col)` with a live row and
-  a padded column still raises, measured. A fix has to carry each tile
+  a padded column still raises, measured. Using live lengths throughout
+  those size arguments also breaks working code that mixes a tile with
+  its block size. With three live lanes of four,
+  `torch.ones([tile]).reshape(tile.block_size)` then raises for a
+  three-element input, and `torch.ones([tile, 1]) + torch.ones([tile.block_size, 2])`
+  raises for sizes three and four. A fix has to carry each tile
   axis's extent through the factories, the size arguments and the binary
   ops alike: a redesign of ref mode's tile sizes, with a pass over the
   ref-eager suite.
