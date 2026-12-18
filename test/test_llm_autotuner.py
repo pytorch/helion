@@ -1899,6 +1899,11 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 self.assertIs(breakdown["second_stage_traced"], traced)
                 self.assertIs(breakdown["second_stage_replayed"], replayed)
                 self.assertEqual(breakdown["llm_seed_objective"], 0.0076)
+                # A seed retired during stage two cannot contribute a
+                # low-water timing to a best-of-K trial's summary.
+                hybrid._finalize_stage_metrics(llm_stage, None, 1.0, second_stage, 2.0)
+                self.assertEqual(hybrid.best_perf_so_far, 0.0080)
+                self.assertIsNone(hybrid.hybrid_stage_breakdown["llm_seed_objective"])
                 self.assertEqual(breakdown["second_stage_objective"], 0.0080)
 
     @onlyBackends(["triton", "cute"])

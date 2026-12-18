@@ -284,7 +284,9 @@ def test_explicit_find_handoff_does_not_start_automatic_pipeline(
         nested, **kwargs
     )
     monkeypatch.setattr(
-        handoff._HandoffSession, "confirm", lambda self, extra: case.point.finalists
+        handoff._HandoffSession,
+        "confirm",
+        lambda self, extra, *, trial_faults=None: case.point.finalists,
     )
     result = handoff.find_handoff(case.search, skip_cache=True)
     assert result.config == case.selected

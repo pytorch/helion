@@ -55,6 +55,7 @@ from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+from helion.autotuner.benchmark_provider import _FaultedKernels
 from helion.autotuner.benchmarking import CUDA_EVENT_TICK_US
 from helion.autotuner.benchmarking import KERNEL_TRACE_TICK_US
 from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
@@ -1474,6 +1475,23 @@ class TestSearchRandomState(TestCase):
         return BaseSearch(cast("_AutotunableKernel", kernel), ())
 
     @pytest.mark.cpu_only
+    def test_new_provider_sees_retired_configs_during_construction(self) -> None:
+        search = self._search(7)
+        faults = _FaultedKernels()
+        faults.configs.add(helion.Config(block_sizes=[64]))
+        search._faulted = faults
+
+        def baseline(provider):
+            self.assertIs(provider._faulted, faults)
+            return None, [], None
+
+        with patch.object(LocalBenchmarkProvider, "_compute_baseline", baseline):
+            try:
+                search._prepare()
+            finally:
+                search._restore_caller_random_state()
+
+    @pytest.mark.cpu_only
     def test_the_search_draws_from_its_seed_and_puts_the_callers_stream_back(
         self,
     ) -> None:
@@ -1523,7 +1541,9 @@ class TestSearchRandomState(TestCase):
         random.seed(3)
         search = self._search(7)
         cache = SimpleNamespace(
-            _autotuner_factory=lambda: search, _best_of_k_trials_read_replays=False
+            _autotuner_factory=lambda: search,
+            _trial_faults=None,
+            _best_of_k_trials_read_replays=False,
         )
         with (
             skip_accuracy_baseline(),
@@ -2572,6 +2592,7 @@ class TestCandidateTimer(TestCase):
         cache = SimpleNamespace(
             _autotuner_factory=lambda: trial,
             _format_performance=str,
+            _trial_faults=None,
             _best_of_k_trials_read_replays=False,
             autotuner=None,
         )
@@ -2615,6 +2636,7 @@ class TestCandidateTimer(TestCase):
                 search.benchmark_batch = benchmark_batch  # pyrefly: ignore[bad-assignment]
                 cache = SimpleNamespace(
                     _autotuner_factory=lambda search=search: search,
+                    _trial_faults=None,
                     _best_of_k_trials_read_replays=trials_read_replays,
                 )
                 with (
@@ -3809,8 +3831,10 @@ class TestCandidateTimer(TestCase):
             )
             self.assertEqual(jobs, [1])
             self.assertFalse(search.traces_candidates)
-            self.assertEqual(failed.perfs, [0.0076, math.inf])
+            self.assertEqual(failed.perfs, [math.inf])
             self.assertEqual(other.perfs, [0.080])
+            self.assertEqual(search.best_perf_so_far, 0.080)
+            self.assertEqual(search._finalist_history_perf(failed), math.inf)
             self.assertIs(min((failed, other), key=operator.attrgetter("perf")), other)
             self.assertIn("the autotune budget ran out", search.log.call_args.args[0])
 
@@ -3825,14 +3849,14 @@ class TestCandidateTimer(TestCase):
             self.assertEqual(jobs, [1, 2])
             self.assertFalse(search.traces_candidates)
             self.assertEqual(read.perfs, [0.0076])
-            self.assertEqual(failed.perfs, [0.0086, math.inf])
+            self.assertEqual(failed.perfs, [math.inf])
             self.assertEqual(cut.perfs, [0.0096])
             self.assertEqual(search.best_perf_so_far, 0.0076)
             self.assertEqual(
                 history,
                 [
-                    {1: [0.0076], 2: [0.0086, math.inf], 3: [0.0096]},
-                    {2: [0.0086, math.inf]},
+                    {1: [0.0076], 2: [math.inf], 3: [0.0096]},
+                    {2: [math.inf]},
                 ],
             )
             self.assertIn("the autotune budget ran out", search.log.call_args.args[0])
@@ -3847,12 +3871,12 @@ class TestCandidateTimer(TestCase):
             self.assertFalse(search.traces_candidates)
             self.assertEqual(
                 [member.perfs for member in members],
-                [[0.0076, math.inf], [0.0086], [0.0096]],
+                [[math.inf], [0.0086], [0.0096]],
             )
             self.assertEqual(
                 history,
                 [
-                    {1: [0.0076, math.inf], 2: [0.0086], 3: [0.0096]},
+                    {1: [math.inf], 2: [0.0086], 3: [0.0096]},
                     {2: [0.0086]},
                 ],
             )
@@ -4175,6 +4199,78 @@ class TestCandidateTimer(TestCase):
                 ],
                 [2],
             )
+
+    @pytest.mark.cpu_only
+    def test_failed_retiming_retires_external_surrogate_labels(self) -> None:
+        search = object.__new__(LFBOTreeSearch)
+        search.config_gen = Mock()
+        search.config_spec = SimpleNamespace(
+            backend=SimpleNamespace(generated_source_hash=lambda fn: fn())
+        )
+        search.train_configs = None
+        search.train_x, search.train_y, search._train_members = [], [], []
+        configs = [helion.Config(num_warps=warps) for warps in (1, 2, 4)]
+        search.seed_training_data(
+            [
+                BenchmarkResult(config, lambda name=name: name, 1.0, "ok", None)
+                for config, name in zip(configs, ("a", "b", "c"), strict=True)
+            ]
+        )
+        search._invalidate_rebenchmark_training_targets({configs[0]}, {"b"})
+        search._sync_training_labels()
+        self.assertEqual(search.train_y, [math.inf, math.inf, 1.0])
+        search.log = Mock()
+        search._discard_event_readings()
+        self.assertEqual(search.train_y, [math.inf, math.inf])
+
+    @pytest.mark.cpu_only
+    def test_batched_evolution_does_not_promote_a_faulted_duplicate(self) -> None:
+        search = object.__new__(DifferentialEvolutionSearch)
+        search.config_spec = SimpleNamespace(
+            backend=SimpleNamespace(
+                generated_source_hash=lambda fn: None,
+                collapses_generated_source_aliases=lambda config_spec: False,
+            )
+        )
+        search.log = Mock(trace_enabled=False)
+        search.best_perf_so_far = 1.0
+        search.immediate_update = False
+
+        def member(block: int, time: float) -> PopulationMember:
+            return PopulationMember(
+                lambda: None,
+                [time],
+                (block,),
+                helion.Config(block_sizes=[block]),
+                status="ok",
+            )
+
+        first, second = member(16, 1.1), member(32, 5.0)
+        search.population = [first, second]
+        # Both children are timed before either comparison. The second
+        # child's parent is too slow to trigger another verification.
+        children = [member(64, 1.0), member(64, 1.0)]
+        search._benchmark_mutation_batch = Mock(return_value=children)
+        search._isolated_rebenchmark_results = Mock(
+            return_value=[IsolatedBenchmarkFailure("error"), 1.3]
+        )
+        search.benchmark_provider = Mock()
+        search.kernel = SimpleNamespace(env=SimpleNamespace(process_group_name=None))
+        search.settings = Settings(autotune_log_level=logging.CRITICAL)
+        with patch.object(
+            search, "should_rebenchmark", side_effect=lambda m: m.perf < 1.5
+        ):
+            self.assertEqual(search.evolve_population(), 0)
+        self.assertEqual(search.population, [first, second])
+        self.assertEqual(children[1].perfs, [math.inf])
+        self.assertEqual(search.best_perf_so_far, 1.1)
+        # A later confirmation round can reuse its original list. Only
+        # the healthy member should be sent to the timer.
+        search._isolated_rebenchmark_results.return_value = [1.4]
+        search.rebenchmark([*children, first], allow_single=True)
+        self.assertEqual(
+            search._isolated_rebenchmark_results.call_args.args[0], [first]
+        )
 
     @pytest.mark.cpu_only
     def test_a_search_without_a_verification_compares_on_one_timer(self) -> None:
