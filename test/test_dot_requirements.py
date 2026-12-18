@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 from typing import cast
 import unittest
@@ -3254,6 +3256,44 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
             self.assertIn("make_umma_async_pipeline(", code)
             self.assertIn("make_tma_umma_pipeline(", code)
             self.assertIn("PipelineTmaStore.create", code)
+
+    def test_xpu_min_dot_size_reads_the_requested_device(self) -> None:
+        """The XPU minimum is cached on the device it was asked about."""
+        requested = torch.device("xpu", 1)
+        seen: list[torch.device] = []
+
+        class _Props:
+            vendor = "test"
+
+            def __dir__(self) -> list[str]:
+                return ["vendor"]
+
+        def get_device_properties(device: torch.device) -> _Props:
+            seen.append(device)
+            return _Props()
+
+        def min_dot_size_xpu(info: dict[str, object]) -> object:
+            self.assertEqual(info.get("vendor"), "test")
+
+            def sizes(lhs: object, rhs: object) -> tuple[int, int, int]:
+                return (4, 8, 16)
+
+            return sizes
+
+        intel = ModuleType("triton.backends.intel.compiler")
+        intel.min_dot_size = min_dot_size_xpu  # type: ignore[attr-defined]
+        _compat._min_dot_size.cache_clear()
+        try:
+            with (
+                patch.object(torch.xpu, "is_available", lambda: True),
+                patch.object(torch.xpu, "get_device_properties", get_device_properties),
+                patch.dict(sys.modules, {"triton.backends.intel.compiler": intel}),
+            ):
+                got = _compat.min_dot_size(requested, torch.float32, torch.float32)
+            self.assertEqual(seen, [requested])
+            self.assertEqual(got, (4, 8, 16))
+        finally:
+            _compat._min_dot_size.cache_clear()
 
 
 @onlyBackends(["pallas"])
