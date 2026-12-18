@@ -142,7 +142,7 @@ def _root_configs(
                 requested.update(copy.deepcopy(held))
                 root.config_spec.prepare_override_normalization(requested, held)
         # A producer task runs inside the consumer's launch: it has no grid
-        # dependency of its own to wait for.  The consumer keeps its choice.
+        # dependency of its own to wait for.
         # And a task is the row of its ticket: no order of a flat grid's
         # tiles (``cute_mixed_tile_order``) may remap the task it is told,
         # or the warp would write one row and count another as complete.
@@ -153,6 +153,10 @@ def _root_configs(
         if fix_invalid:
             normalized = dict(requested)
             root.config_spec.normalize(normalized, _fix_invalid=True)
+            # A block-scaled companion uses a single ticket protocol for the
+            # whole grid. Only a standalone batch can launch as a dependent.
+            if normalized.get("cute_scaled_mma") and normalized.get(LAUNCH_PDL_KEY):
+                normalized[LAUNCH_PDL_KEY] = False
         else:
             normalized = dict(root.config_spec.normalized_config(requested).config)
         result.append(normalized)

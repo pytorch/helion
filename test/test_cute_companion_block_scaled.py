@@ -838,6 +838,16 @@ def test_host_wrapper_proves_the_join_again(form: str) -> None:
 
 
 @cpu_render
+def test_companion_search_clears_a_standalone_consumers_launch() -> None:
+    bound = _bind(_KERNELS["plain"])
+    config = dict(gathered_mxfp8_config(K // 4, cute_pdl=True).config)
+    bound.config_spec.normalize(config, _fix_invalid=True)
+    (source,) = stage_sources(bound.to_code(helion.Config(**config)))
+    (plan,) = wrapper_plans(source)
+    assert plan["pdl"] is False
+
+
+@cpu_render
 def test_knobs_stay_inside_the_consumers_form() -> None:
     bound = _bind(_KERNELS["plain"])
     state = companion_state_of(bound.config_spec)
@@ -852,6 +862,8 @@ def test_knobs_stay_inside_the_consumers_form() -> None:
     _, plan = _joined(knobs=(("warps", 1),))
     assert bound.config_spec.normalized_config(one).config[CHUNK_KEY] == 32
     assert plan["companion"]["warps"] == 1
+    with pytest.raises(exc.BackendUnsupported, match="requires cute_pdl=False"):
+        bound.to_code(gathered_mxfp8_config(K // 4, cute_pdl=True))
 
 
 def _unaligned_fn(

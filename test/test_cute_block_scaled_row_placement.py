@@ -352,7 +352,9 @@ def test_a_placement_whose_batch_count_is_a_device_value_binds(static: bool) -> 
 
 def test_search_repairs_pipeline_only_for_two_proved_native_destinations() -> None:
     with cpu_target():
-        bound = cpu_bind(batched_contraction, placed_operands("cpu"))
+        bound = cpu_bind(
+            batched_contraction, placed_operands("cpu", groups=16, columns=256)
+        )
         spec = bound.config_spec
         assert spec.cute_scaled_owned_rows
         original = batched_config().config | {
@@ -370,9 +372,24 @@ def test_search_repairs_pipeline_only_for_two_proved_native_destinations() -> No
         assert changed["cute_scaled_persistent"] is True
         assert changed["cute_scaled_cluster_m"] == 1
         assert changed["cute_scaled_stages"] == 3
-        assert changed["cute_pdl"] is False
+        # The repaired product now has one CTA per tile, so it can keep PDL.
+        assert changed["cute_pdl"] is True
+        (plan,) = wrapper_plans(bound.to_code(Config.from_dict(changed)))
+        assert plan["pdl"] is True and plan["cluster_m"] == 1
         assert changed["block_sizes"] == original["block_sizes"]
         assert changed["cute_scaled_tile_n"] == changed["cute_scaled_tile_k"] == 256
+        # A placed pair cannot use PDL. When repair keeps PDL on one
+        # CTA, the second accumulator is still legal.
+        overlap = batched_config().config | {
+            "cute_pdl": True,
+            "cute_scaled_cluster_m": 2,
+            "cute_scaled_accumulator_stages": 2,
+        }
+        spec.normalize(overlap, _fix_invalid=True)
+        (single,) = wrapper_plans(bound.to_code(Config.from_dict(overlap)))
+        assert single["pdl"] and single["cluster_m"] == 1
+        assert single["accumulator_stages"] == 2
+
         # Explicit requests and non-native paths are never silently rewritten.
         strict = dict(original)
         spec.normalize(strict)

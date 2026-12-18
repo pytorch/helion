@@ -475,7 +475,12 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 and paired_direct_tiles(m, n, k, ctx.plan_int("bn"), ctx.plan_int("bk"))
             )
             and plan.get("persistent") is True
-            and plan.get("pdl") is False
+            and (
+                plan.get("pdl") is False
+                or plan.get("pdl") is True
+                and ctx.plan_int("cluster_m") == 1
+                and "companion" not in plan
+            )
             and k % ctx.plan_int("bk") == 0
             and n % 128 == 0
             and n % ctx.plan_int("bn") == 0

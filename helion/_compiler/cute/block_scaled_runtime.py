@@ -1252,12 +1252,19 @@ class Sm100BlockScaledGemm:
             assert warps in (1, 2)
             assert self.direct_mxfp8 and row_prefix_indices is not None and not pdl
             self.threads += 32 * warps
-        # Programmatic dependent launch: the preparation kernel triggers its
-        # dependents at its start, so this kernel's prologue (barrier and
-        # pipeline init, TMEM allocation, descriptor prefetch) overlaps the
-        # preparation; the TMA producer waits for its completion before the
-        # first workspace load.
+        # The batched form reads metadata in every warp at entry. The 2-D
+        # form can wait per role, overlapping the prologue with preparation.
+        # This launch owns the release after TMEM allocation. Generic
+        # cute_pdl_release and cute_pdl_spread do not change the schedule.
         self.pdl = pdl
+        self.batched_pdl = pdl and block_scaled_batch_size is not None
+        assert not self.batched_pdl or (
+            self.in_place_operands
+            and self.lhs_mode == self.rhs_mode == "direct"
+            and row_prefix_indices == (1, 0)
+            and cluster_m == 1
+            and persistent
+        )
         self.operand_dtype = (
             cutlass.Float4E2M1FN
             if operand_format in ("nvfp4", "mxfp4")
@@ -2117,6 +2124,11 @@ class Sm100BlockScaledGemm:
         companion: tuple = (),
         dual_b_tma: tuple = (),
     ) -> None:
+        if cutlass.const_expr(self.batched_pdl):
+            # Every warp can read batch bounds, K prefixes or route metadata
+            # before it has a pipeline role. Wait even on the idle-exit path.
+            # The usual in-place trigger follows TMEM allocation below.
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.companion is not None):
             # The CTA is counted before any thread of it can ask which launch
             # this is: the sync orders the count ahead of every such read.
@@ -2154,7 +2166,7 @@ class Sm100BlockScaledGemm:
         live = None
         if cutlass.const_expr(bounds is not None and not self.pooled):
             assert bounds is not None and self.row_prefix_indices is not None
-            if cutlass.const_expr(self.pdl):
+            if cutlass.const_expr(self.pdl and not self.batched_pdl):
                 cute.arch.griddepcontrol_wait()
             end, start = self.row_prefix_indices
             base = 0
@@ -2189,14 +2201,14 @@ class Sm100BlockScaledGemm:
             assert len(output_scales) == 2 or (
                 self.direct_mxfp8 and len(output_scales) == 0
             )
-            assert not self.pdl and (self.cluster_m == 1 or self.paired_batch)
+            assert self.cluster_m == 1 or self.paired_batch
         elif cutlass.const_expr(self.block_scaled_batch_size is not None):
             assert batch_index is not None and live is not None
             # NVFP4 always scales by its row and its batch; MXFP8 may not.
             assert len(output_scales) == 2 or (
                 self.direct_mxfp8 and len(output_scales) == 0
             )
-            assert not self.pdl and (self.cluster_m == 1 or self.paired_batch)
+            assert self.cluster_m == 1 or self.paired_batch
             if cutlass.const_expr(len(output_scales) == 2):
                 row, post = cast("tuple[Any, Any]", output_scales)
                 output_scales = (
@@ -3245,7 +3257,7 @@ class Sm100BlockScaledGemm:
                 cpasync.prefetch_descriptor(ra_atom)
             if cutlass.const_expr(rhs_transpose):
                 cpasync.prefetch_descriptor(rb_atom)
-            if cutlass.const_expr(self.pdl):
+            if cutlass.const_expr(self.pdl and not self.batched_pdl):
                 # This warp's TMA reads the preparation kernel's workspace,
                 # or (fused) the sources the preceding grid in the stream may
                 # still be writing; the only other global reads before the
@@ -3604,7 +3616,7 @@ class Sm100BlockScaledGemm:
                 # the K-major stage with its signs folded and cleared on the
                 # way.  Every load of a stage is issued before its first
                 # store.
-                if cutlass.const_expr(self.pdl):
+                if cutlass.const_expr(self.pdl and not self.batched_pdl):
                     # The first raw stage fills only after warp 5's
                     # griddepcontrol_wait returns (the preceding grid's
                     # completion), and ``_transform_stage``'s spin never

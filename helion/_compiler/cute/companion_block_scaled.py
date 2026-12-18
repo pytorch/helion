@@ -295,7 +295,7 @@ def join_block_scaled(
             "form whose TMA warp reads the row operand as the producer writes it"
         )
     if plan.get("pdl") is not False:
-        raise _fail("the block-scaled consumer launches more than its own grid")
+        raise _fail("a block-scaled companion consumer requires cute_pdl=False")
     if "k_prefix_idx" in plan or "row_base_idx" in plan:
         # The template takes the launch state behind every operand of the
         # consumer and places the companion's calls for the forms without

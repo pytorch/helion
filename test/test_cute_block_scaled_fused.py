@@ -218,6 +218,7 @@ def test_cuda_fused_matches_the_reference_with_signed_scales(
     )
 
 
+@pytest.mark.cpu_only
 def test_fused_consumer_waits_for_the_preceding_grid_under_pdl() -> None:
     """The fused kernel launches with the PDL attribute like the two-kernel
     form; its TMA producer must execute griddepcontrol.wait before the first
@@ -227,10 +228,14 @@ def test_fused_consumer_waits_for_the_preceding_grid_under_pdl() -> None:
 
     source = _consumer_source()
     assert "self.pdl and not self.fused" not in source
+    producer = source.index("if warp == 5:")
     assert re.search(
-        r"if cutlass\.const_expr\(self\.pdl\):\n(?:[ \t]*#[^\n]*\n)*"
+        r"if cutlass\.const_expr\(self\.pdl and not self\.batched_pdl\):\n"
+        r"(?:[ \t]*#[^\n]*\n)*"
         r"\s*cute\.arch\.griddepcontrol_wait\(\)",
-        source,
+        source[
+            producer : source.index("state = pipeline.make_pipeline_state", producer)
+        ],
     )
     assert "use_pdl=self.pdl" in inspect.getsource(Sm100BlockScaledGemm._launch)
 
@@ -388,6 +393,7 @@ def test_transform_warps_spin_before_their_pipeline_waits() -> None:
     assert "_spin_wait" not in _consumer_source()
 
 
+@pytest.mark.cpu_only
 def test_transform_warps_wait_for_the_preceding_grid_under_pdl() -> None:
     """Under cute_pdl the transform warps execute griddepcontrol.wait before
     their tile loop.  Their first spin (raw stage 0 full) can only complete
@@ -398,13 +404,15 @@ def test_transform_warps_wait_for_the_preceding_grid_under_pdl() -> None:
     start = source.index("if fold_warp:")
     branch = source[start : source.index("ab_pipe.producer_tail(ab_state)", start)]
     assert re.search(
-        r"if cutlass\.const_expr\(self\.pdl\):\n(?:[ \t]*#[^\n]*\n)*"
+        r"if cutlass\.const_expr\(self\.pdl and not self\.batched_pdl\):\n"
+        r"(?:[ \t]*#[^\n]*\n)*"
         r"\s*cute\.arch\.griddepcontrol_wait\(\)",
         branch,
     )
     assert branch.index("griddepcontrol_wait()") < branch.index("fold_stage(")
 
 
+@pytest.mark.cpu_only
 def test_fused_consumer_triggers_its_dependents_early() -> None:
     """Under cute_pdl the fused kernel issues griddepcontrol.launch_dependents
     after its TMEM allocation and pipeline init, ahead of the roles, so the

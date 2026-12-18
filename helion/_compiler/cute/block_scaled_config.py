@@ -1000,8 +1000,9 @@ def nvfp4_accumulator_schedule_fits(
     allow_pdl: bool = False,
     dual_b: bool = False,
 ) -> bool:
-    """The two accumulator slots require a persistent, fused schedule (non-PDL
-    when batched); ``mxfp8`` covers formats with one scale per 32 K elements
+    """The two accumulator slots require a persistent, fused schedule.
+    The caller passes allow_pdl for a batched product with one CTA per tile.
+    ``mxfp8`` covers formats with one scale per 32 K elements
     (MXFP8 and MXFP4)."""
     fmt = "mxfp8" if mxfp8 else "nvfp4"
     fits = (
@@ -1277,14 +1278,11 @@ def wide_owned_schedule(config: dict[str, object]) -> bool:
 
 
 def _repair_in_place_schedule(config: dict[str, object]) -> None:
-    """Every batched plan reads both operands in place, from a persistent
-    schedule without PDL: a search proposal outside that cannot compile."""
+    """Every batched plan reads both operands in place on a persistent schedule."""
     if config["cute_scaled_prepare"] not in DIRECT_FOLD_PREPARES:
         config["cute_scaled_prepare"] = "fused"
     if config["cute_scaled_persistent"] is False:
         config["cute_scaled_persistent"] = True
-    if config.get("cute_pdl") is True:
-        config["cute_pdl"] = False
 
 
 def _repair_pipeline_depth(
@@ -1337,8 +1335,9 @@ def repair_dense_batch_schedule(config: dict[str, object]) -> None:
 
     These are the conditions of ``_plan_block_scaled`` that no kernel and no
     extent can make up for: in-place reads from a persistent schedule
-    without PDL, and two CTAs only on tiles of 128 or 256 columns and K
-    elements under the full scale team. The caller fits the depth
+    and two CTAs only on tiles of 128 or 256 columns and K elements under
+    the full scale team. The caller clears PDL if two CTAs remain after
+    the shape and worker repairs. It also fits the depth
     (``_repair_pipeline_depth``) once the deep-ring rule has run. A proposal
     that compiles meets all of them and comes back unchanged; a generic
     candidate is never made native. What depends on the extents (complete
@@ -1514,6 +1513,13 @@ def normalize_block_scaled_config(
                 "balanced workers run one CTA per tile (cute_scaled_cluster_m=1)"
             )
         config["cute_scaled_cluster_m"] = 1
+    # Decide the batch launch geometry before counting accumulators.
+    # A placed row can keep PDL on one CTA. A dense pair keeps the pair.
+    if repair_batch and config.get("cute_pdl") and config["cute_scaled_cluster_m"] == 2:
+        if owned_rows:
+            config["cute_scaled_cluster_m"] = 1
+        elif not placement:
+            config["cute_pdl"] = False
     if ACCUMULATOR_STAGES in config:
         value = config[ACCUMULATOR_STAGES]
         # A row placement drains each accumulator through the same epilogue
@@ -1528,7 +1534,7 @@ def normalize_block_scaled_config(
         valid = offered and nvfp4_accumulator_schedule_fits(
             config,
             mxfp8=scale_vec_32,
-            allow_pdl=direct_2d_acc,
+            allow_pdl=direct_2d_acc or config["cute_scaled_cluster_m"] == 1,
             dual_b=dual_b,
         )
         if not valid:
@@ -1539,14 +1545,15 @@ def normalize_block_scaled_config(
                     "two accumulator stages require a batched whole-K MXFP8 "
                     "product with one dense destination, a row placement or a "
                     "gate quantized again in windows, cute_scaled_prepare "
-                    "'fused', a persistent schedule, no cute_pdl and a "
+                    "'fused', a persistent schedule, cute_pdl only on one "
+                    "CTA, and a "
                     "cute_scaled_tile_n of 64, 128 or 256 (two accumulators "
                     "of 256 columns share the columns the scales take)"
                     if batched_mxfp8
                     else "two accumulator stages require a batched NVFP4 "
                     "product with one dense destination or a row placement, "
                     "cute_scaled_prepare 'fused' or 'fused_active', a "
-                    "persistent schedule, no cute_pdl and a "
+                    "persistent schedule, cute_pdl only on one CTA, and a "
                     "cute_scaled_tile_n of 64, 128 or 256 (two accumulators "
                     "of 256 columns share the columns the scales take)"
                     if batched

@@ -1133,6 +1133,12 @@ def test_batched_g8_two_accumulator_prefix_replay(cluster: int, policy: str) -> 
 
 
 @pytest.mark.cuda
+def test_batched_g8_dependent_launch_replay() -> None:
+    """The entry wait covers the live row bounds and the signed scale team."""
+    _check_gated_c_slots(8, True, 1, True, accumulators=2, pdl=True)
+
+
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     ("teams", "epilogue_n", "stages", "policy", "reuse"),
     [
@@ -1249,6 +1255,7 @@ def _check_gated_c_slots(
     policy: str = "shared",
     indexed_gate: bool = False,
     propagate_nan: bool = False,
+    pdl: bool = False,
 ) -> None:
     """``stages`` is the ring of a wide panel (256 columns on two CTAs)."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -1350,7 +1357,10 @@ def _check_gated_c_slots(
         config.config["cute_scaled_epilogue_teams"] = teams
     if reuse:
         config.config["cute_scaled_reuse_row_scale"] = reuse
+    if pdl:
+        config.config["cute_pdl"] = True
     (plan,) = wrapper_plans(bound.to_code(config))
+    assert plan["pdl"] is pdl
     assert plan.get("accumulator_stages", 1) == accumulators
     assert plan.get("epilogue_teams", 1) == teams
     assert plan.get("row_scale_per_tile", False) is (reuse == "tile")
