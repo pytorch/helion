@@ -1106,9 +1106,7 @@ class CompileEnvironment:
         if self._backend.state is BackendState.EXPERIMENTAL:
             from torch._dynamo.utils import warn_once
 
-            warn_once(
-                f"The '{self._backend.name}' backend is experimental and may have limited functionality.",
-            )
+            warn_once(self._backend.experimental_warning)
         warn_backend_recommendations(self._backend, device)
         # For dynamic kernels, keep 0/1 tensor dimensions symbolic so a kernel
         # first seen with size 0 or 1 can be reused for larger sizes.
