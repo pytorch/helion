@@ -15631,7 +15631,8 @@ these labelled lines.
 - Area: reference mode (`HELION_INTERPRET=1`, every backend): a tile given
   as a size to `expand`, `view`, `reshape` or a torch factory
   (`torch.zeros`, `torch.ones`, `torch.full`, `new_zeros` and the like) in
-  the last, partial tile of its loop. helion.inductor emits such a kernel
+  the last, partial tile of its loop, including sizes constructed with
+  `torch.Size([tile])` through `RefTile.__index__`. helion.inductor emits such a kernel
   for a value broadcast over the runs of a reduction (`over_tile_r()`).
 - What is wrong: ref mode gives a tile in those size arguments its block
   size (`convert_size_arg`, through
@@ -15662,6 +15663,19 @@ these labelled lines.
   size of the tensor (4) must match the existing size (3) at non-singleton
   dimension 0", forms that compiled code takes. Measured on `main` at
   354f13853 and at a5e5b3a09.
+
+  The keyword spelling `torch.ones(size=[tile])` (also `torch.zeros` and
+  `torch.full`) explicitly declines a partial tile given directly in
+  the size, as does `torch.reshape(input=x, shape=(tile, -1))` with its
+  input passed by keyword. The positional conversion would silently
+  include padding.
+
+  With `size=torch.Size([tile])` the tile is already gone before the
+  factory call. `RefTile.__index__` supplies its block size as an int.
+  With three lanes in a block of four, `torch.ones(size=torch.Size([tile])).sum()`
+  returns four in eager mode and three on Triton and CuTe (B200).
+  The positional form already returned four at `aba75086d`, where the
+  keyword form failed for all sizes.
 
   At an index tensor, a store or an atomic (`helion/language/atomic_ops.py`,
   `_ref_broadcast`; `helion/runtime/ref_mode.py`, `_handle_setitem`) of a
@@ -15713,7 +15727,10 @@ these labelled lines.
   axis's extent through the factories, the size arguments and the binary
   ops alike: a redesign of ref mode's tile sizes, with a pass over the
   ref-eager suite.
-- Pinned by: none. `test/test_inductor_backend.py::TestInductorBackend::
+- Pinned by: `test/test_ref_eager.py::TestRefEagerMisc::test_factories_take_size_by_keyword`
+  and `test_keyword_reshape_refuses_a_partial_tile` in the same class
+  check the refusal of partial tiles by keyword.
+  `test/test_inductor_backend.py::TestInductorBackend::
   test_reduction_runs_count_a_broadcast_value`, which reaches it through
   helion.inductor, skips ref mode.
 
