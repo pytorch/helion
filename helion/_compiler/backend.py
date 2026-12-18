@@ -1021,9 +1021,8 @@ class Backend(abc.ABC):
         with the next power of two of ``n``.  An op between that tensor and a
         full slice of ``n`` elements then pins the slice's dim to the power
         of two, and the reductions over the pinned values take a second dim
-        of that size: the one axis has two block ids.  A backend whose lanes
-        need no power-of-two extent may give such a kernel one dim for the
-        axis instead, as a power-of-two ``n`` has.  The default keeps the
+        of that size. A backend can give the axis one dim for both uses,
+        retaining a mask for any padding lanes. The default keeps the
         padded literal.
         """
         return False
