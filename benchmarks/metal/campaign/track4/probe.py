@@ -6,13 +6,14 @@ for S seconds (``monitor.wait_gpu_idle``), then runs 4096 x 4096 float16 matmuls
 while it samples the GPU every quarter second (IOReport), and prints JSON: the cooldown, the mean
 P-state and power over the burst's first second (``pstate_first_s``, ``power_w_first_s``), over
 its last half second, the GPU's clock up (``pstate_last_half_s``: the full-clock level a
-prefill-only run's timed prefills are judged by, ``campaign.spoiled``), and over the whole
-burst.  The driver takes it before the first timing unit, ahead of that unit's
-gates (``campaign.probe_level``), and keeps it for the run unless it was not taken on a cool,
+prefill-only run's clock-ups are judged by, ``campaign.spoiled``), and over the whole burst.
+The driver takes it before the first timing unit, ahead of that unit's gates
+(``campaign.probe_level``), and keeps it for the run unless it was not taken on a cool,
 uncapped GPU, in which case the next timing unit takes it again: a prefill measurement whose
 first second averages more than ``campaign.PROBE_MARGIN`` P-states below the kept probe's
-first second is spoiled (a unit judged before a probe is kept has no such check, except in a
-prefill-only run, whose unit is then spoiled: its post-check needs the full-clock level).
+first second is spoiled (a unit judged before a probe is kept has no such check), except in a
+prefill-only run, whose clock-ups are judged against the full-clock level instead (and whose
+unit is spoiled when no probe is kept).
 """
 
 from __future__ import annotations

@@ -31,12 +31,15 @@ longer than ``pins.LONG_FORWARD_S`` waits for the cooldown again (``engines.Paci
 unit is spoiled when it started before both gates cleared; when a measurement's cooldown (a
 block's or a long-forward one) gave up after ``COOL_CAP_S`` (the engine then stops), or a prefill
 measurement's first second of timed repetitions, or of a repetition a long-forward cooldown
-preceded, averaged more than ``PROBE_MARGIN`` P-states below the run's probe; when a reading
+preceded, averaged more than ``PROBE_MARGIN`` P-states below the run's probe (a prefill-only
+run's clock-up, instead, ended more than ``FULL_CLOCK_MARGIN`` below its full-clock level);
+when a reading
 during one of its timed repetitions or the first one after it (the spans the engine records for
 each measurement; every reading of the unit when a measurement has none), or the reading right
 after the unit, showed a foreign process above the gate's per-process limit or all of them above
 its total (or could not tell); or when the thermal state was not nominal at its end, unless every
-timed prefill repetition started within ``PROBE_MARGIN`` of the probe (``post_checked``). A
+timed prefill repetition started within ``PROBE_MARGIN`` of the probe (a prefill-only run's:
+its clock-up ended at full clocks; ``post_checked``). A
 spoiled unit runs again (up to ``EXTRA_ATTEMPTS`` times) and never counts. What the engine does
 outside its timed repetitions (loading the model, compiling, warming up, filling a cache) is not
 timed: a reading taken then counts only when it is the first after a timed span, whose end
@@ -98,12 +101,13 @@ GATE_CAP_S = 240.0
 COOL_S = 45.0
 COOL_CAP_S = 300.0
 # A prefill measurement whose first second of timed repetitions averages more than this many
-# P-states below the run's probe (probe_level) did not start on a cool GPU: its unit is spoiled.
+# P-states below the run's probe (probe_level) did not start on a cool GPU: its unit is spoiled
+# (a prefill-only run's are judged by their clock-up instead, ``FULL_CLOCK_MARGIN``).
 PROBE_MARGIN = 1.0
-# A prefill-only run's timed prefill whose first second averages more than this many P-states
-# below the probe's full-clock level (its burst's last half second) did not start with the
-# GPU's clock up: its unit is spoiled (on the M5 Max a prefill timed right after its untimed
-# 1024-token context starts at P13.0, one timed from idle at P12.3-12.8).
+# A prefill-only run's clock-up that ends more than this many P-states below the probe's
+# full-clock level (its burst's last half second) did not bring the GPU's clock up: its unit is
+# spoiled (on the M5 Max the clock-up ends at P12.95-13.0; a GPU whose clock is still rising,
+# as a prefill timed from idle shows over its first second, reads P12.3-12.8).
 FULL_CLOCK_MARGIN = 0.15
 
 
@@ -527,7 +531,8 @@ def diagnostics(
                 "cooldown": measurements[label].get("cooldown"),
                 **start_of(mon, ss),
                 # A prefill's timed repetitions, each its own first second's P-state (a
-                # non-nominal end state is judged by them: ``post_checked``).
+                # non-nominal end state is judged by them, ``post_checked``, but for a
+                # prefill-only run's, judged by their clock-up's end).
                 "rep_starts": [start_of(mon, [s])["start_pstate"] for s in ss]
                 if label.startswith("pp")
                 else [],
@@ -545,22 +550,30 @@ def diagnostics(
                 ]
                 if label.startswith(("verify", "pp"))
                 else [],
-                # A prefill-only run's timed prefill, clocked up right before it:
-                # ``spoiled`` judges its start against the probe's full-clock level.
+                # A prefill-only run's timed prefill, clocked up right before it: ``spoiled``
+                # judges its clock-up's end against the probe's full-clock level.
                 "clock_up": bool(measurements[label].get("prefill_cooled")),
-                # Its clock-up bursts' P-state over their last half second (none for
-                # llama.cpp, whose clock-up is its own fill).
+                # Its clock-up bursts (Transformers and mlx-lm; none for llama.cpp, whose
+                # clock-up is its own fill): each one's end P-state, read by the engine around
+                # the burst's last part alone (``engines.BURST_END_S``), and the seconds from
+                # its end to its prompt's start.
+                "burst": bool(measurements[label].get("clock_ups")),
                 "clock_up_ends": [
-                    monitor.window(mon, [[max(b0, b1 - 0.5), b1]])["gpu_mean_pstate"]
-                    for b0, b1 in (
-                        c["span"]
-                        for c in measurements[label].get("clock_ups") or []
-                        if c.get("span")
+                    c.get("end_pstate")
+                    for c in measurements[label].get("clock_ups") or []
+                ],
+                "clock_up_gaps": [
+                    s[0] - c["span"][1]
+                    for c, s in zip(
+                        measurements[label].get("clock_ups") or [], ss, strict=False
                     )
+                    if c.get("span")
                 ],
                 # Each timed repetition a cooldown of its own preceded (the long-forward rule's,
-                # or every one of a prefill-only run's): its own first second's P-state, which
-                # the prefill post-check judges too.
+                # or every one of a prefill-only run's): its own first second's P-state.  The
+                # prefill post-check judges the long-forward rule's; a prefill-only run's
+                # llama.cpp prompt's is its clock-up's end, and the burst engines' are recorded
+                # (the workload's, which a report compares with their warm ones).
                 "paced_starts": [
                     start_of(mon, [ss[i]])["start_pstate"]
                     for i in (
@@ -742,7 +755,7 @@ def run_unit(
     rec["end_state_waived"] = (
         u["phase"] == "time"
         and after["thermal"] != "nominal"
-        and post_checked(diag, probe_pstate(probe))
+        and post_checked(diag, probe_pstate(probe), full_clock_level(probe))
     )
     return rec
 
@@ -757,7 +770,7 @@ def probe_level(
     (its record says why, in ``error``): the unit is judged without the post-check (a
     prefill-only run's unit is spoiled instead: ``spoiled`` needs the probe's full-clock
     level) and the next timing unit takes the probe again.  ``full_clock`` (a prefill-only
-    run, whose post-check judges its timed prefills against the burst's last half second) also
+    run, whose post-check judges its clock-ups against the burst's last half second) also
     refuses a probe whose last half second ran under a cap or has no P-state."""
     from .. import protocol
 
@@ -822,9 +835,10 @@ def spoiled(
     repetitions or first after one (during the whole unit when a measurement has no spans) or
     right after the unit, or ended with the thermal state not nominal, unless every timed
     prefill repetition passed the post-check (``post_checked``).  A prefill-only run's timed
-    prefills (``clock_up``; ``paced_starts`` holds every one's first second) must also each
-    start within ``FULL_CLOCK_MARGIN`` of the probe's full-clock level, with a span, a reading
-    and a kept probe."""
+    prefills (``clock_up``) are judged by their clock-up instead: each burst's end
+    (``clock_up_ends``; llama.cpp: the prompt's first second, ``paced_starts``) no more than
+    ``FULL_CLOCK_MARGIN`` below the probe's full-clock level, with a span, a reading and a kept
+    probe."""
     windows = diag["measurements"]
     level = probe_pstate(probe)
     during = (
@@ -837,32 +851,36 @@ def spoiled(
     hot = bool(diag.get("cooldowns_gave_up")) or any(
         level is not None
         and label.startswith("pp")
+        and not w.get("clock_up")
         and p is not None
         and p < level - PROBE_MARGIN
         for label, w in windows.items()
         for p in (w.get("start_pstate"), *(w.get("paced_starts") or []))
     )
-    # A prefill-only run's timed prefill starts with the GPU's clock up (its clock-up right
-    # before it): its first second averages no more than ``FULL_CLOCK_MARGIN`` below the
-    # probe's full-clock level (``probe.py``'s ``pstate_last_half_s``), or the unit is
-    # spoiled, for every engine alike.
-    full = (
-        None
-        if not probe or probe.get("error") or probe.get("capped_s_last_half_s")
-        else probe.get("pstate_last_half_s")
-    )
-    # A prefill-only run's unit is judged only with readings: a timed prefill without a span
-    # or a first-second P-state, or one judged before a probe with its full-clock level was
-    # kept, is run again.
+    # A prefill-only run's timed prefill starts with the GPU's clock up: its clock-up ends no
+    # more than ``FULL_CLOCK_MARGIN`` below the probe's full-clock level (``probe.py``'s
+    # ``pstate_last_half_s``), or the unit is spoiled, for every engine alike.  Its end is the
+    # engine's own reading over the burst's last ``engines.BURST_END_S`` for Transformers and
+    # mlx-lm, and the prompt's first second for llama.cpp, whose clock-up is its own fill
+    # right before it.  The prompt's own P-state after it is the workload's (a
+    # mixture-of-experts prefill runs its first second below the top P-state even warm), so it
+    # is recorded, not judged.
+    full = full_clock_level(probe)
+    # A prefill-only run's unit is judged only with readings: a timed prefill without a span or
+    # a reading of its clock-up's end, or one judged before a probe with its full-clock level
+    # was kept, is run again.
     hot = (
         hot
         or bool(diag.get("clock_up_unspanned"))
         or any(
             full is None
-            or not w.get("paced_starts")
-            or any(p is None or p < full - FULL_CLOCK_MARGIN for p in w["paced_starts"])
+            or not ends
+            or any(p is None or p < full - FULL_CLOCK_MARGIN for p in ends)
             for w in windows.values()
             if w.get("clock_up")
+            for ends in [
+                w.get("clock_up_ends") if w.get("burst") else w.get("paced_starts")
+            ]
         )
     )
     return bool(
@@ -871,7 +889,7 @@ def spoiled(
         or not gates["foreign"].get("quiet")
         or during
         or after["foreign"].get("flag", True)
-        or (after["thermal"] != "nominal" and not post_checked(diag, level))
+        or (after["thermal"] != "nominal" and not post_checked(diag, level, full))
     )
 
 
@@ -890,10 +908,22 @@ def probe_pstate(probe: dict[str, Any] | None) -> float | None:
     return None if not probe or probe.get("error") else probe.get("pstate_first_s")
 
 
-def post_checked(diag: dict[str, Any], level: float | None) -> bool:
+def full_clock_level(probe: dict[str, Any] | None) -> float | None:
+    """A kept probe's full-clock level (``probe.py``'s ``pstate_last_half_s``): None for no
+    kept probe, or for one whose last half second ran under a cap."""
+    if not probe or probe.get("error") or probe.get("capped_s_last_half_s"):
+        return None
+    return probe.get("pstate_last_half_s")
+
+
+def post_checked(
+    diag: dict[str, Any], level: float | None, full: float | None = None
+) -> bool:
     """Whether every timed prefill repetition of a unit passed the post-check: with a kept
     probe (``level``), each repetition's own first second (``rep_starts``) averaged no more than
-    ``PROBE_MARGIN`` P-states below it, and every prefill measurement recorded its spans.  Such a
+    ``PROBE_MARGIN`` P-states below it, and every prefill measurement recorded its spans; a
+    prefill-only run's (``clock_up``) instead each clock-up's end (``spoiled``'s reading) no
+    more than ``FULL_CLOCK_MARGIN`` below the probe's full-clock level (``full``).  Such a
     unit's every timed prefill repetition started at full clocks, so a non-nominal end state
     after them (a slow engine's own load, which a user's single cold prompt also produces) does
     not spoil it."""
@@ -901,14 +931,23 @@ def post_checked(diag: dict[str, Any], level: float | None) -> bool:
         label.startswith("pp") for label in diag.get("unspanned") or []
     ):
         return False
-    starts = [
-        p
-        for label, w in diag["measurements"].items()
-        if label.startswith("pp")
-        for p in w.get("rep_starts") or []
-    ]
-    return bool(starts) and all(
-        p is not None and p >= level - PROBE_MARGIN for p in starts
+    starts, ends = [], []
+    for label, w in diag["measurements"].items():
+        if not label.startswith("pp"):
+            continue
+        if w.get("clock_up"):
+            ends += (
+                w.get("clock_up_ends") if w.get("burst") else w.get("paced_starts")
+            ) or [None]
+        else:
+            starts += w.get("rep_starts") or []
+    return (
+        bool(starts or ends)
+        and all(p is not None and p >= level - PROBE_MARGIN for p in starts)
+        and all(
+            full is not None and p is not None and p >= full - FULL_CLOCK_MARGIN
+            for p in ends
+        )
     )
 
 

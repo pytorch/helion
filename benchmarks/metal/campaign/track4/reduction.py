@@ -69,6 +69,10 @@ CHECK_PHASES = ("reference", "dense", "check")
 # A first prefill repetition the appendix lists as capped: at least this share of its seconds
 # under a thermal cap (median over the counted rounds; ``first_rep_capped``).
 CAPPED_SHARE = 0.05
+# A re-timed prefill whose prompt's first second averages more than this many P-states below
+# the same engine's warm first repetition on the same checkpoint is named in the appendix
+# (``cold_prefill_starts``).
+COLD_START_MARGIN = 0.15
 # Megabytes per page of vm_stat's counters (16 KiB pages on Apple silicon).
 PAGE_MB = 16384 / 1e6
 DECODE_RULE = "Decode: each engine in its faster mode (synced per step, or its own generation loop)."
@@ -734,10 +738,23 @@ def ended_hot(
                         "round": x["round"],
                         "thermal_end": end,
                         "probe": (rec.get("probe") or {}).get("pstate_first_s"),
+                        "full_clock": (rec.get("probe") or {}).get(
+                            "pstate_last_half_s"
+                        ),
                         "rep_starts": {
                             label: w.get("rep_starts")
                             for label, w in (diag.get("measurements") or {}).items()
                             if label.startswith("pp")
+                        },
+                        # A prefill-only run's units are waived by their clock-up's end.
+                        "clock_up_ends": {
+                            label: (
+                                w.get("clock_up_ends")
+                                if w.get("burst")
+                                else w.get("paced_starts")
+                            )
+                            for label, w in (diag.get("measurements") or {}).items()
+                            if label.startswith("pp") and w.get("clock_up")
                         },
                     }
                 )
@@ -953,6 +970,30 @@ def with_phase_run(
     ``first_rep_capped``) comes from ``run``, and ``{phase}_run`` names it, its units (for the
     appendix's table) and its tuned keys."""
     checks = {k: v for k, v in load(main, name).items() if k in CHECK_PHASES}
+    if phase == "prefill":
+        # A prefill-only run judged by an earlier rule (its timed prompt's own first second:
+        # its diagnostics record no ``burst``, or its bursts no engine reading of their end)
+        # is refused: its verdicts are not this reduction's.
+        for rs in load(run, name).get("time", {}).values():
+            for engine_recs in rs.values():
+                for rec in engine_recs:
+                    if rec is None or not rec.get("result"):
+                        continue
+                    diag = (rec.get("diagnostics") or {}).get("measurements") or {}
+                    for label, m in (rec["result"].get("measurements") or {}).items():
+                        w = diag.get(label) or {}
+                        if not (label.startswith("pp") and w.get("clock_up")):
+                            continue
+                        if "burst" not in w:
+                            raise ValueError(
+                                f"{run} was judged by an earlier post-check (its prompts' "
+                                "own starts, not their clock-ups' end)"
+                            )
+                        if any("end_pstate" not in c for c in m.get("clock_ups") or []):
+                            raise ValueError(
+                                f"{run} was judged by an earlier post-check (a monitor window "
+                                "over its bursts' end, not the engine's own reading)"
+                            )
     v = reduce_checkpoint(run, name, checks)
     order = {m["label"]: i for i, m in enumerate(pins.MEASUREMENTS)}
     rows = [r for r in p["rows"] if r["phase"] != phase]
@@ -976,13 +1017,27 @@ def with_phase_run(
         + [t for t in v["long_forward"]["triggered"] if of_phase(t)],
     }
     capped = "verify_capped" if phase == "verify" else "first_rep_capped"
+    units = v[capped]
+    if phase == "prefill":
+        # Each engine's warm level: its first repetition's first-second P-state in the run
+        # directory (``warm_start_pstate``), beside the prefill-only run's prompt start, whose
+        # clock-up the post-check judged but not the prompt itself.
+        warm = {(u["engine"], u["label"]): u.get("start_pstate") for u in p[capped]}
+        units = [
+            {**u, "warm_start_pstate": warm.get((u["engine"], u["label"]))}
+            for u in units
+        ]
     return {
         **p,
         "rows": rows,
         "foreign_effect": [e for e in p["foreign_effect"] if not of_phase(e)]
         + [e for e in v["foreign_effect"] if of_phase(e)],
         "long_forward": long_forward,
-        capped: v[capped],
+        # The phase run's counted units that ended hot are listed too, apart from the run
+        # directory's own (whose end-state rule they do not count against).
+        "phase_ended_hot": p.get("phase_ended_hot", [])
+        + [{**u, "run": phase} for u in v["ended_hot"]],
+        capped: units,
         f"{phase}_run": {
             "dir": str(run),
             "path": os.path.relpath(run.resolve(), out_dir.resolve()),
@@ -1540,7 +1595,7 @@ def markdown(
         ]
     if rule:
         lines += ["", long_forward_text(per, rule)]
-    if end_rule:
+    if end_rule or any(p.get("phase_ended_hot") for p in per):
         lines += ["", ended_hot_text(per)]
     below = below_stock(per)
     lines += [
@@ -2005,12 +2060,19 @@ def prefill_runs_text(
         if (h.get("probe") or {}).get("pstate_last_half_s") is not None
     ]
     starts = [
-        f"{p['check']['model']} {ENGINE_NAMES[u['engine']]} P{u['start_pstate']:.2f}"
+        prefill_start_text(p, u)
         for p in per
         if p.get("prefill_run")
         for u in p["first_rep_capped"]
         if u.get("start_pstate") is not None
     ]
+    compared = any(
+        u.get("start_pstate") is not None and u.get("warm_start_pstate") is not None
+        for p in per
+        if p.get("prefill_run")
+        for u in p["first_rep_capped"]
+    )
+    cold = cold_prefill_starts(per)
     failed = [
         f"{p['check']['model']}: {p['prefill_run']['problem']}"
         for p in per
@@ -2024,23 +2086,76 @@ def prefill_runs_text(
         "per unit, on a cooled GPU with its clock up: Transformers and mlx-lm run the whole "
         "of it once untimed (compiles, allocation, first calls), fill the context into a "
         f"cache untimed, wait for a {cool} s GPU cooldown, run {clock_up:g} s of dense "
-        "float16 matmuls (4096 x 4096, the GPU probe's; the same work for every engine, "
-        "which brings the GPU's clock up from idle) and time the prompt on that cache right "
+        "float16 matmuls (4096 x 4096, the GPU probe's; the same shape, dtype and length for "
+        "every one of them, which brings the GPU's clock up from idle) and time the prompt on "
+        "that cache right "
         f"after; llama.cpp runs llama-bench's prompt test at depths 0 and {context}, one "
         f"repetition each and no warm-up run, sleeping {cool} s before each test, and keeps "
         "the second (the first is the warm-up; the second runs in a fresh context of the same "
         "loaded model, its pipelines already compiled, on llama-bench's random tokens): its "
         "work right before its timed prompt is its own untimed fill of the context, not the "
-        "burst, which nothing can run inside llama-bench. Each timed prompt's first second (the monitor's samples, prorated "
-        "over it) averaged no more than "
-        f"{FULL_CLOCK_MARGIN:g} P-states below the probe's full-clock level (its burst's last "
-        "half second"
+        "burst, which nothing can run inside llama-bench. Each clock-up ended no more than "
+        f"{FULL_CLOCK_MARGIN:g} P-states below the probe's full-clock level (for Transformers "
+        "and mlx-lm the burst's last quarter second, which the engine reads itself around "
+        "that part alone; for llama.cpp the prompt's first second from the monitor's "
+        "samples, as its clock-up is its own fill inside llama-bench, too short for a window "
+        "at its end, which would reach back into the idle sleep). The "
+        "full-clock level is the probe burst's last half second"
         + (f": P{', '.join(f'{x:.2f}' for x in fulls)}" if fulls else "")
-        + "). Median first-second P-state of the timed prefills"
+        + ". Median first-second P-state of the timed prompts, against the same engine's "
+        "first second of timed prompts in the run directories (warm"
+        + (
+            f", on a different prompt: the first 2048 tokens into an empty cache, where the "
+            f"prefill-only run's follow a {context}-token context"
+            if context
+            else ""
+        )
+        + "; a prompt's own first second is the workload's, which the clock-up check does "
+        "not judge)"
         + (": " + "; ".join(starts) if starts else ": not recorded")
         + "."
+        + (
+            f" More than {COLD_START_MARGIN:g} P-states below its warm start (a difference "
+            "to look into: a clock that fell between the clock-up and the prompt, or the "
+            "prompts' own difference): " + "; ".join(cold) + "."
+            if cold
+            else (
+                f" No engine started more than {COLD_START_MARGIN:g} P-states below its warm "
+                "start."
+                if compared
+                else ""
+            )
+        )
         + (f" Not counted: {'; '.join(failed)}." if failed else "")
     )
+
+
+def prefill_start_text(p: dict[str, Any], u: dict[str, Any]) -> str:
+    """A re-timed prefill's prompt start, with its warm start when the run directory has it."""
+    return (
+        f"{p['check']['model']} {ENGINE_NAMES[u['engine']]} P{u['start_pstate']:.2f}"
+        + (
+            f" (warm P{u['warm_start_pstate']:.2f})"
+            if u.get("warm_start_pstate") is not None
+            else ""
+        )
+    )
+
+
+def cold_prefill_starts(per: list[dict[str, Any]]) -> list[str]:
+    """The re-timed prefills whose prompt started more than ``COLD_START_MARGIN`` P-states
+    below the same engine's warm start on the same checkpoint (the run directory's empty-cache
+    prompt): a difference to look into, as a clock that fell between the clock-up and the
+    prompt, which the post-check would not see, would show here."""
+    return [
+        prefill_start_text(p, u)
+        for p in per
+        if p.get("prefill_run")
+        for u in p["first_rep_capped"]
+        if u.get("start_pstate") is not None
+        and u.get("warm_start_pstate") is not None
+        and u["start_pstate"] < u["warm_start_pstate"] - COLD_START_MARGIN
+    ]
 
 
 def first_rep_capped_text(per: list[dict[str, Any]]) -> str:
@@ -2090,23 +2205,39 @@ def ended_hot_text(per: list[dict[str, Any]]) -> str:
     P-states against the probe."""
     parts = []
     for p in per:
-        for u in p["ended_hot"]:
+        for u in p["ended_hot"] + p.get("phase_ended_hot", []):
             starts = "; ".join(
                 f"{label} P" + ", ".join(f"{s:.2f}" for s in ss if s is not None)
                 for label, ss in u["rep_starts"].items()
                 if ss
             )
+            ends = "; ".join(
+                f"{label} clock-up end P"
+                + ", ".join(f"{s:.2f}" for s in ss if s is not None)
+                for label, ss in (u.get("clock_up_ends") or {}).items()
+                if ss
+            )
             parts.append(
-                f"{p['check']['model']} {ENGINE_NAMES[u['engine']]}, round {u['round']} "
-                f"(ended {u['thermal_end']}; {starts or 'no prefill repetitions'}"
+                f"{p['check']['model']} {ENGINE_NAMES[u['engine']]}, round {u['round']}"
+                + (f" of the {u['run']}-only run" if u.get("run") else "")
+                + f" (ended {u['thermal_end']}; "
+                + (
+                    "; ".join(x for x in (starts, ends) if x)
+                    or "no prefill repetitions"
+                )
                 + (f", probe P{u['probe']:.2f}" if u["probe"] is not None else "")
+                + (
+                    f", full-clock level P{u['full_clock']:.2f}"
+                    if ends and u.get("full_clock") is not None
+                    else ""
+                )
                 + ")"
             )
     return (
         "Counted units that ended with the thermal state not nominal (each timed prefill "
-        f"repetition started within {PROBE_MARGIN:g} P-state of the probe): "
-        + ("; ".join(parts) if parts else "none")
-        + "."
+        f"repetition started within {PROBE_MARGIN:g} P-state of the probe; a prefill-only "
+        f"run's clock-up ended no more than {FULL_CLOCK_MARGIN:g} P-states below its "
+        "full-clock level): " + ("; ".join(parts) if parts else "none") + "."
     )
 
 
@@ -2558,6 +2689,7 @@ def reduce(
         # their checkpoints'.
         "verify_runs": verify_heads,
         "prefill_runs": prefill_heads,
+        "prefill_cold_starts": cold_prefill_starts(per),
         "msl_identity": identity,
         "decode_rule": DECODE_RULE,
         "check_paths": CHECK_PATHS,

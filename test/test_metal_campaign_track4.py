@@ -174,8 +174,8 @@ class TestPlan(unittest.TestCase):
         }
         self.assertFalse(campaign.spoiled(clear, quiet, calm, fine, probe))
         self.assertFalse(campaign.spoiled(clear, quiet, calm, slow, {"error": "x"}))
-        # A prefill-only run's every timed repetition followed its own cooldown: each one's
-        # start is judged (paced_starts).
+        # Every timed repetition the long-forward rule cooled (here all of them, without
+        # ``clock_up``): each one's start is judged (paced_starts) against the probe.
         cooled = {
             "measurements": {
                 "pp2048": {
@@ -186,7 +186,8 @@ class TestPlan(unittest.TestCase):
             }
         }
         self.assertTrue(campaign.spoiled(clear, quiet, calm, cooled, probe))
-        # ... and, clocked up by its untimed context, starts at the probe's full-clock level.
+        # A prefill-only run's llama.cpp prompt (``clock_up`` without ``burst``), clocked up by
+        # its own fill: its start must reach the probe's full-clock level.
         full = {"pstate_first_s": 12.5, "pstate_last_half_s": 13.0}
         up = {
             "measurements": {
@@ -217,6 +218,32 @@ class TestPlan(unittest.TestCase):
         up["measurements"]["pp2048"]["clock_up"] = False
         up["measurements"]["pp2048"]["paced_starts"] = [12.8]
         self.assertFalse(campaign.spoiled(clear, quiet, calm, up, full))
+        # A burst's clock-up (Transformers, mlx-lm) is judged by its end, not by the prompt's
+        # own first second, which is the workload's (here far below even the probe's first
+        # second, as a mixture-of-experts prefill's can be): no reading of its end, or an end
+        # below the full-clock level, spoils it.
+        burst = {
+            "measurements": {
+                "pp2048": {
+                    "foreign_flag": False,
+                    "start_pstate": 11.2,
+                    "paced_starts": [11.2],
+                    "clock_up": True,
+                    "burst": True,
+                    "clock_up_ends": [12.98],
+                }
+            }
+        }
+        self.assertFalse(campaign.spoiled(clear, quiet, calm, burst, full))
+        # A non-nominal end state is waived by the clock-up's end too, not by the prompt's
+        # start.
+        burst["measurements"]["pp2048"]["rep_starts"] = [11.2]
+        fair = {**quiet, "thermal": "fair"}
+        self.assertFalse(campaign.spoiled(clear, fair, calm, burst, full))
+        for ends in ([12.8], [None], []):
+            burst["measurements"]["pp2048"]["clock_up_ends"] = ends
+            self.assertTrue(campaign.spoiled(clear, quiet, calm, burst, full))
+            self.assertTrue(campaign.spoiled(clear, fair, calm, burst, full))
         # Decode is not judged by the probe.
         decode = {
             "measurements": {
@@ -894,25 +921,29 @@ class TestMonitor(unittest.TestCase):
         # A prefill's timed forwards, each its P-state and capped seconds (as verify's).
         self.assertEqual(len(d["measurements"]["pp512"]["rep_states"]), 2)
         # A prefill-only run's every timed repetition followed its own cooldown: each one's
-        # first second is judged (paced_starts); otherwise only the paced ones.
+        # first second is recorded (paced_starts); otherwise only the paced ones.
         self.assertEqual(d["measurements"]["pp512"]["paced_starts"], [])
         self.assertFalse(d["measurements"]["pp512"]["clock_up"])
         self.assertEqual(d["measurements"]["pp512"]["clock_up_ends"], [])
         result["measurements"]["pp512"]["prefill_cooled"] = True
-        # Its clock-up bursts' spans: the P-state over each one's last half second.
-        spans = result["measurements"]["pp512"]["spans"]
-        result["measurements"]["pp512"]["clock_ups"] = [
-            {"seconds": 1.0, "span": [s0 - 1.0, s0]} for s0, _ in spans
-        ]
+        # A prefill-only measurement without bursts (llama.cpp's shape): its every start.
         d = campaign.diagnostics(u, result, mon, ("nominal", "fair"), prev, 9.5)
         self.assertEqual(len(d["measurements"]["pp512"]["paced_starts"]), 2)
         self.assertTrue(d["measurements"]["pp512"]["clock_up"])
+        self.assertFalse(d["measurements"]["pp512"]["burst"])
+        # With bursts: each one's end P-state as the engine read it, and its gap to its
+        # prompt.
+        spans = result["measurements"]["pp512"]["spans"]
+        result["measurements"]["pp512"]["clock_ups"] = [
+            {"seconds": 1.0, "span": [s0 - 1.01, s0 - 0.01], "end_pstate": 12.9}
+            for s0, _ in spans
+        ]
+        d = campaign.diagnostics(u, result, mon, ("nominal", "fair"), prev, 9.5)
+        self.assertTrue(d["measurements"]["pp512"]["burst"])
+        self.assertEqual(d["measurements"]["pp512"]["clock_up_ends"], [12.9, 12.9])
         self.assertEqual(
-            d["measurements"]["pp512"]["clock_up_ends"],
-            [
-                monitor.window(mon, [[s0 - 0.5, s0]])["gpu_mean_pstate"]
-                for s0, _ in spans
-            ],
+            [round(g, 6) for g in d["measurements"]["pp512"]["clock_up_gaps"]],
+            [0.01, 0.01],
         )
         result["measurements"]["pp2048"]["long_forward"] = {
             "threshold_s": 5.0,
@@ -1225,7 +1256,8 @@ class TestWindows(unittest.TestCase):
         # A prefill-only unit: the full work (context, then the prompt) once untimed, then per
         # timed repetition the context into a kept cache, the cooldown, the clock-up burst
         # and the timed prompt on the kept cache, in measure's record form with each burst's
-        # seconds and span; a cooldown that gives up ends it, and too few ids are refused.
+        # seconds, span and end P-state; a cooldown that gives up ends it, and too few ids
+        # are refused.
         calls: list[str] = []
 
         class Engine:
@@ -1239,9 +1271,13 @@ class TestWindows(unittest.TestCase):
                 calls.append(f"fill{len(ids)}")
                 return "cache"
 
+            clock = 100.0
+
             def burst(self, seconds: float) -> list[float]:
                 calls.append(f"burst{seconds:g}")
-                return [100.0, 100.0 + seconds]
+                start = self.clock
+                self.clock += seconds
+                return [start, self.clock]
 
             def burst_ready(self) -> None:
                 calls.append("ready")
@@ -1254,11 +1290,30 @@ class TestWindows(unittest.TestCase):
             calls.append("cool")
             return {"cooled": True, "waited_s": 120.0}
 
+        class Gpu:
+            ok = True
+
+            def take(self) -> tuple[list[float], float]:
+                return ([0.0], 0.25)
+
         eng = Engine()
-        out = engines.measure_prefill_cooled(
-            eng, list(range(4000)), 2, cool, depth=1024
-        )  # type: ignore[arg-type]
-        each = ["fill1024", "cool", "burst1", "prompt2048:cache"]
+        with (
+            patch.object(engines.monitor, "GpuState", Gpu),
+            patch.object(
+                engines.monitor,
+                "gpu_sample",
+                return_value=[0.0, 0.25, 0.0, 0.25, 12.96],
+            ),
+        ):
+            out = engines.measure_prefill_cooled(
+                eng,
+                list(range(4000)),
+                2,
+                cool,
+                depth=1024,  # type: ignore[arg-type]
+            )
+        # The burst runs in two parts, the engine reading the GPU around the last one.
+        each = ["fill1024", "cool", "burst0.75", "burst0.25", "prompt2048:cache"]
         self.assertEqual(calls, ["prefill_at3072@1024", "ready", *each, *each])
         self.assertIsNone(eng.pacing)
         (m,) = out.values()
@@ -1268,19 +1323,63 @@ class TestWindows(unittest.TestCase):
         self.assertEqual(len(m["spans"]), 2)
         self.assertEqual(len(m["cooldowns"]), 2)
         self.assertEqual(m["cooldown"], {"cooled": True, "waited_s": 120.0})
-        self.assertEqual(m["clock_ups"], [{"seconds": 1.0, "span": [100.0, 101.0]}] * 2)
-        self.assertAlmostEqual(m["tps_median"], 4096.0)
-        gave_up = engines.measure_prefill_cooled(
-            Engine(),
-            list(range(4000)),
-            2,
-            lambda: {"cooled": False},  # type: ignore[arg-type]
-            1024,
+        # Each burst's span runs from its first part's start to its last part's end.
+        self.assertEqual(
+            [
+                (round(c["seconds"], 6), c["span"], c["end_pstate"])
+                for c in m["clock_ups"]
+            ],
+            [(1.0, [100.0, 101.0], 12.96), (1.0, [101.0, 102.0], 12.96)],
         )
-        self.assertEqual(gave_up["pp2048"]["cooldown"], {"cooled": False})
-        self.assertNotIn("tps_median", gave_up["pp2048"])
-        with self.assertRaises(AssertionError):
-            engines.measure_prefill_cooled(Engine(), list(range(2049)), 1, None, 1024)  # type: ignore[arg-type]
+        self.assertAlmostEqual(m["tps_median"], 4096.0)
+
+        class Failing(Gpu):
+            # The take before the burst's last part fails: no reading of its end.
+            def take(self) -> tuple[list[float], float] | None:  # type: ignore[override]
+                return None
+
+        with (
+            patch.object(engines.monitor, "GpuState", Gpu),
+            patch.object(
+                engines.monitor,
+                "gpu_sample",
+                return_value=[0.0, 0.25, 0.0, 0.25, 12.96],
+            ),
+        ):
+            gave_up = engines.measure_prefill_cooled(
+                Engine(),
+                list(range(4000)),
+                2,
+                lambda: {"cooled": False},  # type: ignore[arg-type]
+                1024,
+            )
+            self.assertEqual(gave_up["pp2048"]["cooldown"], {"cooled": False})
+            self.assertNotIn("tps_median", gave_up["pp2048"])
+            with patch.object(engines.monitor, "GpuState", Failing):
+                unread = engines.measure_prefill_cooled(
+                    Engine(),
+                    list(range(4000)),
+                    1,
+                    cool,
+                    1024,  # type: ignore[arg-type]
+                )
+            self.assertIsNone(unread["pp2048"]["clock_ups"][0]["end_pstate"])
+            with self.assertRaises(AssertionError):
+                engines.measure_prefill_cooled(
+                    Engine(), list(range(2049)), 1, None, 1024
+                )  # type: ignore[arg-type]
+        # Without a GPU reader at all (no build), the burst's end has no reading.
+        with patch.object(
+            engines.monitor, "GpuState", side_effect=RuntimeError("no clang")
+        ):
+            unread = engines.measure_prefill_cooled(
+                Engine(),
+                list(range(4000)),
+                1,
+                cool,
+                1024,  # type: ignore[arg-type]
+            )
+        self.assertIsNone(unread["pp2048"]["clock_ups"][0]["end_pstate"])
 
     def test_llama_bench_prefill_cooled(self) -> None:
         # A prefill-only run's llama.cpp unit: one invocation of the prompt test at depths 0
@@ -2615,6 +2714,8 @@ class TestReduction(unittest.TestCase):
         name = "llama31-8b-gguf"
         main = _run_dir(self, name, 3)
         pdir = _run_dir(self, name, 3)
+        # The prefill-only run judges a non-nominal end state by the post-check (as the
+        # driver records); the run directory predates that rule.
         settings = json.loads((pdir / "settings.json").read_text())
         settings["request"] |= {
             "prefill_only": True,
@@ -2622,6 +2723,7 @@ class TestReduction(unittest.TestCase):
             "prefill_cool_s": 90,
             "prefill_clock_up_s": 1.0,
             "reps": 1,
+            "end_state_by_post_check": True,
         }
         (pdir / "settings.json").write_text(json.dumps(settings))
         for u in campaign.plan([name], 3):
@@ -2658,6 +2760,34 @@ class TestReduction(unittest.TestCase):
                 rec["result"]["measurements"] = {
                     k: v for k, v in ms.items() if k.startswith("verify")
                 }
+                path.write_text(json.dumps(rec))
+        # Each prefill's first-second P-state: the main run's (warm) and the prefill-only
+        # run's prompt, its Transformers + Helion start more than 0.15 below its warm one.
+        for d, starts in (
+            (main, {"helion": 13.0, "stock": 12.9}),
+            (pdir, {"helion": 12.7, "stock": 12.9}),
+        ):
+            for u in campaign.plan([name], 3):
+                if u["phase"] != "time":
+                    continue
+                path = campaign.unit_path(d, u)
+                rec = json.loads(path.read_text())
+                if u["engine"] in starts:
+                    rec["diagnostics"] = {
+                        "measurements": {
+                            "pp2048": {"start_pstate": starts[u["engine"]]}
+                        }
+                    }
+                    if d == pdir:
+                        rec["diagnostics"]["measurements"]["pp2048"] |= {
+                            "clock_up": True,
+                            "burst": True,
+                            "clock_up_ends": [13.0],
+                        }
+                # One counted prefill-only unit ended hot (waived by its clock-up's end).
+                if d == pdir and u["engine"] == "stock" and u["round"] == 2:
+                    rec["after"] = {"thermal": "fair"}
+                    rec["probe"] = {"pstate_first_s": 12.7, "pstate_last_half_s": 13.0}
                 path.write_text(json.dumps(rec))
         summary = reduction.reduce([main], _tmpdir(self), None, [vdir], [pdir])
         rows = {(r["label"], r["system"]): r for r in summary["numbers"]["rows"]}
@@ -2697,14 +2827,70 @@ class TestReduction(unittest.TestCase):
             md,
         )
         self.assertIn("wait for a 90 s GPU cooldown", md)
+        self.assertIn(
+            "Llama-3.1-8B Q4_K_M Transformers + Helion P12.70 (warm P13.00)", md
+        )
+        self.assertEqual(
+            summary["prefill_cold_starts"],
+            ["Llama-3.1-8B Q4_K_M Transformers + Helion P12.70 (warm P13.00)"],
+        )
+        self.assertIn("More than 0.15 P-states below its warm start (a difference", md)
+        self.assertIn("prompts' own difference): Llama-3.1-8B Q4_K_M", md)
+        self.assertIn("for llama.cpp the prompt's first second", md)
         self.assertIn("run 1 s of dense float16 matmuls", md)
         self.assertIn("its own untimed fill of the context, not the burst", md)
         self.assertIn("2048-token prompt after a 1024-token context", md)
         self.assertIn("Llama-3.1-8B Q4_K_M (prefill-only run)", md)
         self.assertIn("2048 tokens after a context of 1024 tokens", md)
         self.assertIn("for the checkpoints under Prefill re-timed", md)
+        # The prefill-only run's counted unit that ended hot is listed, with its clock-up's
+        # end.
+        # It is listed though the run directory has no end-state rule, and does not count
+        # against that directory's.
+        self.assertIn(
+            "stock Transformers, round 2 of the prefill-only run (ended fair; pp2048 "
+            "clock-up end P13.00, probe P12.70, full-clock level P13.00).",
+            md,
+        )
         with self.assertRaisesRegex(ValueError, "is no prefill-only run"):
             reduction.reduce([main], _tmpdir(self), None, None, [main])
+        # A prefill-only run judged by an earlier post-check (no ``burst`` in its
+        # diagnostics) is refused.
+        for u in campaign.plan([name], 3):
+            if u["phase"] == "time" and u["engine"] == "helion":
+                path = campaign.unit_path(pdir, u)
+                rec = json.loads(path.read_text())
+                del rec["diagnostics"]["measurements"]["pp2048"]["burst"]
+                path.write_text(json.dumps(rec))
+        with self.assertRaisesRegex(ValueError, "judged by an earlier post-check"):
+            reduction.reduce([main], _tmpdir(self), None, None, [pdir])
+        # ... and so is one whose bursts carry no engine reading of their end.
+        for u in campaign.plan([name], 3):
+            if u["phase"] == "time" and u["engine"] == "helion":
+                path = campaign.unit_path(pdir, u)
+                rec = json.loads(path.read_text())
+                rec["diagnostics"]["measurements"]["pp2048"]["burst"] = True
+                rec["result"]["measurements"]["pp2048"]["clock_ups"] = [
+                    {"seconds": 1.0, "span": [0.0, 1.0]}
+                ]
+                path.write_text(json.dumps(rec))
+        with self.assertRaisesRegex(
+            ValueError, "a monitor window over its bursts' end"
+        ):
+            reduction.reduce([main], _tmpdir(self), None, None, [pdir])
+        # A run still going (a unit without its record) reduces, its rows not counted.
+        for u in campaign.plan([name], 3):
+            if u["phase"] == "time" and u["engine"] == "helion":
+                path = campaign.unit_path(pdir, u)
+                rec = json.loads(path.read_text())
+                rec["result"]["measurements"]["pp2048"]["clock_ups"][0][
+                    "end_pstate"
+                ] = 13.0
+                path.write_text(json.dumps(rec))
+        last = [u for u in campaign.plan([name], 3) if u["phase"] == "time"][-1]
+        campaign.unit_path(pdir, last).unlink()
+        partial = reduction.reduce([main], _tmpdir(self), None, None, [pdir])
+        self.assertIn("prefill_runs", partial)
         # An earlier runner's prefill-only run (no recorded burst clock-up, or no cooldown)
         # is refused too.
         complete = dict(settings["request"])
@@ -2905,7 +3091,9 @@ class TestReduction(unittest.TestCase):
         )
         self.assertIn(
             "Counted units that ended with the thermal state not nominal (each timed prefill "
-            "repetition started within 1 P-state of the probe): Qwen3.5-27B Q4_K_M stock "
+            "repetition started within 1 P-state of the probe; a prefill-only run's clock-up "
+            "ended no more than 0.15 P-states below its full-clock level): Qwen3.5-27B "
+            "Q4_K_M stock "
             "Transformers, round 2 (ended fair; pp2048 P12.60, 12.50, 12.70, probe P12.45).",
             md,
         )

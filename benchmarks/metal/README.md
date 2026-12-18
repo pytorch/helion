@@ -500,8 +500,9 @@ every engine (the report's figure):
   a 1024-token context (verify's), timed on a cooled GPU with its clock up:
   once per unit, Transformers and mlx-lm run the whole of it untimed, fill
   the context into a cache untimed, wait for a 120 s GPU cooldown, run 1 s
-  of dense float16 matmuls (the GPU probe's 4096 x 4096; the same work for
-  every engine, which brings the GPU's clock up from idle), and time the
+  of dense float16 matmuls (the GPU probe's 4096 x 4096; the same shape,
+  dtype and length for every one of them, which brings the GPU's clock up
+  from idle), and time the
   prompt on that cache right after; llama.cpp runs one llama-bench
   invocation of the prompt test at depths 0 and 1024 (`-d 0,1024 -r 1
   --no-warmup --delay 120`), the depth-0 test being the warm-up, and keeps
@@ -509,9 +510,15 @@ every engine (the report's figure):
   before its timed prompt. Timed straight after a cooldown, a prefill starts
   at the idle clocks and ramps up within the forward, which costs each
   engine differently (on the M5 Max, 18 % for Transformers + Helion on
-  Gemma 3 12B GGUF, 2 % for llama.cpp); a unit whose timed prefill's first
-  second averages more than 0.15 P-states below the probe's full-clock
-  level (its burst's last half second) is redone. The context's own heat
+  Gemma 3 12B GGUF, 2 % for llama.cpp); a unit whose clock-up ends more
+  than 0.15 P-states below the probe's full-clock level (its burst's last
+  half second) is redone: the burst's last quarter second for Transformers
+  and mlx-lm (read by the engine around that part alone), the prompt's
+  first second for llama.cpp (its clock-up is its own fill, too short for a
+  window at its end). The prompt's own first second is the workload's (a
+  mixture-of-experts prefill runs below the top P-state even warm), so the
+  appendix compares it with the same engine's first second on the run
+  directories' empty-cache prompt instead of judging it. The context's own heat
   stays out of the timed prompt (it runs before the cooldown): stock
   Transformers' context on Qwen3.5-27B GGUF takes 4 s, and run right
   before its prompt it capped most of it. It runs no checks:
@@ -547,10 +554,12 @@ of a round must count). A unit's record names the measurements the rule
 acted on (`long_forward`), and the appendix lists them. A timing unit that
 ends with the thermal state not nominal still counts when every timed
 prefill repetition started within the post-check's margin of the probe (its
-own first second each: `campaign.post_checked`), at full clocks: a slow
-engine's own load leaves that end state after a user's single cold prompt
-too. The next unit's start gate still waits for nominal, and the appendix
-lists every counted unit that ended so. A run from before these rules joins
+own first second each: `campaign.post_checked`), at full clocks, or, in a
+prefill-only run, when every clock-up ended no more than 0.15 P-states below
+the probe's full-clock level: a slow engine's own load leaves that end state
+after a user's single cold prompt too. The next unit's start gate still
+waits for nominal, and the appendix lists every counted unit that ended so,
+those of verify-only and prefill-only runs included. A run from before these rules joins
 a run with them in one report only when its records show nothing they would
 have changed: none of its recorded prefill or verify forwards in counted
 rounds (the timed ones; its untimed forwards were not recorded) was longer
@@ -763,10 +772,12 @@ which mark each timed repetition's start. A run that did not pass; whose
 cooldown gave up after 300 seconds (the engine then stops) or one of whose
 prefill measurements averaged, over its first second of timed repetitions,
 more than one P-state below the probe (a decode's P-state also follows its
-load, a host sync every step, so decode is not judged by it); that started
+load, a host sync every step, so decode is not judged by it; a prefill-only
+run's are judged by their clock-up's end instead, above); that started
 before both gates cleared; or that ended with the thermal state not nominal
 (unless every timed prefill repetition started within a P-state of the
-probe: below), is redone (up to four times) and never counts, and a round
+probe, or a prefill-only run's clock-up ended at full clocks: below), is
+redone (up to four times) and never counts, and a round
 counts only with all three of its runs clean. Each run's record keeps those
 readings and its diagnostics: its place in the round, the run before it and
 the seconds since that run ended, the thermal state at its start and end,
