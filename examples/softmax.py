@@ -88,9 +88,12 @@ def softmax_two_pass(x: torch.Tensor) -> torch.Tensor:
             values = x[tile_m, tile_n]
             local_amax = torch.amax(values, dim=1)
             mi_next = torch.maximum(mi, local_amax)
-            di = di * torch.exp(mi - mi_next) + torch.exp(
-                values - mi_next[:, None]
-            ).sum(dim=1)
+            # Until a finite value arrives, subtract zero so -inf contributes
+            # zero to the sum. Keep the actual maximum for the next tile.
+            center = torch.where(mi_next == float("-inf"), 0.0, mi_next)
+            di = di * torch.exp(mi - center) + torch.exp(values - center[:, None]).sum(
+                dim=1
+            )
             mi = mi_next
         for tile_n in hl.tile(n, block_size=block_size_n):
             values = x[tile_m, tile_n]

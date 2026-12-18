@@ -52,9 +52,8 @@ cute = pytest.importorskip("cutlass.cute")
 def softmax_two_pass_kernel(x: torch.Tensor) -> torch.Tensor:
     """Helion two-pass softmax — the kernel under test.
 
-    Mirrors ``examples/softmax.py::softmax_two_pass`` so the perf tests
-    here exercise the same codegen path as the bench. Inlined to avoid
-    the example's ``softmax_tritonbench`` wrapper.
+    Keep the original unguarded recurrence for the pipeline and load
+    counts below. The example now guards its exponentials on -inf.
     """
     m, n = x.size()
     out = torch.empty_like(x)

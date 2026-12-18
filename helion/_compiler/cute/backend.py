@@ -3267,12 +3267,12 @@ class CuteBackend(Backend):
             strides or bound base pointers fail the TensorMap proof through
             a host copy so the tcgen05 pipeline keeps its TMA producers.
         """
+        from ..compile_environment import CompileEnvironment
         from .online_to_3pass import rewrite_online_to_3pass
 
-        rewritten = rewrite_online_to_3pass(hf)
-        from ..compile_environment import CompileEnvironment
-
-        plan = cute_env_state(CompileEnvironment.current()).fission_plan
+        state = cute_env_state(CompileEnvironment.current())
+        rewritten = rewrite_online_to_3pass(hf, state=state)
+        plan = state.fission_plan
         if plan is not None:
             from .materialized_fission import apply_materialized_fission
 

@@ -3303,6 +3303,7 @@ def hoist_loop_invariant_recips(
     rename_groups: dict[str, str] | None = None,
     *,
     fast_math: bool,
+    distribute_scale: bool = True,
 ) -> list[ast.stmt]:
     """Apply the hoist passes to a list of kernel-body statements.
 
@@ -3389,7 +3390,8 @@ def hoist_loop_invariant_recips(
             #    alias ends the sharing group.
             body = _share_repeated_recips_in_body(body)
             # 4. Hoist scaled-sub patterns — same canonical-aware mode.
-            body = _hoist_scaled_subs_in_body(body)
+            if distribute_scale:
+                body = _hoist_scaled_subs_in_body(body)
         # 5. DCE dead pure assigns left behind by the rewrites
         #    (e.g. ``v_10 = v_9 - mi`` now unused because the Mult was
         #    rewritten to read ``v_9`` directly).
