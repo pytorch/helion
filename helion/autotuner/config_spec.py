@@ -35,6 +35,7 @@ from .._compiler.backend_registry import registry_generation
 from .._compiler.cute.autotune.config_keys import CUTE_TOPK_CHOICES
 from .._compiler.cute.flash_facts import FlashEnv
 from .._compiler.cute.flash_facts import FlashSurfaceFacts
+from .._compiler.tile_dependency import inband_rules
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import prev_power_of_2
 from .._utils import widest_halvable
@@ -2958,10 +2959,8 @@ class ConfigSpec:
         default config's case); a config with it keeps exactly its values.  A
         value the entries refuse together refuses the config, or under ``fix`` (a
         search's config) takes the offending entries' picks: a mirror's
-        tagged words need a ring; with some mirror on tagged words or some
-        mailbox still in band, the in-band mailboxes must poll every rank each
-        launch (R4) and give the mirrors their parity credit (T5), as all of
-        them do."""
+        tagged words need a ring; the mailboxes left in band keep the in-band
+        rules (``tile_dependency.inband_rules``), as all of them do."""
         entries = self.cross_loop_transport_entries
         supported = self.supports_config_key("cross_loop_transport")
         if not (supported and entries):
@@ -3017,12 +3016,10 @@ class ConfigSpec:
             for e, v in zip(entries, values, strict=True)
             if not e.mirror and v != "counter"
         ]
-        mailboxes = [e for e in entries if not e.mirror]
-        if (
-            inband
-            and frozenset().union(*(e.polled_ranks for e in inband))
-            != frozenset().union(*(e.polled_ranks for e in mailboxes))
-        ) or (mirrored and not any(e.credit for e in inband)):
+        polled = set().union(*(e.polled_ranks for e in inband))
+        ranks = [e.polled_ranks for e in entries if inband and not e.mirror]
+        credit = any(e.credit for e in inband)
+        if inband_rules(polled, set().union(*ranks), bool(mirrored), credit):
             refuse(
                 [
                     i

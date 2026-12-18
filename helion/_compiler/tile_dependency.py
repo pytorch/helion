@@ -9412,6 +9412,20 @@ def _polled_ranks(
     }
 
 
+def inband_rules(
+    polled: Collection[int], ranks: Collection[int], mirrored: bool, credit: bool
+) -> str | None:
+    """The in-band rule the mailboxes left in band break (None: none), polling
+    ``polled`` of the ``ranks`` each launch: R4, every rank; T5, a mirror on
+    tagged words (``mirrored``), reused two launches later, needs words every
+    rank polls in full each launch (``credit``) to order its readers first."""
+    if not set(polled) >= set(ranks):
+        return "R4: each launch polls every rank at least once"
+    if mirrored and not credit:
+        return "T5: every launch polls every rank in full (the parity credit)"
+    return None
+
+
 def build_tile_dependency_graph(
     accesses: tuple[TileAccess, ...],
     grid_block_ids: list[list[int]] | None = None,
@@ -9753,15 +9767,9 @@ def build_tile_dependency_graph(
         if len(blocks) > 1:
             failures[allocation_id] = "R11: a root's scatter stores share one block"
     inband_allocation_ids = {key for key, failure in failures.items() if not failure}
-    if inband_allocation_ids and _polled_ranks(
-        accesses, inband_allocation_ids, task_families, runs_at_root
-    ) < set(range(world_size)):
-        failures.update(
-            dict.fromkeys(
-                inband_allocation_ids,
-                "R4: each launch polls every rank at least once",
-            )
-        )
+    polled = _polled_ranks(accesses, inband_allocation_ids, task_families, runs_at_root)
+    if r4 := inband_rules(polled, range(world_size), False, True):
+        failures.update(dict.fromkeys(inband_allocation_ids, r4))
         inband_allocation_ids = set()
     # R6 covers each polled rank; polls at root on every rank read every task,
     # and with exact regions every word.
@@ -9965,12 +9973,7 @@ def _tagged_failure(
         )
     ):
         return "T3: one later root reads its own copy inside a loop"
-    # T5: a rank reuses a mirror two launches later. Some inband words that every
-    # rank polls in full each launch (``polled_in_full``) order every rank's
-    # readers before that; which roots those polls end does not matter here.
-    if not polled_in_full:
-        return "T5: every launch polls every rank in full (the parity credit)"
-    return None
+    return inband_rules((), (), True, polled_in_full)  # (T5)
 
 
 def _runs_at_root(site_ids: tuple[int, ...], sites: tuple[ExecutionSite, ...]) -> bool:
