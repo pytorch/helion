@@ -5833,7 +5833,37 @@ def _step_of(statement: ast.stmt) -> str | None:
     return None
 
 
-def _substituted(statement: ast.stmt, name: str, value: ast.expr) -> ast.stmt:
+def _iteration(
+    statements: Iterable[ast.stmt], var: str, index: ast.AST, renames: dict[str, str]
+) -> list[ast.stmt]:
+    """A loop's ``statements`` as its iteration ``index`` runs them, issued ahead
+    of it under ``renames``: the loop variable ``var`` bound to ``index`` under
+    its own name there, else read as ``index``."""
+    copies = [ast_rename(cast("ast.stmt", clone_ast(st)), renames) for st in statements]
+    if var not in renames:
+        return [_substituted(st, var, index) for st in copies]
+    return [statement_from_string(f"{renames[var]} = {{v}}", v=index), *copies]
+
+
+def _pure(statement: ast.stmt) -> bool:
+    """Whether ``statement`` assigns pure calls."""
+    return isinstance(statement, ast.Assign) and all(
+        _effect_kind(c) == "pure"
+        for c in ast.walk(statement.value)
+        if isinstance(c, ast.Call)
+    )
+
+
+def _load_args(load: ast.Call) -> list[ast.expr]:
+    """A ``tl.load``'s pointer, mask and other (None if not given), positional
+    or keyword."""
+    names = ["pointer", "mask", "other"]
+    given = dict(zip(names, load.args, strict=False))
+    given.update({k.arg: k.value for k in load.keywords if k.arg in names})  # pyrefly: ignore [no-matching-overload]
+    return [given.get(name, ast.Constant(None)) for name in names]
+
+
+def _substituted(statement: ast.stmt, name: str, value: ast.AST) -> ast.stmt:
     """A copy of ``statement`` reading ``value`` for the name ``name``."""
 
     class Substitute(ast.NodeTransformer):
@@ -6194,16 +6224,14 @@ def _rotate_loop(
                 offsets[id(st)] = (tile, seen.get(tile, 0))
                 seen[tile] = seen.get(tile, 0) + 1
 
-    def issued(index: ast.expr, own: dict[str, str]) -> list[ast.stmt]:
-        out = []
-        for st in (*deps, *stamped(moved)):
-            new = cast("ast.stmt", clone_ast(st))
-            new = _substituted(ast_rename(ast_rename(new, renames), own), var, index)
+    def issued(index: ast.expr, names: dict[str, str]) -> list[ast.stmt]:
+        statements = [*deps, *stamped(moved)]
+        out = _iteration(statements, var, index, names)
+        for i, st in enumerate(statements):
             if (offset := offsets.get(id(st), ("", 0)))[1]:
                 tile, k = offset
                 plus = cast("ast.expr", expr_from_string(f"{tile} + {k}"))
-                new = _substituted(new, tile, plus)
-            out.append(new)
+                out[i] = _substituted(out[i], tile, plus)
         return out
 
     following = cast(
@@ -6212,13 +6240,13 @@ def _rotate_loop(
     guard = create(
         ast.If,
         test=expr_from_string("{f} < {h}", f=following, h=copy(hi)),
-        body=issued(copy(following), {}),
+        body=issued(copy(following), renames),
         orelse=[],
     )
     first = create(
         ast.If,
         test=expr_from_string("{l} < {h}", l=copy(lo), h=copy(hi)),
-        body=issued(copy(lo), {renames.get(n, n): f for n, f in first_renames.items()}),
+        body=issued(copy(lo), {**renames, **first_renames}),
         orelse=[],
     )
     return [
@@ -7255,15 +7283,9 @@ def _rows_ahead(body: list[ast.stmt]) -> list[ast.stmt]:
     counter = itertools.count()
 
     def pure(statement: ast.stmt) -> bool:
+        targets = getattr(statement, "targets", ())
         return (
-            isinstance(statement, ast.Assign)
-            and len(statement.targets) == 1
-            and isinstance(statement.targets[0], ast.Name)
-            and all(
-                _effect_kind(c) == "pure"
-                for c in ast.walk(statement.value)
-                if isinstance(c, ast.Call)
-            )
+            _pure(statement) and len(targets) == 1 and isinstance(targets[0], ast.Name)
         )
 
     def issue(
@@ -7280,8 +7302,7 @@ def _rows_ahead(body: list[ast.stmt]) -> list[ast.stmt]:
         past the loop's end (``bounds``: its stop and stride)."""
         renames = {n: f"{n}{suffix}" for n in {iv, *_stored_names(chain)}}
         at = renames[iv]
-        out = [statement_from_string(f"{at} = {{v}}", v=first)]
-        out += [ast_rename(cast("ast.stmt", clone_ast(s)), renames) for s in chain]
+        out = _iteration(chain, iv, first, renames)
         copy = cast("ast.Call", ast_rename(cast("ast.Call", clone_ast(load)), renames))
         stop, stride = (cast("ast.expr", clone_ast(b)) for b in bounds)
         if (
@@ -7296,17 +7317,12 @@ def _rows_ahead(body: list[ast.stmt]) -> list[ast.stmt]:
                 s=stride,
                 e=stop,
             )
-        position = len(copy.args) > 1
-        given = (
-            copy.args[1]
-            if position
-            else next((k.value for k in copy.keywords if k.arg == "mask"), None)
-        )
-        if given is None or (isinstance(given, ast.Constant) and given.value is None):
+        given = _load_args(copy)[1]
+        if isinstance(given, ast.Constant) and given.value is None:
             mask = cast("ast.expr", live)
         else:
             mask = cast("ast.expr", expr_from_string("({m}) & {l}", m=given, l=live))
-        if position:
+        if len(copy.args) > 1:
             copy.args[1] = mask
         else:
             copy.keywords = [k for k in copy.keywords if k.arg != "mask"]
