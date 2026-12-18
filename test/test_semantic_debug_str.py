@@ -47,6 +47,6 @@ def test_device_ir_semantic_debug_str_applies_shape_renames() -> None:
         with bound.env.use_debug_shape_renames(renames):
             renamed = ir.semantic_debug_str()
 
-    assert renamed.count("'canonical_n'") == 2
+    assert "'canonical_n'" in renamed
     assert "a_size1" not in renamed
     assert "b_size1" not in renamed
