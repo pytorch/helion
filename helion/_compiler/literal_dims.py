@@ -481,10 +481,6 @@ class LiteralDimAnalysis:
         if consumer is None or node.target is torch.ops.aten.gather.default:
             return self.default(value), None
         sizes, pointwise_placement = consumer
-        block_ids = [
-            self.env.get_block_id(size) if isinstance(size, torch.SymInt) else None
-            for size in sizes
-        ]
         merged: list[Holder] = [
             None if literal_extent(self.env, size) else self.size_holder(size)
             for size in sizes
@@ -499,9 +495,8 @@ class LiteralDimAnalysis:
                 continue
             positions = operand_positions(
                 self.env,
-                operand_val,
+                operand_val.shape,
                 sizes,
-                block_ids,
                 pointwise_placement=pointwise_placement,
             )
             for dim, position in enumerate(positions):
