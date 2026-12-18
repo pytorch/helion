@@ -95,6 +95,10 @@ FILL_CHUNK = 2048
 # A prefill-only run's clock-up burst: matmuls of one float16 matrix this many rows square, the
 # GPU probe's (``probe.py``).
 BURST_N = 4096
+# The clock-up burst's end, whose mean P-state the engine reads itself (IOReport, around this
+# last part of the burst alone): the clock-up's end that a prefill-only run's post-check
+# judges, untouched by the prompt after it.
+BURST_END_S = 0.25
 # The check's parts, Helion against the dense fp32 reference's forward over the same tokens,
 # on the paths the timing takes: ``short`` decodes ``steps`` tokens one at a time after filling
 # ``depth`` (the timed decode's paths); ``verify`` fills ``depth`` and runs, for each of ``sizes``
@@ -1466,8 +1470,9 @@ def llama_bench_prefill_cooled(
     clock-up is that one fill, not ``measure_prefill_cooled``'s matmul burst, which nothing
     can run inside llama-bench between its fill and its prompt; a second test at the same
     depth would restore the saved state and skip its fill, so one timed repetition
-    (``reps`` 1).  The post-check judges its start as theirs.  No cooldown of the driver's
-    precedes the invocation: the first test's sleep is the warm-up's."""
+    (``reps`` 1).  The post-check judges the prompt's first second, its clock-up's end, as it
+    judges the end of the other engines' burst.  No cooldown of the driver's precedes the
+    invocation: the first test's sleep is the warm-up's."""
     assert reps == 1, "a prefill-only llama.cpp unit times one repetition"
     root = pins.checkpoint_dir(checkpoint)
     assert root is not None, f"{checkpoint.repo} is not downloaded"
@@ -2089,8 +2094,9 @@ def measure_prefill_cooled(
     ``llama_bench_prefill_cooled``) and times the prompt on the kept cache right after
     (``prompt_on``).  The record keeps ``measure``'s form, with ``prefill_cooled`` and
     ``depth`` set, every cooldown in ``cooldowns`` (the first also in ``cooldown``) and every
-    burst's seconds and span in ``clock_ups``.  A cooldown that gave up ends it, its record
-    in ``cooldown``."""
+    burst's seconds, span and end P-state (the mean over its last ``BURST_END_S``, read around
+    that part alone) in ``clock_ups``.  A cooldown that gave up ends it, its record in
+    ``cooldown``."""
     (block,) = [b for b in blocks() if b[0]["phase"] == "prefill"]
     (m,) = block
     label = key(m)
@@ -2101,6 +2107,11 @@ def measure_prefill_cooled(
     x = ids[: depth + m["tokens"]]
     engine.prefill_at(x, depth)
     engine.burst_ready()
+    # The engine's own GPU reader for the burst's end (as ``Cooldown``'s: without one, the
+    # end has no reading, and the post-check runs the unit again).
+    gpu = None
+    with contextlib.suppress(OSError, RuntimeError):
+        gpu = monitor.GpuState()
     seconds: list[float] = []
     spans: list[list[float]] = []
     cooldowns: list[dict[str, Any]] = []
@@ -2112,12 +2123,29 @@ def measure_prefill_cooled(
             cooldowns.append(cooled)
             if not cooled["cooled"]:
                 return {label: {"cooldown": cooled, "cooldowns": cooldowns}}
-        burst = engine.burst(pins.CLOCK_UP_S)
+        head = engine.burst(pins.CLOCK_UP_S - BURST_END_S)
+        # A failed take before the tail would leave the reading's baseline earlier: no
+        # reading then.
+        base = gpu.take() if gpu is not None and gpu.ok else None
+        tail = engine.burst(BURST_END_S)
+        read = (
+            monitor.gpu_sample(time.time(), gpu.take())
+            if gpu is not None and base is not None
+            else None
+        )
+        burst = [head[0], tail[1]]
         s = engine.prompt_on(cache, x[depth:])
         end = time.time()
         seconds.append(s)
         spans.append([end - s, end])
-        clock_ups.append({"seconds": burst[1] - burst[0], "span": burst})
+        clock_ups.append(
+            {
+                "seconds": burst[1] - burst[0],
+                "span": burst,
+                # The mean P-state over the burst's last BURST_END_S, read around it alone.
+                "end_pstate": read[4] if read and read[3] > 0 else None,
+            }
+        )
     return {
         label: {
             **summarize_reps(seconds, m["tokens"]),
