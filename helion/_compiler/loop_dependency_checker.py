@@ -4,7 +4,6 @@ import ast
 import copy
 import dataclasses
 import functools
-from itertools import starmap
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import NamedTuple
@@ -560,15 +559,42 @@ def _non_overlapping(target: object) -> bool:
     )
 
 
-def _same_index(first: object, second: object) -> bool:
-    """Whether two subscripts of FX nodes and constants are the same one."""
+def _same_index(first: object, second: object, depth: int = 0) -> bool:
+    """Whether two expressions of FX nodes and constants (subscripts, an
+    op's arguments) give the same values lane for lane: the same node, or (up
+    to ``depth`` ops deep) the same pure op of the same arguments (a memory op
+    only as the same node: another may read another value)."""
+    if first is second:
+        return True
     if isinstance(first, (list, tuple)) and isinstance(second, (list, tuple)):
-        return len(first) == len(second) and all(
-            starmap(_same_index, zip(first, second, strict=True))
+        return (
+            type(first) is type(second)
+            and len(first) == len(second)
+            and all(
+                _same_index(a, b, depth) for a, b in zip(first, second, strict=True)
+            )
         )
-    if isinstance(first, Node) or isinstance(second, Node):
-        return first is second
-    return type(first) is type(second) and first == second
+    if not isinstance(first, Node) or not isinstance(second, Node):
+        if isinstance(first, Node) or isinstance(second, Node):
+            return False
+        try:
+            return type(first) is type(second) and bool(first == second)
+        except Exception:
+            return False
+    return (
+        depth > 0
+        and first.op == second.op == "call_function"
+        and first.target is second.target
+        and first.graph is second.graph
+        and not memory_effects(first)
+        and not is_impure_node(first)
+        and first.kwargs.keys() == second.kwargs.keys()
+        and _same_index(list(first.args), list(second.args), depth - 1)
+        and all(
+            _same_index(first.kwargs[k], second.kwargs[k], depth - 1)
+            for k in first.kwargs
+        )
+    )
 
 
 def _keeps_positions(node: Node, shape: torch.Size) -> bool:
@@ -863,7 +889,10 @@ class _Proofs:
         for info in graphs:
             if isinstance(info, ForLoopGraphInfo):
                 self._within.setdefault(tuple(info.block_ids), set()).update(
-                    _loops_within(graphs, info.graph_id)
+                    block_id
+                    for i in _graphs_within(graphs, info.graph_id)
+                    if isinstance(sub := graphs[i], ForLoopGraphInfo)
+                    for block_id in sub.block_ids
                 )
         self.graphs = graphs
         self._evaluator: _Evaluator | None = None
@@ -1034,15 +1063,9 @@ class _Proofs:
         2**(bits - 1))``, and the run has at most ``(2**(bits - 1) - 1) // s
         + 1`` tiles (None: no such mask).  Which runs the bound holds in is
         ``masked_anchors``'."""
-        from ..language import memory_ops
-
-        is_load = node.target is memory_ops.load
-        position = 2 if is_load else 3
-        if not (is_load or node.target is memory_ops.store) or not (
-            len(node.args) > position and isinstance(node.args[position], Node)
-        ):
+        if not isinstance(mask := _mask_arg(node), Node):
             return None
-        found = _mask_comparison(cast("Node", node.args[position]), node)
+        found = _mask_comparison(mask, node)
         dims = self.dims(node)
         if found is None or dims is None:
             return None
@@ -1093,14 +1116,9 @@ class _Proofs:
         ``2**32 - size`` cannot skip the indices past the dimension modulo
         2**32, so the loop runs at most ``(size - 1) // s + 1`` tiles (None:
         no such dimension)."""
-        from ..language import memory_ops
         from .compile_environment import _to_sympy
 
-        is_load = node.target is memory_ops.load
-        if not (is_load or node.target is memory_ops.store) or (
-            len(node.args) > (2 if is_load else 3)
-            and node.args[2 if is_load else 3] is not None
-        ):
+        if _mask_arg(node) is not None:
             return None
         dims = self.dims(node)
         evaluator = self.evaluator()
@@ -1160,6 +1178,16 @@ class _Proofs:
         return self._dims[node]
 
 
+def _mask_arg(node: Node) -> object:
+    """A load's or store's mask argument (None: none); False for another op."""
+    from ..language import memory_ops
+
+    if node.target not in (memory_ops.load, memory_ops.store):
+        return False
+    position = 2 if node.target is memory_ops.load else 3
+    return node.args[position] if len(node.args) > position else None
+
+
 def _tighten(bounds: dict[int, sympy.Expr], axis: int, bound: sympy.Expr) -> None:
     """``bound`` on the count along ``axis`` (a loop's coordinate or one of
     the walk's copies of it, ``_primed``, ``_distance``)."""
@@ -1169,10 +1197,11 @@ def _tighten(bounds: dict[int, sympy.Expr], axis: int, bound: sympy.Expr) -> Non
 def _mask_comparison(mask: Node, access: Node) -> tuple[int, object, int, Node] | None:
     """Where ``mask`` is one comparison ``index < B`` (``<=``, or ``B >``,
     ``B >=``) of the memory op ``access``'s own index along a dimension, lane
-    for lane (``_same_value`` once the zeros added to it are dropped: a
-    broadcast's ``+ y * 0``), in a signed integer dtype: the dimension,
-    ``B``, the index's bits and the index (None: no such mask)."""
+    for lane (``_same_index`` once the zeros added to it are dropped,
+    ``without_zeros``), in a signed integer dtype: the dimension, ``B``, the
+    index's bits and the index (None: no such mask)."""
     from .tile_dependency import _index_entries
+    from .tile_dependency import without_zeros
 
     aten = torch.ops.aten
     if mask.op != "call_function" or len(mask.args) != 2 or mask.kwargs:
@@ -1188,7 +1217,7 @@ def _mask_comparison(mask: Node, access: Node) -> tuple[int, object, int, Node] 
         limit, index = mask.args
     else:
         return None
-    index = _drop_zeros(index)
+    index = without_zeros(index)
     value = index.meta.get("val") if isinstance(index, Node) else None
     target = access.args[0]
     if (
@@ -1206,7 +1235,7 @@ def _mask_comparison(mask: Node, access: Node) -> tuple[int, object, int, Node] 
     except Unsupported:
         return None
     for dimension, entry in enumerate(entries):
-        if isinstance(entry, Node) and _same_value(index, entry):
+        if isinstance(entry, Node) and _same_index(index, entry, 8):
             return dimension, limit, torch.iinfo(value.dtype).bits, cast("Node", index)
     return None
 
@@ -1287,82 +1316,6 @@ def _closed_width(
             return False
         stack.extend((a, level + 1) for a in args if isinstance(a, Node))
     return True
-
-
-def _drop_zeros(value: object) -> object:
-    """``value`` without the integer zeros added to it (``x + y * 0``, which
-    broadcasts ``x`` alone: lane for lane the same values)."""
-    aten = torch.ops.aten
-    while (
-        isinstance(value, Node)
-        and value.target in (aten.add.Tensor, aten.add.Scalar)
-        and len(value.args) == 2
-        and value.kwargs.get("alpha", 1) == 1
-    ):
-        first, second = value.args
-        if _zero(second):
-            value = first
-        elif _zero(first):
-            value = second
-        else:
-            break
-    return value
-
-
-def _zero(value: object) -> bool:
-    """An integer zero: the literal, or an integer product with it."""
-    aten = torch.ops.aten
-    if type(value) is int:
-        return value == 0
-    fake = value.meta.get("val") if isinstance(value, Node) else None
-    return (
-        isinstance(value, Node)
-        and value.target in (aten.mul.Tensor, aten.mul.Scalar)
-        and isinstance(fake, torch.Tensor)
-        and not fake.dtype.is_floating_point
-        and not fake.dtype.is_complex
-        and any(type(a) is int and a == 0 for a in value.args)
-    )
-
-
-def _same_value(first: object, second: object, depth: int = 8) -> bool:
-    """Whether two expressions of one graph give the same values lane for
-    lane: the same node, or (up to ``depth`` ops deep) the same pure op of
-    the same arguments; a memory op only as the same node (another may read
-    another value)."""
-    if first is second:
-        return True
-    if isinstance(first, (list, tuple)) and isinstance(second, (list, tuple)):
-        return (
-            type(first) is type(second)
-            and len(first) == len(second)
-            and all(
-                _same_value(a, b, depth) for a, b in zip(first, second, strict=True)
-            )
-        )
-    if not isinstance(first, Node) or not isinstance(second, Node):
-        if isinstance(first, Node) or isinstance(second, Node):
-            return False
-        if type(first) is not type(second):
-            return False
-        try:
-            return bool(first == second)
-        except Exception:
-            return False
-    return (
-        depth > 0
-        and first.op == second.op == "call_function"
-        and first.target is second.target
-        and first.graph is second.graph
-        and not memory_effects(first)
-        and not is_impure_node(first)
-        and first.kwargs.keys() == second.kwargs.keys()
-        and _same_value(list(first.args), list(second.args), depth - 1)
-        and all(
-            _same_value(first.kwargs[k], second.kwargs[k], depth - 1)
-            for k in first.kwargs
-        )
-    )
 
 
 def _bounded_count(count: sympy.Expr, bound: sympy.Expr | None) -> sympy.Expr:
@@ -1495,19 +1448,6 @@ def _moving_block_ids(graphs: Sequence[GraphInfo]) -> frozenset[int]:
                     if not _fixed(begin)
                 )
     return frozenset(moving)
-
-
-def _loops_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
-    """The block ids of the loops that run in a graph (its own, for a loop
-    body) and its subgraphs."""
-    from .device_ir import ForLoopGraphInfo
-
-    info = graphs[graph_id]
-    result = set(info.block_ids) if isinstance(info, ForLoopGraphInfo) else set()
-    for node in info.graph.nodes:
-        for child in _child_graph_ids(graphs, node) or ():
-            result |= _loops_within(graphs, child)
-    return result
 
 
 def _graphs_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
