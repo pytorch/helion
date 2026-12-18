@@ -9329,21 +9329,6 @@ these labelled lines.
   represents the two operators, on every backend.
 - Pinned by: none.
 
-## aot-heuristic-result-ignores-stride
-
-- Area: result caching for an unversioned model in static AOT compile mode.
-- What is wrong: set `key_demo(x) = int(x.stride(0) == 2)` with config
-  slots `block_sizes=[16]` and `[32]`. Compile `torch.arange(7)`, then
-  `torch.arange(14)[::2]` with the same kernel and model.
-  The selected results are 16 and 16, although the second input's key is
-  1 and its slot specifies 32. The saved result is looked up by extracted
-  shape features before the model's selector sees the new stride.
-- Since: reproduced on main at `854fbf8ce`.
-- Why deferred: choosing an appropriate cache identity for model-defined keys,
-  or reevaluating the key before reuse, changes selection and cache behavior
-  for existing models beyond the compiler/export path being integrated.
-- Pinned by: none.
-
 ## aot-heuristic-discovery-reads-the-first-gpu
 
 - Area: heuristic discovery for AOT kernels (`helion.aot_kernel`, every
