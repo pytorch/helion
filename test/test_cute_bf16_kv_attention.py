@@ -574,10 +574,14 @@ def test_runtime_length_needs_a_fresh_output(
 
 
 def test_runtime_length_falls_back_for_a_fixed_length(tmp_path: Path) -> None:
-    # A length the source fixes takes the runtime-length launch while its conditions hold; with int64 indexing they
-    # do not, and it takes the static plan for its length.
-    args = bf16_kv_attention_args(256, 1000, 256, 1024)
-    for index_dtype, lq in ((torch.int32, None), (torch.int64, 256)):
+    # A fixed length falls back to the static plan with int64 indexing, including when automatic indexing
+    # selects it for a wide pool. The static plan works even when an AOT cache releases per-call facts.
+    small = bf16_kv_attention_args(256, 1000, 256, 1024)
+    for index_dtype, args, lq in (
+        (torch.int32, small, None),
+        (torch.int64, small, 256),
+        (None, _meta_args(2, rows=1 << 22), 8),
+    ):
         with sm120_render_target():
             bound = _variant(
                 tmp_path,
@@ -589,13 +593,13 @@ def test_runtime_length_falls_back_for_a_fixed_length(tmp_path: Path) -> None:
                 index_dtype=index_dtype,
             )._bind_isolated(args)
             assert bound.config_spec.cute_bf16_kv_attention_available
-            (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
+            with bound.env.without_per_call_facts():
+                (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
         assert plan["lq"] == lq
 
 
-def test_runtime_length_needs_int32_indexing() -> None:
-    # The launch computes its grid from the length at run time; an int32-indexed binding bounds the length (every
-    # input holds at most 2^31 - 1 elements), an int64-indexed one does not.
+def test_runtime_length_rejects_forced_int64_indexing() -> None:
+    # Forced int64, unlike automatic indexing, does not key the query's width.
     args = bf16_kv_attention_args(256, 1000, 256, 1024)
     for index_dtype, proved in ((torch.int32, True), (torch.int64, False)):
         with sm120_render_target():
