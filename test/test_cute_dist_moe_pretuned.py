@@ -432,6 +432,26 @@ def test_nvfp4_w13_clamp_coefficients_select_the_measured_preset() -> None:
     assert table.find(ordinary.name, *arguments[:-2], 1.702, 5.0) is None
 
 
+def _check_compact_peer_pointers(previous: str, count: int) -> None:
+    original = next(row for row in ROWS if row.binding == previous)
+    arguments = bindings.Arguments(original, "cpu")
+    values = list(arguments.values)
+    index = arguments.names.index("ptrs")
+    values[index] = arguments["ptrs"][:count]
+    table = TABLES["sm103"]
+    selected = table.find(original.name, *values)
+    assert selected is not None and selected is not original
+    assert selected.config["cute_pdl"] is True
+    assert selected.config["cute_pdl_release"] == "entry"
+    assert not original.config.get("cute_pdl")
+    values[index] = values[index][:-1]
+    assert table.find(original.name, *values) is None
+
+
+def test_bf16_peer_words_use_one_pointer_per_received_row() -> None:
+    _check_compact_peer_pointers("370494e4d37007e83f9909e4", 16)
+
+
 def test_clamped_bf16_training_uses_its_preset_with_compact_gather_pointers() -> None:
     original = next(row for row in ROWS if row.binding == "ed3d04dd256779b0ef5762c4")
     arguments = bindings.Arguments(original, "cpu")
@@ -688,10 +708,11 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
     ):
         bound = kernel._bind_isolated(arguments.values)
         source = bound.to_code(config)
-        if row.kernel in (
+        nvfp4 = row.kernel in (
             "_requant_g8_peer_prefix",
             "_nvfp4_batched_peer_rows",
-        ) and row.cell.split("/")[1] in ("smoke", "upstream"):
+        ) and row.cell.split("/")[1] in ("smoke", "upstream")
+        if nvfp4:
             assert TABLES[compute].find(row.name, *arguments.values) is row
             assert not config.get("cute_pdl_spread")
             if row.kernel == "_requant_g8_peer_prefix":
@@ -702,6 +723,16 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
             else:
                 (plan,) = wrapper_plans(source)
                 assert plan["pdl"] is True
+        if nvfp4 or (
+            row.module
+            in (
+                "helion_swiglu",
+                "helion_transport",
+                "helion_bf16_peer_words",
+                "helion_routing_checked",
+            )
+            and config.get("cute_pdl")
+        ):
             search = bound.config_spec.create_config_generation(
                 overrides=row.settings["autotune_config_overrides"]
             )
