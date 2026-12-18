@@ -32,6 +32,23 @@ copies, routing, expert offsets and all three gates. The copy and
 routing presets match one pointer per received row.
 For inference, GB300 measurements selected five stages for canonical
 MXFP8 W13 at 128 tokens per rank and for peer W2 at 8 tokens per rank.
+At 8 and 16 tokens per rank, MXFP8 inference uses dependent launches
+for canonical W13, the separate gate, G8 W13 with prepared factors
+and peer W2. For separate gates this applies to the compact layouts
+with one pointer per row of the live atoms, including padding. The
+640-entry layouts and direct-gating G8 W13 keep their schedules. At 8
+tokens the G8 kernels that read prepared factors use 192-column tiles
+and five stages. Idle W2 workers exit before allocating tensor memory.
+At 8, 16 and 128 tokens W2 reads routes before the accumulator wait
+and uses five, four and six stages respectively.
+
+MXFP8 training enables dependent launches on the one-CTA W13 rows,
+peer W2, input-gradient and weight-gradient projections at 8, 16 and
+128 tokens. The skipped recomputations keep their original schedules.
+At 16 tokens, the weight quantizers, routing, gathers, gates and
+column reads also overlap launches. The routing and gather changes
+apply to the compact pointer tables. The larger layouts are unchanged.
+
 For BF16 inference at 8 and 128 tokens per rank, streaming the W13 weights
 improved the projection and the full step. One additional binding uses five
 stages for the W2 projection into peer slots at 16 tokens per rank and 256 features.
