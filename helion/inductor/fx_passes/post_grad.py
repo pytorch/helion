@@ -15,6 +15,7 @@ from torch._inductor.custom_graph_pass import get_hash_for_files
 
 from ..lowering.softmax_division import ieee_division
 from ..support import ONLINE_SOFTMAX
+from ..support import emulate_half_erf
 from ..support import reduced_precision_reductions
 from .cat_reductions import split_cat_reductions
 from .online_softmax import online_softmax_patterns
@@ -118,4 +119,6 @@ class HelionPostGradPass(CustomGraphModulePass):
         helion = inductor_config.cuda_backend == "helion"
         reductions = tuple(reduced_precision_reductions().values()) if helion else None
         division = ieee_division() if helion else None
-        return (get_hash_for_files((__file__,)), inner, reductions, division)
+        # HELION_FAST_MATH also controls the emulated half erf lowering.
+        half_erf = emulate_half_erf() if helion else None
+        return (get_hash_for_files((__file__,)), inner, reductions, division, half_erf)
