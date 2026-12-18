@@ -442,7 +442,7 @@ def test_an_fp32_gate_off_16_bytes_is_stored_by_element() -> None:
 
 @pytest.mark.parametrize("clamped", [False, True])
 @skipIfRefEager("compares the compiled table setup with the compiled direct gate")
-def test_prepared_swiglu_gate_matches_every_direct_bf16_encoding(clamped: bool) -> None:
+def test_prepared_swiglu_gate_covers_every_bf16_encoding(clamped: bool) -> None:
     domain = (
         torch.arange(65536, device=DEVICE, dtype=torch.int32)
         .to(torch.int16)
@@ -460,6 +460,13 @@ def test_prepared_swiglu_gate_matches_every_direct_bf16_encoding(clamped: bool) 
     storage = torch.full((65536 + 32,), -99.0, device=DEVICE, dtype=torch.float32)
     table = storage[16:-16]
     _fill_swiglu_bf16_gate(domain, table, clamped, 1.625, 4.75)
+    # The generic paired_gate fixture uses an ordered where, which selects
+    # the numeric bound for NaNs. The Dist-MoE clamp propagates them.
+    if clamped:
+        nan = domain.isnan()
+        assert table[nan].isnan().all()
+        expected = expected.flatten()[~nan]
+        table = table[~nan]
     assert torch.equal(table.view(torch.int32), expected.flatten().view(torch.int32))
     assert (storage[:16] == -99.0).all() and (storage[-16:] == -99.0).all()
 

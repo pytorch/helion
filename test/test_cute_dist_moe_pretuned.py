@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import functools
 import json
 from pathlib import Path
 import threading
@@ -33,10 +34,14 @@ from helion.autotuner.llm.configs import parse_response_configs
 from helion.dist_moe import _bindings as presets
 from helion.dist_moe import _grouped_default
 from helion.dist_moe import grouped_bf16_gemm
+from helion.dist_moe.formats import SWIGLU_CLAMP_ALPHA_DEFAULT
 from helion.dist_moe.kernels import helion_blockscaled
+from helion.dist_moe.kernels import helion_blockscaled_activation
 from helion.dist_moe.kernels import helion_grouped
+from helion.dist_moe.kernels import helion_mxfp8_batched_training as training
 from helion.dist_moe.kernels import helion_routing_bf16
 from helion.dist_moe.kernels import helion_routing_chunks
+from helion.dist_moe.kernels import helion_swiglu
 from helion.dist_moe.kernels import run_kernel
 from helion.dist_moe.weighted_return import _weighted_return_pair
 from helion.dist_moe.weighted_return import weighted_return_pair
@@ -197,19 +202,170 @@ def test_canonical_mxfp8_training_timings_use_the_captured_padded_counts() -> No
     }
 
 
-def test_direct_mxfp8_clamp_uses_the_bound_for_a_nan_panel() -> None:
+def test_direct_mxfp8_clamp_preserves_nan_panels() -> None:
     name = "helion_mxfp8_batched._mxfp8_batched_gated_rows"
     row = next(row for row in ROWS if row.name == name and "swiglu_clamped" in row.cell)
     arguments = bindings.Arguments(row, "cpu")
     x = torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)
     y = torch.tensor([float("nan"), 1.0], dtype=torch.bfloat16)
-    limit, alpha = arguments["limit"], arguments["alpha"]
-    gate = torch.tensor([1.0, limit])
-    expected = (gate * (1.0 / (1.0 + torch.exp(-alpha * gate)))) * torch.tensor(
-        [1.0 - limit, 2.0]
-    )
     got = entry.REFERENCES[name]._activate(x, y, arguments)
-    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    assert got.isnan().all()
+
+
+def _clamp_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+    nan, inf = float("nan"), float("inf")
+    x = torch.tensor([nan, 2, 7, inf, 2, 2, 2, 2, -inf])
+    y = torch.tensor([1, nan, 1, 1, -7, 7, -inf, inf, 1])
+    return x, y
+
+
+def test_clamped_swiglu_backward_masks() -> None:
+    reference = import_path(ENTRY / "_dist_moe_ref_gate.py")
+    x, y = _clamp_inputs()
+    nan = float("nan")
+    # With alpha 16 the sigmoid rounds to one at both positive gate inputs.
+    for backward in (reference.backward, helion_swiglu._gate_backward):
+        dx, dy = backward(x, y, torch.ones_like(x), True, 16.0, 7.0, False, 4.0, 25.0)
+        torch.testing.assert_close(
+            dx, torch.tensor([nan, nan, 2, 0, -6, 8, -6, 8, nan]), equal_nan=True
+        )
+        torch.testing.assert_close(
+            dy, torch.tensor([nan, 0, 7, 7, 2, 2, 0, 0, nan]), equal_nan=True
+        )
+
+
+def _bf16_encodings() -> torch.Tensor:
+    return (
+        torch.arange(65536, device=DEVICE, dtype=torch.int32)
+        .to(torch.int16)
+        .view(torch.bfloat16)
+    )
+
+
+@functools.cache
+def _clamped_factors(options: tuple[object, ...]) -> torch.Tensor:
+    table = torch.empty((65536, 2), device=DEVICE, dtype=torch.float32)
+    training.fill_gate_factors(_bf16_encodings(), table, *options)
+    return table.view(torch.int64).flatten()
+
+
+@pytest.mark.cuda
+@pytest.mark.slow
+@pytest.mark.parametrize("kernel", ["gate_quant_tiles", "gate_derivative_quant_tiles"])
+@skipIfRefEager("checks the compiled MXFP8 training producers")
+def test_mxfp8_clamped_training_panels(kernel: str) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the recorded GB300 binding")
+    row = next(
+        r
+        for r in ROWS
+        if r.kernel == kernel
+        and "/smoke/" in r.cell
+        and r.cell.endswith("swiglu_clamped")
+    )
+    args = bindings.Arguments(row, DEVICE)
+    ref = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    x, y = (v.to(DEVICE) for v in _clamp_inputs())
+    options = args.values[-8:-2]
+    if kernel == "gate_quant_tiles":
+        assert args["xy"] is None
+        expected = ref._gate.forward(x, y, *options)[:, None]
+    else:
+        args["dz"].view(torch.bfloat16).fill_(1.0)
+        expected = torch.stack(
+            ref._gate.backward(x, y, torch.ones_like(x), *options), dim=1
+        )
+    # One gate/up pair per row, repeated across the saved BF16 panels.
+    q = args["q"].view(torch.float8_e4m3fn)[: x.numel()]
+    width = q.size(1) // expected.size(1)
+    start = args["h1_bytes"].item() // 2
+    pairs = args["arena"].view(torch.bfloat16)[start : start + 2 * x.numel() * width]
+    pairs.view(x.numel(), 2, width).copy_(torch.stack((x, y), dim=1)[:, :, None])
+    payload, scales = ref._encode(expected.repeat_interleave(width, dim=1))
+    indices = ref._scale_indices(*scales.shape, scales.device)
+    for launch, factors in (
+        (presets.kernel_of(row), None),
+        (getattr(training, kernel), _clamped_factors(options)),
+    ):
+        q.view(torch.uint8).fill_(1)
+        args["atoms"].fill_(1)
+        launch(*args.values[:-2], factors, None)
+        torch.testing.assert_close(
+            q.float(), payload.float(), rtol=0, atol=0, equal_nan=True
+        )
+        assert torch.equal(args["atoms"][indices], scales)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        "_mxfp8_batched_gated_rows",
+        "_mxfp8_batched_gate_table_rows",
+        "_mxfp8_gathered_gated_rows",
+    ],
+)
+@skipIfRefEager("checks the compiled MXFP8 projection epilogue")
+def test_clamped_mxfp8_nan_blocks(kernel: str) -> None:
+    """A NaN in either W13 panel poisons only its 32-value scale group."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the recorded GB300 binding")
+    gathered = kernel == "_mxfp8_gathered_gated_rows"
+    row = next(
+        r
+        for r in ROWS
+        if r.kernel == kernel
+        and (gathered or "/smoke/" in r.cell)
+        and r.cell.endswith("swiglu_clamped")
+    )
+    args = bindings.Arguments(row, DEVICE)
+    a, w, sa, sw = args.values[:4]
+    # Select column zero of each W13 row. G8 interleaves eight gate and
+    # eight up channels. Put a NaN in gate 0 and another in up 32.
+    if gathered:
+        # Every live row gathers the same E4M3 one-hot vector.
+        peer = args["template"].view(torch.float8_e4m3fn)
+        peer[:1].fill_(1.0)
+        args["ptrs"].fill_(peer.data_ptr())
+        args["edges"].copy_(torch.arange(a.size(0) + 1, device=DEVICE) * 128)
+    else:
+        a[..., 0].fill_(1.0)
+    w[..., 0].fill_(1.0)
+    w[:, 0, 0].fill_(float("nan"))
+    w[:, 64, 0].fill_(2.0)
+    w[:, 72, 0].fill_(float("nan"))
+    sa.view(torch.uint8).fill_(127)
+    sw.view(torch.uint8).fill_(127)
+    if kernel == "_mxfp8_batched_gate_table_rows":
+        helion_blockscaled_activation._fill_swiglu_bf16_gate(
+            _bf16_encodings(),
+            args["gate_table"],
+            True,
+            SWIGLU_CLAMP_ALPHA_DEFAULT,
+            args["limit"],
+        )
+    output = presets.kernel_of(row)(*args.values)
+    q, sf = output if gathered else args.values[4:6]
+    q = q[:, :128]
+    assert q[..., :64].float().isnan().all()
+    ref = import_path(ENTRY / "_dist_moe_ref_mxfp8.py")
+    ones = torch.ones(32, device=DEVICE)
+    payload, scale = ref._encode(
+        ref._gate.forward(
+            ones,
+            ones,
+            True,
+            SWIGLU_CLAMP_ALPHA_DEFAULT,
+            args["limit"],
+            False,
+            4.0,
+            25.0,
+        )
+    )
+    assert (q[..., 64:].view(torch.uint8) == payload.view(torch.uint8)[0]).all()
+    codes = sf[:, ref._scale_indices(128, q.size(-1) // 32, sf.device)]
+    assert (codes[..., :2] == 255).all()
+    assert (codes[..., 2:] == scale).all()
 
 
 @pytest.mark.cuda

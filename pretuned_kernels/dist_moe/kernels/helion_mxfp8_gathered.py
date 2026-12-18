@@ -33,6 +33,7 @@ from ..formats import SWIGLU_CLAMP_ALPHA_DEFAULT
 from ..formats import SWIGLU_CLAMP_LIMIT_DEFAULT
 from .helion_blockscaled import _atom_offset
 from .helion_blockscaled import _quant_mx_group
+from .helion_blockscaled_activation import _clamped_up
 from .helion_mxfp8_batched import _ieee_quotient
 
 # How the mover shares W13's launch is the compiler's own first choice for
@@ -152,10 +153,8 @@ def _mxfp8_gathered_gated_rows(
         x = x.reshape(m.block_size, n.block_size // 2).float()
         y = y.reshape(m.block_size, n.block_size // 2).float()
         if clamped:
-            # The native min/max select their numeric operand for unordered input.
-            x = torch.where(x < limit, x, limit)
-            lo = torch.where(y > -limit, y, -limit)
-            y = torch.where(lo < limit, lo, limit) + 1.0
+            x = torch.clamp_max(x, limit)
+            y = _clamped_up(y, limit)
             sig = 1.0 / (1.0 + torch.exp(-(alpha * x)))
         elif situ:
             tg = torch.tanh(_ieee_quotient(x, gate_beta))
