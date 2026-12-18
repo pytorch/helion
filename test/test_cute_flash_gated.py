@@ -9,7 +9,6 @@ kernel and for variants that exercise the matcher's corner cases.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import operator
 import os
 import re
@@ -31,13 +30,17 @@ from helion._testing.cute_codegen import offline_dsl_arch
 from helion._testing.cute_flash import APPROX_GATE_DIVISION
 from helion._testing.cute_flash import PLAIN_GATE_DIVISION
 from helion._testing.cute_flash import gated_attention_match
+from helion._testing.cute_flash_gated import _gated_reference
+from helion._testing.cute_flash_gated import _hstu_keep
+from helion._testing.cute_flash_gated import _jagged_inputs
+from helion._testing.cute_flash_gated import _sequence_bounds
+from helion._testing.cute_flash_gated import _stored_rows
 from helion.exc import InvalidConfig
 import helion.language as hl
 from helion.runtime import default_cute_launcher
 from helion.runtime.kernel import Kernel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 pytest.importorskip("cutlass")
@@ -1061,7 +1064,7 @@ def test_rows_past_the_last_sequence_get_the_programs_zeros(
         seq_offsets,
         alpha=0.05,
         max_seq_len=256,
-        keep=_causal_keep,
+        keep=_strict_causal_keep,
         kv_end="seq_len",
     )
     _assert_matches(fused[:346], expected[:346], 2e-2)
@@ -1225,11 +1228,11 @@ def test_hstu_selects_gated_body_at_fused_tiles(head_dim: int) -> None:
     assert "flash_n_items = cutlass.Int32(1)" in code
     assert "for flash_item in cutlass.range(flash_n_items, unroll=1):" in code
     assert "cute.copy(_flash_tma_q, tQgQ[None, flash_m_tile], " in code
-    # The strict causal term bounds the KV range at the tile's last row.
+    # The last query includes its own key, so the exclusive bound is the tile end.
     assert (
         "flash_kv_end = cutlass.min(cutlass.min(flash_q_row_end, flash_g3 - "
-        "cutlass.Int32(0)), flash_q_row_end - cutlass.Int32(1) + cutlass.Int32(0) - "
-        "cutlass.Int32(0))"
+        "cutlass.Int32(0)), flash_q_row_end - cutlass.Int32(1) + cutlass.Int32(0) + "
+        "cutlass.Int32(1) - cutlass.Int32(0))"
     ) in code
     assert "cute.domain_offset((0, flash_row_base, 0), _flash_mVt)" in code
     assert "for flash_active_kv in cutlass.range(flash_num_kv_active, unroll=1)" in code
@@ -1244,12 +1247,11 @@ def test_hstu_selects_gated_body_at_fused_tiles(head_dim: int) -> None:
     )
     assert code.count("_helion_flash_rt.gated_round_vec(") == 4
     assert ".to(cutlass.BFloat16).to(cutlass.Float32)" not in code
-    # Column-index compares are per-chunk bitmasks: ``row > col`` is the set
-    # of columns below ``row - chunk_col0``; the row-only term gates the mask.
+    # The chunk mask includes columns below ``row - chunk_col0 + 1``.
     assert re.search(
         r"flash_g6 = cutlass\.Int32\(\(cutlass\.Int64\(1\) << cutlass\.Int64\("
         r"cutlass\.min\(cutlass\.max\(flash_gate_row - cutlass\.Int32\(0\) - "
-        r"flash_chunk_base, cutlass\.Int32\(0\)\), cutlass\.Int32\(32\)\)\)\) - "
+        r"flash_chunk_base \+ cutlass\.Int32\(1\), cutlass\.Int32\(0\)\), cutlass\.Int32\(32\)\)\)\) - "
         r"cutlass\.Int64\(1\)\)",
         code,
     )
@@ -1754,11 +1756,11 @@ def test_hstu_64_row_tile_codegen(
     ) in code
     assert "flash_chunk_base = flash_chunk_col0 + flash_col_parity" in code
     assert "flash_o_row = flash_row_base + flash_gate_row" in code
-    # Stride-2 column bitmasks: ``2j < n`` is ``j < ceil(n / 2)``.
+    # Stride-2 columns satisfy ``2j <= n`` when ``j < ceil((n + 1) / 2)``.
     assert (
         "flash_g6 = cutlass.Int32((cutlass.Int64(1) << cutlass.Int64(cutlass.min("
         "cutlass.max(flash_gate_row - cutlass.Int32(0) - flash_chunk_base + "
-        "cutlass.Int32(1) >> cutlass.Int32(1), cutlass.Int32(0)), "
+        "cutlass.Int32(1) + cutlass.Int32(1) >> cutlass.Int32(1), cutlass.Int32(0)), "
         f"cutlass.Int32({chunk_cols})))) - cutlass.Int64(1))"
     ) in code
     # Lane-pair exchanges: packed P words per stored chunk, and the thread's
@@ -2168,7 +2170,7 @@ def test_hstu2_kernel_compiles_without_gpu(
 # ---------------------------------------------------------------------------
 
 
-def _causal_keep(r: torch.Tensor, c: torch.Tensor, length: int) -> torch.Tensor:
+def _strict_causal_keep(r: torch.Tensor, c: torch.Tensor, length: int) -> torch.Tensor:
     return r > c
 
 
@@ -2182,72 +2184,6 @@ def _row_scaled_keep(r: torch.Tensor, c: torch.Tensor, length: int) -> torch.Ten
 
 def _row_only_keep(r: torch.Tensor, c: torch.Tensor, length: int) -> torch.Tensor:
     return (r < length - 1) & (c >= 0)
-
-
-def _sequence_bounds(
-    seq_offsets: torch.Tensor, *, pair_table: bool = False
-) -> list[tuple[int, int]]:
-    values = seq_offsets.tolist()
-    if pair_table:
-        return list(zip(values[0::2], values[1::2], strict=True))
-    return list(itertools.pairwise(values))
-
-
-def _stored_rows(length: int, max_seq_len: int) -> int:
-    """Rows a kernel with a root ``if`` and no store skip writes per sequence."""
-    return min(-(-length // 128) * 128, max_seq_len)
-
-
-def _gated_reference(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    seq_offsets: torch.Tensor,
-    *,
-    alpha: float,
-    max_seq_len: int,
-    keep: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor],
-    kv_end: str,
-    pair_table: bool = False,
-) -> torch.Tensor:
-    """fp32 reference with the kernels' semantics.
-
-    ``keep(r, c, length)`` is the ``where`` condition for row ``r`` and column
-    ``c`` of a sequence; ``kv_end`` is ``"tile_end"`` when the KV loop runs to
-    ``tile_q.end`` (128-row query tiles) or ``"seq_len"``. Rows the kernels
-    never store keep the output's initial value (zero here); the example's
-    PyTorch reference keeps the diagonal, which the kernel excludes. With
-    ``pair_table`` the offsets are ``(start, end)`` pairs, the output starts as
-    NaN and every row of an active query tile is stored (zeros past the length).
-    """
-    initial = float("nan") if pair_table else 0.0
-    out = torch.full(v.shape, initial, dtype=torch.float32, device=v.device)
-    scale = 1.0 / max_seq_len
-    for start, end in _sequence_bounds(seq_offsets, pair_table=pair_table):
-        length = end - start
-        if pair_table:
-            out[start : start + _stored_rows(length, max_seq_len)] = 0.0
-        qb, kb, vb = (t[start:end].float().transpose(0, 1) for t in (q, k, v))
-        scores = torch.nn.functional.silu(qb @ kb.transpose(1, 2) * alpha) * scale
-        r = torch.arange(length, device=v.device)[:, None]
-        c = torch.arange(length, device=v.device)[None, :]
-        mask = keep(r, c, length)
-        if kv_end == "tile_end":
-            mask = mask & (c < torch.clamp((r // 128 + 1) * 128, max=max_seq_len))
-        scores = torch.where(mask, scores, 0.0)
-        out[start:end] = (scores @ vb).transpose(0, 1)
-    return out
-
-
-def _jagged_inputs(
-    lengths: list[int], heads: int, head_dim: int, *, padding: int = 0
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    seq_offsets = torch.tensor(
-        [0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int64, device=DEVICE
-    )
-    total = int(seq_offsets[-1]) + padding
-    q = torch.randn((total, heads, head_dim), dtype=torch.bfloat16, device=DEVICE)
-    return q, torch.randn_like(q), torch.randn_like(q), seq_offsets
 
 
 def _pair_table_inputs(
@@ -2327,7 +2263,7 @@ def test_gated_hstu_matches_reference_at_jagged_lengths(
         seq_offsets,
         alpha=0.05,
         max_seq_len=max_seq_len,
-        keep=_causal_keep,
+        keep=_hstu_keep,
         kv_end="tile_end",
     )
     out = _run_gated(
@@ -2359,7 +2295,7 @@ def test_gated_variants_match_reference_on_gpu(name: str) -> None:
     else:
         max_seq_len, lengths, padding = 300, [300, 173, 261, 5], 0
         keep = {"band": _band_keep, "row_scaled": _row_scaled_keep}.get(
-            name, _causal_keep
+            name, _strict_causal_keep
         )
         kv_end = "tile_end"
     if name == "pair_table":
@@ -2477,7 +2413,7 @@ def test_gated_exact_math_matches_reference_on_gpu() -> None:
         seq_offsets,
         alpha=0.05,
         max_seq_len=max_seq_len,
-        keep=_causal_keep,
+        keep=_hstu_keep,
         kv_end="tile_end",
     )
     kernel = _with_fast_math(_hstu_module()._helion_jagged_attention_kernel, False)
