@@ -81,6 +81,7 @@ from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.effort_profile import get_effort_profile
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -1779,6 +1780,36 @@ def test_slices_of_two_kernels_of_one_file_keep_their_lines() -> None:
     )
 
 
+@functools.cache
+def _seeded_gather_gate(activation: str) -> BoundKernel[Any]:
+    return _bind(_kernel(_gather_gate_fn), (*_args(SEEDED), activation))
+
+
+@cpu_render
+def test_gated_companion_reaches_the_initial_population() -> None:
+    # This gather and gate has over 100 collective matmul seeds. They use
+    # the barrier pipeline, which cannot split the reshaped accumulator.
+    bound = _seeded_gather_gate("swiglu")
+    search = ConfigGeneration(bound.config_spec)
+    profile = get_effort_profile("full").lfbo_pattern_search
+    assert profile is not None
+    population = search.random_population_flat(profile.initial_population)
+    assert population[0] == search.default_flat()
+    expected = [
+        seed
+        for _, seed in search.seed_flat_config_pairs()
+        if seed.config["cross_loop_pipeline"] == "companion"
+    ]
+    joined = [
+        seed
+        for seed in map(search.unflatten, population)
+        if seed.config["cross_loop_pipeline"] == "companion"
+    ]
+    assert joined and joined == expected
+    (source,) = stage_sources(bound.to_code(joined[0]))
+    assert "_helion_companion_producer._helion_companion_task(" in source
+
+
 @cpu_render
 def test_pipeline_is_seeded_from_the_roots() -> None:
     bound = _bind(_gather_project, _args(SEEDED))
@@ -1825,15 +1856,13 @@ def test_pipeline_is_seeded_from_the_roots() -> None:
         assert consumer["tcgen05_l2_swizzle_size"] == 32
         assert producer["cute_pdl"] is False and consumer["cute_pdl"] is True
     assert "companion_state" in stage_sources(bound.to_code(seeds[0]))[0]
-    # The default stays the barrier form; the search takes the pipeline, its
-    # knobs and the seeded pairs of root configs.
+    # The default stays the barrier form. The search takes the pipeline,
+    # its knobs and the seeded pairs followed by their other column panels.
     assert spec.default_config().config["cross_loop_pipeline"] == "barrier"
     fields = spec._flat_fields()
     assert fields["cross_loop_pipeline"].search_choices is None
     assert {WARPS_KEY, CHUNK_KEY, ROWS_KEY, CONFIGS_KEY} <= set(fields)
-    assert list(fields[CONFIGS_KEY].choices) == [
-        seed.config[CONFIGS_KEY] for seed in seeds
-    ]
+    assert list(fields[CONFIGS_KEY].choices) == pairs + state.panel_choices
     # A config that names only the pipeline is the first seed.
     assert spec.normalized_config({"cross_loop_pipeline": "companion"}) == seeds[0]
     # What a search overrides in every config it overrides in the roots' too.
@@ -2191,6 +2220,46 @@ def test_a_search_takes_an_alias_guard_only_where_it_is_told() -> None:
 
 
 @cpu_render
+def test_companion_search_can_split_wide_column_panels() -> None:
+    # A panel of 16 tiles of 224 columns covers 3,200 columns in one
+    # sweep and needs a second for 3,712. Both can share one search.
+    args = _args((*SEEDED[:3], 3712))
+    bound = _bind(_gather_project, args)
+    spec = bound.config_spec
+    other = _bind(_gather_project, _args((*SEEDED[:3], 3200))).config_spec
+    assert spec.structural_fingerprint() == other.structural_fingerprint()
+    key = "tcgen05_l2_swizzle_size"
+    starts = [
+        seed.config[CONFIGS_KEY]
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cross_loop_pipeline") == "companion"
+    ]
+    assert all(consumer[key] == 32 for _, consumer in starts)
+    extra = [[producer, {**consumer, key: 16}] for producer, consumer in starts]
+    field = spec._flat_fields()[CONFIGS_KEY]
+    assert list(field.choices) == starts + extra
+    pair = next(
+        pair for pair in extra if pair[-1]["tcgen05_grouped_worklist_mma_n"] == 224
+    )
+    config = spec.normalized_config(
+        {"cross_loop_pipeline": "companion", CONFIGS_KEY: pair}
+    )
+    search = ConfigGeneration(spec)
+    assert search.unflatten(search.flatten(config)) == config
+    (joined,) = stage_sources(bound.to_code(config))
+    assert "tcgen05_grouped_panel_tail_index" in joined
+    fixed = helion.kernel(
+        _gather_project_fn,
+        backend="cute",
+        static_shapes=True,
+        index_dtype=torch.int32,
+        autotune_config_overrides={key: 32},
+    )
+    fields = _bind(fixed, args).config_spec._flat_fields()
+    assert list(fields[CONFIGS_KEY].choices) == starts
+
+
+@cpu_render
 def test_a_worklist_starts_from_every_tile_on_the_warp_groups_its_seeds_name() -> None:
     """A worklist whose program outlasts its tile's matmul (SiTU: two
     hyperbolic tangents an output) is seeded on one group of epilogue warps
@@ -2200,7 +2269,7 @@ def test_a_worklist_starts_from_every_tile_on_the_warp_groups_its_seeds_name() -
     are.  A program of one exponential has no twin."""
 
     def started(activation: str) -> tuple[BoundKernel[Any], list[helion.Config]]:
-        bound = _bind(_kernel(_gather_gate_fn), (*_args(SEEDED), activation))
+        bound = _seeded_gather_gate(activation)
         return bound, [
             seed
             for seed in bound.config_spec.compiler_seed_configs
@@ -2242,11 +2311,14 @@ def test_a_worklist_starts_from_every_tile_on_the_warp_groups_its_seeds_name() -
         (joined,) = stage_sources(bound.to_code(seed))
         assert "_helion_companion_producer._helion_companion_task(" in joined
         assert (groups in joined) == on_two
-    # The search moves between exactly these lists.
+    # Each tile and warp group keeps its place ahead of the panel alternatives.
     fields = bound.config_spec._flat_fields()
-    assert list(fields[CONFIGS_KEY].choices) == [
-        seed.config[CONFIGS_KEY] for seed in seeds
-    ]
+    state = companion_state_of(bound.config_spec)
+    assert state is not None
+    assert (
+        list(fields[CONFIGS_KEY].choices)
+        == [seed.config[CONFIGS_KEY] for seed in seeds] + state.panel_choices
+    )
 
 
 @cpu_render
