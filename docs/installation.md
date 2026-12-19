@@ -17,7 +17,7 @@ selected backend:
 
 ### Operating System
 - Linux for the NVIDIA and AMD GPU backends
-- macOS with PyTorch MPS for the experimental Metal backend
+- macOS with PyTorch MPS for the experimental Metal backend (PyTorch 2.16 or newer recommended)
 - A compatible TPU environment for Pallas; see {doc}`backends`
 
 ### Python Environment

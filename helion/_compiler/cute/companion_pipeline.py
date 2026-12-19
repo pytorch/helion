@@ -456,6 +456,10 @@ class CompanionState:
     # settings did not ask for (the heuristic sets it).  A config that names
     # the pipeline is taken all the same.
     unsearched: bool = False
+    # Other column panels the search can try after its initial seeds.
+    panel_choices: list[list[dict[str, object]]] = dataclasses.field(
+        default_factory=list
+    )
 
 
 def _names(node: ast.AST, ctx: type[ast.expr_context]) -> set[str]:

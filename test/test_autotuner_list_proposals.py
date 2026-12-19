@@ -34,6 +34,7 @@ from helion.autotuner.config_fragment import ConfigSpecFragment
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import ListOf
+from helion.autotuner.config_fragment import ListOfChoices
 from helion.autotuner.config_fragment import PowerOfTwoFragment
 from helion.autotuner.config_fragment import _same_search_value
 from helion.autotuner.surrogate_pattern_search import LFBOPatternSearch
@@ -200,6 +201,38 @@ def test_a_uniform_list_is_proposed_once() -> None:
     neighbors = _POLICY_LIST.pattern_neighbors(uniform)
     assert _config_value_key(uniform) not in _keys(neighbors)
     assert len(neighbors) == _SITES * (len(_POLICIES) - 1) + len(_POLICIES) - 1
+
+
+def test_a_list_of_choices_keeps_each_position_in_its_own() -> None:
+    """``ListOfChoices`` (``cross_loop_transport``): a position defaults to,
+    proposes, draws and mutates only its own choices, a uniform list is one of
+    a value every position takes, and each position encodes over the inner
+    enum's choices."""
+    field = ListOfChoices(
+        EnumFragment(choices=("a", "b", "c")),
+        length=3,
+        choices=(("a", "b", "c"), ("a", "c"), ("a", "c")),
+    )
+    assert field.default() == ["a", "a", "a"]
+    assert field.cardinality() == 12
+    assert field.pattern_neighbors(["a", "a", "a"]) == [
+        ["b", "a", "a"],
+        ["c", "a", "a"],
+        ["a", "c", "a"],
+        ["a", "a", "c"],
+        ["c", "c", "c"],
+    ]
+    assert field.encode(["b", "c", "a"]) == [0, 1, 0, 0, 0, 1, 1, 0, 0]
+    rng = random.getstate()
+    try:
+        random.seed(0)
+        for _ in range(64):
+            value = field.random()
+            mutated = field.differential_mutation(value, field.random(), field.random())
+            for drawn in (value, mutated):
+                assert all(v in c for v, c in zip(drawn, field.choices, strict=True))
+    finally:
+        random.setstate(rng)
 
 
 def test_a_list_encodes_each_distinct_value_once() -> None:

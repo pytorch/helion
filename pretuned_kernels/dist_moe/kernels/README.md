@@ -50,8 +50,15 @@ same dispatch.
   three of them (the gather-and-project kernels) at 256 rows instead of
   24,576. Their `shrunk` fields list the changes. The SwiGLU factor setup
   uses a fixed 256-element tile. A separate CPU bind covers both activation
-  modes, and `test/test_cute_batched_mxfp8_cuda.py` compares all table entries
-  with the direct device gate.
+  modes. `test/test_cute_batched_mxfp8_cuda.py` compares the table with the
+  direct device gate and checks clamped NaN encodings separately.
+
+Clamped SwiGLU follows Dist-MoE's two backward masks. The gate gradient
+is zero only above the upper limit. The up gradient is active between
+the limits, including both endpoints. A NaN gate propagates to both
+active gradients. A NaN up operand propagates to the active gate gradient
+and has zero up gradient. MXFP8 marks the affected 32-value blocks with
+scale code 255.
 
 The measurements for the original 59 kernels used Dist-MoE commit
 `cea504191cec` on a branch that was

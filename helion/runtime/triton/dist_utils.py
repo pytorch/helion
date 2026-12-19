@@ -223,6 +223,34 @@ def _add_on_every_rank(  # noqa: ANN202
 
 
 @triton.jit
+def _add_keys_on_every_rank(  # noqa: ANN202
+    buffer_ptrs,  # noqa: ANN001
+    offsets,  # noqa: ANN001
+    count: tl.constexpr,
+    mask,  # noqa: ANN001
+    world_size: tl.constexpr,
+    lanes: tl.constexpr,
+):
+    """Add ``count`` at system scope, relaxed, to the uint64 words at
+    ``offsets`` (a vector, where ``mask``) on every rank: arrivals that order
+    nothing (a guard-skipped task's)."""
+    ranks = tl.arange(0, lanes)
+    bases = tl.load(
+        buffer_ptrs.to(tl.pointer_type(tl.uint64)) + ranks,
+        mask=ranks < world_size,
+        other=0,
+    )
+    tl.atomic_add(
+        bases.to(tl.pointer_type(tl.uint64))[None, :] + offsets[:, None],
+        tl.zeros_like(offsets).to(tl.uint64)[:, None]
+        + tl.full([1, lanes], count, tl.uint64),
+        mask=mask[:, None] & (ranks < world_size)[None, :],
+        sem="relaxed",
+        scope="sys",
+    )
+
+
+@triton.jit
 def _claim(counter, claims, first, end):  # noqa: ANN001, ANN202
     """A root's next claimed task index after the ``first`` static ones, or
     ``end`` (the root's static task count, which stops a reader of the ticket)

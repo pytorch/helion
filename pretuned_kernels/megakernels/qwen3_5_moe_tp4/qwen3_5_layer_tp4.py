@@ -181,7 +181,7 @@ def _indexing():
         num_stages=4,
         range_warp_specializes=[True] * 16 + [False] * 2 + [True] * 12 + [False] * 2,
         indexing=_indexing(),
-        cross_loop_inband_protocol=["lamport", "tagged"],
+        cross_loop_transport=["lamport", "tagged"],
         # Over DSMEM, as the standalone MoE: W13's expert bitmaps (every cluster
         # routes) and a token's norm input and row partial sums.
         cross_loop_dsmem=[False] * 7

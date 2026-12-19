@@ -261,22 +261,18 @@ def main(verbose: bool = True) -> dict:
     checked = []
     referenced = len(rows)
     for row in rows:
+        label = f"{row.name} ({row.cell}, {row.binding})"
         try:
             check(row, device)
             timed = REFERENCES[row.name].timing_binding(row)
             if timed is None:
                 if verbose:
-                    print(
-                        f"dist_moe: {row.name} ({row.cell}) has no active timing input"
-                    )
+                    print(f"dist_moe: {label} has no active timing input")
                 continue
             if timed is not row:
                 check(timed, device)
         except (helion.exc.BackendUnsupported, helion.exc.InvalidConfig) as error:
-            print(
-                f"dist_moe: {row.name} ({row.cell}) is declined on this GPU: "
-                f"{type(error).__name__}"
-            )
+            print(f"dist_moe: {label} is declined on this GPU: {type(error).__name__}")
             continue
         checked.append(timed)
     rows = checked
@@ -295,10 +291,12 @@ def main(verbose: bool = True) -> dict:
         reference.fill(baseline, SEED)
         kernel = kernel_of(binding)
         label = f"{binding.name.removeprefix('helion_')} {binding.cell}"
+        for name in reference.pointer_fields:
+            label += f" {name}={ran[name].numel()}"
         return (
             lambda: kernel(*ran.values),
             [("torch_eager", reference.eager(baseline))],
-            f"{label:<96s}",
+            f"{label:<112s}",
         )
 
     return run_sweep(
@@ -306,7 +304,7 @@ def main(verbose: bool = True) -> dict:
         make_calls,
         use_cudagraph=use_cudagraph(),
         verbose=verbose,
-        shape_header=f"{'kernel and cell':<96s}",
+        shape_header=f"{'kernel and cell':<112s}",
     )
 
 

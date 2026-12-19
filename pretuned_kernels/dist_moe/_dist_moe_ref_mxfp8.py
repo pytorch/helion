@@ -54,12 +54,6 @@ def _encode(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return payload.flatten(-2), code.to(torch.uint8)
 
 
-def _clamped_up(y: torch.Tensor, limit: float) -> torch.Tensor:
-    """Apply the G8 kernel's ordered comparisons before shifting the up value."""
-    lo = torch.where(y > -limit, y, -limit)
-    return torch.where(lo < limit, lo, limit) + 1.0
-
-
 def _fill_operands(arguments: Arguments, seed: int) -> None:
     """Use exactly representable FP8 inputs with powers of two for the scales."""
     gen = torch.Generator().manual_seed(seed)
@@ -195,13 +189,7 @@ class BatchedGatedRows(_bindings.Reference):
     def _activate(
         self, x: torch.Tensor, y: torch.Tensor, arguments: Arguments
     ) -> torch.Tensor:
-        x, y = x.float(), y.float()
-        if arguments["clamped"]:
-            limit = arguments["limit"]
-            gate = torch.where(x < limit, x, limit)
-            sigmoid = 1.0 / (1.0 + torch.exp(-arguments["alpha"] * gate))
-            return (gate * sigmoid) * _clamped_up(y, limit)
-        return _gate.forward(x, y, *arguments.values[7:])
+        return _gate.forward(x.float(), y.float(), *arguments.values[7:])
 
     def eager(self, arguments: Arguments) -> Callable[[], torch.Tensor]:
         counts, project = _projection(arguments)
@@ -255,7 +243,7 @@ class BatchedTableRows(BatchedGatedRows):
 
 @_bindings.register
 class BatchedGateTableRows(BatchedTableRows):
-    """Use the stored gate factor and the native clamped or ordinary up operand."""
+    """Multiply the stored gate factor by the ordinary or NaN-preserving clamped up factor."""
 
     kernel = "helion_mxfp8_batched._mxfp8_batched_gate_table_rows"
     factor_names = ("gate_table",)
@@ -266,5 +254,6 @@ class BatchedGateTableRows(BatchedTableRows):
         gate = arguments["gate_table"][x.view(torch.int16).to(torch.int32) & 65535]
         up = y.float()
         if arguments["clamped"]:
-            up = _clamped_up(up, arguments["limit"])
+            limit = arguments["limit"]
+            up = torch.clamp(up, -limit, limit) + 1.0
         return gate * up

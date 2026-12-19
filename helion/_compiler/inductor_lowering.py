@@ -746,15 +746,14 @@ def prepare_node_lowering(
     prior_buffers = len(graph_lowering.buffers)
     input_names: list[str] = []
     input_layouts: dict[str, tuple[list[sympy.Expr], list[sympy.Expr]]] = {}
-    lowering_context = CompileEnvironment.current().backend.inductor_lowering_context
     # The 0-dim inputs that stand for scalar kernel arguments.
     host_scalars: list[object] = []
     in_fp32 = False
     with _patched_inductor_config():
         with node.meta["location"], graph_lowering.set_current_node(node):
-            # The operands are built in front of the backend's context, on
-            # the kernel's device; the scale eager reads is rounded on the
-            # CPU whatever the default device is (``host_number_read_in``).
+            # Build IR operands on the kernel's device. The scale that
+            # eager reads is rounded on the CPU regardless of the default
+            # device (``host_number_read_in``).
             arguments = cast(
                 "tuple[object, ...]",
                 # pyrefly: ignore [bad-argument-type]
@@ -765,9 +764,8 @@ def prepare_node_lowering(
             if _has_no_lowering(node.target):
                 raise _eager_kernel_refusal(node.target)
             try:
-                with lowering_context(node):
-                    # pyrefly: ignore [bad-argument-type]
-                    result = graph_lowering.call_function(node.target, *arguments)
+                # pyrefly: ignore [bad-argument-type]
+                result = graph_lowering.call_function(node.target, *arguments)
                 # A compound operation of 16-bit floats is lowered again, on
                 # operands widened to fp32, and its fp32 result rounded once
                 # (``compound_sixteen_bit_dtype``).  A lowering that has
@@ -800,12 +798,11 @@ def prepare_node_lowering(
                     is not None
                 ):
                     operands = fp32_operands(arguments, dtype, host_scalars)
-                    with lowering_context(node):
-                        result = to_dtype(
-                            # pyrefly: ignore [bad-argument-type]
-                            graph_lowering.call_function(node.target, *operands),
-                            dtype,
-                        )
+                    result = to_dtype(
+                        # pyrefly: ignore [bad-argument-type]
+                        graph_lowering.call_function(node.target, *operands),
+                        dtype,
+                    )
                     in_fp32 = True
             # pyrefly: ignore [implicit-import]
             except torch._inductor.exc.LoweringException as e:

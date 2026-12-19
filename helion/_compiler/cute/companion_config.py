@@ -474,6 +474,33 @@ def _row_ordered(
     return (_normalized_seeds(root, [panel]) or [requested])[0]
 
 
+def _narrower_panels(
+    root: BoundKernel[Any], seeds: list[list[dict[str, object]]]
+) -> list[list[dict[str, object]]]:
+    """Let the search trade waiting for rows against reuse of the weights.
+
+    The widest panel asks for the fewest rows up front. With enough mover
+    warps the rows arrive fast enough that a narrower panel can pay off.
+    Keep the existing starts and offer the next width as a neighbor.
+    Include it even where a narrow worklist fits in a single panel so
+    autotune_multi sees the same choices for different column counts.
+    """
+    key = TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
+    if key in (root.settings.autotune_config_overrides or {}):
+        return []
+    narrow, wide = sorted(TCGEN05_LEGAL_L2_SWIZZLE_SIZES)[-2:]
+    choices = []
+    for *producers, consumer in seeds:
+        if (
+            consumer.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and consumer.get(key) == wide
+        ):
+            panel = {**consumer, key: narrow}
+            if _normalized_seeds(root, [panel]) == [panel]:
+                choices.append([*producers, panel])
+    return choices
+
+
 def _tile(config: Mapping[str, object], index: int) -> tuple[object, ...]:
     """What the seeds of one tile of a worklist share (its copies under other
     clusters and rings); a consumer that names no tile is a tile of its own.
@@ -571,6 +598,7 @@ def seed_root_configs(
             if all(len(tile) == 1 for tile in tiles):
                 shown = min(SEEDS_MAX, shown)
             state.seeds_shown = shown
+            state.panel_choices = _narrower_panels(roots.consumer, state.seeds[:shown])
     return state.seeds[: state.seeds_shown if limit is None else limit]
 
 
@@ -715,5 +743,7 @@ def companion_search_fields(state: CompanionState) -> dict[str, ConfigSpecFragme
         ),
         CHUNK_KEY: PowerOfTwoFragment(1, CHUNK_MAX, CHUNK_DEFAULT),
         ROWS_KEY: EnumFragment(ROWS_CHOICES),
-        CONFIGS_KEY: EnumFragment(tuple(copy.deepcopy(seed) for seed in seeds)),
+        CONFIGS_KEY: EnumFragment(
+            tuple(copy.deepcopy(seed) for seed in (*seeds, *state.panel_choices))
+        ),
     }

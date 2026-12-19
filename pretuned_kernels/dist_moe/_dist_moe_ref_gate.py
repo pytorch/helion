@@ -63,7 +63,7 @@ def backward(
         dx = torch.where(
             x > limit, 0.0, dz * (u + 1.0) * (s + alpha * g * s * (1.0 - s))
         )
-        dy = torch.where((y > limit) | (y < -limit), 0.0, dz * gate)
+        dy = torch.where((y >= -limit) & (y <= limit), dz * gate, 0.0)
         return dx, dy
     if situ:
         tg = torch.tanh(x / gate_beta)

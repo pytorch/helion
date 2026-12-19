@@ -338,6 +338,28 @@ def matrix_exchange_kernel(
     return out
 
 
+@helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
+def dot_exchange_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    peers = _remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        symm[tile_m, tile_n] = acc.to(symm.dtype)
+    for tile_m, tile_n in hl.tile(symm.size()):
+        total = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for peer in peers:
+            total = total + peer[tile_m, tile_n].to(torch.float32)
+        out[tile_m, tile_n] = total.to(out.dtype)
+    return out
+
+
 @helion.kernel(autotune_effort="none", static_shapes=True)
 def scatter_exchange_kernel(
     symm: torch.Tensor,
@@ -732,7 +754,7 @@ class TestDistributed(TestCase, MultiProcessTestCase):
         key = tile_dependency.LAMPORT_KEYS[dtype] - (1 << 8 * dtype.itemsize)
         bits = torch.int16 if dtype.itemsize == 2 else torch.int32
         keys = (
-            {"cross_loop_inband_protocol": ["lamport"], "block_sizes": [128, 128]}
+            {"cross_loop_transport": ["lamport"], "block_sizes": [128, 128]}
             if "lamport" in variant
             else {}
         )
@@ -827,17 +849,20 @@ class TestDistributed(TestCase, MultiProcessTestCase):
     @skipIfNotCUDA()
     @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
     @skip_if_lt_x_gpu(4)
-    def test_matrix_exchange_masked_rows(self) -> None:
+    @parametrize("width", (256, 100))
+    def test_matrix_exchange_masked_rows(self, width: int) -> None:
         self._init_process()
         group = dist.group.WORLD
-        # 20 rows in 8-row tiles: the last tile masks rows, pairs pack columns.
-        symm = symm_mem.empty(20, 256, device=self.device, dtype=torch.bfloat16)
+        # 20 rows in 8-row tiles: the last tile masks rows, pairs pack columns
+        # (100 columns: the last 64-column tile masks 28, the pairs still pack).
+        symm = symm_mem.empty(20, width, device=self.device, dtype=torch.bfloat16)
         symm_mem.rendezvous(symm, group=group)
-        x = torch.empty(20, 256, device=self.device, dtype=torch.bfloat16)
+        x = torch.empty(20, width, device=self.device, dtype=torch.bfloat16)
         bound = matrix_exchange_kernel.bind((symm, x, group.group_name))
         config = bound.config_spec.default_config().config
         bound.set_config(helion.Config(**{**config, "block_sizes": [8, 64, 8, 64]}))
-        lane = torch.arange(20 * 256, device=self.device).view(20, 256) % 16
+        self.assertIn("st.relaxed.sys.global.v2.u64", bound.to_triton_code())
+        lane = torch.arange(20 * width, device=self.device).view(20, width) % 16
         for step in range(4):
             torch.cuda._sleep(100_000 * ((self.rank + step) % self.world_size))
             x.copy_(lane + 4 * step + self.rank)
@@ -845,6 +870,42 @@ class TestDistributed(TestCase, MultiProcessTestCase):
             world = self.world_size
             expected = world * (lane + 4 * step) + world * (world - 1) // 2
             torch.testing.assert_close(out, expected.to(out.dtype), rtol=0, atol=0)
+        self._cleanup_process()
+
+    @skipIfNotCUDA()
+    @skipIfXPU("Distributed operations require CCL, not yet fully integrated")
+    @skip_if_lt_x_gpu(4)
+    def test_inband_push_from_the_dot_accumulator(self) -> None:
+        """Each rank pushes its dot's accumulator tile, taken from the MMA's
+        layout into one of whole lines: every element lands in its own place,
+        exactly, across skewed launches."""
+        if not supports_gluon():
+            self.skipTest(f"the gluon kernels need {GLUON_REQUIREMENT}")
+        self._init_process()
+        group = dist.group.WORLD
+        m, k, n = 128, 64, 128
+        symm = symm_mem.empty(m, n, device=self.device, dtype=torch.bfloat16)
+        symm_mem.rendezvous(symm, group=group)
+        x = torch.empty(m, k, device=self.device, dtype=torch.bfloat16)
+        w = torch.arange(k * n, device=self.device) % 3 - 1
+        w = w.to(torch.bfloat16).view(k, n)
+        args = (symm, x, w, group.group_name)
+        bound = dot_exchange_kernel.bind(args)
+        config = bound.config_spec.default_config().config
+        bound.set_config(
+            helion.Config(**{**config, "block_sizes": [64, 64, 64, 16, 64]})
+        )
+        self.assertIn("= _helion_gluon.line_operands(", bound.to_triton_code())
+        for step in range(4):
+            torch.cuda._sleep(100_000 * ((self.rank + step) % self.world_size))
+            values = torch.arange(m * k, device=self.device) + 3 * step + 11 * self.rank
+            # Partial sums within +-64 and their totals stay exact in bf16.
+            x.copy_((values % 3 - 1).to(torch.bfloat16).view(m, k))
+            out = bound(*args)
+            gathered = [torch.empty_like(x) for _ in range(self.world_size)]
+            dist.all_gather(gathered, x)
+            expected = sum(local.float() @ w.float() for local in gathered)
+            torch.testing.assert_close(out.float(), expected, rtol=0, atol=0)
         self._cleanup_process()
 
     @skipIfNotCUDA()
@@ -1933,11 +1994,12 @@ class TestDistributedTileDependencies(TestCase):
             ("R3", torch.float32, "use peer_counter (R3:"),
             ("R4", torch.float32, "use peer_counter (R4:"),
             ("R6", torch.float32, "use peer_counter (R6:"),
-            # Exactly 32 MiB per rank stays inband; 2 ranks * 2**22 words does not.
+            # Exactly the cap per rank stays inband; twice it does not.
             ("cap", torch.float32, "use inband"),
             ("R7", torch.float32, "use peer_counter (R7:"),
         ):
-            n = {"cap": (1 << 25) // (8 * world), "R7": 1 << 22}.get(broken_rule, 256)
+            cap = tile_dependency._INBAND_PUSH_BYTES // (8 * world)
+            n = {"cap": cap, "R7": 2 * cap}.get(broken_rule, 256)
             symm, x = torch.zeros(2, n, device=DEVICE, dtype=dtype)
             with (
                 self.subTest(broken_rule=broken_rule, dtype=dtype),
@@ -2038,7 +2100,9 @@ class TestDistributedTileDependencies(TestCase):
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     @parametrize("world", (2, 4, 8))
     def test_inband_pushes_and_polls_data(self, world: int) -> None:
-        symm, x = torch.zeros(2, 4000, device=DEVICE, dtype=torch.bfloat16)
+        # An odd row shares no factor with a tile: a word per element.
+        n = 4001
+        symm, x = torch.zeros(2, n, device=DEVICE, dtype=torch.bfloat16)
         group = fake_world(world)
         bound = pipelined_allreduce_kernel.bind((symm, x, group, "inband", world))
         config = bound.config_spec.default_config().config
@@ -2063,8 +2127,10 @@ class TestDistributedTileDependencies(TestCase):
             self.assertIn(f"bar.red.or.pred q, 0, {32 * num_warps}, p;", code)
             words = ", ".join(["tl.uint64"] * world)
             self.assertIn(f"dtype=({words}), is_pure=False, pack={pack})", code)
-            # Two parities of a word per rank and element, the done and launch slots.
-            self.assertIn(f"(x, {2 * world * 4000 + 1}, torch.uint64, True)", code)
+            # Two parities of a word per rank and element (padded to 16 words),
+            # the done and launch slots.
+            slots = -(-2 * world * n // 16) * 16 + 1
+            self.assertIn(f"(x, {slots}, torch.uint64, True)", code)
             self.assertNotIn("_wait_at_least", code)
             self.assertNotIn("_add_on_every_rank", code)
         # Under dynamic tickets the poller waits only in band, yet still warms
@@ -2098,6 +2164,15 @@ class TestDistributedTileDependencies(TestCase):
         self.assertIn("tl.reshape(tl.join(tl.cast(tl.cast(inband_word", code)
         self.assertNotIn("% 2, tl.uint64) * 16", code)
         self.assertIn(f"(x, {2 * world * 2048 + 1}, torch.uint64, True)", code)
+        # So do tiles that do not divide their row (4000 = 3 * 1024 + 928) but
+        # share its factor 4: no pair straddles the row's end.
+        symm, x = torch.zeros(2, 4000, device=DEVICE, dtype=torch.bfloat16)
+        bound = pipelined_allreduce_kernel.bind((symm, x, group, "inband", world))
+        config = bound.config_spec.default_config().config
+        code = bound.to_triton_code({**config, "block_sizes": [1024, 1024]})
+        self.assertEqual(code.count("st.relaxed.sys.global.v2.u64"), world)
+        self.assertNotIn("st.relaxed.sys.global.u64", code)
+        self.assertIn(f"(x, {2 * world * 2000 + 1}, torch.uint64, True)", code)
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     @parametrize("world", (2, 4, 8))
@@ -2353,29 +2428,36 @@ class TestDistributedTileDependencies(TestCase):
             return any("ring_put(" in line and "z_ring_desc" in line for line in lines)
 
         self.assertFalse(puts_z(code))
-        with patch.object(bound.env, "tagged_peer_disabled", True):
-            dense = bound.to_triton_code(ring)
+        entries = bound.config_spec.cross_loop_transport_entries
+        self.assertEqual([e.name for e in entries if e.mirror], ["z/z_peers"])
+        counters = ["counter" if e.mirror else "tagged" for e in entries]
+        dense = bound.to_triton_code(
+            helion.Config(**{**config, **TAGGED_RING, "cross_loop_transport": counters})
+        )
         self.assertNotIn("tagged_load", dense)
         self.assertTrue(puts_z(dense))
         # The tagged pushes, beside the inband exchange's.
         push = "st.relaxed.sys.global.v2.u64"
         self.assertGreater(code.count(push), dense.count(push))
 
-        # A late tagged failure regenerates exactly the peer-counter kernel.
-        with patch.object(
-            cross_loop_codegen, "tagged_coverage_failure", lambda *_: "T4: forced"
+        # A late tagged failure refuses the config: no silent counters.
+        with (
+            patch.object(
+                cross_loop_codegen, "tagged_coverage_failure", lambda *_: "T4: forced"
+            ),
+            self.assertRaisesRegex(helion.exc.InvalidConfig, "T4: forced"),
         ):
-            self.assertEqual(bound.to_triton_code(ring), dense)
+            bound.to_triton_code(ring)
 
     @skipIfRefEager("tile dependencies are built only in compiled mode")
     def test_tagged_masked_guarded_codegen(self) -> None:
         """A push under the root's guard travels tagged with row presence words,
         which the guard's skipped tasks mark, whatever the consumer's bound; a
-        push outside the guard keeps peer counters, as does one of a tile per
-        task; every rank picks the same transport and launches check shares."""
+        push under another branch refuses the config, and one of a tile per
+        task keeps peer counters; every rank picks the same transport and
+        launches check shares."""
         if not supports_gluon():
             self.skipTest(f"the gluon ring needs {GLUON_REQUIREMENT}")
-        from helion._compiler.triton import gluon_ring  # needs Triton >= 3.8
 
         ring = {
             "indexing": "tensor_descriptor",
@@ -2396,14 +2478,7 @@ class TestDistributedTileDependencies(TestCase):
             bound = tagged_masked_guarded_kernel.bind(args)
             config = bound.config_spec.default_config().config
             config.pop("range_warp_specializes", None)
-            with patch.object(gluon_ring.log, "info") as info:
-                generated = bound.to_triton_code(helion.Config(**{**config, **ring}))
-            fallbacks = [
-                f"tagged peer transport disabled: {call.args[2]}"
-                for call in info.call_args_list
-                if call.args[1:2] == ("tagged peer transport",)
-            ]
-            return generated + "".join(fallbacks)
+            return bound.to_triton_code(helion.Config(**{**config, **ring}))
 
         def skip_marks(generated: str) -> int:
             """Row presence words a guard-skipped task marks (no rows)."""
@@ -2419,13 +2494,11 @@ class TestDistributedTileDependencies(TestCase):
         self.assertIn("tagged_presence", tagged)
         self.assertEqual(skip_marks(tagged), 1)
         self.assertIn("_persistent_state_rank_shares=(0,)", tagged)
-        self.assertNotIn("tagged peer transport disabled", tagged)
         # The consumer skipping on another bound, an unmasked push (every row):
         # the guard's skipped tasks mark their tiles either way.
         for variant, rank, share in (("", 1, 1), ("bound", 0, 0), ("unmasked", 0, 0)):
             with self.subTest(variant=variant, rank=rank):
                 generated = code(variant, rank)
-                self.assertNotIn("tagged peer transport disabled", generated)
                 self.assertEqual(skip_marks(generated), 1)
                 self.assertIn(f"_persistent_state_rank_shares=({share},)", generated)
                 if variant == "unmasked":
@@ -2433,10 +2506,11 @@ class TestDistributedTileDependencies(TestCase):
         # Every rank pushing the same columns is tagged on every rank too (the
         # same transport): the first launch rejects the shares.
         self.assertIn("_persistent_state_rank_shares=(0,)", code("share", rank=1))
-        generated = code("branch")
+        # A rule only codegen checks refuses the config (z's entry may say
+        # "counter"); nothing falls back.
         rule = "T4: z: a push under a branch that is not the root's guard"
-        self.assertIn(f"tagged peer transport disabled: {rule}", generated)
-        self.assertNotIn("tagged_load", generated)
+        with self.assertRaisesRegex(helion.exc.InvalidConfig, re.escape(rule)):
+            code("branch")
         # Tasks sharing a tile would race on its row presence words, guarded or
         # masked.
         rule = "T1: a masked or guard-skipped push writes one tile per task"

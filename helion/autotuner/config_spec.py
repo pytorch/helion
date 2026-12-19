@@ -39,6 +39,7 @@ from .._compiler.backend_registry import registry_generation
 from .._compiler.cute.autotune.config_keys import CUTE_TOPK_CHOICES
 from .._compiler.cute.flash_facts import FlashEnv
 from .._compiler.cute.flash_facts import FlashSurfaceFacts
+from .._compiler.tile_dependency import inband_rules
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import prev_power_of_2
 from .._utils import widest_halvable
@@ -60,6 +61,7 @@ from .config_fragment import ConfigSpecFragment
 from .config_fragment import EnumFragment
 from .config_fragment import IntegerFragment
 from .config_fragment import ListOf
+from .config_fragment import ListOfChoices
 from .config_fragment import NumThreadsFragment
 from .config_fragment import NumWarpsFragment
 from .config_fragment import PermutationFragment
@@ -70,6 +72,7 @@ import helion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
     from typing import SupportsIndex
@@ -817,6 +820,30 @@ def dsmem_replicated(size: int, tasks: Sequence[int | None]) -> bool:
     return len(several) > 1 or (len(several) == 1 and several[0] != size)
 
 
+class TransportEntry(NamedTuple):
+    """One ``cross_loop_transport`` entry: a symmetric allocation whose
+    cross-rank dependencies may travel as tagged words (its mailbox, or the
+    mirror of its pushed tiles where the in-band rules fail: ``mirror``), as
+    Lamport words (a Lamport candidate's mailbox: ``lamport``) or under keyed
+    peer counters.  A mailbox's facts for the rules entries break together:
+    the ranks its loads poll each launch (R4), whether every rank polls it in
+    full each launch (the mirrors' parity credit, T5), and whether it is an
+    inband scatter (its skipped tasks need static or claimed roots)."""
+
+    allocation_id: int
+    name: str
+    mirror: bool = False
+    lamport: bool = False
+    polled_ranks: frozenset[int] = frozenset()
+    credit: bool = False
+    scatter: bool = False
+
+    @property
+    def choices(self) -> tuple[str, ...]:
+        """Its values, its rule's pick first (Lamport words by request only)."""
+        return TRANSPORTS if self.lamport else ("tagged", "counter")
+
+
 class DsmemSlabFacts(NamedTuple):
     """A dsmem candidate's slab under a config (``cross_loop_dsmem``): the
     factors of its elements (the ranges its load reads), of each store's tile
@@ -1038,10 +1065,12 @@ def _get_backend_tunable_keys() -> frozenset[str]:
         return _BASE_BACKEND_TUNABLE_KEYS
 
 
-# cross_loop_inband_protocol's choices: "tagged" in-band words carry the launch
-# epoch; "lamport" words carry none, each lane xor'd with a NaN key, in three
-# launch slots that readers re-arm.
-INBAND_PROTOCOLS: tuple[str, ...] = ("tagged", "lamport")
+# cross_loop_transport's values: "tagged" words carry the launch epoch (in the
+# allocation's whole-buffer mailbox where the in-band rules hold, else in a
+# mirror of each pushed tile that ring producers poll); "lamport" words carry
+# none, each lane xor'd with a NaN key, in three launch slots that readers
+# re-arm; "counter": keyed peer counters order plain peer stores.
+TRANSPORTS: tuple[str, ...] = ("tagged", "lamport", "counter")
 
 BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
 # Generic keys whose support is gated per backend (``supports_config_key``)
@@ -1054,7 +1083,7 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "cross_loop_pipeline",
         "cross_loop_tmem_prefetch",
         "cross_loop_dsmem",
-        "cross_loop_inband_protocol",
+        "cross_loop_transport",
         "worker_registers",
         "cross_loop_claim_groups",
         "load_cache_modifiers",
@@ -1790,14 +1819,15 @@ class ConfigSpec:
         # implicit cross-root dependency the backend can lower (CuTe offers
         # the barrier pipeline only).
         self.cross_loop_pipeline: EnumFragment | None = None
-        # One entry per inband allocation whose words may travel as Lamport words
-        # (TileDependencyGraph.lamport_candidate_ids, sorted).
-        self.cross_loop_inband_protocol = ListOf(
-            EnumFragment(choices=INBAND_PROTOCOLS), length=0
+        # One entry per symmetric allocation a config chooses a transport for
+        # (TileDependencyGraph.transport_entries), each its own choices, in
+        # allocation order.  These are cross-rank dependencies only; entries
+        # for same-rank ones, if they come, go after them, so a list saved
+        # before then is a prefix whose missing entries mean "counter".
+        self.cross_loop_transport_entries: tuple[TransportEntry, ...] = ()
+        self.cross_loop_transport = ListOfChoices(
+            EnumFragment(choices=TRANSPORTS), length=0
         )
-        # Whether a cross-rank dependency transports a scatter in band: its
-        # guard-skipped tasks need static or claimed (gluon ring) roots.
-        self.inband_scatter: bool = False
         # Set when a later write overlaps a load of a prefetch-only root that
         # it no longer waits for: if that leaves no dependency (no
         # cross_loop_pipeline), a config saved before still loads (normalize
@@ -2972,6 +3002,95 @@ class ConfigSpec:
             new_num_threads[i] = fit_thread_count(num_thread, clamped[nt_spec.block_id])
         config["num_threads"] = new_num_threads
 
+    def transport_picks(self, config: Mapping[str, object]) -> list[str]:
+        """Each ``cross_loop_transport`` entry's rule pick under ``config``
+        (the key's absence): tagged words, but keyed peer counters for a mirror
+        without a Gluon ring to poll it."""
+        ring = ring_depth(config, self.backend_name) > 0
+        return [
+            "counter" if entry.mirror and not ring else "tagged"
+            for entry in self.cross_loop_transport_entries
+        ]
+
+    def _normalize_transport(self, config: dict[str, object], fix: bool) -> None:
+        """``cross_loop_transport``: a value per entry, from the entry's own
+        choices (``TransportEntry.choices``).  A config without the key takes
+        each entry's rule pick (``transport_picks``) and keeps no key (the
+        default config's case); a config with it keeps exactly its values.  A
+        value the entries refuse together refuses the config, or under ``fix`` (a
+        search's config) takes the offending entries' picks: a mirror's
+        tagged words need a ring; the mailboxes left in band keep the in-band
+        rules (``tile_dependency.inband_rules``), as all of them do."""
+        entries = self.cross_loop_transport_entries
+        supported = self.supports_config_key("cross_loop_transport")
+        if not (supported and entries):
+            requested = config.pop("cross_loop_transport", None)
+            # A request a kernel without entries cannot honor refuses.
+            if supported and requested:
+                raise InvalidConfig(
+                    f"cross_loop_transport={requested!r}: this kernel has no "
+                    "transport entry"
+                )
+            return
+        ring = ring_depth(config, self.backend_name) > 0
+        picks = self.transport_picks(config)
+        values = config.get("cross_loop_transport")
+        if values is None:
+            # Absent: the rule picks, legal by construction.
+            return
+        if not isinstance(values, (list, tuple)) or len(values) != len(entries):
+            if not fix:
+                raise InvalidConfig(
+                    f"cross_loop_transport must list one value per entry "
+                    f"(expected {len(entries)}, got {values!r})"
+                )
+            values = picks
+        values = list(values)
+
+        def refuse(indices: Iterable[int], reason: str) -> None:
+            indices = list(indices)
+            if not fix:
+                names = ", ".join(
+                    f"cross_loop_transport[{i}]={values[i]!r} ({entries[i].name})"
+                    for i in indices
+                )
+                raise InvalidConfig(f"{names}: {reason}")
+            for i in indices:
+                log.debug(
+                    "cross_loop_transport[%d] (%s): %r -> %r: %s",
+                    *(i, entries[i].name, values[i], picks[i], reason),
+                )
+                values[i] = picks[i]
+
+        bad = [i for i, v in enumerate(values) if v not in entries[i].choices]
+        if bad:
+            refuse(bad, "not among its choices")
+        mirrored = [
+            i for i, e in enumerate(entries) if e.mirror and values[i] != "counter"
+        ]
+        if mirrored and not ring:
+            refuse(mirrored, "a mirror's tagged words need a Gluon ring to poll them")
+            mirrored = []
+        inband = [
+            e
+            for e, v in zip(entries, values, strict=True)
+            if not e.mirror and v != "counter"
+        ]
+        polled = set().union(*(e.polled_ranks for e in inband))
+        ranks = [e.polled_ranks for e in entries if inband and not e.mirror]
+        credit = any(e.credit for e in inband)
+        if inband_rules(polled, set().union(*ranks), bool(mirrored), credit):
+            refuse(
+                [
+                    i
+                    for i, v in enumerate(values)
+                    if not entries[i].mirror and v == "counter"
+                ],
+                "the mailboxes left in band must poll every rank each launch (R4), "
+                "and with a mirror on tagged words one of them in full (T5)",
+            )
+        config["cross_loop_transport"] = values
+
     def _normalize_dsmem(self, config: dict[str, object]) -> None:
         """Refuse (``exc.InvalidConfig``) a config whose ``cross_loop_dsmem``
         entries' slabs break a limit of the config alone (clusters of 1 to
@@ -3349,7 +3468,7 @@ class ConfigSpec:
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
-            "cross_loop_inband_protocol",
+            "cross_loop_transport",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",
@@ -3373,7 +3492,7 @@ class ConfigSpec:
             "load_cache_modifiers",
             "store_cache_modifiers",
             "cross_loop_dsmem",
-            "cross_loop_inband_protocol",
+            "cross_loop_transport",
             "cross_loop_claim_groups",
             "indexing",
             "atomic_indexing",
@@ -3464,13 +3583,6 @@ class ConfigSpec:
                 "cluster candidate",
                 lambda value: type(value) is bool,
             ),
-            (
-                "cross_loop_inband_protocol",
-                self.cross_loop_inband_protocol,
-                '"tagged" or "lamport" per Lamport candidate',
-                "Lamport candidate",
-                lambda value: value in INBAND_PROTOCOLS,
-            ),
         ):
             if not (self.supports_config_key(key) and flags.length > 0):
                 requested = config.pop(key, None)
@@ -3503,6 +3615,7 @@ class ConfigSpec:
                 config[key] = flags.default()
             else:
                 config[key] = list(values)
+        self._normalize_transport(config, _fix_invalid)
         if self.supports_config_key("indexing"):
             config.setdefault("indexing", self.indexing.default())
         if self.supports_config_key("atomic_indexing"):
@@ -3546,7 +3659,15 @@ class ConfigSpec:
                         f"{cross_loop_pipeline!r}"
                     )
             if (
-                self.inband_scatter
+                any(
+                    entry.scatter and value != "counter"
+                    for entry, value in zip(
+                        self.cross_loop_transport_entries,
+                        cast("list[str]", config.get("cross_loop_transport"))
+                        or self.transport_picks(config),
+                        strict=True,
+                    )
+                )
                 and config["cross_loop_pipeline"] == "dynamic"
                 and not ring_depth(config, self.backend_name)
             ):
@@ -4487,6 +4608,9 @@ class ConfigSpec:
 
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())
+        # The transports' default is the rule picks, which the key's absence
+        # means: merged into another config, the default takes that config's.
+        config.config.pop("cross_loop_transport", None)
         self.search_surface.trim_reference_config(self, config)
         self._shrink_for_numel_constraints(config)
         return config
@@ -4794,10 +4918,10 @@ class ConfigSpec:
         # a transport is the author's structural choice, and an entry a rule
         # rejects refuses the config.
         if (
-            self.supports_config_key("cross_loop_inband_protocol")
-            and self.cross_loop_inband_protocol.length > 0
+            self.supports_config_key("cross_loop_transport")
+            and self.cross_loop_transport.length > 0
         ):
-            fields["cross_loop_inband_protocol"] = self.cross_loop_inband_protocol
+            fields["cross_loop_transport"] = self.cross_loop_transport
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:
@@ -5136,7 +5260,7 @@ class ConfigSpec:
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
-            "cross_loop_inband_protocol",
+            "cross_loop_transport",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",
