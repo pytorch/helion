@@ -1077,7 +1077,9 @@ class InductorBackendTestCase(TestCase):
         is no farther from eager, in ulps, than stock Inductor's with the
         mode. On H100 CuTe matched eager bit for bit on all of them, where
         stock's libdevice flushes denormal inputs of tanh, erf and log1p, and
-        Triton matched stock bit for bit; sigmoid computes Triton's form on
+        Triton matched stock bit for bit. On B200 with CUDA 13.0 this covers
+        the two FP16 inputs whose FP32 intermediate rounds to a midpoint
+        (±0.0014820098876953125). Sigmoid computes Triton's form on
         every backend (fp16: 2 elements 1 ulp off eager)."""
         ops = {
             "exp": torch.exp,
@@ -2913,6 +2915,20 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_emulated_unary_ops(self):
         self.check_emulated_unary_ops("cute")
+
+    def test_emulated_erf_keeps_a_float_result(self):
+        # A half input alone does not make this a half operation. Keep
+        # the unrounded result when computing both outputs from one erf.
+        def fn(x):
+            y = x.float().erf()
+            return y, y.half()
+
+        x = torch.tensor(
+            [0.0014820098876953125, 0.5], dtype=torch.float16, device=DEVICE
+        )
+        (wide, narrow), _ = self.under_emulation(fn, x, backend="cute")
+        torch.testing.assert_close(wide, x.float().erf(), rtol=1e-6, atol=0)
+        self.assertEqual(narrow, wide.half(), atol=0, rtol=0)
 
     def test_fused_comparison_rounding(self):
         self.check_fused_comparison_rounding("cute")
