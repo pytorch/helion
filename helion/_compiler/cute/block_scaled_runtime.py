@@ -57,6 +57,22 @@ if TYPE_CHECKING:
 
 
 _Lane = TypeVar("_Lane", int, cutlass.Int32)
+_Offset = TypeVar("_Offset", int, cutlass.Uint64)
+
+
+def _prefix_word(value: object) -> cutlass.Uint64:
+    # Uint64(Int32) zero-extends in CuTe. Sign-extend before reinterpreting
+    # the bits so differences are correct across zero.
+    return cutlass.Uint64(cutlass.Int64(value))
+
+
+def _retain_batch_weights(
+    first: _Offset, last: _Offset, lower: _Offset, upper: _Offset, limit: int
+) -> bool | cutlass.Boolean:
+    """Use the raw prefix for both spans, even if a product exceeds M."""
+    # For a positive span this is rows * limit >= total, without overflow.
+    rows = upper - lower
+    return (rows != 0) & (rows > (last - first - 1) // limit)
 
 
 def _route_witness_row(thread: _Lane, group: int) -> _Lane:
@@ -894,7 +910,7 @@ class Sm100BlockScaledGemm:
         reuse_row_scale: bool = False,
         row_scale_per_tile: bool = False,
         gated_lane_pairs: bool = False,
-        retain_rhs: bool = False,
+        retain_rhs: bool | int = False,
         stream_rhs: bool = False,
         warp_route: bool = False,
         idle_exit: bool = False,
@@ -1107,7 +1123,9 @@ class Sm100BlockScaledGemm:
         )
         self.gated_lane_pairs = gated_lane_pairs
         assert not retain_rhs or block_scaled_batch_size is not None
-        self.retain_rhs = retain_rhs
+        self.retain_rhs = bool(retain_rhs)
+        self.rhs_batch_limit = retain_rhs if type(retain_rhs) is int else 0
+        assert not self.rhs_batch_limit or (row_prefix_indices == (1, 0) and not pooled)
         # The other policy of the same loads: one or neither.
         assert type(stream_rhs) is bool and (
             not stream_rhs or block_scaled_batch_size is not None and not retain_rhs
@@ -2164,6 +2182,7 @@ class Sm100BlockScaledGemm:
                 self.kp // self.bk,
             )
         live = None
+        retain_weight = None
         if cutlass.const_expr(bounds is not None and not self.pooled):
             assert bounds is not None and self.row_prefix_indices is not None
             if cutlass.const_expr(self.pdl and not self.batched_pdl):
@@ -2173,12 +2192,21 @@ class Sm100BlockScaledGemm:
             if cutlass.const_expr(batch_index is not None):
                 assert batch_index is not None
                 base = batch_index
-            count = cast("cutlass.Int32 | cutlass.Int64", bounds[base + end])
+            upper = cast("cutlass.Int32 | cutlass.Int64", bounds[base + end])
+            count = upper
             if cutlass.const_expr(start is not None):
                 assert start is not None
-                count = count - cast(
-                    "cutlass.Int32 | cutlass.Int64", bounds[base + start]
-                )
+                lower = cast("cutlass.Int32 | cutlass.Int64", bounds[base + start])
+                count = upper - lower
+                if cutlass.const_expr(self.rhs_batch_limit > 0):
+                    assert self.block_scaled_batch_size is not None
+                    retain_weight = _retain_batch_weights(
+                        _prefix_word(bounds[0]),
+                        _prefix_word(bounds[self.block_scaled_batch_size]),
+                        _prefix_word(lower),
+                        _prefix_word(upper),
+                        self.rhs_batch_limit,
+                    )
             if cutlass.const_expr(self.row_prefix_comparison_int32):
                 count = cutlass.Int32(count)
             live = cutlass.Int32(min(max(count, 0), self.m))
@@ -2270,6 +2298,7 @@ class Sm100BlockScaledGemm:
                 ral,
                 rbl,
                 active_rows=live,
+                retain_weight=retain_weight,
                 batch_index=batch_index,
                 output_scales=output_scales,
                 placement=placement,
@@ -2662,6 +2691,7 @@ class Sm100BlockScaledGemm:
         output_scales: tuple = (),
         batch_index: cutlass.Int32 | None = None,
         active_rows: cutlass.Int32 | None = None,
+        retain_weight: bool | cutlass.Boolean | None = None,
         placement: tuple = (),
         k_tiles: cutlass.Int32 | None = None,
         first_tile: cutlass.Int32 | None = None,
@@ -2677,7 +2707,9 @@ class Sm100BlockScaledGemm:
         ``batch_index`` selects one batch of the direct NVFP4 operands, their
         scale atoms and the output (grid.y). ``active_rows`` is the CTA-uniform
         count of live rows of that batch: tiles past it are skipped, and the
-        last live tile masks its stores. ``output_scales`` is a per-row and a
+        last live tile masks its stores. With a row share, ``retain_weight``
+        chooses evict-last or evict-first for all weight transfers of the CTA.
+        ``output_scales`` is a per-row and a
         per-batch FP32 multiplier applied before rounding. ``placement`` is
         ``(routes, owners, other_out)``: each live row is stored at the slot
         its route names in ``output`` or in ``other_out``, once the inverse
@@ -3242,6 +3274,10 @@ class Sm100BlockScaledGemm:
             rhs_cache_policy = None
             if cutlass.const_expr(self.retain_rhs):
                 rhs_cache_policy = cast("cutlass.Int64", l2_policy_evict_last())
+                if cutlass.const_expr(retain_weight is not None):
+                    assert retain_weight is not None
+                    stream = cast("cutlass.Int64", l2_policy_evict_first())
+                    rhs_cache_policy = rhs_cache_policy if retain_weight else stream
             elif cutlass.const_expr(self.stream_rhs):
                 rhs_cache_policy = cast("cutlass.Int64", l2_policy_evict_first())
             cpasync.prefetch_descriptor(a_atom)
