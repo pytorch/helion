@@ -458,6 +458,7 @@ jobs:
           python -c "import torch; assert torch.backends.mps.is_available(), 'MPS not available'"
 
       - name: Run Tests
+        id: run-tests
         run: |
           set -e -o pipefail
           source .venv/bin/activate
@@ -505,7 +506,7 @@ jobs:
           MARK=""
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
             TEST_PATH="test/test_examples_dist.py"
-            EXTRA_FLAGS="-rs"
+            EXTRA_FLAGS="-rfs --color=no"
           elif [[ "${{ matrix.alias }}" == "tpu" ]]; then
             TEST_PATH="."
             EXTRA_FLAGS="--ignore=test/test_examples_dist.py --ignore=test/test_remote_copy.py"
@@ -553,8 +554,16 @@ jobs:
           if [[ "$PARALLEL" != "-n0" && "${{ matrix.alias }}" == "b200" ]]; then
             PARALLEL="-n8"
           fi
-          # For distributed tests, fail if any test is skipped, failed, or has an error
-          SKIP_CHECK=$([[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]] && echo "! grep -qE '(SKIPPED|FAILED|ERROR)'" || echo "cat > /dev/null")
+          # Match only uncolored pytest skip summaries, never warnings.
+          # Check both distributed suites inside the pipeline. With pipefail,
+          # a skipped test fails the step even when pytest exits successfully.
+          check_test_output() {
+            if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
+              awk '/^SKIPPED \[[0-9]+\]/ { skipped = 1 } { print; fflush() } END { exit skipped }'
+            else
+              cat
+            fi
+          }
           if [[ "${{ matrix.alias }}" == *xpu* ]]; then
             export TRITON_XPU_GEN_NATIVE_CODE=1
           fi
@@ -613,7 +622,7 @@ jobs:
             # timeout report can be lost with xdist's captured worker output.
             EXTRA_FLAGS="$EXTRA_FLAGS -o faulthandler_timeout=120 --durations=20"
           fi
-          pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS $TEST_PATH | tee >(eval $SKIP_CHECK)
+          pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS $TEST_PATH | check_test_output
           # JAX and TorchTPU initialize the TPU runtime differently. Run the
           # physical remote-copy suites in fresh, sequential pytest processes.
           if [[ "${{ matrix.alias }}" == "tpu" ]]; then
@@ -623,7 +632,7 @@ jobs:
           # Each remote-copy test launches one process per GPU, so run this class
           # serially rather than assigning its tests to concurrent xdist workers.
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
-            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | tee >(eval $SKIP_CHECK)
+            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | check_test_output
           fi
 
   test-notebooks:
