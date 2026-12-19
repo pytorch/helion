@@ -92,6 +92,7 @@ from ..autotune.search_surface import cute_fragment_mma_fact
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..ring_mma_dot import RING_MMA_KEY
 from ..state import cute_codegen_state
+from ..state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -1002,6 +1003,10 @@ def _hoist_loop_invariant_recips(s: _DeviceBodyState) -> None:
         s.kernel_body,
         rename_groups=s.ctx.rename_groups,
         fast_math=s.ctx.fast_math,
+        # In a guarded online softmax the denominator used a changing
+        # center before the three-sweep rewrite. Multiplying a large
+        # invariant maximum by log2(e) first can overflow, even for x - x.
+        distribute_scale=not cute_env_state(s.ctx.env).guarded_online_softmax,
     )
 
 

@@ -11274,28 +11274,61 @@ these labelled lines.
   weights, of
   `test/test_examples.py::TestExamples::test_linear_monkeypatch_delta_rule`.
 
-## softmax-two-pass-inf-tiles
+## cute-fast-math-softmax-overflows-the-scaled-maximum
 
-- Area: `examples/softmax.py`, `softmax_two_pass`: a property of its
-  statements, at a config whose column block is smaller than the row.
-- What is wrong: a row whose leading column tiles hold only `-inf` comes
-  back NaN where `torch.softmax` returns zeros and a one. In such a tile
-  `mi_next` is `-inf`, and both `torch.exp(mi - mi_next)` and
-  `torch.exp(values - mi_next[:, None])` take the exponential of
-  `-inf - -inf`. A row of 64 elements that is `-inf` up to its last element
-  is NaN with a column block of 32 and right with one of 64 (the kernel's
-  statements in reference mode).
-- Since: on `main` when this entry was added.
-- Why deferred: passes of the CuTe backend match this recurrence by its
-  statements and are specified to keep its NaN
-  (`helion/_compiler/cute/online_to_3pass.py`: "leading all--inf logical
-  tiles must still poison the denominator"). A guard in the example changes
-  what they match, and has to be timed on the softmax benchmarks.
-- Pinned by: the NaN that the rewrite of that pass keeps after a leading
-  tile of `-inf`, in
-  `test/test_cute_online_to_3pass_guards.py::test_first_logical_tile_not_a_lane_subgroup_controls_poison`
-  and
-  `test/test_cute_online_to_3pass_guards.py::test_global_max_and_sum_cannot_replace_first_tile_statistic`.
+- Area: CuTe with `fast_math=True`, when
+  `hoist_loop_invariant_recip._hoist_invariant_scaled_subs_in_for`
+  scales an invariant maximum before subtracting it in an exponential,
+  or `cluster_online_pair` scales each thread block's local maximum.
+- What is wrong: on a B200 the following row of equal finite values gives
+  all NaNs. PyTorch and the same kernel with `fast_math=False` give 1/64.
+
+  ```python
+  from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
+
+  x = torch.full((8, 64), torch.finfo(torch.float32).min, device="cuda")
+  k = helion.kernel(softmax_two_pass_kernel.fn, backend="cute", fast_math=True,
+                    config=helion.Config(block_sizes=[4, 32]))
+  y = k(x)
+  ```
+
+  In both the sum and output sweeps the kernel computes
+  `scaled = mi * 1.4426950408889634` in float32. This overflows to
+  `-inf` even though `x - mi` is exactly zero. The resulting
+  `exp2(fma(x, log2(e), -scaled))` overflows and normalization fails.
+  No lane-pair fusion is needed
+  (compare `cute-online-pair-sums-lanes-in-their-own-frames`).
+
+  This unguarded kernel can also overflow with a global maximum of
+  zero. Use its `.fn` above with static shapes, an 8 x 32768 bfloat16
+  input whose first half of each row holds the finite minimum and
+  whose second half holds zeros, and this config:
+
+  ```python
+  helion.Config(block_sizes=[1, 32768], num_threads=[0, 256],
+                cute_vector_widths=[1, 8], cute_lane_layouts=["blocked", "strided"],
+                cute_cluster_n=2)
+  ```
+
+  The cluster pair scales the first block's local maximum to `-inf`
+  and rescales its infinite sum by zero. All 262144 elements were NaN
+  on a B200 at `aba75086d` with the then-unguarded example. The guarded
+  example keeps the center relative to the global maximum and agrees
+  with PyTorch on this input.
+- Since: reproduced on `main` at `ab8b7aabb` without a leading tile of
+  infinities. The guarded rewrite of `examples/softmax.py` now scales
+  after subtraction. The unguarded form and kernels that do not take
+  the guarded rewrite can still distribute the scale.
+- Why deferred: changing distribution of the scale changes generated
+  code, rounding and timing in other fast-math kernels, including the
+  lane and cluster reductions that recognize the distributed product.
+  Turning off fast math throughout this example slowed both backends.
+- Pinned by: the scale hoist in
+  `test/test_cute_hoist_loop_invariant_recip.py::TestCuteFMAScaleHoist::test_fma_scale_hoist_above_consume`
+  and `test_fma_scale_hoist_in_reduce_v_loop`. The unguarded cluster
+  pair is checked in `test/test_cute_cluster_fma_pair.py` by
+  `test_cluster_fma_frames_fresh_pointers_and_mutated_graphs`.
+  No test requires NaNs here.
 
 ## cute-online-pair-sums-lanes-in-their-own-frames
 

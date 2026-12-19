@@ -803,6 +803,42 @@ class TestExamples(RefEagerTestBase, TestCase):
             indexing="block_ptr",
         )
 
+    def test_softmax_two_pass_leading_empty_tiles(self):
+        x = torch.full((11, 515), -torch.inf, device=DEVICE)
+        x[1, -1] = -7.0
+        x[2, 128:] = 0.0
+        x[3, 512:] = torch.arange(3, device=DEVICE)
+        x[4, 0] = 5.0
+        x[5, 128] = torch.inf
+        x[6, 0] = torch.nan
+        x[6, -1] = 1.0
+        x[7] = torch.randn(515, device=DEVICE)
+        x[8] = 0
+        x[8, 0] = torch.finfo(x.dtype).max
+        x[9] = torch.finfo(x.dtype).min
+        x[10, -1] = torch.finfo(x.dtype).min
+        two_pass = import_example("softmax").softmax_two_pass
+        cases = [(two_pass, True), (import_example("aot_example").row_softmax, False)]
+        if x.device.type == "xpu":
+            # XPU fast math can change NaN/Inf propagation. Check the
+            # undefined rows with precise math too, and keep the fast
+            # path under test for every row with a finite distribution.
+            cases.append((two_pass, False))
+        expected = x.softmax(1)
+        for fn, fast in cases:
+            with self.subTest(kernel=fn.fn.__name__, fast_math=fast):
+                kernel = helion.kernel(
+                    fn.fn, config=helion.Config(block_sizes=[4, 128]), fast_math=fast
+                )
+                actual = kernel(x)
+                if x.device.type == "xpu" and fast:
+                    # Select by input, independently of the kernel result.
+                    # Rows 0, 5 and 6 contain all -inf, +inf and NaN.
+                    rows = [1, 2, 3, 4, 7, 8, 9, 10]
+                    torch.testing.assert_close(actual[rows], expected[rows])
+                else:
+                    torch.testing.assert_close(actual, expected, equal_nan=True)
+
     def test_softmax_two_pass(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
