@@ -1332,14 +1332,21 @@ def test_ci_workflow_b200_skip_matches_real_backend_paths(tmp_path):
             "run-tests": "true",
             "skip-b200": "true",
             "skip-rocm": "false",
+            "h100": "all",
         }, group
 
 
 def test_ci_workflow_change_filter_edge_cases(tmp_path):
-    run_all = {"run-tests": "true", "skip-b200": "false", "skip-rocm": "false"}
+    run_all = {
+        "run-tests": "true",
+        "skip-b200": "false",
+        "skip-rocm": "false",
+        "h100": "all",
+    }
     skip_all = run_all | {"run-tests": "false"}
     skip_b200 = run_all | {"skip-b200": "true"}
-    skip_rocm = run_all | {"skip-rocm": "true"}
+    single_h100 = run_all | {"h100": "single"}
+    cute_only = single_h100 | {"skip-rocm": "true"}
 
     cases: list[tuple[str, list[dict[str, str]], dict[str, str]]] = [
         (
@@ -1397,7 +1404,38 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
                 {"filename": "test/test_cute_flash_bwd_render.expected_cute"},
                 {"filename": "docs/index.md"},
             ],
-            skip_rocm,
+            cute_only,
+        ),
+        (
+            "gb300-presets-and-cute",
+            [
+                {"filename": "pretuned_kernels/README.md"},
+                {"filename": "pretuned_kernels/dist_moe/_dist_moe_ref_mxfp8.py"},
+                {
+                    "filename": "pretuned_kernels/dist_moe/_helion_aot_dist_moe_cuda_sm103.py"
+                },
+                {
+                    "filename": "pretuned_kernels/dist_moe/bindings/helion_mxfp8_batched.json"
+                },
+                {"filename": "pretuned_kernels/dist_moe/dist_moe.py"},
+                {"filename": "helion/_compiler/cute/block_scaled_config.py"},
+                {"filename": "test/test_cute_dist_moe_pretuned.py"},
+            ],
+            single_h100,
+        ),
+        (
+            "gb300-tables-and-cute-tests",
+            [
+                {"filename": "pretuned_kernels/README.md"},
+                {
+                    "filename": "pretuned_kernels/dist_moe/_helion_aot_dist_moe_cuda_sm103.py"
+                },
+                {
+                    "filename": "pretuned_kernels/dist_moe/bindings/helion_mxfp8_batched.json"
+                },
+                {"filename": "test/test_cute_dist_moe_pretuned.py"},
+            ],
+            run_all | {"h100": "none"},
         ),
         (
             "rename-within-cute",
@@ -1407,7 +1445,7 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
                     "previous_filename": "helion/_compiler/cute/old.py",
                 }
             ],
-            skip_rocm,
+            cute_only,
         ),
         (
             "rename-runtime-into-cute",
@@ -1511,6 +1549,13 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
         "helion/_testing/cute_flash.py",
         "test/conftest.py",
         "test/test_cuteness.py",
+        "test/test_remote_copy.py",
+        "test/test_examples_dist.py",
+        "examples/distributed/all_gather_matmul.py",
+        "helion/_compiler/triton/distributed_ops.py",
+        "pretuned_kernels/dist_moe/kernels/helion_grouped.py",
+        "pretuned_kernels/dist_moe/_helion_aot_dist_moe_cuda_sm90.py",
+        "pretuned_kernels/run.py",
         ".github/matrix.json",
         "docs/api/backend_api.md",
     ):
@@ -1584,7 +1629,7 @@ def test_ci_workflow_hip_sensitive_cute_modules_keep_rocm(tmp_path: Path) -> Non
 @pytest.mark.skipif(
     shutil.which("jq") is None, reason="the Actions matrix step uses jq"
 )
-def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
+def test_ci_workflow_cute_only_triton_matrix(tmp_path: Path) -> None:
     def matrix(path: str, event: str = "pull_request") -> list[dict]:
         flags, _ = _run_ci_changes_step(
             tmp_path, [{"filename": path}], event_name=event
@@ -1618,9 +1663,11 @@ def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
     ]
     flags, _ = _run_ci_changes_step(tmp_path, paths)
     assert flags["skip-rocm"] == "true"
+    assert flags["h100"] == "none"
     paths[0]["previous_filename"] = "helion/runtime/shared\nmodule.py"
     flags, _ = _run_ci_changes_step(tmp_path, paths)
     assert flags["skip-rocm"] == "false"
+    assert flags["h100"] == "all"
 
     cute_path = "helion/_compiler/cute/analysis/conditional_regions.py"
     shared_path = "helion/_compiler/fragment_call.py"
@@ -1630,11 +1677,23 @@ def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
         for j in full
         if j["runtime-version"].startswith("rocm") and j["backend"] == "triton"
     ]
-    assert rocm
-    assert matrix(cute_path) == [j for j in full if j not in rocm]
+    h100 = [
+        j
+        for j in full
+        if j["backend"] == "triton" and j["alias"] in ("h100", "h100-distributed")
+    ]
+    assert rocm and {j["alias"] for j in h100} == {"h100", "h100-distributed"}
+    distributed = [j for j in h100 if j["alias"] == "h100-distributed"]
+    assert matrix(cute_path) == [j for j in full if j not in rocm + distributed]
+    assert matrix("test/test_cute_lowerings.py") == [
+        j for j in full if j not in rocm + h100
+    ]
+    preset = "pretuned_kernels/dist_moe/bindings/helion_swiglu.json"
+    assert matrix(preset) == [j for j in full if j not in h100]
     push = matrix(cute_path, "push")
-    assert all(job in push for job in rocm)
-    assert push == matrix(shared_path, "push")
+    assert all(job in push for job in rocm + h100)
+    assert any(job.get("triton-package") == "fbtriton" for job in push)
+    assert push == matrix(shared_path, "push") == matrix(preset, "push")
 
 
 def _marker(argv: list[str]) -> str:
