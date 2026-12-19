@@ -2442,6 +2442,13 @@ def _plan_block_scaled(
         else 1
     )
     smem_overhead = 4096 if (scaled_dot is not None and batch is None) else 8192
+    if bn < 128 and fused is not None and fused["lhs"][0] != fused["rhs"][0]:
+        # One transposed operand, with the whole 128-row B scale chunk
+        # charged to the ring. The two barrier arrays before the raw tile
+        # and its barriers after it each round up to 1 KiB. The TMEM
+        # allocation slot needs one more. A larger reserve would reject
+        # working signed contractions at the shared-memory limit.
+        smem_overhead = 3 * 1024
     if not nvfp4_pipeline_fits(
         stage_bytes,
         stages,

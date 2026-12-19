@@ -1025,8 +1025,8 @@ def nvfp4_accumulator_schedule_fits(
 
 def nvfp4_stage_bytes(bn: int, bk: int, cluster_m: int) -> int:
     """Packed A/B plus replicated native scales per direct input pipeline stage."""
-    # A 192-column tile stages both 128-row scale chunks it touches.
-    scale_rows = 256 if bn == WIDE_TILE_N else bn
+    # CUTLASS stages B scales in whole 128-row chunks, even for 64 columns.
+    scale_rows = (bn + 127) // 128 * 128
     return (128 + bn // cluster_m) * bk // 2 + (128 + scale_rows) * bk // 16
 
 
@@ -1767,10 +1767,14 @@ def normalize_block_scaled_config(
     direct = config["cute_scaled_prepare"] in DIRECT_FOLD_PREPARES
     # A window program stages nothing: its ring has all of shared memory.
     staged = 0 if gate_window else 2
-    if not mxfp8 and isinstance(stages, int) and stages > 5:
-        # Only the batched choices hold these depths, for the direct consumer:
-        # its ring takes what shared memory holds. This is the bound of a
-        # two-byte result; the planner proves the actual output element.
+    if (
+        config["cute_scaled_mma"] is True
+        and not mxfp8
+        and isinstance(stages, int)
+        and stages > 5
+    ):
+        # Only a native consumer allocates this ring. Bound a two-byte
+        # result here. The planner checks the actual output element size.
         bn, bk = config["cute_scaled_tile_n"], config["cute_scaled_tile_k"]
         cluster, epilogue = (
             config["cute_scaled_cluster_m"],
