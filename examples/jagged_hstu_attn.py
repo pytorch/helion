@@ -13,6 +13,7 @@ This example demonstrates a simplified version of jagged HSTU attention using He
 from __future__ import annotations
 
 from typing import Callable
+from typing import Protocol
 
 import torch
 
@@ -74,8 +75,8 @@ def reference_jagged_hstu_kernel_pytorch(
         scores = (scores / (1.0 + torch.exp(-scores))) * scale
 
         # Apply lower triangular mask (causal attention)
-        invalid_mask = torch.tril(torch.ones_like(scores, dtype=torch.bool), diagonal=0)
-        scores = torch.where(invalid_mask, scores, torch.zeros_like(scores))
+        causal_mask = torch.tril(torch.ones_like(scores, dtype=torch.bool), diagonal=0)
+        scores = torch.where(causal_mask, scores, torch.zeros_like(scores))
 
         # Compute and store output
         output_batch = torch.bmm(scores, v_batch)
@@ -128,7 +129,7 @@ def _helion_jagged_attention_kernel(
             )
             acc = hl.zeros([tile_q, dimV], dtype=torch.float32)
 
-            # Causal attention: only attend to previous tokens
+            # No query can attend beyond its own tile.
             for tile_kv in hl.tile(0, tile_q.end, block_size=None):
                 mask_kv = tile_kv.index < seq_len
                 k_blk = hl.load(
@@ -148,9 +149,9 @@ def _helion_jagged_attention_kernel(
                     * scale
                 )
 
-                # Apply causal mask: only attend to previous positions
+                # Each query attends to itself and earlier tokens.
                 scores = torch.where(
-                    (tile_q.index.unsqueeze(1) > tile_kv.index.unsqueeze(0))
+                    (tile_q.index.unsqueeze(1) >= tile_kv.index.unsqueeze(0))
                     & mask_q[:, None]
                     & mask_kv[None, :],
                     scores,
@@ -176,19 +177,25 @@ def _helion_jagged_attention_kernel(
 
 
 # %%
+class _RaggedAttentionOperator(Protocol):
+    alpha: float
+
+
 def ragged_attention_tritonbench(
-    tb_op: object,
+    tb_op: _RaggedAttentionOperator | None,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     seq_offsets: torch.Tensor,
     num_targets: torch.Tensor | None,
     max_seq_len: int,
+    sparsity: float = 1.0,
 ) -> Callable[[], torch.Tensor]:
-    """Wrapper function for jagged attention kernel"""
+    """TritonBench encodes the sampled sequence lengths in seq_offsets."""
+    alpha = tb_op.alpha if tb_op is not None else 1.0 / v.size(2) ** 2
     return lambda: _helion_jagged_attention_kernel(
         max_seq_len=max_seq_len,
-        alpha=1.0 / v.size(2) ** 2,
+        alpha=alpha,
         q=q,
         k=k,
         v=v,
