@@ -263,6 +263,18 @@ def test_epilogue_width_is_an_nvfp4_only_choice() -> None:
     assert _fused_plan((1024, 128, 1024))["epilogue_n"] == 64
 
 
+@pytest.mark.cpu_only
+def test_two_accumulators_decline_a_transposed_operand_before_launch() -> None:
+    with pytest.raises(BackendUnsupported, match="tightly packed K-major operands"):
+        _fused_plan(
+            (256, 128, 256),
+            cute_scaled_stages=6,
+            cute_scaled_epilogue_n=32,
+            cute_scaled_persistent=True,
+            cute_scaled_accumulator_stages=2,
+        )
+
+
 def test_epilogue_width_prices_the_shared_memory_estimate() -> None:
     """The planner's shared-memory fit charges the epilogue staging at the
     configured chunk width (the kernel allocates 128 x epi_n elements):

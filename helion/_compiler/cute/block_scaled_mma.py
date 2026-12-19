@@ -1367,6 +1367,10 @@ _PIPELINE_DEPTH = (
     "cute_scaled_stages input stages of this cute_scaled_tile_n by "
     "cute_scaled_tile_k tile and its epilogue tile exceed shared memory"
 )
+_TWO_ACCUMULATORS = (
+    "two accumulator stages require a persistent direct product with "
+    "tightly packed K-major operands and room for both slots in tensor memory"
+)
 _BALANCED_WORKERS = (
     "balanced workers divide the batches of the batched MXFP8 contraction, at "
     f"most {BALANCED_MAX_BATCHES} of them, at cute_scaled_cluster_m=1"
@@ -2221,6 +2225,7 @@ def _plan_block_scaled(
     # direct consumer (proved below); shared memory bounds them.
     if stages > 5 and batch is None and prepare not in DIRECT_FOLD_PREPARES:
         return decline(_DEEP_RING)
+    direct_sides = dict.fromkeys(("lhs", "rhs"), ("direct", groups * group_bytes))
     fused = None
     fold_threads = 0 if (scaled_dot is not None and batch is None) else 256
     if dual_b and (bn not in (64, 128) or prepare not in DIRECT_FOLD_PREPARES):
@@ -2267,7 +2272,7 @@ def _plan_block_scaled(
             )
         ):
             return decline(layout)
-        fused = dict.fromkeys(("lhs", "rhs"), ("direct", groups * group_bytes))
+        fused = direct_sides
     elif prepare in DIRECT_FOLD_PREPARES:
         from .block_scaled_fused import fused_geometry
 
@@ -2297,10 +2302,7 @@ def _plan_block_scaled(
 
         fused = _fused_for(rhs)
         if dual_b:
-            if (
-                fused != dict.fromkeys(("lhs", "rhs"), ("direct", groups * group_bytes))
-                or rhs1 is None
-            ):
+            if fused != direct_sides or rhs1 is None:
                 return None
             if _fused_for(rhs1) != fused:
                 return None
@@ -2325,7 +2327,7 @@ def _plan_block_scaled(
             return decline(*batch_lacks)
         if cluster_m == 2 and not cooperative_direct:
             return decline(_BATCH_PAIR)
-        if fused != dict.fromkeys(("lhs", "rhs"), ("direct", groups * group_bytes)):
+        if fused != direct_sides:
             return decline(layout)
     accumulator_stages = df.config.get(ACCUMULATOR_STAGES, 1)
     if type(accumulator_stages) is not int or accumulator_stages not in (1, 2):
@@ -2335,7 +2337,7 @@ def _plan_block_scaled(
     # sharing the columns that are missing.
     scale_vec_32 = plan_format in ("mxfp8", "mxfp4")
     if accumulator_stages == 2 and not (
-        fused is not None
+        fused == direct_sides
         and persistent
         and (
             dual_b_second_accumulator_fits(plan_format, bn, bk)
@@ -2347,7 +2349,7 @@ def _plan_block_scaled(
             )
         )
     ):
-        return None
+        return decline(_TWO_ACCUMULATORS)
     pooled = schedule == POOLED_SCHEDULE
     reserved = env.settings.persistent_reserved_sms
     if pooled:
