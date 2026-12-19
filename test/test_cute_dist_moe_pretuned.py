@@ -452,6 +452,23 @@ def test_bf16_peer_words_use_one_pointer_per_received_row() -> None:
     _check_compact_peer_pointers("370494e4d37007e83f9909e4", 16)
 
 
+@pytest.mark.parametrize(
+    "previous",
+    [
+        "88bf7490c7886615ebf032bd",  # gather_save_pairs
+        "08e7ce5f0227d833ce1cf5ae",  # ordinary and clamped SwiGLU
+        "3472970ddb51720970184ff3",
+        "5af64f687ba559b2ceccff92",
+        "9771fcfc406217d09ecf750c",
+        "8d95f7a1541dc13f1fe94e31",  # SiTU
+        "4b3c53607c2a66e1db0b6bd8",
+    ],
+)
+def test_mxfp8_compact_peer_pointers(previous: str) -> None:
+    # Four 128-row atoms, including padding.
+    _check_compact_peer_pointers(previous, 512)
+
+
 def test_clamped_bf16_training_uses_its_preset_with_compact_gather_pointers() -> None:
     original = next(row for row in ROWS if row.binding == "ed3d04dd256779b0ef5762c4")
     arguments = bindings.Arguments(original, "cpu")
@@ -739,6 +756,22 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
             pair = search.transfer_seed(config)
             assert pair is not None and pair[1].config["cute_pdl"] is True
             assert bound.to_code(pair[1]) == source
+        elif (
+            row.kernel
+            in (
+                "_mxfp8_batched_gate_table_rows",
+                "_mxfp8_batched_table_rows",
+                "_mxfp8_batched_peer_rows",
+            )
+            and "/decode/" in row.cell
+            and "/inference/" in row.cell
+        ):
+            (plan,) = wrapper_plans(source)
+            assert plan["pdl"] is True and plan["stages"] == 5
+            if row.kernel == "_mxfp8_batched_peer_rows":
+                assert plan["idle_exit"] is True and plan["row_scale_per_tile"] is True
+            else:
+                assert plan["bn"] == 192 and plan["epilogue_teams"] == 3
     ast.parse(source)
     assert "@cute.kernel" in source
 
@@ -1109,6 +1142,45 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
         ), name
     else:
         assert any(bool(tensor.float().count_nonzero()) for tensor in written), name
+
+
+@pytest.mark.parametrize("kernel", ["_gate_quant_atoms", "_gate_table_atoms"])
+def test_mxfp8_gate_reference_writes_only_scheduled_rows(kernel: str) -> None:
+    name = f"helion_mxfp8_batched.{kernel}"
+    ref = entry.REFERENCES[name]
+    arguments = bindings.Arguments(_smallest(name), "cpu")
+    ref.fill(arguments, entry.SEED)
+    arguments["atom_rows"].copy_(torch.tensor([128, -1, 0, -1]))
+    arguments["ptrs"].zero_()
+    arguments["ptrs"][[1, 128, 258]] = 1
+    ref.eager(arguments)()
+    # The second atom is empty, the third writes back to the first slab.
+    q, sf = arguments["q"], arguments["sf"]
+    written = (q.view(torch.uint8) != 42).flatten(1).any(1)
+    assert written.nonzero().flatten().tolist() == [2, 129]
+    # Four adjacent groups of a row share a four-byte scale packet.
+    expected = torch.zeros_like(sf, dtype=torch.bool).view(4, -1, 32, 4, 4)
+    expected[0, :, 2, 0] = True
+    expected[1, :, 1, 0] = True
+    assert torch.equal(sf != 165, expected.flatten())
+
+
+def test_mxfp8_gate_timing_uses_the_balanced_route_counts() -> None:
+    checked = 0
+    for row in ROWS:
+        if row.kernel not in ("_gate_quant_atoms", "_gate_table_atoms"):
+            continue
+        timed = entry.REFERENCES[row.name].timing_binding(row)
+        assert timed is not None
+        arguments = bindings.Arguments(timed, "cpu")
+        entry.REFERENCES[row.name].fill(arguments, entry.SEED)
+        pointers = arguments["ptrs"]
+        count = {"decode": 16, "smoke": 32, "upstream": 256}[row.cell.split("/")[1]]
+        assert torch.count_nonzero(pointers) == count
+        assert (pointers[:512].view(4, 128).sum(1) == count // 4).all()
+        assert not pointers[512:].any()
+        checked += 1
+    assert checked == 13
 
 
 def test_gathered_w13_reference_checks_addresses_and_clamp_bounds() -> None:
