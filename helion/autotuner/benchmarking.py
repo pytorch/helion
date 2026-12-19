@@ -972,24 +972,43 @@ def _batch_memory_calls(
     all: never below the live increase, and, where that count runs through
     the window without a reset, an upper bound of what the call keeps that
     no free lowers, equal to it for a call that allocates only what it
-    returns. Where the allocator keeps no such count (``cudaMallocAsync``),
-    the reading is the live increase."""
+    returns. A pluggable allocator cannot report these counters, and
+    ``cudaMallocAsync`` has no cumulative count to correct a collection.
+    Pause automatic collection for that allocator during a probe. An
+    explicit collection in the probe still limits every rank to one call.
+    """
     if calls <= 1 or not torch.cuda.is_available():
         return calls
+    backend = torch.cuda.get_allocator_backend()
+    capped = calls if backend in ("native", "cudaMallocAsync") else 1
     per_call = 0
     for fn in fns:
         torch.cuda.synchronize()
-        collections = _gc_collections()
-        now, in_all = _allocated_bytes()
-        kept = fn()
-        now_after, in_all_after = _allocated_bytes()
+        if capped == 1:
+            # Even a rank that cannot size a batch must participate in
+            # each probe's collectives before the ranks agree on a cap.
+            fn()
+            continue
+        pause_gc = backend == "cudaMallocAsync" and gc.isenabled()
+        if pause_gc:
+            gc.disable()
+        try:
+            collections = _gc_collections()
+            now, in_all = _allocated_bytes()
+            kept = fn()
+            now_after, in_all_after = _allocated_bytes()
+            collected = _gc_collections() != collections
+        finally:
+            if pause_gc:
+                gc.enable()
         reading = now_after - now
-        if _gc_collections() != collections:
+        if collected:
+            if backend == "cudaMallocAsync" or in_all_after < in_all:
+                capped = 1
             reading = max(reading, in_all_after - in_all)
         per_call = max(per_call, reading)
         del kept
-    capped = calls
-    if per_call > 0:
+    if capped > 1 and per_call > 0:
         free, _total = torch.cuda.mem_get_info()
         budget = int(free * _BATCH_MEMORY_FRACTION) // max(len(fns), 1)
         capped = max(1, min(calls, budget // per_call))

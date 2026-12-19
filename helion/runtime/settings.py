@@ -1526,6 +1526,8 @@ class Settings(_Settings):
             "Custom benchmark function for rebenchmarking during autotuning. "
             "Should have the following signature: "
             "(fns: list[Callable[[], object]], *, repeat: int, desc: str | None = None) -> list[float]. "
+            "Return one time in milliseconds per callable. A nonpositive value "
+            "or NaN keeps the previous reading. Positive infinity marks a failure. "
             "If None (default), uses the built-in benchmark function."
         ),
         "autotune_best_available_max_configs": (

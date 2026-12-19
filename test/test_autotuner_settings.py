@@ -709,6 +709,23 @@ class TestAutotuneBudget(TestCase):
         self.assertTrue(provider.settles_source_aliases())
 
     @pytest.mark.cpu_only
+    def test_nonpositive_times_cannot_win_or_supply_source_aliases(self) -> None:
+        """Retry a source under a new config if its first timing was invalid."""
+        provider = self._deduplicating_provider([0.0, -1.0, 1.5])
+        configs = [helion.Config(block_sizes=[size]) for size in (2, 3, 4)]
+        invalid = provider.benchmark(configs[:2])
+        for result in invalid:
+            self.assertEqual((result.status, result.perf), ("error", math.inf))
+        self.assertEqual(
+            provider._autotune_metrics.num_successful_candidate_measurements, 0
+        )
+        self.assertFalse(provider.has_measured_source_hash("even"))
+        (retry,) = provider.benchmark(configs[2:])
+        self.assertEqual((retry.status, retry.perf), ("ok", 1.5))
+        self.assertEqual(provider._benchmark_function.call_count, 3)
+        self.assertTrue(provider.has_measured_source_hash("even"))
+
+    @pytest.mark.cpu_only
     def test_provider_reports_no_aliases_once_torch_distributed_is_up(self) -> None:
         """Every rank keeps the same benchmark loop, so a provider of a
         process with torch.distributed initialized deduplicates nothing and

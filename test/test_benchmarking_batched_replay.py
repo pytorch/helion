@@ -1591,6 +1591,60 @@ def test_batch_memory_guard_counts_what_a_call_keeps(monkeypatch) -> None:
     assert benchmarking._batch_memory_calls([in_place], 256) == 256
 
 
+@pytest.mark.cpu_only
+def test_async_allocator_pauses_and_restores_automatic_gc(monkeypatch) -> None:
+    """Unrelated automatic collections cannot change the CUDA async batch size."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (512, 1024))
+    monkeypatch.setattr(benchmarking, "all_gather_object", lambda n, group: [n])
+
+    def allocated():
+        assert not gc.isenabled()
+        return next(readings), 0
+
+    monkeypatch.setattr(benchmarking, "_allocated_bytes", allocated)
+    was_enabled = gc.isenabled()
+    try:
+        for enabled in (True, False):
+            (gc.enable if enabled else gc.disable)()
+            readings = iter((0, 16, 0))
+            assert benchmarking._batch_memory_calls([lambda: None], 256) == 8
+            assert gc.isenabled() == enabled
+            with pytest.raises(ValueError, match="probe"):
+                benchmarking._batch_memory_calls(
+                    [Mock(side_effect=ValueError("probe"))], 256
+                )
+            assert gc.isenabled() == enabled
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend", ["pluggable", "cudaMallocAsync"])
+def test_unreliable_allocator_readings_cap_all_ranks(monkeypatch, backend) -> None:
+    """A rank without a bound still runs every probe and agrees on a single replay."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: backend)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(benchmarking, "_gc_collections", Mock(side_effect=range(4)))
+    # A collection frees more than the probe kept. cudaMallocAsync has
+    # no cumulative allocation count to recover the true cost.
+    stats = Mock(side_effect=[(32, 0), (16, 0)] * 2)
+    monkeypatch.setattr(benchmarking, "_allocated_bytes", stats)
+    gather = Mock(side_effect=lambda n, group: [n, 4])
+    monkeypatch.setattr(benchmarking, "all_gather_object", gather)
+    first, second = Mock(), Mock()
+
+    assert benchmarking._batch_memory_calls([first, second], 256, "ranks") == 1
+    first.assert_called_once_with()
+    second.assert_called_once_with()
+    gather.assert_called_once_with(1, "ranks")
+    if backend == "pluggable":
+        stats.assert_not_called()
+
+
 @pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
 def test_batch_memory_guard_reads_a_collected_call_by_what_it_allocated(
     monkeypatch,
@@ -1601,8 +1655,8 @@ def test_batch_memory_guard_reads_a_collected_call_by_what_it_allocated(
     uncapped. A call whose readings a collection falls between reads as all
     that it allocated, a temporary included, so its cap can only be smaller
     than the one of what it keeps; a call that no collection meets reads as
-    what it keeps. Under ``cudaMallocAsync``, which keeps no count of all
-    that was allocated, the guard reads as before."""
+    what it keeps. With ``cudaMallocAsync`` a collection leaves no reliable
+    count, so the timer can keep only a single call."""
     native = torch.cuda.get_allocator_backend() == "native"
 
     def leave_cyclic_garbage() -> None:
@@ -1632,15 +1686,13 @@ def test_batch_memory_guard_reads_a_collected_call_by_what_it_allocated(
     gc.disable()  # only the calls' own collections free the garbage
     try:
         leave_cyclic_garbage()
-        # read live, the call keeps -16 MB and the batch is uncapped: under
-        # cudaMallocAsync the case that remains, as on origin/main, not the
-        # answer meant
+        # The live increase alone is negative despite the returned 16 MiB.
         assert benchmarking._batch_memory_calls([collecting], 256) == (
-            8 if native else 256
+            8 if native else 1
         )
         # 32 MB allocated in all against 16 MB kept
         assert benchmarking._batch_memory_calls([collecting_with_a_temporary], 256) == (
-            4 if native else 8
+            4 if native else 1
         )
         # without a collection the reading is the live one
         assert benchmarking._batch_memory_calls([with_a_temporary], 256) == 8
