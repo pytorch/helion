@@ -1313,17 +1313,6 @@ def _operand(index: int) -> str:
     return f"_helion_carry_operand{index}"
 
 
-@dataclasses.dataclass(frozen=True)
-class _LaneRead:
-    """The body's read of a lane box (``ExtendedAST._plan``,
-    ``RingLowering._lane_read``): the dot whose step it rides, the step's
-    index and the box's group."""
-
-    dot: torch.fx.Node
-    step: int
-    group: int
-
-
 def _computes(node: torch.fx.Node) -> bool:
     """Whether an FX node only computes a value (an ATen op writing nothing, an
     item of a tuple, a subscript): ``_place_lane_reads`` may move it."""
@@ -1962,7 +1951,7 @@ class RingLowering:
             f"{value} = {ALIAS}.ring_lane_read({site.name}, {descriptor.name}, "
             f"{_LANE_READY}, {_links(step, group, 'lstep', 'L')}, {site.name}_box)"
         )
-        read._plan = _LaneRead(dot, step, group)  # pyrefly: ignore [missing-attribute]
+        read._plan = gluon_ops.RingOp("lane", dot, step, group)  # pyrefly: ignore [missing-attribute]
         state.add_statement(read)
         result = value
         if descriptor.permutation is not None:
@@ -2018,7 +2007,7 @@ class RingLowering:
             f"{_links(first.dot, first.group, 'lstep', 'L')}, "
             f"{first.name}_box, {len(sites)}), [{', '.join(dims)}])"
         )
-        read._plan = _LaneRead(steps[first.dot], first.dot, first.group)  # pyrefly: ignore [missing-attribute]
+        read._plan = gluon_ops.RingOp("lane", steps[first.dot], first.dot, first.group)  # pyrefly: ignore [missing-attribute]
         cast("GenerateAST", interp.cg).add_statement(read)
         return expr_from_string(value)
 
@@ -3140,7 +3129,7 @@ class RingLowering:
                     if i == 0
                     else f"{target} = {gluon_ops.ALIAS}.acc_slot({_acc(ring)[0]}, {tile})"
                 )
-                take = cast("ast.Call", _ring_call(roles["take"], "acc_take"))
+                take = cast("ast.Call", _op(roles["take"], "take"))
                 _acc_load(take, [_name(n) for n in (_acc(ring)[0], empty, tile, ready)])
                 for role in ("commit", "tile"):
                     if i == last:
@@ -3181,22 +3170,15 @@ class RingLowering:
                 continue
             seen.add(id(block))
             reads: dict[int, list[ast.stmt]] = {}
+            takes: dict[torch.fx.Node | None, ast.stmt] = {}
             for statement in block:
-                mark = getattr(statement, "_plan", None)
-                if isinstance(mark, _LaneRead):
-                    reads.setdefault(mark.step, []).append(statement)
+                if (op := _ring_op(statement)) is not None and op.role == "lane":
+                    reads.setdefault(cast("int", op.step), []).append(statement)
+                elif op is not None and op.role == "take":
+                    takes.setdefault(op.dot, statement)
             for mine in reads.values():
-                mark = cast("_LaneRead", mine[0]._plan)  # pyrefly: ignore [missing-attribute]
-                take = next(
-                    (
-                        st
-                        for st in block
-                        if isinstance(m := getattr(st, "_plan", None), gluon_ops.RingOp)
-                        and m.dot is mark.dot
-                        and m.role == "take"
-                    ),
-                    None,
-                )
+                mark = cast("gluon_ops.RingOp", _ring_op(mine[0]))
+                take = takes.get(mark.dot)
                 if take is None or block.index(mine[-1]) > block.index(take):
                     raise RingFallback(
                         "the ring: a lane read is not ahead of its dot's take in "
@@ -3234,15 +3216,17 @@ class RingLowering:
                 block[:] = [*kept[: at + 1], *ordered, *kept[at + 1 :]]
                 # The counter steps after the take's (which moves with it,
                 # ``gluon_pipeline.sink_waits``): the take reads it.
-                counter = _link(mark.step, mark.group, "lstep")
+                counter = _link(
+                    cast("int", mark.step), cast("int", mark.group), "lstep"
+                )
                 at = block.index(take) + 1
-                tile = _arg(cast("ast.Call", _ring_call(take, "acc_load")), "tile")
+                tile = _arg(cast("ast.Call", _op(take, "take")), "tile")
                 if at < len(block) and _stored_names([block[at]]) == _names(tile):
                     at += 1
                 block.insert(at, statement_from_string(f"{counter} = {counter} + 1"))
 
     def _lane_wait(
-        self, block: list[ast.stmt], take: ast.stmt, mark: _LaneRead
+        self, block: list[ast.stmt], take: ast.stmt, mark: gluon_ops.RingOp
     ) -> tuple[str, ast.stmt]:
         """The wait for lane step ``mark``'s accumulator in ``block``: (its
         result's name, its statement).  A step group's (``_step_groups``), or
@@ -3250,8 +3234,7 @@ class RingLowering:
         ``acc_wait`` and ``acc_load``).  The take frees the step's lane entry:
         its arguments positional (``sink_waits`` stops it at the counter's
         step, which reads one)."""
-        call = _ring_call(take, "acc_load") or _ring_call(take, "acc_take")
-        assert call is not None
+        call = cast("ast.Call", _op(take, "take"))
         n, tiles = (
             _given(call, k) or ast.Constant(v) for k, v in (("N", 0), ("TILES", 1))
         )
@@ -3268,7 +3251,10 @@ class RingLowering:
                 if isinstance(st, ast.Assign) and _stored_names([st]) == {ready}
             )
         kept = [_arg(call, k) for k in ("buffers", "empty", "tile")]
-        links = [_link(mark.step, mark.group, k) for k in ("lempty", "lstep", "L")]
+        links = [
+            _link(cast("int", mark.step), cast("int", mark.group), k)
+            for k in ("lempty", "lstep", "L")
+        ]
         _acc_load(call, [*kept, _name(ready), n, tiles, *map(_name, links)])
         call.keywords = []
         return ready, wait
@@ -3795,10 +3781,11 @@ class RingLowering:
             if isinstance(st, ast.Assign) and tail.slot in _stored_names([st])
         )
         var = cast("ast.Name", loop.target).id
-        acquire = _ring_call(loop.body[at], "ring_acquire")
-        assert acquire is not None
+        acquire = cast("ast.Call", _op(loop.body[at], "acquire"))
         (mma,) = [
-            c for c in _ring_calls(loop, "tmem_dot") if tail.slot in _names(c.args[0])
+            c
+            for st in ast.walk(loop)
+            if (c := _op(st, "mma")) is not None and tail.slot in _names(_arg(c, "a"))
         ]
         coordinates = _slice(loop.body[:at], _names(_arg(acquire, "coords")))
         if any(
