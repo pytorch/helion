@@ -990,8 +990,10 @@ def scaled_then_self_guarded_chain(
     for tile_p in hl.tile(rows, block_size=16):
         scaled[tile_p, :] = x[tile_p, :] * 2
     for tile_r in hl.tile(rows, block_size=16):
-        # The guard reads the producer's output.
-        if scaled[tile_r.begin, 0] > 0:
+        # The guard reads the producer's output. Widening fp16 preserves the
+        # comparison to zero and avoids old Inductor allocating a scratch
+        # tensor on the fake CUDA device to round the literal.
+        if scaled[tile_r.begin, 0].float() > 0:
             acc = hl.zeros([tile_r, w.size(1)], dtype=torch.float32)
             for tile_k in hl.tile(k, block_size=32):
                 acc = hl.dot(scaled[tile_r, tile_k], w[tile_k, :], acc=acc)

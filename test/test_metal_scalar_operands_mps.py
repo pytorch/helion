@@ -3,9 +3,8 @@ bit for bit; ``test_metal_scalar_operands.py`` renders them from fake MPS
 tensors without a Metal device.
 
 A Python number beside such an MPS tensor lowers as a literal: Inductor
-rounds it on the CPU (``MetalBackend.inductor_lowering_context``).  A float
-argument or a 0-dim tensor's load converted to bfloat in a kernel that also
-reads it as a float rounds in integer arithmetic
+rounds it on the CPU.  A float argument or a 0-dim tensor's load converted to
+bfloat in a kernel that also reads it as a float rounds in integer arithmetic
 (``lane_fold.round_bf16_scalar_casts``)."""
 
 from __future__ import annotations
