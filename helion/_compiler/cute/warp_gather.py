@@ -4,92 +4,69 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import sympy
 import torch
 from torch.fx import Node
 
 from ...language import _tracing_ops
 from ...language import atomic_ops
-from ...language import creation_ops
 from ...language import memory_ops
 from ...language import tile_ops
-from ...language import view_ops
 from ..compile_environment import CompileEnvironment
 from ..device_ir import RootGraphInfo
 from ..tile_strategy import PerThreadNDTileStrategy
 from .fragment_vector_io import static_int
 from .fragment_vector_io import static_strides
+from .lane_functions import LANE
+from .lane_functions import ROW
+from .lane_functions import LaneGrid
+from .lane_functions import owned_writes
+from .lane_functions import reads_tile
+from .lane_functions import row_values
 from .register_loads import has_opaque_inline_asm
 
 if TYPE_CHECKING:
     from ..generate_ast import GenerateAST
 
 
-def _bounded_index(
-    node: Node, block: int, env: CompileEnvironment
-) -> tuple[bool, int | None]:
-    """Whether every index is in [0,32), and the dim that follows the lane.
+def _lane_index(
+    cg: GenerateAST, index: Node, block: int, row: int, axis: int, ndim: int
+) -> bool:
+    """Whether every lane of every row reads a lane in [0,32) that eager
+    PyTorch's gather reads too.
 
-    The dim is ``None`` when every lane selects the same constant.  Otherwise
-    the index varies along that dim alone, which has the lane tile's size.
+    ``index`` is an integer expression of the lane's tile index, the row's
+    and constants (``lane_functions``), evaluated at all 32 lanes, and at
+    every row of the row tile's constant range when it reads the row.  Its
+    gathered dim follows the lane or does not vary (one element, or a
+    constant's dim): such an index selects one value per row, the same at
+    every lane.  Its other dim follows the row or does not vary.
     """
-    val = node.meta.get("val")
-    if not isinstance(val, torch.Tensor) or val.dtype not in (torch.int32, torch.int64):
-        return False, None
-    if node.target in (creation_ops.full, torch.ops.aten.full.default):
-        fill = node.args[1]
-        return type(fill) is int and 0 <= fill < 32, None
-    first = node.args[0] if node.args else None
-    if not isinstance(first, Node):
-        return False, None
-    if node.target is tile_ops.tile_index:
-        return env.resolve_block_id(first.meta.get("val")) == block, 0
-    source = first.meta.get("val")
-    if not isinstance(source, torch.Tensor):
-        return False, None
-    entries: list[object] = []
-    unit_dim = 0
-    if node.target is view_ops.subscript:
-        # Inserting unit axes or taking full slices preserves every bit of
-        # the relative index, including its constancy across lanes.
-        axes = node.args[1]
-        if not isinstance(axes, (list, tuple)) or any(
-            axis is not None and axis != slice(None) for axis in axes
-        ):
-            return False, None
-        entries = list(axes)
-    elif node.target is torch.ops.aten.unsqueeze.default:
-        new = node.args[1]
-        if type(new) is not int:
-            return False, None
-        unit_dim = new % val.ndim
-    elif node.target is torch.ops.aten.bitwise_xor.Scalar:
-        offset = node.args[1]
-        if type(offset) is not int or not 0 <= offset < 32:
-            return False, None
-    elif node.target not in (
-        torch.ops.aten.expand.default,
-        torch.ops.prims.convert_element_type.default,
+    env = CompileEnvironment.current()
+    rows = None
+    if reads_tile(index, env, row):
+        grid = cg.current_grid_state
+        assert grid is not None
+        info = grid.block_id_to_info[row]
+        rows = row_values(env, info.begin_expr, info.end_expr)
+        if rows is None:
+            return False
+    lanes = LaneGrid(env, block, row, rows)
+    found = lanes.value(index)
+    if (
+        found is None
+        or found.value.dtype == np.bool_
+        or len(found.dims) != ndim
+        or np.any(found.value < 0)
+        or np.any(found.value >= 32)
     ):
-        return False, None
-    bounded, dim = _bounded_index(first, block, env)
-    if not bounded or dim is None:
-        return bounded, None
-    # Follow the lane's dim through the views: each subscript entry makes
-    # one dim, and the k-th full slice keeps input dim k.
-    if node.target is view_ops.subscript:
-        kept = [i for i, axis in enumerate(entries) if axis is not None]
-        dim = kept[dim] if dim < len(kept) else len(entries) + dim - len(kept)
-    elif node.target is torch.ops.aten.unsqueeze.default:
-        if unit_dim <= dim:
-            dim += 1
-    elif node.target is torch.ops.aten.expand.default:
-        dim += val.ndim - source.ndim
-    # An expand can stretch the lane's dim to another tile of the same size;
-    # the index would then follow the lane along a dim that tile owns.
-    if not 0 <= dim < val.ndim or env.resolve_block_id(val.shape[dim]) != block:
-        return False, None
-    return True, dim
+        return False
+    selected = np.broadcast_to(found.value, lanes.shape)
+    for i, dim in enumerate(found.dims):
+        if dim not in ((LANE if i == axis else ROW), None):
+            return False
+    return found.dims[axis] == LANE or bool(np.all(selected == selected[:, :1]))
 
 
 def _tile_block(node: object, env: CompileEnvironment) -> int | None:
@@ -130,14 +107,58 @@ def _lane_store_column(node: object, block: int, env: CompileEnvironment) -> boo
     )
 
 
+def _matrix_store(store: Node, block: int, row: int, env: CompileEnvironment) -> bool:
+    """A store into a matrix with static strides, contiguous columns and rows
+    that do not overlap, at the row tile and an injective column of the
+    lane."""
+    target, indexes = store.args[:2]
+    if (
+        not isinstance(target, Node)
+        or not isinstance(indexes, (list, tuple))
+        or len(indexes) != 2
+    ):
+        return False
+    tensor = target.meta.get("val")
+    if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2:
+        return False
+    strides = static_strides(env, tensor)
+    columns = static_int(tensor.size(1))
+    return not (
+        strides is None
+        or columns is None
+        or strides[1] != 1
+        or strides[0] < columns
+        or _tile_block(indexes[0], env) != row
+        or not _lane_store_column(indexes[1], block, env)
+    )
+
+
 def _owned_matrix_writes(cg: GenerateAST, block: int, row: int) -> bool:
-    """The all-lane phase must not multiply scalar writes or atomics."""
+    """The all-lane phase must not multiply scalar writes or atomics.
+
+    Each store is a matrix store (``_matrix_store``), or every storage that
+    the other stores write is written by one thread per element and read by
+    none (``lane_functions.owned_writes``), proved over the row tile's
+    constant range: such a store's subscript may choose the row and column
+    by the lane, as ``[row.index[:, None] + (lane.index // 8 * n)[None, :],
+    (lane.index % 8)[None, :]]`` does.
+    """
+    cached = cg.device_function.cute_state.lanes.warp_gather_writes
+    if (block, row) not in cached:
+        cached[block, row] = _find_owned_writes(cg, block, row)
+    return cached[block, row]
+
+
+def _find_owned_writes(cg: GenerateAST, block: int, row: int) -> bool:
     env = CompileEnvironment.current()
     if has_opaque_inline_asm(cg.codegen_graphs):
         return False
-    used = False
+    nodes: list[Node] = []
+    stores = 0
+    lane_chosen: list[Node] = []
     for graph in cg.codegen_graphs:
         for effect in graph.graph.nodes:
+            nodes.append(effect)
             if effect.target in atomic_ops.ATOMIC_OPS or (
                 isinstance(effect.target, torch._ops.OpOverload)
                 and effect.target._schema.is_mutable
@@ -147,29 +168,18 @@ def _owned_matrix_writes(cg: GenerateAST, block: int, row: int) -> bool:
                 continue
             if not isinstance(graph, RootGraphInfo):
                 return False
-            target, indexes = effect.args[:2]
-            if (
-                not isinstance(target, Node)
-                or not isinstance(indexes, (list, tuple))
-                or len(indexes) != 2
-            ):
-                return False
-            tensor = target.meta.get("val")
-            if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2:
-                return False
-            strides = static_strides(env, tensor)
-            columns = static_int(tensor.size(1))
-            if (
-                strides is None
-                or columns is None
-                or strides[1] != 1
-                or strides[0] < columns
-                or _tile_block(indexes[0], env) != row
-                or not _lane_store_column(indexes[1], block, env)
-            ):
-                return False
-            used = True
-    return used
+            stores += 1
+            if not _matrix_store(effect, block, row, env):
+                lane_chosen.append(effect)
+    if not lane_chosen:
+        return stores > 0
+    grid = cg.current_grid_state
+    assert grid is not None
+    info = grid.block_id_to_info[row]
+    rows = row_values(env, info.begin_expr, info.end_expr)
+    if rows is None:
+        return False
+    return owned_writes(LaneGrid(env, block, row, rows), lane_chosen, nodes)
 
 
 def can_gather_warp_registers(cg: GenerateAST, node: Node) -> bool:
@@ -265,12 +275,8 @@ def can_gather_warp_registers(cg: GenerateAST, node: Node) -> bool:
                 and cg.device_function.resolved_block_size(other) != 1
             ):
                 return False
-    bounded, lane_dim = _bounded_index(index, block, env)
-    if not bounded:
+    if not _lane_index(cg, index, block, row, axis, tensor.ndim):
         return False
-    if lane_dim is None:
-        return env.known_equal(
-            tensor.shape[axis], indices.shape[axis]
-        ) or env.known_equal(indices.shape[axis], 1)
-    # The lane's own position must index the gathered axis, not another dim.
-    return lane_dim == axis and env.known_equal(tensor.shape[axis], indices.shape[axis])
+    return env.known_equal(tensor.shape[axis], indices.shape[axis]) or env.known_equal(
+        indices.shape[axis], 1
+    )
