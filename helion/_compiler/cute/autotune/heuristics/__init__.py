@@ -29,6 +29,8 @@ from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.common import dedupe_configs
+from ...companion_config import PIPELINE as COMPANION
+from ...companion_config import PIPELINE_KEY
 from ...cooperative_grid_init import grid_init_carrier
 from ...grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
 from ...grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
@@ -559,12 +561,12 @@ def register_seed_facts(
 def postprocess_seed_configs(
     env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
 ) -> list[Config]:
-    """Append the carriers and derived seeds after every heuristic ran.
+    """Build and order the final seeds after every heuristic has run.
 
-    The sequence is the historical one: each step sees the complete prefix the
-    steps before it produced and appends after it.  Last, with every seed
-    sized, the search floors under a staged seed come down
-    (``CuteTransposedStoreSeedsHeuristic.lower_staged_floors``).
+    Each step derives carriers and seeds from the preceding choices. Once
+    every seed is sized, lower the search floors for staged stores, drop
+    unsupported schedules, and move eligible companion worklists up in
+    the initial population while keeping the first seed in place.
     """
     from ..indexed_row_epilogue import pointwise_epilogue_carrier
     from ..indexed_row_epilogue import reusable_row_axes
@@ -1011,6 +1013,17 @@ def postprocess_seed_configs(
             for seed in configs
             if seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
         ]
+    # A collective matmul can fill the initial population with barrier
+    # schedules. Some epilogues (a split of a reshaped tile, for example)
+    # lower only in the joined worklist. Keep the first seed and put the
+    # companion tiles next, in their own order, so they fit in the first batch.
+    if (
+        CuteCompanionPipelineHeuristic.name in env.config_spec.autotuner_heuristics
+        and PIPELINE_KEY not in (env.settings.autotune_config_overrides or {})
+    ):
+        configs[1:] = sorted(
+            configs[1:], key=lambda seed: seed.config.get(PIPELINE_KEY) != COMPANION
+        )
     return configs
 
 

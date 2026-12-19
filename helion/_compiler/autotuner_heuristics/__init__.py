@@ -171,7 +171,7 @@ def register_compiler_seed_facts(env: CompileEnvironment, device_ir: DeviceIR) -
     """Register every heuristic's and the backend's correctness facts
     (``env.compiler_fact_specialization_facts``), the first half of
     :func:`compiler_seed_configs`: every binding registers them, a binding
-    that ranks its seeds later at bind too (:func:`deferred_seed_facts`)."""
+    that ranks its seeds later at bind too (:func:`deferred_seed_heuristics`)."""
     registered_fact_specialization_facts: set[CompilerHeuristicSpecializationFact] = (
         set()
     )
@@ -187,32 +187,32 @@ def register_compiler_seed_facts(env: CompileEnvironment, device_ir: DeviceIR) -
     )
 
 
-def deferred_seed_facts(
+def deferred_seed_heuristics(
     env: CompileEnvironment, device_ir: DeviceIR
-) -> frozenset[CompilerHeuristicSpecializationFact] | None:
-    """The seed facts a binding's key holds where it ranks its compiler seeds
-    only once a default config or a search asks
+) -> tuple[str, ...] | None:
+    """The heuristics whose seed facts a binding's key holds where it ranks
+    its compiler seeds only once a default config or a search asks
     (``ConfigSpec.defer_compiler_seeds``), or None where it ranks them now.
 
-    An eagerly ranked key holds the facts of the heuristics that fired
-    (:func:`compiler_seed_specialization_facts`); a waiting one holds those
-    of every heuristic that can fire, an eligible ranked one or one the
-    backend's postprocessing appends, so that a heuristic still keys only
-    the kernels it is eligible for.  A binding waits where the backend's
-    ranking writes nothing but the seed fields
-    (``Backend.defers_compiler_seeds``), and not where the facts would hold
-    the inputs' exact metadata under dynamic shapes, which would split the
-    binding by shape for a heuristic that might not fire.  Where it waits,
-    the heuristics' facts are registered first, as the ranking does
-    (:func:`register_compiler_seed_facts`).  A size guard the ranking
-    records is keyed when it runs, as code generation's are."""
+    An eagerly ranked key holds the facts of the heuristics that fired; a
+    waiting one holds those of every heuristic that can fire, an eligible
+    ranked one or one the backend's postprocessing appends, so that a
+    heuristic still keys only the kernels it is eligible for.  Either way
+    :func:`compiler_seed_specialization_facts` maps the heuristics to the
+    facts.  A binding waits where the backend's ranking writes nothing but
+    the seed fields (``Backend.defers_compiler_seeds``), and not where the
+    facts would hold the inputs' exact metadata under dynamic shapes, which
+    would split the binding by shape for a heuristic that might not fire.
+    Where it waits, the heuristics' facts are registered first, as the
+    ranking does (:func:`register_compiler_seed_facts`).  A size guard the
+    ranking records is keyed when it runs, as code generation's are."""
     if (
         env.settings.disable_autotuner_heuristics
         or not env.backend.defers_compiler_seeds
     ):
         return None
     register_compiler_seed_facts(env, device_ir)
-    facts: set[CompilerHeuristicSpecializationFact] = set()
+    names: list[str] = []
     for heuristic in get_heuristics(env.backend_name):
         try:
             eligible = heuristic.is_eligible(env, device_ir)
@@ -220,12 +220,12 @@ def deferred_seed_facts(
             # As in the ranking: a heuristic that fails never fires.
             continue
         if eligible:
-            facts.update(heuristic.seed_specialization_facts(env))
-    for heuristic in env.backend.seed_fact_heuristics():
-        facts.update(heuristic.seed_specialization_facts(env))
+            names.append(heuristic.name)
+    names.extend(heuristic.name for heuristic in env.backend.seed_fact_heuristics())
+    facts = compiler_seed_specialization_facts(env.backend_name, names, env)
     if "input_tensor_metadata" in facts and not env.settings.static_shapes:
         return None
-    return frozenset(facts)
+    return tuple(names)
 
 
 def rank_compiler_seed_configs(

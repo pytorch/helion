@@ -46,7 +46,7 @@ class AutotunerHeuristic:
     # Runtime facts that can change this heuristic's emitted seed configs.  The
     # bound-kernel cache adds these facts once the heuristic actually fires,
     # or, where the binding ranks its seeds only when they are asked for
-    # (``deferred_seed_facts``), once it is eligible, so a shape- or
+    # (``deferred_seed_heuristics``), once it is eligible, so a shape- or
     # SM-sensitive heuristic does not force unrelated kernels on the same
     # backend to specialize on those facts.  A heuristic whose eligibility
     # itself reads such a fact (rows that have to fit the SM count) also

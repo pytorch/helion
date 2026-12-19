@@ -182,9 +182,10 @@ features, such as block-pointer indexing, are supported unchanged.
 
 Metal generates Metal Shading Language for Apple GPUs. Use
 `HELION_BACKEND=metal` with an MPS-capable PyTorch installation on macOS and
-inputs on `device="mps"`. This experimental path has different dtype and
-operation coverage from the Linux GPU backends; the CUDA examples need their
-input-device selection adapted.
+inputs on `device="mps"`. **PyTorch 2.16 or newer is recommended**; some Metal
+kernels may not compile on older PyTorch versions. This experimental path has
+different dtype and operation coverage from the Linux GPU backends; the CUDA
+examples need their input-device selection adapted.
 
 ### FlyDSL
 
