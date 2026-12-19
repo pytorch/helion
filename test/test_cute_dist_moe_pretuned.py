@@ -761,6 +761,7 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
             in (
                 "_mxfp8_batched_gate_table_rows",
                 "_mxfp8_batched_table_rows",
+                "_mxfp8_batched_rows",
                 "_mxfp8_batched_peer_rows",
             )
             and "/decode/" in row.cell
@@ -771,7 +772,10 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
             if row.kernel == "_mxfp8_batched_peer_rows":
                 assert plan["idle_exit"] is True and plan["row_scale_per_tile"] is True
             else:
-                assert plan["bn"] == 192 and plan["epilogue_teams"] == 3
+                assert plan["bn"] == 192 and plan["retain_rhs"] == 2
+                assert config in bound.config_spec.compiler_seed_configs
+                if row.kernel != "_mxfp8_batched_rows":
+                    assert plan["epilogue_teams"] == 3 and plan["idle_exit"] is True
     ast.parse(source)
     assert "@cute.kernel" in source
 

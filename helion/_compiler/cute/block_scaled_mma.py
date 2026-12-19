@@ -184,7 +184,7 @@ class BlockScaledMmaPlan:
     reuse_row_scale: bool = False
     row_scale_per_tile: bool = False
     gated_lane_pairs: bool = False
-    retain_rhs: bool = False
+    retain_rhs: bool | int = False
     stream_rhs: bool = False
     idle_exit: bool = False
     epilogue_teams: int = 1
@@ -447,7 +447,7 @@ class BlockScaledMmaPlan:
         if self.scale_fold_threads != 256:
             wrapper_plan["scale_fold_threads"] = self.scale_fold_threads
         if self.retain_rhs:
-            wrapper_plan["retain_rhs"] = True
+            wrapper_plan["retain_rhs"] = self.retain_rhs
         if self.stream_rhs:
             wrapper_plan["stream_rhs"] = True
         if self.idle_exit:
@@ -2480,6 +2480,7 @@ def _plan_block_scaled(
             default=0,
         )
         return decline(_PIPELINE_DEPTH + (f" (at most {fit} fit)" if fit else ""))
+    retention = df.config.get(RETAIN_RHS_KEY) if batch is not None else False
     warp_route = df.config.get(ROUTE_WARP_KEY) is True
     reuse = df.config.get(ROW_SCALE_REUSE_KEY)
     reuse_row_scale = (
@@ -2533,8 +2534,8 @@ def _plan_block_scaled(
             and output.dtype == torch.bfloat16
             and df.config.get(GATED_LANE_PAIRS_KEY) is True
         ),
-        retain_rhs=batch is not None and df.config.get(RETAIN_RHS_KEY) is True,
-        stream_rhs=(batch is not None and df.config.get(RETAIN_RHS_KEY) == RHS_STREAM),
+        retain_rhs=retention if type(retention) is int else retention is True,
+        stream_rhs=retention == RHS_STREAM,
         rhs_k_leading=rhs_k_leading,
         k_prefix=k_prefix,
         row_base=row_base,
