@@ -34,6 +34,7 @@ from helion.dist_moe.kernels.helion_blockscaled_activation import (
     _fill_situ_bf16_factors,
 )
 from helion.dist_moe.kernels.helion_blockscaled_activation import _fill_swiglu_bf16_gate
+from helion.dist_moe.kernels.helion_routing_chunks import snapshot_chunks
 from helion.language.constexpr import ConstExpr
 from helion.runtime.kernel import Kernel
 from helion.runtime.ref_mode import RefMode
@@ -47,10 +48,10 @@ PACKAGE = "helion.dist_moe.kernels"
 PAGE = 4096
 
 
-def _factor_setup_code(
+def _declared_kernel_code(
     kernel: Kernel, args: tuple[object, ...], *, fp_contraction: bool
 ) -> str:
-    """Render the declared CuTe setup even when the surrounding suite uses reference mode."""
+    """Render a declared CuTe kernel even when the suite uses reference mode."""
     physical = Kernel(
         kernel.fn,
         configs=list(kernel.configs),
@@ -64,11 +65,23 @@ def _factor_setup_code(
         return physical._bind_isolated(args).to_code(physical.configs[0])
 
 
+def test_single_rank_snapshot_separates_grid_and_lanes() -> None:
+    # 8,192 top-2 tokens occupy 128 chunks, matching the reduction width.
+    bases = torch.empty(1, dtype=torch.int64)
+    placement = torch.empty(32_768, dtype=torch.int32)
+    args = (bases, 8192, 2, 2, 128, placement)
+    code = _declared_kernel_code(
+        snapshot_chunks, args, fp_contraction=snapshot_chunks.settings.fp_contraction
+    )
+    ast.parse(code)
+    assert "@cute.kernel" in code
+
+
 def test_situ_table_rounds_the_squared_tanh_and_one_once() -> None:
     domain = torch.empty(65536, dtype=torch.bfloat16)
     gate = torch.empty(65536, dtype=torch.float32)
     args = (domain, gate, torch.empty_like(gate), 4.0, 25.0)
-    code = _factor_setup_code(_fill_situ_bf16_factors, args, fp_contraction=False)
+    code = _declared_kernel_code(_fill_situ_bf16_factors, args, fp_contraction=False)
     # Direct G8 W13 explicitly fuses 1 + tanh(x / 4)**2. An intermediate
     # product rounding gives gate -18 a different E4M3 payload and scale.
     tree = ast.parse(code)
@@ -116,7 +129,7 @@ def test_swiglu_gate_table_setup_renders_with_its_declared_config(
     domain = torch.empty(65536, dtype=torch.bfloat16)
     table = torch.empty(65536, dtype=torch.float32)
     args = (domain, table, clamped, 1.625, 4.75)
-    code = _factor_setup_code(
+    code = _declared_kernel_code(
         _fill_swiglu_bf16_gate,
         args,
         fp_contraction=_fill_swiglu_bf16_gate.settings.fp_contraction,
