@@ -13,9 +13,11 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.metal.thread_counts import launch_threads
 from helion._compiler.metal.thread_counts import serialize_auto_threads
 from helion._compiler.metal.thread_counts import shrink_tile_threads
+from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal_codegen import launch_dims
 import helion.language as hl
@@ -25,6 +27,11 @@ if TYPE_CHECKING:
 
 # Metal codegen only: other backends' CPU lanes skip the module.
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
+
+
+softmax_two_pass = helion.kernel(
+    import_example("softmax").softmax_two_pass.fn, backend="metal", static_shapes=True
+)
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -277,6 +284,84 @@ class TestThreadCounts(unittest.TestCase):
                     )
                 )
                 self.assertEqual(launch_dims(code), (64, 2, 1))
+
+    def test_nested_explicit_threads_over_threadgroup(self) -> None:
+        """Nested explicit counts multiply with the grid's threads; past
+        Metal's 1024 per threadgroup they shrink, last block first, so the
+        launch fits instead of failing at dispatch (#4627).  A launch that
+        fits keeps its counts."""
+        x = torch.randn(4096, 256, dtype=torch.float16)
+        bound = softmax_two_pass.bind((x,))
+        code = bound.to_code(
+            helion.Config(block_sizes=[256, 32], num_threads=[512, 256], num_warps=4)
+        )
+        self.assertEqual(launch_dims(code), (8, 128, 1))
+        code = bound.to_code(
+            helion.Config(block_sizes=[256, 32], num_threads=[512, 8], num_warps=4)
+        )
+        self.assertEqual(launch_dims(code), (8, 128, 1))
+
+    def test_nested_explicit_threads_preserve_effective_legal_launches(self) -> None:
+        """Already-legal launches must keep their parallelism: literal tiles
+        already shrunk by the planner and inactive grid axes do not trigger
+        shrinking of nested explicit counts."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def nested_with_literal_tile(x: torch.Tensor) -> torch.Tensor:
+            m, k, n = x.size()
+            out = torch.empty_like(x)
+            for tm in hl.tile(m):
+                for tk, tn in hl.tile([k, n], block_size=[64, None]):
+                    out[tm, tk, tn] = x[tm, tk, tn] + 1
+            return out
+
+        x_lit = torch.randn(128, 128, 64)
+        code_lit = nested_with_literal_tile.bind((x_lit,)).to_code(
+            helion.Config(block_sizes=[64, 16], num_threads=[64, 16], num_warps=32)
+        )
+        self.assertEqual(launch_dims(code_lit), (64, 16, 1))
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def nested_with_inactive_grid_axis(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            for tm, _unused in hl.tile([m, 64]):
+                for tn in hl.tile(n):
+                    out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        x_inactive = torch.randn(128, 64)
+        code_inactive = nested_with_inactive_grid_axis.bind((x_inactive,)).to_code(
+            helion.Config(
+                block_sizes=[16, 64, 32], num_threads=[16, 64, 32], num_warps=32
+            )
+        )
+        self.assertEqual(launch_dims(code_inactive), (16, 32, 1))
+
+    def test_launch_over_1024_rejected_in_codegen(self) -> None:
+        """When sibling loops each fit 1024 on their own stack but their
+        per-axis maximum exceeds 1024, codegen refuses with BackendUnsupported."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def wide_siblings(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            m, a, b = x.shape
+            out1 = torch.empty_like(x)
+            out2 = torch.empty_like(x)
+            for tile_m in hl.tile(m, block_size=1):
+                for tile_a, tile_b in hl.tile([a, b]):
+                    out1[tile_m, tile_a, tile_b] = x[tile_m, tile_a, tile_b] + 1
+                for tile_a, tile_b in hl.tile([a, b]):
+                    out2[tile_m, tile_a, tile_b] = x[tile_m, tile_a, tile_b] * 2
+            return out1, out2
+
+        x = torch.randn(1, 32, 64)
+        config = helion.Config(
+            block_sizes=[32, 16, 16, 64],
+            num_threads=[32, 16, 16, 64],
+            num_warps=32,
+        )
+        with self.assertRaisesRegex(exc.BackendUnsupported, "exceeds 1024"):
+            wide_siblings.bind((x,)).to_code(config)
 
 
 if __name__ == "__main__":
