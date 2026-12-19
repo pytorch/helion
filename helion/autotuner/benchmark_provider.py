@@ -30,6 +30,7 @@ from typing import NamedTuple
 from typing import NoReturn
 from typing import cast
 import uuid
+import weakref
 
 import sympy
 import torch
@@ -361,7 +362,8 @@ def _raised_by_host_code(error: Exception, compiled: object) -> bool:
 
 
 class _BaselineAttemptError(Exception):
-    """A baseline attempt that failed before its run: its precompile
+    """A baseline attempt that failed before its run. An earlier worker
+    retired this config or its compiled kernel, or its precompile
     subprocess did not live to report -- killed past
     ``autotune_compile_timeout`` (``timed_out``) rather than compiled
     in-process without a deadline, or dead from a signal or failed without
@@ -804,6 +806,27 @@ class IsolatedBenchmarkFailure(NamedTuple):
 
 IsolatedBenchmarkTiming = float | None | IsolatedBenchmarkFailure
 
+
+def _failures_before_unavailable(
+    results: Sequence[IsolatedBenchmarkTiming], count: int
+) -> list[IsolatedBenchmarkTiming] | None:
+    """Discard partial timings if the worker becomes unavailable. Usually
+    the caller can retry the whole batch in-process. After a runtime error
+    keep only the failures so that fallback cannot launch a faulted kernel.
+    """
+    if not any(
+        isinstance(result, IsolatedBenchmarkFailure) and result.status == "error"
+        for result in results
+    ):
+        return None
+    failures: list[IsolatedBenchmarkTiming] = [
+        result if isinstance(result, IsolatedBenchmarkFailure) else None
+        for result in results
+    ]
+    failures.extend([None] * (count - len(results)))
+    return failures
+
+
 # The window of a candidate's reading: about this many milliseconds of timed
 # calls after one of warm-up, in the benchmark worker or in process. A search
 # that times bank cycles re-times in the same window
@@ -1144,6 +1167,72 @@ def benchmark_prelude_unsupported(
     return None
 
 
+@dataclasses.dataclass
+class _FaultedKernels:
+    """Identities of kernels that errored in this search's benchmark worker.
+
+    A batched search may already have timed a duplicate which it has
+    yet to compare. Keep functions alive so their ids cannot be reused.
+    """
+
+    configs: ConfigSet = dataclasses.field(default_factory=ConfigSet)
+    functions: dict[int, object] = dataclasses.field(default_factory=dict)
+    sources: set[str] = dataclasses.field(default_factory=set)
+    # Trials must release their callables and device allocations. Only
+    # reference a function weakly from the shared record of a larger run.
+    shared_functions: weakref.WeakValueDictionary[int, object] = dataclasses.field(
+        default_factory=weakref.WeakValueDictionary
+    )
+
+    def next_stage(self) -> _FaultedKernels:
+        """Share config and source identities, with fresh local strong refs."""
+        return _FaultedKernels(
+            configs=self.configs,
+            sources=self.sources,
+            shared_functions=self.shared_functions,
+        )
+
+    def remember(self, fn: object, backend: Backend) -> None:
+        self.functions[id(fn)] = fn
+        source = backend.generated_source_hash(fn)
+        if source is not None:
+            self.sources.add(source)
+        # Some callable objects have no weak-reference slot.
+        with contextlib.suppress(TypeError):
+            self.shared_functions[id(fn)] = fn
+
+    def matches(self, config: Config, fn: object, backend: Backend) -> bool:
+        """Check an identity and remember any newly recognized config alias."""
+        if config in self.configs:
+            return True
+        if (
+            id(fn) in self.functions
+            or (fn is not None and self.shared_functions.get(id(fn)) is fn)
+            or (self.sources and backend.generated_source_hash(fn) in self.sources)
+        ):
+            # This alias can also appear in a later config-only fallback.
+            self.configs.add(config)
+            return True
+        return False
+
+
+# Provider factories need not accept internal search arguments. A local
+# provider needs the current search's faults before its constructor runs
+# a baseline, even when a custom factory builds it.
+_BASELINE_FAULTS: contextvars.ContextVar[tuple[object, _FaultedKernels] | None] = (
+    contextvars.ContextVar("_BASELINE_FAULTS", default=None)
+)
+
+
+@contextlib.contextmanager
+def _baseline_faults(kernel: object, faults: _FaultedKernels | None) -> Iterator[None]:
+    token = _BASELINE_FAULTS.set(None if faults is None else (kernel, faults))
+    try:
+        yield
+    finally:
+        _BASELINE_FAULTS.reset(token)
+
+
 class LocalBenchmarkProvider(BenchmarkProvider):
     """Local single-machine benchmark provider.
 
@@ -1155,6 +1244,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # Class-level default: tests construct partially-initialized providers, so
     # the picklability flag must resolve even before setup()/__init__ set it.
     _args_unpicklable: bool = False
+    _faulted: _FaultedKernels | None = None
     _subprocess_wrapper_unloadable: bool = False
     # While ``_kernel_baseline`` computes the baseline: the errors of its
     # attempts that are the kernel's own (``_raised_by_host_code``).
@@ -1258,6 +1348,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             raise TypeError(
                 "LocalBenchmarkProvider cannot benchmark multi-shape args directly"
             )
+        inherited = _BASELINE_FAULTS.get()
+        if inherited is not None and inherited[0] is kernel:
+            self._faulted = inherited[1]
         self.kernel = kernel
         self.settings = settings
         self.config_spec = config_spec
@@ -2565,6 +2658,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         returns can be a peer rank's failure instead
         (``_shared_baseline_failure``).
 
+        A config or compiled alias retired in an earlier stage is a failed
+        attempt before either precompiling or launching the kernel.
+
         With a precompile pool the backend compile first runs as a
         candidate's does, in an ``autotune_precompile`` subprocess held to
         ``autotune_compile_timeout``, whose binary the attempt's run then
@@ -2599,8 +2695,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         pool = self._precompile_pool_enabled()
         compiled: CompiledConfig | Exception
         try:
+            if self._faulted is not None and config in self._faulted.configs:
+                raise _BaselineAttemptError(
+                    "Baseline config faulted in an earlier worker"
+                )
             with _searching_candidates():
                 compiled = self.kernel.compile_config(config, allow_print=False)
+            if self._faulted is not None and self._faulted.matches(
+                config, compiled, self.config_spec.backend
+            ):
+                raise _BaselineAttemptError(
+                    "Baseline kernel faulted in an earlier worker"
+                )
         except Exception as e:
             if refused is not None and _refused_in_codegen(e):
                 refused.append(e)
@@ -4466,15 +4572,38 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     if deduplicate_sources and backend is not None
                     else None
                 )
+                if source_hash is not None:
+                    source_hashes[index] = source_hash
+                    if self._is_compiler_seed_config(all_configs[index]):
+                        self._compiler_seed_source_hashes.add(source_hash)
+                    if source_hash not in seen_sources:
+                        seen_sources.add(source_hash)
+                        metrics.num_unique_sources += 1
+                # A new config can compile to the very same callable,
+                # including on backends without generated-source hashes.
+                # Reject it before precompilation or any in-process fallback.
+                if self._faulted is not None and self._faulted.matches(
+                    all_configs[index], fn, self.config_spec.backend
+                ):
+                    compile_time = inline_compile_times.get(index)
+                    results[index] = BenchmarkResult(
+                        config=all_configs[index],
+                        fn=fn,
+                        perf=inf,
+                        status="source_rejected",
+                        compile_time=compile_time,
+                        completed_at=time.perf_counter(),
+                    )
+                    metrics.num_source_deduplications += 1
+                    record_final_result(
+                        index,
+                        self.log.register_config(all_configs[index]),
+                        compile_time,
+                    )
+                    continue
                 if source_hash is None:
                     unique_compiled[index] = fn
                     continue
-                source_hashes[index] = source_hash
-                if self._is_compiler_seed_config(all_configs[index]):
-                    self._compiler_seed_source_hashes.add(source_hash)
-                if source_hash not in seen_sources:
-                    seen_sources.add(source_hash)
-                    metrics.num_unique_sources += 1
                 cached_result = cached_source_results.get(source_hash)
                 if cached_result is not None:
                     results[index] = BenchmarkResult(
@@ -5990,7 +6119,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     self.log.warning(
                         f"{self._isolated_failure_subject(fn, desc)}: {error}"
                     )
-                    timings.append(IsolatedBenchmarkFailure("error"))
+                    # Free memory changes between measurements. A bank
+                    # allocation failure says nothing about kernel safety.
+                    timings.append(None)
                     continue
                 except InputBankError:
                     raise
@@ -6034,11 +6165,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     timing = None
                 # A wrapper-load failure disables the worker because later
                 # candidates may depend on the same unavailable source module.
-                # Treat the whole isolated batch as unavailable so the caller
-                # rebenchmarks every finalist in-process instead of mixing partial
-                # fresh timings with stale population measurements.
+                # Discard partial timings. Only allow in-process fallback
+                # if no earlier candidate faulted in the worker.
                 if self._subprocess_wrapper_unloadable:
-                    return None
+                    return _failures_before_unavailable(timings, len(fns))
                 timings.append(None if timing is None else float(timing))
             finally:
                 if fresh_process and self._benchmark_worker is not None:

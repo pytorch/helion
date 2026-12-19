@@ -17354,36 +17354,39 @@ these labelled lines.
 
 ## retimed-device-fault-stays-a-finalist
 
-- Area: the final selection of every search but the CuTe flash search, on
-  every backend; the CuTe flash search quarantines such a config, and so
-  does the ROCm search's probe of its best initial config's graph replays
-  in the worker (`PopulationBasedSearch._settle_on_graph_replays`), and so
-  does a seed-only initial population that settling its timer leaves
-  without a reading, for its seeds that ran, before it takes the random
-  fallback (`PopulationBasedSearch.benchmark_initial_population`).
-- What is wrong: a re-timing in the benchmark worker that leaves a sticky
-  device error (an illegal memory access) gives the member an infinite
-  reading and leaves its benchmark status as it was
-  (`_resolve_isolated_rebenchmark_results`), but the final-selection
-  history ranks a config by its lowest finite reading
-  (`_finalist_history_perf`, `_member_low_water_perf`), in the snapshots
-  it refreshes after a re-timing too
-  (`_refresh_benchmarked_members_after_rebenchmark`). The config can stay
-  a finalist, and Triton's single-pass
-  final verification (quick effort, or
-  `HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0`), which interleaves its
-  finalists in the autotuning process, launches it there again, where the
-  same fault leaves the caller's device context unusable.
-  `best_perf_so_far` also keeps the faulted config's reading.
-- Since: on `main` when the entry was added.
-- Why deferred: the history ranks by low-water readings and keeps a failed
-  duplicate's last successful snapshot by design; dropping a config whose
-  re-timing faulted takes the
-  quarantine of the CuTe flash search's verified history (its member, its
-  snapshots, its source aliases,
-  `_invalidate_cute_flash_rebenchmark_failures`) to every search, which
-  changes which configs reach the final selection on every backend.
-- Pinned by: none.
+- Area: callable aliases across a hybrid search's stages or best-of-K
+  trials, on a backend without a generated source hash, where the
+  compiled callable does not support weak references.
+- What is wrong: after an isolated remeasurement reports a device fault,
+  a different config which produces exactly the same callable can be
+  timed again in a fresh search. For example, use a custom provider
+  with `generated_source_hash(fn)` returning `None` and one shared
+  callable like this one:
+
+  ```python
+  class Entry:
+      __slots__ = ("kernel",)
+
+      def __call__(self, *args):
+          return self.kernel(*args)
+  ```
+
+  Have the first best-of-K trial report an isolated error for block
+  32 running that object and the next trial compile block 64 to the
+  same object. Block 32 is excluded. Block 64 does not match the
+  shared record and can run. A repeated device fault in the caller
+  can leave its device context unusable. This is a simulated case.
+  Ordinary Python functions, aliases with a source hash, and repeated
+  configs are now recognized across searches. Within one search even
+  this callable is recognized by identity.
+- Since: on `main` at `aba75086d`, independent trials shared no fault
+  record, even for identical configs.
+- Why deferred: retaining a strong reference across trials prevents
+  the trial's compiled kernels and device allocations from being
+  released. An object ID on its own can be reused. The backend or
+  provider would need to supply a durable identity for such a callable.
+- Pinned by: none. `test_trial_faults_share_aliases_without_retaining_callables`
+  in `test/test_autotuner_rebenchmark.py` checks the weak-reference case.
 
 ## torch-compile-loses-the-leaves-of-container-arguments
 

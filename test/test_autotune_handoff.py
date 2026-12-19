@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -29,14 +30,18 @@ from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.base_search import _AutotunableKernel
+from helion.autotuner.benchmark_provider import _BASELINE_FAULTS
 from helion.autotuner.benchmark_provider import BenchmarkProvider
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+from helion.autotuner.benchmark_provider import _FaultedKernels
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+from helion.autotuner.benchmark_provider import _unset_fn
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.handoff import HandoffPolicy
 from helion.autotuner.handoff import HandoffProgress
+from helion.autotuner.handoff import _HandoffSession
 from helion.autotuner.handoff import find_handoff
 from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.metrics import AutotuneMetrics
@@ -73,6 +78,12 @@ class _Compiled:
 
 
 class _Backend:
+    def collapses_generated_source_aliases(self, spec: object) -> bool:
+        return False
+
+    def should_deduplicate_generated_sources(self, spec: object) -> bool:
+        return False
+
     def supports_precompile(self) -> bool:
         return True
 
@@ -315,6 +326,96 @@ class TestAutotuneHandoff(unittest.TestCase):
         for provider in script.providers:
             self.assertEqual(provider.setup_count, 1)
             self.assertEqual(provider.cleanup_count, 1)
+
+    def test_confirmation_constructs_providers_with_the_search_faults(self) -> None:
+        script = _Script({2: [0.4]})
+        kernel = _Kernel(script)
+        faults = _FaultedKernels()
+        faults.configs.add(_config(1))
+        inherited = []
+
+        class ConfirmationProvider(_Provider):
+            def __init__(self, **kwargs):
+                inherited.append(_BASELINE_FAULTS.get())
+                super().__init__(**kwargs)
+
+        search = _Search(kernel, [], provider_cls=ConfirmationProvider)
+        search._faulted = faults
+        session = _HandoffSession(search, HandoffPolicy())
+        session.confirm(_config(2))
+        self.assertTrue(inherited)
+        for parent, record in inherited:
+            self.assertIs(parent, kernel)
+            self.assertIs(record, faults)
+        self.assertIsNone(_BASELINE_FAULTS.get())
+
+    def test_a_compile_failure_does_not_alias_a_faulted_kernel(self) -> None:
+        kernel = _Kernel(_Script({}))
+        search = _Search(kernel, [])
+        session = _HandoffSession(search, HandoffPolicy())
+        # An uncompiled duplicate is retired by config. Its placeholder
+        # is shared by all uncompiled candidates, including unrelated ones.
+        failed = PopulationMember(
+            kernel.compile_config(_config(1)), [math.inf], [], _config(1), "error"
+        )
+        duplicate = PopulationMember(_unset_fn, [math.inf], [], _config(1), "error")
+        session.refresh([failed, duplicate], [failed, duplicate])
+        other = _config(2)
+        session.observe(
+            search, [BenchmarkResult(other, _unset_fn, math.inf, "timeout", None)]
+        )
+        session.observe(
+            search,
+            [BenchmarkResult(other, kernel.compile_config(other), 0.5, "ok", None)],
+        )
+        self.assertEqual(session.candidates[other].perf, 0.5)
+
+    def test_handoff_drops_an_alias_that_left_the_population_before_a_fault(
+        self,
+    ) -> None:
+        class FaultSearch(PopulationBasedSearch):
+            _prepare = _Search._prepare
+
+            def __init__(self, kernel: _Kernel) -> None:
+                BaseSearch.__init__(
+                    self, cast("_AutotunableKernel", kernel), (), _Provider
+                )
+                self.population = []
+                self._selected_member = None
+
+            def _autotune(self) -> Config:
+                first, _, safe = self.benchmark_batch([_config(i) for i in (1, 2, 3)])
+                self.population = [
+                    PopulationMember(r.fn, [r.perf], [], r.config, r.status)
+                    for r in (first, safe)
+                ]
+                self._apply_rebenchmark_timings(
+                    [self.population[0]], [math.inf], failure_statuses=["error"]
+                )
+                return safe.config
+
+        for keyed in (True, False):
+            with self.subTest(keyed=keyed):
+                script = _Script(
+                    {1: [0.1], 2: [0.2], 3: [0.3]}, sources={1: "same", 2: "same"}
+                )
+                kernel = _Kernel(script)
+                if not keyed:
+                    shared = kernel.compile_config(_config(1))
+                    safe = kernel.compile_config(_config(3))
+                    kernel.compile_config = Mock(
+                        side_effect=lambda config, shared=shared, safe=safe, **kwargs: (
+                            safe if _index(config) == 3 else shared
+                        )
+                    )
+                    kernel.to_code = Mock(return_value=None)
+                    kernel.config_spec.backend = _Backend()
+                    kernel.config_spec.backend.generated_source_hash = Mock(
+                        return_value=None
+                    )
+                point = find_handoff(FaultSearch(kernel), HandoffPolicy())
+                self.assertEqual(point.config, _config(3))
+                self.assertEqual(script.calls[2], 1)
 
     def test_early_handoff_keeps_rebenchmarked_winner(self) -> None:
         class RebenchmarkSearch(PopulationBasedSearch):
@@ -730,6 +831,44 @@ class TestAutotuneHandoff(unittest.TestCase):
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 HandoffPolicy(**kwargs)
+
+    def test_best_of_k_confirmation_inherits_only_current_trial_faults(self) -> None:
+        def check(early: bool) -> None:
+            with self.subTest(early=early):
+                script = _Script({2: [1.0]})
+                kernel = _Kernel(
+                    script,
+                    Settings(
+                        backend="triton", autotune_best_of_k=2, autotune_log_level=0
+                    ),
+                )
+                inherited = []
+
+                class Confirmation(_Provider):
+                    def __init__(self, **kwargs):
+                        inherited.append(_BASELINE_FAULTS.get())
+                        super().__init__(**kwargs)
+
+                class Trial(_Search):
+                    def _autotune(self) -> Config:
+                        self._faulted.configs.add(_config(1))
+                        return super()._autotune()
+
+                original = _Search(kernel, [], provider_cls=Confirmation)
+                cache = _Cache(original)
+                cache._autotuner_factory = lambda: Trial(kernel, [[2]])
+                policy = HandoffPolicy(after_trials=1) if early else HandoffPolicy()
+                with patch.object(cache, "_release_trial_state"):
+                    point = find_handoff(cache, policy, skip_cache=True)
+                self.assertEqual(point.config, _config(2))
+                self.assertTrue(inherited)
+                for parent, record in inherited:
+                    self.assertIs(parent, kernel)
+                    self.assertIn(_config(1), record.configs)
+                self.assertIsNone(original._faulted)
+
+        check(False)
+        check(True)
 
     @_scripted_local_provider()
     def test_best_of_k_stop_restores_settings_and_skips_later_trials(self) -> None:
