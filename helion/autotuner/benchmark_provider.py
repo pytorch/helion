@@ -977,13 +977,10 @@ class BenchmarkProvider(abc.ABC):
 
     @contextlib.contextmanager
     def fresh_source_timings(self) -> Iterator[None]:
-        """Time every config of the batches benchmarked inside, also one
-        whose generated source this provider holds a reading of.
+        """Take new readings for each batch, ignoring previous source timings.
 
-        A caller that benchmarks a config again to read it again
-        (``MultiShapeBenchmarkProvider.rebenchmark``) asks for a timing, not
-        for the provider's record of the config's source.  The default does
-        nothing: a provider that settles no aliases times every config.
+        Providers that collapse aliases may share a successful reading
+        within the batch. The default times every config.
         """
         yield
 
@@ -1211,8 +1208,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     _candidate_exception_counts: dict[str, int] | None = None
     _unlisted_candidate_exceptions: int = 0
     _retiming_exception_counts: dict[str, int] | None = None
-    # Set inside ``fresh_source_timings``: every config of a batch is timed,
-    # also one whose generated source this provider holds a reading of.
+    # A verification batch cannot reuse readings from earlier batches.
     _fresh_source_timings: bool = False
     # Set inside ``isolated_timings_within_budget``: ``benchmark_isolated``
     # asks the budget hook before each function and times none once the
@@ -1428,10 +1424,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
     @contextlib.contextmanager
     def fresh_source_timings(self) -> Iterator[None]:
-        """:meth:`benchmark` settles a config whose source it has timed with
-        that first reading; inside this block it times every config.  The
-        records stay as they are: a config that is new after the block is
-        settled with the first reading as before."""
+        """Retime this input without reading or updating the search's source records."""
         previous = self._fresh_source_timings
         self._fresh_source_timings = True
         try:
@@ -3107,16 +3100,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return self.config_spec.backend.probe_long_autotune_kernels(self.config_spec)
 
     def _effective_source_dedup_enabled(self) -> bool:
-        """Whether this provider may collapse source-identical candidates.
+        """Whether to use source readings from across the search."""
+        return not self._fresh_source_timings and self._can_share_source_timings()
 
-        Rank-specialized distributed code can produce a different source
-        partition on each rank. Keeping every rank's benchmark loop identical
-        is more important than deduplicating those uncommon searches. Not
-        inside ``fresh_source_timings``, whose batches ask for timings.
-        """
+    def _can_share_source_timings(self) -> bool:
+        # Rank-specialized code can have different aliases on each rank.
+        # All ranks must issue the same benchmark collectives.
         return (
-            not self._fresh_source_timings
-            and self.config_spec.backend.should_deduplicate_generated_sources(
+            self.config_spec.backend.should_deduplicate_generated_sources(
                 self.config_spec
             )
             and not dist.is_initialized()
@@ -4160,6 +4151,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             for c in all_configs
         ]
 
+        # This batch belongs to a single shape. Two configurations can
+        # produce identical code here and different code on the next shape.
+        # Keep this cache separate from the search's readings and repairs.
+        share_fresh = (
+            self._fresh_source_timings
+            and self._can_share_source_timings()
+            and self.config_spec.backend.collapses_generated_source_aliases(
+                self.config_spec
+            )
+        )
+        fresh_readings: dict[str, BenchmarkResult] = {}
         deduplicate_sources = self._effective_source_dedup_enabled()
         backend = self.config_spec.backend if deduplicate_sources else None
         source_hashes: dict[int, str] = {}
@@ -4659,6 +4661,21 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # config_id is None when no log sink is active. A started row
                 # is emitted only for an actual benchmark attempt.
                 config_id = self.log.register_config(config)
+                fresh_key = (
+                    self.config_spec.backend.generated_source_hash(fn)
+                    if share_fresh
+                    else None
+                )
+                if fresh_key is not None and fresh_key in fresh_readings:
+                    results[result_index] = fresh_readings[fresh_key]._replace(
+                        config=config,
+                        status="deduplicated",
+                        compile_time=None,
+                        completed_at=time.perf_counter(),
+                    )
+                    metrics.num_source_deduplications += 1
+                    record_final_result(result_index, config_id, None)
+                    continue
                 record_started_result(result_index, config_id, compile_time)
                 self._last_benchmark_failure_status = None
                 accuracy_failure_count = len(self._accuracy_failure_config_ids)
@@ -4735,6 +4752,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 result = results[result_index]
                 if _benchmark_result_has_reading(result):
                     metrics.num_successful_candidate_measurements += 1
+                    if fresh_key is not None:
+                        fresh_readings[fresh_key] = result
                     if source_hash is not None:
                         cached_source_results[source_hash] = result
                         batch_repairs.update(
@@ -6766,10 +6785,15 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
     def _record_rebenchmark_result(self, result: BenchmarkResult) -> None:
         config_id = self.log.register_config(result.config)
         assert config_id is not None
+        # The joint objective is valid even when every input reused a
+        # timing from this round. Distinguish those rows in the trace.
+        reused = result.status == "ok" and set(result.per_shape_statuses) == {
+            "deduplicated"
+        }
         self.log.record_trace_entry(
             AutotuneLogEntry(
                 generation=self._autotune_metrics.num_generations,
-                status=result.status,
+                status="deduplicated" if reused else result.status,
                 perf_ms=(
                     _aggregate_values(result.per_shape, self.args.aggregation)
                     if math.isfinite(result.perf)
@@ -6794,9 +6818,8 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
     ) -> list[float]:
         if self.budget_exceeded_fn():
             return list(previous_timings)
-        # A re-timing asks every shape for a new reading.  A child that
-        # deduplicates generated sources would answer each config with the
-        # first reading of its source and time nothing.
+        # Each shape needs a new reading of each program. Only the child
+        # knows whether two configs produced the same program on its inputs.
         with contextlib.ExitStack() as fresh:
             for child in self.children:
                 fresh.enter_context(child.fresh_source_timings())
