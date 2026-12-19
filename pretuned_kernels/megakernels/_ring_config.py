@@ -83,6 +83,16 @@ def ring_config_fields(
     }
 
 
+def lamport_transports(bound: BoundKernel) -> list[str]:
+    """``cross_loop_transport`` for ``bound``: Lamport words for every entry
+    that can take them (``TransportEntry.lamport``), tagged words for every
+    other one (an in-band mailbox's epoch words, a ring-polled mirror's)."""
+    return [
+        "lamport" if entry.lamport else "tagged"
+        for entry in bound.config_spec.cross_loop_transport_entries
+    ]
+
+
 def compiled(
     kernel: helion.Kernel,
     mk_config: Callable[[BoundKernel], helion.Config],

@@ -770,6 +770,69 @@ class HelionGluonSemantic(GluonSemantic):
             warps[i], lanes[j] = lanes[j], [0] * len(shape)
         return gl.DistributedLinearLayout(regs, lanes, warps, blocks, list(shape))
 
+    def store_layout(self, ptr: Any, val: Any) -> Any:
+        """``val`` in the layout a store of it through ``ptr`` gives it (``_store_like``).
+        A pointer that store would leave auto (too small to anchor, beside a value
+        with a layout) takes the one it would get there, the value's (else its
+        coalesced one): nothing else consumes this copy of it, which would otherwise
+        keep no layout at all."""
+        ptr, val, _ = self._store_like(ptr, val, None)
+        if _is_auto(ptr):
+            held = _is_block(val) and not _is_auto(val) and _shape(val) == _shape(ptr)
+            self._adopt(ptr, val.type.layout if held else self._coalesced(ptr))
+        return val
+
+    def line_operands(self, args: list[Any], line: int) -> list[Any]:
+        """The tensor operands of a per-element global access issued from registers (an
+        inline asm store; ``args[0]``: its element offsets) in a layout each warp of which
+        writes whole lines: the layout the access would take (``unify``), its lanes taking
+        ``line`` consecutive elements along the offsets' fastest dimension (``_coalesced``'s
+        order), or the tile's whole run if shorter, from the bases a warp holds
+        (``_lanes_along``).  No element crosses warps: a shuffle, not a round trip through
+        shared memory.  Operands with no layout yet take Triton's default along that
+        order, the copies across its warps traded for lanes (``_warp_first``)."""
+        if not _is_block(args[0]):
+            return args
+        shape, rank = _shape(args[0]), len(_shape(args[0]))
+        ai = self._ai(args[0])
+        order = sorted(range(rank), key=lambda d: (-ai.contig[d], -d))
+        args = self.unify(list(args))
+        held = next((x for x in args if _is_block(x) and not _is_auto(x)), None)
+        if held is None:
+            lay = self._warp_first(
+                _blocked(shape, [1] * rank, order, self._warps()), shape
+            )
+        else:
+            lay = self._lanes_along(held.type.layout, shape, order[0], line)
+        return [self.remat(x, lay) if _is_block(x) else x for x in args]
+
+    def _lanes_along(self, layout: Any, shape: list[int], dim: int, line: int) -> Any:
+        """``layout`` with its first lanes on consecutive elements along ``dim`` (up to
+        ``line`` of them), as far as its warps hold them in registers or lanes: those
+        bases trade places with the lanes' others (copies, which repeat no store, stay
+        in lanes); the warps' bases are unchanged.  ``layout`` itself if its lanes run
+        so already."""
+        regs, lanes, warps, blocks = self._linear_bases(layout, shape)
+        unit = [
+            [1 << i if d == dim else 0 for d in range(len(shape))]
+            for i in range(min(line, shape[dim]).bit_length() - 1)
+        ]
+        along = list(itertools.takewhile(lambda b: b in regs + lanes, unit))
+        if lanes[: len(along)] == along:
+            return layout
+        rest = [b for b in lanes if b not in along]
+        # The lane slots left keep copies first, then the lowest bases.
+        ranked = sorted(range(len(rest)), key=lambda i: (any(rest[i]), i))
+        stay = set(ranked[: len(lanes) - len(along)])
+        return gl.DistributedLinearLayout(
+            [b for b in regs if b not in along]
+            + [b for i, b in enumerate(rest) if i not in stay],
+            along + [b for i, b in enumerate(rest) if i in stay],
+            warps,
+            blocks,
+            list(shape),
+        )
+
     def _join(self, args: list[Any]) -> list[Any]:
         """``unify``, then the auto tensor operands adopt that layout."""
         args = self.unify(args)

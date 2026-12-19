@@ -41,9 +41,12 @@ from .variable_origin import TileIdOrigin
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
 
+    from ..autotuner.config_spec import TransportEntry
+    from ..runtime.config import Config
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
 
@@ -55,9 +58,16 @@ TILE_DEPENDENCY_SITE_ID_ATTR = "_tile_dependency_site_id"
 TILE_ACCESS_META = "tile_access_ids"
 _MAX_RELATION_PIECES = 4_096
 _MAX_RELATION_PRODUCT_STATES = 65_536
-# Caps the tagged words each rank pushes per buffer, which bounds its mailbox (two
-# parities per rank). Inband still beat peer counters at 26 MB (16-token TP4 logits).
-_INBAND_PUSH_BYTES = 1 << 25
+# A memory bound on peer state: the tagged words each rank pushes per buffer, which
+# bounds its mailbox (two parities per rank; past it a buffer is no inband
+# candidate, R7), and a kernel's tagged mirrors (two parities in every rank's
+# state; past it a config with mirrors on tagged words is refused). Sized for the
+# Muse TP4 layer's expert exchange at 4 and 8 requests (about 72 and 151 MB of
+# mirrors), where tagged beat peer counters by 44-49 us a layer at 4. Inband
+# still beat peer counters at 26 MB (16-token TP4 logits). The roadmap is
+# legality alone, with peer state that does not fit symmetric memory failing as
+# out of resources.
+_INBAND_PUSH_BYTES = 1 << 28
 DependencyObligation = tuple[int, int | None, int | None]
 # Local counters, tagged data pushed to every rank, counters every rank sees, or
 # tagged words a producer pushes into every rank's mirror of its tile.
@@ -5366,19 +5376,23 @@ class TileDependencyGraph:
     site_ids_by_access: tuple[tuple[int, ...], ...] = ()
     # Loop axes whose coordinates are shifted by a begin or a step.
     noncanonical_axes: frozenset[int] = frozenset()
-    # Symmetric allocations whose cross-rank dependencies poll tagged data.
+    # Symmetric allocations whose cross-rank dependencies poll tagged data: all
+    # that may (R1-R11) in the bound graph, those a config leaves in band in
+    # its codegen graph (``with_transports``).
     inband_allocation_ids: frozenset[int] = frozenset()
-    # Roots of inband stores every task of which each rank's launch waits for
-    # (built and explained where inband_read_roots is computed).
-    inband_read_roots: frozenset[int] = frozenset()
-    # Inband allocations whose words may travel as Lamport words (_lamport_failure);
-    # codegen sends the ones config cross_loop_inband_protocol enables so.
+    # Inband allocations every rank polls at root, unmasked, every launch (the
+    # mirrors' parity credit), and those of them it surely reads in full.
+    inband_read_ids: frozenset[int] = frozenset()
+    read_in_full_ids: frozenset[int] = frozenset()
+    # The symmetric allocations with a dependency across ranks in the bound
+    # graph (kept by graphs that drop dependencies: ``with_dependencies``).
+    crossing_allocation_ids: frozenset[int] = frozenset()
+    # Inband allocations whose words may travel as Lamport words (_lamport_failure).
     lamport_candidate_ids: frozenset[int] = frozenset()
-    # Symmetric allocations whose pushes may travel as tagged words (rules T1-T3,
-    # T5 and T8 of _tagged_failure); codegen picks the ones it enables for a
-    # config.
+    # Symmetric allocations whose pushes may travel as tagged words in a mirror
+    # (rules T1-T3, T5 and T8 of _tagged_failure).
     tagged_candidate_ids: frozenset[int] = frozenset()
-    # The candidates this config enables: their dependency is "tagged".
+    # The candidates a config sends so: their dependency is "tagged".
     tagged_allocation_ids: frozenset[int] = frozenset()
     # The loads this config carries in launch clusters (``cross_loop_dsmem``):
     # their dependencies on their allocations' stores are "cluster".
@@ -5389,6 +5403,80 @@ class TileDependencyGraph:
     # The roots an explicit hl.barrier() precedes in a megakernel: a same-rank
     # dependency crossing one is ordered by a root barrier (``barrier_ordered``).
     barrier_starts: frozenset[int] = frozenset()
+
+    @property
+    def inband_read_roots(self) -> frozenset[int]:
+        """Roots of inband stores every task of which each rank's launch waits
+        for: polls at root on every rank that surely read each polled rank's
+        whole buffer.  A root that also accesses an allocation crossing ranks
+        through keyed counters (a peer load or its local store) is left out:
+        keyed peer data may arrive after the push."""
+        keyed = {
+            access.root
+            for access in self.accesses
+            if access.allocation_id in self.crossing_allocation_ids
+            and access.allocation_id not in self.inband_allocation_ids
+        }
+        return frozenset(
+            access.root
+            for access in self.accesses
+            if access.allocation_id
+            in self.read_in_full_ids & self.inband_allocation_ids
+            and access.kind == "store"
+            and access.root not in keyed
+        )
+
+    def transport_entries(self, mirrors: bool) -> tuple[TransportEntry, ...]:
+        """The allocations whose transport a config chooses
+        (``cross_loop_transport``), in allocation order: the inband ones and,
+        where a Gluon ring's producers poll them (``mirrors``), the tagged
+        candidates."""
+        from ..autotuner.config_spec import TransportEntry
+
+        names: dict[int, set[str]] = {}
+        for access in self.accesses:
+            if access.tensor_name is not None:
+                names.setdefault(access.allocation_id, set()).add(access.tensor_name)
+        mirrored = self.tagged_candidate_ids if mirrors else frozenset()
+        entries = []
+        for allocation_id in sorted(self.inband_allocation_ids | mirrored):
+            name = "/".join(sorted(names.get(allocation_id, ())))
+            if allocation_id in mirrored:
+                entries.append(TransportEntry(allocation_id, name, mirror=True))
+                continue
+            polled = _polled_ranks(
+                self.accesses, {allocation_id}, self.task_families, self.runs_at_root
+            )
+            entries.append(
+                TransportEntry(
+                    allocation_id,
+                    name,
+                    lamport=allocation_id in self.lamport_candidate_ids,
+                    polled_ranks=frozenset(polled),
+                    credit=allocation_id in self.inband_read_ids,
+                    scatter=self.scatter_position(allocation_id) is not None,
+                )
+            )
+        return tuple(entries)
+
+    def with_transports(self, transports: Mapping[int, str]) -> TileDependencyGraph:
+        """This graph under a config's transports by allocation
+        (``configured_transports``): an inband allocation on keyed peer
+        counters leaves the inband ones, a tagged candidate on tagged words
+        joins the tagged ones."""
+        return dataclasses.replace(
+            self,
+            inband_allocation_ids=frozenset(
+                allocation_id
+                for allocation_id in self.inband_allocation_ids
+                if transports.get(allocation_id) != "counter"
+            ),
+            tagged_allocation_ids=frozenset(
+                allocation_id
+                for allocation_id in self.tagged_candidate_ids
+                if transports.get(allocation_id) == "tagged"
+            ),
+        )
 
     def barrier_ordered(self, producer_root: int, consumer_root: int) -> bool:
         """Whether an hl.barrier() lies between the two roots in source order."""
@@ -9051,7 +9139,7 @@ def _inband_failure(
     if _misses_a_polled_rank(region, peer_loads, task_families, exact=False):
         return "R6: peer loads read the whole buffer of each polled rank"
     if 8 * world_size * numel > _INBAND_PUSH_BYTES:
-        return "R7: each rank pushes at most 32 MiB of tagged words"
+        return f"R7: each rank pushes at most {_INBAND_PUSH_BYTES >> 20} MiB of tagged words"
     # Every rank then reads each scatter row it may have to fetch from the owner.
     if scatter and not all(
         runs_at_root(load) and not load.has_explicit_mask for load in peer_loads
@@ -9225,14 +9313,16 @@ def _inband_row(
     block_size: Callable[[int], int],
 ) -> int:
     """``TileDependencyGraph.inband_row``: one element unless the value's last
-    axis takes the last dimension's indices lane after lane."""
+    axis takes the last dimension's indices lane after lane.  A tile that does
+    not divide the dimension (its last one masked short, or past its end)
+    still covers aligned runs of the elements both counts divide."""
     dim = len(store.tensor_shape) - 1
     if store.lane_axes[dim:] != (-1,):
         return 1
     row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
     extent = _inband_extent(store, dim, block_size) or 1
     stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
-    return extent if stride == 1 and row % extent == 0 else 1
+    return math.gcd(extent, row) if stride == 1 else 1
 
 
 def _lamport_failure(
@@ -9284,15 +9374,31 @@ def _lamport_failure(
     return None
 
 
-def _polls_every_rank(
+def configured_transports(config: Config) -> dict[int, str]:
+    """A normalized config's transport by allocation (``cross_loop_transport``,
+    one value per ``ConfigSpec.cross_loop_transport_entries``; the rule picks
+    without the key)."""
+    spec = CompileEnvironment.current().config_spec
+    values = cast(
+        "list[str]",
+        config.config.get("cross_loop_transport")
+        or spec.transport_picks(config.config),
+    )
+    return {
+        entry.allocation_id: value
+        for entry, value in zip(spec.cross_loop_transport_entries, values, strict=True)
+    }
+
+
+def _polled_ranks(
     accesses: tuple[TileAccess, ...],
-    inband_allocation_ids: set[int],
+    inband_allocation_ids: Collection[int],
     task_families: tuple[TaskFamily, ...],
     runs_at_root: Callable[[TileAccess], bool],
-    world_size: int,
-) -> bool:
-    """Whether each launch polls every rank at least once (the parity credit)."""
-    polled_ranks = {
+) -> set[int]:
+    """The ranks each launch surely polls at least once (the parity credit
+    needs every rank)."""
+    return {
         access.owner_rank
         for access in accesses
         if access.allocation_id in inband_allocation_ids
@@ -9304,7 +9410,20 @@ def _polls_every_rank(
             for axis in task_families[access.root].axes
         )
     }
-    return polled_ranks >= set(range(world_size))
+
+
+def inband_rules(
+    polled: Collection[int], ranks: Collection[int], mirrored: bool, credit: bool
+) -> str | None:
+    """The in-band rule the mailboxes left in band break (None: none), polling
+    ``polled`` of the ``ranks`` each launch: R4, every rank; T5, a mirror on
+    tagged words (``mirrored``), reused two launches later, needs words every
+    rank polls in full each launch (``credit``) to order its readers first."""
+    if not set(polled) >= set(ranks):
+        return "R4: each launch polls every rank at least once"
+    if mirrored and not credit:
+        return "T5: every launch polls every rank in full (the parity credit)"
+    return None
 
 
 def build_tile_dependency_graph(
@@ -9648,39 +9767,22 @@ def build_tile_dependency_graph(
         if len(blocks) > 1:
             failures[allocation_id] = "R11: a root's scatter stores share one block"
     inband_allocation_ids = {key for key, failure in failures.items() if not failure}
-    if inband_allocation_ids and not _polls_every_rank(
-        accesses, inband_allocation_ids, task_families, runs_at_root, world_size
-    ):
-        failures.update(
-            dict.fromkeys(
-                inband_allocation_ids,
-                "R4: each launch polls every rank at least once",
-            )
-        )
+    polled = _polled_ranks(accesses, inband_allocation_ids, task_families, runs_at_root)
+    if r4 := inband_rules(polled, range(world_size), False, True):
+        failures.update(dict.fromkeys(inband_allocation_ids, r4))
         inband_allocation_ids = set()
-    # Polls at root on every rank that surely read each polled rank's whole
-    # buffer wait for every task of the store's root to push. A root that also
-    # accesses an allocation crossing ranks through keyed counters (a peer load
-    # or its local store) is left out: keyed peer data may arrive after the
-    # push.
-    keyed_peer_roots = {
-        access.root
-        for access in accesses
-        if access.allocation_id in crossing_allocation_ids
-        and access.allocation_id not in inband_allocation_ids
-    }
     # R6 covers each polled rank; polls at root on every rank read every task,
     # and with exact regions every word.
     inband_read_ids = {
         allocation_id
         for allocation_id in inband_allocation_ids
-        if _polls_every_rank(
+        if _polled_ranks(
             tuple(accesses_by_allocation[allocation_id]),
             {allocation_id},
             task_families,
             runs_at_root,
-            world_size,
         )
+        >= set(range(world_size))
         and all(
             runs_at_root(access) and not access.has_explicit_mask
             for access in accesses_by_allocation[allocation_id]
@@ -9691,12 +9793,6 @@ def build_tile_dependency_graph(
         allocation_id
         for allocation_id in inband_read_ids
         if _surely_read_in_full(accesses_by_allocation[allocation_id], task_families)
-    }
-    inband_read_roots = {
-        access.root
-        for allocation_id in read_in_full_ids
-        for access in accesses_by_allocation[allocation_id]
-        if access.kind == "store" and access.root not in keyed_peer_roots
     }
 
     def fixed_block_size(block_id: int) -> int | None:
@@ -9753,7 +9849,9 @@ def build_tile_dependency_graph(
         site_ids_by_access=tuple(site_ids_by_access),
         noncanonical_axes=noncanonical_task_origin_block_ids,
         inband_allocation_ids=frozenset(inband_allocation_ids),
-        inband_read_roots=frozenset(inband_read_roots),
+        inband_read_ids=frozenset(inband_read_ids),
+        read_in_full_ids=frozenset(read_in_full_ids),
+        crossing_allocation_ids=frozenset(crossing_allocation_ids),
         lamport_candidate_ids=frozenset(
             allocation_id
             for allocation_id, failure in lamport_failures.items()
@@ -9875,12 +9973,7 @@ def _tagged_failure(
         )
     ):
         return "T3: one later root reads its own copy inside a loop"
-    # T5: a rank reuses a mirror two launches later. Some inband words that every
-    # rank polls in full each launch (``polled_in_full``) order every rank's
-    # readers before that; which roots those polls end does not matter here.
-    if not polled_in_full:
-        return "T5: every launch polls every rank in full (the parity credit)"
-    return None
+    return inband_rules((), (), True, polled_in_full)  # (T5)
 
 
 def _runs_at_root(site_ids: tuple[int, ...], sites: tuple[ExecutionSite, ...]) -> bool:
