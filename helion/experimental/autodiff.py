@@ -3037,7 +3037,7 @@ def differentiate_graph(
             example_inputs,
             fw_compiler=lambda gm, _: gm,  # type: ignore[arg-type]
             bw_compiler=bw_compiler,  # type: ignore[arg-type]
-            decompositions=decomps,
+            decompositions=decomps,  # type: ignore[arg-type]
             partition_fn=min_cut_rematerialization_partition,
         )
 

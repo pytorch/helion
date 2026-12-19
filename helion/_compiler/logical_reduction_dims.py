@@ -58,7 +58,7 @@ def _chain_logical_dims(
 
 
 def install_logical_reduction_decompositions(
-    table: dict[torch._ops.OpOverload, Callable[..., object]],
+    table: dict[torch._ops.OperatorBase, Callable[..., object]],
 ) -> None:
     for packet, reduction, identity in (
         (torch.ops.aten.any, torch.ops.aten.amax.default, 0),

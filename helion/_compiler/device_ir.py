@@ -329,8 +329,8 @@ _KEPT_IN_THE_TENSOR: dict[torch._ops.OpOverloadPacket, Callable[..., torch.Tenso
 
 @functools.cache
 def _in_place_pairs() -> tuple[
-    dict[torch._ops.OpOverload, Callable[..., torch.Tensor]],
-    dict[torch._ops.OpOverload, Callable[..., torch.Tensor]],
+    dict[torch._ops.OperatorBase, Callable[..., torch.Tensor]],
+    dict[torch._ops.OperatorBase, Callable[..., torch.Tensor]],
 ]:
     """The decompositions (``_kept_in_the_tensor``) of the in-place overloads
     that are listed, and of the in-place overload of every pointwise op
@@ -342,11 +342,11 @@ def _in_place_pairs() -> tuple[
     Computed once: the pairs are those of Inductor's lowerings, which a
     process registers when it imports them, and the lookup of an in-place
     overload that an op does not have is not cheap."""
-    listed: dict[torch._ops.OpOverload, Callable[..., torch.Tensor]] = {}
+    listed: dict[torch._ops.OperatorBase, Callable[..., torch.Tensor]] = {}
     for packet, functional in _KEPT_IN_THE_TENSOR.items():
         for name in packet.overloads():
             listed[getattr(packet, name)] = _kept_in_the_tensor(functional)
-    found: dict[torch._ops.OpOverload, Callable[..., torch.Tensor]] = {}
+    found: dict[torch._ops.OperatorBase, Callable[..., torch.Tensor]] = {}
     for op in lowerings:
         if isinstance(op, torch._ops.OpOverload) and torch.Tag.pointwise in op.tags:
             in_place = in_place_overload(op)
@@ -360,8 +360,8 @@ def _in_place_pairs() -> tuple[
 
 
 def _in_place_decompositions(
-    decomp_table: dict[torch._ops.OpOverload, Callable[..., object]],
-) -> dict[torch._ops.OpOverload, Callable[..., torch.Tensor]]:
+    decomp_table: dict[torch._ops.OperatorBase, Callable[..., object]],
+) -> dict[torch._ops.OperatorBase, Callable[..., torch.Tensor]]:
     """The in-place overloads that are decomposed into their functional form
     (``_in_place_pairs``): those listed, and those found that ``decomp_table``
     does not decompose already (``aten.clamp_min_``, ``aten.floor_divide_``
@@ -414,7 +414,7 @@ def _host_tensor_stride(
     return symbolic(value, dim % tensor.ndim)
 
 
-def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
+def combine_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., object]]:
     def reject_assertion(*args: object, **kwargs: object) -> None:
         # Combine calls have no effect contract: an unused result can discard
         # the entire callback, even when the backend lowers ordinary assertions.
@@ -430,7 +430,7 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
     return table
 
 
-def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
+def _get_custom_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., object]]:
     from ..language._gelu_tanh_approx import install_gelu_decomp
 
     decomp_table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
