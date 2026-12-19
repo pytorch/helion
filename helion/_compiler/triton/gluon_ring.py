@@ -1246,14 +1246,13 @@ def _links(dot: int, group: int, *names: str) -> str:
 
 def _ring_skip(dot: int, group: int, owner: int, arrive: bool) -> ast.stmt:
     """``group``'s producers' skip of ``dot``'s step (``ring_skip``), its
-    bytes counted under ``owner``'s; not ``arrive``: it only waits.  Its
-    record (``ExtendedAST._plan``) is ``group`` (``_pack_rewrite``)."""
+    bytes counted under ``owner``'s; not ``arrive``: it only waits."""
     links = _links(dot, group, "full", "empty", "step", "depth")
     waits = "" if arrive else ", False"
     skip = statement_from_string(
         f"{ALIAS}.ring_skip({links}, {_link(dot, owner, 'bytes')}{waits})"
     )
-    skip._plan = group  # pyrefly: ignore [missing-attribute]
+    skip._plan = gluon_ops.RingOp("skip", step=dot, group=group)  # pyrefly: ignore [missing-attribute]
     return skip
 
 
@@ -2329,17 +2328,17 @@ class RingLowering:
                 offsets = [offsets[i] for i in descriptor.permutation]
             coords = "".join(f"tl.cast({offset}, tl.int32), " for offset in offsets)
         slot = self.device_function.new_var("ring_slot")
-        state.add_statement(
-            statement_from_string(
-                f"{slot} = {ALIAS}.ring_acquire({site.name}, "
-                f"{_links(step, group, 'full', 'empty', 'step', 'depth')}, "
-                f"{descriptor.name}, ({coords}), {site is first}, "
-                f"{_link(step, group, 'bytes')}, {site.name}_box"
-                f"{'' if tagged is None else f', {tagged[0]}'}"
-                f"{'' if gather is None else ', GATHER=True'}{lanes})",
-                **({} if gather is None else {"rows": gather.rows}),
-            )
+        acquire = statement_from_string(
+            f"{slot} = {ALIAS}.ring_acquire({site.name}, "
+            f"{_links(step, group, 'full', 'empty', 'step', 'depth')}, "
+            f"{descriptor.name}, ({coords}), {site is first}, "
+            f"{_link(step, group, 'bytes')}, {site.name}_box"
+            f"{'' if tagged is None else f', {tagged[0]}'}"
+            f"{'' if gather is None else ', GATHER=True'}{lanes})",
+            **({} if gather is None else {"rows": gather.rows}),
         )
+        acquire._plan = gluon_ops.RingOp("acquire", step=step, group=group)  # pyrefly: ignore [missing-attribute]
+        state.add_statement(acquire)
         self.acquires[node] = slot
         return slot, descriptor
 
@@ -2505,12 +2504,12 @@ class RingLowering:
         )
         # The MMA side's acquire (no producer puts it: no bytes link).
         slot = df.new_var("ring_slot")
-        cg.add_statement(
-            statement_from_string(
-                f"{slot} = {ALIAS}.ring_acquire({name}, {links}, None, (), False, 0, "
-                f"{name}_box)"
-            )
+        acquire = statement_from_string(
+            f"{slot} = {ALIAS}.ring_acquire({name}, {links}, None, (), False, 0, "
+            f"{name}_box)"
         )
+        acquire._plan = gluon_ops.RingOp("acquire", group=group)  # pyrefly: ignore [missing-attribute]
+        cg.add_statement(acquire)
         self.acquires[(source, node)] = slot
         result: ast.AST = expr_from_string(slot)
         for order in reversed(orders):
@@ -3072,7 +3071,12 @@ class RingLowering:
             marks: dict[torch.fx.Node, dict[str, ast.stmt]] = {}
             for statement in block:
                 mark = getattr(statement, "_plan", None)
-                if isinstance(mark, gluon_ops.StepAccess) and mark.dot in self.per_step:
+                if (
+                    isinstance(mark, gluon_ops.RingOp)
+                    and mark.dot is not None
+                    and mark.dot in self.per_step
+                    and mark.role in ("claim", "commit", "take", "tile")
+                ):
                     marks.setdefault(mark.dot, {})[mark.role] = statement
             crossed = any(
                 (record := gluon_ops.wait_record(c)) is not None and record.back_edge
@@ -3187,9 +3191,7 @@ class RingLowering:
                     (
                         st
                         for st in block
-                        if isinstance(
-                            m := getattr(st, "_plan", None), gluon_ops.StepAccess
-                        )
+                        if isinstance(m := getattr(st, "_plan", None), gluon_ops.RingOp)
                         and m.dot is mark.dot
                         and m.role == "take"
                     ),
@@ -3546,9 +3548,9 @@ class RingLowering:
                 stack=self.stack_parts.get(name),
             )
             taken = self.device_function.new_var("ring_taken")
-            cg.add_statement(
-                statement_from_string(f"{taken} = {_link(step, group, 'step')}")
-            )
+            capture = statement_from_string(f"{taken} = {_link(step, group, 'step')}")
+            capture._plan = gluon_ops.RingOp("capture", step=step, group=group)  # pyrefly: ignore [missing-attribute]
+            cg.add_statement(capture)
             self.shares[name] = _Share(
                 load, step, slot, taken, node, {node}, len(self.dots)
             )
@@ -3587,11 +3589,11 @@ class RingLowering:
         share = next(s for s in self.shares.values() if s.dot == step)
         group = min(s.group for s in self.sites.values() if s.dot == step)
         empty, depth = (_link(step, group, n) for n in ("empty", "depth"))
-        cg.add_statement(
-            statement_from_string(
-                f"{ALIAS}.ring_commit({empty}, {share.taken}, {depth})"
-            )
+        free = statement_from_string(
+            f"{ALIAS}.ring_commit({empty}, {share.taken}, {depth})"
         )
+        free._plan = gluon_ops.RingOp("free", step=step, group=group)  # pyrefly: ignore [missing-attribute]
+        cg.add_statement(free)
 
     def _take_deferred(
         self, interp: GraphInterpreter, node: torch.fx.Node
@@ -3860,6 +3862,7 @@ class RingLowering:
                 },
             ),
         )
+        step._plan = gluon_ops.RingOp("acquire", step=fill, group=site.group)  # pyrefly: ignore [missing-attribute]
         empty, counter, depth = (
             _link(fill, site.group, n) for n in ("empty", "step", "depth")
         )
@@ -4276,17 +4279,9 @@ class RingLowering:
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
         tensors: list[bool] = []  # (each computes tensor values: _floor)
         # Every partition but the body slices one order of the MMA side.
-        # A step's bytes name its dot in every group: a group without operands
-        # in the step skips it under its own (or its stand-in's) name.
-        bytes_dot = {
-            _link(dot, group, "bytes"): dot
-            for dot in dot_groups
-            for group in (_UNGATED, _GATED)
-        }
         waits = df.sync_names("wait")
-        takes = frozenset(s.taken for s in self.shares.values())
         rotations = {
-            packed: _rotated_body(body.body, mma, waits, bytes_dot, takes, packed)
+            packed: _rotated_body(body.body, mma, waits, packed)
             for packed in (True, False)
         }
         for suffix, body_slice in slices:
@@ -4644,7 +4639,7 @@ class RingLowering:
                 if (plan := self._pack_plan(loop, sites, channel, rename, slot, loaded))
             ]
             for plan in (p for p in plans if p[1] <= len(p[4])):
-                grouped = _grouped_steps(steps, channel, plan[1], plan[4], sites)
+                grouped = _grouped_steps(steps, channel, plan[1], plan[4])
                 if lanes(channel, grouped)[1] != slot:
                     log.info(
                         "the ring: loop %s keeps its steps: grouped, they widen "
@@ -4718,15 +4713,8 @@ class RingLowering:
                 return None
             if not (named := _names(st) & links):
                 continue
-            value = getattr(st, "value", None)
             if {rename[n] for n in named} - mine or not (
-                _step_of(st) in links
-                or isinstance(st, ast.Assign)
-                and any(
-                    _ring_call(st, c) is value for c in ("ring_acquire", "tmem_dot")
-                )
-                or isinstance(st, ast.Expr)
-                and any(_ring_call(st, c) is value for c in ("ring_skip", "tmem_dot"))
+                _step_of(st) in links or _op(st, "acquire", "skip", "mma")
             ):
                 return None
             steps[-1].append(st)
@@ -4740,26 +4728,25 @@ class RingLowering:
         at = 0
         for statements in steps:
             start = at
-            dots = [d for st in statements if (d := _ring_call(st, "tmem_dot"))]
+            dots = [d for st in statements if (d := _op(st, "mma"))]
             acquires = [
-                cast("ast.Assign", st)
-                for st in statements
-                if _ring_call(st, "ring_acquire")
+                cast("ast.Assign", st) for st in statements if _op(st, "acquire")
             ]
             if len(dots) != 1 or not acquires:
                 return None
             dot = dots[0]
             sync = _arg(dot, "SYNC")
+            operands = _names(_arg(dot, "a")) | _names(_arg(dot, "b"))
             if (
                 dot.keywords
                 or not (isinstance(sync, ast.Constant) and not sync.value)
-                or (_names(dot.args[0]) | _names(dot.args[1])) & loaded
+                or operands & loaded
             ):
                 return None
             mine_sites = []
             for st in acquires:
                 acquire = cast("ast.Call", st.value)
-                site = sites.get(getattr(acquire.args[0], "id", ""))
+                site = sites.get(getattr(_arg(acquire, "ring"), "id", ""))
                 name = getattr(st.targets[0], "id", "")
                 if (
                     site is None
@@ -4767,7 +4754,7 @@ class RingLowering:
                     or site.tagged is not None
                     or site.descriptor is None
                     or not site.slot_type[2]
-                    or name not in _names(dot.args[0]) | _names(dot.args[1])
+                    or name not in operands
                     or any(
                         name in _read_names(other)
                         for other in loop.body
@@ -4857,13 +4844,13 @@ class RingLowering:
         lasts = {  # each group's last MMA
             index[id(s)] // m: d
             for s in loop.body
-            if id(s) in index and (d := _ring_call(s, "tmem_dot"))
+            if id(s) in index and (d := _op(s, "mma"))
         }
         nbytes: dict[tuple[int, int], int] = {}  # a group's bytes, by producer group
         for i, statements in enumerate(steps):
             for s in statements:
-                if (call := _ring_call(s, "ring_acquire")) is not None:
-                    site = sites[cast("ast.Name", call.args[0]).id]
+                if (call := _op(s, "acquire")) is not None:
+                    site = sites[cast("ast.Name", _arg(call, "ring")).id]
                     key = (i // m, site.group)
                     nbytes[key] = nbytes.get(key, 0) + site.nbytes
         kept: list[ast.stmt] = []
@@ -4879,21 +4866,22 @@ class RingLowering:
             i = index[id(statement)]
             at.setdefault(i // m, len(kept))
             call = cast("ast.Call", cast("ast.Expr", statement).value)
+            op = cast("gluon_ops.RingOp", _ring_op(statement))
             keys: dict[str, str] = {"J": j, "N": count, "PACK": str(k)}
-            if _ring_call(statement, "ring_skip") is call:
-                # (The group it arrives for, its record: a stand-in skip of a
-                # group without producer counts its bytes under its owner's.)
-                group = cast("int", statement._plan)  # pyrefly: ignore [missing-attribute]
+            if op.role == "skip":
+                # (The group it arrives for: a stand-in skip of a group without
+                # producer counts its bytes under its owner's.)
+                group = cast("int", op.group)
                 if (key := (i // m, group)) in nbytes or key in skips:
                     continue
                 skips[key] = statement
                 del keys["N"]
-            elif _ring_call(statement, "tmem_dot") is call:
+            elif op.role == "mma":
                 keys = {"LAST": last} if call is lasts[i // m] else {}
                 if call is not lasts[i // m]:
                     call.keywords.append(ast.keyword("KEEP", ast.Constant(True)))
             else:
-                site = sites[cast("ast.Name", call.args[0]).id]
+                site = sites[cast("ast.Name", _arg(call, "ring")).id]
                 first = (key := (i // m, site.group)) not in firsts
                 if first:
                     firsts.add(key)
@@ -4905,7 +4893,7 @@ class RingLowering:
                 if i // m in waited:  # (the group's step: its first acquire's)
                     call.keywords.append(ast.keyword("WAIT", ast.Constant(False)))
                 waited.add(i // m)
-            name = "count" if _ring_call(statement, "tmem_dot") is call else "step"
+            name = "count" if op.role == "mma" else "step"
             call.args[_arg_index(call, name)] = cast(
                 "ast.expr", expr_from_string(step(i))
             )
@@ -5799,7 +5787,6 @@ def _grouped_steps(
     channel: int,
     m: int,
     statements: list[list[ast.stmt]],
-    sites: dict[str, _Site],
 ) -> dict[tuple[int, int], list[_Site]]:
     """``steps`` (``RingLowering._lanes``'s) with each ``m`` consecutive steps
     of a loop (its ``statements`` by step, ``_pack_plan``) one step, the
@@ -5807,9 +5794,9 @@ def _grouped_steps(
     grouped = {key: list(found) for key, found in steps.items()}
     dots = [  # each step's dot
         next(
-            sites[cast("ast.Name", call.args[0]).id].dot
+            cast("int", op.step)
             for s in found
-            if (call := _ring_call(s, "ring_acquire")) is not None
+            if (op := _ring_op(s)) and op.role == "acquire"
         )
         for found in statements
     ]
@@ -5821,6 +5808,24 @@ def _grouped_steps(
 
 def _ring_call(node: ast.AST, attribute: str) -> ast.Call | None:
     return next(iter(_ring_calls(node, attribute)), None)
+
+
+def _ring_op(statement: ast.AST) -> gluon_ops.RingOp | None:
+    """The ring statement's record (``gluon_ops.RingOp``), else None."""
+    op = getattr(statement, "_plan", None)
+    return op if isinstance(op, gluon_ops.RingOp) else None
+
+
+def _op(statement: ast.AST, *roles: str) -> ast.Call | None:
+    """The call of ``statement`` where its emitter recorded one of ``roles``
+    (``gluon_ops.RingOp``), else None: a take's is its wait."""
+    if (op := _ring_op(statement)) is None or op.role not in roles:
+        return None
+    if op.role == "take":
+        return cast(
+            "ast.Call", next(c for c in ast.walk(statement) if gluon_ops.wait_record(c))
+        )
+    return cast("ast.Call", cast("ast.Expr", statement).value)
 
 
 def _step_of(statement: ast.stmt) -> str | None:
@@ -5884,18 +5889,15 @@ def _rotated_body(
     body: list[ast.stmt],
     mma: set[str],
     waits: set[str],
-    bytes_dot: dict[str, int],
-    takes: frozenset[str],
     packed: bool = True,
 ) -> list[ast.stmt]:
     """``body`` with every loop ``_rotate_loop`` rotates, for the
     partitions other than the body to slice: one rotated order for all of
     them (the producers, gated ones and pollers too, their skips and puts
     replaying it), while the body's own statements keep theirs.  The rest of
-    ``body`` is shared, not copied.  ``bytes_dot``: the dot of each step's
-    bytes (``_link``); ``takes``: the shared slots' step captures
-    (``RingLowering._take_shared``).  A packed loop (``_pack_loops``) rotates for the MMA side
-    alone (``packed``): its steps are groups, which the producers fill in turn."""
+    ``body`` is shared, not copied.  A packed loop (``_pack_loops``) rotates for
+    the MMA side alone (``packed``): its steps are groups, which the producers
+    fill in turn."""
     names = _all_names(body)
 
     def block(statements: list[ast.stmt]) -> list[ast.stmt]:
@@ -5907,7 +5909,7 @@ def _rotated_body(
                 if inner is not statement.body or orelse is not statement.orelse:
                     new = _with_body(statement, inner, orelse)
             rotated = (
-                _rotate_loop(new, mma, waits, names, bytes_dot, takes)
+                _rotate_loop(new, mma, waits, names)
                 if isinstance(new, ast.For)
                 and (packed or not getattr(new, "_packed", False))
                 else None
@@ -5949,7 +5951,7 @@ def _rehold(
         return stamps.get(id(st), ([], []))[1]
 
     def key(st: ast.stmt) -> tuple[str, str] | None:
-        call = _ring_call(st, "ring_acquire")
+        call = _op(st, "acquire")
         if call is None:
             return None
         return ast.unparse(_arg(call, "full")), ast.unparse(_arg(call, "step"))
@@ -5986,12 +5988,7 @@ def _rehold(
 
 
 def _rotate_loop(
-    loop: ast.For,
-    mma: set[str],
-    waits: set[str],
-    names: set[str],
-    bytes_dot: dict[str, int],
-    takes: frozenset[str],
+    loop: ast.For, mma: set[str], waits: set[str], names: set[str]
 ) -> list[ast.stmt] | None:
     """``loop`` rotated, or None: when its MMA side issues INDEPENDENT dots (on
     accumulator rings claimed in the step, ``acc_claim``) beside DEPENDENT
@@ -6039,74 +6036,61 @@ def _rotate_loop(
         return None
     var = loop.target.id
 
-    def stored_call(st: ast.stmt, attribute: str) -> str | None:
-        if isinstance(st, ast.Assign) and _ring_call(st.value, attribute) is st.value:
-            return cast("ast.Name", st.targets[0]).id
-        return None
-
-    def arg(st: ast.stmt, attribute: str, name: str) -> set[str]:
-        call = _ring_call(st, attribute)
+    def arg(st: ast.stmt, role: str, name: str) -> set[str]:
+        call = _op(st, role)
         return set() if call is None else _names(_arg(call, name))
 
-    def dot_step(names: set[str]) -> set[int]:
-        return {bytes_dot[n] for n in names if n in bytes_dot}
+    def stored(role: str) -> dict[str, ast.stmt]:
+        """The ``role`` statements (``gluon_ops.RingOp``), by the name each stores."""
+        return {
+            cast("ast.Name", cast("ast.Assign", st).targets[0]).id: st
+            for st in statements
+            if (op := _ring_op(st)) is not None and op.role == role
+        }
 
-    claims = {n: st for st in statements if (n := stored_call(st, "acc_claim"))}
-    slots = {n: st for st in statements if (n := stored_call(st, "ring_acquire"))}
+    def step(st: ast.stmt) -> int | None:
+        return None if (op := _ring_op(st)) is None else op.step
+
+    claims, slots, captures = map(stored, ("claim", "acquire", "capture"))
     dots = [
         st
         for st in statements
-        if (dot := _ring_call(st, "tmem_dot")) is not None
+        if (dot := _op(st, "mma")) is not None
         and _names(_arg(dot, "tm")) & claims.keys()
-        and (_names(dot.args[0]) | _names(dot.args[1])) & slots.keys()
+        and (_names(_arg(dot, "a")) | _names(_arg(dot, "b"))) & slots.keys()
     ]
     if not dots:
         return None
     read = set().union(*(_read_names(st) for st in dots))
     acquires = [st for n, st in slots.items() if n in read]
     mine = [st for n, st in claims.items() if n in read]
-    rings = set().union(*(arg(st, "acc_claim", "buffers") for st in mine))
+    rings = set().union(*(arg(st, "claim", "buffers") for st in mine))
     # A ring's claims, commits and takes step one tile counter.
-    tiles = set().union(*(arg(st, "acc_claim", "tile") for st in mine))
+    tiles = set().union(*(arg(st, "claim", "tile") for st in mine))
     commits = [
         st
         for st in statements
-        if arg(st, "acc_commit", "tile") & tiles
+        if arg(st, "commit", "tile") & tiles
         and any(statements.index(d) < statements.index(st) for d in dots)
     ]
-    steps = set().union(
-        *(dot_step(arg(st, "ring_acquire", "NBYTES")) for st in acquires)
-    )
-    skips = [
-        st for st in statements if dot_step(arg(st, "ring_skip", "NBYTES")) & steps
-    ]
+    steps = {step(st) for st in acquires} - {None}
+    skips = [st for st in statements if _op(st, "skip") and step(st) in steps]
     counters = {c for st in statements if (c := _step_of(st)) is not None}
     # Their channels' barriers and counters: a packed loop's step is its group's
     # (``_pack_loops``), a value of the loop variable each step computes.
     channels = set().union(
-        *(
-            arg(st, "ring_acquire", n)
-            for st in acquires
-            for n in ("full", "empty", "step")
-        )
+        *(arg(st, "acquire", n) for st in acquires for n in ("full", "empty", "step"))
     ) - (_stored_names(statements) - counters)
     ahead = {id(st) for st in (*acquires, *mine, *dots, *commits, *skips)}
     # A shared slot's step moves whole (``RingLowering._take_shared``): the
     # capture of its number and its free go with the readers reading them.
-    captures = {
-        target.id: st
-        for st in statements
-        if isinstance(st, ast.Assign)
-        and isinstance(target := st.targets[0], ast.Name)
-        and target.id in takes
-    }
     read_ahead = set().union(*(_read_names(st) for st in statements if id(st) in ahead))
     moved_takes = {n for n in captures if n in read_ahead}
     ahead |= {id(captures[n]) for n in moved_takes}
     ahead |= {
         id(st)
         for st in statements
-        if _ring_call(st, "ring_commit") is not None and _read_names(st) & moved_takes
+        if _op(st, "free") is not None and _read_names(st) & moved_takes
     }
     # Each counter step goes with its last reader.
     last: dict[str, int] = {}
@@ -6153,7 +6137,7 @@ def _rotate_loop(
         if any(
             _names(st) & channels
             and not _mma_side(st, mma)
-            and not _ring_call(st, "ring_skip")
+            and not _op(st, "skip")
             and _step_of(st) is None
             for st in rest
         )
@@ -6161,13 +6145,13 @@ def _rotate_loop(
         if any(isinstance(n, ast.stmt) and _is_wait(n, waits) for n in ast.walk(loop))
         else "a fresh dot it does not move shares their accumulator ring"
         if any(
-            arg(st, "acc_claim", "buffers") & rings and id(st) not in ahead
+            arg(st, "claim", "buffers") & rings and id(st) not in ahead
             for st in statements
         )
         else "the step reads what the moved statements store"
         if any(_read_names(st) & (_stored_names(moved) - counters) for st in rest)
         else "the body takes the step's fresh results after its dependent dots"
-        if any(arg(st, "acc_take", "tile") & tiles for st in rest[at:])
+        if any(arg(st, "take", "tile") & tiles for st in rest[at:])
         else "the next step's operands read what the loop carries, or effects"
         if redefined
         or needed - _stored_names(deps)
@@ -6222,7 +6206,7 @@ def _rotate_loop(
     # The k-th moved claim (and commit) of a ring takes its tile k past the
     # counter, which the body's takes of the step advanced (theirs follow them).
     offsets: dict[int, tuple[str, int]] = {}
-    for kind in ("acc_claim", "acc_commit"):
+    for kind in ("claim", "commit"):
         seen: dict[str, int] = {}
         for st in moved:
             for tile in arg(st, kind, "tile"):

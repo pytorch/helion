@@ -2003,15 +2003,21 @@ class Stamp:
 
 
 @dataclasses.dataclass(frozen=True)
-class StepAccess:
-    """A statement of a per-step dot's accumulator ring (``ExtendedAST._plan``):
-    its ``role``, ``claim``, ``commit``, ``take`` or ``tile`` (the counter's
-    step), by the dot's node (names repeat across a kernel's graphs).  The
-    dots one step issues share one claim and one commit
+class RingOp:
+    """A ring statement, as its emitter states it (``ExtendedAST._plan``), so
+    the ring's passes find it by what it does, not by its helper's name: its
+    ``role``; an MMA's (``mma``, ``mma_scaled``) or its accumulator ring's
+    statement's (``claim``, ``commit``, ``take``, ``tile``: the counter's
+    step) ``dot`` node (names repeat across a kernel's graphs); a slot
+    statement's (``acquire``, ``skip``, a shared slot's step ``capture`` and
+    ``free``) ring ``step`` (None: no producer puts the slot) and producer
+    ``group``.  The dots one step issues share one claim and one commit
     (``gluon_ring.RingLowering._step_groups``)."""
 
-    dot: torch.fx.Node
     role: str
+    dot: torch.fx.Node | None = None
+    step: int | None = None
+    group: int | None = None
 
 
 def waiting(call: str, record: WaitRecord | None) -> ast.AST:
@@ -2804,7 +2810,8 @@ def codegen_tmem_dot(
             *([] if onto else [f"{ALIAS}.acc_put({tm}, {view('{acc}')})"]),
             *([f"{ALIAS}.carry_ready({ready})"] if last else []),
             *([] if onto else [f"{claimed} = {{claim}}"]),
-            f"{ALIAS}.tmem_dot({{a}}, {{b}}, {claimed}, 0, {done}, {count}, {depth}, False)",
+            issue
+            := f"{ALIAS}.tmem_dot({{a}}, {{b}}, {claimed}, 0, {done}, {count}, {depth}, False)",
             f"{count} = {count} + 1",
         ]
         name = ""
@@ -2828,7 +2835,10 @@ def codegen_tmem_dot(
                 "ast.AST", interp.env[cast("torch.fx.Node", _accumulator(node))]
             )
         for statement in statements:
-            cg.add_statement(statement_from_string(statement, **values))
+            added = statement_from_string(statement, **values)
+            if statement is issue:
+                added._plan = RingOp("mma", node)  # pyrefly: ignore [missing-attribute]
+            cg.add_statement(added)
         return (
             create(ast.Name, id=name, ctx=ast.Load())
             if last
@@ -2886,11 +2896,10 @@ def codegen_tmem_dot(
             ),
             statement_from_string(f"{tile} = {tile} + {tiles}"),
         ]
-        if step:
-            for statement, role in zip(
-                (claim, *suffix), ("claim", "commit", "take", "tile"), strict=True
-            ):
-                statement._plan = StepAccess(node, role)  # pyrefly: ignore [missing-attribute]
+        for statement, role in zip(
+            (claim, *suffix), ("claim", "commit", "take", "tile"), strict=True
+        ):
+            statement._plan = RingOp(role, node)  # pyrefly: ignore [missing-attribute]
     elif in_place:
         # ``name`` joins the loop-carried accumulator's rename group, so before
         # the loop it names the accumulator's initial value: a zero fill the
@@ -2963,11 +2972,13 @@ def codegen_tmem_dot(
             b=operand_asts[b_pos],
         )
     tmem_ops = device_function.new_var("tmem_ops") if in_step else None
-    cg.add_statement(
+    mma = (
         statement_from_string(f"{tmem_ops} = {{call}}", call=call)
         if tmem_ops
         else create(ast.Expr, value=call)
     )
+    mma._plan = RingOp("mma_scaled" if node.target is dot_scaled else "mma", node)  # pyrefly: ignore [missing-attribute]
+    cg.add_statement(mma)
     for counter in (*((count,) if counted else ()), *((own[1],) if beside else ())):
         cg.add_statement(statement_from_string(f"{counter} = {counter} + 1"))
     if fresh not in ("0", "1"):
