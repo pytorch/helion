@@ -435,6 +435,19 @@ copies. Readings from the abandoned phase are discarded. An unsupported timing
 context remains an error; a memory-budget failure is reported as resource
 exhaustion rather than API misuse.
 
+### Dependent launches for batched block-scaled GEMMs
+
+On SM100 and SM103, a CuTe batched MXFP8 or NVFP4 product can use
+`cute_pdl=True` to overlap its launch with the preceding kernel. Choose
+a persistent direct schedule with one CTA per tile. Each warp waits before
+reading the batch metadata. The kernel releases dependents after reserving
+tensor memory, so `cute_pdl_release` and `cute_pdl_spread` have no effect
+on this native launch. Set `cute_pdl=False` to opt out.
+
+Two-CTA tiles and block-scaled companion pipelines require `cute_pdl=False`.
+Measure the complete sequence when tuning this option. A timing of the
+product alone can miss the cost or benefit of overlapping launches.
+
 ### Capture overlap of paired attention kernels
 
 On the CuTe backend a proved single-root paired attention kernel launches by

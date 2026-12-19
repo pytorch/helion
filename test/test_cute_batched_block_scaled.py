@@ -339,6 +339,7 @@ def test_host_rejects_unowned_batch_geometry() -> None:
         emit_block_scaled(HostWrapperContext([], [], p, None, schema, None, None), p)
 
     validate(plan)
+    validate(plan | {"pdl": True})
     with pytest.raises(
         exc.BackendUnsupported, match="invalid batched block-scaled wrapper geometry"
     ):
@@ -350,7 +351,8 @@ def test_host_rejects_unowned_batch_geometry() -> None:
         {"block_scaled_batch_size": 1},
         {"block_scaled_batch_size": True},
         {"block_scaled_batch_size": 65536},
-        {"pdl": True},
+        {"pdl": 1},
+        {"pdl": True, "companion": {}},
         {"fused": {"lhs": ("direct", 32), "rhs": ("direct", 64)}},
         {"cluster_m": 2},
         {"post_multiplier_idx": None},
@@ -1533,7 +1535,7 @@ def test_matching_launch_guard_rejects_changed_storage() -> None:
 @pytest.mark.parametrize(
     ("opts", "limit"),
     [
-        ({"cute_pdl": True}, "does not launch under cute_pdl"),
+        ({"cute_pdl": True, "cute_scaled_cluster_m": 2}, "one CTA per tile"),
         # 137 rows are not complete 256-row pairs.
         ({"cute_scaled_cluster_m": 2}, "two CTAs per tile"),
     ],
@@ -1558,13 +1560,37 @@ def _decline(bound, changes: dict[str, object]) -> str:
     return message
 
 
+@pytest.mark.parametrize("placed", [False, True])
+def test_batched_pdl_survives_search_and_respects_an_opt_out(placed: bool) -> None:
+    """Dense and placed NVFP4 schedules have separate search repairs."""
+    args = placed_operands("cpu") if placed else (*batched_operands("cpu"), "plain")
+    requested = Config.from_dict(
+        batched_config().config
+        | {"cute_pdl": True, "cute_scaled_accumulator_stages": 2}
+    )
+    with cpu_target():
+        bound = cpu_bind(batched_contraction, args)
+        spec = bound.config_spec
+        active = spec.create_config_generation().transfer_seed(requested)
+        disabled = spec.create_config_generation(
+            overrides={"cute_pdl": False}
+        ).transfer_seed(requested)
+        assert active is not None and disabled is not None
+        source = bound.to_code(active[1])
+        (plan,) = wrapper_plans(source)
+        (plain,) = wrapper_plans(bound.to_code(disabled[1]))
+    assert plan["pdl"] is True and plan["accumulator_stages"] == 2
+    assert plain == plan | {"pdl": False}
+    assert "griddepcontrol" not in source and "_helion_cute_use_pdl" not in source
+
+
 def test_batched_decline_names_what_the_plan_lacks() -> None:
     """A batched plan that declines on a limit of the lowering says which:
     all the config and the extents lack of the batched consumer's own
     conditions, or else the one limit of the pair, the depth or the layout."""
     preparation = "cute_scaled_prepare must be 'fused' or 'fused_active'"
     persistent = "needs a persistent schedule"
-    pdl = "does not launch under cute_pdl"
+    pdl = "one CTA per tile to launch under cute_pdl"
     tiles = "needs complete tiles"
     with cpu_target():
         args = batched_operands("cpu")
@@ -1577,6 +1603,7 @@ def test_batched_decline_names_what_the_plan_lacks() -> None:
                 "cute_scaled_prepare": "linear",
                 "cute_scaled_persistent": False,
                 "cute_pdl": True,
+                "cute_scaled_cluster_m": 2,
             },
         )
         assert preparation in every and persistent in every and pdl in every
@@ -1586,12 +1613,17 @@ def test_batched_decline_names_what_the_plan_lacks() -> None:
         # The rejection of the config states its whole rule too: a config
         # that has the persistent direct product is told about PDL.
         with pytest.raises(
-            exc.InvalidConfig, match="two accumulator stages require .* no cute_pdl"
+            exc.InvalidConfig,
+            match="two accumulator stages require .* cute_pdl only on one CTA",
         ):
             ragged.to_code(
                 Config.from_dict(
                     batched_config().config
-                    | {"cute_scaled_accumulator_stages": 2, "cute_pdl": True}
+                    | {
+                        "cute_scaled_accumulator_stages": 2,
+                        "cute_scaled_cluster_m": 2,
+                        "cute_pdl": True,
+                    }
                 )
             )
         # Complete pairs lack nothing but what the config changes.
@@ -1721,8 +1753,9 @@ def test_search_repairs_a_dense_batch_to_what_its_plan_needs() -> None:
             {"cute_scaled_tile_n": 64},
             {"cute_scaled_prepare": "fused_active"},
         ):
-            fixed = repaired({"cute_scaled_cluster_m": 2} | changes)
+            fixed = repaired({"cute_scaled_cluster_m": 2, "cute_pdl": True} | changes)
             assert fixed["cute_scaled_cluster_m"] == 1
+            assert fixed["cute_pdl"] is True
             assert all(fixed[key] == value for key, value in changes.items())
         # A ring shared memory cannot hold loses depth, on the proposed tile.
         deep = {
@@ -3022,8 +3055,8 @@ def test_template_lays_out_the_shared_accumulators(
 
 
 # (form, config): the gate's pair on four teams of 32 columns, the
-# placement's on two of 64 (also with the pool's mixed row order), and one
-# team that reads both shared chunks of 32.
+# placement's on two of 64 (also with the pool's mixed row order), a
+# placement with PDL on one CTA, and one team reading both chunks of 32.
 _SHARED_ACCUMULATORS = {
     "gate-pair": (
         "glu8",
@@ -3061,6 +3094,16 @@ _SHARED_ACCUMULATORS = {
         },
     ),
     "one-team": ("plain", {"cute_scaled_stages": 3, "cute_scaled_epilogue_n": 32}),
+    "placed-dependent": (
+        "placed",
+        {
+            "cute_scaled_stages": 3,
+            "cute_scaled_warp_route": True,
+            "cute_scaled_reuse_row_scale": "tile",
+            "cute_scaled_idle_exit": True,
+            "cute_pdl": True,
+        },
+    ),
 }
 
 
@@ -3069,8 +3112,8 @@ _SHARED_ACCUMULATORS = {
 def test_shared_accumulators_trace_for_the_device(case: str, tmp_path: Path) -> None:
     """Trace the batched consumer with two accumulators of 256 columns for
     SM103 without a device: the dense gate and the row placement on two
-    CTAs a tile, and one team that drains two shared chunks before it gives
-    the stage back."""
+    CTAs a tile, a dependent placement on one CTA, and one team that
+    drains two shared chunks before it gives the stage back."""
     cutlass = pytest.importorskip("cutlass")
     cute = pytest.importorskip("cutlass.cute")
     driver = pytest.importorskip("cuda.bindings.driver")
@@ -3143,6 +3186,21 @@ def test_shared_accumulators_trace_for_the_device(case: str, tmp_path: Path) -> 
     assert "tcgen05" in str(compiled.ir_module)
     (ptx_path,) = tmp_path.glob("*.ptx")
     ptx = ptx_path.read_text()
+    if overrides.get("cute_pdl"):
+        # The transform and TMA warps share the entry wait. A successor
+        # must not take TMEM columns this CTA still needs to allocate.
+        wait = "griddepcontrol.wait"
+        release = "griddepcontrol.launch_dependents"
+        assert ptx.count(wait) == ptx.count(release) == 1
+        assert (
+            ptx.index(wait)
+            < ptx.index("ld.global")
+            < ptx.index("tcgen05.alloc")
+            < ptx.index(release)
+            < ptx.index("cp.async.bulk.tensor")
+        )
+    else:
+        assert "griddepcontrol" not in ptx
     if plan["cluster_m"] == 2:
         assert (
             "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;"

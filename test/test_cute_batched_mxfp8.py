@@ -269,6 +269,56 @@ OVERLAP = (
 )
 
 
+@pytest.mark.parametrize("form", ["plain", "placed"])
+def test_batched_pdl_survives_search_and_respects_an_opt_out(form: str) -> None:
+    """The dense and row-placement searches repair the schedule separately."""
+    bound, args = _bound(form)
+    config = batched_mxfp8_config(cute_scaled_accumulator_stages=2, cute_pdl=True)
+    with cpu_target():
+        spec = bound.config_spec
+        selected = spec.create_config_generation().transfer_seed(config)
+        disabled = spec.create_config_generation(
+            overrides={"cute_pdl": False}
+        ).transfer_seed(config)
+        assert selected is not None and disabled is not None
+        source = bound.to_code(selected[1])
+        (plan,) = wrapper_plans(source)
+        (plain,) = wrapper_plans(bound.to_code(disabled[1]))
+    assert plan["pdl"] is True and plan["accumulator_stages"] == 2
+    assert plain == plan | {"pdl": False} and _plan(form)["pdl"] is False
+    # The native launch owns the dependency. Its replaced root stays inert.
+    assert "griddepcontrol" not in source and "_helion_cute_use_pdl" not in source
+    schema = _schema(plan, _roles(plan, args))
+    _emit(plan, schema)
+    for invalid in ({"pdl": 1}, {"companion": {}}):
+        with pytest.raises(exc.BackendUnsupported, match="wrapper geometry"):
+            _emit(plan | invalid, schema)
+
+
+def test_batched_pdl_requires_the_single_cta_direct_policy() -> None:
+    bound, args = _bound("plain", K_SHAPE)
+    with cpu_target():
+        # Generic release and spread settings are inert for a native plan.
+        single = batched_mxfp8_config(cute_pdl=True)
+        custom = batched_mxfp8_config(
+            cute_pdl=True, cute_pdl_release="none", cute_pdl_spread=True
+        )
+        assert wrapper_plans(bound.to_code(custom)) == wrapper_plans(
+            bound.to_code(single)
+        )
+        config = batched_mxfp8_config(cute_pdl=True, cute_scaled_cluster_m=2)
+        with pytest.raises(exc.BackendUnsupported, match="one CTA per tile"):
+            bound.to_code(config)
+        repaired = dict(config.config)
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["cute_pdl"] is False
+    pair = _plan("plain", PAIR, K_SHAPE)
+    schema = _schema(pair, _roles(pair, args))
+    _emit(pair, schema)
+    with pytest.raises(exc.BackendUnsupported, match="wrapper geometry"):
+        _emit(pair | {"pdl": True}, schema)
+
+
 @pytest.mark.parametrize("form", ["leading", "leading_placed"])
 def test_right_operand_read_along_its_leading_axis(form: str) -> None:
     """``w[e, :, n]`` contracts the rows of ``w[e]`` and keeps its columns:
@@ -2293,13 +2343,18 @@ def test_a_refusal_names_the_rule_of_this_form() -> None:
         dense, _ = _bound("plain")
         with pytest.raises(exc.InvalidConfig) as refused:
             dense.to_code(
-                batched_mxfp8_config(cute_scaled_accumulator_stages=2, cute_pdl=True)
+                batched_mxfp8_config(
+                    cute_scaled_cluster_m=2,
+                    cute_scaled_accumulator_stages=2,
+                    cute_pdl=True,
+                )
             )
     assert str(refused.value).splitlines()[0] == (
         "two accumulator stages require a batched whole-K MXFP8 product with "
         "one dense destination, a row placement or a gate quantized again in "
-        "windows, cute_scaled_prepare 'fused', a persistent schedule, no "
-        "cute_pdl and a cute_scaled_tile_n of 64, 128 or 256 (two "
+        "windows, cute_scaled_prepare 'fused', a persistent schedule, cute_pdl "
+        "only on one CTA, and a "
+        "cute_scaled_tile_n of 64, 128 or 256 (two "
         "accumulators of 256 columns share the columns the scales take)"
     )
 
@@ -3019,6 +3074,29 @@ def test_entry_traces_for_the_device(
     elements = batched_mxfp8_operands("cpu", form, **dict(shape))[4].numel()
     assert set(checked) == (
         {(8, elements), (1, elements)} if "row_base_idx" in plan else set()
+    )
+
+
+@pytest.mark.slow
+def test_batched_pdl_waits_before_the_worker_scan(tmp_path: Path) -> None:
+    """All threads read M and K prefixes before the TMA warp starts its work.
+    A successor can safely allocate its own TMEM only after this CTA owns its
+    columns."""
+    plan = _plan(
+        "k_prefix",
+        (("cute_scaled_persistent", "balanced"), ("cute_pdl", True)),
+        K_SHAPE,
+    )
+    ptx = _entry_ir(plan, "k_prefix", K_SHAPE, ptx=tmp_path)
+    wait = "griddepcontrol.wait"
+    release = "griddepcontrol.launch_dependents"
+    assert ptx.count(wait) == ptx.count(release) == 1
+    assert (
+        ptx.index(wait)
+        < ptx.index("ld.global")
+        < ptx.index("tcgen05.alloc")
+        < ptx.index(release)
+        < ptx.index("cp.async.bulk.tensor")
     )
 
 

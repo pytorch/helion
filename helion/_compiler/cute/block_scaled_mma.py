@@ -1283,7 +1283,7 @@ _DOT_PERSISTENT_UNPOOLED = (
     "behind a device offset needs a persistent schedule other than a pool "
     "(cute_scaled_persistent True, 'shared' or 'balanced')"
 )
-_BATCH_PDL = "a batched contraction does not launch under cute_pdl"
+_BATCH_PDL = "a batched contraction needs one CTA per tile to launch under cute_pdl"
 _BATCH_TILES = (
     "a batched contraction needs complete tiles: N a multiple of 128 and of "
     "cute_scaled_tile_n, K a multiple of cute_scaled_tile_k"
@@ -2205,7 +2205,10 @@ def _plan_block_scaled(
                 if k_prefix is None and row_base is None
                 else _DOT_PERSISTENT_UNPOOLED,
             ),
-            (not df.config.get("cute_pdl", False), _BATCH_PDL),
+            (
+                not df.config.get("cute_pdl", False) or cluster_m == 1,
+                _BATCH_PDL,
+            ),
             (
                 n % 128 == 0 and n % bn == 0 and (groups * group_k) % bk == 0,
                 _BATCH_TILES,

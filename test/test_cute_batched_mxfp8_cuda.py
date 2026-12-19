@@ -104,6 +104,19 @@ _CASES = [
         _POOLED | {"cute_scaled_accumulator_stages": 2, "cute_scaled_stages": 3},
         id="placed-pooled",
     ),
+    # Run the dependent launch with early route reads and empty batches.
+    # The offline PTX test checks ordering relative to the entry wait.
+    pytest.param(
+        "placed",
+        _SHAPE | {"slots": 640},
+        {
+            "cute_pdl": True,
+            "cute_scaled_reuse_row_scale": "tile",
+            "cute_scaled_warp_route": True,
+            "cute_scaled_idle_exit": True,
+        },
+        id="placed-dependent-launch",
+    ),
     # Two CTAs a tile, each placing its own 128 rows from one route lookup a
     # warp: under two overlapped accumulators of 256 columns from the pool,
     # and under one accumulator on a grid of workers per batch.
