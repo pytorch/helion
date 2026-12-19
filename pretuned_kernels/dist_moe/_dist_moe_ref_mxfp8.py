@@ -143,11 +143,17 @@ class BatchedPeerRows(_bindings.Reference):
 
     def fill(self, arguments: Arguments, seed: int) -> None:
         _fill_operands(arguments, seed)
+        self.fill_routes(arguments)
+
+    @staticmethod
+    def fill_routes(arguments: Arguments) -> None:
         routes, owners = arguments["routes"], arguments["owners"]
         experts, rows = routes.shape
         route_layout, owner_layout = (
-            arguments.binding.tensors[node["id"]]
-            for node in arguments.binding.args[5:7]
+            arguments.binding.tensors[
+                arguments.binding.args[arguments.names.index(name)]["id"]
+            ]
+            for name in ("routes", "owners")
         )
         assert route_layout is not None and owner_layout is not None
         owner = owner_layout.get("values")

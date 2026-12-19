@@ -34,6 +34,9 @@ improved the projection and the full step. One additional binding uses five
 stages for the W2 projection into peer slots at 16 tokens per rank and 256 features.
 At that size, three fused W13 bindings share one configuration for SwiGLU,
 clamped SwiGLU and SiTU.
+At 16 and 128 tokens per rank, subsequent GB300 measurements selected
+dependent launches for NVFP4 requantization and peer W2, removing the
+original search override that disabled them.
 ``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment

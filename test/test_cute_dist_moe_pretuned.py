@@ -29,6 +29,7 @@ from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_path
 from helion._testing import skipIfRefEager
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.llm.configs import parse_response_configs
 from helion.dist_moe import _bindings as presets
@@ -685,7 +686,28 @@ def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> No
         ),
         patch("helion._compat._supports_tensor_descriptor", return_value=True),
     ):
-        source = kernel._bind_isolated(arguments.values).to_code(config)
+        bound = kernel._bind_isolated(arguments.values)
+        source = bound.to_code(config)
+        if row.kernel in (
+            "_requant_g8_peer_prefix",
+            "_nvfp4_batched_peer_rows",
+        ) and row.cell.split("/")[1] in ("smoke", "upstream"):
+            assert TABLES[compute].find(row.name, *arguments.values) is row
+            assert not config.get("cute_pdl_spread")
+            if row.kernel == "_requant_g8_peer_prefix":
+                assert config["cute_pdl_release"] == "entry"
+                assert source.index("griddepcontrol_wait") < source.index(
+                    "griddepcontrol_launch_dependents"
+                )
+            else:
+                (plan,) = wrapper_plans(source)
+                assert plan["pdl"] is True
+            search = bound.config_spec.create_config_generation(
+                overrides=row.settings["autotune_config_overrides"]
+            )
+            pair = search.transfer_seed(config)
+            assert pair is not None and pair[1].config["cute_pdl"] is True
+            assert bound.to_code(pair[1]) == source
     ast.parse(source)
     assert "@cute.kernel" in source
 
@@ -916,6 +938,55 @@ def _smallest(name: str) -> object:
     return min((row for row in ROWS if row.name == name), key=lambda row: row.nbytes)
 
 
+def test_nvfp4_reference_rounds_ties_and_skips_empty_atoms() -> None:
+    name = "helion_nvfp4_g8._requant_g8_peer_prefix"
+    ref = entry.REFERENCES[name]
+    args = bindings.Arguments(_smallest(name), "cpu")
+    ref.fill(args, entry.SEED)
+    args["atom_rows"].fill_(-1)
+    args["atom_rows"][0] = 128
+    # A peak of six gives matching row and block scales of 448.
+    data = args.regions["data_at"].view(torch.bfloat16).view(*args["q"].shape[:2], 16)
+    data.zero_()
+    values = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0])
+    data[128, 0] = torch.cat((values, -values))
+    # Only the first group is contaminated. The second still encodes
+    # signed zero with the smallest positive block scale.
+    data[129, 0, 0] = -float("nan")
+    data[129, 1, 1] = -1
+    ref.eager(args)()
+    packet = args["q"][128, 0].view(torch.uint8)
+    assert packet.tolist() == [0x20, 0x42, 0x64, 0x76, 0xA8, 0xCA, 0xEC, 0xFE]
+    assert args["inv"][128] == 1 / 448
+    scales = args["sf"].view(-1, data.size(1) // 4, 32, 4, 4)
+    assert scales[1, 0, 0, 0, 0] == 0x7E
+    assert torch.isposinf(args["inv"][129])
+    assert scales[1, 0, 1, 0, :2].tolist() == [0x7F, 0x01]
+    assert (args["q"][129, 0].view(torch.uint8) == 0x77).all()
+    assert args["q"][129, 1].view(torch.uint8)[0] == 0x80
+    for untouched in (args["q"][:128], scales[0], args["inv"][:128]):
+        assert (untouched.view(torch.uint8) == 0xA5).all()
+
+
+def test_nvfp4_reference_scales_and_places_a_signed_row() -> None:
+    name = "helion_nvfp4_g8._nvfp4_batched_peer_rows"
+    ref = entry.REFERENCES[name]
+    args = bindings.Arguments(_smallest(name), "cpu")
+    ref.fill(args, entry.SEED)
+    args["a"].view(torch.uint8).fill_(0x32)  # 1 and 1.5
+    args["w"].view(torch.uint8).fill_(0x64)  # 2 and 4
+    args["sa"].fill_(-1)
+    args["sw"].fill_(2)
+    args["row_scale"].fill_(0.25)
+    args["post"].fill_(0.5)
+    slots = args["dest0"].size(0)
+    args["routes"].fill_(-1)[0, 0] = slots + 3
+    args["owners"].fill_(-1)[1, 3] = 0
+    first, second = ref.eager(args)()
+    assert (first == 37).all() and (second[3] == -256).all()
+    assert (second != -37).any(1).nonzero().flatten().tolist() == [3]
+
+
 # One case per kernel that has a reference: each reference is its own
 # program.  The kernels themselves need a GPU; this runs what does not.
 @pytest.mark.parametrize("name", sorted(entry.REFERENCES))
@@ -923,8 +994,8 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
     """Check seeded repeatability, finite outputs and at least one nonzero value.
 
     For caller-owned fields in ``reference.tolerance``, a nonzero value must
-    differ from its initial contents. An exact reference can retain its
-    initialized output when no rows are active.
+    differ from its initial contents. Exact in-place programs returning
+    None must change at least one output field in the seeded case.
     """
     reference = entry.REFERENCES[name]
     row = _smallest(name)
@@ -949,7 +1020,17 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
         for field, tensor in fields(one).items()
         if field in reference.tolerance
     }
-    results = [reference.eager(arguments)() for arguments in (one, two)]
+    first = reference.eager(one)()
+    if first is None and not initial_outputs:
+        # Exact in-place kernels can return None. The second seeded
+        # input still has the initial contents of each output field.
+        initial = fields(two)
+        initial_outputs = {
+            key: initial[key].clone()
+            for key, tensor in fields(one).items()
+            if not torch.equal(entry._bits(tensor), entry._bits(initial[key]))
+        }
+    results = [first, reference.eager(two)()]
     outputs = []
     for arguments, result in zip((one, two), results, strict=True):
         named = {
@@ -964,11 +1045,15 @@ def test_a_reference_fills_and_runs_its_smallest_binding(name: str) -> None:
         outputs.append(named)
     assert outputs[0].keys() == outputs[1].keys()
     for key, tensor in outputs[0].items():
-        assert torch.equal(tensor, outputs[1][key]), (name, key)
+        # PyTorch cannot compare a packed E2M1 tensor directly.
+        assert torch.equal(entry._bits(tensor), entry._bits(outputs[1][key])), (
+            name,
+            key,
+        )
     written = [
         t
         for key, t in outputs[0].items()
-        if key in reference.tolerance or key.startswith("result")
+        if key in initial_outputs or key.startswith("result")
     ]
     assert written, name
     for tensor in written:
