@@ -337,6 +337,7 @@ def test_a_lane_dependent_read_before_the_reductions_precedes_the_barrier(
     assert kernel.count("cute.arch.sync_threads()") == 1, kernel
 
 
+@pytest.mark.usefixtures("cute_compile_env")
 def test_a_marked_compound_statement_waits_at_a_barrier_before_it() -> None:
     """A device loop or a CTA-uniform branch marked as a whole: a barrier
     before it orders every access inside it."""
