@@ -34,6 +34,7 @@ from ...block_scaled_config import paired_direct_geometry
 from ...block_scaled_config import possible_row_placement
 from ...block_scaled_config import shared_batch_workers
 from ...block_scaled_dot import batched_dot_shape
+from ..config_keys import CUTE_COMPILER_PIPELINE_KEY
 
 if TYPE_CHECKING:
     from ....compile_environment import CompileEnvironment
@@ -228,6 +229,23 @@ def batched_dot_seeds(
         # A route and its inverse owner are independent of the accumulator.
         # Try the same leading placement with those loads ahead of its wait.
         seeds.append(seeds[0] | {ROW_SCALE_REUSE_KEY: ROW_SCALE_PER_TILE})
+        if deep is not None and batches * tiles <= available:
+            # A worker with one tile cannot overlap the epilogue with
+            # another tile. Try overlapping the launch instead and drain
+            # both column chunks at once. Five stages leave space for both
+            # teams. For 112 tiles on GB300, this took 7.90 us against
+            # 8.69 us with the previous five-stage W2 preset.
+            seeds.append(
+                routed
+                | {
+                    "cute_scaled_stages": 5,
+                    "cute_pdl": True,
+                    CUTE_COMPILER_PIPELINE_KEY: "opt2",
+                    EPILOGUE_TEAMS_KEY: 2,
+                    RETAIN_RHS_KEY: True,
+                    ROW_SCALE_REUSE_KEY: ROW_SCALE_PER_TILE,
+                }
+            )
     else:
         if window:
             # The lane that owns a row gates and encodes every chunk of it:

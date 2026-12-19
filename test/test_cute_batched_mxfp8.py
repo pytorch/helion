@@ -2778,7 +2778,21 @@ def test_search_starts_of_placed_rows() -> None:
     assert placed[1] | {"cute_scaled_warp_route": True} == placed[0]
     assert placed[0] | {"cute_scaled_reuse_row_scale": "tile"} in placed
     assert not any(seed["cute_scaled_cluster_m"] == 2 for seed in placed)
+    # With a deep K pipeline and one wave of column tiles the search
+    # also overlaps the launch. The first seed stays the default.
+    one_wave = _seeds("placed", (("e", 4), ("m", 128), ("k", 1024), ("columns", 3584)))
+    (overlap,) = (seed for seed in one_wave if seed.get("cute_pdl"))
+    assert _schedule(one_wave[0]) == (1, 128, 128, 6, True)
+    assert one_wave[0]["cute_scaled_warp_route"] is True
+    assert not one_wave[0].get("cute_pdl")
+    assert _schedule(overlap) == (1, 128, 128, 5, True)
+    assert overlap["cute_scaled_epilogue_teams"] == 2
+    assert overlap["cute_scaled_warp_route"] is True
+    assert overlap["cute_scaled_reuse_row_scale"] == "tile"
+    assert overlap["cute_scaled_retain_rhs"] is True
+    assert overlap["cute_compiler_pipeline"] == "opt2"
     routed = _seeds("placed", _ROUTED)
+    assert not any(seed.get("cute_pdl") for seed in (*placed, *routed))
     assert [
         (*_schedule(seed), seed.get("cute_scaled_warp_route")) for seed in routed[:4]
     ] == [
