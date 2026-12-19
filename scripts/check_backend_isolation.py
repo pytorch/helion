@@ -88,7 +88,7 @@ ALLOWLIST: dict[str, dict[str, int]] = {
         "type_import": 4,
     },
     "helion/autotuner/aot_cache.py": {
-        "import": 3,
+        "import": 2,
     },
     "helion/autotuner/aot_kernel.py": {
         "type_import": 1,

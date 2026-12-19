@@ -394,7 +394,9 @@ def test_actual_aot_heuristic_import_and_cache_round_trip(
         assert cache._get_heuristic_config() == config
         assert cache._get_heuristic_config() == config
         module = AOTAutotuneCache._heuristic_modules[heuristic]
-        assert module.calls == [(37,)]
+        # The module is shared. Its selector sees each request because
+        # equal shapes alone do not establish equal model keys.
+        assert module.calls == [(37,), (37,)]
         if new_policy:
             selected = cache._get_heuristic_config()
             assert selected is not None
@@ -409,12 +411,12 @@ def test_actual_aot_heuristic_import_and_cache_round_trip(
     last_module = AOTAutotuneCache._heuristic_modules[heuristic]
     if new_policy:
         assert last_module is module
-        assert module.calls == [(37,), (37,)]
+        assert module.calls == [(37,)] * 5
     else:
-        # The new content-keyed loader does not reuse an unverified legacy
-        # bytecode module. Both actual callbacks still run exactly once.
+        # A content-keyed lookup executes the file from its own bytes.
         assert last_module is not module
-        assert module.calls == last_module.calls == [(37,)]
+        assert module.calls == [(37,), (37,)]
+        assert last_module.calls == [(37,)]
 
 
 @pytest.mark.parametrize(

@@ -1196,8 +1196,11 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
     model.write_bytes(b"# model")
     cache._find_heuristic_file = lambda: model
 
-    def compile_snapshot(*, snapshot: tuple[Path, bytes]) -> None:
+    def compile_snapshot(
+        *, snapshot: tuple[Path, bytes], selected_config: Config
+    ) -> None:
         assert snapshot == (model, b"# model")
+        assert selected_config is config
         compiled.append(True)
 
     cache._maybe_run_compile = compile_snapshot
@@ -2698,6 +2701,51 @@ def test_a_plain_dynamic_call_is_exported_again_once_other_tuning_data_wrote_its
         AOTAutotuneCache.clear_caches()
 
 
+def test_static_aot_selects_by_stride_for_equal_shapes(tmp_path: Path) -> None:
+    cache = _stub_export_cache(
+        tmp_path,
+        static=True,
+        heuristic=(
+            "CONFIGS = [{'block_sizes': [16]}, {'block_sizes': [32]}]\n"
+            "calls = []\n"
+            "def key_demo(x):\n    return int(x.stride(0) == 2)\n"
+            "def autotune_demo(x):\n"
+            "    calls.append(x.stride(0))\n"
+            "    return CONFIGS[key_demo(x)]\n"
+        ),
+    )
+    del cache._get_heuristic_config
+    cache.mode = "compile"
+    cache._can_reuse = lambda config: True
+    cache.kernel.to_triton_code = lambda config: _stub_code(config.block_sizes[0])
+    tensors = (torch.arange(7), torch.arange(14)[::2])
+    AOTAutotuneCache.clear_caches()
+    try:
+        selected = []
+        for x in tensors:
+            _bind_static_export_inputs(cache, x)
+            selected.append(cache.get().block_sizes)
+        assert selected == [[16], [32]]
+        path = tmp_path / "source_demo_standalone.py"
+        demo = runpy.run_path(str(path))["demo"]
+        assert [demo(x) for x in tensors] == [16, 32]
+        # Export and dispatch use the same selection for a given call.
+        module = AOTAutotuneCache._heuristic_modules[cache._find_heuristic_file()]
+        assert module.calls == [1, 2]
+        # Changing a returned config cannot change the loaded model's table.
+        _bind_static_export_inputs(cache, tensors[0])
+        cache.get().block_sizes[0] = 64
+        assert cache.get().block_sizes == [16]
+        assert module.CONFIGS[0] == {"block_sizes": [16]}
+        cache.mode = "evaluate"
+        cache._binds_here = lambda config: True
+        for tensor, block in zip(tensors, [16, 32], strict=True):
+            _bind_static_export_inputs(cache, tensor)
+            assert cache.get().block_sizes == [block]
+    finally:
+        AOTAutotuneCache.clear_caches()
+
+
 def test_a_static_export_selects_from_its_own_heuristic_file(tmp_path: Path) -> None:
     # Two static kernels over one function, each handed the heuristic file
     # of its own tuning data, write the same file from two entries. The
@@ -2881,8 +2929,8 @@ def test_a_cache_selects_from_the_heuristic_of_its_kernel_and_data_directory(
     # directories are named apart, or by one relative
     # ``HELION_AOT_DATA_DIR`` under two working directories. The lookup
     # keeps its answer by the kernel and the data directory, resolved, and
-    # answers with the file in that directory, which the selections and the
-    # module are kept by. It used to keep it by the source file alone: the
+    # uses the file in that directory to cache the module. It used to
+    # keep the lookup by the source file alone, so the
     # second cache got the first one's heuristic, and selected from it or,
     # for another kernel, found no ``autotune_<kernel>`` in it.
     _lookup_hardware(monkeypatch)
@@ -3516,6 +3564,7 @@ def test_a_static_export_reads_the_configs_of_the_bytes_it_selects_from(
         *,
         tensor_descriptor_guards: bool,
         model_source: bytes,
+        selected_config: Config | None,
     ) -> None:
         guards.append((tensor_descriptor_guards, model_source))
 
