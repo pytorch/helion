@@ -4473,7 +4473,7 @@ class ConfigSpec:
 
     def defer_compiler_seeds(self, rank: Callable[[], None]) -> None:
         """Have ``rank`` set the ``seeds`` when they are first used, not now: a
-        binding that can wait (``deferred_seed_facts``) spends the ranking only
+        binding that can wait (``deferred_seed_heuristics``) spends the ranking only
         on a default config or a search."""
         self._deferred_compiler_seeds = rank
 

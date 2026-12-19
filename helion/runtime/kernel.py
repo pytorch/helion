@@ -64,7 +64,7 @@ from .._compiler.ast_extension import unparse
 from .._compiler.autotuner_heuristics import compiler_promotion_specialization_key
 from .._compiler.autotuner_heuristics import compiler_seed_configs
 from .._compiler.autotuner_heuristics import compiler_seed_specialization_facts
-from .._compiler.autotuner_heuristics import deferred_seed_facts
+from .._compiler.autotuner_heuristics import deferred_seed_heuristics
 from .._compiler.autotuner_heuristics import register_compiler_coverage_groups
 from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import registry_generation
@@ -6197,21 +6197,21 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     # Ranking the seeds waits for a default config or a search,
                     # holding the arguments besides the tensors (held weakly)
                     # only where none of them holds a tensor.
-                    waiting_facts = (
+                    waiting = (
                         None
                         if any(
                             _contains_tensor(value, set())
                             for value in other_args.values()
                         )
-                        else deferred_seed_facts(self.env, device_ir)
+                        else deferred_seed_heuristics(self.env, device_ir)
                     )
-                    if waiting_facts is None:
+                    if waiting is None:
                         self._rank_compiler_seeds(device_ir)
                     if not self._cache_managed:
                         self.env.snapshot_runtime_input_specialization_results(
                             runtime_args
                         )
-                if waiting_facts is not None:
+                if waiting is not None:
                     self.env.config_spec.defer_compiler_seeds(
                         functools.partial(
                             self._rank_deferred_compiler_seeds, device_ir, other_args
@@ -6219,14 +6219,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     )
                 self._compiler_seed_specialization_extractors = (
                     _compiler_seed_specialization_extractors(
-                        (
-                            compiler_seed_specialization_facts(
-                                self.env.backend_name,
-                                self.config_spec.autotuner_heuristics,
-                                self.env,
-                            )
-                            if waiting_facts is None
-                            else waiting_facts
+                        compiler_seed_specialization_facts(
+                            self.env.backend_name,
+                            self.config_spec.autotuner_heuristics
+                            if waiting is None
+                            else waiting,
+                            self.env,
                         )
                         | self.env.compiler_fact_specialization_facts,
                         self.settings.persistent_reserved_sms,
