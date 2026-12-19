@@ -945,8 +945,10 @@ def _allocated_bytes() -> tuple[int, int]:
     """The device memory allocated now, and allocated in all so far (a count
     that no free lowers; ``cudaMallocAsync`` keeps it at 0, and a reset of
     the accumulated statistics zeroes it)."""
-    stats = torch.cuda.memory_stats()
-    return stats["allocated_bytes.all.current"], stats["allocated_bytes.all.allocated"]
+    # memory_stats() also flattens and sorts every graph pool's counters.
+    # Long searches can accumulate thousands of pools.
+    stats = torch.cuda.memory_stats_as_nested_dict()["allocated_bytes"]["all"]
+    return stats["current"], stats["allocated"]
 
 
 def _batch_memory_calls(
@@ -2227,7 +2229,8 @@ def _bytes_taken_from_device() -> int:
         or torch.cuda.get_allocator_backend() != "native"
     ):
         return 0
-    return torch.cuda.memory_stats().get("reserved_bytes.all.allocated", 0)
+    stats = torch.cuda.memory_stats_as_nested_dict()
+    return stats["reserved_bytes"]["all"]["allocated"]
 
 
 def _settled_estimate_batch(
