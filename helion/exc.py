@@ -560,6 +560,14 @@ class RemoteReadWithoutProducer(BaseWarning):
     )
 
 
+class HostCallDropsTensorDescriptors(BaseWarning):
+    message = (
+        "The host code calls Python at {0} that Helion cannot see into: the call "
+        "may change any tensor, so {1} cannot use a tensor descriptor (TMA). Move "
+        "the call to the caller, or pass its result as an argument."
+    )
+
+
 class TensorOperationInWrapper(BaseWarning):
     message = (
         "A tensor operation outside of the `hl.tile` or `hl.grid` loop will not be fused "
@@ -619,6 +627,16 @@ class NestedTileUnderGridCollapse(BaseWarning):
         "examples/paged_attention.py, and examples/grouped_gemm_capacity.py "
         "with its guide in docs/grouped_gemm_capacity.md). Silence with "
         "ignore_warnings=[helion.exc.NestedTileUnderGridCollapse]."
+    )
+
+
+class OversizedThreadTensor(BaseWarning):
+    message = (
+        "A tensor of shape {0} holds {1} elements in each of {2} threads, more "
+        "than {3}: its registers spill, and LLVM and ptxas can take minutes to "
+        "compile the kernel's unrolled code. Loop over a smaller block of the "
+        "axis, or raise num_warps. Silence with "
+        "ignore_warnings=[helion.exc.OversizedThreadTensor]."
     )
 
 

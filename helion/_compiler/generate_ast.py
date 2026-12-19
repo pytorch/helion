@@ -1669,6 +1669,7 @@ def generate_ast(
                 # made: a power's scalar that one replaced is judged here.
                 with func:
                     refuse_replaced_power_scalars(func.device_ir)
+                CompileEnvironment.current().report_descriptor_refusals()
                 return module
             except policy.signals as signal:
                 # ``NO_RETRY`` has no signals: ``except ()`` catches nothing

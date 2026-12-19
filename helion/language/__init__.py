@@ -45,6 +45,7 @@ from .quantized_ops import (
 from .random_ops import rand as rand
 from .random_ops import rand4x as rand4x
 from .random_ops import randint as randint
+from .reduce_ops import histogram as histogram
 from .reduce_ops import reduce as reduce
 from .scan_ops import associative_scan as associative_scan
 from .scan_ops import cumprod as cumprod

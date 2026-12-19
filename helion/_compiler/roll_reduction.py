@@ -20,6 +20,7 @@ from ..language.memory_ops import load
 from ..language.memory_ops import prefetch
 from ..language.memory_ops import prefetch_is_bulk
 from ..language.reduce_ops import _reduce
+from ..language.reduce_ops import histogram
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
 from ..language.view_ops import split as hl_split
@@ -273,6 +274,20 @@ class ReductionRoller:
             raise NotImplementedError(
                 "hl.associative_scan operations are not compatible with reduction rolling"
             )
+
+        if node.target is histogram:
+            # The counts of every value land in one tensor of bins: rolled,
+            # either dim (the values' or the bins') would count one chunk an
+            # iteration with no carry. Refuse to roll -> stay persistent.
+            values = node.args[0]
+            assert isinstance(values, torch.fx.Node)
+            if self._count_rdim_axes_in_val(
+                node.meta.get("val")
+            ) or self._count_rdim_axes_in_val(values.meta.get("val")):
+                raise NotImplementedError(
+                    "hl.histogram operations are not compatible with reduction rolling"
+                )
+            return False
 
         if (
             node.target in _SELECTIONS

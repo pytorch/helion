@@ -381,6 +381,7 @@ from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
+from helion.autotuner.config_spec import CompilerSeeds
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import CuteVectorWidthSpec
 from helion.autotuner.config_spec import DotAxes
@@ -833,6 +834,7 @@ class TestAutotunerHeuristic(TestCase):
         env.backend_name = "triton"
         env.backend = TritonBackend()
         env.config_spec = MagicMock()
+        env.config_spec.seeds = seeds = CompilerSeeds()
         env.settings = Settings()
         heuristics = (
             FailingAutotunerHeuristic,
@@ -853,9 +855,9 @@ class TestAutotunerHeuristic(TestCase):
             configs = compiler_seed_configs(env, MagicMock())
 
         self.assertEqual([config.config for config in configs], [{"block_sizes": [64]}])
-        self.assertEqual(env.config_spec.compiler_default_config, configs[0])
+        self.assertEqual(seeds.compiler_default_config, configs[0])
         self.assertEqual(
-            env.config_spec.autotuner_heuristics,
+            seeds.autotuner_heuristics,
             [ValidAutotunerHeuristic.name, DuplicateAutotunerHeuristic.name],
         )
         self.assertIn(FailingAutotunerHeuristic.name, "\n".join(logs.output))
@@ -874,9 +876,11 @@ class TestAutotunerHeuristic(TestCase):
         env.backend_name = "triton"
         env.backend = TritonBackend()
         env.config_spec = MagicMock()
-        env.config_spec.autotuner_heuristics = ["stale"]
-        env.config_spec.autotuner_lead_seeds = [helion.Config(block_sizes=[64])]
-        env.config_spec.compiler_seed_timeout_retry_repetitions = 3
+        env.config_spec.seeds = seeds = CompilerSeeds(
+            compiler_seed_timeout_retry_repetitions=3,
+            autotuner_heuristics=["stale"],
+            autotuner_lead_seeds=[helion.Config(block_sizes=[64])],
+        )
         env.settings = Settings(disable_autotuner_heuristics=True)
 
         with patch(
@@ -886,9 +890,9 @@ class TestAutotunerHeuristic(TestCase):
             configs = compiler_seed_configs(env, MagicMock())
 
         self.assertEqual(configs, [])
-        self.assertEqual(env.config_spec.autotuner_heuristics, [])
-        self.assertEqual(env.config_spec.autotuner_lead_seeds, [])
-        self.assertIsNone(env.config_spec.compiler_seed_timeout_retry_repetitions)
+        self.assertEqual(seeds.autotuner_heuristics, [])
+        self.assertEqual(seeds.autotuner_lead_seeds, [])
+        self.assertIsNone(seeds.compiler_seed_timeout_retry_repetitions)
 
     def test_compiler_fact_hook_runs_once_before_disabled_return(self) -> None:
         fact_calls: list[tuple[object, object]] = []
@@ -1624,15 +1628,31 @@ class TestAutotunerHeuristic(TestCase):
                     out[tile] = x[tile]
                 return out
 
+            # A binding that ranks its seeds when they are asked for keys the
+            # facts of the heuristics eligible for it; one that ranks them at
+            # bind (exact input metadata under dynamic shapes) keys those that
+            # fired.  Here only ``heuristic_name`` is eligible, and it fires.
+            def eligible(
+                heuristic: type[AutotunerHeuristic], _env: object, _device_ir: object
+            ) -> bool:
+                return heuristic.name == heuristic_name
+
             def seed_configs(env: MagicMock, _device_ir: object) -> list[helion.Config]:
                 env.config_spec.autotuner_heuristics = [heuristic_name]
                 return []
 
             bounds = []
-            with patch(
-                "helion.runtime.kernel.compiler_seed_configs",
-                side_effect=seed_configs,
-            ):
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch(
+                        "helion.runtime.kernel.compiler_seed_configs",
+                        side_effect=seed_configs,
+                    )
+                )
+                for heuristic in heuristics:
+                    stack.enter_context(
+                        patch.object(heuristic, "is_eligible", classmethod(eligible))
+                    )
                 for args, num_sm in cases:
                     current_num_sm = num_sm
                     bounds.append(identity.bind(args))

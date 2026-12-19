@@ -8,9 +8,12 @@ its grid wait released, before it reads the launch state) and, per
 task of every root, ``(epoch << 32 | worker + 1, start, ready, end)``: ``ready``
 is when the task's last task-level scheduler wait ended. A continuation task
 runs inside the task whose arrival completed it, so its window nests there.
-Every word is written by a relaxed atomic max, so any thread or partition may
-stamp, repeats keep the latest time and a word left by an older launch never
-wins (a ring step word, whose clock field wraps, is exchanged instead).
+A word has one writer, which stamps it in program order, so a plain store
+keeps the latest time and replaces a word an older launch left (one this
+launch does not write stays earlier than its first entry).  An atomic issued
+on the task path would wait behind the memory operations in flight ahead of
+it.  A word several partitions stamp (``shared``: the gated group's pollers'
+readiness wait) keeps a relaxed atomic max.
 
 With ``megakernel_timeline_steps`` (K > 0) a ring kernel's partitions stamp too
 (``gluon_ring``): each task's words and each worker's (for its time before its
@@ -210,14 +213,14 @@ class Timeline:
             statement_from_string(
                 f"{self.base} = {self.buffer} + {index} % {EPOCHS} * {self.meta['section']}"
             ),
-            self._max(word, f"({index} << 32) | {_SMID}"),
-            self._max(f"{word} + 1", self.released),
+            self._write(word, f"({index} << 32) | {_SMID}"),
+            self._write(f"{word} + 1", self.released),
             # Until its first task, the worker's own partition record.
             *([self._mark(f"{word} + {WORKER_WORDS}")] if self.steps else []),
         ]
 
     def exit(self, worker: str) -> list[ast.stmt]:
-        return [self._max(f"{worker} * {WORKER_WORDS + self._record} + 2", _NOW)]
+        return [self._write(f"{worker} * {WORKER_WORDS + self._record} + 2", _NOW)]
 
     def task(
         self, root: int, task: str, epoch: str, worker: str, body: list[ast.stmt]
@@ -228,10 +231,10 @@ class Timeline:
         index = f"tl.cast({epoch}, tl.int64)"
         return [
             *([self._mark(f"{word} + {TASK_WORDS}")] if self.steps else []),
-            self._max(word, f"({index} << 32) | (tl.cast({worker}, tl.int64) + 1)"),
-            self._max(f"{word} + 1", _NOW),
+            self._write(word, f"({index} << 32) | (tl.cast({worker}, tl.int64) + 1)"),
+            self._write(f"{word} + 1", _NOW),
             *body,
-            self._max(f"{word} + 3", _NOW),
+            self._write(f"{word} + 3", _NOW),
         ]
 
     def ready(self, root: int, task: str, body: list[ast.stmt]) -> None:
@@ -270,7 +273,7 @@ class Timeline:
                 stamps.append(pending)
             for index in reversed(stamps):
                 block.insert(
-                    index + 1, self._max(f"{self._task_word(root, task)} + 2", _NOW)
+                    index + 1, self._write(f"{self._task_word(root, task)} + 2", _NOW)
                 )
 
     def _task_word(self, root: int, task: str) -> str:
@@ -305,14 +308,17 @@ class Timeline:
             )
         return self.firsts[channel]
 
-    def part(self, name: str, value: str = _NOW) -> ast.stmt:
-        """Stamp the running task's word ``name`` (``PART_NAMES``)."""
-        return self._max(f"{self.mark} + {PART_NAMES.index(name)}", value)
+    def part(self, name: str, value: str = _NOW, *, shared: bool = False) -> ast.stmt:
+        """Stamp the running task's word ``name`` (``PART_NAMES``), ``shared``
+        by several partitions."""
+        return self._write(
+            f"{self.mark} + {PART_NAMES.index(name)}", value, shared=shared
+        )
 
     def step(self, channel: int, step: str, name: str, value: str = _NOW) -> ast.stmt:
         """Stamp word ``name`` (``STEP_WORDS``) of ``channel``'s step ``step`` of
         the running task, unless past its first ``steps``."""
-        return self._max(
+        return self._write(
             self.step_word(channel, step, name), value, self.capped(channel, step)
         )
 
@@ -341,12 +347,19 @@ class Timeline:
         """Read the clock into ``held(key)``."""
         return statement_from_string(f"{self.held(key)} = {_NOW}")
 
-    def _max(self, offset: str, value: str, mask: str | None = None) -> ast.stmt:
-        masked = "" if mask is None else f"mask={mask}, "
-        return statement_from_string(
-            f"{self._stamp_name()} = tl.atomic_max({self.base} + ({offset}), {value}, {masked}"
-            "sem='relaxed', scope='gpu')"
+    def _write(
+        self, offset: str, value: str, mask: str | None = None, *, shared: bool = False
+    ) -> ast.stmt:
+        """Write ``value`` at ``offset`` (the module docstring): stored, or the
+        relaxed atomic max of a word ``shared`` by several writers."""
+        masked = "" if mask is None else f", mask={mask}"
+        word = f"{self.base} + ({offset})"
+        call = (
+            f"tl.atomic_max({word}, {value}{masked}, sem='relaxed', scope='gpu')"
+            if shared
+            else f"tl.store({word}, {value}{masked})"
         )
+        return statement_from_string(f"{self._stamp_name()} = {call}")
 
 
 def _blocks(body: list[ast.stmt]) -> Iterator[list[ast.stmt]]:
