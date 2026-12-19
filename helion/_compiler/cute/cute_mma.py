@@ -3233,9 +3233,10 @@ def host_function_matmul_operands_tma_provable(
     views are thereby proven exactly as codegen proves them, through their
     input's recorded base alignment.
 
-    The facts hooks run both under the binding's active environment and
-    outside any (``compiler_seed_configs`` called directly), while the MMA
-    analysis reads the current one, so ``env`` is entered when none is active.
+    The facts hooks run both under the binding's active environment and,
+    when a test calls a heuristic's hooks directly, outside any, while the
+    MMA analysis reads the current one, so ``env`` is entered when none is
+    active.
     """
     device_ir = host_function.device_ir
     with _host_function_tma_proof_scope(env, host_function):
