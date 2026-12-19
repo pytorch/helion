@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import enum
 import functools
 import hashlib
@@ -11,9 +12,12 @@ import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Generic
 from typing import Iterator
 from typing import NamedTuple
+from typing import TypeVar
 from typing import cast
+from typing import overload
 import warnings
 
 import torch
@@ -1197,7 +1201,84 @@ class SearchDimensionInfo(NamedTuple):
     num_items: int
 
 
+_SeedFieldT = TypeVar("_SeedFieldT")
+
+
+@dataclasses.dataclass(slots=True)
+class CompilerSeeds:
+    """All the compiler seed ranking sets (``rank_compiler_seed_configs``, its
+    heuristics and the backend's postprocessing included): a config spec's
+    ``seeds`` and its fields of these names (``_CompilerSeedField``), ranked
+    first where deferred: a reader sees what an eager ranking would leave."""
+
+    compiler_default_config: helion.Config | None = None
+    compiler_seed_configs: list[helion.Config] = dataclasses.field(default_factory=list)
+    # A compiler may request complete initial coverage of its normalized
+    # seeds after the unchanged nominal and declared-coverage population.
+    compiler_seed_overflow_requested: bool = False
+    # Compiler paths can opt their seeds into a single bounded timeout
+    # retry. ``None`` leaves all benchmark behavior unchanged.
+    compiler_seed_timeout_retry_repetitions: int | None = None
+    autotuner_heuristics: list[str] = dataclasses.field(default_factory=list)
+    # Seeds the compiler ranks first, in its order: its structural pick
+    # for this kernel among the seeds it emits. ``HeuristicSearch``, which
+    # times only some of the seeds, takes these right after a promoted
+    # default; no other search reads them. They are part of the
+    # persistent cache identity (``cache_fingerprint_hash``).
+    autotuner_lead_seeds: list[helion.Config] = dataclasses.field(default_factory=list)
+    # Set by the CuTe seed postprocessing when the compiler seeds held
+    # seeds of the gathered pipeline (``cute_collective_compute``
+    # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
+    # are searchable then. It withholds the seeds from a binding whose
+    # operand layouts the pipeline's proof refuses
+    # (``withhold_unproved_gathered_seeds``), and knobs that only the kept
+    # seeds opened would change the search space with the operands' sizes
+    # and alignment.
+    cute_gathered_mma_seeded: bool = False
+
+
+class _CompilerSeedField(Generic[_SeedFieldT]):
+    """A config spec's field of its ``seeds`` (``CompilerSeeds``)."""
+
+    def __set_name__(self, owner: type[ConfigSpec], name: str) -> None:
+        self._name = name
+
+    @overload
+    def __get__(
+        self, spec: None, owner: type[ConfigSpec]
+    ) -> _CompilerSeedField[_SeedFieldT]: ...
+
+    @overload
+    def __get__(self, spec: ConfigSpec, owner: type[ConfigSpec]) -> _SeedFieldT: ...
+
+    def __get__(
+        self, spec: ConfigSpec | None, owner: type[ConfigSpec]
+    ) -> _SeedFieldT | _CompilerSeedField[_SeedFieldT]:
+        return self if spec is None else getattr(spec.seeds, self._name)
+
+    def __set__(self, spec: ConfigSpec, value: _SeedFieldT) -> None:
+        setattr(spec.seeds, self._name, value)
+
+    def __delete__(self, spec: ConfigSpec) -> None:
+        # ``unittest.mock.patch.object`` deletes the field to restore it.
+        delattr(spec.seeds, self._name)
+
+
 class ConfigSpec:
+    compiler_default_config: _CompilerSeedField[helion.Config | None] = (
+        _CompilerSeedField()
+    )
+    compiler_seed_configs: _CompilerSeedField[list[helion.Config]] = (
+        _CompilerSeedField()
+    )
+    compiler_seed_overflow_requested: _CompilerSeedField[bool] = _CompilerSeedField()
+    compiler_seed_timeout_retry_repetitions: _CompilerSeedField[int | None] = (
+        _CompilerSeedField()
+    )
+    autotuner_heuristics: _CompilerSeedField[list[str]] = _CompilerSeedField()
+    autotuner_lead_seeds: _CompilerSeedField[list[helion.Config]] = _CompilerSeedField()
+    cute_gathered_mma_seeded: _CompilerSeedField[bool] = _CompilerSeedField()
+
     def __init__(
         self,
         *,
@@ -1698,15 +1779,6 @@ class ConfigSpec:
         # collective marker; the ``cute_collective_*`` fragments then stay out
         # of the search surface while normalization keeps their defaults.
         self.cute_collective_knobs_enabled: bool = True
-        # Set by the CuTe seed postprocessing when the compiler seeds held
-        # seeds of the gathered pipeline (``cute_collective_compute``
-        # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
-        # are searchable then. It withholds the seeds from a binding whose
-        # operand layouts the pipeline's proof refuses
-        # (``withhold_unproved_gathered_seeds``), and knobs that only the kept
-        # seeds opened would change the search space with the operands' sizes
-        # and alignment.
-        self.cute_gathered_mma_seeded: bool = False
         self.has_pallas_inner_loops: bool = False
         # Set by the Pallas graph lowering when an inner-loop dot can consume
         # an f32 producer directly instead of its explicit bf16/f16 cast.
@@ -2263,24 +2335,12 @@ class ConfigSpec:
         self._override_refusal_warned = False
         # Whether ``warn_wide_persistent_rows_refused`` has warned.
         self._wide_row_refusal_warned = False
-        self.compiler_default_config: helion.Config | None = None
-        self.compiler_seed_configs: list[helion.Config] = []
-        # A compiler may request complete initial coverage of its normalized
-        # seeds after the unchanged nominal and declared-coverage population.
-        self.compiler_seed_overflow_requested: bool = False
+        # A ranking that waits until the seeds are used (``defer_compiler_seeds``).
+        self._deferred_compiler_seeds: Callable[[], None] | None = None
+        self._seeds = CompilerSeeds()
         self._compiler_coverage_groups: tuple[CompilerCoverageGroup, ...] = ()
         self._compiler_coverage_fields: tuple[tuple[str | int, ...], ...] = ()
         self.cute_matmul_min_blocks_search_enabled: bool = False
-        # Compiler paths can opt their seeds into a single bounded timeout
-        # retry. ``None`` leaves all benchmark behavior unchanged.
-        self.compiler_seed_timeout_retry_repetitions: int | None = None
-        self.autotuner_heuristics: list[str] = []
-        # Seeds the compiler ranks first, in its order: its structural pick
-        # for this kernel among the seeds it emits. ``HeuristicSearch``, which
-        # times only some of the seeds, takes these right after a promoted
-        # default; no other search reads them. They are part of the
-        # persistent cache identity (``cache_fingerprint_hash``).
-        self.autotuner_lead_seeds: list[helion.Config] = []
         self.matmul_facts: list[MatmulFact] = []
         # Whole-kernel composed contraction fact (built for ANY kernel with >=1
         # matmul fact); both matmul front ends read it so workload analysis is
@@ -4410,6 +4470,20 @@ class ConfigSpec:
             ", ".join(f"reduction_loops[{i}]" for i in slots),
             lines[0] if lines else type(refusal).__name__,
         )
+
+    def defer_compiler_seeds(self, rank: Callable[[], None]) -> None:
+        """Have ``rank`` set the ``seeds`` when they are first used, not now: a
+        binding that can wait (``deferred_seed_facts``) spends the ranking only
+        on a default config or a search."""
+        self._deferred_compiler_seeds = rank
+
+    @property
+    def seeds(self) -> CompilerSeeds:
+        """The compiler seed ranking's fields, ranked first where deferred."""
+        if (rank := self._deferred_compiler_seeds) is not None:
+            self._deferred_compiler_seeds = None  # (the ranking reads its seeds)
+            rank()
+        return self._seeds
 
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())
