@@ -291,19 +291,23 @@ against 5.25 us), and about the same once every flush is followed by the
 sweep. The option is off by default,
 and searches with it keep their winners apart in the autotune cache.
 
-On the CuTe backend many configs generate the same code: they differ only
-in settings the code does not depend on.  A CuTe search does not time a
-candidate whose generated code an earlier candidate of the search already
-produced: the repeat takes the earlier candidate's reading.  Outside the
-flash search, which keeps its own policy for such repeats, a repeat is
-also not recorded for the shortlist, in the initial population as in every
-later batch, and a seed or default config that is one passes its place
-among the finalists to the config that holds its kernel, so the finalists
-are distinct kernels.  Two kinds of search keep every config a candidate of
-its own, re-timed and shortlisted as one: a search over several argument
-sets (a repeat there only saves the first timing of a shape whose code it
-repeats), and a search in a process where `torch.distributed` is
-initialized, which times every config.
+Several CuTe configs can generate the same program. When
+`torch.distributed` is initialized, every rank times every config.
+Each config remains a separate candidate for the shortlist, even when
+two configs happen to generate identical code on one rank.
+
+Without distributed execution, the search can reuse a program's first
+successful timing. The flash search has its own policy for repeats.
+For other single-input searches, the shortlist keeps one config per
+program. If a seed or default repeats a program, the config representing
+that program inherits its place among the finalists.
+
+A multi-input search keeps a separate result and shortlist entry for
+each config. Two configs may generate identical code on one input and
+different code on another. Outside the flash search, each verification
+round takes a fresh timing of each distinct CuTe program on each input.
+Configs that produce the same program on that input share its successful
+timing for that round.
 
 If you supply `autotune_benchmark_fn`, return one time in milliseconds for
 each callable. A nonpositive value or NaN leaves the previous reading in

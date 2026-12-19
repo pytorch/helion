@@ -2960,12 +2960,13 @@ class PopulationBasedSearch(BaseSearch):
         until the final selection: those of an initial population, and of
         the differential-evolution and LLM-guided searches.
 
-        Two providers of such a backend report no aliases: the one of a
-        multi-shape search, whose ``benchmark`` results are joint readings
-        of every shape, and a local one once torch.distributed is
-        initialized, where every rank keeps the same benchmark loop.  There
-        every config stays a candidate of its own and is timed as one, and
-        none of the above is switched on.
+        A multi-shape search reports no joint aliases. Each config keeps
+        its own joint result and its own place on the shortlist.
+        During verification a child can share a timing between configs
+        that emit identical code on its input.
+        With torch.distributed initialized, providers also report no
+        aliases. Every rank times every config to keep the benchmark
+        collectives in order.
         """
         return bool(
             self.config_spec.backend.collapses_generated_source_aliases(
@@ -8214,8 +8215,8 @@ class PopulationBasedSearch(BaseSearch):
         kernel, in ``members`` and in the population, has the reading its
         holder has: an alias that a re-timing leaves out (a polish round
         verifies its candidates, ``compare`` a pair) does not keep a reading
-        its kernel no longer has.  In a search that keeps its aliases every
-        member is timed, as before.
+        its kernel no longer has. For multi-shape searches we pass all
+        members to the provider, which checks for repeats per input.
         """
         if not self._collapses_source_aliases():
             self.rebenchmark([*members], desc=desc, allow_single=allow_single)

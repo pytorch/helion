@@ -657,7 +657,7 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(provider._autotune_metrics.num_unique_sources, 2)
         self.assertEqual(provider._autotune_metrics.num_source_deduplications, 2)
 
-    def _deduplicating_provider(self, timings):
+    def _deduplicating_provider(self, timings, *, collapse=False):
         """A stub provider that deduplicates generated sources, on a kernel
         whose configs with an even ``block_sizes[0]`` are one source and
         whose timings come from ``timings`` in order."""
@@ -666,6 +666,7 @@ class TestAutotuneBudget(TestCase):
             classify_autotune_exception=lambda error: None,
             generated_source_hash=lambda fn: fn.source_hash,
             should_deduplicate_generated_sources=lambda config_spec: True,
+            collapses_generated_source_aliases=lambda config_spec: collapse,
         )
 
         def compile_config(config, allow_print):
@@ -682,9 +683,8 @@ class TestAutotuneBudget(TestCase):
 
     @pytest.mark.cpu_only
     def test_fresh_source_timings_time_a_source_the_provider_holds(self) -> None:
-        """A provider that deduplicates settles a config whose source it has
-        timed with that first reading; inside ``fresh_source_timings`` every
-        config is timed, and the record is the first reading afterwards."""
+        """Without alias collapse, a fresh batch times each config and preserves
+        the original reading for later exploration."""
         provider = self._deduplicating_provider([1.0, 3.0, 1.5, 1.6, 3.5])
         configs = [helion.Config(block_sizes=[size]) for size in (2, 3, 4)]
 
@@ -740,16 +740,7 @@ class TestAutotuneBudget(TestCase):
             self.assertFalse(provider._effective_source_dedup_enabled())
             self.assertFalse(provider.settles_source_aliases())
 
-    @pytest.mark.cpu_only
-    def test_multi_shape_rebenchmark_times_sources_its_children_hold(self) -> None:
-        """The children of a multi-shape search deduplicate generated
-        sources on a backend that asks for it.  A re-timing of the joint
-        configs still times every shape of every config: it does not come
-        back with the children's first readings."""
-        children = [
-            self._deduplicating_provider([1.0, 3.0, 1.5, 3.5, 1.6]),
-            self._deduplicating_provider([2.0, 6.0, 3.0, 7.0, 3.2]),
-        ]
+    def _multi_shape_provider(self, children):
         provider = MultiShapeBenchmarkProvider.__new__(MultiShapeBenchmarkProvider)
         provider.kernel = children[0].kernel
         provider.settings = children[0].settings
@@ -767,6 +758,78 @@ class TestAutotuneBudget(TestCase):
         provider._collect_effective_source_repairs = False
         provider._original_configs_by_materialized_key = {}
         provider._anchor_fns_by_materialized_key = {}
+        return provider
+
+    @pytest.mark.cpu_only
+    def test_multi_shape_rebenchmark_shares_only_fresh_readings_per_shape(self) -> None:
+        """Configs sharing one shape may differ on the next. Each round retimes both."""
+        first = self._deduplicating_provider([1.0, 3.0, 5.0], collapse=True)
+        second = self._deduplicating_provider(
+            [2.0, 4.0, 6.0, 8.0, 10.0, 12.0], collapse=True
+        )
+        compile_config = second.kernel.compile_config
+
+        def distinct(config, allow_print):
+            fn = compile_config(config, allow_print)
+            # The first config emits the same source on both inputs but
+            # must get a separate timing on each.
+            if config.block_sizes[0] == 4:
+                fn.source_hash = "other"
+            return fn
+
+        second.kernel.compile_config = distinct
+        provider = self._multi_shape_provider([first, second])
+        configs = [helion.Config(block_sizes=[n]) for n in (2, 4)]
+        initial = provider.benchmark(configs)
+        self.assertEqual([r.per_shape for r in initial], [(1.0, 2.0), (1.0, 4.0)])
+        provider.log = Mock(trace_enabled=True)
+        for expected in ([6.0, 8.0], [10.0, 12.0]):
+            self.assertEqual(
+                provider.rebenchmark(configs, [2.0, 4.0], desc="confirm"), expected
+            )
+        # Reusing a reading on only one input still leaves a timed trial.
+        self.assertEqual(
+            [c.args[0].status for c in provider.log.record_trace_entry.call_args_list],
+            ["ok"] * 4,
+        )
+        self.assertEqual(first._benchmark_function.call_count, 3)
+        self.assertEqual(second._benchmark_function.call_count, 6)
+        self.assertEqual(
+            provider.args.measurements[repr(configs[1])],
+            ((5.0, 12.0), 12.0, ("deduplicated", "ok")),
+        )
+        # Ordinary exploration still uses its original measurements.
+        later = provider.benchmark(configs)
+        self.assertEqual([r.per_shape for r in later], [(1.0, 2.0), (1.0, 4.0)])
+
+    @pytest.mark.cpu_only
+    def test_multi_shape_rebenchmark_keeps_failures_and_unknown_sources(self) -> None:
+        """A failed job stays failed. Only later successful readings can be shared."""
+        child = self._deduplicating_provider([math.inf, 1.0, 2.0, 4.0], collapse=True)
+        child.config_spec.backend.generated_source_hash = lambda fn: (
+            "same" if fn.source_hash == "even" else None
+        )
+        provider = self._multi_shape_provider([child])
+        provider.log = Mock(trace_enabled=True)
+        configs = [helion.Config(block_sizes=[n]) for n in (2, 4, 6, 1, 3)]
+        times = provider.rebenchmark(configs, [0.5] * len(configs), desc="verify")
+        self.assertEqual(times, [math.inf, 1.0, 1.0, 2.0, 4.0])
+        self.assertEqual(
+            [c.args[0].status for c in provider.log.record_trace_entry.call_args_list],
+            ["error", "ok", "deduplicated", "ok", "ok"],
+        )
+        self.assertFalse(child._effective_source_results)
+        self.assertFalse(child._pending_effective_source_failures)
+        self.assertFalse(child.take_effective_source_repairs())
+
+    @pytest.mark.cpu_only
+    def test_multi_shape_rebenchmark_times_sources_its_children_hold(self) -> None:
+        """Without alias collapse, verification times every config on every shape."""
+        children = [
+            self._deduplicating_provider([1.0, 3.0, 1.5, 3.5, 1.6]),
+            self._deduplicating_provider([2.0, 6.0, 3.0, 7.0, 3.2]),
+        ]
+        provider = self._multi_shape_provider(children)
         configs = [helion.Config(block_sizes=[size]) for size in (2, 3, 4)]
 
         first = provider.benchmark(configs)
