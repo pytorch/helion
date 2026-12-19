@@ -125,6 +125,10 @@ def test_host_loop_storage_rebinding_preserves_original_loops(
             "partial = hl.full([row, column], 1, dtype=torch.float32)",
         ),
         ("dtype=torch.float32", "dtype=torch.float64"),
+        ("dtype=torch.float32", "dtype=torch.float16"),
+        ("value * 1.25 + 2", "value + hl.zeros([column], dtype=torch.float32)"),
+        ("value * 1.25 + 2", "value + source[column]"),
+        ("value * 1.25 + 2", "value + jagged.index[:, None].to(torch.float32)"),
         (
             "(value * 1.25 + 2).sum(dim=1)",
             "(value * 1.25 + 2).sum(dim=1, dtype=torch.float64)",
@@ -174,8 +178,41 @@ def test_rewrite_declines_unproved_reduction_and_memory_contracts(
     assert result.value.changed == 0
 
 
+@pytest.mark.parametrize("rebound", [False, True])
+def test_prelude_promotion_is_resolved_only_at_a_stable_use(
+    tmp_path: Path, rebound: bool
+) -> None:
+    source = textwrap.dedent(inspect.getsource(_joint_sum))
+    if rebound:
+        source = source.replace("dtype=torch.float32", "dtype=acc_dtype")
+        prelude = "acc_dtype = torch.promote_types(x.dtype, torch.float32)"
+        source = source.replace(
+            "    return out", "    acc_dtype = torch.float64\n    return out"
+        )
+    else:
+        # An unrelated promotion with a local operand cannot prevent
+        # flattening a reduction whose dtype is known independently.
+        prelude = "dt = x.dtype\n    acc_dtype = torch.promote_types(dt, torch.float32)"
+    source = source.replace("    for row in", f"    {prelude}\n    for row in")
+    path = tmp_path / "promotion.py"
+    path.write_text(source)
+    namespace = dict(_joint_sum.__globals__)
+    exec(compile(source, str(path), "exec"), namespace)
+    kernel = helion.kernel(
+        namespace["_joint_sum"],
+        backend="cute",
+        cute_flatten_nested_reductions=True,
+        autotune_effort="none",
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            kernel, (torch.empty((731, 69)), torch.empty(18, dtype=torch.int64))
+        )
+    assert len(bound.config_spec.block_sizes) == (5 if rebound else 3)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
-def test_original_reduction_precision_is_required(dtype: torch.dtype) -> None:
+def test_flattening_requires_promoted_float32_statistics(dtype: torch.dtype) -> None:
     def decide(host):
         raise _Decision(flatten_nested_reductions(host))
 
@@ -194,10 +231,29 @@ def test_original_reduction_precision_is_required(dtype: torch.dtype) -> None:
             kernel,
             (torch.empty((731, 69), dtype=dtype), torch.empty(18, dtype=torch.int64)),
         )
-    assert result.value.changed == 0
+    assert result.value.changed == (0 if dtype == torch.float64 else 2)
 
 
 CUDA_DEVICE = "cuda"
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_promoted_half_reduction_flattens_without_overflow() -> None:
+    values = torch.full((16, 8), 16384, device=CUDA_DEVICE, dtype=torch.float16)
+    values[8:] = -16384
+    offsets = torch.tensor([0, 16], device=CUDA_DEVICE)
+    args = (values, offsets, 1e-6)
+    kernel = helion.kernel(
+        jagged_layer_norm_kernel.fn,
+        backend="cute",
+        cute_flatten_nested_reductions=True,
+        autotune_effort="none",
+    )
+    bound = kernel._bind_isolated(args)
+    assert len(bound.config_spec.block_sizes) == 4
+    bound.set_config(helion.Config(block_sizes=[1, 64, 64, 64]))
+    torch.testing.assert_close(bound(*args), values.sign())
 
 
 @pytest.mark.cuda

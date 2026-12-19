@@ -130,12 +130,7 @@ def jagged_mean_kernel(
     x_feature_counts: torch.Tensor,  # [num_rows] - number of features per row
     max_M: int,  # Maximum number of features
 ) -> torch.Tensor:
-    """
-    ``jagged_mean_kernel`` for the CuTe backend, with only the rows on the
-    launch grid: the same arguments and result, but half-precision values add
-    up in their own dtype (KNOWN_GAPS.md,
-    cute-jagged-example-kernels-statistics).
-    """
+    """Compute jagged mean on CuTe with only rows on the launch grid."""
     # Floating-point values only (torch.mean rejects integers too), checked
     # on the host by dtype, a form CuTe's flatten_nested_reductions accepts.
     assert x_data.dtype in (
@@ -150,6 +145,7 @@ def jagged_mean_kernel(
 
     # Flatten x_data for easier indexing
     x_flat = x_data.view(-1)
+    acc_dtype = torch.promote_types(x_data.dtype, torch.float32)
 
     # Process rows in tiles
     for tile_b in hl.tile(num_rows):
@@ -159,7 +155,7 @@ def jagged_mean_kernel(
         feature_counts = x_feature_counts[tile_b]
 
         for tile_m in hl.jagged_tile(feature_counts):
-            row_sums = hl.zeros([tile_b, tile_m], dtype=x_data.dtype)
+            row_sums = hl.zeros([tile_b, tile_m], dtype=acc_dtype)
 
             for tile_k in hl.jagged_tile(nnz):
                 flat_indices = (starts[:, None] + tile_k.index[None, :])[
@@ -168,12 +164,12 @@ def jagged_mean_kernel(
                 flat_indices = flat_indices + tile_m.index[None, None, :]
 
                 x_slice = hl.load(x_flat, [flat_indices])
-                row_sums = row_sums + x_slice.sum(dim=1)
+                row_sums = row_sums + x_slice.to(acc_dtype).sum(dim=1)
 
-            nnz_float = nnz.to(x_data.dtype)
+            nnz_float = nnz.to(acc_dtype)
             nnz_expanded = nnz_float[:, None]
             result = torch.where(nnz_expanded > 0, row_sums / nnz_expanded, 0.0)
-            out[tile_b, tile_m] = result
+            out[tile_b, tile_m] = result.to(x_data.dtype)
 
     return out
 
