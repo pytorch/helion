@@ -29,6 +29,7 @@ import torch
 
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute import flash_knobs
 from helion._compiler.cute.attention_plan import DENSE_SCORE_KIND
 from helion._compiler.cute.attention_plan import causal_score_plan
@@ -15166,7 +15167,14 @@ class TestCuteBackend(TestCase):
                     )
                     self.assertIn("tcgen05_aux_rowvec_smem_layout_", code)
                     self.assertIn(f"cute.make_layout(({bn},), stride=(1,))", code)
-                    self.assertIn("alloc_smem(cutlass.Float32", code)
+                    expected_alloc = (
+                        "SmemAllocator().allocate_array(cutlass.Float32"
+                        if cutedsl_compat.requires_dynamic_tcgen05_smem(
+                            torch.device(DEVICE)
+                        )
+                        else "alloc_smem(cutlass.Float32"
+                    )
+                    self.assertIn(expected_alloc, code)
 
     def test_matmul_mma_tcgen05_fp8_four_cta_rowvec_scale_staging(self) -> None:
         """The bm256 cluster-N=2 rowvec staging path is numerically correct."""
@@ -15268,11 +15276,16 @@ class TestCuteBackend(TestCase):
                     f"cute.make_layout(({bn},), stride=(1,))",
                     code,
                 )
-                self.assertIn(
-                    "tcgen05_aux_rowvec_smem_ptr_0 = cute.arch.alloc_smem("
-                    "cutlass.Float32",
-                    code,
+                expected_ptr_alloc = (
+                    "tcgen05_aux_rowvec_smem_ptr_0 = "
+                    "cutlass.utils.SmemAllocator().allocate_array(cutlass.Float32"
+                    if cutedsl_compat.requires_dynamic_tcgen05_smem(
+                        torch.device(DEVICE)
+                    )
+                    else "tcgen05_aux_rowvec_smem_ptr_0 = "
+                    "cute.arch.alloc_smem(cutlass.Float32"
                 )
+                self.assertIn(expected_ptr_alloc, code)
                 # One cooperative copy (128 threads, or whole warps of one
                 # element for rows narrower than 128) converts the row before
                 # the epilogue barrier that publishes it, all ahead of the
@@ -15333,7 +15346,12 @@ class TestCuteBackend(TestCase):
                 tcgen05_aux_load_placement="pre_acc_wait",
             )
             code = cute_matmul_mma_epilogue.bind((x, y, bias)).to_code(config)
-            self.assertIn("alloc_smem(cutlass.Float32", code)
+            expected_alloc = (
+                "SmemAllocator().allocate_array(cutlass.Float32"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "alloc_smem(cutlass.Float32"
+            )
+            self.assertIn(expected_alloc, code)
             self.assertIn("(cute.make_layout(128), cute.make_layout(32))", code)
             # With the subtile comes the explicit-store family's no-unroll K
             # loop, on the TMA warp and on the MMA warp.
