@@ -194,6 +194,9 @@ _CASES = [
     pytest.param(
         "plain", _SHAPE, {"cute_scaled_retain_rhs": "stream"}, id="plain-streamed"
     ),
+    pytest.param(
+        "plain", _SHAPE, {"cute_scaled_retain_rhs": 2}, id="plain-live-row-cache"
+    ),
     pytest.param("plain", _DEEP, _OVERLAP, id="plain-overlap"),
     pytest.param("leading", _SHAPE, {}, id="leading"),
     pytest.param(

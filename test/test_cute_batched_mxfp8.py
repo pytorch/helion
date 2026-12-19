@@ -14,6 +14,7 @@ import inspect
 import re
 import sys
 from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 import torch
@@ -2276,6 +2277,20 @@ def test_a_window_program_without_its_proof_declines(
         bound.to_code(batched_mxfp8_config(**dict(overrides)))
 
 
+def test_row_share_seed_uses_the_gate_window() -> None:
+    bound, _ = _bound(
+        "glu8_mx16", (("e", 4), ("m", 128), ("k", 1024), ("columns", 768))
+    )
+    with cpu_target():
+        (seed,) = (
+            candidate
+            for candidate in bound.config_spec.compiler_seed_configs
+            if candidate.get("cute_scaled_retain_rhs") == 2
+        )
+        (plan,) = wrapper_plans(bound.to_code(seed))
+    assert plan["epilogue_n"] == 32 and plan["retain_rhs"] == 2
+
+
 def test_a_window_program_on_a_fixed_column_tile_keeps_its_starts() -> None:
     """A column tile the kernel fixes is no entry of ``block_sizes``, so no
     start adjusts it to whole windows: the starts and the native default of
@@ -2503,6 +2518,12 @@ def test_search_vocabulary_of_the_batched_format() -> None:
 
     base = {"cute_scaled_mma": True}
     assert normalize(dict(base), fix=False)["cute_scaled_prepare"] == "fused"
+    # A worker that moves between products cannot choose a single hint
+    # from the first product's live rows.
+    pooled = base | {"cute_scaled_persistent": "pooled", "cute_scaled_retain_rhs": 2}
+    with pytest.raises(exc.InvalidConfig, match="non-pooled"):
+        normalize(dict(pooled), fix=False)
+    assert "cute_scaled_retain_rhs" not in normalize(pooled, fix=True)
     # Shared memory bounds the ring at this format's bytes: six stages of
     # the 128 x 128 E4M3 tile (33,792 bytes each), three of the 128 x 256
     # tile (67,584), where NVFP4's 36,864 leave room for five.
@@ -2924,6 +2945,11 @@ def test_search_starts_of_deep_slabs_and_quantized_gates() -> None:
         and seed["cute_scaled_accumulator_stages"] == 2
         for seed in quantized
     )
+    # Even if 192 divides N, the fixed column block only offers the
+    # standard widths. Neither the window nor the row-share start may ask for it.
+    shape = (("e", 4), ("m", 128), ("k", 1024), ("columns", 768))
+    fixed = _seeds("glu8_mx_fixed", shape)
+    assert fixed and all(s["cute_scaled_tile_n"] != 192 for s in fixed)
     narrow = _seeds("glu8_mx16", (("m", 137), ("k", 256), ("columns", 256)))
     assert _schedule(narrow[0]) == (1, 256, 128, 2, True)
     assert narrow[0]["cute_scaled_epilogue_teams"] == 4
@@ -3140,6 +3166,8 @@ def _entry_ir(
     shape: tuple[tuple[str, int], ...],
     out_align: int = 16,
     ptx: Path | None = None,
+    *,
+    args: tuple | None = None,
 ) -> str:
     """The IR of the plan's kernel, traced for SM103 without a device, its
     destination's pointer at ``out_align`` bytes (the launch takes that from
@@ -3149,7 +3177,8 @@ def _entry_ir(
     cute = pytest.importorskip("cutlass.cute")
     dsl = pytest.importorskip("cutlass.cutlass_dsl")
     driver = pytest.importorskip("cuda.bindings.driver")
-    _, args = _bound(form, shape)
+    if args is None:
+        _, args = _bound(form, shape)
     roles = _roles(plan, args)
     roles["workspace"] = torch.empty(1, dtype=torch.uint8)
     dtypes = {
@@ -3246,22 +3275,47 @@ def test_initial_operand_probes_require_a_nonempty_k_prefix(
 
 
 @pytest.mark.slow
+def test_row_share_sign_extends_int32_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For [-1, 0, 3] a zero extension reverses both half-share decisions."""
+    arith = pytest.importorskip("cutlass._mlir.dialects.arith")
+    _, args = _bound("plain")
+    narrow = (*args[:5], torch.empty_like(args[5], dtype=torch.int32), *args[6:])
+    with cpu_target():
+        bound = cpu_bind(_NARROW_INDICES, narrow)
+        (plan,) = wrapper_plans(
+            bound.to_code(batched_mxfp8_config(cute_scaled_retain_rhs=2))
+        )
+
+    retain = block_scaled_runtime._retain_batch_weights
+    seen = []
+
+    def check(*values: Any) -> object:
+        for offset in values[:4]:
+            seen.append(isinstance(offset.ir_value().owner.opview, arith.ExtSIOp))
+        return retain(*values)
+
+    monkeypatch.setattr(block_scaled_runtime, "_retain_batch_weights", check)
+    _entry_ir(plan, "plain", (), args=narrow)
+    assert seen == [True] * 4
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("value", "policies"),
     [
         (False, []),
         (True, ["l2_policy_evict_last"]),
         (RHS_STREAM, ["l2_policy_evict_first"]),
+        (2, ["l2_policy_evict_last", "l2_policy_evict_first"]),
     ],
 )
 def test_the_weight_loads_carry_the_chosen_cache_policy(
-    value: bool | str, policies: list[str], monkeypatch: pytest.MonkeyPatch
+    value: bool | str | int, policies: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The traced producer creates the L2 policy of its weight loads once,
-    and no other: none by default, the one that keeps the payload, and the
-    one that gives it up first where the weights of another contraction of
-    the call are the ones L2 should keep. (The compiled module holds only
-    the device's code, so the trace's own calls are the evidence.)"""
+    """The trace builds no hint by default, one for a fixed policy and
+    both for a row share. Observe the constructors during tracing because
+    the compiled module only holds the device code.
+    """
     created = []
 
     def recording(name: str, real: Callable[[], object]) -> Callable[[], object]:
@@ -3278,7 +3332,7 @@ def test_the_weight_loads_carry_the_chosen_cache_policy(
         monkeypatch.setattr(block_scaled_runtime, name, recording(name, real))
     overrides = (("cute_scaled_retain_rhs", value),) if value else ()
     plan = _plan("plain", overrides)
-    assert plan.get("retain_rhs", False) is (value is True)
+    assert plan.get("retain_rhs", False) == (False if value == RHS_STREAM else value)
     assert plan.get("stream_rhs", False) is (value == RHS_STREAM)
     assert "tcgen05" in _entry_ir(plan, "plain", ())
     assert created == policies

@@ -2177,9 +2177,19 @@ def test_gated_column_proof(form: str) -> None:
                 bound.to_code(batched_config())
 
 
+def test_rhs_retention_uses_the_product_and_total_prefix_spans() -> None:
+    retain = block_scaled_runtime._retain_batch_weights
+    # Offset 37, total 300. The second product straddles a quarter.
+    assert not retain(37, 337, 100, 174, 4)
+    assert retain(37, 337, 100, 175, 4)
+    assert retain(37, 337, 100, 176, 4)
+    assert not retain(37, 338, 100, 175, 4)
+    assert not retain(37, 37, 37, 37, 2)
+    assert retain(0, 300, 0, 200, 2)
+
+
 def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> None:
-    """True asks L2 to keep the weights and ``"stream"`` to give them up
-    first: one plan flag each, never both, under the same conditions."""
+    """Each config sets one hint for native batched weight loads, never both."""
     key = "cute_scaled_retain_rhs"
     with cpu_target():
         bound = cpu_bind(batched_contraction, (*batched_operands("cpu"), "plain"))
@@ -2191,6 +2201,7 @@ def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> No
         schema = _batched_schema(base_plan, batched_operands("cpu"))
         for value, flag, reason in (
             (True, "retain_rhs", "RHS TMA retention"),
+            (2, "retain_rhs", "RHS TMA retention"),
             (RHS_STREAM, "stream_rhs", "RHS TMA streaming"),
         ):
             choice = Config.from_dict(base.config | {key: value})
@@ -2200,10 +2211,18 @@ def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> No
             restored = generation.unflatten(generation.flatten(choice))[key]
             assert type(restored) is type(value) and restored == value
             (plan,) = wrapper_plans(bound.to_code(choice))
-            assert plan == base_plan | {flag: True}
-            # Either policy is a batched MXFP8 choice too; relabelling these
+            assert plan == base_plan | {flag: True if value == RHS_STREAM else value}
+            invalid_shares = []
+            if type(value) is int:
+                invalid_shares = [
+                    (plan | {"pooled": True}, reason),
+                    (plan | {"retain_rhs": 3}, reason),
+                    ({k: v for k, v in plan.items() if k != "row_prefix_idx"}, reason),
+                ]
+            # These policies are batched MXFP8 choices too. Relabelling these
             # NVFP4 operands fails that format's layout proof instead.
             for altered, error in (
+                *invalid_shares,
                 (plan | {flag: 1}, reason),
                 (plan | {"fused": None}, reason),
                 (plan | {"format": "mxfp8"}, "wrapper geometry"),

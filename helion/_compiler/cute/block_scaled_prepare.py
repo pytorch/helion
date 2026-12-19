@@ -433,7 +433,7 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             reuse_row_scale=plan.get("reuse_row_scale") is True,
             row_scale_per_tile=plan.get("row_scale_per_tile") is True,
             gated_lane_pairs=plan.get("gated_lane_pairs") is True,
-            retain_rhs=plan.get("retain_rhs") is True,
+            retain_rhs=cast("bool | int", plan.get("retain_rhs", False)),
             stream_rhs=plan.get("stream_rhs") is True,
             idle_exit=plan.get("idle_exit") is True,
             pooled=plan.get("pooled") is True,

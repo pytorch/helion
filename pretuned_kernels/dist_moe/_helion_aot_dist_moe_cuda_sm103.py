@@ -38,7 +38,10 @@ and peer W2. For separate gates this applies to the compact layouts
 with one pointer per row of the live atoms, including padding. The
 640-entry layouts and direct-gating G8 W13 keep their schedules. At 8
 tokens the G8 kernels that read prepared factors use 192-column tiles
-and five stages. Idle W2 workers exit before allocating tensor memory.
+and five stages. The canonical and prepared W13 kernels ask L2 to
+keep an expert's weights when it owns at least half the rows in the
+local prefix and to evict them first otherwise. Idle workers in the
+prepared W13 and peer W2 exit before allocating tensor memory.
 At 8, 16 and 128 tokens W2 reads routes before the accumulator wait
 and uses five, four and six stages respectively.
 
