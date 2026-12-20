@@ -4965,7 +4965,10 @@ def mma_dag_repair(
 ) -> tuple[dict[int, int], int, int] | None:
     """A legal ``(sizes, warps, stages)`` near the request: fewer stages
     first, then fewer warps, then the larger tunable tile halved (None: no
-    legal config)."""
+    legal config).  The blocks the configured rdims are multiples of are
+    tiles here too (``mma_dag_configured_repair_sizes``): the result names
+    each one, and halving one halves every rdim it sizes
+    (``mma_dag_configured_halving``)."""
     if mode == MMA_DAG_TCGEN05:
         from .cute_mma_dag_tcgen05 import tcgen05_repair
 
@@ -4980,6 +4983,8 @@ def mma_dag_repair(
     stages_now = (
         stages if type(stages) is int and stages in MMA_DAG_STAGE_CHOICES else 4
     )
+    configured = mma_dag_configured_repair_sizes(facts, sizes)
+    current.update(configured)
     for _ in range(64):
         reason = mma_dag_config_reason(facts, current, warps_now, stages_now)
         if reason is None:
@@ -4998,15 +5003,80 @@ def mma_dag_repair(
         if legal_warps:
             warps_now = max(legal_warps)
             continue
-        candidates = [b for b in tunable if current[b] > 1]
+        # Block id -> the tile that halving the block shrinks: a tunable
+        # axis's own, or the largest rdim a configured block sizes.
+        candidates = {b: current[b] for b in tunable if current[b] > 1}
+        for block_id in configured:
+            rdim = mma_dag_configured_halving(facts, current, block_id)
+            if rdim is not None:
+                candidates[block_id] = rdim
         if not candidates:
             return None
-        largest = max(candidates, key=lambda b: current[b])
+        largest = max(candidates, key=candidates.__getitem__)
         current[largest] //= 2
         # Powers of two below the fragment floors are hopeless for that axis.
-        if current[largest] < 8:
+        if largest not in configured and current[largest] < 8:
             return None
     return None
+
+
+def mma_dag_configured_repair_sizes(
+    facts: CuteMmaDagFacts, sizes: Mapping[int, object]
+) -> dict[int, int]:
+    """Block id -> size of each block the configured rdims are multiples
+    of (``CuteMmaDagFacts.configured_ranges``) that no root or loop axis
+    owns: the request's, at most the block's largest, else the smallest of
+    its seed ladder.
+
+    The repairs walk these blocks as tiles of their own: the config sizes
+    such an rdim through the block alone (``q_block`` gives the rows of
+    ``4 * q_block``), so a repaired tile is a repaired block size, and
+    every rdim of the block follows it.  An owned block keeps its axis's
+    size, a tunable tile's or a fixed tile's.  (``configured_ranges``
+    already leaves out a lead's block, the one row that normalization
+    pins.)"""
+    owned = {
+        axis.block_id for axis in facts.axes if axis.kind in (AXIS_ROOT, AXIS_LOOP)
+    }
+    configured: dict[int, int] = {}
+    for block_id, _low, high in facts.configured_ranges:
+        if block_id in owned:
+            continue
+        value = sizes.get(block_id)
+        configured[block_id] = (
+            min(value, high)
+            if type(value) is int
+            else min(mma_dag_configured_ladder(facts, block_id))
+        )
+    return configured
+
+
+def mma_dag_configured_halving(
+    facts: CuteMmaDagFacts, sizes: Mapping[int, int], block_id: int
+) -> int | None:
+    """The largest rdim configured block ``block_id`` sizes at ``sizes``,
+    where halving the block stays within its range and shrinks some rdim
+    it sizes (None: the block is at its smallest size, or every rdim it
+    sizes is at its padded row: a ``q_block`` of two gives eight rows of a
+    sixteen-row fragment, as one does).  The warp repair halves the block
+    whose tile is the largest."""
+    value = sizes[block_id]
+    low = next(
+        low for block, low, _high in facts.configured_ranges if block == block_id
+    )
+    if value // 2 < low:
+        return None
+    halved = {**sizes, block_id: value // 2}
+    rdims = [
+        index
+        for index, axis in enumerate(facts.axes)
+        if axis.configured is not None and axis.configured[0] == block_id
+    ]
+    before = [cast("int", facts.block_size(index, sizes)) for index in rdims]
+    after = [facts.block_size(index, halved) for index in rdims]
+    if before == after:
+        return None
+    return max(before)
 
 
 def mma_dag_pass_packets(facts: CuteMmaDagFacts, resolved: Sequence[int]) -> int:
@@ -12380,11 +12450,12 @@ def mma_dag_witness(facts: CuteMmaDagFacts) -> MmaDagWitness | None:
     axis whose block size is no power of two (a head group of three
     queries per KV head) fails at every tile of both modes.  The warp
     repair comes first: where it succeeds, the answer costs a fraction of
-    a millisecond.  The repairs only shrink a tile, so a ladder can hold
-    alone: at head dim 512, 32 query heads over one KV head at one page a
-    loop (the repair's start) are a 32x16 fragment that eight warps cannot
-    tile and four hold in no fewer than 144 registers a thread, where the
-    warp ladder's two pages run at eight warps."""
+    a millisecond.  The warp repair only shrinks a tile (the tensor-memory
+    one walks its ladders), so a ladder can hold alone: at head dim 512,
+    32 query heads over one KV head at one page a loop (the repair's
+    start) are a 32x16 fragment that eight warps cannot tile and four hold
+    in no fewer than 144 registers a thread, where the warp ladder's two
+    pages run at eight warps."""
     from .cute_mma_dag_tcgen05 import tcgen05_seed_configs
 
     if facts.declined_folded_tiles:
