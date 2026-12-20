@@ -1997,7 +1997,7 @@ def _contiguous_integer_tensor_index(
     )
 
 
-def _masks_contiguous_index_lanes(
+def masks_contiguous_index_lanes(
     state: CodegenState, subscript: list[object], *, for_store: bool
 ) -> bool:
     """Whether the access being lowered must leave alone lanes of a
@@ -2019,7 +2019,12 @@ def _masks_contiguous_index_lanes(
         ):
             continue
         block_id = env.resolve_block_id(k.size(0))
-        if block_id is not None and state.codegen.mask_var(block_id) is not None:
+        if block_id is not None and (
+            state.codegen.mask_var(block_id) is not None
+            # The loop that binds the block now, for a size named by an alias.
+            or state.codegen.mask_var(_resolve_codegen_block_id(state, block_id))
+            is not None
+        ):
             return True
         if _padded_iota_mask(state, position, {}, _dims_in_code) is not None:
             return True
@@ -3623,6 +3628,8 @@ def _row_gather(
     gathered = [0, columns]
     if not TensorDescriptorIndexingStrategy.is_supported(state, fake_tensor, gathered):
         return "the column box takes no tensor descriptor"
+    if masks_contiguous_index_lanes(state, gathered, for_store=False):
+        return "the column index has masked lanes: a masked column would not read 0"
     boxed = BlockedSubscriptIndexing.create(
         state, fake_tensor, gathered, for_descriptor=True
     )
@@ -4139,7 +4146,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 eviction_policy,
                 cache_modifier,
             )
-        if _masks_contiguous_index_lanes(state, subscript, for_store=False) or (
+        if masks_contiguous_index_lanes(state, subscript, for_store=False) or (
             _in_warp_specialized_loop(state)
             and not whole_box_origins_aligned(state, indexing, subscript)
         ):
@@ -4296,7 +4303,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
-        if _masks_contiguous_index_lanes(state, subscript, for_store=True) or (
+        if masks_contiguous_index_lanes(state, subscript, for_store=True) or (
             warp_specialized
             and not whole_box_origins_aligned(state, indexing, subscript)
         ):
@@ -4430,7 +4437,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 indexing.descriptor_lane_mask(state),
             )
 
-        if _masks_contiguous_index_lanes(state, subscript, for_store=True) or (
+        if masks_contiguous_index_lanes(state, subscript, for_store=True) or (
             warp_specialized
             and not half_extrema
             and not whole_box_origins_aligned(state, indexing, subscript)
@@ -6683,7 +6690,7 @@ class BlockedSubscriptIndexing:
                 # whose masked lanes must read 0 (a reduction or dot operand)
                 # keeps that value there. Lanes that the pointer path masks
                 # inside the tensor are for the access to turn down
-                # (``_masks_contiguous_index_lanes``).
+                # (``masks_contiguous_index_lanes``).
                 contiguous = (
                     info is not None
                     and _contiguous_integer_tensor_index_base(state, info) is not None
