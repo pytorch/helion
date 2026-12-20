@@ -113,6 +113,7 @@ from ..cute_mma_dag import fixup_admitted
 from ..cute_mma_dag import mma_dag_aux_reason
 from ..cute_mma_dag import mma_dag_epilogue_reason
 from ..cute_mma_dag import mma_dag_lookahead_reason
+from ..cute_mma_dag import mma_dag_lowers_some_config
 from ..cute_mma_dag import mma_dag_pass_warps_reason
 from ..cute_mma_dag import mma_dag_persistent_reason
 from ..cute_mma_dag import mma_dag_ragged_ceilings
@@ -295,24 +296,56 @@ def enable_cute_register_subblocks_search(
     )
 
 
+def owner_lowers_nothing(facts: CuteMmaDagFacts) -> bool:
+    """Whether the program is one the ordinary lowering refuses at its
+    default tiles and only the MMA dataflow owner was to run
+    (``CuteMmaDagFacts.owner_only``), but the owner lowers no config of it
+    at the bound inputs (``mma_dag_lowers_some_config``: a folded tile it
+    cannot stage at a base the binding keys, or a fixed tile axis no tile
+    admits).  Such a binding offers the owner's modes to configs that
+    name them; its domain leads with ``off``
+    (``enable_cute_mma_dag_search``), and its reference, default and seed
+    are the ordinary lowering at the smallest tiles
+    (``ordinary_smallest_tiles``)."""
+    return facts.owner_only and not mma_dag_lowers_some_config(facts)
+
+
+def ordinary_smallest_tiles(config_spec: ConfigSpec) -> list[int]:
+    """The block sizes of the ordinary lowering's config for a binding the
+    owner lowers nothing of (``owner_lowers_nothing``): every block at its
+    smallest size.  The paged attention example over dynamic shapes, with
+    a head group of three queries per KV head or a query 2 bytes off a
+    16-byte boundary, runs at block sizes [1, 1, 1], decode and prefill;
+    at its default tiles the ordinary lowering refuses it or renders code
+    that names a block size it does not define."""
+    return [block.min_size for block in config_spec.block_sizes]
+
+
 def mma_dag_owner_reference(config_spec: ConfigSpec, config: Config) -> None:
     """The conservative reference of a kernel only the MMA dataflow owner
     runs (``CuteMmaDagFacts.owner_only``): the owner at the smallest tiles
     of its seed ladder for the blocks its configured rdims are multiples
     of, with the warps and stages that run them.  (The fragments' default
     block sizes are sized for the ordinary lowering's threads: sixteen
-    pages a tile would be a 256-row fragment.)"""
+    pages a tile would be a 256-row fragment.)  Where no warps or stages
+    run those tiles in a binding without ``off``, the binding's first
+    config the owner lowers (``CuteMmaDagFacts.witness``).  Where the owner
+    lowers no config (``owner_lowers_nothing``: the mode domain leads with
+    ``off``), the ordinary lowering at the smallest tiles
+    (``ordinary_smallest_tiles``), which is then the default config as
+    well."""
     from ..cute_mma_dag import mma_dag_configured_ladder
     from ..cute_mma_dag import mma_dag_owner_knobs
 
     facts = config_spec.cute_mma_dag_facts
     block_sizes = config.config.get("block_sizes")
-    if (
-        facts is None
-        or not facts.owner_only
-        or config.config.get(MMA_DAG_KEY) != MMA_DAG_WARP
-        or not isinstance(block_sizes, list)
-    ):
+    if facts is None or not facts.owner_only or not isinstance(block_sizes, list):
+        return
+    if config.config.get(MMA_DAG_KEY) == MMA_DAG_OFF:
+        if owner_lowers_nothing(facts):
+            block_sizes[:] = ordinary_smallest_tiles(config_spec)
+        return
+    if config.config.get(MMA_DAG_KEY) != MMA_DAG_WARP:
         return
     valid = config_spec.block_sizes.valid_block_ids()
     sizes: dict[int, object] = {}
@@ -328,14 +361,38 @@ def mma_dag_owner_reference(config_spec: ConfigSpec, config: Config) -> None:
     chosen = mma_dag_owner_knobs(facts, sizes, None, None)
     if chosen is not None:
         config.config[MMA_DAG_WARPS_KEY], config.config[MMA_DAG_STAGES_KEY] = chosen
+    elif (
+        facts.witness is not None
+        and config_spec.cute_mma_dag is not None
+        and MMA_DAG_OFF not in config_spec.cute_mma_dag.choices
+    ):
+        # No warps or stages run the smallest tiles (at head dim 512, one
+        # page a loop of 32 query heads over one KV head is a 32x16
+        # fragment that eight warps cannot tile and four cannot hold in
+        # registers), and no ordinary lowering takes a refused reference:
+        # the binding's first config the owner lowers, as normalization
+        # takes it (``_normalize_cute_mma_dag``).
+        witness = facts.witness
+        config.config[MMA_DAG_KEY] = witness.mode
+        for block_id, size in witness.sizes.items():
+            if block_id in valid:
+                index = config_spec.block_sizes.block_id_to_index(block_id)
+                block_sizes[index] = size
+        config.config[MMA_DAG_WARPS_KEY] = witness.warps
+        config.config[MMA_DAG_STAGES_KEY] = witness.stages
 
 
-def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) -> None:
+def enable_cute_mma_dag_search(
+    config_spec: ConfigSpec, facts: CuteMmaDagFacts, *, ordinary_lowering: bool = True
+) -> None:
     """Expose the warp-MMA recurrence mode, warp count and stage depth.
 
     ``off`` leads the mode domain so a config that leaves the knob out
     keeps the ordinary lowering; the seed heuristic (and, on validated
-    targets, the promoted default) selects ``warp``.
+    targets, the promoted default) selects ``warp``.  Without
+    ``ordinary_lowering`` (a binding that keys none of the facts the
+    ordinary lowering reads: ``CuteEnvState.runtime_owner_only``) ``off``
+    is no value of the domain.
     """
     config_spec.cute_mma_dag_facts = facts
     ordered_phase = config_spec.cute_mma_dag_phase_index is not None
@@ -390,12 +447,28 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
         # The ordinary lowering refuses the program (a view folds tile dims
         # into the rows of its tiles): the owner leads the mode domain, so a
         # config that leaves the knob out runs the kernel, and the search
-        # samples no other mode.  ``off`` stays a value configs can name.
+        # samples no other mode.  ``off`` stays a value configs can name,
+        # except in a binding over a runtime extent, which keys neither the
+        # exact input metadata the computed fragments are proved for nor
+        # the size residues the ordinary packets read.
         modes = (
             *(mode for mode in modes if mode != MMA_DAG_OFF),
             MMA_DAG_OFF,
         )
         search = tuple(mode for mode in modes if mode != MMA_DAG_OFF)
+    if not ordinary_lowering:
+        modes = tuple(mode for mode in modes if mode != MMA_DAG_OFF)
+        search = tuple(mode for mode in search if mode != MMA_DAG_OFF) or modes
+    elif owner_lowers_nothing(facts):
+        # The owner lowers no config of this binding: it cannot stage some
+        # folded tile at the bases the binding keys, or no tile passes its
+        # admission (``mma_dag_lowers_some_config``).  ``off`` leads the
+        # mode domain, so a config that leaves the knob out runs the
+        # ordinary lowering, and the search samples nothing else.  The
+        # owner's modes stay values a config can name; normalization or
+        # code generation refuses them.
+        modes = (MMA_DAG_OFF, *(mode for mode in modes if mode != MMA_DAG_OFF))
+        search = (MMA_DAG_OFF,)
     config_spec.cute_mma_dag = EnumFragment(
         choices=modes, search_choices=search if search != modes else None
     )
@@ -2164,6 +2237,31 @@ def _normalize_cute_mma_dag(
             # the same program.
             config[MMA_DAG_KEY] = MMA_DAG_WARP
             repaired = mma_dag_repair(facts, sizes_by_block, warps, stages)
+        if (
+            repaired is None
+            and config_spec.cute_mma_dag is not None
+            and MMA_DAG_OFF not in config_spec.cute_mma_dag.choices
+        ):
+            # No ordinary lowering to fall back to
+            # (``enable_cute_mma_dag_search``): the binding's first config
+            # the owner lowers (``CuteMmaDagFacts.witness``), which the
+            # binding has (``key_runtime_owner_pass``).  The repairs only
+            # shrink a tile: at head dim 512 or with 128 query heads over
+            # one KV head none runs the default request, which takes it.
+            witness = facts.witness
+            if witness is None:
+                raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
+            config[MMA_DAG_KEY] = witness.mode
+            repaired = (dict(witness.sizes), witness.warps, witness.stages)
+            # (The write-back below leaves the configured blocks to the
+            # config.  The witness names them, as the ladders' seeds do, or
+            # was admitted at the smallest sizes of those it does not name,
+            # as a repair's is: the facts are matched at them,
+            # ``match_mma_dag``.)
+            for block_id, low, _high in facts.configured_ranges:
+                block_sizes[config_spec.block_sizes.block_id_to_index(block_id)] = (
+                    witness.sizes.get(block_id, low)
+                )
         if repaired is None:
             config[MMA_DAG_KEY] = MMA_DAG_OFF
             _pin_paired_knobs(config)

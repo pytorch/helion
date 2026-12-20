@@ -242,6 +242,39 @@ def one_page_pool_batch(
     )
 
 
+def shared_page_batch(
+    query_lens: Sequence[int],
+    seq_lens: Sequence[int],
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str = "cpu",
+) -> tuple[object, ...]:
+    """``paged_batch`` with every sequence (of at most a page) over the one
+    page of a pool of one page."""
+    args = paged_batch(
+        query_lens,
+        seq_lens,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        device=device,
+    )
+    keys, values, table = args[1], args[2], args[3]
+    assert isinstance(keys, torch.Tensor) and isinstance(values, torch.Tensor)
+    assert isinstance(table, torch.Tensor) and table.size(1) == 1
+    return (
+        args[0],
+        keys[:1].clone(),
+        values[:1].clone(),
+        torch.zeros_like(table),
+        *args[4:],
+    )
+
+
 def limited_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, limit: torch.Tensor
 ) -> torch.Tensor:

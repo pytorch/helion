@@ -20,10 +20,20 @@ import torch
 import helion
 from helion._compiler.cute import cute_mma_dag as dag
 from helion._compiler.cute import cute_mma_dag_tcgen05_regions as regions
+from helion._compiler.cute import ir_passes
 from helion._compiler.cute.autotune.heuristics.cute_mma_dag import CuteMmaDagHeuristic
 from helion._compiler.cute.cute_mma_dag_tcgen05 import _tma_dims
+from helion._compiler.cute.memory_ops import (
+    _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
+)
+from helion._compiler.cute.memory_ops import _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+from helion._compiler.cute.memory_ops import runtime_tensor_has_specialized_alignment
+from helion._compiler.cute.memory_ops import tensor_has_specialized_base_alignment
+from helion._compiler.cute.memory_ops import tensor_has_specialized_dim_multiple
+from helion._compiler.cute.state import cute_env_state
 from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
+from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_offline import compile_offline
@@ -36,6 +46,7 @@ from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
 from helion._testing.paged_attention_batch import paged_batch
+from helion._testing.paged_attention_batch import shared_page_batch
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -122,10 +133,12 @@ def test_owner_facts() -> None:
     spec = _bound().config_spec
     facts = spec.cute_mma_dag_facts
     assert facts is not None and facts.owner_only
-    # The warp mode leads the domain (it runs every tile); the ordinary
-    # lowering refuses the folded rows and is last.
+    # The warp mode leads the domain (it runs every tile).  The ordinary
+    # lowering refuses the folded rows, and over the runtime extents of the
+    # example's dynamic shapes it is no value at all: the binding keys none
+    # of the facts it reads.
     assert spec.cute_mma_dag is not None
-    assert spec.cute_mma_dag.choices == ("warp", "tcgen05", "off")
+    assert spec.cute_mma_dag.choices == ("warp", "tcgen05")
     # q_block, the boundary loop's pages and the full loop's pages size the
     # fragments: rows of 4 * q_block, columns of 16 * pages.
     assert sorted(
@@ -135,6 +148,807 @@ def test_owner_facts() -> None:
     # The full-pages loop takes the lookahead schedule; the boundary loop,
     # whose page tiles a row limit zeroes, keeps program order.
     assert facts.tcgen05.ahead_loops == (0,)
+
+
+def test_one_binding_serves_every_size_of_a_bucket() -> None:
+    # Decodes of one ``(q_block_padded_size, num_seqs_padded)`` bucket at
+    # sizes of other residues -- four and three tokens, pools of twelve,
+    # one and thirteen pages, tables of other lengths: the owner lowers
+    # every config and reads no input size the binding leaves out, so one
+    # binding serves them, as on Triton.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    kernel = module.paged_attention_kernel
+    batches = (
+        paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS),
+        shared_page_batch([1] * 3, [5, 16, 9], **_HEADS),
+        paged_batch([1] * 4, [100, 3, 17, 33], **_HEADS),
+    )
+    kernel.reset()
+    try:
+        with (
+            cpu_target(),
+            patch_target_facts(capability=(10, 0), num_sm=148, is_hip=False),
+        ):
+            bound, *others = [
+                kernel.bind(kernel_arguments(module, args)) for args in batches
+            ]
+    finally:
+        kernel.reset()
+    assert all(other is bound for other in others)
+    env = bound.env
+    assert cute_env_state(env).runtime_owner_only
+    assert "input_tensor_metadata" not in env.compiler_fact_specialization_facts
+    # Each input's base residue and strides are keyed, not its sizes.
+    assert (
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+        not in env.runtime_input_specializations
+    )
+    signatures = env.bound_runtime_input_specialization_results[
+        _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+    ]
+    assert isinstance(signatures, tuple) and len(signatures) == 6
+    assert all(
+        signature is not None and signature[0] == 0 and signature[1] is None
+        for signature in signatures
+    )
+    # The ordinary lowering's knobs are no coordinates of the search, and
+    # cover no config with the mode off.
+    spec = bound.config_spec
+    assert spec.compiler_coverage_groups == ()
+    assert not [key for key in spec._flat_fields() if key.startswith("cute_fragment")]
+
+
+def test_fragment_knobs_cover_no_owner_only_program() -> None:
+    # With static shapes the binding keys every input size and ``off``
+    # stays a value configs can name, but the computed-fragment knobs, the
+    # ordinary lowering's, are no coordinates of the search: their coverage
+    # witnesses would be configs with the mode off at the default tiles,
+    # which the ordinary lowering refuses for the folded rows.  (At these
+    # static sizes no tile of the owner's seed ladders or repairs fits its
+    # register and shared-memory budgets: it lowers no config, and ``off``
+    # leads the mode domain and is the only mode the search samples.)
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    static = helion.kernel(
+        module.paged_attention_kernel.fn,
+        static_shapes=True,
+        index_dtype=torch.int64,
+        ignore_warnings=[helion.exc.FastMathUnused],
+    )
+    args = paged_batch([1, 5, 40], [40, 37, 200], **_HEADS)
+    with cpu_target():
+        bound = cpu_bind(static, kernel_arguments(module, args))
+    spec = bound.config_spec
+    assert not cute_env_state(bound.env).runtime_owner_only
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("off", "warp", "tcgen05")
+    assert not [key for key in spec._flat_fields() if key.startswith("cute_fragment")]
+    assert not [
+        group
+        for group in spec.compiler_coverage_groups
+        if group.key.startswith("cute_fragment")
+    ]
+
+
+def test_off_is_no_value_of_a_runtime_owner_binding() -> None:
+    bound = _bound()
+    with pytest.raises(helion.exc.InvalidConfig, match="must be one of"):
+        _normalized(block_sizes=[4, 2, 2], cute_mma_dag="off")
+    # Where no tile near a config's runs the program in either mode (eight
+    # tokens are 32 rows, no tensor-memory tile), the config takes the
+    # binding's first config the owner lowers, the warp repair of the
+    # default request, rather than the ordinary lowering.
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    config = dict(helion.Config(block_sizes=[8, 4, 4], cute_mma_dag="tcgen05"))
+    with cpu_target(), bound.env:
+        assert facts.witness == ("warp", *dag.mma_dag_repair(facts, {}, None, None))
+        with patch.object(dag, "mma_dag_repair", return_value=None):
+            spec.normalize(config, _fix_invalid=True)
+    witness = facts.witness
+    assert config["cute_mma_dag"] == "warp"
+    assert (config["cute_mma_dag_warps"], config["cute_mma_dag_stages"]) == (
+        witness.warps,
+        witness.stages,
+    )
+    # Its tiles too, not the request's: of every configured block the size
+    # the witness names, else the smallest, at which it was admitted.  The
+    # result normalizes to itself.
+    lows = {block: low for block, low, _high in facts.configured_ranges}
+    assert sorted(lows) == [0, 1, 2]
+    assert config["block_sizes"] == [
+        witness.sizes.get(block, lows[block]) for block in (0, 1, 2)
+    ]
+    with cpu_target(), bound.env:
+        assert dict(spec.normalized_config(config)) == config
+    # A tensor-memory request that no tensor-memory tile repairs takes the
+    # warp repair near it first, not the witness.
+    repair = dag.mma_dag_repair
+
+    def no_tensor_memory_repair(
+        facts: dag.CuteMmaDagFacts,
+        sizes: object,
+        warps: object,
+        stages: object,
+        mode: str = dag.MMA_DAG_WARP,
+    ) -> object:
+        if mode == dag.MMA_DAG_TCGEN05:
+            return None
+        return repair(facts, sizes, warps, stages, mode)
+
+    config = dict(
+        helion.Config(
+            block_sizes=[1, 1, 4],
+            cute_mma_dag="tcgen05",
+            cute_mma_dag_warps=8,
+            cute_mma_dag_stages=4,
+        )
+    )
+    with (
+        cpu_target(),
+        bound.env,
+        patch.object(dag, "mma_dag_repair", no_tensor_memory_repair),
+    ):
+        spec.normalize(config, _fix_invalid=True)
+    assert (config["cute_mma_dag"], config["block_sizes"]) == ("warp", [1, 1, 4])
+    # The reference is the owner at the smallest tiles of its seed ladder,
+    # with the warps and stages that run them, where some do: not the
+    # witness's.
+    with cpu_target(), bound.env:
+        reference = dict(spec.autotune_reference_config())
+        knobs = dag.mma_dag_owner_knobs(
+            facts,
+            {block: reference["block_sizes"][block] for block in lows},
+            None,
+            None,
+        )
+    assert knobs is not None and knobs != (witness.warps, witness.stages)
+    assert (
+        reference["cute_mma_dag_warps"],
+        reference["cute_mma_dag_stages"],
+    ) == knobs
+
+
+def test_trial_match_decides_the_runtime_owner_binding() -> None:
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    # A trial that does not find the owner keeps the keys of the ordinary
+    # lowering and its mode.
+    with patch.object(ir_passes, "_runtime_owner_program", return_value=False):
+        bound = _bind(module)
+    assert not cute_env_state(bound.env).runtime_owner_only
+    assert "input_tensor_metadata" in bound.env.compiler_fact_specialization_facts
+    assert bound.config_spec.cute_mma_dag is not None
+    assert "off" in bound.config_spec.cute_mma_dag.choices
+    # One that finds it where the heuristic's match does not is an error:
+    # the binding's key would lack what the ordinary lowering reads.
+
+    def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(out.size()):
+            out[tile] = x[tile] + y[tile]
+        return out
+
+    kernel = helion.kernel(add, backend="cute", static_shapes=False)
+    x = torch.randn(64, 64)
+    with (
+        patch.object(ir_passes, "_runtime_owner_program", return_value=True),
+        cpu_target(),
+        pytest.raises(helion.exc.InternalError, match="trial match"),
+    ):
+        cpu_bind(kernel, (x, x))
+
+
+def _shifted(args: tuple[object, ...], index: int, elements: int) -> tuple[object, ...]:
+    """``args`` with a copy of input ``index``, at its strides, whose
+    storage starts ``elements`` elements into an allocation."""
+    tensor = args[index]
+    assert isinstance(tensor, torch.Tensor)
+    span = tensor.untyped_storage().nbytes() // tensor.element_size()
+    flat = torch.zeros(elements + span, dtype=tensor.dtype)
+    shifted = flat.as_strided(
+        tensor.shape, tensor.stride(), elements + tensor.storage_offset()
+    )
+    shifted.copy_(tensor)
+    return (*args[:index], shifted, *args[index + 1 :])
+
+
+# q's folded rows and the key pages are tiles the owner stages by 16-byte
+# packets or boxes only; a base 2 bytes off a 16-byte boundary cannot be
+# staged so, one 16 bytes off can.
+_BASES = {
+    "query 2 bytes off": (0, 1, False),
+    "keys 2 bytes off": (1, 1, False),
+    "query 16 bytes off": (0, 8, True),
+}
+
+
+@pytest.mark.parametrize("bases", sorted(_BASES))
+def test_a_runtime_owner_binding_needs_bases_the_owner_can_stage(bases: str) -> None:
+    # The owner refuses every config whose folded tile it cannot stage, a
+    # property of the binding's keyed base residues that the trial reads:
+    # such a binding is no runtime-owner binding and keeps the size
+    # residues and the exact metadata, and ``off`` leads its mode domain:
+    # a config that names tiles alone takes the ordinary lowering, which
+    # runs at the smallest tile, as it does without the owner.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    index, elements, owner = _BASES[bases]
+    args = _shifted(paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS), index, elements)
+    bound = _bind(module, args)
+    env = bound.env
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.owner_only
+    assert facts.declined_folded_tiles is not owner
+    assert cute_env_state(env).runtime_owner_only is owner
+    assert spec.cute_mma_dag is not None
+    if owner:
+        assert spec.cute_mma_dag.choices == ("warp", "tcgen05")
+        assert (
+            _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY in env.runtime_input_specializations
+        )
+        return
+    assert spec.cute_mma_dag.choices == ("off", "warp", "tcgen05")
+    assert spec.cute_mma_dag.search_choices == ("off",)
+    assert (
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+        in env.runtime_input_specializations
+    )
+    assert "input_tensor_metadata" in env.compiler_fact_specialization_facts
+    config = helion.Config(block_sizes=[1, 1, 1])
+    assert spec.normalized_config(config)["cute_mma_dag"] == "off"
+    # The reference config, the default and the one seed are that lowering
+    # at the smallest tiles; no seed of the owner's modes is planted or
+    # promoted.
+    _assert_ordinary_default_and_seed(bound)
+    with cpu_target():
+        assert "_helion_mma_dag" not in bound.to_code(config)
+        # The owner's modes refuse the base at code generation.
+        with pytest.raises(helion.exc.BackendUnsupported, match="16-byte aligned"):
+            bound.to_code(helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="warp"))
+    # A trial that claimed such a binding is contradicted by the heuristic's
+    # facts.
+    with (
+        patch.object(ir_passes, "_runtime_owner_program", return_value=True),
+        pytest.raises(helion.exc.InternalError, match="trial match"),
+    ):
+        _bind(module, args)
+
+
+def _column_strided_query(args: tuple[object, ...]) -> tuple[object, ...]:
+    """``args`` with the query a view of every other column of a wider
+    tensor: a tile's columns are not contiguous, and the MMA dataflow owner
+    declines it."""
+    q = args[0]
+    assert isinstance(q, torch.Tensor)
+    wide = torch.randn(q.size(0), q.size(1), 2 * q.size(2), dtype=q.dtype)
+    wide[:, :, ::2] = q
+    return (wide[:, :, ::2], *args[1:])
+
+
+# The calls of one bucket, in two orders: the contiguous layout the owner
+# lowers, another size of it (a pool of 44 pages for 12, a table of 144
+# entries for 16: the same size residues), and a query whose columns are
+# strided, which the owner declines.
+_BUCKET_ORDERS = {
+    "declined first": (
+        "strided",
+        "contiguous",
+        "strided",
+        "contiguous",
+        "strided",
+        "resized",
+    ),
+    "declined late": (
+        "contiguous",
+        "resized",
+        "strided",
+        "contiguous",
+        "strided",
+        "resized",
+    ),
+}
+
+
+@pytest.mark.parametrize("order", sorted(_BUCKET_ORDERS))
+def test_declined_and_lowered_layouts_of_a_bucket_keep_their_bindings(
+    order: str,
+) -> None:
+    # The owner declines the strided query and lowers the contiguous one:
+    # the two bindings key the two forms of the vector-alignment key, both
+    # optional in the signature's schema, so in either order both are
+    # cache-managed and an identical call reuses its binding.  The declined
+    # binding's ordinary lowering reads the exact input metadata, which it
+    # publishes to the signature's schema (``input_tensor_metadata``): from
+    # then on every binding of the signature is keyed by it, so each size
+    # of the lowered layout binds apart, as without the owner.  A binding
+    # that extends the schema takes the signature's earlier bindings out of
+    # the cache: the declined binding binds once more after the lowered one
+    # comes, and every size the runtime-owner binding served before the
+    # declined one came binds once more.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    kernel = module.paged_attention_kernel
+    contiguous = paged_batch([1] * 4, [40, 37, 20, 50], **_HEADS)
+    batches = {
+        "contiguous": contiguous,
+        "resized": paged_batch([1] * 4, [40, 37, 20, 576], **_HEADS),
+        "strided": _column_strided_query(contiguous),
+    }
+    kernel.reset()
+    try:
+        with (
+            cpu_target(),
+            patch_target_facts(capability=(10, 0), num_sm=148, is_hip=False),
+        ):
+            bounds = [
+                kernel.bind(kernel_arguments(module, batches[name]))
+                for name in _BUCKET_ORDERS[order]
+            ]
+        warned = set(kernel._warned_uncovered_specializations)
+        keys = {id(bound): key for key, bound in kernel._bound_kernels.items()}
+        seed_facts = {
+            extractor.fact
+            for extractor in kernel._compiler_seed_specialize_extra[
+                bounds[0]._base_spec_key
+            ]
+        }
+    finally:
+        kernel.reset()
+    assert not warned
+    assert all(
+        bound._cache_managed and not bound.env.requires_fresh_binding
+        for bound in bounds
+    )
+    if order == "declined first":
+        assert bounds[2] is not bounds[0]
+        assert bounds[3] is bounds[1]
+        assert bounds[4] is bounds[2]
+        declined, lowered = bounds[2], bounds[1]
+    else:
+        # One binding serves both sizes until the declined layout comes;
+        # then each binds once more, apart.
+        assert bounds[1] is bounds[0]
+        assert bounds[3] is not bounds[0]
+        assert bounds[4] is bounds[2]
+        declined, lowered = bounds[2], bounds[3]
+    vec_keys = {
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
+        _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY,
+    }
+    assert not cute_env_state(declined.env).runtime_owner_only
+    assert vec_keys & set(declined.env.runtime_input_specializations) == {
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+    }
+    assert cute_env_state(lowered.env).runtime_owner_only
+    assert vec_keys & set(lowered.env.runtime_input_specializations) == {
+        _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+    }
+    # Each binding's snapshot holds the results of its own form, which its
+    # code reads, and not the other's.
+    for bound, key in (
+        (declined, _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY),
+        (lowered, _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY),
+    ):
+        assert vec_keys & set(bound.env.bound_runtime_input_specialization_results) == {
+            key
+        }
+    # The other size binds apart from the lowered binding, keyed by the
+    # exact metadata alone.
+    resized_bound = bounds[5]
+    assert "input_tensor_metadata" in seed_facts
+    assert resized_bound is not lowered and resized_bound is not bounds[0]
+    assert cute_env_state(resized_bound.env).runtime_owner_only
+    lowered_key, resized_key = keys[id(lowered)], keys[id(resized_bound)]
+    assert lowered_key.specialization_key == resized_key.specialization_key
+    assert lowered_key.extra_results == resized_key.extra_results
+    assert lowered_key.compiler_seed_results != resized_key.compiler_seed_results
+
+
+def _assert_ordinary_default_and_seed(bound: BoundKernel[object]) -> None:
+    """``bound`` is a binding the owner lowers no config of: its reference
+    config and its default are the ordinary lowering at the smallest tiles,
+    which is its one compiler seed, and no seed is promoted."""
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and not dag.mma_dag_lowers_some_config(facts)
+    smallest = helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="off")
+    assert spec.compiler_default_config is None
+    assert spec.compiler_seed_configs == [smallest]
+    with cpu_target(), bound.env:
+        default = spec.default_config()
+        assert default == spec.autotune_reference_config()
+        assert default["block_sizes"] == [1, 1, 1]
+        assert spec.normalized_config(default)["cute_mma_dag"] == "off"
+
+
+# 12 query heads over 4 KV heads: a head group of three query rows a token.
+_GROUP_OF_THREE = {"num_heads": 12, "num_kv_heads": 4, "head_dim": 128}
+_GROUP_BATCHES = {
+    "decode": ([1] * 4, [40, 37, 20, 50]),
+    "prefill": ([40, 33], [100, 200]),
+}
+
+
+@pytest.mark.parametrize("batch", sorted(_GROUP_BATCHES))
+def test_a_head_group_no_owner_tile_admits_keeps_the_ordinary_lowering(
+    batch: str,
+) -> None:
+    # The owner admits no tile of either mode for a head group of three
+    # rows (block size 3 of a fixed tile axis is no power of two): the
+    # binding is no runtime-owner binding.  It keeps the size residues, the
+    # exact metadata and ``off``, which leads its mode domain, so a config
+    # that names tiles alone takes the ordinary lowering, as does the
+    # default, which runs at the smallest tiles.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = paged_batch(*_GROUP_BATCHES[batch], **_GROUP_OF_THREE)
+    bound = _bind(module, args)
+    env = bound.env
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.owner_only
+    assert not facts.declined_folded_tiles
+    assert not cute_env_state(env).runtime_owner_only
+    assert (
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+        in env.runtime_input_specializations
+    )
+    assert "input_tensor_metadata" in env.compiler_fact_specialization_facts
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("off", "warp", "tcgen05")
+    assert spec.cute_mma_dag.search_choices == ("off",)
+    _assert_ordinary_default_and_seed(bound)
+    with cpu_target():
+        assert "_helion_mma_dag" not in bound.to_code(spec.default_config())
+    with cpu_target(), env:
+        for config in (
+            helion.Config(block_sizes=[1, 1, 1]),
+            helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="off"),
+        ):
+            assert spec.normalized_config(config)["cute_mma_dag"] == "off"
+        # A config that names an owner mode is refused by its admission.
+        with pytest.raises(helion.exc.InvalidConfig, match="power of two"):
+            spec.normalized_config(
+                helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="warp")
+            )
+    # A trial that claimed such a binding is contradicted by the heuristic's
+    # facts.
+    with (
+        patch.object(ir_passes, "_runtime_owner_program", return_value=True),
+        pytest.raises(helion.exc.InternalError, match="trial match"),
+    ):
+        _bind(module, args)
+
+
+def test_the_runtime_owner_decision_follows_the_owner_admission() -> None:
+    # The trial and the heuristic's cross-check ask the owner's admission
+    # (``mma_dag_lowers_some_config``): an admission that took the head
+    # group of three rows at the padded block of four would make its
+    # binding a runtime-owner binding, with no change to the decision.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    admission = dag.mma_dag_config_reason
+
+    def padded_group(
+        facts: dag.CuteMmaDagFacts, *args: object, **kwargs: object
+    ) -> object:
+        axes = tuple(
+            dataclasses.replace(axis, fixed=4) if axis.fixed == 3 else axis
+            for axis in facts.axes
+        )
+        return admission(dataclasses.replace(facts, axes=axes), *args, **kwargs)
+
+    args = paged_batch(*_GROUP_BATCHES["decode"], **_GROUP_OF_THREE)
+    with patch.object(dag, "mma_dag_config_reason", padded_group):
+        bound = _bind(module, args)
+    assert cute_env_state(bound.env).runtime_owner_only
+    assert "input_tensor_metadata" not in bound.env.compiler_fact_specialization_facts
+    assert bound.config_spec.cute_mma_dag is not None
+    assert "off" not in bound.config_spec.cute_mma_dag.choices
+
+
+# Heads whose runtime-owner binding no warp repair runs.  The repairs only
+# shrink a tile: at head dim 512, 32 query heads over one KV head at one
+# page a loop are a 32x16 fragment that eight warps cannot tile and four
+# cannot hold in registers, and the first seed of the warp ladder (two
+# pages at eight warps) is the witness; 128 query heads over one KV head
+# have no warp tile at all, and the tensor-memory repair's is.
+_NO_WARP_REPAIR = {
+    "head dim 512": {"num_heads": 32, "num_kv_heads": 1, "head_dim": 512},
+    "128 heads over one": {"num_heads": 128, "num_kv_heads": 1, "head_dim": 256},
+}
+
+
+@pytest.mark.parametrize("heads", sorted(_NO_WARP_REPAIR))
+def test_a_runtime_owner_binding_no_warp_repair_runs(heads: str) -> None:
+    # Without ``off`` a config no repair runs takes the binding's first
+    # config the owner lowers: the default request (the warp mode at the
+    # default tiles, four warps and four stages) normalizes to it, and so
+    # does the reference where no warps or stages run the smallest tiles.
+    # The seed planner plants its seeds over that default and its first
+    # seed is promoted, as for the binding over the ordinary keys.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = paged_batch([1] * 4, [40, 37, 20, 50], **_NO_WARP_REPAIR[heads])
+    bound = _bind(module, args)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    assert cute_env_state(bound.env).runtime_owner_only
+    assert spec.cute_mma_dag is not None and "off" not in spec.cute_mma_dag.choices
+    with cpu_target(), bound.env:
+        assert dag.mma_dag_repair(facts, {}, None, None) is None
+        tensor = dag.mma_dag_repair(facts, {}, None, None, dag.MMA_DAG_TCGEN05)
+        if heads == "head dim 512":
+            assert tensor is None
+            assert facts.witness == ("warp", *dag.mma_dag_seed_configs(facts)[0])
+        else:
+            assert not dag.mma_dag_seed_configs(facts)
+            assert tensor is not None and facts.witness == ("tcgen05", *tensor)
+        witness = facts.witness
+        seeds = spec.compiler_seed_configs
+        assert seeds and spec.compiler_default_config == seeds[0]
+        default = spec.default_config()
+        assert default["cute_mma_dag"] == seeds[0]["cute_mma_dag"]
+        assert default["block_sizes"] == seeds[0]["block_sizes"]
+        request = dict(
+            helion.Config(
+                block_sizes=[1, 16, 16],
+                cute_mma_dag="warp",
+                cute_mma_dag_warps=4,
+                cute_mma_dag_stages=4,
+            )
+        )
+        spec.normalize(request, _fix_invalid=True)
+        reference = dict(spec.autotune_reference_config())
+        for config in (request, reference):
+            assert config["cute_mma_dag"] == witness.mode
+            assert (config["cute_mma_dag_warps"], config["cute_mma_dag_stages"]) == (
+                witness.warps,
+                witness.stages,
+            )
+        # The request takes the witness's tiles as well: of the configured
+        # blocks the size it names, else the smallest, which it was admitted
+        # at.  The result normalizes to itself.
+        lows = {block: low for block, low, _high in facts.configured_ranges}
+        assert request["block_sizes"] == [
+            witness.sizes.get(block, lows.get(block)) for block in (0, 1, 2)
+        ]
+        for config in (request, reference):
+            assert dict(spec.normalized_config(config)) == config
+        if heads == "head dim 512":
+            # No warps or stages run the smallest tiles: the reference is the
+            # ladder's seed, configured blocks included.
+            assert reference["block_sizes"] == [witness.sizes[b] for b in (0, 1, 2)]
+    if heads == "128 heads over one":
+        # Without the tensor-memory repair a seed of that mode's ladder is
+        # the witness.
+        with patch(
+            "helion._compiler.cute.cute_mma_dag_tcgen05.tcgen05_repair",
+            return_value=None,
+        ):
+            bound = _bind(module, args)
+        facts = bound.config_spec.cute_mma_dag_facts
+        assert facts is not None and facts.witness is not None
+        assert cute_env_state(bound.env).runtime_owner_only
+        witness = facts.witness
+        assert witness.mode == "tcgen05"
+        with cpu_target(), bound.env:
+            assert (
+                dag.mma_dag_config_reason(
+                    facts, witness.sizes, witness.warps, witness.stages, "tcgen05"
+                )
+                is None
+            )
+
+
+@pytest.mark.parametrize("heads", sorted(_NO_WARP_REPAIR))
+def test_the_witness_fallback_sizes_the_query_block_too(heads: str) -> None:
+    # A prefill bucket, whose query block the config sizes (at decode it is
+    # one token): the fallback gives every configured block the size the
+    # witness names, else the smallest, the query block included.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = paged_batch([40, 33], [100, 200], **_NO_WARP_REPAIR[heads])
+    bound = _bind(module, args)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    with cpu_target(), bound.env:
+        witness = facts.witness
+        assert witness is not None
+        lows = {block: low for block, low, _high in facts.configured_ranges}
+        assert lows[0] == 1 and spec.block_sizes.block_id_lookup(0).max_size > 1
+        request = dict(
+            helion.Config(
+                block_sizes=[32, 16, 16],
+                cute_mma_dag="warp",
+                cute_mma_dag_warps=4,
+                cute_mma_dag_stages=4,
+            )
+        )
+        with patch.object(dag, "mma_dag_repair", return_value=None):
+            spec.normalize(request, _fix_invalid=True)
+        assert request["cute_mma_dag"] == witness.mode
+        assert request["block_sizes"] == [
+            witness.sizes.get(block, lows[block]) for block in (0, 1, 2)
+        ]
+        assert dict(spec.normalized_config(request)) == request
+
+
+def test_a_tensor_memory_witness_needs_folded_tiles_its_planner_takes(
+    tmp_path: Path,
+) -> None:
+    # A query scaled after its flatten is a folded tile with row limits
+    # that a pointwise pass rewrites: the tensor-memory planner declines
+    # every config of it, so the program has no tensor-memory mode
+    # (``tcgen05_facts``) and no tensor-memory repair is a witness.  With
+    # 128 query heads over one KV head, where no warp tile runs, the owner
+    # then lowers no config: the binding keeps the ordinary keys and
+    # ``off``.
+    module = example_variant(tmp_path, "scaled_query", _SCALED_QUERY)
+    args = paged_batch(
+        [1] * 4, [40, 37, 20, 50], **_NO_WARP_REPAIR["128 heads over one"]
+    )
+    bound = _bind(module, args)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.owner_only and facts.tcgen05 is None
+    with cpu_target(), bound.env:
+        assert dag.mma_dag_repair(facts, {}, None, None, dag.MMA_DAG_TCGEN05) is None
+    assert facts.witness is None
+    assert not cute_env_state(bound.env).runtime_owner_only
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("off", "warp")
+    _assert_ordinary_default_and_seed(bound)
+
+
+@pytest.mark.parametrize("batch", sorted(_GROUP_BATCHES))
+def test_a_folded_pass_the_planner_cannot_address_leaves_no_witness(
+    tmp_path: Path, batch: str
+) -> None:
+    # The query scaled after its flatten at four query heads a KV head: the
+    # pass addresses an element of its source by two tile dims, and the
+    # query of a head group, [q_block, G, head_dim], has three, so the
+    # planner declines every config of it, although the owner's admission
+    # takes the warp repair.  The owner lowers no config: the binding keeps
+    # the ordinary keys and ``off``.
+    module = example_variant(tmp_path, "scaled_group_query", _SCALED_QUERY)
+    args = paged_batch(*_GROUP_BATCHES[batch], num_heads=8, num_kv_heads=2, head_dim=64)
+    bound = _bind(module, args)
+    env = bound.env
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.owner_only and facts.tcgen05 is None
+    assert facts.declined_folded_tiles
+    with cpu_target(), env:
+        repaired = dag.mma_dag_repair(facts, {}, None, None)
+    assert repaired is not None
+    sizes, warps, stages = repaired
+    with (
+        cpu_target(),
+        pytest.raises(helion.exc.BackendUnsupported, match="other than two dims"),
+    ):
+        bound.to_code(
+            helion.Config(
+                block_sizes=[sizes.get(block, 1) for block in (0, 1, 2)],
+                cute_mma_dag="warp",
+                cute_mma_dag_warps=warps,
+                cute_mma_dag_stages=stages,
+            )
+        )
+    assert facts.witness is None
+    assert not cute_env_state(env).runtime_owner_only
+    assert (
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+        in env.runtime_input_specializations
+    )
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("off", "warp")
+    _assert_ordinary_default_and_seed(bound)
+
+
+def test_trial_match_leaves_the_keyed_facts_as_it_found_them() -> None:
+    # The trial's match keys the strides and sizes its program bakes in, as
+    # the heuristic's match does after it; the trial takes them back, with
+    # any other shape fact it learned, whether or not that match agrees.
+    bound = _bound()
+    env = bound.env
+    strides = set(env.specialized_strides)
+    assert strides
+    with cpu_target(), env:
+        env.specialized_strides.clear()
+        before = env.codegen_facts()
+        try:
+            assert ir_passes._runtime_owner_program(
+                env, bound.host_function, bound.host_function.device_ir
+            )
+            assert not env.specialized_strides
+            assert env.specialized_vars == before.specialized_vars
+            assert env.singleton_vars == before.singleton_vars
+            assert env.keyed_size_equalities == before.keyed_size_equalities
+            assert not env.shape_env.learned_since(before.guards)
+        finally:
+            env.specialized_strides.update(strides)
+
+
+def test_a_runtime_owner_binding_proves_no_size_residue() -> None:
+    # The binding keys its inputs' base residues, which prove the query's
+    # base aligned, and no size residue: a packet's extent proof finds
+    # none, and a caller that reads live sizes is refused even where no
+    # example input is alive to compare with the bound signature.
+    bound = _bound()
+    env = bound.env
+    q = bound.fake_args[0]
+    assert isinstance(q, torch.Tensor)
+    with cpu_target(), env:
+        assert tensor_has_specialized_base_alignment(env, q, 16)
+        assert not tensor_has_specialized_dim_multiple(env, q, 2, 8)
+        assert not runtime_tensor_has_specialized_alignment(env, q, 16)
+
+
+# The example's count of query blocks, and one over specialized sizes.
+_LEAD = "    num_q_blocks = q.size(0) // q_block_size + num_seqs\n"
+_FIXED_LEAD = (
+    "    num_q_blocks = hl.specialize(q.size(0)) // q_block_size"
+    " + hl.specialize(num_seqs)\n"
+)
+
+
+def test_an_owner_program_without_a_runtime_extent_keeps_the_ordinary_keys(
+    tmp_path: Path,
+) -> None:
+    # Over specialized sizes the owner's program has no axis of runtime
+    # extent, so the trial decides no runtime-owner binding: the binding
+    # keeps the size residues and the exact metadata the ordinary lowering
+    # reads, and its mode domain keeps ``off``.
+    module = example_variant(tmp_path, "fixed_lead", (_LEAD, _FIXED_LEAD))
+    bound = _bind(module)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.owner_only
+    assert not any(axis.dynamic for axis in facts.axes)
+    env = bound.env
+    assert not cute_env_state(env).runtime_owner_only
+    assert (
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+        in env.runtime_input_specializations
+    )
+    assert "input_tensor_metadata" in env.compiler_fact_specialization_facts
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("warp", "tcgen05", "off")
+    # The owner lowers configs of it: a trial that claimed the binding is
+    # contradicted by the heuristic's facts for want of a runtime extent.
+    assert dag.mma_dag_lowers_some_config(facts)
+    # With ``off`` in its domain, a config no owner tile repairs falls back
+    # to the ordinary lowering, as before, not to the binding's witness.
+    witness = facts.witness
+    assert witness is not None and witness.mode == "warp"
+    config = dict(helion.Config(block_sizes=[8, 4, 4], cute_mma_dag="tcgen05"))
+    with (
+        cpu_target(),
+        bound.env,
+        patch.object(dag, "mma_dag_repair", return_value=None),
+    ):
+        spec.normalize(config, _fix_invalid=True)
+    assert config["cute_mma_dag"] == "off"
+    assert config["block_sizes"] == [8, 4, 4]
+    with (
+        patch.object(ir_passes, "_runtime_owner_program", return_value=True),
+        pytest.raises(helion.exc.InternalError, match="trial match"),
+    ):
+        _bind(module)
+
+
+def test_runtime_layouts_in_the_warp_mode() -> None:
+    # The warp mode's launcher takes the tensors' layouts at run time, so a
+    # call of another size compiles no new wrapper.  The tensor-memory
+    # mode's tensor maps take them at run time already, and its wrapper is
+    # as it was.
+    lines = _source(block_sizes=[4, 2, 2]).splitlines()
+    statement = (
+        "    _helion_paged_attention_kernel._helion_cute_disable_bake_tensor_shapes"
+        " = True"
+    )
+    assert lines.count(statement) == 1
+    assert "_helion_cute_disable_bake_tensor_shapes" not in _source(
+        block_sizes=[32, 4, 4]
+    )
 
 
 def test_program_forms() -> None:
@@ -254,12 +1068,12 @@ def test_a_pass_over_a_head_group_query_is_declined(tmp_path: Path) -> None:
     # The scaled query at four queries a KV head: the passes address an
     # element of their source by two tile dims (``tile_coords``), and the
     # query of a head group, [q_block, G, head_dim], has three.  A config
-    # that names tiles alone takes the warp mode, whose planner declines
-    # it, rather than failing an assertion in code generation.
+    # that names the warp mode is declined by its planner rather than
+    # failing an assertion in code generation.
     module = example_variant(tmp_path, "scaled_group_query", _SCALED_QUERY)
     args = paged_batch([40, 33], [100, 200], num_heads=8, num_kv_heads=2, head_dim=64)
     bound = _bind(module, args)
-    config = helion.Config(block_sizes=[16, 2, 2])
+    config = helion.Config(block_sizes=[16, 2, 2], cute_mma_dag="warp")
     with cpu_target(), bound.env:
         assert bound.config_spec.normalized_config(config)["cute_mma_dag"] == "warp"
     with (
@@ -659,7 +1473,7 @@ def test_forms_without_a_folded_lowering_are_declined(tmp_path: Path) -> None:
     bound = _bind(six, (args[0], stacked, *args[2:]))
     spec = bound.config_spec
     assert spec.cute_mma_dag is not None
-    assert spec.cute_mma_dag.choices == ("warp", "off")
+    assert spec.cute_mma_dag.choices == ("warp",)
     with cpu_target(), bound.env:
         config = spec.normalized_config(helion.Config(block_sizes=[32, 4, 4]))
     assert config["cute_mma_dag"] == "warp"

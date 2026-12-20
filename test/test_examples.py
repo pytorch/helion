@@ -70,6 +70,7 @@ from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
 from helion._testing.paged_attention_batch import paged_batch
+from helion._testing.paged_attention_batch import shared_page_batch
 import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
@@ -1469,6 +1470,74 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
         bound = kernel.bind(kernel_arguments(mod, args))
         return bound, bound.config_spec.normalized_config(kernel.configs[0])
+
+    def _check_one_binding_per_bucket(
+        self, batches: list[tuple[object, ...]], **config: object
+    ) -> None:
+        """The example at one config on ``batches``, calls of one
+        ``(q_block_padded_size, num_seqs_padded)`` bucket at other sizes:
+        each matches the reference, and one binding with one compiled
+        launcher serves them all."""
+        from helion.runtime.cute import launcher
+
+        mod = import_path(EXAMPLES_DIR / "paged_attention.py")
+        kernel = mod.paged_attention_kernel
+        kernel.reset()
+        self.addCleanup(kernel.reset)
+        self.addCleanup(setattr, kernel, "configs", kernel.configs)
+        kernel.configs = [helion.Config(**config)]
+        with patch.object(
+            launcher, "_create_cute_wrapper", wraps=launcher._create_cute_wrapper
+        ) as wrappers:
+            for args in batches:
+                torch.testing.assert_close(
+                    mod.paged_attention(*args).float(),
+                    mod.paged_attention_reference(*args).float(),
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+        self.assertEqual(len(kernel._bound_kernels), 1)
+        self.assertEqual(wrappers.call_count, 1)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_one_binding_per_bucket(self):
+        # Decodes at sizes of other residues: four and three tokens, pools
+        # of twelve, one and fifteen pages.  The warp mode's launcher takes
+        # the tensors' layouts at run time.
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        self._check_one_binding_per_bucket(
+            [
+                paged_batch([1] * 4, [40, 37, 20, 50], **batch),
+                shared_page_batch([1] * 3, [5, 16, 9], **batch),
+                paged_batch([1] * 4, [100, 3, 17, 70], **batch),
+            ],
+            block_sizes=[1, 4, 4],
+            cute_mma_dag="warp",
+        )
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_tensor_memory_one_binding_per_bucket(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # Prefills of at most sixteen tokens in sixteen-token tiles (64
+        # fragment rows), one of them over a pool of one page.
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        self._check_one_binding_per_bucket(
+            [
+                paged_batch([16, 9], [40, 60], **batch),
+                shared_page_batch([12, 16], [16, 16], **batch),
+                paged_batch([3, 11], [200, 11], **batch),
+            ],
+            block_sizes=[16, 2, 2],
+            cute_mma_dag="tcgen05",
+        )
 
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("the example's reductions over hl.arange need the compiler")

@@ -1359,9 +1359,9 @@ def _example_base_aligned(
     from torch._subclasses import FakeTensor
 
     from ..compile_environment import _replay_tensor_input_source
-    from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+    from .memory_ops import _vec_alignment_key
 
-    key = _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+    key = _vec_alignment_key(env)
     if key in env.bound_runtime_input_specialization_results:
         return False
     specialization = env.runtime_input_specializations.get(key)

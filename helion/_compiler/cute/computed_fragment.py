@@ -2041,11 +2041,11 @@ def computed_fragment_specialization_facts(
     """Guard shape hints used as capacities before bound-cache publication."""
     if env.settings.static_shapes or ir.host_function is None:
         return frozenset()
-    attention = cute_env_state(env).bf16_kv_attention_match
-    if attention is not None and attention.lq is None:
+    if cute_env_state(env).owner_replaces_fragments:
         # A proved BF16-KV attention replaces its whole root (``plan_bf16_kv_attention``); its
         # runtime-length launch reads the query length at run time and no fragment capacity is generated.  The
-        # plan's own layout facts are the source's specializations.
+        # plan's own layout facts are the source's specializations.  So does the owner of an MMA dataflow
+        # program over a runtime extent.
         return frozenset()
     with ir.host_function:
         if computed_fragment_supported(

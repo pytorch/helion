@@ -3711,9 +3711,13 @@ class Kernel(Generic[_R]):
         ]
         if not incompatible:
             # Tensor-property snapshots must still describe this exact trace;
-            # unused scalar guards may safely remain in the extended schema.
+            # unused scalar guards may safely remain in the extended schema,
+            # and so may the tensor-property ones that say so (the snapshot
+            # leaves them out: ``_record_runtime_input_specialization_results``).
             if any(
-                specialization.reusable_tensor_properties and key not in specializations
+                specialization.reusable_tensor_properties
+                and not specialization.optional_in_schema
+                and key not in specializations
                 for key, specialization in descriptors.items()
                 if specialization is not None
             ):
@@ -8238,6 +8242,14 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             if isinstance(extractor, _RuntimeInputSpecializationExtractor)
             and extractor.specialization_key is not None
             and extractor.reusable_tensor_properties
+            # A published specialization this trace does not register keys
+            # the binding unread (``RuntimeInputSpecialization
+            # .optional_in_schema``).
+            and (
+                extractor.specialization_key in expected_keys
+                or extractor.specialization is None
+                or not extractor.specialization.optional_in_schema
+            )
         }
         if observed.keys() != expected_keys:
             return False

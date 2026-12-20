@@ -213,6 +213,21 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
         # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
         # strides from the wrapper's runtime layout parameters
         return False
+    if (
+        state.wrapper_plans
+        and all(
+            plan.get("kind") == "helion_mma_dag_alias" for plan in state.wrapper_plans
+        )
+        and cute_env_state(CompileEnvironment.current()).runtime_owner_only
+    ):
+        # The warp mode of an MMA dataflow program over a runtime extent: its
+        # kernel addresses its tensors through their base pointers and the
+        # strides the binding keys, and reads no layout, so one compiled
+        # launcher serves every size the binding does.  (The tensor-memory
+        # mode's launcher takes runtime layouts already, although this check
+        # lets its ``helion_mma_dag_tma`` plan bake: the launch descriptor's
+        # veto, ``wrapper_plan_bakes_tensor_shapes``, does not.)
+        return False
     if not state.uses_matmul:
         return True
     if state.wrapper_plans:
