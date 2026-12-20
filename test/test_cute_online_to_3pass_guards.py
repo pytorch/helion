@@ -469,6 +469,48 @@ def test_actual_rewrite_preserves_ieee_classes(dtype: torch.dtype, block: int) -
     )
 
 
+def test_safe_center_skips_the_first_tile_statistic() -> None:
+    guard = "center = torch.where(mi_next == float('-inf'), 0.0, mi_next)"
+    source = (
+        _BARE.replace("di = di *", f"{guard}\n            di = di *")
+        .replace("mi - mi_next", "mi - center")
+        .replace("values - mi_next", "values - center")
+    )
+    _assert_declined(_function(source.replace("n, block_size=block_size_n", "n")))
+    _assert_declined(_function(source.replace("block_size_n=2", "block_size_n=None")))
+    _assert_declined(
+        _function(
+            source.replace("m, n = x.shape", "block_size_n = None\n    m, n = x.shape")
+        )
+    )
+    original = _function(source.replace("block_size=block_size_n", "block_size=2"))
+    rewritten, count = _rewrite(original)
+    assert count == 1
+    assert "_helion_first_tile_max" not in ast.unparse(rewritten)
+    x = torch.full((5, 7), -math.inf)
+    x[1, -1] = -7.0
+    x[2, 3:] = torch.arange(4)
+    x[3, 2] = math.inf
+    x[4, 0] = math.nan
+    x[4, -1] = 1.0
+    for fn in (original, rewritten):
+        torch.testing.assert_close(_execute(fn, x, 2), x.softmax(1), equal_nan=True)
+    for other in (
+        guard.replace("mi_next", "mi"),
+        guard.replace("==", "!="),
+        guard.replace("0.0", "1.0"),
+        guard.replace("mi_next)", "di)"),
+        guard.replace("float('-inf')", "threshold()"),
+    ):
+        _assert_declined(
+            _function(
+                source.replace(guard, other).replace(
+                    "block_size=block_size_n", "block_size=2"
+                )
+            )
+        )
+
+
 def test_first_logical_tile_not_a_lane_subgroup_controls_poison() -> None:
     x = torch.zeros((1, 4096), dtype=torch.bfloat16)
     x[:, torch.arange(4096) % 32 < 8] = -math.inf
@@ -481,6 +523,15 @@ def test_first_logical_tile_not_a_lane_subgroup_controls_poison() -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     leading = torch.tensor([[-math.inf, -math.inf, 0.0, 0.0]])
     assert torch.isnan(_execute(rewritten, leading, 2)).all()
+    # Do not poison an empty reduction, where there is no first tile.
+    assert any(
+        isinstance(node, ast.Compare)
+        and isinstance(node.ops[0], ast.Gt)
+        and ast.unparse(node.left) == "n"
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 0
+        for node in ast.walk(rewritten)
+    )
     trailing = leading.flip(1)
     assert torch.isfinite(_execute(rewritten, trailing, 2)).all()
 
@@ -581,7 +632,7 @@ def test_finite_reassociation_uses_the_existing_tolerance(dtype: torch.dtype) ->
     ("blocks", "threads"),
     [([1, 4096], [0, 128]), ([1, 4096], [0, 256]), ([4, 4096], [4, 32])],
 )
-def test_original_aot_has_three_complete_logical_reductions(
+def test_aot_has_two_complete_logical_reductions(
     blocks: list[int], threads: list[int]
 ) -> None:
     pytest.importorskip("cutlass")
@@ -622,16 +673,22 @@ def test_original_aot_has_three_complete_logical_reductions(
             ancestor = parents[ancestor]
             if isinstance(ancestor, ast.For):
                 assert ast.unparse(ancestor.target).startswith("tile_offset_")
-    assert sorted(operations) == ["max", "max", "sum"]
-    # Positive shape hints let ShapeEnv fold n > 0 in generated code. Check
-    # the source guard before that specialization; empty execution is above.
-    rewritten, count = _rewrite(source)
-    assert count == 1
-    assert any(
-        isinstance(node, ast.Compare)
-        and isinstance(node.ops[0], ast.Gt)
-        and ast.unparse(node.left) == "n"
-        and isinstance(node.comparators[0], ast.Constant)
-        and node.comparators[0].value == 0
-        for node in ast.walk(rewritten)
+    assert sorted(operations) == ["max", "sum"]
+    assert "_helion_first_tile_max" not in generated
+
+
+def test_guarded_example_has_three_sweeps_and_no_first_tile_max() -> None:
+    pytest.importorskip("cutlass")
+    fn = import_example("softmax").softmax_two_pass.fn
+    kernel = helion.kernel(fn, backend="cute", static_shapes=False, fast_math=True)
+    bound = kernel._bind_isolated((torch.empty(17, 4097, dtype=torch.bfloat16),))
+    generated = bound.to_code(helion.Config(block_sizes=[1, 128], num_threads=[0, 32]))
+    assert "_helion_first_tile_max" not in generated
+    assert (
+        sum(
+            isinstance(node, ast.For)
+            and ast.unparse(node.target).startswith("tile_offset_")
+            for node in ast.walk(ast.parse(generated))
+        )
+        == 3
     )

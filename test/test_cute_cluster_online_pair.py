@@ -12,8 +12,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from test._cute_kernels import softmax_two_pass_kernel
-
 import helion
 from helion._compiler.cute.reduce_routing import use_serial_block_reduce
 from helion._testing import DEVICE
@@ -22,6 +20,7 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.cute_cluster_pair_kernels import softmax_shifted_by_max_of_negated
+from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
 from helion._testing.cute_cluster_pair_kernels import (
     softmax_with_scalar_from_write_sweep,
 )

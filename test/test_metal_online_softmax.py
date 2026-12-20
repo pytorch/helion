@@ -646,6 +646,36 @@ def test_one_argument_range_starts_at_zero():
     assert "mi_first = mi_part if offset_2 == 0 else mi_first" in ast.unparse(tree)
 
 
+def test_only_the_guarded_pair_can_drop_the_first_max():
+    guarded = TILES.replace(
+        "    v_2 = mi_copy_0 - v_1",
+        """    floor = -HUGE_VALF
+    zero = float(0.0)
+    empty = v_1 == floor
+    center = zero if empty else v_1
+    v_2 = mi_copy_0 - center""",
+    ).replace("subscript = v_1[:, None]", "subscript = center[:, None]")
+    tree = _deferred(guarded)
+    assert _collectives_in_loop(tree) == 0
+    code = ast.unparse(tree)
+    assert "mi_first" not in code
+    assert "center = zero if empty else v_1" in code
+    assert "di = sum_1" in code
+    assert "else di_thread * metal.fast.exp(mi_thread -" in code
+    assert "if mi_thread == float('-inf')" not in code
+    for before, after in [
+        ("di = float(0.0)", "di = float(1.0)"),
+        ("floor = -HUGE_VALF", "floor = HUGE_VALF"),
+        ("zero = float(0.0)", "zero = float(1.0)"),
+        ("v_1 == floor", "v_1 != floor"),
+        ("mi_copy_0 - center", "mi_copy_0 - v_1"),
+        ("center[:, None]", "v_1[:, None]"),
+        ("mi = v_1", "mi = center"),
+        ("out = ", "seen = center\nout = "),
+    ]:
+        assert _collectives_in_loop(_deferred(guarded.replace(before, after))) == 2
+
+
 def test_softmax_two_pass_defers_its_collectives():
     """softmax_two_pass's stats loop keeps no collective: each runs once,
     after the per-thread updates."""
@@ -661,6 +691,6 @@ def test_softmax_two_pass_defers_its_collectives():
         ),
     ):
         msl = render_msl(kernel, (torch.randn(64, 2176).to(torch.float16),), config)
-        assert msl.count("helion_red::group_max(") == 2, config
+        assert msl.count("helion_red::group_max(") == 1, config
         assert msl.count("helion_red::group_sum(") == 1, config
         assert msl.index("mi_thread = v_1;") < msl.index("helion_red::group_max(")
