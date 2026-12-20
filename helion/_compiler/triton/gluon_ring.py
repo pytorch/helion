@@ -1556,10 +1556,9 @@ class RingLowering:
         self.mma_tensors = False
         # The MMA-partition dots whose ring takes one accumulator a statement.
         self.per_step: set[torch.fx.Node] = set()
-        # Held operands (``_hold``): each one's (dtype, rows, columns) by index
-        # (``_held``), and slot by loop input.
-        self.holds: dict[int, tuple[torch.dtype, int, int]] = {}
-        self.held: dict[torch.fx.Node, str] = {}
+        # Held operands (``_hold``) by loop input, in order (each one's index,
+        # ``_held``): their slots and (dtype, rows, columns).
+        self.held: dict[torch.fx.Node, tuple[str, tuple[torch.dtype, int, int]]] = {}
         # Carried accumulators (``_CARRIED``): each one's index (``_carry``) and
         # shape by key (``_carry_key``), and the operands the body stores beside
         # them (index, ``_operand``; dtype, rows, columns, whether in tensor
@@ -1597,13 +1596,11 @@ class RingLowering:
         ] = {}
         # An operand several dots read in one slot (``_take_shared``), by its
         # deferred name: its readers and its state once its first reader took
-        # it; each dot's shared slots, as their first reader (its step holds
-        # them) and as a later one; the shared slots of each step.
+        # it (its step holds the slot); each dot's shared slots as a later
+        # reader.
         self.shared: dict[str, frozenset[torch.fx.Node]] = {}
         self.shares: dict[str, _Share] = {}
-        self.share_first: dict[torch.fx.Node, list[str]] = {}
         self.share_reads: dict[torch.fx.Node, list[str]] = {}
-        self.step_shares: dict[int, list[str]] = {}
         # Each site's last acquired slot; the tails, and the enabled loops whose
         # dot reached ``_tail`` (each takes a tail or logs why not).
         self.acquires: dict[object, str] = {}
@@ -1623,15 +1620,6 @@ class RingLowering:
         self.releases: tuple[str, int, int] | None = None
         # A merged ring's dots' view arguments and tiles a claim takes.
         self.acc_views: dict[torch.fx.Node, tuple[str, str]] = {}
-        # Step groups (``_step_groups``): each group's first ring, by index, and
-        # the dots that take its accumulators each step (its free barrier's
-        # count); the group's later rings, which hold buffers only.
-        self.step_counts: dict[int, int] = {}
-        self.step_members: set[int] = set()
-        # The sites of tails taking every step of their loop, each to its fill's
-        # site (``_emit_tails``): their steps load nothing, so they may take no
-        # slot bytes (``_lanes``).
-        self.tailed_sites: dict[str, str] = {}
         # Stacked operands (``gluon_ops.stack_of``): each step's stack name and
         # its stacked slot once emitted, by (cat, step); a deferred box's
         # (cat, index, count), by its deferred name; a cat of deferred boxes,
@@ -2362,14 +2350,16 @@ class RingLowering:
         cg = cast("GenerateAST", interp.cg)
         # (Shared slots: their first reader keeps its step's slot; the step is
         # freed once, after the last MMA reading any shared slot of it.)
-        names = [*self.share_first.get(node, ()), *reads]
+        names = [*(n for n, s in self.shares.items() if s.first is node), *reads]
         for name in reads:
             self._share_bound(self.shares[name])
         done = [
             step
             for step in dict.fromkeys(self.shares[n].dot for n in names)
             if all(
-                self.shares[n].seen == self.shared[n] for n in self.step_shares[step]
+                s.seen == self.shared[n]
+                for n, s in self.shares.items()
+                if s.dot == step
             )
         ]
         if node not in self.dots:
@@ -2396,7 +2386,10 @@ class RingLowering:
             filled = self._fill(interp, node, dot_index) or self._hold(interp, node)
             try:
                 result = self._ring_dot(
-                    interp, node, dot_index, keep=node in self.share_first
+                    interp,
+                    node,
+                    dot_index,
+                    keep=any(s.first is node for s in self.shares.values()),
                 )
             finally:
                 env.update(filled)
@@ -2575,12 +2568,11 @@ class RingLowering:
         replaced = {}
         for operand, source, orders, *_ in held:
             if source not in self.held:
-                index = len(self.holds)
-                buffer, ready, free, count = _held(index)
+                buffer, ready, free, count = _held(len(self.held))
                 value = source.meta["val"]
                 rows, cols = concrete_extents(value.shape)
-                self.holds[index] = (value.dtype, rows, cols)
-                slot = self.held[source] = df.new_var("hold_slot")
+                slot = df.new_var("hold_slot")
+                self.held[source] = (slot, (value.dtype, rows, cols))
                 loop.outer_prefix += [
                     statement_from_string(
                         f"{ALIAS}.hold_fill({buffer}, {ready}, {free}, {count}, {{v}})",
@@ -2594,7 +2586,7 @@ class RingLowering:
                     statement_from_string(f"{ALIAS}.hold_free({free})"),
                     statement_from_string(f"{count} = {count} + 1"),
                 ]
-            result: ast.AST = expr_from_string(self.held[source])
+            result: ast.AST = expr_from_string(self.held[source][0])
             for order in reversed(orders):
                 result = gluon_ops.permute(result, order)
             replaced[operand] = env[operand]
@@ -3024,7 +3016,7 @@ class RingLowering:
         }
         return passed, _steps_a_fill_follows(body, set(passed), fills)
 
-    def _step_groups(self, body: ast.FunctionDef) -> None:
+    def _step_groups(self, body: ast.FunctionDef) -> tuple[dict[int, int], set[int]]:
         """The dots one step issues from the MMA partition (``per_step``, two or
         more in one block) share their accumulators' synchronization: the
         first claims, the later ones take their tiles of the same step
@@ -3038,12 +3030,17 @@ class RingLowering:
         groups of other roots share theirs, as lone dots do.  Not in loops of
         carried dots (``_rotate_loop`` moves a step's claims and commits), nor
         in a regeneration whose rings overfilled tensor memory
-        (``env.acc_groups_disabled``: groups took more; ``env.acc_merged``)."""
+        (``env.acc_groups_disabled``: groups took more; ``env.acc_merged``).
+        Returns each group's first ring, by index, to the dots that take its
+        accumulators each step (its free barrier's count), and the groups'
+        later rings, which hold buffers only."""
         env = CompileEnvironment.current()
+        counts: dict[int, int] = {}
+        later: set[int] = set()
         if env.acc_groups_disabled or env.acc_merged is not None:
-            return
+            return counts, later
         if len(self.per_step) < 2:
-            return
+            return counts, later
         # (The body's passes of a filled operand's channel, which ``emit``
         # inserts later: one in a group's span would come after its wait.)
         _, passing = self._passing(body.body)
@@ -3059,9 +3056,8 @@ class RingLowering:
             seen.add(id(block))
             marks: dict[torch.fx.Node, dict[str, ast.stmt]] = {}
             for statement in block:
-                mark = getattr(statement, "_plan", None)
                 if (
-                    isinstance(mark, gluon_ops.RingOp)
+                    (mark := _ring_op(statement)) is not None
                     and mark.dot is not None
                     and mark.dot in self.per_step
                     and mark.role in ("claim", "commit", "take", "tile")
@@ -3099,7 +3095,7 @@ class RingLowering:
                     )
                     self.acc_keys[node] = key
         if not found:
-            return
+            return counts, later
         used = set(self.acc_keys.values())
         for key in [k for k in self.acc_rings if k not in used]:
             del self.acc_rings[key]
@@ -3107,10 +3103,9 @@ class RingLowering:
             nodes = list(marks)
             rings = [self.acc_rings[self.acc_keys[n]] for n in nodes]
             _, full, empty, tile = _acc(rings[0])
-            count = self.step_counts.setdefault(rings[0], len(nodes))
-            if count != len(nodes):
+            if counts.setdefault(rings[0], len(nodes)) != len(nodes):
                 raise AccRingsShort(None, groups=True)
-            self.step_members.update(rings[1:])
+            later.update(rings[1:])
             # The body waits once a step, where the first of the group's loads
             # lands (``gluon_pipeline.sink_waits`` moves the wait to the first
             # statement reading it): a wait beside each load costs that load's
@@ -3136,6 +3131,7 @@ class RingLowering:
                         ast_rename(roles[role], names)
                     else:
                         block.remove(roles[role])
+        return counts, later
 
     def _place_lane_reads(self, body: ast.FunctionDef) -> None:
         """Each step's lane reads (``_lane_read``) right after the wait for its
@@ -3540,8 +3536,6 @@ class RingLowering:
             self.shares[name] = _Share(
                 load, step, slot, taken, node, {node}, len(self.dots)
             )
-            self.share_first.setdefault(node, []).append(name)
-            self.step_shares.setdefault(step, []).append(name)
             return slot
         share.seen.add(node)
         self.share_reads.setdefault(node, []).append(name)
@@ -3703,13 +3697,15 @@ class RingLowering:
 
     def _emit_tails(
         self, body: ast.FunctionDef
-    ) -> list[tuple[str, str, int, int, int]]:
+    ) -> tuple[list[tuple[str, str, int, int, int]], dict[str, str]]:
         """Give each tail its configured tiles: a buffer per tile shape, of the
         most its loops take, in program order (a fill follows the loop that last
         read its buffer: ``_emit_tail``), in the tensor memory a CTA has beside
         the accumulator rings, block-scale buffers and the dots' own (a count it
         cannot hold is an invalid config); returns the buffers (name,
-        descriptor, tiles, a tile's rows and columns)."""
+        descriptor, tiles, a tile's rows and columns), and the sites of tails
+        taking every step of their loop, each to its fill's site: their steps
+        load nothing, so they may take no slot bytes (``_lanes``)."""
         # An enabled loop whose dot never reached ``_tail`` read no ring slot
         # (``codegen_node`` lowers such a dot as without the ring).
         spec = CompileEnvironment.current().config_spec.cross_loop_tmem_prefetch
@@ -3722,7 +3718,7 @@ class RingLowering:
             ):
                 _turn_away(block_id, "its dot reads no ring slot")
         left = self._tmem_left()
-        self.tailed_sites = {}
+        tailed: dict[str, str] = {}
         shapes: dict[tuple[object, ...], list[_Tail]] = {}
         for tail in self.tails:
             shapes.setdefault(self.sites[tail.load].tile, []).append(tail)
@@ -3747,7 +3743,7 @@ class RingLowering:
                 continue
             # A tail over its loop's every step: the site's A box may take no slot
             # bytes, its puts naming its fill's slot (``_lanes``).
-            self.tailed_sites.update(
+            tailed.update(
                 (self.sites[t.load].name, self.sites[t].name)
                 for t in emitted
                 if t.tiles >= t.trip
@@ -3761,7 +3757,7 @@ class RingLowering:
                 )
             left -= tiles * tile
             buffers.append((buffer, site.descriptor.name, tiles, rows, cols))
-        return buffers
+        return buffers, tailed
 
     def _emit_tail(self, body: ast.FunctionDef, tail: _Tail, buffer: str) -> bool:
         """The loop's last ``tail.tiles`` steps read A from ``buffer``: ring steps of
@@ -4028,7 +4024,7 @@ class RingLowering:
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
         self.acc_keyed = True
-        self._step_groups(body)
+        counts, later = self._step_groups(body)
         self._place_lane_reads(body)
         if self._tmem_left() < 0:
             # The one check whether the rings fit: each at its depth, beside the
@@ -4036,7 +4032,7 @@ class RingLowering:
             # still short (or no merge holds them), the per-step dots issue from
             # the body and the rest merge again; then the ring falls back.
             env = CompileEnvironment.current()
-            if self.step_counts:
+            if counts:
                 raise AccRingsShort(None, groups=True)
             if env.acc_merged is None and (plan := self._acc_plan()):
                 raise AccRingsShort(plan)
@@ -4044,7 +4040,7 @@ class RingLowering:
                 raise AccRingsShort(None)
             raise RingFallback("the ring: no tensor memory for its accumulator rings")
         self._emit_scale_buffers()
-        tails = self._emit_tails(body)
+        tails, tailed = self._emit_tails(body)
         # A channel carries the steps of one issuing partition; a group without
         # operands in a step arrives from its skip.
         issuer, channels = self._channels()
@@ -4176,12 +4172,12 @@ class RingLowering:
                 )
             )
         body.body = _with_skips(body.body, skips)
-        packed = self._pack_loops(body, steps, channels, rename, expects)
+        packed = self._pack_loops(body, steps, channels, rename, expects, tailed)
         # Every channel streams at num_stages: a ring the CTA's shared memory
         # cannot hold is the config's to fix (Triton rejects it as out of
         # resources).
         buffers, views, box = self._lanes(
-            channels.values(), steps, rename, self.tailed_sites, packed
+            channels.values(), steps, rename, tailed, packed
         )
         lane_rings = self._lane_buffers(channels, issuer, rename, box)
         ast_rename(body, rename)
@@ -4193,10 +4189,10 @@ class RingLowering:
         # (A step group's later rings hold buffers only: the group's first
         # ring's barriers and counter are theirs, ``_step_groups``.)
         accs = [
-            _acc(index)[:1] if index in self.step_members else _acc(index)
+            _acc(index)[:1] if index in later else _acc(index)
             for index in self.acc_rings.values()
         ]
-        holds = [(shape, _held(index)) for index, shape in self.holds.items()]
+        holds = [(shape, _held(i)) for i, (_, shape) in enumerate(self.held.values())]
         carries = [(c[1:], _carry(c[0])) for c in self.carries.values()]
         operands = [(c[1:], _operand(c[0])) for c in self.carried.values()]
         body.body[:0] = [
@@ -4505,7 +4501,7 @@ class RingLowering:
             if not bars:
                 continue
             full, empty, _ = bars
-            count = self.step_counts.get(index, 1)
+            count = counts.get(index, 1)
             setup += [
                 f"{full} = {ALIAS}.ring_barriers({depth})",
                 f"{empty} = {ALIAS}.ring_barriers({depth}{f', {count}' if count > 1 else ''})",
@@ -4576,6 +4572,7 @@ class RingLowering:
         channels: dict[bool, int],
         rename: dict[str, str],
         expects: dict[tuple[int, int], int],
+        tailed: Mapping[str, str],
     ) -> dict[int, dict[str, int]]:
         """Rewrites the loops whose ring steps share slots of their channel, on
         either issuing side (``_pack_plan``).  An iteration of one slot or more
@@ -4605,7 +4602,7 @@ class RingLowering:
             """The channel's sites' byte offsets in its slot and the slot's
             bytes."""
             dry: dict[str, str] = {}
-            found, views, box = self._lanes([channel], steps, dry, self.tailed_sites)
+            found, views, box = self._lanes([channel], steps, dry, tailed)
             lane_at: dict[str, int] = {}
             slot = 0
             for lane, *_, nbytes in found:
