@@ -163,10 +163,8 @@ def rms_norm_bwd_partials(
             rsqrt_m = rsqrt[mb, :].to(torch.float32)
             grad_w_m += (x_m * do_m * rsqrt_m).sum(0)
             w_m = weight[None, :].to(torch.float32)
-            # ``.sum(-1) / weight_shape``: beside the accumulator of N
-            # elements, ``.mean(-1)`` divides by N rounded up to a power of
-            # two on Triton (KNOWN_GAPS.md,
-            # mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size).
+            # Keep the explicit divisor so this tuned path retains its
+            # reduction schedule and excludes padding lanes.
             grad_x[mb, :] = (
                 w_m * do_m * rsqrt_m
                 - x_m

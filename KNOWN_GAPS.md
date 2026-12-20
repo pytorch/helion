@@ -4827,17 +4827,19 @@ these labelled lines.
   factory whose shape is fully static (`hl.zeros([3])`, `hl.full`,
   `torch.zeros`), by a load through a literal `hl.arange` of such a
   length, or by a slice of that length in a kernel that holds such a
-  range; its size queries and the reductions over it. Not, on CuTe, the
-  `numel()`, `size()`, `shape` and reductions of a factory tensor that a
-  serial row nest joins to its full slices (the last paragraph of "What
-  is wrong"); its `len()` stays. The atomics and indexed stores through
+  range, including its size queries and reductions. CuTe serial row nests
+  and single grids on Triton or TileIR with a mean, variance or standard
+  deviation can join a static width to a full slice under the conditions
+  below. CuTe's join leaves `len()` unchanged. On Triton and TileIR,
+  reading the factory's size prevents the join. The atomics and indexed
+  stores through
   such lanes are `triton-padded-factory-shapes-reach-indexed-effects`.
 - What is wrong: such an extent is held in the next power of two lanes,
   and while device code is traced the value is created with that many
   elements: `_PadTensorFactoryMode` (`helion/_compiler/tensor_utils.py`)
-  pads a fully static factory shape to plain numbers (an extent that CuTe
-  joins excepted, below), and a load through a literal range makes its
-  result through such a factory. From then on the value is a tensor of
+  pads a fully static factory shape to plain numbers (except for
+  joined extents on CuTe, Triton and TileIR). A load through a literal range
+  makes its result through such a factory. From then on the value is a tensor of
   four elements where eager has three, and its type does not say that the
   fourth lane is no element. Inside
   `for row in hl.tile(x.size(0)):`, with `x` six rows of eight columns:
@@ -4908,9 +4910,12 @@ these labelled lines.
   of five columns and `v = hl.zeros([5], dtype=x.dtype)` in the outer
   loop, the row loop's `out[mb, :] = x[mb, :] + v[None, :] + v.numel()`
   gives `x + 5` on the thread model, as do `v.size(0)` and `v.shape[0]`,
-  and the sum of a `torch.zeros([5]) + 1.0` gives 5.0; Triton, which
-  joins nothing, gives `x + 8` and 8.0. `len(v)` gives 8 on both. With a
-  helper call in the nest, a `while` loop for its rows, no op between
+  and the sum of a `torch.zeros([5]) + 1.0` gives 5.0. Triton gives
+  `x + 8` and 8.0 in this example. Its join requires a mean, variance or
+  standard deviation in the grid (see
+  `mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size`).
+  `len(v)` gives 8 on both. With a helper call in the nest, a `while`
+  loop for its rows, no op between
   the tensor and the slice, or one loop in place of the two, nothing is
   joined and CuTe gives `x + 8` and 8.0 as well; a tensor of three
   elements beside eight columns, as in the forms above, meets no slice
@@ -4919,8 +4924,9 @@ these labelled lines.
 - Why deferred: the three forms have one fix: the factory types such an
   extent by the reduction dim of its size (`padded_extent_dim`), which
   has the extent and a mask, as it does for the padded dim of
-  `hl.zeros([tile, 400])` and for an extent that CuTe joins. A prototype
-  of that one line of `_PadTensorFactoryMode` makes the forms right on
+  `hl.zeros([tile, 400])` and for extents that CuTe, Triton or TileIR join.
+  A prototype of that one line of `_PadTensorFactoryMode` makes the
+  forms right on
   Triton's CPU interpreter (`len(v)` is refused) and form 3 right on the
   CuTe thread model. Of 2,622 kernels that select from, reduce or store
   through a value fed by a padded range it turns 661 wrong ones and 21
@@ -17389,75 +17395,54 @@ these labelled lines.
 
 ## mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size
 
-- Area: the dims of full slices beside device-loop factory tensors, on the
-  Triton backend. Type propagation pads a factory tensor of a static size
-  to the next power of two (`tensor_utils._PadTensorFactoryMode`), and an
-  op between that tensor and a full slice of the same extent pins the
-  slice's dim to the power of two.
-  `CompileEnvironment.renew_factory_pinned_extents` gives the slice a dim
-  of its own extent again only where `Backend.joins_factory_extents` asks
-  for it, which CuTe does for serial row nests and Triton never does.
-  `torch.mean`, `torch.var` and `torch.var_mean` over the pinned dim then
-  divide by the power of two. Pallas does not pad factory tensors; Metal
-  was not checked. `examples/rms_norm.py`'s `rms_norm_bwd` has the form.
-- What is wrong: with `x` of [64, 96] and `w` of [96],
+- Area: Triton and TileIR full slices pinned to a static factory's padded width.
+  The built-in Triton and TileIR backends restore the logical dimension for a
+  static width in a single top-level grid with a mean, variance or
+  standard deviation when `factory_extent_calls` in
+  `helion/_compiler/factory_extents.py` admits the operations and shapes.
+  This covers `examples/rms_norm.py`'s `rms_norm_bwd`. The remaining
+  cases include dynamic widths, multiple grids, explicit ranges,
+  matmuls, unrecognized calls, multiple static axes larger than one in
+  a device value or across a call's outputs, and device size queries
+  (including `getattr` and `len`). Gluon retains its previous layout.
+  Metal and FlyDSL were not tested. Pallas does not pad factories.
+  CuTe uses its own serial row rule and rejected the single-loop mean
+  and variance below without the range on B200 (reduction nested in a
+  different lane owner).
+- What is wrong: for static float32 inputs `x` of 64 by 96 ones and `w`
+  of 96 zeros, `block_sizes=[8]`, the following returns 0.75 on B200.
 
   ```python
-  n = hl.specialize(w.size(0))
+  out = torch.empty_like(x)
   for mb in hl.tile(x.size(0)):
-      acc = w.new_zeros(n)
-      x_m = x[mb, :]
-      out[mb, :] = x_m * x_m.mean(-1)[:, None] + acc[None, :]
+      acc = w.new_zeros(96)
+      values = x[mb, :]
+      out[mb, :] = (
+          values * values.mean(-1)[:, None] + acc[None, :]
+          + w[hl.arange(96)][None, :]
+      )
   ```
 
-  divides the mean by 128 (Triton backend, default config, code generated
-  on CPU) and is off by up to 0.28 against eager (FP32 `torch.randn`
-  inputs after `torch.manual_seed(0)`, Triton interpreter on CPU). The
-  variance forms are off by more: by 1.3 for
-  `out[mb, :] = x_m * torch.var(x_m, -1, unbiased=False)[:, None] + acc[None, :]`
-  and by 1.6 for `v, m = torch.var_mean(x_m, -1, unbiased=False)` with
-  `out[mb, :] = x_m * (v + m)[:, None] + acc[None, :]`, both with the
-  correction 0. Without the `+ acc[None, :]` (the tensor allocated and
-  stored on its own) the mean is right; `x.new_zeros(x.size(1))` without
-  `hl.specialize` pins the dim as well. The lowering's count of the
-  reduced elements (`_reduced_dim_extent` in
-  `helion/_compiler/inductor_lowering_extra.py`) receives the integer 128
-  for the joined forms and the unpadded dim's symbol for the other.
-  `rms_norm_bwd` adds into `weight.new_zeros(weight_shape)`
-  (`grad_w_m += ...`) beside
-  `(w_m * do_m * x_m).mean(-1)`, so on Triton its `grad_x` is wrong for a
-  hidden size that is no power of two while its weight gradient is right:
-  max-abs 0.22 against eager at (1000, 96) with the default config and 0.21
-  at (1024, 1100) with `block_sizes=[32, 1]` (the same inputs and
-  interpreter), with weight-gradient errors below 2e-5. The Triton tests of
-  `rms_norm_bwd` (`test/test_examples.py`, `test_rms_norm_bwd`, 2048
-  columns) and the `rms_norm-bwd` benchmark's hidden sizes are powers of
-  two. CuTe gives this kernel's slices their own extent
-  (`test/test_cute_resident_row_widths.py` renders it at 6144 columns
-  without an extent of 8192).
-- Since: on `main` (`4c10a917f`) when this entry was added.
-- Why deferred: by the time the reductions are lowered the joined dim is
-  the literal 128, which the lowering cannot tell from a dim of 128
-  elements: the reduction dim whose block-size entry records the extent
-  96 is tied to it only by the value 128 (as
-  `renew_factory_pinned_extents` finds it), so the count of the reduced
-  elements cannot be corrected in the lowering alone. The extent has to be
-  kept per dim when type propagation joins the slice with the padded
-  tensor, which is what giving Triton's full slices their own extent as
-  CuTe does amounts to (`renew_factory_pinned_extents` behind
-  `joins_factory_extents`). That changes the generated code of every
-  Triton kernel with a padded factory tensor beside a full slice,
-  including those that compute right today because no mean or variance
-  reads the dim (such as `layer_norm_bwd`, which divides its sums by `n`
-  itself), so judging it takes measurements of its own: the second
-  meaning of too large in `AGENTS.md` (Fix What You Find).
-  `rms_norm_bwd` stays as written, since the CuTe, Metal and
-  pretuned-kernel tests and benchmarks compile it. On Triton
-  `RMSNormFunction` launches `rms_norm_bwd_partials`, which divides the
-  row sum by N and so does not reach the defect; it launches
-  `rms_norm_bwd` on the other backends, and on Triton under
-  torch.compile.
-- Pinned by: none.
+  The mean divides by 128. Without the last term it divides by 96
+  and the result is 1. With a dynamic width, `acc = x.new_zeros(96)`
+  and no range, the result is 0.75 for the same data. A variance over
+  the padded dimension can also include padding in its squared deviations.
+- Since: reproduced without a range on `main` at `4c10a917f`.
+- Why deferred: an unconditional join breaks existing programs and
+  saved configs. For example, change the store above to
+  `values + acc[None, :] + w[hl.arange(96)].mean()`. The saved
+  `reduction_loops=[None]` is rejected with "expected 0, got 1".
+  A factory with two axes of width 24 loses the same slot. A branch
+  on the factory size can become an unsupported dynamic condition.
+  A general fix needs per-axis logical sizes through shape queries,
+  helper calls and indexing, while preserving dynamic guards and
+  mapping each old loop position to its original axis across grids.
+  The measured regressions and the other uses of padded sizes are
+  described in `padded-static-extent-typed-as-its-lane-count`.
+- Pinned by: the range and repeated-axis config tests and the derived
+  shape test in `test/test_reductions.py` protect the working cases.
+  `test_row_statistics_beside_a_padded_factory` and the RMSNorm backward
+  test in `test/test_examples.py` cover the corrected statistics.
 
 ## layer-norm-bwd-returns-the-bias-gradient-in-the-weights-dtype
 

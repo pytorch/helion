@@ -1143,6 +1143,24 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=1e-2,
         )
 
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks the padded feature dimension in compiled code")
+    def test_rms_norm_bwd_unpadded_mean(self):
+        x = torch.randn(128, 96, device=DEVICE, requires_grad=True)
+        weight = torch.randn(96, device=DEVICE, requires_grad=True)
+        grad = torch.randn_like(x)
+        torch.nn.functional.rms_norm(x, [96], weight, 1e-5).backward(grad)
+        inv_rms = torch.rsqrt(x.detach().square().mean(-1, keepdim=True) + 1e-5)
+        check_example(
+            "rms_norm",
+            (grad, x.detach(), weight.detach(), inv_rms),
+            (x.grad, weight.grad),
+            fn_name="rms_norm_bwd",
+            block_sizes=[32, 1],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
     @skipIfNotTriton("RMSNormFunction launches rms_norm_bwd_partials on Triton")
     def test_rms_norm_bwd_partials(self):
         """The backward that RMSNormFunction launches on Triton: the partial

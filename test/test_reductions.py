@@ -3423,6 +3423,112 @@ class TestReductions(RefEagerTestBase, TestCase):
                         compiled(x), x.sum(-1) + 48, rtol=1e-4, atol=1e-4
                     )
 
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks a saved reduction_loops slot")
+    def test_explicit_range_beside_factory_keeps_saved_reduction_slot(self) -> None:
+        @helion.kernel(static_shapes=True)
+        def row_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                acc = w.new_zeros(96)
+                values = x[rows, :] + acc[None, :]
+                out[rows, :] = values + w[hl.arange(96)].mean()
+            return out
+
+        x = torch.randn((16, 96), device=DEVICE)
+        w = torch.ones(96, device=DEVICE)
+        result = output_only(row_sum, (x, w), block_sizes=[8], reduction_loops=[None])
+        torch.testing.assert_close(result, x + 1)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks saved reduction_loops slots")
+    def test_repeated_factory_axes_keep_their_reduction_slot(self):
+        @helion.kernel(static_shapes=True)
+        def square(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                v = hl.full([24, 24], 1.0, dtype=x.dtype)
+                out[rows, :] = x[rows, :] + v.mean(-1)[None, :]
+            return out
+
+        x = torch.randn(16, 24, device=DEVICE)
+        result = output_only(square, (x,), block_sizes=[8], reduction_loops=[None])
+        torch.testing.assert_close(result, x + 1)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks a saved reduction_loops slot")
+    def test_column_stats_keep_the_row_sum_slot(self):
+        @helion.kernel(static_shapes=True)
+        def column_stats(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                acc = hl.full([96], 0.0, dtype=x.dtype)
+                values = x[rows, :] + acc[None, :]
+                variance, mean = torch.var_mean(values, 0, correction=0)
+                out[rows, :] = values.sum(-1)[:, None] + (variance + mean)[None, :]
+            return out
+
+        x = torch.randn(8, 96, device=DEVICE)
+        expected = x.sum(-1)[:, None] + x.var(0, correction=0) + x.mean(0)
+        result = output_only(
+            column_stats, (x,), block_sizes=[8], reduction_loops=[None]
+        )
+        torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+
+    @onlyBackends(["triton"])
+    def test_factory_size_used_in_a_shape(self):
+        @helion.kernel(static_shapes=True)
+        def derived(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                v = hl.full([96], 1.0, dtype=x.dtype)
+                extra = hl.full([rows, 2 * v.size(0)], 1.0, dtype=x.dtype)
+                out[rows, :] = x[rows, :] + v[None, :] + extra.mean(-1)[:, None]
+            return out
+
+        x = torch.randn(16, 96, device=DEVICE)
+        result = output_only(derived, (x,), block_sizes=[8])
+        torch.testing.assert_close(result, x + 2)
+
+    @onlyBackends(["triton"])
+    def test_factory_shape_via_getattr_in_control_flow(self):
+        @helion.kernel(static_shapes=True)
+        def conditional(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(16):
+                v = hl.full([96], 1.0, dtype=x.dtype)
+                width = getattr(v, "shape")[0]  # noqa: B009
+                scale = 1.0 if width > 64 else 2.0
+                out[rows, :] = x[rows, :] + v[None, :] + scale * v.mean(0)
+            return out
+
+        x = torch.randn(16, 96, device=DEVICE)
+        result = output_only(conditional, (x,), block_sizes=[8])
+        torch.testing.assert_close(result, x + 2)
+
+    @onlyBackends(["triton"])
+    def test_row_statistics_beside_a_padded_factory(self) -> None:
+        @helion.kernel(static_shapes=True)
+        def row_stats(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            n = hl.specialize(weight.size(0))
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                acc = weight.new_zeros(n)
+                values = x[rows, :]
+                variance, mean = torch.var_mean(values, -1, correction=0)
+                out[rows, :] = values * (variance + mean)[:, None] + acc[None, :]
+            return out
+
+        x = torch.randn((17, 96), device=DEVICE) + 2
+        weight = torch.ones(96, device=DEVICE)
+        expected = x * (x.var(-1, correction=0) + x.mean(-1))[:, None]
+        for chunk in (None, 32):
+            # The existing explicit slot must accept both schedules.
+            result = output_only(
+                row_stats, (x, weight), block_sizes=[8], reduction_loops=[chunk]
+            )
+            torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+
     @skipIfPallas("Pallas does not pad tensor factories to a power of two")
     @skipIfMetal("not verified on Metal")
     def test_reduce_over_padded_factory_dim(self) -> None:

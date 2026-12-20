@@ -4695,6 +4695,10 @@ class CompileEnvironment:
         with them (``factory_joined_extents``), so the axis has one dim and
         nothing pins it, as when ``n`` is a power of two.
         """
+        from .host_function import HostFunction
+
+        # Only walk the typed AST if a factory actually pinned a slice.
+        checked = False
         for info in list(self.block_sizes):
             size = info.size
             if (
@@ -4704,6 +4708,10 @@ class CompileEnvironment:
                 and size != next_power_of_2(size)
                 and info.var._sympy_() == next_power_of_2(size)
             ):
+                if not checked:
+                    if not self.backend.joins_factory_extents(HostFunction.current()):
+                        return
+                    checked = True
                 info.retire_reduction()
                 self.factory_joined_extents.add(size)
                 self.padded_extent_dim(size)
