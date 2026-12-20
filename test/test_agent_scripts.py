@@ -1129,6 +1129,65 @@ def _workflow_step_run(step_id: str) -> str:
     raise AssertionError(f"step id {step_id!r} with a block run script not found")
 
 
+def test_ci_distributed_job_rejects_skips(tmp_path: Path) -> None:
+    # Exercise the workflow's pipefail behavior with a successful pytest
+    # process that reports a skip in either of its two invocations.
+    activate = tmp_path / ".venv/bin/activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(
+        """pytest() {
+    echo "$*"
+    if [[ "$*" == *"$TARGET"* ]]; then
+        echo "$RESULT"
+        return "$STATUS"
+    fi
+    echo 'warning: SKIPPED is also a word in some warnings'
+    echo '8 passed'
+}
+"""
+    )
+
+    def run(
+        alias: str, target: str, status: int = 0
+    ) -> subprocess.CompletedProcess[str]:
+        script = (
+            _workflow_step_run("run-tests")
+            .replace(
+                "${{ contains(matrix.alias, 'distributed') }}",
+                json.dumps("distributed" in alias),
+            )
+            .replace("${{ github.event_name }}", "pull_request")
+            .replace("${{ matrix.alias }}", alias)
+            .replace("${{ matrix.backend }}", "triton")
+        )
+        script = re.sub(r"\$\{\{ matrix\.[a-z-]+ \}\}", "", script)
+        assert "${{" not in script
+        return subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "TARGET": target,
+                "RESULT": "1 failed" if status else "SKIPPED [1] missing peer",
+                "STATUS": str(status),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for target in ("test_examples_dist.py", "TestRemoteCopyGPU"):
+        result = run("h100-distributed", target)
+        assert result.returncode != 0 and "SKIPPED" in result.stdout
+    success = run("h100-distributed", "unmatched")
+    assert success.returncode == 0 and success.stdout.count("8 passed") == 2
+    # Pytest only prints the individual SKIPPED lines with skip reporting.
+    assert success.stdout.split().count("-rfs") == 2
+    assert success.stdout.split().count("--color=no") == 2
+    assert run("h100-distributed", "TestRemoteCopyGPU", 1).returncode != 0
+    assert run("h100", "--ignore=test/test_examples_dist.py").returncode == 0
+
+
 def _run_ci_changes_step(
     tmp_path: Path,
     entries: list[dict[str, str]],
