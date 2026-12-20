@@ -35,6 +35,7 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import map_arg
 
 from ... import exc
+from ..._utils import eval_guard_source
 from ...language import _decorators
 from ...language import _tracing_ops
 from ...language import tile_ops
@@ -391,7 +392,9 @@ def _persistent_vec_alignment_prepared_guard(
         residue = cast("tuple[int, object, object]", signature)[0]
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
         checks.append(f"{source}.data_ptr() % {_CUTE_ALIGNMENT_MAX_BYTES} == {residue}")
-    return eval(f"lambda args: {' and '.join(checks) or 'True'}", namespace)
+    return eval_guard_source(
+        f"lambda args: {' and '.join(checks) or 'True'}", namespace
+    )
 
 
 def dtype_has_vec_alignment_specialization(dtype: torch.dtype) -> bool:

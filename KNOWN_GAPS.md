@@ -17775,3 +17775,65 @@ these labelled lines.
   needs separate numerical and device checks for the scan axis, tile
   boundaries and accumulation dtypes on each supported backend.
 - Pinned by: none.
+
+## nested-tensor-ends-the-process-in-a-prepared-guard
+
+- Area: the prepared argument guard (`_make_prepared_arg_guard`,
+  `helion/runtime/kernel.py`) of the prepared calls that a kernel call
+  tries first (`Kernel._prepared_front`) and of a `BoundKernel`'s direct
+  prepared call (`_direct_prepared_call`), on every backend that prepares
+  calls (Pallas does not). Reached by a strided nested tensor, and by the
+  batched nested tensor that `torch.vmap` over a nested tensor passes,
+  also one kept after the transform returns, where such a guard checks a
+  plain tensor: as an argument, or inside an argument whose contents the
+  guard reads (a list was measured).
+- What is wrong: both tensors are exactly `torch.Tensor`, and the batched
+  one is not nested by `is_nested`, so they pass the Python checks of a
+  guard such as `add_one`'s below. (On Triton the guard of a kernel with
+  two or more input tensors also checks their storages, and
+  `untyped_storage()` raises for the batched tensor: that guard refuses
+  it in Python.) The guard's last check, dynamo's `TensorGuards` C++
+  check (`cxx_tensor_check`), compares each tensor's Python type and
+  their distinctness, then reads its sizes and strides, before its
+  dispatch keys, dtype and device; it has no Python exception boundary,
+  so the `c10::Error` of those reads ends the process with exit status
+  134.
+
+  ```python
+  add_one(torch.randn(64, device="cuda"))  # prepares the call
+  add_one(torch.nested.nested_tensor(
+      [torch.randn(24, device="cuda"), torch.randn(40, device="cuda")]))
+  # "NestedTensorImpl doesn't support strides"
+  torch.vmap(add_one)(torch.nested.nested_tensor(...))
+  # "sizes() is not supported for batched nested tensors"
+  ```
+
+  Measured on `main` at ab8b7aabb, Triton and CuTe, on a B200: a kernel
+  call, a direct `BoundKernel` call, a list argument, a call inside
+  `torch.vmap` and a call with a kept batched tensor each end the process.
+  A call that the front refuses walks its arguments for such a tensor
+  before it tries the other prepared calls (`_holds_nested_tensor`) and
+  goes to its dispatch, which raises a `RuntimeError`. The walk reads
+  `is_nested`, which an active `TorchFunctionMode` answers: a mode that
+  answers it falsely while it forwards the rest lets a nested tensor
+  reach those guards as well.
+- Since: on `main` when the entry was added.
+- Why deferred: a check in the guard costs every call of every kernel,
+  while the cause is elsewhere. Reading `<path>.shape is not None` for
+  each tensor that the C++ check covers, before it, raises a translated
+  error for both tensors, which the guard takes as a refusal; but every
+  guard a call tries pays the reads. Host time a call on one B200, with
+  1/2/4/8 shapes in rotation (median of 8 interleaved rounds): a 1-D add
+  +0.12/+0.45/+0.80/+1.52 us (base 13.6-18.5 us), a scalar axpy
+  +0.30/+0.48/+0.82/+1.83 us (base 13.9-19.1 us), paged attention
+  +0.61/+1.31/+2.44/+4.88 us (base 27.7-38.1 us, +12.8 % at eight
+  shapes). Reading `is_nested` alone costs less (paged attention +2.93 us
+  at eight shapes) and misses the batched tensor. The cause is that
+  dynamo's `TensorGuards` check has no Python exception boundary: an
+  error raised there as a Python exception would be a refusal, at no
+  cost to the calls it accepts.
+- Pinned by: none for the front and the direct call, which end the
+  process; `test/test_prepared_call.py`,
+  `test_nested_tensor_behind_the_front_goes_to_its_dispatch` (slow) and
+  `test_nested_call_tries_only_the_bucket_it_walked_for` hold the walk
+  behind the front.

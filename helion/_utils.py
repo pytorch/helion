@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import collections
 import functools
+import types
 from typing import TYPE_CHECKING
 from typing import Iterable
 from typing import Sequence
 from typing import TypeVar
+from typing import cast
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import CellType
+    from types import CodeType
+    from typing import Any
 
 T = TypeVar("T")
 
@@ -154,3 +159,54 @@ def _read_cell(cell: CellType) -> tuple[bool, object]:
         return True, cell.cell_contents
     except ValueError:
         return False, None
+
+
+@functools.lru_cache(maxsize=512)
+def _compiled_guard_source(source: str, mode: str) -> CodeType:
+    # The code depends on the text and the mode alone: the filename and the
+    # flags are fixed (no future flags of a caller), and the values the
+    # guard compares are read from the namespace it runs in, which is not
+    # part of the code.  A code object is immutable.
+    return compile(source, "<string>", mode, dont_inherit=True)
+
+
+def _guard_code(source: str, mode: str) -> CodeType:
+    """The compiled ``source`` (``_compiled_guard_source``) with a copy of
+    each code object among its constants (``CodeType.replace``, no
+    compile), so that the function it makes, the guard, runs code of its
+    own.  CPython specializes a code object's instructions for the globals
+    it last ran with: guards that shared one, each with its namespace,
+    would undo each other's specializations when called in turn.  The
+    guard is made by the code's own ``MAKE_FUNCTION``, which gives it a
+    function version, so that the call sites that call it specialize as
+    they did for a guard compiled from its text (a function made by
+    ``types.FunctionType``, or given another ``__code__``, has none)."""
+    code = _compiled_guard_source(source, mode)
+    return code.replace(
+        co_consts=tuple(
+            constant.replace() if isinstance(constant, types.CodeType) else constant
+            for constant in code.co_consts
+        )
+    )
+
+
+def eval_guard_source(source: str, namespace: dict[str, object]) -> Callable[..., Any]:
+    """``eval(source, namespace)`` of the text of a generated guard, a
+    ``lambda``, compiled once per text (``_guard_code``).
+
+    The runtime builds such guards again for the same text whenever it
+    prepares a call of a kernel at other argument metadata: the text holds
+    the structure of the arguments, and the values it compares are put in
+    ``namespace``.  Compiling the text was most of that work.
+    """
+    return eval(_guard_code(source, "eval"), namespace)
+
+
+def exec_guard_source(
+    source: str, namespace: dict[str, object], name: str
+) -> Callable[..., Any]:
+    """``exec(source, namespace)`` of the text of a generated guard that
+    defines the function ``name``, which it returns: compiled once per text,
+    as ``eval_guard_source``."""
+    exec(_guard_code(source, "exec"), namespace)
+    return cast("Callable[..., Any]", namespace[name])
