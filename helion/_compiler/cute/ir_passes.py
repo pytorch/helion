@@ -979,14 +979,15 @@ def key_runtime_owner_pass(
     heuristic's match checks its answer.  A program the owner lowers no
     config of (``mma_dag_lowers_some_config``: a folded tile it cannot
     stage at the inputs' bound bases, a query or cache whose base is not
-    16-byte aligned, or a fixed tile axis no tile admits, a head group of
-    three queries per KV head) is no such program: the binding keeps the
-    ordinary keys and ``off``, as without the owner.  A runtime-owner
-    binding keys its inputs' base residues and not their size residues
-    (``memory_ops.key_vec_alignment_by_bases``) and no fact of the ordinary
-    lowering (``CuteEnvState.owner_replaces_fragments``), and its mode
-    domain has no ``off`` (``enable_cute_mma_dag_search``): one binding
-    serves every size of its bucket."""
+    16-byte aligned, a pass over a head group's folded query or padded rows
+    read through int64 indices (``declined_folded_tile_reason``), or an
+    admission that refuses every tile of both modes) is no such program:
+    the binding keeps the ordinary keys and ``off``, as without the owner.
+    A runtime-owner binding keys its inputs' base residues and not their
+    size residues (``memory_ops.key_vec_alignment_by_bases``) and no fact
+    of the ordinary lowering (``CuteEnvState.owner_replaces_fragments``),
+    and its mode domain has no ``off`` (``enable_cute_mma_dag_search``):
+    one binding serves every size of its bucket."""
     env = CompileEnvironment.current()
     state = cute_env_state(env)
     state.runtime_owner_only = func is not None and _runtime_owner_program(

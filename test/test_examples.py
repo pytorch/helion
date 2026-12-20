@@ -1429,6 +1429,7 @@ class TestExamples(RefEagerTestBase, TestCase):
         mod: typing.Any = None,
         table_columns: int | None = None,
         fused_query: bool = False,
+        heads: tuple[int, int] = (8, 2),
         **config: object,
     ):
         """The example (or ``mod``, a variant of it) on a small mixed batch
@@ -1437,7 +1438,8 @@ class TestExamples(RefEagerTestBase, TestCase):
         shorter than a page -- at one config instead of its listed ones.
         With ``table_columns`` the block table is the slice of a table of
         that many columns; with ``fused_query`` the queries are a view of a
-        fused projection (``fused_projection_query``)."""
+        fused projection (``fused_projection_query``); ``heads`` are the
+        query and KV head counts (64-wide heads)."""
         if mod is None:
             mod = import_path(EXAMPLES_DIR / "paged_attention.py")
         kernel = mod.paged_attention_kernel
@@ -1447,8 +1449,8 @@ class TestExamples(RefEagerTestBase, TestCase):
         kernel.configs = [helion.Config(block_sizes=blocks, **config)]
         args = paged_batch(
             *lens,
-            num_heads=8,
-            num_kv_heads=2,
+            num_heads=heads[0],
+            num_kv_heads=heads[1],
             head_dim=64,
             dtype=HALF_DTYPE,
             device=DEVICE,
@@ -1830,6 +1832,62 @@ class TestExamples(RefEagerTestBase, TestCase):
         _bound, config = self._check_paged_attention([4, 2, 2], loop_orders=[[1, 0]])
         self.assertEqual(config.config["cute_mma_dag"], "warp")
         self.assertEqual(config.config["loop_orders"], [[1, 0]])
+
+    # Triton cannot lower a head group that is not a power of two: the
+    # example's hl.tile(..., block_size=[1, num_queries_per_kv]) indexes its
+    # head tile with a tl.arange over the block size of three, and
+    # tl.arange needs a power-of-two range.
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_head_group_of_three(self):
+        # Twelve query heads over four KV heads: three query rows a token.
+        # The warp mode pads the rows to a power of two, the extra rows
+        # dead: four tokens are 12 of 16 rows, sixteen tokens 48 of 64.
+        # With page 0 holding NaN; and a batch of decodes, one token a tile.
+        for blocks in ([4, 2, 2], [16, 4, 4]):
+            _bound, config = self._check_paged_attention(
+                blocks, reserved_pages=1, heads=(12, 4), cute_mma_dag="warp"
+            )
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+        decodes = ([1] * 9, [40, 37, 20, 50, 1, 16, 17, 33, 300])
+        self._check_paged_attention(
+            [1, 4, 4], lens=decodes, reserved_pages=1, heads=(12, 4)
+        )
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_head_group_of_seven(self):
+        # 28 query heads over four KV heads: seven query rows a token, 14
+        # of 16 rows at two tokens a tile and 112 of 128 at sixteen.
+        for blocks in ([2, 1, 1], [16, 2, 2]):
+            _bound, config = self._check_paged_attention(
+                blocks, reserved_pages=1, heads=(28, 4), cute_mma_dag="warp"
+            )
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+        decodes = ([1] * 5, [40, 37, 20, 50, 300])
+        self._check_paged_attention([1, 2, 8], lens=decodes, heads=(28, 4))
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory_head_groups(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # Head groups of three and seven on tensor memory: the query rows
+        # are one box in the first rows of the tile, the rows past it dead
+        # (96 and 48 rows of a group of three at 32 and 16 tokens, 112 of a
+        # group of seven at 16), with page 0 holding NaN.
+        for heads, blocks in (((12, 4), [32, 2, 2]), ((12, 4), [16, 4, 4])):
+            _bound, config = self._check_paged_attention(
+                blocks, reserved_pages=1, heads=heads
+            )
+            self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        _bound, config = self._check_paged_attention(
+            [16, 2, 2], reserved_pages=1, heads=(28, 4), cute_mma_dag_lookahead="off"
+        )
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")

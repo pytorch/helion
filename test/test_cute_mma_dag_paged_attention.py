@@ -852,80 +852,72 @@ _GROUP_BATCHES = {
 }
 
 
+def _refusing_head_groups(
+    facts: dag.CuteMmaDagFacts, *args: object, **kwargs: object
+) -> object:
+    """The owner's admission with every head group that is no power of two
+    refused: an admission that takes no tile of such a program."""
+    for axis in facts.axes:
+        if axis.fixed and axis.fixed & (axis.fixed - 1):
+            return dag.Reason(
+                f"block size {axis.fixed} of tile axis {axis.block_id} must be a "
+                "power of two"
+            )
+    return _ADMISSION(facts, *args, **kwargs)
+
+
+_ADMISSION = dag.mma_dag_config_reason
+
+
 @pytest.mark.parametrize("batch", sorted(_GROUP_BATCHES))
-def test_a_head_group_no_owner_tile_admits_keeps_the_ordinary_lowering(
+def test_a_program_no_owner_tile_admits_keeps_the_ordinary_lowering(
     batch: str,
 ) -> None:
-    # The owner admits no tile of either mode for a head group of three
-    # rows (block size 3 of a fixed tile axis is no power of two): the
-    # binding is no runtime-owner binding.  It keeps the size residues, the
-    # exact metadata and ``off``, which leads its mode domain, so a config
-    # that names tiles alone takes the ordinary lowering, as does the
-    # default, which runs at the smallest tiles.
+    # Where the owner's admission takes no tile of either mode (here: an
+    # admission that refuses the head group of three rows), the binding is
+    # no runtime-owner binding.  It keeps the size residues, the exact
+    # metadata and ``off``, which leads its mode domain, so a config that
+    # names tiles alone takes the ordinary lowering, as does the default,
+    # which runs at the smallest tiles.
     module = import_path(EXAMPLES_DIR / "paged_attention.py")
     args = paged_batch(*_GROUP_BATCHES[batch], **_GROUP_OF_THREE)
-    bound = _bind(module, args)
-    env = bound.env
-    spec = bound.config_spec
-    facts = spec.cute_mma_dag_facts
-    assert facts is not None and facts.owner_only
-    assert not facts.declined_folded_tiles
-    assert not cute_env_state(env).runtime_owner_only
-    assert (
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-        in env.runtime_input_specializations
-    )
-    assert "input_tensor_metadata" in env.compiler_fact_specialization_facts
-    assert spec.cute_mma_dag is not None
-    assert spec.cute_mma_dag.choices == ("off", "warp", "tcgen05")
-    assert spec.cute_mma_dag.search_choices == ("off",)
-    _assert_ordinary_default_and_seed(bound)
-    with cpu_target():
-        assert "_helion_mma_dag" not in bound.to_code(spec.default_config())
-    with cpu_target(), env:
-        for config in (
-            helion.Config(block_sizes=[1, 1, 1]),
-            helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="off"),
-        ):
-            assert spec.normalized_config(config)["cute_mma_dag"] == "off"
-        # A config that names an owner mode is refused by its admission.
-        with pytest.raises(helion.exc.InvalidConfig, match="power of two"):
-            spec.normalized_config(
-                helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="warp")
-            )
-    # A trial that claimed such a binding is contradicted by the heuristic's
-    # facts.
-    with (
-        patch.object(ir_passes, "_runtime_owner_program", return_value=True),
-        pytest.raises(helion.exc.InternalError, match="trial match"),
-    ):
-        _bind(module, args)
-
-
-def test_the_runtime_owner_decision_follows_the_owner_admission() -> None:
-    # The trial and the heuristic's cross-check ask the owner's admission
-    # (``mma_dag_lowers_some_config``): an admission that took the head
-    # group of three rows at the padded block of four would make its
-    # binding a runtime-owner binding, with no change to the decision.
-    module = import_path(EXAMPLES_DIR / "paged_attention.py")
-    admission = dag.mma_dag_config_reason
-
-    def padded_group(
-        facts: dag.CuteMmaDagFacts, *args: object, **kwargs: object
-    ) -> object:
-        axes = tuple(
-            dataclasses.replace(axis, fixed=4) if axis.fixed == 3 else axis
-            for axis in facts.axes
-        )
-        return admission(dataclasses.replace(facts, axes=axes), *args, **kwargs)
-
-    args = paged_batch(*_GROUP_BATCHES["decode"], **_GROUP_OF_THREE)
-    with patch.object(dag, "mma_dag_config_reason", padded_group):
+    with patch.object(dag, "mma_dag_config_reason", _refusing_head_groups):
         bound = _bind(module, args)
-    assert cute_env_state(bound.env).runtime_owner_only
-    assert "input_tensor_metadata" not in bound.env.compiler_fact_specialization_facts
-    assert bound.config_spec.cute_mma_dag is not None
-    assert "off" not in bound.config_spec.cute_mma_dag.choices
+        env = bound.env
+        spec = bound.config_spec
+        facts = spec.cute_mma_dag_facts
+        assert facts is not None and facts.owner_only
+        assert not facts.declined_folded_tiles
+        assert not cute_env_state(env).runtime_owner_only
+        assert (
+            _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+            in env.runtime_input_specializations
+        )
+        assert "input_tensor_metadata" in env.compiler_fact_specialization_facts
+        assert spec.cute_mma_dag is not None
+        assert spec.cute_mma_dag.choices == ("off", "warp", "tcgen05")
+        assert spec.cute_mma_dag.search_choices == ("off",)
+        _assert_ordinary_default_and_seed(bound)
+        with cpu_target():
+            assert "_helion_mma_dag" not in bound.to_code(spec.default_config())
+        with cpu_target(), env:
+            for config in (
+                helion.Config(block_sizes=[1, 1, 1]),
+                helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="off"),
+            ):
+                assert spec.normalized_config(config)["cute_mma_dag"] == "off"
+            # A config that names an owner mode is refused by its admission.
+            with pytest.raises(helion.exc.InvalidConfig, match="power of two"):
+                spec.normalized_config(
+                    helion.Config(block_sizes=[1, 1, 1], cute_mma_dag="warp")
+                )
+        # A trial that claimed such a binding is contradicted by the
+        # heuristic's facts.
+        with (
+            patch.object(ir_passes, "_runtime_owner_program", return_value=True),
+            pytest.raises(helion.exc.InternalError, match="trial match"),
+        ):
+            _bind(module, args)
 
 
 # Heads whose runtime-owner binding no warp repair runs.  The warp repair
@@ -2131,6 +2123,285 @@ def test_folded_store_without_a_box_keeps_its_packets(tmp_path: Path) -> None:
     assert packets
     assert all(
         "ldg_s32(block_tables_flat.iterator.toint() + " in line for line in packets
+    )
+
+
+# Head groups that are not a power of two (num_queries_per_kv = num_heads //
+# num_kv_heads): 24 query heads over 8 KV heads is a group of three, 40 over
+# 8 one of five, 12 over 2 one of six, 28 over 4 one of seven.
+_GROUP_HEADS = {3: (12, 4), 5: (20, 4), 6: (12, 2), 7: (28, 4)}
+_DECODE_BATCH = ([1, 1, 1, 1], [40, 37, 20, 50])
+
+
+@functools.cache
+def _group_bound(group: int, prefill: bool) -> BoundKernel[object]:
+    num_heads, num_kv_heads = _GROUP_HEADS[group]
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    lens = ([1, 5, 40], [40, 37, 200]) if prefill else _DECODE_BATCH
+    args = paged_batch(
+        *lens, num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=128
+    )
+    with cpu_target():
+        return cpu_bind(module.paged_attention_kernel, kernel_arguments(module, args))
+
+
+@pytest.mark.parametrize("prefill", [False, True], ids=["decode", "prefill"])
+@pytest.mark.parametrize("group", sorted(_GROUP_HEADS))
+def test_head_group_not_a_power_of_two(group: int, prefill: bool) -> None:
+    # The head group is a leading tile of G coordinates that every access
+    # folds into G * q_block rows; those rows are padded to a power of two,
+    # the extra rows dead, so G itself need not be one.  Both modes run it,
+    # and its binding is a runtime-owner binding, without ``off``.
+    bound = _group_bound(group, prefill)
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.owner_only
+    (lead,) = [axis for axis in facts.axes if dag.head_group(axis)]
+    assert lead.fixed == group
+    assert facts.tcgen05 is not None
+    assert cute_env_state(bound.env).runtime_owner_only
+    fragment = bound.config_spec.cute_mma_dag
+    assert fragment is not None
+    assert fragment.choices == (dag.MMA_DAG_WARP, dag.MMA_DAG_TCGEN05)
+    with cpu_target(), bound.env:
+        default = dict(bound.config_spec.default_config())
+        assert dict(bound.config_spec.normalized_config(default)) == default
+    # A decode bucket's tile is its one token (G rows of a 16-row warp
+    # fragment).  A longer bucket's tensor-memory tile is 128 rows: 32
+    # tokens of a group of three (96 rows), 16 of the others (80, 96 and
+    # 112 rows).  The warp seeds take the q_blocks whose padded rows are
+    # tiles of the ladder.
+    q_block = cast("list[int]", default["block_sizes"])[0]
+    assert q_block == (1 if not prefill else 32 if group == 3 else 16)
+    assert default["cute_mma_dag"] == (
+        dag.MMA_DAG_TCGEN05 if prefill else dag.MMA_DAG_WARP
+    )
+    assert dag.mma_dag_configured_ladder(facts, 0) == (
+        [1] if not prefill else [4, 8, 16, 32] if group == 3 else [2, 4, 8, 16]
+    )
+    if prefill:
+        assert _configured_ladder(facts, 0) == ((16, 32) if group == 3 else (8, 16))
+
+
+def test_head_group_rows_padded_to_a_power_of_two() -> None:
+    # A group of three at 16 tokens a tile: 48 rows on a 64-row fragment.
+    # Row r reads token r // 3 and head r % 3 of the query and of the
+    # output, and the causal mask's query position of row r is r // 3; the
+    # rows from 48 on load as zero and are not stored, and the KV head is
+    # tile_h.begin // 3.
+    bound = _group_bound(3, True)
+    with cpu_target():
+        source = bound.to_code(
+            helion.Config(block_sizes=[16, 4, 4], cute_mma_dag="warp")
+        )
+    loads = re.findall(
+        r"md_zf\w* = cutlass\.Int32\(16\) if (?:(\d+) \+ )?md_pr\d+ < 48 and "
+        r"md_iv_\d+ \+ \(?(?:\d+ \+ )?md_pr\d+\)? // 3 < md_scalar_\d+",
+        source,
+    )
+    assert sorted(int(offset or 0) for offset in loads) == [0, 16, 32, 48]
+    assert re.search(
+        r"cp_async_16_zfill\(md_t0 \+ md_pr\d+ \* 256 \+ md_pz\d+ \* 16, md_base_\d+ "
+        r"\+ cutlass\.Int64\(md_iv_\d+ \+ md_pr\d+ // 3\) \* 3072 \+ cutlass\.Int64\("
+        r"tile_offset_\d+ \+ md_pr\d+ % 3\) \* 256",
+        source,
+    )
+    stores = re.findall(
+        r"if md_L0_rowl(?: \+ (\d+))? < 48 and md_iv_\d+ \+ \(?md_L0_rowl(?: \+ \d+)?"
+        r"\)? // 3 < md_scalar_\d+:\n\s+_helion_mma_dag\.stg_b32\(md_base_\d+ \+ "
+        r"cutlass\.Int64\(md_iv_\d+ \+ \(?md_L0_rowl(?: \+ \d+)?\)? // 3\) \* 3072 "
+        r"\+ cutlass\.Int64\(md_a\d+ \+ \(?md_L0_rowl(?: \+ \d+)?\)? % 3\) \* 256",
+        source,
+    )
+    assert stores
+    assert re.search(r"cutlass\.Int32\(\(?md_L1_rowl(?: \+ 8)?\)? // 3\)", source)
+    # (The warp mode fills the dead rows' scores ahead of the reductions.)
+    assert re.search(
+        r"md_v_\d+ = md_v_\d+ if md_L1_rowl < 48 else cutlass\.Float32\(float\('-inf'\)\)",
+        source,
+    )
+    assert re.search(r"cutlass\.Int64\(tile_offset_\d+ // 3\) \* 256", source)
+    # A group of four keeps whole 64-row tiles: no row guard of 48.
+    assert " < 48 " not in _source(block_sizes=[16, 4, 4], cute_mma_dag="warp")
+
+
+@pytest.mark.parametrize(("group", "q_block"), [(3, 32), (7, 16)])
+def test_head_group_tensor_memory_box(group: int, q_block: int) -> None:
+    # On tensor memory the query rows of a group of three at 32 tokens are
+    # one box of 96 rows (64 columns, three heads, 32 tokens) in the first
+    # rows of a 128-row tile; the barrier expects those rows' bytes.  The
+    # rows from 96 on are dead: the epilogue warp holding only such rows
+    # skips the epilogue work, the query tile's limit pass and the stored
+    # packets keep them out, and the store goes out as one box where its
+    # last row, 95, exists.  A group of seven at 16 tokens: 112 rows.
+    rows = group * q_block
+    bound = _group_bound(group, True)
+    with cpu_target():
+        source = bound.to_code(
+            helion.Config(block_sizes=[q_block, 4, 4], cute_mma_dag="tcgen05")
+        )
+    assert f"'tma0_dims': [2, 1, 0], 'tma0_box': [64, {group}, {q_block}]" in source
+    assert f"'tma3_dims': [2, 1, 0], 'tma3_box': [64, {group}, {q_block}]" in source
+    assert f"mbarrier_arrive_expect_tx(md_sfr, {rows * 128 * 2})" in source
+    assert (
+        f"md_live = cute.arch.make_warp_uniform(cutlass.Int32(1) if md_warp % 4 "
+        f"* 32 < {rows} and md_iv_6 + md_warp % 4 * 32 // {group} < md_scalar_1"
+    ) in source
+    assert f"md_lrow = md_row128 < {rows} and " in source
+    assert re.search(
+        rf"md_whole = cute\.arch\.make_warp_uniform\(cutlass\.Int32\(1\) if "
+        rf"md_iv_\d+ \+ {rows - 1} // {group} < md_scalar_\d+",
+        source,
+    )
+    limit_pass = re.findall(
+        rf"if not \(md_prow\w* < {rows} and md_iv_\d+ \+ md_prow\w* // {group} <",
+        source,
+    )
+    stored = re.findall(
+        rf"if md_prow\w* < {rows} and md_iv_\d+ \+ md_prow\w* // {group} < "
+        rf"md_scalar_\d+:\n\s+md_w",
+        source,
+    )
+    assert len(limit_pass) == 16 and len(stored) == 16
+    # The dead rows meet no live row: their scores take no fill.
+    assert f"md_row128 < {rows} else" not in source
+    # The query tile's limit pass runs only where its last row, 95, does
+    # not exist.
+    assert re.search(
+        rf"if not md_iv_\d+ \+ {rows - 1} // {group} < md_scalar_\d+:\n"
+        rf"\s+md_prow = ",
+        source,
+    )
+
+
+def test_head_group_tensor_memory_needs_one_box(tmp_path: Path) -> None:
+    # A query tile read through a table, a box per token: three rows of a
+    # group of three are no whole swizzle period, and a tile of padded rows
+    # is one box or none, so the tensor-memory mode is not offered.  With a
+    # group of four the facts stand (the config decides on the boxes).
+    module = example_variant(
+        tmp_path,
+        "loop_query_groups",
+        (_FULL_BLOCK_N, _FULL_BLOCK_N + _LOOP_QUERY),
+        (_FULL_SCORES, _FULL_SCORES.replace("hl.dot(qt, k", "hl.dot(qf, k")),
+    )
+    for heads, admitted in (((12, 4), False), ((32, 8), True)):
+        args = paged_batch(
+            [1, 5, 40],
+            [40, 37, 200],
+            num_heads=heads[0],
+            num_kv_heads=heads[1],
+            head_dim=128,
+        )
+        facts = _bind(module, args).config_spec.cute_mma_dag_facts
+        assert facts is not None
+        assert (facts.tcgen05 is not None) == admitted
+
+
+# The kernel's parameter and argument of the flattened block table, beside
+# which a variant passes a table of its own.
+_TABLE_PARAMETER = (
+    "    block_tables_flat: torch.Tensor,  # [num_seqs * block_table_stride]\n"
+)
+_TABLE_ARGUMENT = "        block_table.reshape(-1),\n"
+
+
+def _keeps_the_ordinary_lowering(bound: BoundKernel[object]) -> None:
+    """``bound`` is a binding of a program whose folded tile the owner
+    stages at no config: no runtime-owner binding, ``off`` leading, and
+    the default in it, rendered."""
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.declined_folded_tiles
+    assert not cute_env_state(bound.env).runtime_owner_only
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices[0] == "off"
+    default = spec.default_config()
+    assert spec.normalized_config(default).config["cute_mma_dag"] == "off"
+    with cpu_target():
+        bound.to_code(default)
+
+
+def test_head_group_query_through_an_int64_table(tmp_path: Path) -> None:
+    # Rows padded under every config -- a group of three at any bucket, a
+    # group of four in a bucket of one token or with a q_block that a lead
+    # axis owns as well, which normalization pins to one row -- are staged
+    # under a row predicate in the warp mode and as one box in tensor
+    # memory.  Neither takes query rows read through a table of int64
+    # indices: the owner lowers no config, and the binding keeps ``off`` and
+    # the ordinary lowering.
+    table = (
+        (_TABLE_PARAMETER, _TABLE_PARAMETER + "    token_table: torch.Tensor,\n"),
+        (
+            _TABLE_ARGUMENT,
+            _TABLE_ARGUMENT
+            + "        torch.arange(q.size(0) + 64, device=q.device),\n",
+        ),
+        (
+            _FULL_BLOCK_N,
+            _FULL_BLOCK_N + _LOOP_QUERY.replace("block_tables_flat", "token_table"),
+        ),
+        (_FULL_SCORES, _FULL_SCORES.replace("hl.dot(qt, k", "hl.dot(qf, k")),
+    )
+    module = example_variant(tmp_path, "int64_query_table", *table)
+    lead = example_variant(tmp_path, "int64_query_table_lead", *_LEAD_BLOCK, *table)
+    for variant, heads, lens in (
+        (module, (12, 4), ([1, 5, 40], [40, 37, 200])),
+        (module, (16, 4), _DECODE_BATCH),
+        (lead, (16, 4), ([1, 5, 40], [40, 37, 200])),
+    ):
+        args = paged_batch(
+            *lens, num_heads=heads[0], num_kv_heads=heads[1], head_dim=128
+        )
+        _keeps_the_ordinary_lowering(_bind(variant, args))
+
+
+def test_pass_over_a_head_group_query(tmp_path: Path) -> None:
+    # A pointwise pass over the query tile (scaled after its flatten): the
+    # passes address an element of their source by two tile dims, and the
+    # query of a head group, [q_block, G, head_dim], has three.  At a group
+    # of three, as at four, the owner lowers no config, the binding keeps
+    # ``off``, and a config that names the warp mode is declined, not
+    # rendered.  (Tensor memory also refuses such a pass under the query's
+    # row limit, which its box would not apply.)
+    module = example_variant(tmp_path, "scaled_query", _SCALED_QUERY)
+    args = paged_batch(
+        [1, 5, 40], [40, 37, 200], num_heads=12, num_kv_heads=4, head_dim=128
+    )
+    bound = _bind(module, args)
+    _keeps_the_ordinary_lowering(bound)
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is None
+    with (
+        cpu_target(),
+        pytest.raises(helion.exc.BackendUnsupported, match="other than two dims"),
+    ):
+        bound.to_code(helion.Config(block_sizes=[16, 4, 4], cute_mma_dag="warp"))
+
+
+_EPILOGUE = "            acc = acc / l_i[:, None]\n"
+
+
+def test_head_group_scalar_sum_keeps_the_fill(tmp_path: Path) -> None:
+    # A row vector summed into a scalar in the epilogue (``l_i.sum(0)``) at
+    # a group of three in tensor memory: the rows from 48 of the 64-row
+    # tile are dead, holding what no box wrote, and the scalar sum keeps
+    # their fill, as the warp mode does.
+    module = example_variant(
+        tmp_path,
+        "scalar_sum",
+        (_EPILOGUE, "            acc = acc / l_i[:, None] + l_i.sum(0)\n"),
+    )
+    args = paged_batch(
+        [1, 5, 40], [40, 37, 200], num_heads=12, num_kv_heads=4, head_dim=128
+    )
+    bound = _bind(module, args)
+    config = helion.Config(block_sizes=[16, 4, 4], cute_mma_dag="tcgen05")
+    with cpu_target():
+        source = bound.to_code(config)
+    assert re.search(
+        r"(md_v_\d+) = md_vv\d+ if md_row64 < 48 else cutlass\.Float32\(0\.0\)\n"
+        r"\s+md_s_\d+ = _helion_mma_dag\.lane_group_sum\(\1, 16\)",
+        source,
     )
 
 

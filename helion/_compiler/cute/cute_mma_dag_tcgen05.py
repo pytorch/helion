@@ -132,6 +132,7 @@ from .cute_mma_dag import _is_call
 from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
 from .cute_mma_dag import mma_dag_ctas_per_sm
+from .cute_mma_dag import padded_fragment_rows
 from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import tensor_memory_folded_pass_reason
 from .cute_mma_dag_codegen import emit_mma_dag_module_statements
@@ -539,10 +540,8 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     from .cute_mma_dag import cluster_split_axis
     from .cute_mma_dag import padded_row_axes
 
-    if any(
-        program.axes[index].configured is None
-        for index in padded_row_axes(program) & program.tiled_axes()
-    ):
+    fragment_rows = padded_fragment_rows(program)
+    if (padded_row_axes(program) & program.tiled_axes()) - fragment_rows:
         # A padded row (a K of 49 on a 64-wide row) stays with the warp
         # emitter, whose staging guards the elements past the extent
         # (``in_bounds``). The tensor-memory renderers keep whole tiles: their
@@ -550,7 +549,12 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # cannot fetch) in a loop over N tiles loads every column up to 63,
         #     md_lo = _helion_mma_dag.ldg_bf16_as_f32(md_base + cutlass.Int64(md_spr_t0_0) * 98 + cutlass.Int64(md_spc_t0_0) * 4, nc=True)
         # reading the next row's elements into columns 49-63 and, from the
-        # last row, past the tensor.
+        # last row, past the tensor.  The padded rows the config sizes (the
+        # query rows of a head group that is not a power of two) are dead
+        # past their extent (``Tcgen05MmaDagEmitter.row_limits_guard``): no
+        # box writes them, so they must meet no other row
+        # (``padded_fragment_rows``: not a dot's K, which would sum what
+        # shared memory held there).
         return None
     vector_steps = (*program.reduces, *program.vec_ops, *program.vec_stores)
     split = cluster_split_axis(program)
@@ -1867,10 +1871,13 @@ class TmaSpec(_TmaMap):
     group_parts: tuple[tuple[int, int, int], ...] = ()
     groups: int = 1
     group_rows: int = 0
+    # The bytes the boxes of a slab deliver where they fill fewer rows than
+    # the slab holds (a padded folded tile, ``mapped_box``); 0: the slab.
+    box_bytes: int = 0
 
     @property
     def bytes(self) -> int:
-        return self.slabs * self.slab_bytes
+        return self.slabs * (self.box_bytes or self.slab_bytes)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2855,6 +2862,17 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         }
         self.overlaid_keys = set()
         self.overlaid_tiles = set()
+        # Padded rows no live value meets (``value_bounds``): not the rows
+        # of a vector that a reduction sums into a scalar
+        # (``emit_scalar_reduce`` reads every row of its family).
+        vec_slots, vec_leaves = self.program.vec_slots, self.program.vec_leaves
+        summed = {
+            axis.index
+            for reduce in self.program.reduces
+            if reduce.vec is not None
+            and (axis := vec_slots[vec_leaves[reduce.vec]].axis) is not None
+        }
+        self.dead_rows = padded_fragment_rows(self.program) - summed
         # This mode renders its passes element by element.
         self.pairs = False
         self.packable_memo = {}
@@ -3768,6 +3786,54 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             and bool(self.pass_limits(load))
         )
 
+    def value_bounds(self, node: Node, coords: Coords) -> str | None:
+        """``MmaDagEmitterBase.value_bounds`` without the padded rows that
+        fragments run along (``padded_fragment_rows``: the query rows of a
+        head group that is not a power of two past its ``G * q_block``).
+        Such a row meets no other row -- no dot contracts over it, no
+        reduction runs along it, no fragment has it as its columns -- and
+        nothing stores it, so the fill of its elements ahead of a reduction
+        or a dot (a select per score of every iteration) changes no live
+        value.  A row vector that a reduction sums into a scalar keeps its
+        fill (``dead_rows``).  (The warp mode keeps the fill.)"""
+        terms = []
+        for position in range(len(_shape(node))):
+            axis = self.axis_of_dim(node, position)
+            if (
+                axis is not None
+                and self.plan.ragged(axis)
+                and axis.index not in self.dead_rows
+            ):
+                terms.append(self.in_bounds(axis, coords[position]))
+        return " and ".join(terms) if terms else None
+
+    def row_extent(self, access: Access) -> int | None:
+        """The rows of row-mapped ``access`` that exist at most, where its
+        tile holds more (``padded_folded_rows``: 96 rows of a head group of
+        three at 32 tokens, on a 128-row tile); None: any row may exist."""
+        rows = access.dims[0]
+        if self.plan.size(rows) == rows.extent:
+            return None
+        return rows.extent
+
+    def row_limits_guard(
+        self, access: Access, row: str, values: dict[int, str] | None = None
+    ) -> str | None:
+        """``MmaDagEmitterBase.row_limits_guard``, with the rows of a padded
+        folded tile past its parts' rows (``row_extent``) dead as well: no
+        box fills them, nothing reads them into an output and no store
+        writes them."""
+        guard = super().row_limits_guard(access, row, values)
+        extent = self.row_extent(access)
+        if extent is None:
+            return guard
+        if row.isdigit():
+            if int(row) < extent:
+                return guard
+            return "False"
+        bound = f"({row} < {extent})"
+        return bound if guard is None else f"{bound} and {guard}"
+
     def pass_limits(self, load: Access) -> tuple[RowLimit, ...]:
         """The row limits of a row-mapped load that a pass over its landed
         tile has to apply (the region renderer's boxes apply some
@@ -3795,7 +3861,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         that sit in such a row (a whole row is zero under any swizzle)."""
         load = tile.operand.load
         assert load is not None
-        whole = self.row_limits_guard(load, str(tile.rows - 1))
+        whole = self.row_limits_guard(
+            load, str((self.row_extent(load) or tile.rows) - 1)
+        )
         assert whole is not None
         cpr = tile.chunks_per_row
         zero = "cutlass.Uint32(0)"
