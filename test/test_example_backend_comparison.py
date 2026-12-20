@@ -635,6 +635,16 @@ def test_graph_state_warmup_reports_the_first_timed_readings_state(monkeypatch):
     assert baselines.graph_state_warmup() == benchmarking._GRAPH_WARMUP_NOTE
 
 
+def test_live_example_kernels_ignores_partially_initialized_kernels():
+    add = import_example("add")
+    empty = object.__new__(helion.Kernel)
+    partial = object.__new__(helion.Kernel)
+    partial.fn = add.add.fn
+    found = baselines.live_example_kernels()
+    assert found["examples.add.add"] is add.add
+    assert all(obj is not empty and obj is not partial for obj in found.values())
+
+
 def test_live_example_kernels_passes_over_a_kernel_without_a_module():
     # Any kernel alive in the process is looked at, another test's included:
     # one of a function without a module is no example's.

@@ -261,6 +261,21 @@ def k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 ## Tensor Creation
 
+In eager reference mode, `torch.zeros`, `torch.ones` and `torch.full`
+accept `size=` for ordinary shapes and full tiles. Use `hl.zeros([t], dtype=...)` or
+`hl.full([t], value, dtype=...)` when the final tile may be short. A
+partial tile passed directly in their `size=` or in the shape of
+`torch.reshape(input=..., shape=...)` raises `NotImplementedError`.
+Converting the tile to `torch.Size([t])` first loses the live length and
+can count padding, as can positional sizes and `new_zeros`, `new_ones`
+and `new_full`. In eager mode `torch.rand`, `torch.randn` and their
+`_like` variants use Helion's seed stream for the kernel device's
+default generator. This includes `out=` on `torch.rand` and `torch.randn`.
+Independent CPU generators use PyTorch's stream. Accelerator kernels
+decline explicit generators of the same device type unless they can
+identify the kernel device's default. Other generators can share
+its state, which would let seed replay undo a draw.
+
 ### zeros()
 
 ```{eval-rst}
@@ -501,6 +516,15 @@ its input uses 32-bit indexing.
 ```
 
 ## Matrix Operations
+
+Eager reference mode honors PyTorch's `out=` and `out_dtype` arguments
+on `torch.addmm` and `torch.baddbmm` when supported by the installed
+PyTorch and device. This includes writes to the supplied output tensor.
+With two FP16 CUDA matrices, an FP16 or FP32 bias and no explicit
+output or output dtype, eager reference mode computes the product and
+bias addition in FP32 and returns the bias dtype. This avoids overflow
+of a partial sum that the bias brings back into range, even under
+autocast or with FP16 accumulation enabled.
 
 ### dot()
 

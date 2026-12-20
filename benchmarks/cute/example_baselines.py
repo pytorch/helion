@@ -197,12 +197,19 @@ def live_example_kernels() -> dict[str, Any]:
         # answers with a ReferenceError.
         if not issubclass(type(obj), helion.Kernel):
             continue
-        # (a function made at run time can have no module: no example's)
-        module_name = obj.fn.__module__ or ""
+        # GC also sees partially constructed kernels and test doubles
+        # made with object.__new__. Only initialized kernels can supply
+        # both the example function and its active bindings.
+        fn = getattr(obj, "fn", None)
+        if not inspect.isfunction(fn) or not hasattr(obj, "_bound_kernels"):
+            continue
+        module_name = fn.__module__
+        if not isinstance(module_name, str):
+            continue
         if module_name.startswith(prefix):
-            base = f"examples.{module_name[len(prefix) :]}.{obj.fn.__name__}"
+            base = f"examples.{module_name[len(prefix) :]}.{fn.__name__}"
         elif module_name == LINEAR_ENGINE_MODULE:
-            base = f"{LINEAR_ENGINE_IDENTITY}.{obj.fn.__name__}"
+            base = f"{LINEAR_ENGINE_IDENTITY}.{fn.__name__}"
         else:
             continue
         key = base

@@ -783,6 +783,77 @@ class RefModeContext:
         return seeds
 
 
+def _check_keyword_size(size: object) -> None:
+    """Protect newly accepted keyword calls from counting padding as data.
+
+    See KNOWN_GAPS.md, ref-eager-partial-tile-size-sums-padding.
+    """
+    from ..language.ref_tile import RefTile
+
+    if isinstance(size, (list, tuple)) and any(
+        isinstance(dim, RefTile)
+        and dim._slice.stop - dim._slice.start != dim._block_size
+        for dim in size
+    ):
+        raise NotImplementedError(
+            "Eager reference mode cannot use a partial tile in this keyword shape. "
+            "Use hl.zeros or hl.full for factories that need the live lanes."
+        )
+
+
+def _use_native_generator(generator: object) -> bool:
+    """Identify draws that cannot interfere with the replayed default."""
+    if not isinstance(generator, torch.Generator):
+        return False
+    if not RefModeContext.has_current():
+        return True
+    replayed = RefModeContext.current().device_ctx
+    if generator.device.type != replayed.type:
+        # Native dispatch checks the actual destination against the
+        # generator, including explicit devices other than the kernel's.
+        return True
+    if replayed.type == "cpu":
+        return generator is not torch.default_generator
+    module = torch.get_device_module(replayed)
+    defaults = getattr(module, "default_generators", None)
+    if defaults is not None:
+        index = (
+            replayed.index if replayed.index is not None else module.current_device()
+        )
+        if generator is defaults[index]:
+            return False
+    # A distinct CUDA generator may still share the default's state
+    # through graphsafe_get_state or graphsafe_set_state. Replaying the
+    # seeds after such a draw would silently undo its advancement.
+    raise NotImplementedError(
+        "Eager reference mode requires the kernel device's default "
+        "accelerator generator for seed replay"
+    )
+
+
+# PyTorch's argument parser converts Python scalar types after dispatch
+# to __torch_function__ (toScalarType in python_arg_parser.h).
+_PYTHON_SCALAR_DTYPES = {
+    float: torch.float64,
+    int: torch.int64,
+    bool: torch.bool,
+    complex: torch.complex128,
+}
+
+
+def _check_random_output(out: torch.Tensor, kwargs: dict[str, object]) -> None:
+    """Mirror PyTorch's check_out_type_matches before consuming a seed."""
+    for key in ("dtype", "layout"):
+        requested = kwargs.get(key)
+        if requested is not None and requested != getattr(out, key):
+            raise RuntimeError(
+                f"{key} {requested} does not match {key} of out parameter"
+            )
+    device = cast("DeviceLikeType | None", kwargs.get("device"))
+    if device is not None and torch.device(device).type != out.device.type:
+        raise RuntimeError("device type does not match device type of out parameter")
+
+
 class RefModeTorchFunctionMode(BaseTorchFunctionMode):
     """Torch function mode for Helion ref mode operations."""
 
@@ -823,26 +894,18 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             # Factory functions with standard pattern
             **{
                 func: lambda args, kwargs, f=func: self._handle_factory_func(
-                    args, kwargs, f, has_fill=False
+                    args, kwargs, f
                 )
-                for func in [torch.zeros, torch.ones]
+                for func in [torch.zeros, torch.ones, torch.full]
             },
-            torch.full: lambda args, kwargs: self._handle_factory_func(
-                args, kwargs, torch.full, has_fill=True
-            ),
         }
 
         # Map method names to their handlers for tensor methods
         self._method_handlers: dict[str, Callable[..., object]] = {
-            **{
-                method: lambda args, kwargs, m=method: self._handle_factory_method(
-                    args, kwargs, m, has_fill=False
-                )
-                for method in ["new_zeros", "new_ones"]
-            },
-            "new_full": lambda args, kwargs: self._handle_factory_method(
-                args, kwargs, "new_full", has_fill=True
-            ),
+            method: lambda args, kwargs, m=method: self._handle_factory_method(
+                args, kwargs, m
+            )
+            for method in ["new_zeros", "new_ones", "new_full"]
         }
 
         # Initialize binary operation mappings
@@ -858,6 +921,25 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
         kwargs = kwargs or {}
 
         if func in self._func_handlers:
+            dtype = kwargs.get("dtype")
+            if isinstance(dtype, type) and dtype in _PYTHON_SCALAR_DTYPES:
+                kwargs = {**kwargs, "dtype": _PYTHON_SCALAR_DTYPES[dtype]}
+            # PyTorch passes through the caller's spelling, including
+            # NumPy aliases of input. Bind it once for these handlers.
+            if not args and func in (
+                torch.reshape,
+                torch.addmm,
+                torch.baddbmm,
+                torch.rand_like,
+                torch.randn_like,
+            ):
+                for name in ("input", "x", "a", "x1"):
+                    if name in kwargs:
+                        kwargs = dict(kwargs)
+                        args = (kwargs.pop(name),)
+                        if func is torch.reshape:
+                            _check_keyword_size(kwargs.get("shape"))
+                        break
             return self._func_handlers[func](args, kwargs)
 
         func_name = getattr(func, "__name__", None)
@@ -884,10 +966,46 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
         op_name: str,
     ) -> torch.Tensor:
         """Handle torch.addmm/baddbmm with mixed precision support."""
-        assert len(args) >= 3, f"{op_name} requires at least 3 arguments"
-        bias, mat1, mat2 = (cast("torch.Tensor", args[i]) for i in range(3))
-        beta = cast("float", kwargs.get("beta", 1))
-        alpha = cast("float", kwargs.get("alpha", 1))
+        # PyTorch owns explicit output dtype, alias and autograd checks.
+        # The fourth argument is a dtype in the modern positional overload
+        # and a tensor in the deprecated scalar-first overloads.
+        op = getattr(torch, op_name)
+        if (
+            (len(args) == 4 and not isinstance(args[3], torch.Tensor))
+            or kwargs.get("out") is not None
+            or kwargs.get("out_dtype") is not None
+        ):
+            return op(*args, **kwargs)
+
+        names = ("mat1", "mat2") if op_name == "addmm" else ("batch1", "batch2")
+        operands = list(args)
+        operands.extend(
+            kwargs[name] for name in ("input", "x", "a", "x1", *names) if name in kwargs
+        )
+        # __torch_function__ receives the original arguments, including
+        # addmm(beta, input, [alpha,] mat1, mat2) and its batched form.
+        beta = cast(
+            "float", operands.pop(0) if len(operands) > 3 else kwargs.get("beta", 1)
+        )
+        alpha = cast(
+            "float", operands.pop(1) if len(operands) == 4 else kwargs.get("alpha", 1)
+        )
+        bias, mat1, mat2 = cast("list[torch.Tensor]", operands)
+        if (
+            mat1.is_cuda
+            and mat1.dtype == mat2.dtype == torch.float16
+            and bias.dtype in (torch.float16, torch.float32)
+        ):
+            # Preserve PyTorch's default FP32 accumulation even under
+            # autocast or allow_fp16_accumulation. Half accumulation can
+            # overflow before adding the bias, and cuBLAS can reject an
+            # FP32 output with half inputs under that setting.
+            with torch.autocast("cuda", enabled=False):
+                return op(
+                    bias.float(), mat1.float(), mat2.float(), beta=beta, alpha=alpha
+                ).to(bias.dtype)
+        if mat1.dtype == bias.dtype:
+            return op(*args, **kwargs)
 
         assert mat1.dtype == mat2.dtype, (
             f"Matrix dtypes must match for torch.{op_name}: "
@@ -937,20 +1055,21 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
         args: tuple[object, ...],
         kwargs: dict[str, object],
         func: object,
-        has_fill: bool,
     ) -> torch.Tensor:
         """Handle torch tensor factory functions (zeros, ones, full) with RefTile arguments."""
-        size = convert_size_arg(args[0])
         func_callable = cast("Callable[..., torch.Tensor]", func)
-        extra_args = args[1:]
-        return func_callable(size, *extra_args, **kwargs)
+        if "size" in kwargs:
+            size = kwargs["size"]
+            _check_keyword_size(size)
+            kwargs = {**kwargs, "size": convert_size_arg(size)}
+            return func_callable(*args, **kwargs)
+        return func_callable(convert_size_arg(args[0]), *args[1:], **kwargs)
 
     def _handle_factory_method(
         self,
         args: tuple[object, ...],
         kwargs: dict[str, object],
         method_name: str,
-        has_fill: bool,
     ) -> torch.Tensor:
         """Handle tensor.new_* factory methods (new_zeros, new_ones, new_full) with RefTile arguments."""
         tensor = cast("torch.Tensor", args[0])
@@ -973,8 +1092,7 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
         normal: bool,
     ) -> torch.Tensor:
         from ..language.random_ops import ref_implicit_random
-
-        CompileEnvironment.current().backend.validate_implicit_rng_reference()
+        from ..language.ref_tile import RefTile
 
         shape: list[int | RefTile]
         if "size" in kwargs:
@@ -989,16 +1107,42 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             shape = cast("list[int | RefTile]", shape_arg)
         else:
             shape = list(cast("tuple[int | RefTile, ...] | torch.Size", shape_arg))
-        device = cast("DeviceLikeType | None", kwargs.get("device"))
+        if _use_native_generator(kwargs.get("generator")):
+            # An independent generator does not participate in seed replay.
+            kwargs = dict(kwargs)
+            kwargs.pop("size", None)
+            sizes = [
+                d._slice.stop - d._slice.start if isinstance(d, RefTile) else d
+                for d in shape
+            ]
+            factory = cast(
+                "Callable[..., torch.Tensor]", torch.randn if normal else torch.rand
+            )
+            return factory(sizes, **kwargs)
 
-        return ref_implicit_random(
+        CompileEnvironment.current().backend.validate_implicit_rng_reference()
+        out = kwargs.get("out")
+        device = cast("DeviceLikeType | None", kwargs.get("device"))
+        default_dtype = torch.float32
+        if isinstance(out, torch.Tensor):
+            _check_random_output(out, kwargs)
+            device = out.device
+            default_dtype = out.dtype
+
+        result = ref_implicit_random(
             shape,
             dtype=cast("torch.dtype | None", kwargs.get("dtype")),
-            default_dtype=torch.float32,
+            default_dtype=default_dtype,
             device=device,
             requires_grad=kwargs.get("requires_grad", False),
             normal=normal,
         )
+
+        if not isinstance(out, torch.Tensor):
+            return result
+        if out.shape != result.shape:
+            out.resize_(result.shape)
+        return out.copy_(result)
 
     def _handle_implicit_random_like(
         self,
@@ -1009,9 +1153,14 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
     ) -> torch.Tensor:
         from ..language.random_ops import ref_implicit_random
 
+        if _use_native_generator(kwargs.get("generator")):
+            factory = cast(
+                "Callable[..., torch.Tensor]",
+                torch.randn_like if normal else torch.rand_like,
+            )
+            return factory(*args, **kwargs)
         CompileEnvironment.current().backend.validate_implicit_rng_reference()
 
-        assert args
         input_tensor = cast("torch.Tensor", args[0])
         device = cast("DeviceLikeType | None", kwargs.get("device"))
         return ref_implicit_random(
