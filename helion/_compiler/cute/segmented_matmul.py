@@ -113,7 +113,8 @@ def _metadata_aliases(host: HostFunction) -> dict[str, ast.expr]:
     columns, not of ``b.shape[1]``. Such a binding is left out, as is the
     binding of a name that a statement rebinds in a form not read here. A
     proof that needs one of those names finds no definition and the program
-    is kept."""
+    is kept. The loops bind none of these names again
+    (``normalize_segmented_matmuls`` keeps a program whose loops do)."""
     result: dict[str, ast.expr] = {}
     for statement in host.body:
         if isinstance(statement, ast.For):
@@ -258,8 +259,11 @@ class _SegmentedMatmul:
     # Prelude statements the rewrite deletes: the worklist shape's block-size
     # registrations, which only its schedule indexed with.
     removed: tuple[ast.stmt, ...] = ()
-    # The worklist is written in a form other than the strided one
-    # (``_admits_offsets_width``).
+    # ``arange_rows``: the source adds a group's start to an ``hl.arange``
+    # (the worklist) where the per-group tile loop adds it to a tile's index.
+    # ``extended``: a worklist in a form other than the strided one. Both
+    # are read by ``_admits_offsets_width``.
+    arange_rows: bool = False
     extended: bool = False
 
 
@@ -1107,6 +1111,7 @@ def _match_worklist(
         cast("ast.Subscript", lhs_statement.value),
         convert,
         removed,
+        arange_rows=True,
         # Beyond the strided worklist: a stepped grid, the L2-grouped order,
         # ``helion.cdiv`` or ``torch.clamp`` in the schedule, or a prelude
         # statement of the schedule other than a block-size registration (a
@@ -1130,19 +1135,27 @@ def _admits_offsets_width(
 
     ``normalize_segmented_matmuls`` clamps a group's start and extent in the
     offsets' type. The source adds a start to row indices in the indices'
-    type, so offsets wider than the row indices (int64 offsets under 32-bit
-    indices) meet them as their low bits, where the clamps drop the rows of
-    a start that is negative in the wider type (KNOWN_GAPS.md,
-    ``cute-segmented-matmul-clamps-wide-offsets``). That gap is of the
-    per-group tile loop and of the strided worklist. The worklist's other
-    forms (``_SegmentedMatmul.extended``) and a prelude that calls
-    ``helion.cdiv`` are rewritten only where the offsets are no wider than
-    the row indices: elsewhere they keep the generic lowering, which narrows
-    as the source does."""
+    type, so offsets wider than the row indices meet them as their low bits,
+    where the clamps drop the rows of a start that is negative in the wider
+    type (KNOWN_GAPS.md, ``cute-segmented-matmul-clamps-wide-offsets``). The
+    row indices are a tile's index for the per-group tile loop, of the
+    backend's tile index type (at least 32 bits on CuTe), and an
+    ``hl.arange`` for the worklist, of the kernel's index type: int64
+    offsets are wider than either under a 32-bit index type, and int32
+    offsets are wider than the worklist's rows under ``index_dtype`` int16
+    or int8. That gap is of the per-group tile loop and of the strided
+    worklist. The worklist's other forms (``_SegmentedMatmul.extended``) and
+    a prelude that calls ``helion.cdiv`` are rewritten only where the
+    offsets are no wider than the row indices: elsewhere they keep the
+    generic lowering, which narrows as the source does."""
     env = CompileEnvironment.current()
     offsets = host.params.arguments[matched.offsets]
     assert isinstance(offsets, torch.Tensor)
-    rows = env.backend.tile_index_dtype(env.index_dtype)
+    rows = (
+        env.index_dtype
+        if matched.arange_rows
+        else env.backend.tile_index_dtype(env.index_dtype)
+    )
     if offsets.dtype.itemsize <= rows.itemsize:
         return True
     return not (
@@ -1174,6 +1187,20 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
         return False
     root = roots[0]
     prelude_statements = host.body[: host.body.index(root)]
+    # The proofs read a name as one value. A name that the loops bind and
+    # that the signature or the prelude binds as well has two: after
+    # ``w = 32; count = cdiv(w, B)``, a loop that assigns ``w = n`` leaves
+    # the count at 32 columns, and a loop reads the earlier value of a name
+    # until it binds it.
+    if _names(root, ast.Store) & {
+        *host.params.arguments,
+        *(
+            name
+            for statement in prelude_statements
+            for name in _names(statement, ast.Store)
+        ),
+    }:
+        return False
     registered = tuple(
         assigned[0]
         for statement in prelude_statements

@@ -13090,18 +13090,23 @@ these labelled lines.
   `cute_segmented_matmul_tiling=True` alone; the setting is off by
   default): a kernel of one of its two source shapes whose offsets are
   wider than its row indices, int64 offsets under the default 32-bit index
-  type, and hold a start below zero whose low 32 bits are a row. Of the
-  second shape, the hand-rolled persistent worklist, that is the strided
-  form alone (`for t in hl.grid(num_tiles)` under
-  `if t * num_sms + w < num_tiles`, in the row- or column-fastest order,
-  with its tile counts written by `//` in the loop). The worklist's other
-  forms (a stepped `hl.grid`, the L2-grouped order, `helion.cdiv` or
-  `torch.clamp` in the schedule, a `group_m` tunable or a tile count in the
-  prelude) and a kernel of either shape whose prelude calls `helion.cdiv`
-  are not rewritten for such offsets (`segmented_matmul._admits_offsets_width`)
-  and keep the generic lowering. Every CuTe
-  config of a kernel that is rewritten compiles the rewritten host function,
-  the generic lowering and the device worklist alike.
+  type, and hold a start below zero whose low 32 bits are a row. The rows
+  of the first shape, the per-group tile loop, are a tile's index, which
+  CuTe counts in at least 32 bits. Those of the second, the hand-rolled
+  persistent worklist, are an `hl.arange`, of the kernel's `index_dtype`:
+  its int32 offsets are wider as well under an `index_dtype` narrower than
+  32 bits (`torch.int16`: a start below zero whose low 16 bits are a row).
+  Of the second shape that is the strided form alone
+  (`for t in hl.grid(num_tiles)` under `if t * num_sms + w < num_tiles`,
+  in the row- or column-fastest order, with its tile counts written by `//`
+  in the loop). The worklist's other forms (a stepped `hl.grid`, the
+  L2-grouped order, `helion.cdiv` or `torch.clamp` in the schedule, a
+  `group_m` tunable or a tile count in the prelude) and a kernel of either
+  shape whose prelude calls `helion.cdiv` are not rewritten for offsets
+  wider than their rows (`segmented_matmul._admits_offsets_width`) and keep
+  the generic lowering. Every CuTe config of a kernel that is rewritten
+  compiles the rewritten host function, the generic lowering and the device
+  worklist alike.
 - What is wrong: the source adds a group's start to the indices of its row
   tile, in the indices' type, so a 64-bit start meets 32-bit row indices as
   its low 32 bits.
@@ -13135,7 +13140,12 @@ these labelled lines.
   start beyond the row indices' type that is not negative keeps its rows,
   since the rewritten function narrows it behind the clamp as the source
   narrows it (`2**32 + 5` is row 5 in both), and for offsets inside the row
-  indices' type the two name the same rows.
+  indices' type the two name the same rows. The strided worklist loses a
+  row the same way where its `hl.arange` rows are narrower than int32
+  offsets: under `index_dtype=torch.int16`, with the int32 offsets
+  `[-65536, -65535]` over 64 by 64 operands on a B200, its rewritten kernel
+  stores no row, and with the setting off the generic lowering stores
+  row 0.
 - Since: on `main` when this entry was added.
 - Why deferred: narrowing in front of the clamps is no change of the
   normalization alone. The device worklist proves its layout by matching

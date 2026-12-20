@@ -488,10 +488,15 @@ def test_normalization_rejects_unproven_programs(before: str, after: str) -> Non
 
 
 @pytest.mark.parametrize(
-    "index_dtype,rewritten", [(torch.int32, False), (torch.int64, True)]
+    "index_dtype,offsets_dtype,rewritten",
+    [
+        (torch.int32, torch.int64, False),
+        (torch.int64, torch.int64, True),
+        (torch.int16, torch.int32, True),
+    ],
 )
 def test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows(
-    index_dtype: torch.dtype, rewritten: bool
+    index_dtype: torch.dtype, offsets_dtype: torch.dtype, rewritten: bool
 ) -> None:
     """A prelude that calls ``helion.cdiv`` compiles through the generic
     lowering unless the normalization takes it, so the normalization takes
@@ -499,7 +504,9 @@ def test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows(
     offsets under 32-bit row indices (KNOWN_GAPS.md,
     cute-segmented-matmul-clamps-wide-offsets, which
     ``test_rewrite_clamps_a_wide_start_that_the_source_narrows`` pins for a
-    prelude without the call)."""
+    prelude without the call).  The rows of this shape are a tile's index,
+    which CuTe counts in int32 under ``index_dtype=torch.int16``, so int32
+    offsets are no wider than they are there."""
     source = inspect.getsource(_offset_mm)
     before = "    groups = offsets.size(0) - 1\n"
     assert source.count(before) == 1
@@ -516,7 +523,12 @@ def test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows(
         index_dtype=index_dtype,
         ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
-    args = (*_inputs()[:2], torch.tensor([0, 0, 1, 129, 640], dtype=torch.int64))
+    # Small enough for the int16 index type to reach every element.
+    args = (
+        torch.empty((37, 16), dtype=torch.bfloat16),
+        torch.empty((16, 24), dtype=torch.bfloat16),
+        torch.tensor([0, 0, 1, 13, 37], dtype=offsets_dtype),
+    )
     with _target():
         bound = kernel._bind_isolated(args)
     assert bound.host_function is not None

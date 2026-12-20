@@ -14,8 +14,8 @@ schedule that skips a tile, a wider row mask, a changed store value or a
 dropped column mask keep the original program, while the column-fastest
 linearization, a commuted tile index and a constant worker count are the
 same schedule.  So does a schedule that reads a prelude name at a value the
-prelude rebinds afterwards, and a schedule in one of the forms beyond the
-strided worklist whose offsets are wider than the row indices.
+prelude or a loop rebinds afterwards, and a schedule in one of the forms
+beyond the strided worklist whose offsets are wider than the row indices.
 """
 
 from __future__ import annotations
@@ -59,6 +59,8 @@ pytestmark = pytest.mark.cpu_only
 # own ``main()`` shapes.
 SWEEP_CELL = (8192, 4096, 4096, 8)
 EXAMPLE = (640, 128, 256, 4)
+# Tensors whose element counts an int16 index type reaches.
+NARROW = (64, 64, 64, 3)
 
 
 @pytest.fixture(autouse=True)
@@ -162,7 +164,7 @@ _SOURCE = _SOURCE[_SOURCE.index("def ") :]
 # (stepped ``hl.grid`` + ``group_m`` L2 swizzle). Each case isolates one
 # distinct admission or rejection check (worker count, group_m form, swizzle
 # arithmetic, keyword step, tile coverage, non-positive group_m, masks, store,
-# a prelude tile count of a name that the prelude rebinds afterwards).
+# a prelude tile count of a name that the prelude or a loop rebinds afterwards).
 _VARIANTS = {
     "constant_worker_count": (
         (("helion.runtime.get_num_sm(A_packed.device)", "8"),),
@@ -229,6 +231,25 @@ _VARIANTS = {
                 "    num_n_tiles = helion.cdiv(N, BLOCK_N)\n    num_pid_in_group",
                 "    num_pid_in_group",
             ),
+        ),
+        False,
+    ),
+    # The count is of 32 columns here too: the loop's ``width = N`` comes
+    # after the prelude counted the column tiles.
+    "tile_count_of_a_name_a_loop_rebinds": (
+        (
+            (
+                "    num_n_tiles = helion.cdiv(N, BLOCK_N)\n",
+                "    width = 32\n    num_n_tiles = helion.cdiv(width, BLOCK_N)\n",
+            ),
+            (
+                "                num_m_tiles = (m_size + BLOCK_M - 1) // BLOCK_M\n",
+                (
+                    "                num_m_tiles = (m_size + BLOCK_M - 1) // BLOCK_M\n"
+                    "                width = N\n"
+                ),
+            ),
+            ("cols_valid = col_idx < N", "cols_valid = col_idx < width"),
         ),
         False,
     ),
@@ -346,6 +367,29 @@ _STRIDED_VARIANTS = {
         ),
         False,
     ),
+    # The mask keeps 32 columns: ``n_cols`` was bound to the prelude's
+    # ``width``, which the loop rebinds.
+    "mask_bound_of_a_name_a_loop_rebinds": (
+        (
+            (
+                "    G = group_offsets.size(0) - 1\n",
+                (
+                    "    G = group_offsets.size(0) - 1\n"
+                    "    width = 32\n"
+                    "    n_cols = width\n"
+                ),
+            ),
+            (
+                "                num_m_tiles = (m_size + BLOCK_M - 1) // BLOCK_M\n",
+                (
+                    "                num_m_tiles = (m_size + BLOCK_M - 1) // BLOCK_M\n"
+                    "                width = N\n"
+                ),
+            ),
+            ("cols_valid = col_idx < N", "cols_valid = col_idx < n_cols"),
+        ),
+        False,
+    ),
     # ``N`` is rebound in a form the alias map does not read: the columns
     # tiled and masked are 32, not B's width.
     "width_rebound_by_a_tuple": (
@@ -369,16 +413,20 @@ _PRELUDE_COUNT = (
 # (replacements, source, offsets dtype, index dtype, rewritten): the rewrite
 # clamps a group's start and extent in the offsets' type, which differs from
 # the source for offsets wider than the row indices (KNOWN_GAPS.md,
-# cute-segmented-matmul-clamps-wide-offsets). The strided worklist is
-# rewritten all the same; the forms beyond it (the example's stepped grid,
-# L2 order, ``group_m`` tunable and prelude counts; ``helion.cdiv``; a count
-# in the prelude) keep the generic lowering there. ``index_dtype`` is given
-# so that HELION_INDEX_DTYPE does not decide which kernel a case binds.
+# cute-segmented-matmul-clamps-wide-offsets). The worklist's rows are an
+# ``hl.arange``, of the kernel's index type: int64 offsets are wider under
+# int32, and int32 offsets under int16, where CuTe still counts a tile in
+# int32. The strided worklist is rewritten all the same; the forms beyond it
+# (the example's stepped grid, L2 order, ``group_m`` tunable and prelude
+# counts; ``helion.cdiv``; a count in the prelude) keep the generic lowering
+# there. ``index_dtype`` is given so that HELION_INDEX_DTYPE does not decide
+# which kernel a case binds.
 _WIDTH_CASES = {
     "example_wide_offsets": ((), "example", torch.int64, torch.int32, False),
     "example_wide_rows": ((), "example", torch.int64, torch.int64, True),
-    "example_narrow_offsets": ((), "example", torch.int32, torch.int64, True),
+    "example_narrow_rows": ((), "example", torch.int32, torch.int16, False),
     "strided_wide_offsets": ((), "strided", torch.int64, torch.int32, True),
+    "strided_narrow_rows": ((), "strided", torch.int32, torch.int16, True),
     "strided_cdiv_wide_offsets": (
         (
             (
@@ -415,6 +463,7 @@ def _run_variant(
     rewritten: bool,
     tmp_path: Path,
     offsets_dtype: torch.dtype = torch.int32,
+    shape: tuple[int, int, int, int] = EXAMPLE,
     **settings: object,
 ) -> None:
     source = base_source
@@ -430,7 +479,7 @@ def _run_variant(
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    args = _args(EXAMPLE, offsets_dtype)
+    args = _args(shape, offsets_dtype)
     bound = _bind(
         module.grouped_gemm_jagged_persistent,
         args,
@@ -466,5 +515,6 @@ def test_offsets_wider_than_the_row_indices(case: str, tmp_path: Path) -> None:
         rewritten,
         tmp_path,
         offsets_dtype,
+        NARROW,
         index_dtype=index_dtype,
     )
