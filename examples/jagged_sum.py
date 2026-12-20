@@ -114,12 +114,7 @@ def jagged_sum_kernel(
     x_data: torch.Tensor,
     x_offsets: torch.Tensor,
 ) -> torch.Tensor:
-    """
-    ``jagged_sum_kernel`` for the CuTe backend, with only the rows on the
-    launch grid: the same arguments and result, but half-precision values add
-    up in their own dtype (KNOWN_GAPS.md,
-    cute-jagged-example-kernels-statistics).
-    """
+    """Compute jagged sum on CuTe with only rows on the launch grid."""
     M = x_data.shape[1]
     num_rows = x_offsets.size(0) - 1
 
@@ -127,6 +122,15 @@ def jagged_sum_kernel(
 
     # Flatten x_data for easier indexing
     x_flat = x_data.view(-1)
+    # torch.sum promotes integral inputs to int64 inside each tile.
+    acc_dtype = (
+        torch.float32
+        if x_data.dtype in (torch.float16, torch.bfloat16)
+        else torch.int64
+        if x_data.dtype
+        in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.bool)
+        else x_data.dtype
+    )
 
     # Process rows in tiles
     for tile_b in hl.tile(num_rows):
@@ -135,7 +139,7 @@ def jagged_sum_kernel(
         nnz = ends - starts
 
         for tile_m in hl.tile(M):
-            row_sums = hl.zeros([tile_b, tile_m], dtype=x_data.dtype)
+            row_sums = hl.zeros([tile_b, tile_m], dtype=acc_dtype)
 
             for tile_k in hl.jagged_tile(nnz):
                 base_indices = starts[:, None] + tile_k.index[None, :]
@@ -143,9 +147,9 @@ def jagged_sum_kernel(
                     base_indices[:, :, None] * M + tile_m.index[None, None, :]
                 )
                 x_slice = hl.load(x_flat, [flat_indices])
-                row_sums = row_sums + x_slice.sum(dim=1)
+                row_sums = row_sums + x_slice.to(acc_dtype).sum(dim=1)
 
-            out[tile_b, tile_m] = row_sums
+            out[tile_b, tile_m] = row_sums.to(x_data.dtype)
 
     return out
 

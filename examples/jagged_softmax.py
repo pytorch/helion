@@ -75,6 +75,12 @@ def jagged_softmax_kernel(
     Returns:
         2-D tensor of shape (total_elements, max_M), containing the per-batch softmax scores.
     """
+    assert x_data.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ), "jagged_softmax_kernel needs floating-point values"
     N = x_data.size(0)
     num_rows, M = x_offsets.size(0) - 1, x_data.size(1)
     # The rows cover x_data and each (row, feature) tile below stores its
@@ -144,19 +150,20 @@ def jagged_softmax_kernel(
     x_data: torch.Tensor,
     x_offsets: torch.Tensor,
 ) -> torch.Tensor:
-    """
-    ``jagged_softmax_kernel`` for the CuTe backend, with only the rows on the
-    launch grid: the same arguments and result, but the running maximum and
-    sum stay in the values' dtype, and a feature whose first sequence tile is
-    all -inf comes out NaN (KNOWN_GAPS.md,
-    cute-jagged-example-kernels-statistics).
-    """
+    """Compute jagged softmax on CuTe with only rows on the launch grid."""
+    assert x_data.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ), "jagged_softmax_kernel needs floating-point values"
     N = x_data.size(0)
     num_rows, M = x_offsets.size(0) - 1, x_data.size(1)
     out = torch.zeros(N * M, dtype=x_data.dtype, device=x_data.device)
 
     # flatten
     x_flat = x_data.view(-1)
+    acc_dtype = torch.promote_types(x_data.dtype, torch.float32)
 
     for tile_b in hl.tile(num_rows):
         starts = x_offsets[tile_b]
@@ -164,9 +171,8 @@ def jagged_softmax_kernel(
         seqlens = ends - starts
 
         for tile_m in hl.tile(M):
-            block_max = hl.full([tile_b, tile_m], float("-inf"), dtype=x_data.dtype)
-            block_new_max = hl.full([tile_b, tile_m], float("-inf"), dtype=x_data.dtype)
-            block_L = hl.full([tile_b, tile_m], 0.0, dtype=x_data.dtype)
+            block_max = hl.full([tile_b, tile_m], float("-inf"), dtype=acc_dtype)
+            block_L = hl.full([tile_b, tile_m], 0.0, dtype=acc_dtype)
 
             for tile_k in hl.jagged_tile(seqlens):
                 base_indices = starts[:, None] + tile_k.index[None, :]
@@ -176,8 +182,10 @@ def jagged_softmax_kernel(
                 x_slice = hl.load(x_flat, [flat_indices])
                 slice_max = x_slice.amax(dim=1)
                 block_new_max = torch.maximum(block_max, slice_max)
-                block_L *= torch.exp(block_max - block_new_max)
-                block_L += torch.exp(x_slice - block_new_max[:, None, :]).sum(dim=1)
+                # A leading tile of -inf contributes zero to the denominator.
+                shift = torch.where(block_new_max == float("-inf"), 0.0, block_new_max)
+                block_L *= torch.exp(block_max - shift)
+                block_L += torch.exp(x_slice - shift[:, None, :]).sum(dim=1)
                 block_max = block_new_max
 
             for tile_k in hl.jagged_tile(seqlens):
@@ -189,7 +197,7 @@ def jagged_softmax_kernel(
                 block_out = (
                     torch.exp(x_slice - block_max[:, None, :]) / block_L[:, None, :]
                 )
-                hl.store(out, [flat_indices], block_out)
+                hl.store(out, [flat_indices], block_out.to(x_data.dtype))
 
     return out.reshape(N, M)
 
