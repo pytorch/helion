@@ -1425,12 +1425,15 @@ class TestExamples(RefEagerTestBase, TestCase):
         ),
         reserved_pages: int = 0,
         mod: typing.Any = None,
+        table_columns: int | None = None,
         **config: object,
     ):
         """The example (or ``mod``, a variant of it) on a small mixed batch
         -- decodes with context, a prefill longer than a query tile, ragged
         prefills (one of sixteen query rows, one of twenty) and a sequence
-        shorter than a page -- at one config instead of its listed ones."""
+        shorter than a page -- at one config instead of its listed ones.
+        With ``table_columns`` the block table is the slice of a table of
+        that many columns."""
         if mod is None:
             mod = import_path(EXAMPLES_DIR / "paged_attention.py")
         kernel = mod.paged_attention_kernel
@@ -1447,6 +1450,18 @@ class TestExamples(RefEagerTestBase, TestCase):
             device=DEVICE,
             reserved_pages=reserved_pages,
         )
+        if table_columns is not None:
+            table = args[3]
+            assert isinstance(table, torch.Tensor)
+            # The slice takes every column but the last, those past a
+            # sequence's pages naming page 0.  Flattened and read at the
+            # wider table's row stride, it would give sequence s its entries
+            # s columns further on: inside the flattened slice, which has
+            # room for that shift, and on that padding.
+            assert table.size(0) + table.size(1) <= table_columns
+            wide = table.new_zeros(table.size(0), table_columns)
+            wide[:, : table.size(1)] = table
+            args = (*args[:3], wide[:, : table_columns - 1], *args[4:])
         result = mod.paged_attention(*args)
         expected = mod.paged_attention_reference(*args)
         torch.testing.assert_close(
@@ -1461,10 +1476,37 @@ class TestExamples(RefEagerTestBase, TestCase):
         # Four query rows a token: a tile of four tokens.  On cute the folded
         # rows are the MMA dataflow owner's (sixteen-row fragments here).
         # Page 0 is no sequence's and holds NaN; the padding of the block
-        # table names it, and its keys and values reach no output.
-        _bound, config = self._check_paged_attention([4, 2, 2], reserved_pages=1)
+        # table names it, and its keys and values reach no output.  The
+        # table is a column slice of a wider one, as an engine that keeps a
+        # column for each page of the longest sequence it admits passes the
+        # columns a batch uses: its rows do not follow each other, and the
+        # wrapper copies it.
+        _bound, config = self._check_paged_attention(
+            [4, 2, 2], reserved_pages=1, table_columns=64
+        )
         if _get_backend() == "cute":
             self.assertEqual(config.config["cute_mma_dag"], "warp")
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("checks the wrapper's arguments; runs no kernel")
+    def test_paged_attention_block_table_arguments(self):
+        # The kernel reads page slot j of sequence s at s * stride + j of the
+        # flattened table.  A contiguous table reaches it uncopied, with its
+        # own row stride; a column slice of a wider table, as its rows back
+        # to back, with the slice's width.
+        mod = import_path(EXAMPLES_DIR / "paged_attention.py")
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        args = paged_batch([1, 1], [40, 20], device=DEVICE, **heads)
+        table, flat, stride = args[3], *kernel_arguments(mod, args)[3:5]
+        assert isinstance(table, torch.Tensor) and isinstance(flat, torch.Tensor)
+        self.assertEqual((flat.data_ptr(), stride), (table.data_ptr(), table.size(1)))
+        wide = table.new_zeros(table.size(0), 64)
+        wide[:, : table.size(1)] = table
+        sliced = (*args[:3], wide[:, : table.size(1)], *args[4:])
+        flat, stride = kernel_arguments(mod, sliced)[3:5]
+        assert isinstance(flat, torch.Tensor)
+        self.assertEqual(stride, table.size(1))
+        self.assertTrue(torch.equal(flat.view(-1, stride), table))
 
     # TileIR's assembler rejects the kernel at sixteen tokens a tile
     # ("tileiras failed with error code 5 ... failed to compile Tile IR
