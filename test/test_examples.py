@@ -3235,9 +3235,11 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_grouped_gemm_jagged_persistent_tensor_descriptor_uneven_groups(self):
         # Uneven and empty groups with tiles spanning group boundaries and
         # partial N tiles under device tensor descriptors with L2 swizzling.
+        # The group of 160 rows has five row tiles: a full swizzle group of
+        # four and a second one of the one that is left.
         torch.manual_seed(0)
         K, N = 64, 80
-        sizes = [33, 0, 64, 31]
+        sizes = [33, 0, 160, 31]
         dtype = torch.bfloat16
         group_A = [
             torch.randn(m, K, device=DEVICE, dtype=dtype).contiguous() for m in sizes
