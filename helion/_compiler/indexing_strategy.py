@@ -377,8 +377,9 @@ class _ContiguousIntegerTensorIndex(NamedTuple):
     extent: int | torch.SymInt
     base_terms: tuple[tuple[int, object], ...]
     # For each term, the dtype of the index vector that the term is added to
-    # or subtracted from. PyTorch converts the scalar to it (a 0-d tensor
-    # does not widen a vector of its category), so a wider scalar wraps.
+    # or subtracted from. PyTorch computes in it: a 0-d tensor does not widen
+    # a vector of its category, so a wider scalar wraps, and narrower scalars
+    # do not wrap among themselves.
     term_dtypes: tuple[torch.dtype, ...]
 
 
@@ -1996,18 +1997,33 @@ def _contiguous_integer_tensor_index(
     )
 
 
-def _contiguous_index_masks_lanes(
-    state: CodegenState, index: torch.Tensor, position: int
+def _masks_contiguous_index_lanes(
+    state: CodegenState, subscript: list[object], *, for_store: bool
 ) -> bool:
-    """Whether the pointer path masks lanes of the one-dimensional index at
-    ``position`` of the subscript being lowered: those past the extent of the
-    tile whose block sizes the index (``hl.arange(tile.block_size)`` in a
-    loop whose last tile is partial), or the padding of a padded iota
-    (``_padded_iota_mask``)."""
-    block_id = CompileEnvironment.current().resolve_block_id(index.size(0))
-    if block_id is not None and state.codegen.mask_var(block_id) is not None:
-        return True
-    return _padded_iota_mask(state, position, {}, _dims_in_code) is not None
+    """Whether the access being lowered must leave alone lanes of a
+    contiguous index vector of ``subscript`` that a descriptor's box would
+    take: lanes that the pointer path masks, those past the extent of the
+    tile whose block sizes the vector (``hl.arange(tile.block_size)`` in a
+    loop whose last tile is partial) and the padding of a padded iota
+    (``_padded_iota_mask``). A store would write them. A load holds the
+    tensor's data in them, which matters where its masked lanes are read (a
+    reduction or dot operand takes 0 there)."""
+    if not (for_store or state.fx_node is None or "masked_value" in state.fx_node.meta):
+        return False
+    env = CompileEnvironment.current()
+    for position, k in enumerate(subscript):
+        if not (
+            isinstance(k, torch.Tensor)
+            and k.ndim == 1
+            and _contiguous_integer_tensor_index_at(state, k, position) is not None
+        ):
+            continue
+        block_id = env.resolve_block_id(k.size(0))
+        if block_id is not None and state.codegen.mask_var(block_id) is not None:
+            return True
+        if _padded_iota_mask(state, position, {}, _dims_in_code) is not None:
+            return True
+    return False
 
 
 def _contiguous_integer_tensor_index_at(
@@ -2099,31 +2115,23 @@ def _contiguous_integer_tensor_index_base(
             return _resolve_node_ast(state, value, direct_index=False)
         return None
 
-    # The terms in the order the index adds them, as runs of one vector
-    # dtype (a vector only widens along the way). A run that takes a scalar
-    # wider than its vector ends with the conversion PyTorch applies to that
-    # scalar: the sum wraps to the vector's dtype, as the vector's lanes do.
+    # The terms in the order the index adds them. Each joins the sum in the
+    # dtype of the vector it is added to, as it does in the index: a wider
+    # scalar wraps to it, and two int8 scalars beside an int32 range are
+    # summed in int32 (Triton would add them in int8).
     result: ast.AST = ast.Constant(value=0)
-    run: torch.dtype | None = None
-    wraps = False
     for (sign, value), dtype in zip(info.base_terms, info.term_dtypes, strict=True):
-        if dtype != run:
-            if wraps:
-                assert run is not None
-                result = cast_ast(result, run)
-            run, wraps = dtype, False
         term = scalar_ast(value)
         if term is None:
             return None
-        wraps = wraps or _integer_scalar_wider_than(value, dtype)
+        fake = value.meta.get("val") if isinstance(value, torch.fx.Node) else None
+        if isinstance(fake, torch.Tensor) and fake.dtype != dtype:
+            term = cast_ast(term, dtype)
         result = expr_from_string(
             "({result} + {term})" if sign == 1 else "({result} - {term})",
             result=result,
             term=term,
         )
-    if wraps:
-        assert run is not None
-        result = cast_ast(result, run)
     return result
 
 
@@ -3648,31 +3656,51 @@ def _block_shaped_value(
 ) -> ast.AST:
     """``value`` of the store or atomic being lowered as a block of its
     subscript's shape. A descriptor takes a value of its box's shape, where
-    Triton's pointer store and atomics broadcast a number, a scalar and a dim
-    of size 1 themselves."""
+    Triton's pointer store and atomics broadcast one themselves: a number, a
+    scalar, a value of fewer dims (aligned at the last one) or with a dim of
+    size 1."""
     if state.fx_node is None or len(state.proxy_args) <= 2:
         return value
     stored = state.proxy_args[2]
     shape = indexing.reshaped_size
     env = CompileEnvironment.current()
     if isinstance(stored, torch.Tensor):
-        if stored.ndim != 0 and not (
-            stored.ndim == len(shape)
-            and any(
+        missing = len(shape) - stored.ndim
+        if missing < 0 or not (
+            missing
+            or any(
                 env.known_equal(have, 1) and not env.known_equal(want, 1)
                 for have, want in zip(stored.shape, shape, strict=True)
             )
         ):
             return value
-    elif not isinstance(
-        stored, (int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
-    ):
+        if all(env.known_equal(size, 1) for size in stored.shape):
+            # One element (also a 0-d value), which Triton's code may hold
+            # as a scalar or as a block: the scalar of either.
+            value = expr_from_string(
+                env.backend.reshape_expr("{value}", "[]"), value=value
+            )
+        elif missing:
+            lead = ", ".join(["None"] * missing + [":"] * stored.ndim)
+            value = expr_from_string(f"({{value}})[{lead}]", value=value)
+    elif isinstance(stored, (int, float, torch.SymInt, torch.SymFloat, torch.SymBool)):
+        # The cast makes a tensor of a number, which has no shape to broadcast.
+        value = cast_ast(value, fake_tensor.dtype)
+    else:
         return value
-    # The cast makes a tensor of a number, which has no shape to broadcast.
     return expr_from_string(
         env.backend.broadcast_to_expr("{value}", state.tile_strategy.shape_str(shape)),
-        value=cast_ast(value, fake_tensor.dtype),
+        value=value,
     )
+
+
+def _stored_in_another_dtype(state: CodegenState, fake_tensor: torch.Tensor) -> bool:
+    """Whether the value of the store or atomic being lowered is a tensor of
+    another dtype than ``fake_tensor``'s."""
+    if state.fx_node is None or len(state.proxy_args) <= 2:
+        return False
+    stored = state.proxy_args[2]
+    return isinstance(stored, torch.Tensor) and stored.dtype != fake_tensor.dtype
 
 
 class TensorDescriptorIndexingStrategy(IndexingStrategy):
@@ -4111,14 +4139,17 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 eviction_policy,
                 cache_modifier,
             )
-        if _in_warp_specialized_loop(state) and not whole_box_origins_aligned(
-            state, indexing, subscript
+        if _masks_contiguous_index_lanes(state, subscript, for_store=False) or (
+            _in_warp_specialized_loop(state)
+            and not whole_box_origins_aligned(state, indexing, subscript)
         ):
-            # Guarded descriptor loads emit nested scf.if branches mixing TMA
-            # and pointer fallback loads, which breaks Triton's sm100
-            # PartitionLoops pass in warp-specialized loops. The pointer arm
-            # alone keeps the descriptor's bounds: a lane outside the tensor
-            # reads zero.
+            # A box would take lanes that the pointer path masks. And guarded
+            # descriptor loads emit nested scf.if branches mixing TMA and
+            # pointer fallback loads, which breaks Triton's sm100
+            # PartitionLoops pass in warp-specialized loops. Either way the
+            # access is the guarded load's pointer arm, which keeps the
+            # descriptor's bounds beside the pointer path's own masks: a
+            # lane outside the tensor reads zero.
             return PointerIndexingStrategy(wide_offsets=True).codegen_load(
                 state,
                 fake_tensor,
@@ -4265,8 +4296,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
-        if warp_specialized and not whole_box_origins_aligned(
-            state, indexing, subscript
+        if _masks_contiguous_index_lanes(state, subscript, for_store=True) or (
+            warp_specialized
+            and not whole_box_origins_aligned(state, indexing, subscript)
         ):
             # As for a load: the pointer arm of the guarded store, which
             # drops the lanes outside the tensor as the descriptor does.
@@ -4398,7 +4430,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 indexing.descriptor_lane_mask(state),
             )
 
-        if (
+        if _masks_contiguous_index_lanes(state, subscript, for_store=True) or (
             warp_specialized
             and not half_extrema
             and not whole_box_origins_aligned(state, indexing, subscript)
@@ -4412,6 +4444,10 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         atomic_value = indexing.reshape_store(
             state, _block_shaped_value(state, indexing, fake_tensor, value)
         )
+        if _stored_in_another_dtype(state, fake_tensor):
+            # Triton's pointer atomics convert the value to the tensor's
+            # dtype. Its descriptor atomics take the value as it is.
+            atomic_value = cast_ast(atomic_value, fake_tensor.dtype)
 
         if desc_arg.permutation is not None:
             atomic_value = expr_from_string(
@@ -6643,23 +6679,14 @@ class BlockedSubscriptIndexing:
                     if allow_descriptor_coordinates
                     else None
                 )
-                # A box takes every lane of the index, and TMA fills lanes
-                # past the tensor's end with zeros: a load whose masked lanes
-                # must read 0 (a reduction or dot operand) keeps that value
-                # there. Lanes that the pointer path masks inside the tensor
-                # are another matter: a store would write them, and such a
-                # load would hold the tensor's data in them.
+                # TMA fills lanes past the tensor's end with zeros: a load
+                # whose masked lanes must read 0 (a reduction or dot operand)
+                # keeps that value there. Lanes that the pointer path masks
+                # inside the tensor are for the access to turn down
+                # (``_masks_contiguous_index_lanes``).
                 contiguous = (
                     info is not None
                     and _contiguous_integer_tensor_index_base(state, info) is not None
-                    and not (
-                        (
-                            for_store
-                            or state.fx_node is None
-                            or "masked_value" in state.fx_node.meta
-                        )
-                        and _contiguous_index_masks_lanes(state, k, position)
-                    )
                 )
                 if (
                     not ((allow_descriptor_coordinates and scalar) or contiguous)
