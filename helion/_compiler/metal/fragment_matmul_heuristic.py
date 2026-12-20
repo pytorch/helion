@@ -53,6 +53,7 @@ from ..autotuner_heuristics.registry import AutotunerHeuristic
 from ._constants import SIMD_WIDTH
 from .block_seeds import block_seeds
 from .mpp_support import mpp_available
+from .search_surface import METAL_FRAGMENT_NATIVE_DTYPE
 from .search_surface import METAL_MATMUL
 from .search_surface import kernel_facts
 from .search_surface import parts_unseeded
@@ -154,12 +155,18 @@ class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
             keys["num_threads"] = [
                 SIMD_WIDTH if item.block_id == k else 1 for item in spec.num_threads
             ]
-        tiles = [
+        base_tiles = [
             ({m: ROW_BLOCK, n: columns, k: tile}, {"num_warps": s, **keys})
             for tile in k_tiles
             for columns in COLUMN_BLOCKS
             for s in _splits(facts.fragment_splits, specs[k].size_hint, tile)
         ]
+        tiles = list(base_tiles)
+        if facts.fragment_native_dtype and not facts.fragment_nax:
+            tiles += [
+                (sizes, {**seed_keys, METAL_FRAGMENT_NATIVE_DTYPE: True})
+                for sizes, seed_keys in base_tiles
+            ]
         if (
             rows_extent <= MPP_TWIN_ROWS
             and factor == 1
@@ -170,7 +177,7 @@ class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
         ):
             tiles += [
                 (sizes, {**seed_keys, METAL_MATMUL: "mpp"})
-                for sizes, seed_keys in tiles
+                for sizes, seed_keys in base_tiles
             ]
         return block_seeds(spec, tiles)
 

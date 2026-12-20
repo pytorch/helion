@@ -803,6 +803,10 @@ class MppPlan:
     #: threadgroup tiles (``metal_fragment_stage``,
     #: ``fragment_mma.tile_side``).
     stage: bool = False
+    #: Whether non-natural 8x8 fragment runs keep matching 16-bit operand
+    #: dtypes (``half`` or ``bfloat``) in their operand fragments instead of
+    #: widening to ``simdgroup_float8x8`` (``metal_fragment_native_dtype``).
+    native_fragment_dtype: bool = False
     #: How an MPP op stages a 4-bit view (``metal_mpp_stage_nibbles``,
     #: :func:`stages_nibbles`): 0 reads the view in place, 1 stages its codes
     #: as int8, 2 its bytes as they are, 3 its codes as int8 in an even-odd K

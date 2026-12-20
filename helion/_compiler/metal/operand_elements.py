@@ -54,6 +54,7 @@ from .mpp_matmul import Graphs
 from .mpp_matmul import MppGroup
 from .mpp_matmul import MppPlan
 from .mpp_matmul import Recomputable
+from .mpp_matmul import _aliases
 from .mpp_matmul import assign_target
 from .mpp_matmul import assigned_names
 from .mpp_matmul import block_id_of
@@ -163,14 +164,64 @@ SIMDGROUP = "_frag_sg"
 SPLIT_BUFFER = "_frag_split"
 
 
-def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
+def is_additive_fold(fold: MppGroup) -> bool:
+    """Whether ``fold``'s loop carry is updated purely additively
+    (``acc = acc + term`` or ``acc = acc - term`` with ``term`` independent of
+    ``acc`` and no non-unit ``alpha`` scaling the carry), starting from a
+    constant fill in float32, so SIMD groups can split its K loop and sum
+    their partial accumulators at the end."""
+    if fold.bits_of is not None:
+        return False
+    assert fold.upd is not None
+    placeholder, new = fold.upd.args[0], fold.upd.args[1]
+    if not (isinstance(placeholder, Node) and isinstance(new, Node)):
+        return False
+    carry = set(_aliases(placeholder))
+    graph = fold.matmul.graph
+    reach: set[Node] = set(carry)
+    for node in graph.nodes:
+        if (
+            node not in reach
+            and node.target is not torch.ops.aten.sym_size.int
+            and any(inp in reach for inp in node.all_input_nodes)
+        ):
+            reach.add(node)
+
+    def _additive(node: Node) -> bool:
+        if node in carry:
+            return True
+        if node.target not in (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor):
+            return False
+        lhs, rhs = node.args[0], node.args[1]
+        l_in = isinstance(lhs, Node) and lhs in reach
+        r_in = isinstance(rhs, Node) and rhs in reach
+        if l_in and not r_in:
+            assert isinstance(lhs, Node)
+            return _additive(lhs)
+        if (
+            node.target is torch.ops.aten.add.Tensor
+            and r_in
+            and not l_in
+            and node.kwargs.get("alpha", 1) == 1
+        ):
+            assert isinstance(rhs, Node)
+            return _additive(rhs)
+        return False
+
+    return _additive(new)
+
+
+def split_refusal(
+    plan: MppPlan, graphs: list[GraphInfo], *, allow_folded: bool = False
+) -> str | None:
     """Why the SIMD groups of a threadgroup can't split the K loops of the
     plan's groups (fragment runs, or MPP's register runs), or None when they
     can. Each SIMD group runs the kernel as one SIMD group would, over its
     share of each K loop's tiles, and after the loop the first adds the
     others' accumulators to its own; the others then hold zeros and write
     nothing. So a K loop may carry nothing but accumulators its runs alone
-    update, and write nothing; an accumulator starts from a constant (the
+    update (or, under ``allow_folded``, a per-K-tile product's additive fold),
+    and write nothing; an accumulator starts from a constant (the
     first SIMD group's; the others start from 0); the kernel reads no tensor
     it writes, which the SIMD groups past the first would read without
     having written it; it has no reduction, whose threadgroup combine
@@ -207,9 +258,14 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
             "the kernel has an hl.dot the fragment runs don't take, whose "
             "contraction reduces across threads"
         )
-    loops: dict[Node, list[MppGroup]] = {}
+    loops: dict[Node, list[tuple[MppGroup, Node]]] = {}
     for group in plan.by_matmul.values():
         if not group.levels:
+            if allow_folded and group.fold is not None and is_additive_fold(group.fold):
+                fold = group.fold
+                assert fold.upd is not None
+                loops.setdefault(fold.levels[0].owner, []).append((fold, fold.upd))
+                continue
             # One run over the whole K, or over one K tile from zeros: no K
             # loop of its own to split.
             return "a matmul over a ':' K or one K tile's product"
@@ -217,11 +273,11 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
             return "an accumulator starts from a tile"
         if group.update or group.upd is not None:
             return "the K loop updates an accumulator other than by its matmul"
-        loops.setdefault(group.levels[0].owner, []).append(group)
-    for groups in loops.values():
-        body = groups[0].matmul.graph
+        loops.setdefault(group.levels[0].owner, []).append((group, group.matmul))
+    for entries in loops.values():
+        body = entries[0][0].matmul.graph
         (output,) = body.find_nodes(op="output")
-        accumulators = {group.matmul for group in groups}
+        accumulators = {carried_node for _, carried_node in entries}
         carried = output.args[0]
         assert isinstance(carried, (list, tuple))
         if any(value not in accumulators for value in carried):

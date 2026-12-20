@@ -76,10 +76,14 @@ def computed_beside_views(
 
 
 def _seeds(
-    bound: helion.runtime.kernel.BoundKernel, matmul: str = "fragment"
+    bound: helion.runtime.kernel.BoundKernel,
+    matmul: str = "fragment",
+    *,
+    native_dtype: bool = False,
 ) -> list[tuple[list[int], int]]:
     """The heuristic's ``matmul`` seeds' ``(block_sizes, num_warps)``: its
-    fragment configs, or their MPP twins (``"mpp"``), which follow them."""
+    fragment configs (plain or ``metal_fragment_native_dtype=True``), or their
+    MPP twins (``"mpp"``), which follow them."""
     seeds = heuristic_seeds(MetalFragmentMatmulHeuristic, bound)
     kinds = [c.config["metal_matmul"] for c in seeds]
     assert kinds == sorted(kinds, key=("fragment", "mpp").index), kinds
@@ -87,6 +91,10 @@ def _seeds(
         (c.config["block_sizes"], c.config["num_warps"])
         for c in seeds
         if c.config["metal_matmul"] == matmul
+        and (
+            matmul != "fragment"
+            or bool(c.config.get("metal_fragment_native_dtype", False)) == native_dtype
+        )
     ]
 
 
@@ -105,6 +113,7 @@ class TestFragmentMatmulSeeds(unittest.TestCase):
         spec = bound.config_spec
         self.assertEqual(kernel_facts(spec).fragment_blocks, ((0, 1, 2),))
         self.assertEqual(_seeds(bound), FEW_ROWS)
+        self.assertEqual(_seeds(bound, native_dtype=True), FEW_ROWS)
         self.assertIn(MetalFragmentMatmulHeuristic.name, spec.autotuner_heuristics)
         # Among the search surface's fragment seeds, which name no blocks
         # but the row-split seed's (its row block whole fragments per SIMD
@@ -115,6 +124,7 @@ class TestFragmentMatmulSeeds(unittest.TestCase):
             if c.config.get("metal_matmul") == "fragment"
             and "block_sizes" in c.config
             and "metal_fragment_row_split" not in c.config
+            and not c.config.get("metal_fragment_native_dtype")
         ]
         self.assertEqual(planted, FEW_ROWS)
         self.assertEqual(spec.default_config().config["block_sizes"], [16, 16, 16])

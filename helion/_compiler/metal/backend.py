@@ -1524,6 +1524,7 @@ class MetalBackend(Backend):
         from .fragment_mma import nax_operands
         from .fragment_mma import row_block
         from .fragment_mma import row_split_refusal
+        from .fragment_mma import same_16bit_operands
         from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
         from .mpp_matmul import Graphs
@@ -1531,6 +1532,7 @@ class MetalBackend(Backend):
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
         from .mpp_registers import takes_register_runs
+        from .operand_elements import is_additive_fold
         from .operand_elements import split_refusal
         from .search_surface import FragmentNumStagesSpec
         from .search_surface import MetalKernelFacts
@@ -1595,7 +1597,10 @@ class MetalBackend(Backend):
                     )
                 except exc.BackendUnsupported:
                     plan = None
-            splits = plan is not None and split_refusal(plan, fragment_graphs) is None
+            splits = (
+                plan is not None
+                and split_refusal(plan, fragment_graphs, allow_folded=True) is None
+            )
             # Register runs exist under an MPP config only, whose plan decides
             # whether their K loops split (``mpp_registers.register_split``),
             # even where the fragment lowering refuses the kernel.
@@ -1771,10 +1776,14 @@ class MetalBackend(Backend):
                 fragment_blocks=tuple(
                     (g.m_block, g.n_block, g.k_block)
                     for g in plan.by_matmul.values()
-                    if g.levels
+                    if g.levels or (g.fold is not None and is_additive_fold(g.fold))
                 ),
                 fragment_k_factor=max(
-                    (g.k_factor for g in plan.by_matmul.values() if g.levels),
+                    (
+                        g.k_factor
+                        for g in plan.by_matmul.values()
+                        if g.levels or (g.fold is not None and is_additive_fold(g.fold))
+                    ),
                     default=1,
                 ),
                 fragment_column_loops=column_loops(plan),
@@ -1802,6 +1811,11 @@ class MetalBackend(Backend):
                     for o in (g.lhs, g.rhs)
                 ),
                 fragment_nax=nax_available() and nax_operands(plan.by_matmul.values()),
+                fragment_native_dtype=any(
+                    same_16bit_operands(g)
+                    and not any(o.elements is not None for o in (g.lhs, g.rhs))
+                    for g in plan.by_matmul.values()
+                ),
             )
             for block in blocks:
                 if block in known or block in tile_pipes:
@@ -2081,6 +2095,7 @@ class MetalBackend(Backend):
         from .search_surface import matmul_choices
         from .search_surface import metal_barrier
         from .search_surface import metal_fragment_hoist
+        from .search_surface import metal_fragment_native_dtype
         from .search_surface import metal_fragment_row_split
         from .search_surface import metal_fragment_share
         from .search_surface import metal_fragment_stage
@@ -2198,7 +2213,7 @@ class MetalBackend(Backend):
         else:
             split = fragment_split(CompileEnvironment.current().config_spec, config)
             if split > 1 and self.mpp_plan.by_matmul:
-                refusal = split_refusal(self.mpp_plan, graphs)
+                refusal = split_refusal(self.mpp_plan, graphs, allow_folded=True)
                 if refusal is not None:
                     raise metal_unsupported(
                         f"a fragment K loop split over {split} SIMD groups "
@@ -2206,6 +2221,8 @@ class MetalBackend(Backend):
                     )
         if split > 1 and self.mpp_plan.by_matmul:
             self.mpp_plan.split = split
+        if metal_fragment_native_dtype(config) and self.mpp_plan.by_matmul:
+            self.mpp_plan.native_fragment_dtype = True
         row_split = metal_fragment_row_split(config)
         if row_split > 1 and self.mpp_plan.by_matmul:
             refusal = (
