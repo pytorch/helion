@@ -2279,6 +2279,10 @@ class DeviceIR:
             reduction_operands=analysis.kernel_reduction_operands(),
             has_unsized_value_or_access=analysis.kernel_has_unsized_value_or_access(),
             load_vectors=analysis.kernel_load_vectors(),
+            resizes_copied_axes=(
+                bool(spec.rollable_reduction_block_ids() - sized_bids)
+                and analysis.kernel_resizes_copied_axes(env)
+            ),
         )
 
     def _per_reduction_memory_fields(

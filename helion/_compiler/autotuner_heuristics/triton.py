@@ -5096,9 +5096,14 @@ class _ReductionCandidate:
 
     block_sizes: tuple[int, ...]
     reduction_widths: tuple[tuple[int, int], ...]
+    # Chunks of the rollable axes that no sized reduction reads. They bound the
+    # live set as a reduction's width does, and ask for warps only where a
+    # reduction's operand spans them.
+    copied_widths: tuple[tuple[int, int], ...] = ()
 
-    def reduction_width(self, block_id: int) -> int:
-        for candidate_block_id, width in self.reduction_widths:
+    def rolled_width(self, block_id: int) -> int:
+        """The width of a reduced axis or of a copied one."""
+        for candidate_block_id, width in (*self.reduction_widths, *self.copied_widths):
             if candidate_block_id == block_id:
                 return width
         raise KeyError(block_id)
@@ -5312,7 +5317,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         return TritonH100MatmulHeuristic._full_block_map(
             env,
             list(candidate.block_sizes),
-            dict(candidate.reduction_widths),
+            dict((*candidate.reduction_widths, *candidate.copied_widths)),
         )
 
     @classmethod
@@ -5320,22 +5325,24 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         cls,
         env: CompileEnvironment,
         candidate: _ReductionCandidate,
+        spanning: int | None = None,
     ) -> int:
-        """Return peak register-live bytes across the complete timeline."""
+        """Return peak register-live bytes across the complete timeline, or
+        across the steps with a tile that spans the axis ``spanning``."""
         kf = env.config_spec.reduction_kernel_fact
         assert kf is not None
         block_of = cls._reduction_candidate_block_map(env, candidate)
         peak_bytes = 0
         for step in kf.live_tile_steps:
-            step_bytes = 0
-            for tile in step:
-                if tile.kind == "global":
-                    continue
-                tile_bytes = TritonH100MatmulHeuristic._resolve_tile_bytes(
-                    tile,
-                    block_of,
-                )
-                step_bytes += tile_bytes
+            tiles = [tile for tile in step if tile.kind != "global"]
+            if spanning is not None and not any(
+                spanning in tile.dim_block_ids for tile in tiles
+            ):
+                continue
+            step_bytes = sum(
+                TritonH100MatmulHeuristic._resolve_tile_bytes(tile, block_of)
+                for tile in tiles
+            )
             peak_bytes = max(peak_bytes, step_bytes)
         return peak_bytes
 
@@ -5477,7 +5484,24 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     ) -> int:
         """Draft warps from reduction width, relieve spills, then retain only useful warps."""
         parallel_width = max(width for _, width in candidate.reduction_widths)
-        requested_warps = cls._num_warps_for_reduction_width(parallel_width)
+        # The lanes also share the segments that a rolled axis the reduction keeps
+        # holds side by side: ``x[tile, :, :].sum(-1)`` reduces a chunk of rows.
+        # Only an axis with a chunk of its own counts. The kept last axis of
+        # ``.sum(1)`` has none, and no timing backs more warps for it.
+        shared_width = parallel_width
+        if candidate.copied_widths:
+            kf = env.config_spec.reduction_kernel_fact
+            assert kf is not None
+            widths = dict(candidate.reduction_widths)
+            kept_widths = dict(candidate.copied_widths)
+            for operand in kf.reduction_operands:
+                kept = math.prod(
+                    kept_widths.get(block_id, 1)
+                    for block_id in operand.input_tile.dim_block_ids
+                    if block_id is not None
+                )
+                shared_width = max(shared_width, widths.get(operand.block_id, 1) * kept)
+        requested_warps = cls._num_warps_for_reduction_width(shared_width)
         if pd.size_hint > 16384 and parallel_width >= 8192:
             requested_warps = cls.MAX_NUM_WARPS
         ladder = (1, 2, 4, 8, 16, 32)
@@ -5815,16 +5839,55 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 reduction_maximums[block_id] = width
                 fixed_reduction_ids.add(block_id)
 
+        # A rollable axis that no sized reduction reads: a copied full slice, or
+        # the axis kept by a reduction over the last of two full slices. Its
+        # chunk multiplies every tile that spans it, so it needs a width from the
+        # same budget. The default chunk keeps up to 4096 elements whole, however
+        # wide the rest of the tile is. It stays, outside this allocation, where
+        # another chunk is not shown to be safe.
+        copied_extents: dict[int, int] = {}
+        copied_widths: dict[int, int] = {}
+        default_widths: dict[int, int] = {}
+        for loop in spec.reduction_loops:
+            block_id = loop.block_id
+            if block_id not in rolled_ids or block_id in descriptors_by_block:
+                continue
+            full_width = _np2(max(1, loop.size_hint))
+            default_chunk = loop._flat_config(spec, lambda fragment: fragment.default())
+            default_widths[block_id] = (
+                full_width if default_chunk is None else default_chunk
+            )
+            if not kf.resizes_copied_axes:
+                continue
+            copied_extents[block_id] = loop.size_hint
+            copied_widths[block_id] = min(8, full_width)
+            reduction_floors[block_id] = copied_widths[block_id]
+            reduction_maximums[block_id] = full_width
+        raw_rolled_extents = raw_reduction_extents | copied_extents
+
+        def wide_copies_fit(current: _ReductionCandidate) -> bool:
+            """Whether the tiles over each copied axis past its default chunk fit
+            the budget on their own, whatever another root already holds."""
+            return all(
+                0
+                < cls._reduction_peak_live_bytes(env, current, spanning=block_id)
+                <= cls.NORMAL_LIVE_BUDGET
+                for block_id in copied_extents
+                if current.rolled_width(block_id) > default_widths[block_id]
+            )
+
         def make_candidate(
             candidate_blocks: list[int],
             widths: dict[int, int],
+            copied: dict[int, int],
         ) -> _ReductionCandidate:
             return _ReductionCandidate(
                 tuple(candidate_blocks),
                 tuple(sorted(widths.items())),
+                tuple(sorted(copied.items())),
             )
 
-        candidate = make_candidate(blocks, reduction_widths)
+        candidate = make_candidate(blocks, reduction_widths, copied_widths)
 
         def with_axis(
             current: _ReductionCandidate,
@@ -5833,12 +5896,15 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         ) -> _ReductionCandidate:
             candidate_blocks = list(current.block_sizes)
             widths = dict(current.reduction_widths)
+            copied = dict(current.copied_widths)
             slot = slot_of.get(block_id)
             if slot is not None:
                 candidate_blocks[slot] = value
             if block_id in widths:
                 widths[block_id] = value
-            return make_candidate(candidate_blocks, widths)
+            if block_id in copied:
+                copied[block_id] = value
+            return make_candidate(candidate_blocks, widths, copied)
 
         def grow(
             block_id: int,
@@ -5846,8 +5912,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         ) -> None:
             nonlocal candidate
             current = (
-                candidate.reduction_width(block_id)
-                if block_id in reduction_widths
+                candidate.rolled_width(block_id)
+                if block_id in raw_rolled_extents
                 else candidate.block_sizes[slot_of[block_id]]
             )
             while current < maximum:
@@ -5861,7 +5927,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                         current_peak > cls.NORMAL_LIVE_BUDGET
                         and trial_peak <= current_peak
                     )
-                ):
+                ) or not wide_copies_fit(trial):
                     break
                 candidate = trial
                 current = value
@@ -5880,6 +5946,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         for block_id in sorted(descriptors_by_block, key=reduction_order_key):
             if block_id not in fixed_reduction_ids:
                 grow(block_id, reduction_maximums[block_id])
+        for block_id in sorted(copied_extents):
+            grow(block_id, reduction_maximums[block_id])
 
         grid_ids = tuple(
             block_id
@@ -5908,7 +5976,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         full_reduction_ids = {
             block_id
             for block_id in descriptors_by_block
-            if candidate.reduction_width(block_id)
+            if candidate.rolled_width(block_id)
             == full_widths.get(block_id, reduction_maximums[block_id])
         }
         adjustable_ids = {
@@ -5917,6 +5985,11 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 for block_id in descriptors_by_block
                 if block_id not in fixed_reduction_ids
                 and block_id not in full_reduction_ids
+            ),
+            *(
+                block_id
+                for block_id in copied_extents
+                if candidate.rolled_width(block_id) < reduction_maximums[block_id]
             ),
             *grid_ids,
             *non_reduction_ids,
@@ -5944,8 +6017,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             )
 
         def axis_value(current: _ReductionCandidate, block_id: int) -> int:
-            if block_id in reduction_widths:
-                return current.reduction_width(block_id)
+            if block_id in raw_rolled_extents:
+                return current.rolled_width(block_id)
             return current.block_sizes[slot_of[block_id]]
 
         def adjustment_floor(block_id: int) -> int:
@@ -5978,8 +6051,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 if current_value <= floor:
                     continue
                 raw_extent = (
-                    raw_reduction_extents[block_id]
-                    if block_id in raw_reduction_extents
+                    raw_rolled_extents[block_id]
+                    if block_id in raw_rolled_extents
                     else specs[slot_of[block_id]].size_hint
                 )
                 current_steps = max(1, -(-raw_extent // current_value))
@@ -6051,7 +6124,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         if (
             pd.row_reread
             and persistence_tunable
-            and candidate.reduction_width(primary_block_id) < primary_full_width
+            and candidate.rolled_width(primary_block_id) < primary_full_width
         ):
             persistent_trial = with_axis(
                 candidate,
@@ -6095,7 +6168,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         # ``PACKED_LOAD_BYTES_PER_THREAD`` a thread. A reduction that cannot reach
         # the target keeps its cross-warp reduction and its tile.
         if matches_hardware(env, cls.HARDWARE_TARGETS):
-            candidate = cls._pack_segments_into_warps(
+            packed = cls._pack_segments_into_warps(
                 env,
                 candidate,
                 final_warps,
@@ -6110,17 +6183,20 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 maximums=maximums,
                 with_axis=with_axis,
             )
-        final_widths = dict(candidate.reduction_widths)
-        # A rollable axis that no sized reduction reads (a copied full slice)
-        # has no width to choose.
+            if wide_copies_fit(packed):
+                candidate = packed
         rolled_loop_sizes = {
-            block_id: final_widths[block_id]
+            block_id: (
+                candidate.rolled_width(block_id)
+                if block_id in raw_rolled_extents
+                else default_widths[block_id]
+            )
             for block_id in rolled_ids
-            if block_id != primary_block_id and block_id in final_widths
+            if block_id != primary_block_id
         }
         return _LivenessTileAllocation(
             block_sizes=list(candidate.block_sizes),
-            primary_r_block=final_widths[primary_block_id],
+            primary_r_block=candidate.rolled_width(primary_block_id),
             rolled_loop_sizes=rolled_loop_sizes,
             num_warps=final_warps,
         )
@@ -6170,17 +6246,11 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 # that normalization would repair with a warning.
                 reduction_loops.append(None)
                 continue
-            if block_id == pd.block_id:
-                width = alloc.primary_r_block
-            elif block_id in alloc.rolled_loop_sizes:
-                width = alloc.rolled_loop_sizes[block_id]
-            else:
-                # Rollable but read by no sized reduction (a copied full
-                # slice): keep the default chunk the allocator budgeted for it.
-                reduction_loops.append(
-                    rl_spec._flat_config(spec, lambda fragment: fragment.default())
-                )
-                continue
+            width = (
+                alloc.primary_r_block
+                if block_id == pd.block_id
+                else alloc.rolled_loop_sizes[block_id]
+            )
             reduction_loops.append(None if width >= rl_spec.size_hint else width)
         if _is_standard_reduction(pd) or any(
             width is not None for width in reduction_loops

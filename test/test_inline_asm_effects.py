@@ -426,7 +426,7 @@ def test_reduction_resource_search_keeps_effectful_axis_full_width():
         original = triton_heuristics.TritonReductionHeuristic._reduction_resources
 
         def record(env, candidate, *args):
-            seen.append(candidate.reduction_width(persistent.block_id))
+            seen.append(candidate.rolled_width(persistent.block_id))
             return original(env, candidate, *args)
 
         with (
