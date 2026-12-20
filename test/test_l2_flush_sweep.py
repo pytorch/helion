@@ -399,6 +399,7 @@ def test_best_of_k_rebench_and_aot_measure_time_inside_the_block() -> None:
     for sweep in (True, False):
         cache = SimpleNamespace(
             _autotuner_factory=functools.partial(autotuner, sweep),
+            _trial_faults=None,
             _best_of_k_trials_read_replays=False,
         )
         assert AutotuneCacheBase._run_rebench_round(cache, []) == []  # pyrefly: ignore[bad-argument-type]

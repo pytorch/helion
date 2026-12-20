@@ -1708,7 +1708,8 @@ def test_llm_guided_results_follow_the_alias_rules(collapse: bool) -> None:
         assert pins == {2}
 
 
-def test_finishing_round_takes_dead_resets_without_a_timing() -> None:
+@pytest.mark.parametrize("filtered", [False, True])
+def test_finishing_round_takes_dead_resets_without_a_timing(filtered: bool) -> None:
     """``run_finishing_phase`` resets settings to their defaults one at a
     time, then all the resets that kept the performance at once.  A reset
     the generated code does not depend on is the incumbent's kernel again:
@@ -1736,7 +1737,13 @@ def test_finishing_round_takes_dead_resets_without_a_timing() -> None:
 
     def benchmark(members: list[PopulationMember], desc: str = "") -> None:
         for member in members:
-            if member.flat_values[0] == 2:
+            if filtered and (
+                member.flat_values[0] == 1 or member.flat_values == [2, 4, 6]
+            ):
+                # The filter can reject either a single or a combined reset.
+                member.status = "filtered"
+                member.perfs.append(float("inf"))
+            elif member.flat_values[0] == 2:
                 # num_warps and num_stages are dead: the incumbent's kernel
                 member.perfs.append(current.perf)
                 member.status = "deduplicated"
@@ -1748,6 +1755,7 @@ def test_finishing_round_takes_dead_resets_without_a_timing() -> None:
     timed: list[list[list[int]]] = []
 
     def rebenchmark(members: list[PopulationMember], **kwargs: object) -> None:
+        assert all(m.status != "filtered" for m in members)
         if len(members) < 2:
             return
         timed.append([list(member.flat_values) for member in members])
@@ -1769,9 +1777,14 @@ def test_finishing_round_takes_dead_resets_without_a_timing() -> None:
         result = search.run_finishing_phase(current, 1)
 
     # one timing of the incumbent's kernel beside the reset that is other code
-    assert timed == [[[2, 5, 7], [1, 5, 7]]]
-    assert result.flat_values == [2, 4, 6]
-    assert result.perfs == [10.0 * 1.01]
+    if filtered:
+        assert timed == []
+        assert result.flat_values == [2, 4, 7]
+        assert result.perf == 10.0
+    else:
+        assert timed == [[[2, 5, 7], [1, 5, 7]]]
+        assert result.flat_values == [2, 4, 6]
+        assert result.perfs == [10.0 * 1.01]
 
 
 # --- The config a search that drops aliases returns --------------------------

@@ -63,7 +63,11 @@ from .benchmark_provider import IsolatedBenchmarkFailure
 from .benchmark_provider import IsolatedBenchmarkTiming
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import MultiShapeBenchmarkProvider
+from .benchmark_provider import _baseline_faults
+from .benchmark_provider import _benchmark_status_succeeded
 from .benchmark_provider import _clone_args
+from .benchmark_provider import _failures_before_unavailable
+from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
 from .benchmark_provider import _unset_fn
@@ -678,6 +682,7 @@ class BaseSearch(BaseAutotuner):
     # (the LLM stage of the LLM-seeded hybrid): the renders that find the
     # simpler config would be spent on a config the next stage times again.
     _simplifies_selected_config: bool = True
+    _faulted: _FaultedKernels | None = None
 
     def __init__(
         self,
@@ -1054,14 +1059,15 @@ class BaseSearch(BaseAutotuner):
             if isinstance(self.args, _MultiShapeAutotuneArgs)
             else self._benchmark_provider_cls
         )
-        self.benchmark_provider = provider_cls(
-            kernel=self.kernel,
-            settings=self.settings,
-            config_spec=self.config_spec,
-            args=self.args,
-            log=self.log,
-            autotune_metrics=self._autotune_metrics,
-        )
+        with _baseline_faults(self.kernel, self._faulted):
+            self.benchmark_provider = provider_cls(
+                kernel=self.kernel,
+                settings=self.settings,
+                config_spec=self.config_spec,
+                args=self.args,
+                log=self.log,
+                autotune_metrics=self._autotune_metrics,
+            )
         if self.config_spec.compiler_seed_timeout_retry_repetitions is not None:
             seed_config_gen = self.config_spec.create_config_generation(
                 overrides=self.settings.autotune_config_overrides or None,
@@ -1299,7 +1305,8 @@ class BaseSearch(BaseAutotuner):
     ) -> tuple[list[Config], list[int]]:
         """Apply backend and user filters, returning configs and source indices.
 
-        A config the filters drop is a search candidate that was not tried,
+        This includes configs an earlier worker error retired. A config
+        the filters drop is a search candidate that was not tried,
         and the trace gets a ``"filtered"`` trial row for it (not without
         ``record_trace``)."""
         config_filter = self.settings.autotune_config_filter
@@ -1314,6 +1321,12 @@ class BaseSearch(BaseAutotuner):
                 except exc.InvalidConfig:
                     candidate = None
             if candidate is not None and not self._backend_config_is_viable(candidate):
+                candidate = None
+            if (
+                candidate is not None
+                and self._faulted is not None
+                and candidate in self._faulted.configs
+            ):
                 candidate = None
             filtered.append(candidate)
         for config, result in zip(configs, filtered, strict=True):
@@ -1430,6 +1443,17 @@ class BaseSearch(BaseAutotuner):
                         )
                     )
 
+        # The local provider checks compiled aliases before timing. Other
+        # providers can supply readings of their own. Do not rank a result
+        # for a kernel that already failed in this search.
+        if self._faulted is not None:
+            for index, result in enumerate(results):
+                # Record aliases even on a missing measurement: best-of-K
+                # can fall back to a trial's earlier reading.
+                if self._faulted.matches(
+                    result.config, result.fn, self.config_spec.backend
+                ) and math.isfinite(result.perf):
+                    results[index] = result._replace(perf=inf, status="source_rejected")
         for r in results:
             if r.perf < self.best_perf_so_far:
                 self.best_perf_so_far = r.perf
@@ -3108,6 +3132,8 @@ class PopulationBasedSearch(BaseSearch):
                     self._defending_source = source
         aliases = []
         for member in members:
+            if self._retire_if_faulted(member):
+                continue
             if self._is_source_alias(member):
                 aliases.append(member)
                 continue
@@ -4565,7 +4591,8 @@ class PopulationBasedSearch(BaseSearch):
             return [
                 member
                 for member in read
-                if len(kernels[id(member)].perfs) == events[id(kernels[id(member)])]
+                if math.isfinite(kernels[id(member)].perf)
+                and len(kernels[id(member)].perfs) == events[id(kernels[id(member)])]
             ]
 
         def traced_best() -> float:
@@ -4583,7 +4610,11 @@ class PopulationBasedSearch(BaseSearch):
 
         def waiting() -> list[PopulationMember]:
             handed = {id(member) for member in read}
-            return [member for member in timed if id(member) not in handed]
+            return [
+                member
+                for member in timed
+                if id(member) not in handed and math.isfinite(member.perf)
+            ]
 
         def within_reach() -> list[PopulationMember]:
             # The members not handed to a pass yet that are within the
@@ -4724,17 +4755,14 @@ class PopulationBasedSearch(BaseSearch):
         snapshot that a re-timing replaces and never edits, so the items of
         the mappings are all there is to keep).
 
-        A failure is not taken back. A member that one of those re-timings
-        left at an infinite reading (its kernel left a sticky device error
-        in the worker: ``_resolve_isolated_rebenchmark_results``) holds that
-        reading again after the ones it had, and the mappings are refreshed
-        for it as the re-timing refreshed them: what a failed re-timing
-        leaves in a search that never changed timers. With its earlier
-        readings alone the config would rank, and could be returned, as if
-        it had not failed."""
+        An isolated failure survives a rollback. Quarantine replaces the
+        entire sample list with [inf], including on previously successful
+        snapshots. Restore only the successful members' earlier samples,
+        then apply the failures to any snapshots restored from the save."""
         counts = [
             (member, len(member.perfs))
             for member in {id(member): member for member in members}.values()
+            if member.perfs and math.isfinite(member.perf)
         ]
         best = self.best_perf_so_far
         entries = [
@@ -4742,20 +4770,25 @@ class PopulationBasedSearch(BaseSearch):
         ]
 
         def undo() -> None:
-            failed = [
-                member
-                for member, count in counts
-                if len(member.perfs) > count and not math.isfinite(member.perf)
-            ]
+            failed: list[PopulationMember] = []
+            statuses: list[Literal["error", "timeout"] | None] = []
             for member, count in counts:
-                del member.perfs[count:]
+                if not math.isfinite(member.perf) and member.status in (
+                    "error",
+                    "timeout",
+                ):
+                    failed.append(member)
+                    statuses.append(member.status)
+                else:
+                    del member.perfs[count:]
             self.best_perf_so_far = best
             for registry, items in entries:
                 registry.clear()
                 registry.update(items)
-            for member in failed:
-                member.perfs.append(inf)
-            self._refresh_benchmarked_members_after_rebenchmark(failed)
+            if failed:
+                targets = self._invalidate_rebenchmark_failures(failed, statuses)
+                self._refresh_benchmarked_members_after_rebenchmark(targets)
+                self._recompute_best_perf([member for member, _ in counts])
 
         return undo
 
@@ -4833,7 +4866,9 @@ class PopulationBasedSearch(BaseSearch):
         for member in traced:
             kernel = kernels[id(member)]
             if kernel is member:
-                del member.perfs[: events[id(member)]]
+                # A quarantined member already holds only its failure.
+                if math.isfinite(member.perf):
+                    del member.perfs[: events[id(member)]]
                 member.timer_readings_from = 0
             else:
                 # a copy of its kernel's trace reading, none of its own
@@ -5566,6 +5601,8 @@ class PopulationBasedSearch(BaseSearch):
             *getattr(self, "population", ()),
             best,
         ]
+        if self._faulted is not None:
+            candidates = [m for m in candidates if not self._retire_if_faulted(m)]
         # One entry per kernel. A source alias that is still a member (an
         # initial population keeps its own, as do the populations of the
         # differential-evolution and LLM-guided searches) is a kernel that
@@ -6232,8 +6269,8 @@ class PopulationBasedSearch(BaseSearch):
         warmup_status: Literal["not_run", "ok", "incomplete", "error", "timeout"] = (
             "not_run"
         )
-        # The second regime's column keeps its own readings and failures: a
-        # finalist that fails only there keeps its ranking-regime median.
+        # A missing reading or timeout in the second regime leaves the
+        # ranking median usable. A runtime error rules out both regimes.
         second: list[list[float]] = [[] for _ in range(count)]
         second_failures: list[Literal["error", "timeout"] | None] = [None] * count
         second_regime: str | None = None
@@ -6443,8 +6480,8 @@ class PopulationBasedSearch(BaseSearch):
                     )
                 ]
                 broadcast_failures = preselection_failures
-                # Direct failures cannot compete on any backend. Only the
-                # existing flash policy also excludes config/source aliases.
+                # An error also excludes config and source aliases. Flash
+                # extends this to timeouts.
                 preselection_quarantined = quarantine_targets(preselection_failures)
                 alive = [
                     index
@@ -6600,32 +6637,33 @@ class PopulationBasedSearch(BaseSearch):
             # failures on a terminal abort, without committing retry attempts.
             # Failed warmups skip screening; failed screens skip the rounds,
             # so these three failure lists are disjoint at every index.
-            # Keep second-column failures under their existing separate policy.
+            # An error in the second column also makes the kernel unsafe.
             # For a synthetic distributed abort, only already-broadcast
             # evidence is safe here; never synchronize from this handler or
             # promote partial rank-local screen/round observations.
             distributed = dist.is_initialized()
-            abort_failures = (
-                list(broadcast_failures)
-                if distributed
-                else [
-                    warmup or screen or primary
-                    for warmup, screen, primary in zip(
-                        warmup_failures, screen_failures, failures, strict=True
+            abort_failures = list(broadcast_failures)
+            if not distributed:
+                for index in range(count):
+                    abort_failures[index] = (
+                        warmup_failures[index]
+                        or screen_failures[index]
+                        or failures[index]
                     )
-                ]
-            )
+                    if second_failures[index] == "error":
+                        abort_failures[index] = "error"
             if (
                 not distributed
                 and error.fn_index is not None
                 and 0 <= error.fn_index < count
+                and abort_failures[error.fn_index] is None
             ):
                 # The fatal local candidate needs the same flash alias policy
                 # as ordinary timeouts. Synthetic distributed aborts add no
                 # unbroadcast evidence beyond the existing direct exclusion.
                 abort_failures[error.fn_index] = "timeout"
-            # Non-flash history stays intact; direct failures cannot win this
-            # fallback. Flash also invalidates their config/source aliases.
+            # No direct failure can win the fallback, even a timeout
+            # outside flash that leaves the earlier readings intact.
             self._exclude_failed_members(finalists, abort_failures)
             raise
 
@@ -6659,7 +6697,13 @@ class PopulationBasedSearch(BaseSearch):
         # Warmup and screen failures are absent from the survivors, but must
         # quarantine their source just like failures in the rounds. Commit
         # all stages only after completing without a private-copy retry.
-        invalidated = commit_results(members, results, preselection_failures)
+        committed = [
+            other
+            if isinstance(other, IsolatedBenchmarkFailure) and other.status == "error"
+            else result
+            for result, other in zip(results, second_results, strict=True)
+        ]
+        invalidated = commit_results(members, committed, preselection_failures)
         quarantined = {id(member): member.status for member in invalidated}
         selected_by = regime_label
 
@@ -6766,22 +6810,19 @@ class PopulationBasedSearch(BaseSearch):
             live, pinned_configs, round_mean(reported_readings)
         )
 
-        # Group eligibility was proved before timing. Keep that invariant
-        # explicit when consuming its authoritative second-regime results.
+        # An error in the second regime can quarantine an alias that
+        # completed all its windows. Never restore its median.
         second_by_position = {
             position: result
             for position, result in enumerate(second_results)
-            if isinstance(result, float)
+            if isinstance(result, float) and id(members[position]) not in quarantined
         }
-        assert all(
-            id(members[position]) not in quarantined for position in second_by_position
-        )
         # the regime whose column selected ``after``
         if select_by_second:
             if second_by_position:
                 # The target regime is the one the kernel is scored in, so
                 # its medians are the finalists' perf from here on. A
-                # finalist that failed or missed a round in that column
+                # finalist that timed out or missed a round in that column
                 # keeps the ranking regime's median as its perf (the table
                 # names the regime of each column and its
                 # ``second_disqualified`` verdict) and cannot be selected,
@@ -6959,6 +7000,7 @@ class PopulationBasedSearch(BaseSearch):
             index
             for index in second_timed
             if isinstance(second_by_index.get(index), float)
+            and id(finalists[index]) not in quarantined
         }
         # the table is ordered by the column that selected
         sort_by_second = second_regime is not None and selected_by == second_regime
@@ -7171,6 +7213,10 @@ class PopulationBasedSearch(BaseSearch):
         Returns:
             -1 if a is better than b, 1 if b is better than a, 0 if they are equal.
         """
+        # Either child of a batched generation can still be waiting in
+        # the iterator when an earlier comparison retires its kernel.
+        self._retire_if_faulted(a)
+        self._retire_if_faulted(b)
         if self._kernel_holder(a, (a, b)) is self._kernel_holder(b, (a, b)):
             # Two configs of one kernel are equal, whatever each has read:
             # there is nothing to time, and a child that repeats its
@@ -7229,6 +7275,9 @@ class PopulationBasedSearch(BaseSearch):
                 pass that moves the readings to another timer
                 (``_read_on_settled_timer``) reads every member it names.
         """
+        if self._faulted is not None:
+            # Some searches reuse a shortlist across confirmation rounds.
+            members = [m for m in members if not self._retire_if_faulted(m)]
         if len(members) < (1 if allow_single else 2):
             return
         # A search that reads its candidates from the trace re-times in the
@@ -7514,8 +7563,9 @@ class PopulationBasedSearch(BaseSearch):
         candidate_private_args: bool,
     ) -> list[IsolatedBenchmarkTiming] | None:
         """One isolated steady window per member in the killable worker;
-        ``None`` when the worker cannot time them (the caller falls back to
-        the in-process timers). A search that times bank cycles re-times its
+        ``None`` when the worker cannot time the batch and it can fall back
+        to in-process timers. After an error, keep only the failures so the
+        caller cannot relaunch the faulted kernel. A bank-cycle search re-times its
         members in rounds of the candidates' window instead
         (``_bank_cycle_retimings``), except for its final verification.
 
@@ -7565,9 +7615,9 @@ class PopulationBasedSearch(BaseSearch):
                         results.append(measurer.measure(index, 1, rep))
                         if not provider.steady_window_benchmark_available():
                             # A wrapper the worker cannot load disables it for
-                            # the rest of the batch; time every finalist
-                            # in-process rather than mixing regimes.
-                            return None
+                            # the rest of the batch. Do not retry a known
+                            # failure in-process.
+                            return _failures_before_unavailable(results, len(fns))
             except BenchmarkWorkerUnkillable as error:
                 # The measurer's batches hold one member each. The batch this
                 # ends is the members so far, also when the worker survives
@@ -7630,8 +7680,9 @@ class PopulationBasedSearch(BaseSearch):
         A member that fails in a window has that failure for its result and
         is not timed again; one that the worker gave no reading in a window
         (``None``) keeps the reading it has, as it does when a single window
-        gives none. ``None`` for the whole batch when the worker cannot time
-        it.
+        gives none. If the worker becomes unavailable, return ``None`` for
+        the batch unless an earlier window reported a runtime error. In
+        that case return the failures alone.
 
         A worker that survives its kill ends the re-timing without results
         (``BenchmarkWorkerUnkillable``). The error leaves here in the
@@ -7640,8 +7691,8 @@ class PopulationBasedSearch(BaseSearch):
         it ends included. ``rebenchmark`` applies them as it does for the
         one batch of a one-bank search (``_record_abandoned_batch``): none
         of those members wins the fallback of ``_finalize`` on the reading
-        it had, and a CuTe flash search quarantines them with their config
-        and source aliases.
+        it had. Runtime errors also quarantine config and source
+        aliases, as do timeouts in a CuTe flash search.
         """
         provider = self.benchmark_provider
         window = min(rep, CANDIDATE_WINDOW_MS)
@@ -7674,7 +7725,7 @@ class PopulationBasedSearch(BaseSearch):
                 error.batch_results = tuple(results)
                 raise
             if readings is None:
-                return None
+                return _failures_before_unavailable(results, len(members))
             for index, reading in zip(order, readings, strict=True):
                 if reading is None or isinstance(reading, IsolatedBenchmarkFailure):
                     results[index] = reading
@@ -7918,26 +7969,18 @@ class PopulationBasedSearch(BaseSearch):
         members: Sequence[PopulationMember],
         results: Sequence[IsolatedBenchmarkTiming],
     ) -> tuple[list[float], list[Literal["error", "timeout"] | None]]:
-        invalidate_failures = bool(
-            getattr(
-                getattr(self, "config_spec", None),
-                "cute_flash_search_enabled",
-                False,
-            )
-        )
+        # An isolated runtime error (e.g. illegal memory access) must
+        # invalidate even earlier successful readings. Otherwise a search
+        # ranking by its fastest sample can launch the kernel in-process
+        # during final verification. Only flash also invalidates timeouts.
+        invalidate_timeouts = self._uses_verified_finalist_history()
         timings: list[float] = []
         failure_statuses: list[Literal["error", "timeout"] | None] = []
         for member, result in zip(members, results, strict=True):
             if isinstance(result, IsolatedBenchmarkFailure):
-                if invalidate_failures:
+                if result.status == "error" or invalidate_timeouts:
                     timings.append(inf)
                     failure_statuses.append(result.status)
-                elif result.status == "error":
-                    # Preserve the pre-existing behavior for a sticky runtime
-                    # error outside CuTe flash: remove it from the current
-                    # ranking without changing its benchmark status.
-                    timings.append(inf)
-                    failure_statuses.append(None)
                 else:
                     timings.append(member.perf)
                     failure_statuses.append(None)
@@ -8009,16 +8052,39 @@ class PopulationBasedSearch(BaseSearch):
             member.perfs.append(timing)
             if timing < self.best_perf_so_far:
                 self.best_perf_so_far = timing
-        invalidated = self._invalidate_cute_flash_rebenchmark_failures(
-            members, failure_statuses
-        )
+        invalidated = self._invalidate_rebenchmark_failures(members, failure_statuses)
         refreshed = list(members)
         refreshed.extend(invalidated)
         self._refresh_benchmarked_members_after_rebenchmark(refreshed)
         if invalidated:
-            self._recompute_cute_flash_best_perf(refreshed)
-        _refresh_handoff(refreshed)
+            self._recompute_best_perf(refreshed)
+        _refresh_handoff(refreshed, invalidated)
         return invalidated
+
+    def _retire_if_faulted(self, member: PopulationMember) -> bool:
+        """Apply an earlier error to a candidate outside the population."""
+        faulted = self._faulted
+        if faulted is None or not faulted.matches(
+            member.config, member.fn, self.config_spec.backend
+        ):
+            return False
+        member.status = "error"
+        member.perfs[:] = [inf]
+        return True
+
+    def _rebenchmark_candidates(
+        self, members: Sequence[PopulationMember]
+    ) -> list[PopulationMember]:
+        return [
+            *members,
+            *getattr(self, "population", ()),
+            *getattr(self, "_compiler_seed_members", ()),
+            *getattr(self, "_benchmarked_members", {}).values(),
+            *getattr(self, "_pinned_finalist_members", {}).values(),
+            *(getattr(self, "_terminal_refinement_members", None) or {}).values(),
+            *getattr(self, "_kernels", {}).values(),
+            *self._members_kept_by_algorithm(),
+        ]
 
     def _rebenchmark_failure_targets(
         self,
@@ -8040,6 +8106,11 @@ class PopulationBasedSearch(BaseSearch):
             for member, status in zip(members, failure_statuses, strict=True)
             if status is not None
         )
+        failed_functions = {
+            id(member.fn): status
+            for member, status in zip(members, failure_statuses, strict=True)
+            if status is not None and member.fn is not _unset_fn
+        }
         failed_source_statuses: dict[str, Literal["error", "timeout"]] = {}
         for member, status in zip(members, failure_statuses, strict=True):
             if status is None:
@@ -8050,23 +8121,17 @@ class PopulationBasedSearch(BaseSearch):
                 if existing != "timeout":
                     failed_source_statuses[source_hash] = status
 
-        candidates = [
-            *members,
-            *getattr(self, "population", ()),
-            *getattr(self, "_compiler_seed_members", ()),
-            *getattr(self, "_benchmarked_members", {}).values(),
-            *getattr(self, "_pinned_finalist_members", {}).values(),
-            *(getattr(self, "_terminal_refinement_members", None) or {}).values(),
-        ]
         targets: list[tuple[PopulationMember, Literal["error", "timeout"]]] = []
         seen: set[int] = set()
-        for member in candidates:
+        for member in self._rebenchmark_candidates(members):
             if id(member) in seen:
                 continue
             seen.add(id(member))
             status = failed_member_statuses.get(id(member))
             if status is None:
                 status = failed_config_statuses.get(member.config)
+            if status is None:
+                status = failed_functions.get(id(member.fn))
             if status is None and failed_source_statuses:
                 source_hash = backend.generated_source_hash(member.fn)
                 if source_hash is not None:
@@ -8076,7 +8141,7 @@ class PopulationBasedSearch(BaseSearch):
             targets.append((member, status))
         return targets, set(failed_source_statuses)
 
-    def _invalidate_cute_flash_rebenchmark_failures(
+    def _invalidate_rebenchmark_failures(
         self,
         members: Sequence[PopulationMember],
         failure_statuses: Sequence[Literal["error", "timeout"] | None],
@@ -8091,10 +8156,18 @@ class PopulationBasedSearch(BaseSearch):
         invalidated = []
         invalidated_configs = ConfigSet()
         for member, status in targets:
+            if status == "error":
+                if self._faulted is None:
+                    self._faulted = _FaultedKernels()
+                self._faulted.configs.add(member.config)
+                if member.fn is not _unset_fn:
+                    self._faulted.remember(member.fn, self.config_spec.backend)
             member.perfs[:] = [inf]
             member.status = status
             invalidated.append(member)
             invalidated_configs.add(member.config)
+        if isinstance(self.benchmark_provider, LocalBenchmarkProvider):
+            self.benchmark_provider._faulted = self._faulted
         self._invalidate_rebenchmark_training_targets(
             invalidated_configs,
             source_hashes,
@@ -8106,25 +8179,14 @@ class PopulationBasedSearch(BaseSearch):
         failed_configs: MutableSet[Config],
         failed_source_hashes: set[str],
     ) -> None:
-        """Let surrogate searches discard targets for quarantined CuTe sources."""
+        """Let surrogate searches discard targets for quarantined sources."""
         return None
 
-    def _recompute_cute_flash_best_perf(
-        self, members: Sequence[PopulationMember]
-    ) -> None:
-        candidates = [
-            *members,
-            *getattr(self, "population", ()),
-            *getattr(self, "_compiler_seed_members", ()),
-            *getattr(self, "_benchmarked_members", {}).values(),
-            *getattr(self, "_pinned_finalist_members", {}).values(),
-            *(getattr(self, "_terminal_refinement_members", None) or {}).values(),
-        ]
+    def _recompute_best_perf(self, members: Sequence[PopulationMember]) -> None:
         self.best_perf_so_far = min(
             (
-                member.perf
-                for member in candidates
-                if member.perfs and math.isfinite(member.perf)
+                self._finalist_history_perf(member)
+                for member in self._rebenchmark_candidates(members)
             ),
             default=inf,
         )
@@ -8274,7 +8336,16 @@ class PopulationBasedSearch(BaseSearch):
         default_flat = self.config_gen.default_flat()
         current = best
 
+        def measured(reset: PopulationMember) -> bool:
+            return (
+                _benchmark_status_succeeded(reset.status)
+                and bool(reset.perfs)
+                and math.isfinite(reset.perf)
+            )
+
         for round_num in self._budgeted_range(1, rounds + 1):
+            if not measured(current):
+                break
             simplified = False
             candidates: list[PopulationMember] = [current]
 
@@ -8304,6 +8375,12 @@ class PopulationBasedSearch(BaseSearch):
                 self.benchmark_population(
                     unbenchmarked, desc=f"Finishing round {round_num}"
                 )
+
+            # Rejected resets can carry no-op placeholder functions and
+            # skipped members can have no reading. Neither can be timed.
+            candidates[1:] = [m for m in candidates[1:] if measured(m)]
+            if len(candidates) == 1:
+                break
 
             # Rebenchmark all candidates (including current) for fair
             # comparison. A reset the generated code does not depend on is
@@ -8351,13 +8428,17 @@ class PopulationBasedSearch(BaseSearch):
                         [combined],
                         desc=f"Finishing round {round_num}: combined",
                     )
-                    self._rebenchmark_kernels(
-                        [current, combined],
-                        desc=f"Finishing round {round_num}: verifying combined",
-                    )
-                    if math.isfinite(combined.perf) and combined.perf <= current.perf:
-                        current = combined
-                        simplified = True
+                    if measured(combined):
+                        self._rebenchmark_kernels(
+                            [current, combined],
+                            desc=f"Finishing round {round_num}: verifying combined",
+                        )
+                        if (
+                            math.isfinite(combined.perf)
+                            and combined.perf <= current.perf
+                        ):
+                            current = combined
+                            simplified = True
 
             if not simplified and good_candidates:
                 current = good_candidates[0]
@@ -8481,9 +8562,9 @@ class PopulationBasedSearch(BaseSearch):
         timeout, beside every member that ``error.batch_results`` holds a
         failure for. None of them can win the fallback of ``_finalize``, an
         error and a timeout alike, nor can another config of their kernels
-        where the search drops source aliases, and a CuTe flash search
-        quarantines them with their config and source aliases, as it does
-        when the batch completes (``_exclude_failed_members``). An abandoned
+        where the search drops source aliases. As for a completed batch,
+        quarantine applies to errors and, for CuTe flash, timeouts
+        (``_exclude_failed_members``). An abandoned
         final selection treats its failed finalists the same way. The joint
         re-timing of a multi-shape search passes ``quarantine=False``: it
         applies no alias policy when it completes, so its failed members
@@ -8502,7 +8583,11 @@ class PopulationBasedSearch(BaseSearch):
         for index, result in enumerate(error.batch_results):
             if isinstance(result, IsolatedBenchmarkFailure):
                 failed[index] = result.status
-        if error.fn_index is not None and 0 <= error.fn_index < len(members):
+        if (
+            error.fn_index is not None
+            and 0 <= error.fn_index < len(members)
+            and failed[error.fn_index] is None
+        ):
             failed[error.fn_index] = "timeout"
         self._exclude_failed_members(members, failed, quarantine=quarantine)
 
@@ -8521,9 +8606,9 @@ class PopulationBasedSearch(BaseSearch):
         search drops source aliases (``_collapses_source_aliases``) neither
         can another config of its kernel: a member of the population with
         the same compiled function is the kernel that failed, and has only
-        that kernel's reading. Non-flash readings stay as they are; with
-        ``quarantine`` a CuTe flash search sets every config and source
-        alias of a failed member to inf, with the failure for its status.
+        that kernel's reading. With ``quarantine`` an error sets every
+        config and source alias to inf with the failure for its status.
+        A CuTe flash search does the same for a timeout.
         """
         excluded = [
             member
@@ -8568,7 +8653,30 @@ class PopulationBasedSearch(BaseSearch):
         Shared tail of every search's ``_autotune``; the final-pick re-rank
         runs only on TPU/Pallas (see ``_final_pick_supported``).
         """
-        best = self.best
+        # Never time a placeholder when the initial search had no usable
+        # member, even if logging skipped the population statistics check.
+        if any(m.perfs and math.isfinite(m.perf) for m in self.population):
+            best = self.best
+        else:
+            # Evolution may have trimmed every surviving finalist out of
+            # the population. Verification can still use a live snapshot.
+            history = [
+                member
+                for member in (
+                    *getattr(self, "_pinned_finalist_members", {}).values(),
+                    *getattr(self, "_benchmarked_members", {}).values(),
+                )
+                if member.perfs
+                and math.isfinite(member.perf)
+                and not self._retire_if_faulted(member)
+                and member.config not in self._fallback_excluded_configs
+            ]
+            if not history:
+                raise exc.NoConfigFound
+            best = min(history, key=performance)
+            if not self.population:
+                # Both the fallback and the best setter need an incumbent.
+                self.population.append(best)
         try:
             if self._final_selection_enabled():
                 # The finishing phase and the terminal refinement generate
@@ -8610,6 +8718,20 @@ class PopulationBasedSearch(BaseSearch):
                 f"Final verification abandoned; keeping {best.config} "
                 f"({self.format_performance(best.perf)}): {error}"
             )
+        # In single-pass searches the finishing phase runs after final
+        # verification. The incumbent and every reset can fail there.
+        if self._retire_if_faulted(best) or not math.isfinite(best.perf):
+            live = [
+                member
+                for member in self.population
+                if not self._retire_if_faulted(member)
+                and math.isfinite(member.perf)
+                and member.config not in self._fallback_excluded_configs
+            ]
+            if not live:
+                raise exc.NoConfigFound
+            best = min(live, key=performance)
+            self._selected_member = best
         self.best = best
         return best.config
 

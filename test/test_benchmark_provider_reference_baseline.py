@@ -201,6 +201,29 @@ def _provider(
     return provider, compiled, warnings
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_baseline_backs_off_before_launching_an_earlier_fault(alias: bool) -> None:
+    reference = {"block_sizes": [64]}
+    spec = _Spec(reference, reference)
+    ran = []
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: ran.append(config) or True
+    )
+    faults = benchmark_provider_module._FaultedKernels()
+    if alias:
+        faults.sources.add("fault")
+        spec.backend.generated_source_hash = lambda _fn: (
+            "fault" if compiled[-1].block_sizes == [64] else "other"
+        )
+    else:
+        faults.configs.add(helion.Config(**reference))
+    provider._faulted = faults.next_stage()
+    output, _args = provider._compute_reference_baseline()
+    assert torch.equal(output, torch.ones(4))
+    assert [c.block_sizes for c in ran] == [[32]]
+    assert [c.block_sizes for c in compiled] == ([[64], [32]] if alias else [[32]])
+
+
 def test_the_execution_default_produces_the_baseline_when_promoted() -> None:
     # The fast candidates share the promoted default's arithmetic: its output
     # is the baseline, once the conservative reference (run second) agrees.
