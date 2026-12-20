@@ -493,9 +493,9 @@ def _vec_alignment_specialization(
     facts.
 
     Bindings of one signature can register either form: a call whose layout
-    the MMA dataflow owner declines (a query that is a view of a fused qkv
-    tensor) and one it lowers can share a bucket.  Each form is optional in
-    the signature's schema (``RuntimeInputSpecialization
+    the MMA dataflow owner declines (a query whose columns are strided) and
+    one it lowers can share a bucket.  Each form is optional in the
+    signature's schema (``RuntimeInputSpecialization
     .optional_in_schema``): a binding is keyed by both once both are
     published, and its code reads its own form's results only."""
     if size_residues:

@@ -66,6 +66,7 @@ from helion._testing.paged_attention_batch import PARTIAL_FULL_TILES
 from helion._testing.paged_attention_batch import POOL_SIZE_SPECIALIZED
 from helion._testing.paged_attention_batch import TABLE_SIZE_SPECIALIZED
 from helion._testing.paged_attention_batch import example_variant
+from helion._testing.paged_attention_batch import fused_projection_query
 from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
@@ -1427,6 +1428,7 @@ class TestExamples(RefEagerTestBase, TestCase):
         reserved_pages: int = 0,
         mod: typing.Any = None,
         table_columns: int | None = None,
+        fused_query: bool = False,
         **config: object,
     ):
         """The example (or ``mod``, a variant of it) on a small mixed batch
@@ -1434,7 +1436,8 @@ class TestExamples(RefEagerTestBase, TestCase):
         prefills (one of sixteen query rows, one of twenty) and a sequence
         shorter than a page -- at one config instead of its listed ones.
         With ``table_columns`` the block table is the slice of a table of
-        that many columns."""
+        that many columns; with ``fused_query`` the queries are a view of a
+        fused projection (``fused_projection_query``)."""
         if mod is None:
             mod = import_path(EXAMPLES_DIR / "paged_attention.py")
         kernel = mod.paged_attention_kernel
@@ -1463,6 +1466,8 @@ class TestExamples(RefEagerTestBase, TestCase):
             wide = table.new_zeros(table.size(0), table_columns)
             wide[:, : table.size(1)] = table
             args = (*args[:3], wide[:, : table_columns - 1], *args[4:])
+        if fused_query:
+            args = fused_projection_query(args, 2)
         result = mod.paged_attention(*args)
         expected = mod.paged_attention_reference(*args)
         torch.testing.assert_close(
@@ -1473,11 +1478,12 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     def _check_one_binding_per_bucket(
         self, batches: list[tuple[object, ...]], **config: object
-    ) -> None:
+    ) -> helion.Config:
         """The example at one config on ``batches``, calls of one
         ``(q_block_padded_size, num_seqs_padded)`` bucket at other sizes:
         each matches the reference, and one binding with one compiled
-        launcher serves them all."""
+        launcher serves them all.  Returns the config as that binding
+        normalizes it."""
         from helion.runtime.cute import launcher
 
         mod = import_path(EXAMPLES_DIR / "paged_attention.py")
@@ -1498,6 +1504,8 @@ class TestExamples(RefEagerTestBase, TestCase):
                 )
         self.assertEqual(len(kernel._bound_kernels), 1)
         self.assertEqual(wrappers.call_count, 1)
+        (bound,) = kernel._bound_kernels.values()
+        return bound.config_spec.normalized_config(kernel.configs[0])
 
     @onlyBackends(["cute"])
     @skipIfNotCUDA()
@@ -1534,6 +1542,63 @@ class TestExamples(RefEagerTestBase, TestCase):
                 paged_batch([16, 9], [40, 60], **batch),
                 shared_page_batch([12, 16], [16, 16], **batch),
                 paged_batch([3, 11], [200, 11], **batch),
+            ],
+            block_sizes=[16, 2, 2],
+            cute_mma_dag="tcgen05",
+        )
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_fused_projection_query(self):
+        # The queries as a view of a fused query-key-value projection: a
+        # token stride of twelve heads, not eight, with NaN in the key and
+        # value parts.  On cute the warp mode reads q's rows at that stride
+        # on the mixed batch; the decodes on cute are those of
+        # test_paged_attention_fused_projection_query_one_binding_per_bucket.
+        _bound, config = self._check_paged_attention([4, 2, 2], fused_query=True)
+        if _get_backend() == "cute":
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+            return
+        decodes = ([1] * 4, [40, 37, 20, 50])
+        self._check_paged_attention([1, 4, 4], lens=decodes, fused_query=True)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_fused_projection_query_one_binding_per_bucket(self):
+        # Decodes of one bucket with the queries of a fused projection: the
+        # binding keys q's strides, not its sizes, and the tiles alone
+        # normalize to the warp mode.
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        config = self._check_one_binding_per_bucket(
+            [
+                fused_projection_query(
+                    paged_batch([1] * 4, [40, 37, 20, 50], **batch), 2
+                ),
+                fused_projection_query(paged_batch([1] * 3, [100, 3, 17], **batch), 2),
+            ],
+            block_sizes=[1, 4, 4],
+        )
+        self.assertEqual(config.config["cute_mma_dag"], "warp")
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory_fused_projection_query(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # The tensor map of the queries of a fused projection takes their
+        # token stride at the launch: the mixed batch, and prefills of one
+        # bucket on one binding.
+        _bound, config = self._check_paged_attention([16, 2, 2], fused_query=True)
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        self._check_one_binding_per_bucket(
+            [
+                fused_projection_query(paged_batch([16, 9], [40, 60], **batch), 2),
+                fused_projection_query(paged_batch([3, 11], [200, 11], **batch), 2),
             ],
             block_sizes=[16, 2, 2],
             cute_mma_dag="tcgen05",
