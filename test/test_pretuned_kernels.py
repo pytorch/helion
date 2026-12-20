@@ -397,6 +397,41 @@ def test_flash_mla_gb300_sweep_compiles_its_recorded_controls() -> None:
     ]
 
 
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_sum_cute_selects_only_measured_inputs() -> None:
+    module = _import_pretuned_kernel_module("sum_cute")
+    heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
+    runner = _import_pretuned_runner()
+    assert module.sum_cute.fn is import_example("sum").sum_kernel.fn
+    assert "sum_cute" in runner.KERNELS
+    assert "gb300" in runner._supported_hardware("sum_cute")
+    select = heuristic.autotune_sum_cute
+
+    def sample(
+        shape: tuple[int, int],
+        *,
+        dtype: torch.dtype = torch.float32,
+        offset: int = 0,
+        contiguous: bool = True,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            shape=shape,
+            dtype=dtype,
+            is_contiguous=lambda: contiguous,
+            data_ptr=lambda: 4096 + offset,
+        )
+
+    for shape in module.SHAPES:
+        assert select(sample(shape)) is not None
+    shape = module.SHAPES[0]
+    assert select(sample(shape, dtype=torch.float16)) is None
+    assert select(sample(shape, contiguous=False)) is None
+    assert select(sample(shape, offset=4)) is None
+    assert select(sample((8192, 4096), offset=16)) is None
+    assert select(sample((1, shape[1]))) is None
+
+
 def _norm_bwd_arguments(
     name: str,
     shape: tuple[int, int],
@@ -3172,6 +3207,38 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_sum_cute(self) -> None:
+        """Exercise the padded 3,072-column row without online tuning."""
+        self._check_sum_cute(remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_sum_cute_other_shapes(self) -> None:
+        """Check all other saved row sums against FP64 with no search."""
+        self._check_sum_cute(remaining=True)
+
+    def _check_sum_cute(self, *, remaining: bool) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("sum_cute")
+        module.sum_cute.reset()
+        with patch.object(
+            module._example_kernel,
+            "default_autotuner_fn",
+            side_effect=AssertionError("a measured row sum searched"),
+        ):
+            shapes = [s for s in module.SHAPES if (s[1] != 3072) == remaining]
+            self.assertTrue(shapes)
+            module.correctness_check(shapes)
+        heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
+        for shape, bound in zip(
+            shapes, module.sum_cute._bound_kernels.values(), strict=True
+        ):
+            expected = helion.Config.from_dict(heuristic._CUTE_CONFIGS[shape])
+            self.assertEqual(
+                bound._config, bound.config_spec.normalized_config(expected)
+            )
 
     @onlyBackends(["cute"])
     def test_norm_bwd_cute(self) -> None:
