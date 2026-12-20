@@ -5465,7 +5465,7 @@ def _rebuilt(
 
 def _first_waits(body: list[ast.stmt]) -> None:
     """Skip the wait of an acquire whose step an earlier acquire waited for."""
-    waited: set[tuple[str, str]] = set()  # (full barrier, step counter)
+    waited: set[tuple[str, str]] = set()  # (``_step_key``)
     for statement in body:
         if isinstance(statement, (ast.For, ast.While, ast.If)):
             _first_waits(statement.body)
@@ -5473,10 +5473,7 @@ def _first_waits(body: list[ast.stmt]) -> None:
             waited.clear()
             continue
         if (acquire := _ring_call(statement, "ring_acquire")) is not None:
-            key = (
-                ast.unparse(_arg(acquire, "full")),
-                ast.unparse(_arg(acquire, "step")),
-            )
+            key = _step_key(acquire)
             if key in waited and _given(acquire, "WAIT") is None:
                 acquire.keywords.append(
                     ast.keyword(arg="WAIT", value=ast.Constant(False))
@@ -5935,10 +5932,7 @@ def _rehold(
         return stamps.get(id(st), ([], []))[1]
 
     def key(st: ast.stmt) -> tuple[str, str] | None:
-        call = _op(st, "acquire")
-        if call is None:
-            return None
-        return ast.unparse(_arg(call, "full")), ast.unparse(_arg(call, "step"))
+        return None if (call := _op(st, "acquire")) is None else _step_key(call)
 
     def first_read(names: set[str]) -> int | None:
         """The first statement of ``rest`` whose stamps read ``names`` before
@@ -6652,7 +6646,7 @@ def _stamp_ring(
 
     def walk(block: list[ast.stmt], claimed: bool, top: bool) -> list[ast.stmt]:
         out: list[ast.stmt] = []
-        acquired: set[tuple[str, str]] = set()  # (full barrier, step counter)
+        acquired: set[tuple[str, str]] = set()  # (``_step_key``)
         task = create(ast.Module, body=block, type_ignores=[])
         for statement in block:
             if isinstance(statement, (ast.For, ast.While, ast.If)):
@@ -6712,7 +6706,7 @@ def _stamp_ring(
                     )
                     before.append(tag(role, timeline.hold(f"ready{group}")))
                     after.append(tag(role, timeline.stamped(put)))
-                if (key := (ast.unparse(_arg(call, "full")), step)) not in acquired:
+                if (key := _step_key(call)) not in acquired:
                     acquired.add(key)
                     # Written after the step's dot or register read: a write
                     # still in flight would hold up a proxy fence of the step.
@@ -6863,6 +6857,11 @@ def _first(acquire: ast.Call) -> bool:
 
 def _arg_name(call: ast.Call, name: str) -> str:
     return ast.unparse(_arg(call, name))
+
+
+def _step_key(acquire: ast.Call) -> tuple[str, str]:
+    """The step an acquire waits for: its full barrier and step counter."""
+    return _arg_name(acquire, "full"), _arg_name(acquire, "step")
 
 
 def _mma_side(statement: ast.stmt, mma: set[str]) -> bool:
