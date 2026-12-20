@@ -14,11 +14,9 @@ determinism of the fixed-order warp combine, and the exact-division twin.
 from __future__ import annotations
 
 import operator
-import os
 import types
 from typing import TYPE_CHECKING
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -26,7 +24,6 @@ import torch
 from test.test_cute_flash_gated import _assert_matches
 from test.test_cute_flash_gated import _bind_hstu
 from test.test_cute_flash_gated import _causal_keep
-from test.test_cute_flash_gated import _compile_only_launcher
 from test.test_cute_flash_gated import _cpu_codegen_patches
 from test.test_cute_flash_gated import _gated_markers
 from test.test_cute_flash_gated import _gated_reference
@@ -40,6 +37,8 @@ from helion._compiler.cute import cute_flash_gated
 from helion._compiler.cute import cute_flash_gated_row_mma as row_mma
 from helion._testing import onlyBackends
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import compile_only_launcher
+from helion._testing.cute_codegen import offline_dsl_arch
 from helion._testing.cute_flash import compiled_source
 from helion.exc import InvalidConfig
 
@@ -507,14 +506,9 @@ def test_row_kernel_compiles_without_gpu(
     tmp_path: Path,
 ) -> None:
     """Compile the generated host wrapper and device kernel through the CuTe DSL."""
-    env_patch = (
-        {}
-        if torch.cuda.is_available() or "CUTE_DSL_ARCH" in os.environ
-        else {"CUTE_DSL_ARCH": "sm_100a"}
-    )
     args = _hstu_args(head_dim=head_dim)
     kernel = _with_fast_math(_hstu_module()._helion_jagged_attention_kernel, fast_math)
-    with _cpu_codegen_patches(), patch.dict(os.environ, env_patch):
+    with _cpu_codegen_patches(), offline_dsl_arch("sm_100a"):
         kernel.reset()
         bound = kernel.bind(args)
         code = bound.to_code(_row_config(q_tile, kv_tile, kv_stage, warps))
@@ -526,7 +520,7 @@ def test_row_kernel_compiles_without_gpu(
         exec(compile(code, str(source_path), "exec"), namespace)
         host_fn = namespace["_helion_jagged_attention_kernel"]
         assert callable(host_fn)
-        host_fn(*args, _launcher=_compile_only_launcher)
+        host_fn(*args, _launcher=compile_only_launcher())
 
 
 # ---------------------------------------------------------------------------

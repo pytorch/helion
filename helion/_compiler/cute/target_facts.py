@@ -15,7 +15,8 @@ record of those answers.  :meth:`TargetFacts.for_device` resolves them lazily
 through the same probe seams (so a test patching a probe sees the patched
 value here as well), and ``helion._testing.patch_target_facts`` installs one
 record at every seam at once; the ``B200`` / ``GB300`` constants are the CPU
-test models the suite's fixtures pin.
+test models the suite's fixtures pin (the other models at the end of this
+module stand for devices of other capabilities).
 
 Production readers call the probes through their modules
 (``target_facts.per_cta_smem_capacity_bytes(device)``, never a bound name),
@@ -331,5 +332,24 @@ RTX5090 = TargetFacts(
     num_sm=170,
     smem_capacity_bytes=SM12X_MAX_SMEM_PER_BLOCK,
     hardware_name="NVIDIA GeForce RTX 5090",
+    is_hip=False,
+)
+# Models of data-center GPUs without tensor memory (tcgen05 is admitted at
+# capability major 10 only), for CPU tests of what the planners give such a
+# device: an H100 SXM, capability (9, 0), 132 SMs and the same 227 KiB of
+# opt-in SMEM per CTA as the B200; an A100 SXM4, capability (8, 0), 108 SMs
+# and 163 KiB.
+H100 = TargetFacts(
+    capability=(9, 0),
+    num_sm=132,
+    smem_capacity_bytes=232448,
+    hardware_name="NVIDIA H100 80GB HBM3",
+    is_hip=False,
+)
+A100 = TargetFacts(
+    capability=(8, 0),
+    num_sm=108,
+    smem_capacity_bytes=166912,
+    hardware_name="NVIDIA A100-SXM4-80GB",
     is_hip=False,
 )

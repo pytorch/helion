@@ -9,7 +9,6 @@ kernel and for variants that exercise the matcher's corner cases.
 from __future__ import annotations
 
 import contextlib
-import importlib
 import itertools
 import operator
 import os
@@ -27,6 +26,8 @@ from helion._testing import DEVICE
 from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
 from helion._testing import patch_cute_mma_support
+from helion._testing.cute_codegen import compile_only_launcher
+from helion._testing.cute_codegen import offline_dsl_arch
 from helion._testing.cute_flash import APPROX_GATE_DIVISION
 from helion._testing.cute_flash import PLAIN_GATE_DIVISION
 from helion._testing.cute_flash import gated_attention_match
@@ -1896,14 +1897,9 @@ def test_fast_math_division_gate_compiles_without_gpu(tmp_path: Path) -> None:
     """Compile the division gate's fused render (scalar ``div.approx.ftz``,
     the flush-to-zero products of a reciprocal vector and of a broadcast
     scalar reciprocal, a bf16 vector quotient by ``/``) through the CuTe DSL."""
-    env_patch = (
-        {}
-        if torch.cuda.is_available() or "CUTE_DSL_ARCH" in os.environ
-        else {"CUTE_DSL_ARCH": "sm_100a"}
-    )
     args = _hstu_args()
     kernel = _with_fast_math(_division_gate_kernel, True)
-    with _cpu_codegen_patches(), patch.dict(os.environ, env_patch):
+    with _cpu_codegen_patches(), offline_dsl_arch("sm_100a"):
         kernel.reset()
         code = kernel.bind(args).to_code(
             helion.Config(block_sizes=[128, 128], cute_flash_kv_stage=2)
@@ -1917,7 +1913,7 @@ def test_fast_math_division_gate_compiles_without_gpu(tmp_path: Path) -> None:
         exec(compile(code, str(source_path), "exec"), namespace)
         host_fn = namespace["_division_gate_kernel"]
         assert callable(host_fn)
-        host_fn(*args, _launcher=_compile_only_launcher)
+        host_fn(*args, _launcher=compile_only_launcher())
 
 
 def test_gate_vector_division_is_div_approx_ftz_bit_for_bit() -> None:
@@ -2094,30 +2090,6 @@ def test_gated_smem_estimate_is_per_query_tile() -> None:
     ) == (2, 3)
 
 
-def _compile_only_launcher(
-    cute_kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
-) -> None:
-    import cutlass.cute as cute
-
-    from helion.runtime.cute import launcher as cute_launcher
-
-    cuda_driver = importlib.import_module("cuda.bindings.driver")
-
-    block = kwargs.pop("block", (256, 1, 1))
-    assert isinstance(block, tuple)
-    grid_xyz = (int(grid[0]), 1, 1)
-    with patch.object(
-        cute_launcher, "_validate_cute_launcher_tensor", lambda arg: None
-    ):
-        launch = cute_launcher._build_cute_schema_and_args(
-            cute_kernel, tuple(args), grid_xyz
-        )
-    jit_func = cute_launcher._create_cute_wrapper(
-        cute_kernel, launch.schema, block, num_sm=148
-    )
-    cute.compile(jit_func, *launch.launch_args, cuda_driver.CUstream(0))
-
-
 @pytest.mark.parametrize(
     ("head_dim", "kv_tile", "kv_stage", "fast_math", "q_tile", "warpgroups"),
     [
@@ -2138,15 +2110,10 @@ def test_gated_kernel_compiles_without_gpu(
     tmp_path: Path,
 ) -> None:
     """Compile the generated host wrapper and device kernel through the CuTe DSL."""
-    env_patch = (
-        {}
-        if torch.cuda.is_available() or "CUTE_DSL_ARCH" in os.environ
-        else {"CUTE_DSL_ARCH": "sm_100a"}
-    )
     args = _hstu_args(head_dim=head_dim)
     mod = _hstu_module()
     kernel = _with_fast_math(mod._helion_jagged_attention_kernel, fast_math)
-    with _cpu_codegen_patches(), patch.dict(os.environ, env_patch):
+    with _cpu_codegen_patches(), offline_dsl_arch("sm_100a"):
         kernel.reset()
         bound = kernel.bind(args)
         config = helion.Config(
@@ -2164,7 +2131,7 @@ def test_gated_kernel_compiles_without_gpu(
         exec(compile(code, str(source_path), "exec"), namespace)
         host_fn = namespace["_helion_jagged_attention_kernel"]
         assert callable(host_fn)
-        host_fn(*args, _launcher=_compile_only_launcher)
+        host_fn(*args, _launcher=compile_only_launcher())
 
 
 @pytest.mark.parametrize(
@@ -2174,15 +2141,10 @@ def test_hstu2_kernel_compiles_without_gpu(
     head_dim: int, kv_tile: int, q_tile: int, tmp_path: Path
 ) -> None:
     """Compile the sequence-form (fp32 / tf32) kernel through the CuTe DSL."""
-    env_patch = (
-        {}
-        if torch.cuda.is_available() or "CUTE_DSL_ARCH" in os.environ
-        else {"CUTE_DSL_ARCH": "sm_100a"}
-    )
     mod = _hstu2_module()
     kernel = mod.jagged_hstu_attention
     args = _hstu2_args(head_dim=head_dim)
-    with _cpu_codegen_patches(), patch.dict(os.environ, env_patch):
+    with _cpu_codegen_patches(), offline_dsl_arch("sm_100a"):
         kernel.reset()
         bound = kernel.bind(args)
         config = helion.Config(
@@ -2198,7 +2160,7 @@ def test_hstu2_kernel_compiles_without_gpu(
         exec(compile(code, str(source_path), "exec"), namespace)
         host_fn = namespace["jagged_hstu_attention"]
         assert callable(host_fn)
-        host_fn(*args, _launcher=_compile_only_launcher)
+        host_fn(*args, _launcher=compile_only_launcher())
 
 
 # ---------------------------------------------------------------------------

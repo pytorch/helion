@@ -6,6 +6,8 @@ import ast
 from contextlib import ExitStack
 from contextlib import contextmanager
 import dataclasses
+import functools
+import importlib
 import importlib.util
 import operator
 import re
@@ -37,6 +39,7 @@ from .._compiler.tensor_utils import host_dispatch_mode
 from .._utils import triton_is_available
 from ..runtime.config import Config
 from ..runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
+from ..runtime.cute.compile_cache import compile_with_options
 from ..runtime.ref_mode import RefMode
 from ..runtime.ref_mode import RefModeContext
 from ..runtime.ref_mode import RefModeTorchFunctionMode
@@ -66,6 +69,16 @@ if TYPE_CHECKING:
 def tcgen05_mma_support() -> SimpleNamespace:
     """Fresh legacy tcgen05 support record, without supported_impls or FP8."""
     return SimpleNamespace(universal=True, warp_f16bf16=True, tcgen05_f16bf16=True)
+
+
+def warp_only_mma_support() -> SimpleNamespace:
+    """The support record of a device without tensor memory (an H100, an
+    A100): the universal and warp (``mma.sync``) atoms, no tcgen05 atom."""
+    return default_cute_mma_support(
+        supported_impls=("universal", "warp"),
+        tcgen05_f16bf16=False,
+        tcgen05_f8=False,
+    )
 
 
 def b200_target() -> ExitStack:
@@ -622,16 +635,102 @@ def cpu_target(*, forbid_native: bool = True) -> Generator[None, None, None]:
             )
         )
         if not forbid_native:
-            from cutlass.cutlass_dsl import CuTeDSL
-
-            # The SDK caches its environment at import. Setting CUTE_DSL_ARCH
-            # later can still probe CUDA through its lazy architecture getter.
-            # Its module cache key includes this plain backing field, so change
-            # it without reading the getter and restore it on every exit.
-            stack.enter_context(
-                patch.object(CuTeDSL._get_dsl().envar, "_arch", "sm_100a")
-            )
+            stack.enter_context(offline_dsl_arch("sm_100a"))
         yield
+
+
+@contextmanager
+def offline_dsl_arch(arch: str) -> Generator[None, None, None]:
+    """Make ``arch`` (``"sm_100a"``, ``"sm_90a"``, ``"sm_80"``) the CuTe DSL's
+    compile target without probing a device, for an offline compile.
+
+    The SDK caches its environment at import. Setting CUTE_DSL_ARCH later can
+    still probe CUDA through its lazy architecture getter. Its module cache
+    key includes this plain backing field, so change it without reading the
+    getter and restore it on every exit.
+    """
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    with patch.object(CuTeDSL._get_dsl().envar, "_arch", arch):
+        yield
+
+
+@contextmanager
+def offline_compile(dump_dir: Path | None = None) -> Generator[None, None, None]:
+    """Make ``cute.compile``, indexed with option objects as the launcher's
+    compile function (``compile_with_options``) indexes it, compile without
+    the CuTe DSL's JIT engine or cache: nothing is loaded, and a function
+    compiled before is compiled again.
+
+    With ``dump_dir`` the compile keeps its PTX there, asked for in this
+    compile's own options: the SDK's dump settings would stay on for every
+    later compile of the process.
+    """
+    from cutlass.base_dsl.compiler import DumpDir
+    from cutlass.base_dsl.compiler import KeepPTX
+    import cutlass.cute as cute
+
+    compile_ = cast("Any", cute.compile)
+    kept = () if dump_dir is None else (KeepPTX(True), DumpDir(str(dump_dir)))
+
+    class Offline:
+        def __getitem__(self, options: tuple[object, ...]) -> Callable[..., object]:
+            return functools.partial(
+                compile_[(*options, *kept)], no_jit_engine=True, no_cache=True
+            )
+
+    with patch.object(cute, "compile", Offline()):
+        yield
+
+
+def compile_only_launcher(
+    *, num_sm: int = 148, dump_dir: Path | None = None
+) -> Callable[..., None]:
+    """A ``_launcher`` for a generated host function that compiles each
+    launch the way the CuTe launcher does and launches nothing.
+
+    It builds the launcher's own schema and ``@cute.jit`` wrapper for a
+    device of ``num_sm`` SMs and compiles it through the launcher's compile
+    function (``compile_with_options``) under the launch's
+    ``cute_compile_options``, and so with the launcher's defaults (the FFI
+    bridge, its division), for the CuTe DSL's target (``offline_dsl_arch``
+    without a GPU). ``offline_compile`` keeps the PTX in ``dump_dir``.
+    """
+
+    def launcher(
+        cute_kernel: object,
+        grid: tuple[int, ...],
+        *args: object,
+        block: tuple[int, ...] = (256, 1, 1),
+        cute_compile_options: str | None = None,
+    ) -> None:
+        from ..runtime.cute import launcher as cute_launcher
+
+        cuda_driver = importlib.import_module("cuda.bindings.driver")
+
+        grid_xyz = cast(
+            "tuple[int, int, int]", tuple(int(g) for g in (*grid, 1, 1)[:3])
+        )
+        block_xyz = cast(
+            "tuple[int, int, int]", tuple(int(b) for b in (*block, 1, 1)[:3])
+        )
+        with patch.object(
+            cute_launcher, "_validate_cute_launcher_tensor", lambda arg: None
+        ):
+            launch = cute_launcher._build_cute_schema_and_args(
+                cute_kernel, tuple(args), grid_xyz
+            )
+        jit_func = cute_launcher._create_cute_wrapper(
+            cute_kernel, launch.schema, block_xyz, num_sm=num_sm
+        )
+        with offline_compile(dump_dir):
+            compile_with_options(
+                jit_func,
+                (*launch.launch_args, cuda_driver.CUstream(0)),
+                cute_compile_options,
+            )
+
+    return launcher
 
 
 def cuda_fake(backend: object, tensor: torch.Tensor) -> torch.Tensor:
