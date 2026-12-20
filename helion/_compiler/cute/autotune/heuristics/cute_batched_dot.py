@@ -26,6 +26,8 @@ from ...block_scaled_config import ROUTE_WARP_KEY
 from ...block_scaled_config import ROW_SCALE_PER_TILE
 from ...block_scaled_config import ROW_SCALE_REUSE_KEY
 from ...block_scaled_config import ROWS_FIRST_KEY
+from ...block_scaled_config import WIDE_TILE_N
+from ...block_scaled_config import batched_block_scaled_grid
 from ...block_scaled_config import launch_within_reservation
 from ...block_scaled_config import mxfp8_direct_stage_bytes
 from ...block_scaled_config import mxfp8_second_accumulator_fits
@@ -141,6 +143,10 @@ def batched_dot_seeds(
         None,
     )
     placement = possible_row_placement(env.config_spec)
+    # A fixed column tile has the same extent as a free one but its
+    # search space omits the extra width.
+    grid_n = batched_block_scaled_grid(env.config_spec)
+    has_192 = grid_n > 0 and grid_n % WIDE_TILE_N == 0 and n % WIDE_TILE_N == 0
     # With more tiles than two waves of workers, a worker's next tile fills
     # the second accumulator while the first one drains (measured on 4608
     # tiles for 148 workers: a placement 180 against 246 us, a quantized gate
@@ -261,7 +267,7 @@ def batched_dot_seeds(
                 ACCUMULATOR_STAGES: 2,
                 EPILOGUE_TEAMS_KEY: min(2, 128 // chunk),
             }
-            width = next((w for w in (192, 256) if n % w == 0), 128)
+            width = WIDE_TILE_N if has_192 else 256 if n % 256 == 0 else 128
             wave = (
                 start
                 | {
@@ -335,12 +341,7 @@ def batched_dot_seeds(
                 seeds.append(overlapped)
             if paired is not None:
                 seeds.append(paired)
-        if (
-            not window
-            and not crowded
-            and n % 192 == 0
-            and _fits(1, 192, 128, 4, itemsize)
-        ):
+        if not window and not crowded and has_192 and _fits(1, 192, 128, 4, itemsize):
             # One wave of 192-column tiles whose idle workers leave at once
             # (measured with the placement it feeds, weights cold: 33.5
             # against 35.1 us on 128 live tiles, 32.5 against 33.5 on 96).
@@ -457,6 +458,31 @@ def batched_dot_seeds(
         ):
             balanced[ACCUMULATOR_STAGES] = 2
         seeds.append(balanced)
+    if (
+        not placement
+        and m <= 128
+        and not k_block
+        and has_192
+        and batches * (n // 192) <= available
+        and k // 128 >= 5
+        and (window or itemsize == 2)
+    ):
+        # One wave across all products. A concentrated call can keep
+        # its working set in L2. Otherwise stream the weights to make
+        # room for the next contraction. Five stages fit with a 32-column
+        # store or a quantized gate that stores from registers.
+        seeds.append(
+            start
+            | {
+                "cute_scaled_tile_n": 192,
+                "cute_scaled_stages": 5,
+                "cute_scaled_epilogue_n": 2 * window if window else 32,
+                "cute_pdl": True,
+                CUTE_COMPILER_PIPELINE_KEY: "opt2",
+                RETAIN_RHS_KEY: 2,
+            }
+            | ({EPILOGUE_TEAMS_KEY: 3, IDLE_EXIT_KEY: True} if window else {})
+        )
     if reserved:
         # A reservation holds for the whole launch: a start whose batches can
         # neither divide the SMs that are left nor share them would be

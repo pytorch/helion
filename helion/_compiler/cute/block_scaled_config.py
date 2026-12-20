@@ -76,6 +76,10 @@ RETAIN_RHS_KEY = "cute_scaled_retain_rhs"
 RHS_STREAM = "stream"
 # Kernels outside the repository write that value only where this reads 1.
 BLOCK_SCALED_RHS_STREAM_ABI = 1
+# With an integer N, retain weights for products that own at least 1/N
+# of the rows in the batch prefix. Stream the rest. At most N nonempty
+# products can qualify when the offsets are nondecreasing.
+RHS_BATCH_LIMITS = (2, 4, 8, 16)
 GATED_LANE_PAIRS_KEY = "cute_scaled_gated_lane_pairs"
 ROUTE_WARP_KEY = "cute_scaled_warp_route"
 ROW_SCALE_REUSE_KEY = "cute_scaled_reuse_row_scale"
@@ -619,7 +623,7 @@ def block_scaled_choices(
         # columns. Dense results only (the placed epilogue keeps its widths).
         choices["cute_scaled_tile_n"] = (*choices["cute_scaled_tile_n"], WIDE_TILE_N)
     if batched and not mxfp8:
-        choices[RETAIN_RHS_KEY] = (False, True, RHS_STREAM)
+        choices[RETAIN_RHS_KEY] = (False, True, RHS_STREAM, *RHS_BATCH_LIMITS)
         choices[ROW_SCALE_REUSE_KEY] = (False, True, ROW_SCALE_PER_TILE)
         choices[IDLE_EXIT_KEY] = (False, True)
         choices[EPILOGUE_TEAMS_KEY] = EPILOGUE_TEAMS
@@ -1663,11 +1667,17 @@ def normalize_block_scaled_config(
     )
     if RETAIN_RHS_KEY in config:
         value = config[RETAIN_RHS_KEY]
-        if not ((value is True or value == RHS_STREAM) and fused_batched_nvfp4):
+        by_rows = (
+            type(value) is int
+            and config.get("cute_scaled_persistent") != POOLED_SCHEDULE
+        )
+        if not (
+            (value is True or value == RHS_STREAM or by_rows) and fused_batched_nvfp4
+        ):
             if not fix_invalid and value is not False:
                 raise InvalidConfig(
                     "RHS TMA retention or streaming requires a native batched "
-                    "fused contraction"
+                    "fused contraction. Row shares require a non-pooled schedule"
                 )
             config.pop(RETAIN_RHS_KEY)
     if MIXED_ROWS_KEY in config:
