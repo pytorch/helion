@@ -467,6 +467,8 @@ def test_norm_bwd_cute_is_its_examples_kernel_with_a_config_per_input(
         tensors = _norm_bwd_arguments(name, (m, n))[:count]
         assert select(*tensors) is configs[0]
         assert select(*tensors, False) is None
+        assert select(*tensors, True, None) is configs[0]
+        assert select(*tensors, True, torch.float16) is None
     # ... nor for another layout of a tuned shape: a kernel is compiled for
     # its tensors' strides, and a config of the table need not compile for a
     # transposed ``x`` (the store of its gradient has no unit stride).
