@@ -19,6 +19,7 @@ import math
 from math import inf
 import os
 import pickle
+import sys
 import tempfile
 import time
 from types import FunctionType
@@ -130,6 +131,7 @@ from .logger import restored_from_worker
 from .logger import runtime_error_message
 from .precompile_future import PrecompileContext
 from .precompile_future import PrecompileFuture
+from .precompile_future import _detach_error
 from .precompile_future import _ExtractedLaunchArgs
 from .precompile_future import _serialize_compiled_fn
 from .progress_bar import iter_with_progress
@@ -292,29 +294,14 @@ _MAX_CACHED_SHAPE_MATCHED_BASELINES = 8
 _MAX_SHAPE_MATCHED_OOM_RETRIES = 2
 
 
-def _drop_tracebacks(error: BaseException) -> None:
-    """Drop the traceback of ``error`` and of every exception it was raised
-    *from*.  Their frames hold a failed baseline attempt's cloned arguments
-    and outputs, and a launcher's refusal arrives as an ``exc.InvalidConfig``
-    raised from the launcher's own error (``helion.runtime.default_launcher``),
-    whose traceback holds them too.  An exception's ``__context__`` is left
-    alone: it may be one the caller of the autotune is handling."""
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        current.__traceback__ = None
-        current = current.__cause__
-
-
 def _free_failed_attempt(error: BaseException) -> None:
     """Free the clones a failed baseline attempt ran on, once the handler of
     its error has ended (until Python 3.11 a handler keeps the traceback of
     the exception it handles): drop the tracebacks that hold them
-    (``_drop_tracebacks``) and collect, since arguments with a cycle of
+    (``_detach_error``) and collect, since arguments with a cycle of
     their own (a record and a callback that returns it) leave a clone that
     only the collector frees."""
-    _drop_tracebacks(error)
+    _detach_error(error, sys.exc_info()[1])
     gc.collect()
 
 
@@ -1470,6 +1457,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the search.
         if not self.mutated_arg_indices:
             self._baseline_post_args = None
+            if self._baseline_args_may_cycle:
+                gc.collect()
         if (
             self._output_shape_block_indices
             and self._last_baseline_config is not None
@@ -1979,6 +1968,37 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f" for {config!r}" if config is not None else ""
         )
 
+    @functools.cached_property
+    def _baseline_args_may_cycle(self) -> bool:
+        """A registered pytree node can create a cycle in its unflatten
+        function even if its only leaf is a tensor. Only skip collection
+        for plain built-in containers and leaves. Do not run user flatten
+        hooks just to decide whether to collect.
+        """
+        pending: list[object] = [self.args]
+        seen: set[int] = set()
+        while pending:
+            value = pending.pop()
+            if type(value) is tuple or type(value) is list or type(value) is dict:
+                if id(value) in seen:
+                    return True
+                seen.add(id(value))
+                pending.extend(value.values() if type(value) is dict else value)
+            elif type(value) not in (
+                torch.Tensor,
+                torch.nn.Parameter,
+                torch.device,
+                torch.dtype,
+                int,
+                float,
+                bool,
+                str,
+                bytes,
+                type(None),
+            ):
+                return True
+        return False
+
     def _compute_baseline(
         self,
     ) -> tuple[object, Sequence[int], Sequence[object] | None]:
@@ -2009,6 +2029,28 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         else:
             baseline_output, new_args = self._kernel_baseline()
 
+        mutated_arg_idxs = self._baseline_mutations(new_args)
+        baseline_post_args = _clone_args(
+            new_args,
+            self.kernel.env.process_group_name,
+            idx_to_clone=mutated_arg_idxs,
+        )
+        if self._baseline_args_may_cycle and mutated_arg_idxs:
+            # The mutation check's frame is gone, and the new snapshot
+            # now owns the copies it needs. Release any old cycles before
+            # the next device allocation.
+            new_args = ()
+            gc.collect()
+        if (
+            self.settings.autotune_accuracy_check
+            and self.settings.autotune_baseline_accuracy_check_fn is None
+        ):
+            self._warn_about_nan_baseline(
+                baseline_output, mutated_arg_idxs, baseline_post_args
+            )
+        return baseline_output, mutated_arg_idxs, baseline_post_args
+
+    def _baseline_mutations(self, new_args: Sequence[object]) -> list[int]:
         original_args_flat, _ = tree_flatten(self.args)
         new_args_flat, _ = tree_flatten(new_args)
         mutated_arg_idxs = []
@@ -2039,19 +2081,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     mutated_arg_idxs.append(arg_idx)
                     break
             arg_idx += 1
-        baseline_post_args = _clone_args(
-            new_args,
-            self.kernel.env.process_group_name,
-            idx_to_clone=mutated_arg_idxs,
-        )
-        if (
-            self.settings.autotune_accuracy_check
-            and self.settings.autotune_baseline_accuracy_check_fn is None
-        ):
-            self._warn_about_nan_baseline(
-                baseline_output, mutated_arg_idxs, baseline_post_args
-            )
-        return baseline_output, mutated_arg_idxs, baseline_post_args
+        return mutated_arg_idxs
 
     def _warn_unpoisoned_allocator(self) -> None:
         """Say once per process that the runs this process checks get no
@@ -2238,6 +2268,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         "default's output is the accuracy baseline unchecked"
                     )
         if not skip_consistency:
+            conservative = None
+            failed = None
             try:
                 conservative = self._run_baseline_config(
                     consistency_ref,
@@ -2253,6 +2285,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     "The autotuning reference config failed to run; the execution "
                     f"default's output is the accuracy baseline unchecked ({e})"
                 )
+                failed = e
+            if conservative is None:
+                assert failed is not None
+                _free_failed_attempt(failed)
                 self._last_baseline_config = execution
                 return promoted
             reason = relative_l2_disagreement(
@@ -2273,6 +2309,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     "or `@helion.kernel(autotune_baseline_fn=...)` to provide the "
                     "baseline (e.g. a PyTorch eager implementation of your kernel)."
                 )
+            # Only the promoted result is used by the accuracy check.
+            if self._baseline_args_may_cycle:
+                del conservative
+                gc.collect()
         self._last_baseline_config = execution
         return promoted
 
@@ -2358,7 +2398,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     # cloned no arguments (``_run_baseline_config``): only
                     # the traceback goes.  Such refusals can be most of the
                     # draws, and a collection takes longer than one of them.
-                    _drop_tracebacks(failed)
+                    _detach_error(failed, sys.exc_info()[1])
                 else:
                     _free_failed_attempt(failed)
                 self.log.warning(f"Sampled baseline config {config} failed ({failed})")
@@ -2545,6 +2585,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             failures = []
         failure: tuple[Exception, Config, str] | None = None
         shrinks = 0
+        outer = sys.exc_info()[1]
         while True:
             if attempted is not None:
                 attempted.append(config)
@@ -2583,7 +2624,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # as does this frame (a run whose synchronization failed
                 # returned its output): drop them so they are freed before
                 # the next attempt.
-                _drop_tracebacks(e)
+                _detach_error(e, outer)
                 new_args = ()
                 baseline_output = None
                 if failure is None:
@@ -2602,15 +2643,22 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     f"the baseline with block sizes {smaller.config.get('block_sizes')}"
                 )
                 config = smaller
-                continue
-            if failure is not None:
-                self.log.warning(
-                    f"Using block sizes {config.config.get('block_sizes')} for the "
-                    "accuracy baseline; the autotuning reference config "
-                    f"{failure[1]} failed to run"
-                )
-            self._last_baseline_config = config
-            return baseline_output, new_args
+            else:
+                if failure is not None:
+                    self.log.warning(
+                        f"Using block sizes {config.config.get('block_sizes')} for the "
+                        "accuracy baseline; the autotuning reference config "
+                        f"{failure[1]} failed to run"
+                    )
+                self._last_baseline_config = config
+                return baseline_output, new_args
+            # Python 3.10 also holds the traceback until the handler ends.
+            # A precompile or run can leave cycles. Avoid a collection
+            # on plain tensor inputs and on refusals without a pool.
+            if (
+                not isinstance(compiled, Exception) or self._precompile_pool_enabled()
+            ) and self._baseline_args_may_cycle:
+                gc.collect()
 
         assert failure is not None
         error, baseline_config, role = failure
@@ -2715,6 +2763,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         assert not isinstance(compiled, Exception)
         try:
             failed, reported = self._run_baseline_precompile(config, compiled)
+            if (
+                self.settings.autotune_precompile == "fork"
+                and self._baseline_args_may_cycle
+            ):
+                # The precompile future is gone. Free its private copy
+                # before the launch makes another one.
+                gc.collect()
         except Exception as e:
             if match_unrecoverable_runtime_error(e):
                 return e
@@ -2842,6 +2897,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             error = self._save_kernel_args(
                 _clone_args(self.args, self.kernel.env.process_group_name), path
             )
+            if error is not None:
+                _detach_error(error, sys.exc_info()[1])
+            if self._baseline_args_may_cycle:
+                gc.collect()
             # The copy is freed, but this process's caching allocator keeps
             # its memory reserved, while each spawned child loads its own copy
             # onto the device: give it back first.
@@ -3571,6 +3630,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 rank_oom = False
                 out: object = None
                 post_args: Sequence[object] = ()
+                failed: Exception | None = None
                 try:
                     out, post_args = self._run_baseline_config(
                         ref_cfg, f"Shape-matched accuracy baseline {key}", shrink=False
@@ -3600,12 +3660,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     if _baseline_failure_is_unrecoverable(e):
                         unrecoverable = True
                         self._raise_unrecoverable_shape_matched_baseline(ref_cfg, e)
+                    failed = e
                     rank_oom = _baseline_failure_is_oom(e)
                     self.log.warning(
                         f"Failed to compute shape-matched accuracy baseline for "
                         f"block sizes {key} with {ref_cfg!r}: {e}"
                     )
 
+                if failed is not None:
+                    _detach_error(failed, sys.exc_info()[1])
+                if self._baseline_args_may_cycle:
+                    gc.collect()
                 outcomes = all_gather_object((rank_ok, rank_oom), process_group_name=pg)
                 if all(ok for ok, _ in outcomes):
                     return True, merged_out
@@ -3663,7 +3728,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         )
                     if _baseline_failure_is_oom(compiled):
                         saw_oom = True
-                    _drop_tracebacks(compiled)
+                    _detach_error(compiled, sys.exc_info()[1])
+                    if self._baseline_args_may_cycle:
+                        gc.collect()
                     self.log.warning(
                         f"Failed to compile shape-matched accuracy baseline for "
                         f"block sizes {key} with {ref_cfg!r}: {compiled}"
