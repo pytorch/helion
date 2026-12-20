@@ -109,6 +109,7 @@ pytestmark = pytest.mark.cpu_only
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Hashable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
 kernel_module = importlib.import_module("helion.runtime.kernel")
@@ -3567,6 +3568,82 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             rebuilt.generation,
             kernel._specialization_generation,  # type: ignore[attr-defined]
         )
+
+    def test_memo_keeps_the_prefixes_stored_last(self) -> None:
+        """Past ``_DISPATCH_CACHE_SIZE`` prefixes, each one stored drops the
+        one stored longest ago, so the memo stays full with the latest; a
+        prefix stored again (its schema resolved again after a settings
+        change) moves to the end."""
+        kernel = _make_extras_kernel()
+        matrix = [(torch.empty(64 + i), torch.empty(8, 8), 2) for i in range(7)]
+        for args in matrix:
+            _publish(kernel, args, [operator.itemgetter(2)])
+        with patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4):
+            prefixes = []
+            for args in matrix:
+                prefixes.append(kernel._fast_dispatch_key(args)[:-1])  # type: ignore[index]
+                self.assertEqual(
+                    list(kernel._fast_dispatch_schemas),  # type: ignore[attr-defined]
+                    prefixes[-4:],
+                )
+            kernel.settings.static_shapes = True
+            _publish(kernel, matrix[4], [operator.itemgetter(2)])
+            self.assertEqual(kernel._fast_dispatch_key(matrix[4])[:-1], prefixes[4])  # type: ignore[index]
+            self.assertEqual(
+                list(kernel._fast_dispatch_schemas),  # type: ignore[attr-defined]
+                [prefixes[3], prefixes[5], prefixes[6], prefixes[4]],
+            )
+
+    def test_memo_eviction_survives_a_clear_between_its_steps(self) -> None:
+        """The memo is trimmed without a lock, so another thread can empty
+        it in place (``Kernel._retain_opaque_binding``) between the check
+        of its length and the read of its oldest prefix: the store that
+        trims it then stops, and the call gets its key as it would have."""
+
+        class _ClearedWhenIterated(dict[object, object]):
+            def __iter__(self) -> Iterator[object]:
+                self.clear()
+                return super().__iter__()
+
+        kernel = _make_extras_kernel()
+        matrix = [(torch.empty(64 + i), torch.empty(8, 8), 2) for i in range(5)]
+        for args in matrix:
+            _publish(kernel, args, [operator.itemgetter(2)])
+        with patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4):
+            for args in matrix[:4]:
+                kernel._fast_dispatch_key(args)  # type: ignore[attr-defined]
+            schemas = _ClearedWhenIterated(kernel._fast_dispatch_schemas)  # type: ignore[attr-defined]
+            kernel._fast_dispatch_schemas = schemas  # type: ignore[attr-defined]
+            self.assertEqual(
+                kernel._fast_dispatch_key(matrix[4]),  # type: ignore[attr-defined]
+                _unmemoized_key_and_guards(kernel, matrix[4])[0],
+            )
+            self.assertEqual(dict(schemas), {})
+
+    def test_memo_eviction_that_does_not_end_empties_the_memo(self) -> None:
+        """Deleting the oldest prefix hashes it again, which can fail to end
+        at the depth of a later call (``RecursionError``, here from the memo
+        itself): the memo is emptied, which hashes nothing, so that it stays
+        bounded, and the call gets its key as it would have."""
+
+        class _RecursesWhenDeleted(dict[object, object]):
+            def __delitem__(self, key: object) -> None:
+                raise RecursionError("maximum recursion depth exceeded")
+
+        kernel = _make_extras_kernel()
+        matrix = [(torch.empty(64 + i), torch.empty(8, 8), 2) for i in range(5)]
+        for args in matrix:
+            _publish(kernel, args, [operator.itemgetter(2)])
+        with patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4):
+            for args in matrix[:4]:
+                kernel._fast_dispatch_key(args)  # type: ignore[attr-defined]
+            schemas = _RecursesWhenDeleted(kernel._fast_dispatch_schemas)  # type: ignore[attr-defined]
+            kernel._fast_dispatch_schemas = schemas  # type: ignore[attr-defined]
+            self.assertEqual(
+                kernel._fast_dispatch_key(matrix[4]),  # type: ignore[attr-defined]
+                _unmemoized_key_and_guards(kernel, matrix[4])[0],
+            )
+            self.assertEqual(dict(schemas), {})
 
     def test_settings_change_rebuilds_schema(self) -> None:
         kernel = _make_extras_kernel()

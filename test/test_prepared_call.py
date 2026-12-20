@@ -409,6 +409,21 @@ def _prepared_call_violations(kernel: object) -> list[str]:
     return violations
 
 
+class _MissingOnce(dict[object, object]):
+    """A dispatch cache whose lookup of ``key`` misses once."""
+
+    def __init__(self, entries: dict[object, object], key: object) -> None:
+        super().__init__(entries)
+        self.key = key
+        self.missed = False
+
+    def get(self, key: object, default: object = None, /) -> object:  # type: ignore[override]
+        if not self.missed and key == self.key:
+            self.missed = True
+            return default
+        return super().get(key, default)
+
+
 @dataclasses.dataclass(eq=False)
 class _StandInPreparedCall:
     """What ``Kernel._prepared_call``, ``_promote_prepared_call`` and
@@ -1828,6 +1843,78 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
 
     @onlyBackends(["triton"])
     @skipIfTileIR("legacy torch.compile rejects TileIR launch options")
+    def test_fullgraph_capture_without_fusion_integration_keeps_warm_keys(
+        self,
+    ) -> None:
+        """Where ``torch.compile`` traces a kernel call inline (a build
+        without the fusion entrypoints, a backend whose launch Dynamo
+        traces), the dispatch cache is the capture's only warm path and a
+        miss takes an isolated bind, which the trace cannot follow: the
+        cache keeps every key there, so that a shape warmed in eager mode
+        is still captured after more shapes than the bound."""
+
+        @helion.kernel(
+            static_shapes=True,
+            config=helion.Config(block_sizes=[64]),
+            torch_compile_fusion=False,
+        )
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def call(x: torch.Tensor) -> torch.Tensor:
+            return add_one(x)
+
+        x = torch.randn(64, device=DEVICE)
+        wider = torch.randn(96, device=DEVICE)
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 1),
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=False
+            ),
+            patch(
+                "helion._compiler._dynamo.variables.supports_torch_compile_fusion",
+                return_value=False,
+            ),
+        ):
+            torch.testing.assert_close(add_one(x), x + 1)
+            torch.testing.assert_close(add_one(wider), wider + 1)
+            compiled = torch.compile(call, fullgraph=True)
+            torch.testing.assert_close(compiled(x), x + 1)
+            self.assertEqual(len(add_one._dispatch_cache), 2)  # type: ignore[attr-defined]
+
+            # Nor does a hit move its key: between the two steps of a move
+            # the key would be missing for a lock-free reader, such as a
+            # capture on another thread.
+            class _Unmoved(dict[object, object]):
+                def pop(self, *args: object) -> object:
+                    raise AssertionError("a key was moved")
+
+            add_one._dispatch_cache = _Unmoved(add_one._dispatch_cache)  # type: ignore[attr-defined]
+            with add_one._bind_lock:  # type: ignore[attr-defined]
+                add_one._prepared_call = None  # type: ignore[attr-defined]
+            torch.testing.assert_close(add_one(x), x + 1)
+            add_one._dispatch_cache = dict(add_one._dispatch_cache)  # type: ignore[attr-defined]
+        # With the fusion entrypoints the bound holds: a store drops the key
+        # used longest ago.
+        entry = add_one._fast_dispatch_key_and_guards((x,))  # type: ignore[attr-defined]
+        assert entry is not None
+        self.assertIn(entry.key, add_one._dispatch_cache)  # type: ignore[attr-defined]
+        widest = torch.randn(128, device=DEVICE)
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 1),
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=True
+            ),
+        ):
+            torch.testing.assert_close(add_one(widest), widest + 1)
+        self.assertEqual(len(add_one._dispatch_cache), 2)  # type: ignore[attr-defined]
+        self.assertNotIn(entry.key, add_one._dispatch_cache)  # type: ignore[attr-defined]
+
+    @onlyBackends(["triton"])
+    @skipIfTileIR("legacy torch.compile rejects TileIR launch options")
     def test_fullgraph_capture_without_fusion_integration_with_torch_ops_call(
         self,
     ) -> None:
@@ -2732,6 +2819,102 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         self.assertFalse(held.matches(dynamic_add, (x, y)))
         torch.testing.assert_close(dynamic_add(x, y), x + y)
         self.assertIsNot(dynamic_add._prepared_call, held)  # type: ignore[attr-defined]
+
+    def test_dispatch_cache_keeps_the_latest_keys(self) -> None:
+        """The dispatch cache keeps the ``_DISPATCH_CACHE_SIZE`` keys used
+        last, and the fast-key schemas stay as few: a stream of shapes that
+        never come back holds no more.  A shape whose key left binds again
+        and finds its binding, without binding anew.  A hit, and a store of
+        a key that is there, move the key to the end."""
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4),
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 2),
+            # A build with the fusion entrypoints, where the cache is
+            # bounded (``_dispatch_cache_is_bounded``).
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=True
+            ),
+        ):
+            keys = []
+            for x, y in inputs:
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+                entry = dynamic_add._fast_dispatch_key_and_guards((x, y))  # type: ignore[attr-defined]
+                assert entry is not None
+                keys.append(entry.key)
+                self.assertLessEqual(len(dynamic_add._dispatch_cache), 4)  # type: ignore[attr-defined]
+                self.assertLessEqual(len(dynamic_add._fast_dispatch_schemas), 4)  # type: ignore[attr-defined]
+            self.assertEqual(list(dynamic_add._dispatch_cache), keys[-4:])  # type: ignore[attr-defined]
+            (bound,) = set(dynamic_add._dispatch_cache.values())  # type: ignore[attr-defined]
+            bindings = dict(dynamic_add._bound_kernels)  # type: ignore[attr-defined]
+            x, y = inputs[0]
+            self.assertNotIn(keys[0], dynamic_add._dispatch_cache)  # type: ignore[attr-defined]
+            with (
+                patch.object(
+                    kernel_module.BoundKernel,
+                    "__init__",
+                    side_effect=AssertionError("an evicted shape was bound anew"),
+                ),
+                patch.object(dynamic_add, "bind", wraps=dynamic_add.bind) as bind,
+            ):
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            bind.assert_called()
+            self.assertEqual(dynamic_add._bound_kernels, bindings)  # type: ignore[attr-defined]
+            self.assertIs(dynamic_add._dispatch_cache[keys[0]], bound)  # type: ignore[attr-defined]
+            self.assertEqual(list(dynamic_add._dispatch_cache)[-1], keys[0])  # type: ignore[attr-defined]
+            self.assertEqual(len(dynamic_add._dispatch_cache), 4)  # type: ignore[attr-defined]
+            # The hit on the key used longest ago keeps it past the store
+            # of the next new one, which drops the key used after it.
+            for index in (9, 1):
+                x, y = inputs[index]
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(
+                list(dynamic_add._dispatch_cache),  # type: ignore[attr-defined]
+                [keys[11], keys[0], keys[9], keys[1]],
+            )
+            # A key stored again, as when another thread stores it between
+            # a call's lookup and its publication, moves to the end.
+            missing = _MissingOnce(dynamic_add._dispatch_cache, keys[11])  # type: ignore[attr-defined]
+            dynamic_add._dispatch_cache = missing  # type: ignore[attr-defined]
+            x, y = inputs[11]
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertTrue(missing.missed)
+            self.assertEqual(list(missing), [keys[0], keys[9], keys[1], keys[11]])
+
+    def test_dispatch_cache_eviction_that_does_not_end_empties_the_cache(
+        self,
+    ) -> None:
+        """Deleting the key used longest ago hashes it again, which can fail
+        to end at the depth of a later call (``RecursionError``, here from
+        the cache itself).  The call, which has run, returns its result, and
+        the cache is emptied, which hashes nothing, so that it stays bounded;
+        a later call of that shape binds again."""
+
+        class _RecursesWhenDeleted(dict[object, object]):
+            def __delitem__(self, key: object) -> None:
+                raise RecursionError("maximum recursion depth exceeded")
+
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()[:5]
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4),
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 2),
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=True
+            ),
+        ):
+            for x, y in inputs[:4]:
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(len(dynamic_add._dispatch_cache), 4)  # type: ignore[attr-defined]
+            cache = _RecursesWhenDeleted(dynamic_add._dispatch_cache)  # type: ignore[attr-defined]
+            dynamic_add._dispatch_cache = cache  # type: ignore[attr-defined]
+            x, y = inputs[4]
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(dict(cache), {})
+            x, y = inputs[0]
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(len(cache), 1)
 
     def test_prepared_hint_reads_only_plain_tensors(self) -> None:
         kernel = _make_dynamic_add()
