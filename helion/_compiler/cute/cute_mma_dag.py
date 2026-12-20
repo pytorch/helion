@@ -1052,6 +1052,27 @@ MMA_DAG_SLOT_RELEASE_CHOICES: tuple[str, ...] = (
 # 19968 3424 -> 3140 (at 4 the 8704 x 6656 kernel spills).
 MMA_DAG_UNROLL_KEY = "cute_mma_dag_unroll"
 MMA_DAG_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4)
+# The largest unroll hint of a one-stage ring.  ptxas 13.4.59 (the CuTe DSL
+# 4.8.1 assembler) assembles examples/paged_attention.py's warp mode at one
+# stage, unroll 4, two warps and block sizes [1, 2, 1] into a kernel that
+# reads the register it assigns the thread index before writing it there:
+# the boundary loop's swizzled cp.async destinations come from a stale
+# register, some packets of its K/V tiles are never written, and the
+# outputs read stale shared memory (NaN; compute-sanitizer reports WAW
+# hazards on the copies).  The PTX is correct, and identical at unroll 2
+# but for the count, which assembles correctly.  Which configs go wrong is
+# the assembler's register allocation, which nothing in the config
+# predicts: that tile and warp count went wrong under some L2 hint patterns
+# and, with the binding's extents read at runtime, under every pattern
+# measured (none and all l2_last included), while 25 other one-stage
+# unroll-4 points (one to 16 pages a tile, one to eight warps) stayed
+# exact.  So every one-stage ring is capped; no unroll-2 and no deeper ring
+# measured went wrong.
+MMA_DAG_ONE_STAGE_MAX_UNROLL = 2
+# The assembler that measurement read (the producer its cubins name,
+# ``sass_check.assembler``): a CuTe DSL that embeds another one fails
+# test_cute_mma_dag_paged_attention.py until the cap is measured again.
+MMA_DAG_ONE_STAGE_ASSEMBLER = "Cuda compilation tools, release 13.4, V13.4.59"
 # How the warp mode's loop-variant per-thread side loads (a decay row of the
 # operand pass, a scalar of the carry rescale) reach the iteration:
 # ``register`` loads them one iteration ahead into registers; ``ring``
@@ -13033,6 +13054,8 @@ __all__ = [
     "MMA_DAG_LOOKAHEAD_ON",
     "MMA_DAG_MODES",
     "MMA_DAG_OFF",
+    "MMA_DAG_ONE_STAGE_ASSEMBLER",
+    "MMA_DAG_ONE_STAGE_MAX_UNROLL",
     "MMA_DAG_PASS_WARPS_CHOICES",
     "MMA_DAG_PASS_WARPS_KEY",
     "MMA_DAG_PASS_WARPS_OFF",

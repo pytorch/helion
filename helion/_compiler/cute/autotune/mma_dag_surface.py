@@ -62,6 +62,7 @@ from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_OFF
 from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
 from ..cute_mma_dag import MMA_DAG_MODES
 from ..cute_mma_dag import MMA_DAG_OFF
+from ..cute_mma_dag import MMA_DAG_ONE_STAGE_MAX_UNROLL
 from ..cute_mma_dag import MMA_DAG_PARTITION_BALANCED
 from ..cute_mma_dag import MMA_DAG_PARTITION_ITEM
 from ..cute_mma_dag import MMA_DAG_PARTITION_KEY
@@ -2302,6 +2303,20 @@ def _normalize_cute_mma_dag(
     # applies it to the loops walking a ring).
     if config[MMA_DAG_KEY] != MMA_DAG_WARP or not facts.loops:
         config[MMA_DAG_UNROLL_KEY] = 1
+    elif (
+        cast("int", config[MMA_DAG_STAGES_KEY]) == 1
+        and cast("int", config[MMA_DAG_UNROLL_KEY]) > MMA_DAG_ONE_STAGE_MAX_UNROLL
+    ):
+        # ptxas miscompiles some one-stage rings unrolled further
+        # (``MMA_DAG_ONE_STAGE_MAX_UNROLL``).
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{MMA_DAG_UNROLL_KEY}={config[MMA_DAG_UNROLL_KEY]!r} at "
+                f"{MMA_DAG_STAGES_KEY}=1: a one-stage ring unrolls at most "
+                f"{MMA_DAG_ONE_STAGE_MAX_UNROLL} times (ptxas miscompiles some "
+                "deeper unrolls)"
+            )
+        config[MMA_DAG_UNROLL_KEY] = MMA_DAG_ONE_STAGE_MAX_UNROLL
     if config[MMA_DAG_KEY] == MMA_DAG_TCGEN05:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
         if config[MMA_DAG_EPILOGUE_KEY] == MMA_DAG_EPILOGUE_CHAIN:
