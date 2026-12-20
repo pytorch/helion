@@ -19,6 +19,9 @@ import helion
 from helion._compiler.cute.autotune.heuristics import cute_row_packets
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionTileHeuristic
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteEvictFirstRowsHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteFlooredPacketRowHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
@@ -1103,6 +1106,85 @@ def test_cta_holds_a_warp_of_threads_and_no_more_than_it_launches() -> None:
     assert _values(seeds, "block_sizes") == [[128]]
     assert _values(seeds, "num_threads") == [[128, 8]]
     assert "block=(8, 128, 1)" in _render(many, seeds[0])
+
+
+def _one_row_only(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+    rows = hl.register_block_size(1, 1)
+    for tile in hl.tile(x.size(0), block_size=rows):
+        out[tile] = x[tile, :].sum(-1)
+    return out
+
+
+def _sum_view(buffer: torch.Tensor) -> torch.Tensor:
+    x = buffer.as_strided((256, 1536), (1536, 1), 5)
+    out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile, :].sum(-1)
+    return out
+
+
+def _broadcast_sum(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(256, dtype=x.dtype, device=x.device)
+    for tile in hl.tile(256):
+        out[tile] = x[tile, :].sum(-1)
+    return out
+
+
+def test_evict_first_rows_follow_the_existing_seeds() -> None:
+    bound = _bound(row_sums, (256, 1536), dtype=torch.float32)
+    spec = bound.config_spec
+    assert spec.autotuner_heuristics[-1] == CuteEvictFirstRowsHeuristic.name
+    seed = spec.compiler_seed_configs[-1]
+    assert seed.config["block_sizes"] == [2]
+    assert seed.config["num_threads"] == [2, 256]
+    assert seed.config["reduction_loops"] == [512]
+    assert seed.config["cute_vector_widths"] == [2, 1]
+    assert seed.config["load_eviction_policies"] == ["first", ""]
+    code = _render(bound, seed)
+    assert "block=(256, 2, 1)" in code
+    assert "VectorType.get([2], cutlass.Uint32.mlir_type)" in code
+    assert "eviction_priority='evict_first'" in code
+
+
+def test_evict_first_rows_need_one_aligned_read_per_input() -> None:
+    shape = (256, 1536)
+    for bound in (
+        _bound(row_sums, (256, 1024), dtype=torch.float32),
+        _bound(row_sums, (256, 1537), dtype=torch.float32),
+        _bound(row_sums, (256, 3072), dtype=torch.bfloat16),
+        _bound(row_sums, shape, padded=(0,), pad=1, dtype=torch.float32),
+        _bound(_one_row_only, shape, dtype=torch.float32),
+        # A singleton input can broadcast even with a nonzero row stride.
+        _bound(_broadcast_sum, (1, 1536), dtype=torch.float32),
+        _bound(row_sums_for_each_batch, shape, (4, 256), dtype=torch.float32),
+        _bound(rmsnorm_in_place, shape, dtype=torch.float32),
+    ):
+        assert (
+            CuteEvictFirstRowsHeuristic.name
+            not in bound.config_spec.autotuner_heuristics
+        )
+    # The wrapper views this argument at an absolute offset. Its first
+    # packet is misaligned even if the trace's stand-in starts at zero.
+    odd = torch.empty(256 * 1536 + 8)[1:]
+    view = cpu_bind(
+        helion.kernel(_sum_view, backend="cute", static_shapes=True), (odd,)
+    )
+    assert CuteEvictFirstRowsHeuristic.name not in view.config_spec.autotuner_heuristics
+
+
+def test_evict_first_rows_decline_misaligned_or_overlapping_inputs() -> None:
+    for x in (
+        torch.empty(256 * 1536 + 1)[1:].view(256, 1536),
+        torch.empty(2046).unfold(0, 1536, 2),
+    ):
+        bound = cpu_bind(
+            helion.kernel(row_sums, backend="cute", static_shapes=True), (x,)
+        )
+        assert (
+            CuteEvictFirstRowsHeuristic.name
+            not in bound.config_spec.autotuner_heuristics
+        )
 
 
 def test_one_row_plan_serves_the_five_families(
