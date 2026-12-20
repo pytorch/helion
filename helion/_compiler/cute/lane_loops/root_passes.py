@@ -37,6 +37,7 @@ from .defer_tile_reductions import defer_tile_reductions
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
+from .owner_guards import _scalar_uniform_names
 from .placement import place_kept_lane_loops
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
@@ -109,16 +110,22 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     from ..nested_lane_reductions import normalize_nested_lane_reductions
     from ..nested_lane_reductions import resolve_pruned_lane_owners
 
-    # The kernel arguments are uniform across the CTA; the
-    # passes below copy the set before extending it.
-    lane_uniform_names = {
-        *(argument.name for argument in codegen.device_function.arguments),
-        *codegen._extra_params,
-    }
     lane_rename_groups = {
         name: aliases[0]
         for name, aliases in codegen.device_function._variable_renames.items()
     }
+    # The kernel arguments are uniform across the CTA, and so are the
+    # scalars the preamble computes from them and the block's index (the
+    # bounds of a persistent grid loop).  The passes below copy the set
+    # before extending it, and it seeds the scalar rule that alone proves
+    # a loop's iterator (``_uniform_names_within``).
+    lane_argument_names = {
+        *(argument.name for argument in codegen.device_function.arguments),
+        *codegen._extra_params,
+    }
+    lane_uniform_names = _scalar_uniform_names(
+        codegen.device_function.preamble, lane_argument_names, lane_rename_groups
+    )
     # The passes below rewrite, validate or restore
     # ``_helion_lane_reduce`` markers and leave a body without
     # any unchanged: scan for them once instead of in each.
@@ -135,6 +142,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             list(codegen.device_function.body),
             uniform_names=lane_uniform_names,
             rename_groups=lane_rename_groups,
+            proven_disjoint_tensor_pairs=proven_disjoint_pairs,
         )
         codegen.device_function.body = normalize_nested_lane_reductions(
             list(codegen.device_function.body),
@@ -214,6 +222,9 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 ),
                 store_first=knobs.get("cute_register_tile_store_first") is True,
             ),
+            # The barrier proof does not follow the persistent grid loops
+            # (``_every_thread_scope``): it starts from the arguments alone.
+            every_thread_names=lane_argument_names,
         )
         # Reject any owned marker without a proved lowering, so an
         # incomplete per-lane input cannot stand in for a reduction.

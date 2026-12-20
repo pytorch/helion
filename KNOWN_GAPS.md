@@ -18443,3 +18443,54 @@ these labelled lines.
 - Pinned by: none for hand-written kernels. The generated backward
   workaround is covered by `test_cumsum_before_square_matmul` and
   `test_tileir_scans_of_both_matmul_inputs` in `test/test_autodiff.py`.
+
+## cute-cross-thread-reduction-under-a-per-thread-branch
+
+- Area: compiled kernels, CuTe backend: a reduction whose combine crosses
+  threads (the warp shuffles of `_cute_grouped_reduce_warp` and
+  `cute.arch.warp_reduction_*`, or the shared-memory combine
+  `_cute_grouped_reduce_shared_two_stage` with its two
+  `cute.arch.sync_threads()`) inside an `if` on a tensor value of a tile
+  that the block spreads over several threads (a per-element condition,
+  `predicate_is_tensor`), at every pid type.
+- What is wrong: the CuTe lowering emits the `if` as a branch of each
+  thread on its own element, with the reduction and its combine inside,
+  so only the threads whose element takes the branch reach the combine.
+  The shuffles name every lane of the warp in their mask while lanes of
+  the warp skip them, and the shared-memory combine's barriers wait for
+  threads of the block that never reach them.
+
+  ```python
+  out = x.new_zeros([8, 2])
+  for row in hl.tile(x.size(0)):
+      if row.index % 2 == 0:
+          for col in hl.tile(x.size(1)):
+              out[row, col.id] = x[row, col].sum(-1)
+  ```
+
+  For x of shape 8 x 256 at `block_sizes=[2, 128]`, the render on `main`
+  at c0e91ae08 (CPU; flat, persistent_blocked and persistent_interleaved)
+  puts the column sum under `if v_3:`, where `v_3` is
+  `indices_0 % 2 == 0` and `indices_0` reads `cute.arch.thread_idx()[1]`.
+  At `num_threads=[2, 64]` the sum is `_cute_grouped_reduce_shared_two_stage`,
+  whose barriers the 64 threads of the odd row skip; at
+  `num_threads=[2, 16]` it is `_cute_grouped_reduce_warp` over a warp that
+  holds both rows. With a uniform guard inside the inner tile,
+  `if row.begin == 0:` around the store, the kernel renders the same way:
+  the guard's lane loop moves under it and the combine stays under the
+  per-row branch (on `main` at flat; the persistent pid types refused it
+  there and compile it with the commit that added this entry). Not run on
+  a GPU.
+- Since: on `main` when the entry was added.
+- Why deferred: the lane split proves that every thread of the block
+  reaches a barrier that it places between its passes
+  (`_every_thread_names_within`), but no pass proves that every thread of
+  a warp or of the block reaches a reduction's combine. That proof starts
+  from the kernel arguments and does not follow the persistent grid
+  loops, so a check of the combine cannot reuse it without refusing the
+  reductions of persistent kernels. A fix needs a participation proof of
+  its own for the combines, per warp and per block, or a lowering of a
+  per-element condition that keeps every thread in the combine and masks
+  its contribution with the reduction's identity, across the reduction
+  emitters; either changes or refuses kernels that compile today.
+- Pinned by: none.
