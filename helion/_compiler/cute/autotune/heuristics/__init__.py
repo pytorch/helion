@@ -233,6 +233,7 @@ from .cute_register_subblocks import CuteRegisterSubblocksHeuristic
 from .cute_resident_reductions import CuteResidentReductionHeuristic
 from .cute_resident_sequence import CuteResidentSequenceHeuristic
 from .cute_rolled_cluster_packet import CuteRolledClusterPacketHeuristic
+from .cute_row_packets import CuteEvictFirstRowsHeuristic
 from .cute_row_packets import CuteFlooredPacketRowHeuristic
 from .cute_row_packets import CuteLaneSplitCtaRowHeuristic
 from .cute_row_packets import CuteLaneSplitRowHeuristic
@@ -982,6 +983,11 @@ def postprocess_seed_configs(
     if thread_tiles:
         configs.extend(thread_tiles)
         env.config_spec.autotuner_heuristics.append(CuteThreadTileHeuristic.name)
+    # Keep the existing seed prefix intact for searches with a small budget.
+    streamed = CuteEvictFirstRowsHeuristic.get_seed_config(env, device_ir)
+    if streamed is not None:
+        configs.append(streamed)
+        env.config_spec.autotuner_heuristics.append(CuteEvictFirstRowsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
