@@ -223,6 +223,7 @@ CUTE_COLLECTIVE_KEYS: tuple[str, ...] = (
 # lane-loop schedule, PDL, prefetch), normalized to implicit defaults.
 CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_store_policy",
+    "cute_scalar_store_policy",
     "cute_exact_div_form",
     "cute_bf16x2_recurrence",
     "cute_register_chain",

@@ -130,6 +130,9 @@ StoreCacheModifierLiteral = Literal["", ".cs", ".wt"]
 CuteAsyncLoadCacheLiteral = Literal["cg", "ca"]
 CuteAsyncStorePolicyLiteral = Literal["default", "l2_evict_last"]
 CuteStorePolicyLiteral = Literal["default", "streaming", "l2_evict_last"]
+CuteScalarStorePolicyLiteral = Literal[
+    "default", "l2_evict_last", "l2_evict_first", "streaming"
+]
 CuteCompilerPipelineLiteral = Literal["default", "opt2"]
 CuteExactDivFormLiteral = Literal["redo", "plain"]
 CuteAffineScanScheduleLiteral = Literal[
@@ -173,6 +176,7 @@ class Config(Mapping[str, object]):
         load_cache_modifiers: list[LoadCacheModifierLiteral] | None = None,
         store_cache_modifiers: list[StoreCacheModifierLiteral] | None = None,
         cute_store_policy: CuteStorePolicyLiteral | None = None,
+        cute_scalar_store_policy: CuteScalarStorePolicyLiteral | None = None,
         cute_compiler_pipeline: CuteCompilerPipelineLiteral | None = None,
         cute_exact_div_form: CuteExactDivFormLiteral | None = None,
         cute_async_load_stages: int | None = None,
@@ -293,6 +297,32 @@ class Config(Mapping[str, object]):
                 can stream its TMA output stores. The "l2_evict_last" choice
                 for those stores requires SM103 and CUDA 13. Stores that zero
                 empty groups keep the default policy.
+            cute_scalar_store_policy: Cache policy for the CuTe stores of
+                single elements to global tensors (the stores no packet
+                takes, which keep the default policy under
+                ``cute_store_policy``): "default" (the plain store),
+                "l2_evict_last" (retain in L2), "l2_evict_first" or
+                "streaming" (evict-first ``st.global.cs``). It applies to
+                every store of the kernel's body whose value is an explicit
+                scalar conversion (``cutlass.Float32(...)`` and the like)
+                and whose address is the element pointer of a tensor
+                argument. The other stores keep the default policy: stores
+                of a ``cutlass.Boolean`` or of a value of another form (an
+                element of a register fragment, a named value), stores
+                through a device pointer or a rebound tensor name, stores in
+                a helper function (a body outlined per cluster shape among
+                them), and stores that are not plain element stores
+                (atomics, TMA, ordered ``cute.arch.store``). The two L2
+                policies pass a fixed policy descriptor and require SM103
+                and CUDA 13; elsewhere a config normalizes them to
+                "default", as it does any value for a kernel that stores to
+                no global tensor. A hint changes no stored value and no
+                memory ordering. The autotuner does not search it: a config
+                names it, and ``autotune_config_overrides`` carries it onto
+                every candidate of a search (the search's flat layout has no
+                slot for it, so the value of a seed config does not reach
+                the candidates, and an LLM-guided search drops it from the
+                configs it proposes unless the overrides name it).
             cute_compiler_pipeline: CuTe compiler optimization pipeline. "default"
                 leaves SDK options unchanged; "opt2" requests optimization level 2.
                 Explicit SDK compiler environment overrides still take precedence.
@@ -772,8 +802,10 @@ class Config(Mapping[str, object]):
                 predicated load. A tensor one of whose loads spells out its
                 own policy (``hl.load(..., eviction_policy=...)``) takes none.
                 Off by default: those loads then go without a hint, as they
-                always have. The autotuner neither searches nor sets it: the
-                hinted 2-byte load costs instructions of its own and has
+                always have. The autotuner neither searches nor sets it (an
+                LLM-guided search drops it from the configs it proposes
+                unless the search's ``autotune_config_overrides`` name it):
+                the hinted 2-byte load costs instructions of its own and has
                 measured slower than the plain one.
             cute_pointer_packets: Move the elements of a stack tensor
                 (``hl.stacktensor_like``: rows at addresses the kernel reads
@@ -1264,6 +1296,7 @@ class Config(Mapping[str, object]):
             "load_cache_modifiers": load_cache_modifiers,
             "store_cache_modifiers": store_cache_modifiers,
             "cute_store_policy": cute_store_policy,
+            "cute_scalar_store_policy": cute_scalar_store_policy,
             "cute_compiler_pipeline": cute_compiler_pipeline,
             "cute_exact_div_form": cute_exact_div_form,
             "cute_async_load_stages": cute_async_load_stages,
@@ -1653,6 +1686,13 @@ class Config(Mapping[str, object]):
         return cast(
             "CuteStorePolicyLiteral",
             self.config.get("cute_store_policy", "default"),
+        )
+
+    @property
+    def cute_scalar_store_policy(self) -> CuteScalarStorePolicyLiteral:
+        return cast(
+            "CuteScalarStorePolicyLiteral",
+            self.config.get("cute_scalar_store_policy", "default"),
         )
 
     @property

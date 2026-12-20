@@ -10,7 +10,8 @@ setup is still written out in ``l2_policy._policy_assembly``,
 ``masked_packet_load`` and ``element_policy_loads._assembly``, and
 ``l2_policy.scalar_policy_load``, ``readonly_packet_load_helpers``' 32-byte
 load, ``device/ptx.py`` and ``row_matrix_transport_codegen`` keep literal
-forms.
+forms.  The scalar stores of ``cute_scalar_store_policy``
+(``l2_policy.store_scalar_*``) take ``L2_EVICT_FIRST_POLICY`` from here.
 
 This module uses only the standard library, so the compiler and device
 helpers can share it. The CuTe disk cache follows imported functions
@@ -53,7 +54,9 @@ L2_POLICY_FORMS: dict[str, tuple[str, str]] = {
     "nc_l2_first": (".nc", "evict_first"),
 }
 
-# Fixed 64-bit L2::evict_first policy descriptor for streaming TMA loads
+# Fixed 64-bit L2::evict_first policy descriptor for streaming TMA loads and
+# for the ``l2_evict_first`` scalar stores of ``cute_scalar_store_policy``
+# (``l2_policy.store_scalar_l2_evict_first``)
 # (``createpolicy.fractional.L2::evict_first`` hardware encoding).
 L2_EVICT_FIRST_POLICY: int = 0x12F0000000000000
 
