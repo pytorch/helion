@@ -23,6 +23,8 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Any
+from typing import cast
 from unittest.mock import Mock
 from unittest.mock import patch
 import weakref
@@ -57,6 +59,7 @@ from helion.runtime.cute import compile_cache
 from helion.runtime.cute import cooperative_residency
 from helion.runtime.cute import launch_caches
 from helion.runtime.cute import launcher
+from helion.runtime.cute.fast_relaunch import FastRelaunchTable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -214,6 +217,17 @@ def _give_launcher(
     kernel._helion_cute_fastpath = SimpleNamespace(  # type: ignore[attr-defined]
         executor=launcher._compiled._default_executor
     )
+    # The table of states holds them too, and another launch metadata's.
+    table = FastRelaunchTable(2, "first", kernel._helion_cute_fastpath)  # type: ignore[attr-defined]
+    assert table.claim("second")
+    table.settle(
+        "second",
+        cast(
+            "Any", SimpleNamespace(executor=launcher._capi_compiled._default_executor)
+        ),
+        None,
+    )
+    kernel._helion_cute_fastpaths = table  # type: ignore[attr-defined]
     return [
         weakref.ref(launcher._compiled.jit_module),
         weakref.ref(launcher._capi_compiled.jit_module),
@@ -227,6 +241,7 @@ def _released(kernel: object) -> bool:
         kernel._helion_cute_compiled_launchers == {}  # type: ignore[attr-defined]
         and not hasattr(kernel, "_helion_cute_last_launch_cache")
         and not hasattr(kernel, "_helion_cute_fastpath")
+        and not hasattr(kernel, "_helion_cute_fastpaths")
     )
 
 
@@ -404,20 +419,28 @@ def test_release_drops_the_relaunch_state_the_launcher_sets() -> None:
     launcher sets and reads a kernel's relaunch state under the constants
     the drop goes by, and those are the attributes the launch tests find on
     a kernel the launcher launched and clear to make it launch afresh
-    (``test_cute_fast_relaunch.py``)."""
+    (``test_cute_fast_relaunch.py``).  The table of every fast relaunch
+    state, one per launch metadata, holds compiled executors as the current
+    state does, so it goes with it."""
+    # (The table goes before the current state:
+    # ``test_cute_relaunch_table.py`` launches between the two.)
     assert launch_caches.RELAUNCH_STATE_ATTRIBUTES == (
         launch_caches.LAST_LAUNCH_CACHE_ATTRIBUTE,
+        launch_caches.FASTPATHS_ATTRIBUTE,
         launch_caches.FASTPATH_ATTRIBUTE,
     )
     assert launch_caches.RELAUNCH_STATE_ATTRIBUTES == (
         "_helion_cute_last_launch_cache",
+        "_helion_cute_fastpaths",
         "_helion_cute_fastpath",
     )
     assert launcher._LAST_LAUNCH_CACHE_ATTRIBUTE == "_helion_cute_last_launch_cache"
     assert launcher._FASTPATH_ATTRIBUTE == "_helion_cute_fastpath"
+    assert launcher._FASTPATHS_ATTRIBUTE == "_helion_cute_fastpaths"
     kernel = SimpleNamespace(
         _helion_cute_last_launch_cache=object(),
         _helion_cute_fastpath=object(),
+        _helion_cute_fastpaths=object(),
         _helion_cute_launch_arg_cache={},
     )
     launch_caches.drop_relaunch_state(kernel)

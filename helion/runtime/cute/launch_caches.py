@@ -46,6 +46,16 @@ if TYPE_CHECKING:
 # Keep the per-kernel launch-argument cache small: production kernels normally
 # relaunch one or two stable tensor signatures, while autotune may probe many.
 LAUNCH_ARG_CACHE_LIMIT = 8
+# The fast relaunch states a kernel keeps, one per launch metadata
+# (``fast_relaunch.FastRelaunchTable``): one binding serves every batch size
+# of a specialization bucket (32 sizes for 33..64 sequences), and a Kernel
+# keeps 64 prepared calls, so a shape that dispatches without a bind can
+# relaunch without marshalling too.  A state of the paged kernel holds up to
+# about 48 KiB of host memory with its key (37 KiB of Python objects, up to
+# 8 KiB more that the C allocator holds, and a key of about 3 KB), about
+# 3 MiB at the bound, reached only by 64 recurring metadata of one kernel
+# object.
+FAST_RELAUNCH_STATE_LIMIT = 64
 GROUPED_STATIC_METADATA_CACHE_LIMIT = 8
 DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT = 8
 
@@ -53,13 +63,21 @@ GroupedLaunchContext = tuple[str, int | None, object, int | None]
 
 # The attributes of a kernel object in which the launcher keeps the state of
 # its fast relaunch: the last launch's marshalled arguments with the compiled
-# function they were made for, and that function's executor with its packed
-# C arguments. Both refer to a compiled function, so to its CUDA library.
-# The launcher sets and reads the state under these names and no spelling of
-# its own, so what ``drop_relaunch_state`` forgets is what the launcher keeps.
+# function they were made for, the fast relaunch state that served last (an
+# executor with its packed C arguments), and the table of every such state,
+# one per launch metadata. All refer to compiled functions, so to their CUDA
+# libraries. The launcher sets and reads the state under these names and no
+# spelling of its own, so what ``drop_relaunch_state`` forgets is what the
+# launcher keeps. The table goes before the current state: a first launch
+# builds a table only when the kernel has no current state.
 LAST_LAUNCH_CACHE_ATTRIBUTE = "_helion_cute_last_launch_cache"
 FASTPATH_ATTRIBUTE = "_helion_cute_fastpath"
-RELAUNCH_STATE_ATTRIBUTES = (LAST_LAUNCH_CACHE_ATTRIBUTE, FASTPATH_ATTRIBUTE)
+FASTPATHS_ATTRIBUTE = "_helion_cute_fastpaths"
+RELAUNCH_STATE_ATTRIBUTES = (
+    LAST_LAUNCH_CACHE_ATTRIBUTE,
+    FASTPATHS_ATTRIBUTE,
+    FASTPATH_ATTRIBUTE,
+)
 
 
 def drop_relaunch_state(cute_kernel: object) -> None:
@@ -67,7 +85,16 @@ def drop_relaunch_state(cute_kernel: object) -> None:
     marshals its arguments again and builds the state anew. For an owner
     that unloads the kernel's compiled functions
     (``CompiledCuteLauncher.release_kernel``): a relaunch from that state
-    would run code that is no longer loaded."""
+    would run code that is no longer loaded.
+
+    The owner calls it where no launch of the kernel runs, as the
+    autotuner's benchmark worker does at the end of a job: ``release_kernel``
+    unloads the libraries first, and a launch running meanwhile could
+    relaunch unloaded code whatever this function does. Short of that, the
+    order of the names and the launcher's check that the table is still the
+    kernel's before it makes one of its states current leave a racing launch
+    only the moment between that check and the store to put a dropped state
+    back."""
     for name in RELAUNCH_STATE_ATTRIBUTES:
         with suppress(AttributeError):
             delattr(cute_kernel, name)
