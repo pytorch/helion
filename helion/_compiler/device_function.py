@@ -1735,8 +1735,10 @@ class DeviceFunction:
 
     def described_tensors(self) -> list[torch.Tensor]:
         """The tensors a tensor descriptor reaches: host descriptor arguments'
-        and those the preamble makes (``tl.make_tensor_descriptor``, no kernel
-        argument)."""
+        and those the device makes (``tl.make_tensor_descriptor``, no kernel
+        argument), in the preamble or, for one whose shape folds a dynamic
+        bound, in the body that holds the access. A tensor is listed once per
+        descriptor, so one reached through several is listed several times."""
         return [arg.fake_value for arg in self._tensor_descriptor_args.values()]
 
     def tensor_descriptor_arg(

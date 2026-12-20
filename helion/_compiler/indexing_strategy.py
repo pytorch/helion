@@ -812,7 +812,7 @@ def index_axes(
 def subscript_index_axes(
     index: Sequence[object],
     fx_node: torch.fx.Node | None = None,
-) -> tuple[dict[int, list[int | None]], int] | None:
+) -> tuple[dict[int, list[int | None]], int]:
     """For each tensor index in ``index``, by its subscript position, return
     the output axis each of its dims runs along (None: none) and the total
     output rank laid out by ``SubscriptIndexing.compute_shape``."""
@@ -2048,6 +2048,11 @@ def _resolve_node_ast(
         if found and isinstance(recorded, ast.AST):
             outer_result = recorded
         elif target.op == "placeholder":
+            # A placeholder of an enclosing graph has no recorded result: its
+            # value is the copy ``codegen_call_with_graph`` assigned on entry
+            # to that graph (``x_copy = x``), recorded as owned by the
+            # placeholder. Each copy gets a fresh name that nothing reassigns
+            # (SSA), so the last one's target names the value in that body.
             owned = state.codegen.statements_owned_by_node(target)
             if (
                 owned
@@ -3652,12 +3657,16 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             #
             # Returns {0: <AST for group_end>} (dim 1 matches N statically),
             # eliminating the software mask / tl.where by folding both bounds
-            # into the descriptor shape:
-            #   bound_0 = tl.minimum(group_end, total_M)
+            # into the descriptor shape (``DeviceFunction.tensor_descriptor_arg``):
+            #   desc_raw_bound = tl.minimum(tl.cast(group_end, tl.int64), total_M)
+            #   desc_bound = tl.cast(tl.maximum(desc_raw_bound, 1), tl.int32)
             #   out_desc = tl.make_tensor_descriptor(
-            #       out, [bound_0, N], [stride_0, 1], [BM, BN]
+            #       out, [desc_bound, N], [stride_0, 1], [BM, BN]
             #   )
             #   out_desc.store([base_row, base_col], val)
+            # A descriptor dimension is at least 1, so a bound of zero or less
+            # is clamped to 1 and ``descriptor_box_live`` keeps the box dead
+            # through its ``desc_raw_bound > 0`` term.
         """
         from ..language import view_ops
 
@@ -3667,10 +3676,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         assert isinstance(index_nodes, (list, tuple))
         mask_node = fx_node.args[3 if for_store else 2]
 
-        resolved_axes = subscript_index_axes(subscript, fx_node)
-        if resolved_axes is None:
-            return None
-        index_axes, output_rank = resolved_axes
+        axes_by_position, output_rank = subscript_index_axes(subscript, fx_node)
 
         dims_by_index_and_axis: dict[
             tuple[object, int], tuple[int, int | torch.SymInt]
@@ -3681,7 +3687,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 continue
             if (
                 isinstance(k, torch.Tensor)
-                and (dims := index_axes.get(pos)) is not None
+                and (dims := axes_by_position.get(pos)) is not None
                 and len(dims) == 1
                 and (axis := dims[0]) is not None
                 and _contiguous_integer_tensor_index_at(state, k, pos) is not None

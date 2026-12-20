@@ -31,7 +31,7 @@ Five kernels are provided:
    group, ``B[g]``, as in a Mixture-of-Experts layer.
 5) ``grouped_gemm_jagged_persistent_round_robin`` - the persistent kernel in
    the form tuned for the Triton backend: tiles dealt round-robin across
-   groups, up to 256x256.
+   groups.
 """
 
 # %%
@@ -372,20 +372,22 @@ def grouped_gemm_jagged_persistent_round_robin(
 
     - The tiles of all groups, one group after the other, are dealt to the
       workers round-robin, so that groups with fewer tiles than there are
-      workers do not all land on the low-numbered workers, and each worker
-      steps only through the tiles it takes. Each group's deal starts after
-      a count of the earlier groups' tiles, ``group_start // BLOCK_M`` row
-      tiles per column of tiles: exact when their sizes are multiples of
-      ``BLOCK_M``, and low otherwise, so that groups of fewer rows than
-      ``BLOCK_M`` can start on the same workers.
-    - Tiles range up to 256x256 (large bf16 GEMMs want 256-wide tiles on AMD
-      MI350).
+      workers do not all land on the low-numbered workers. Each group's deal
+      starts after a count of the earlier groups' tiles,
+      ``group_start // BLOCK_M`` row tiles per column of tiles: exact when
+      their sizes are multiples of ``BLOCK_M``, and low otherwise, so that
+      groups of fewer rows than ``BLOCK_M`` can start on the same workers.
+    - A group's tiles are numbered down one column of row tiles after the
+      other, without the ``group_m`` swizzle.
     - The output is allocated with ``torch.empty`` instead of ``torch.zeros``:
       every output element of a group is stored by exactly one tile.
 
-    ``grouped_gemm_jagged_persistent`` keeps its schedule, which the CuTe
-    backend's segmented-matmul normalization reads back as a per-group tile
-    loop.
+    In both kernels a worker steps only through the tiles it takes, and tiles
+    range up to 256x256 (large bf16 GEMMs want 256-wide tiles on AMD MI350).
+
+    ``grouped_gemm_jagged_persistent`` deals each group's tiles on their own,
+    a schedule that the CuTe backend's segmented-matmul normalization reads
+    back as a per-group tile loop.
 
     Args:
         A_packed: Packed A, concatenated by rows across groups, ``[sum(M_i), K]``.
