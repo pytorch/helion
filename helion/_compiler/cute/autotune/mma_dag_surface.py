@@ -98,6 +98,7 @@ from ..cute_mma_dag import MMA_DAG_STORE_CHOICES
 from ..cute_mma_dag import MMA_DAG_STORE_DIRECT
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_STAGED
+from ..cute_mma_dag import MMA_DAG_STORE_TMA
 from ..cute_mma_dag import MMA_DAG_TCGEN05
 from ..cute_mma_dag import MMA_DAG_UNROLL_CHOICES
 from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
@@ -114,6 +115,7 @@ from ..cute_mma_dag import epilogue_knob_admitted
 from ..cute_mma_dag import fixup_admitted
 from ..cute_mma_dag import mma_dag_aux_reason
 from ..cute_mma_dag import mma_dag_epilogue_reason
+from ..cute_mma_dag import mma_dag_loads_choices
 from ..cute_mma_dag import mma_dag_lookahead_reason
 from ..cute_mma_dag import mma_dag_lowers_some_config
 from ..cute_mma_dag import mma_dag_pass_warps_reason
@@ -737,8 +739,11 @@ def enable_cute_mma_dag_search(
             config_spec.cute_mma_dag_value_metadata_read_overlap = EnumFragment(
                 choices=(False, True)
             )
-    config_spec.cute_mma_dag_loads = EnumFragment(choices=MMA_DAG_LOADS_CHOICES)
-    if facts.tma_ring:
+    # (Below sm_90 the warp mode has no bulk tensor copies: its tiles go by
+    # packets alone, and the TMA ring's slot release has no subject.)
+    loads = mma_dag_loads_choices(config_spec.target_device_capability)
+    config_spec.cute_mma_dag_loads = EnumFragment(choices=loads)
+    if facts.tma_ring and MMA_DAG_LOADS_TMA in loads:
         config_spec.cute_mma_dag_slot_release = EnumFragment(
             choices=MMA_DAG_SLOT_RELEASE_CHOICES
         )
@@ -1808,9 +1813,14 @@ def _normalize_cute_mma_dag(
             continue
         value = config.setdefault(key, fragment.default())
         # The store knob accepts ``tma`` by name, off the search fragment
-        # until its effect is measured.
+        # until its effect is measured; the loads knob accepts ``tma`` where
+        # the target has no TMA (pinned below).
         accepted = (
-            MMA_DAG_STORE_ACCEPTED if key == MMA_DAG_STORE_KEY else fragment.choices
+            MMA_DAG_STORE_ACCEPTED
+            if key == MMA_DAG_STORE_KEY
+            else MMA_DAG_LOADS_CHOICES
+            if key == MMA_DAG_LOADS_KEY
+            else fragment.choices
         )
         if value not in accepted or type(value) is bool:
             if fix_invalid:
@@ -1819,6 +1829,15 @@ def _normalize_cute_mma_dag(
                 raise InvalidConfig(
                     f"{key} must be one of {fragment.choices!r}, got {value!r}"
                 )
+    assert config_spec.cute_mma_dag_loads is not None
+    loads_choices = config_spec.cute_mma_dag_loads.choices
+    if MMA_DAG_LOADS_TMA not in loads_choices:
+        # No bulk tensor copies below sm_90 (``mma_dag_loads_choices``): the
+        # tiles load by packets, and the ``tma`` snapshot stores are the
+        # staged ones.
+        config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_LANE
+        if config[MMA_DAG_STORE_KEY] == MMA_DAG_STORE_TMA:
+            config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_STAGED
     for key, fragment, default in (
         (MMA_DAG_V_LAG_KEY, config_spec.cute_mma_dag_v_lag, 0),
         (
@@ -1956,7 +1975,7 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
         config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
         _pin_paired_knobs(config)
-        config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+        config[MMA_DAG_LOADS_KEY] = loads_choices[0]
         config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
         config[MMA_DAG_UNROLL_KEY] = 1
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
@@ -2014,7 +2033,7 @@ def _normalize_cute_mma_dag(
     loads = (
         cast("str", config[MMA_DAG_LOADS_KEY])
         if facts.tma_ring or facts.fixed_derived
-        else MMA_DAG_LOADS_CHOICES[0]
+        else cast("str", loads_choices[0])
     )
     if (
         facts.owner_only
@@ -2343,7 +2362,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
             config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
-            config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+            config[MMA_DAG_LOADS_KEY] = loads_choices[0]
             config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
             config[MMA_DAG_UNROLL_KEY] = 1
             config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
@@ -2485,7 +2504,7 @@ def _normalize_cute_mma_dag(
     else:
         loads_subject = facts.tma_ring or facts.fixed_derived
     if not loads_subject:
-        config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+        config[MMA_DAG_LOADS_KEY] = loads_choices[0]
     # The slot release has a subject in the warp mode's TMA ring at two
     # stages or more (the emitter decides per ring whether it applies).
     if (
@@ -2523,7 +2542,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
             config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
-            config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+            config[MMA_DAG_LOADS_KEY] = loads_choices[0]
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
             config[MMA_DAG_LOOKAHEAD_KEY] = MMA_DAG_LOOKAHEAD_OFF
             config[MMA_DAG_PERSISTENT_KEY] = 0
@@ -2707,9 +2726,12 @@ def _normalize_mma_dag_owned_fields(
         # A hinted tile keeps its cp.async packets under either loads
         # route (``plan_tma``): a ``lane`` config hinting every tile a
         # tensor map could fetch renders the ``tma`` config's kernel
-        # when no fixed epilogue tile tells them apart -- one identity.
+        # when no fixed epilogue tile tells them apart -- one identity
+        # (``tma`` where the target has it).
+        assert config_spec.cute_mma_dag_loads is not None
         if (
             config[MMA_DAG_KEY] == MMA_DAG_WARP
+            and MMA_DAG_LOADS_TMA in config_spec.cute_mma_dag_loads.choices
             and config.get(MMA_DAG_LOADS_KEY) == MMA_DAG_LOADS_LANE
             and facts.tma_slots
             and not facts.fixed_derived
