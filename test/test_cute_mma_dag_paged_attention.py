@@ -1955,3 +1955,96 @@ def test_tensor_memory_tiles() -> None:
         _normalized(
             block_sizes=[32, 4, 8], cute_mma_dag="tcgen05", cute_mma_dag_stages=2
         )
+
+
+def _repaired(**config: object) -> dict[str, object]:
+    """``config`` as the search normalizes it (``fix_invalid``)."""
+    bound = _bound()
+    normalized = dict(helion.Config(**config).config)
+    with cpu_target(), bound.env:
+        bound.config_spec.normalize(normalized, _fix_invalid=True)
+    return normalized
+
+
+# Eight warps over 32 tokens (128 rows) at two pages a tile, six ring slots:
+# the warp mode's operand tiles fit in shared memory under the layout
+# solver's routes, and exchanging the two P @ V fragments through shared
+# memory as well (``cute_mma_dag_exchange='smem'``) adds 16 KiB.
+_SMEM_EXCHANGE = {
+    "block_sizes": [32, 4, 2],
+    "cute_mma_dag": "warp",
+    "cute_mma_dag_warps": 8,
+    "cute_mma_dag_stages": 6,
+    "cute_mma_dag_exchange": "smem",
+}
+
+
+def test_shared_memory_exchange_counts_in_the_warp_mode() -> None:
+    # The planner would refuse the config ("246272 B of shared memory exceed
+    # the capacity"): normalization refuses it, or, as the search does,
+    # exchanges through registers where they serve and keeps the tile.
+    with pytest.raises(
+        helion.exc.InvalidConfig,
+        match=r"cute_mma_dag_exchange='smem': 6 stages of operand tiles need "
+        r"246272 B of shared memory \(capacity 232448\)",
+    ):
+        _normalized(**_SMEM_EXCHANGE)
+    repaired = _repaired(**_SMEM_EXCHANGE)
+    assert repaired["cute_mma_dag_exchange"] == "auto"
+    assert repaired["block_sizes"] == [32, 4, 2]
+    assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (8, 6)
+    assert "_helion_mma_dag" in _source(**repaired)
+    # At four slots the exchange tiles fit: the config is left as it is.
+    fits = {**_SMEM_EXCHANGE, "cute_mma_dag_stages": 4}
+    assert _normalized(**fits)["cute_mma_dag_exchange"] == "smem"
+    assert _repaired(**fits)["cute_mma_dag_exchange"] == "smem"
+
+
+def test_repaired_tile_keeps_a_shared_memory_exchange_that_fits() -> None:
+    # One warp cannot run 32 tokens (128 rows): the config is refused, and
+    # its repair, which searches under the solver's routes, returns a tile,
+    # warps and stages (patched in: [32, 4, 2] at eight warps).  The
+    # exchange is judged at that tile: it stays ``smem`` where its tiles fit
+    # beside the tile's (four slots) and takes the solver's routes where
+    # they do not (six).
+    config = {**_SMEM_EXCHANGE, "block_sizes": [32, 4, 4], "cute_mma_dag_warps": 1}
+    tile = dict(
+        zip(_bound().config_spec.block_sizes.valid_block_ids(), [32, 4, 2], strict=True)
+    )
+    for stages, exchange in ((6, "auto"), (4, "smem")):
+        with patch.object(dag, "mma_dag_repair", return_value=(tile, 8, stages)):
+            repaired = _repaired(**config)
+        assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (
+            8,
+            stages,
+        )
+        assert repaired["cute_mma_dag_exchange"] == exchange
+
+
+def test_unnamed_stages_are_chosen_under_the_shared_memory_exchange() -> None:
+    # A config that names the exchange but not the stages takes the deepest
+    # ring that runs its tile under that exchange: four slots, where the
+    # solver's routes would take six.  Where none runs it with the exchange
+    # tiles (six stages named, the warps left out), the warps are chosen
+    # under the solver's routes, and the exchange is judged at them:
+    # refused, or as the search normalizes it, the solver's routes.
+    exchange = {
+        key: value
+        for key, value in _SMEM_EXCHANGE.items()
+        if key != "cute_mma_dag_stages"
+    }
+    for normalized in (_normalized(**exchange), _repaired(**exchange)):
+        assert normalized["cute_mma_dag_stages"] == 4
+        assert normalized["cute_mma_dag_exchange"] == "smem"
+    exchange.pop("cute_mma_dag_warps")
+    assert _normalized(**exchange)["cute_mma_dag_stages"] == 4
+    six = {**exchange, "cute_mma_dag_stages": 6}
+    with pytest.raises(
+        helion.exc.InvalidConfig,
+        match=r"cute_mma_dag_exchange='smem': 6 stages of operand tiles need "
+        r"246272 B of shared memory \(capacity 232448\)",
+    ):
+        _normalized(**six)
+    repaired = _repaired(**six)
+    assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (8, 6)
+    assert repaired["cute_mma_dag_exchange"] == "auto"

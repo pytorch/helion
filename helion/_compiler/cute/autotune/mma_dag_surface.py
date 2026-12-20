@@ -45,8 +45,10 @@ from ..cute_mma_dag import MMA_DAG_EPILOGUE_KEY
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_ROW
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_SPLIT
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_STREAMED
+from ..cute_mma_dag import MMA_DAG_EXCHANGE_AUTO
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_KEY
+from ..cute_mma_dag import MMA_DAG_EXCHANGE_SMEM
 from ..cute_mma_dag import MMA_DAG_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_OFF
@@ -178,6 +180,7 @@ if TYPE_CHECKING:
 
     from ....autotuner.config_spec import ConfigSpec
     from ....runtime.config import Config
+    from ..cute_mma_dag import Reason
     from ..paged_attention_transport import PagedAttentionScheduleFacts
 
 
@@ -188,18 +191,25 @@ if TYPE_CHECKING:
 # tile through ``mma_dag_config_reason`` with ``dropped`` at the defaults of
 # that function's parameters; the first probe that admits names the knob,
 # and the tile stays.  The order is policy, not derived from the refusal
-# (a budget sum names no single knob): the MMA warp's barriers first (they
+# (a budget sum names no single knob): the warp mode's shared-memory
+# exchange of every fragment operand first (its tiles beside the register
+# routes' are shared memory the solver's routes fit; later probes keep the
+# config's exchange), the MMA warp's barriers (they
 # overflow the shared memory the chain schedule fits, or the streamed
 # loops' accumulators live in registers at this tile), the persistent
 # layout (a region program's root items beside the frames), the aux rings
 # (shared memory or the per-thread cap the register prefetch fits), the
 # lookahead's doubled dot slot (tensor memory the program order fits), the
 # split epilogue's budget or layout (and the schedule with it), the pass
-# route's ring tiles last.  A later probe drops the earlier knobs too,
-# whether or not they are set: a config with the MMA warp that only the
-# persistent drop admits keeps the warp.  The derived probe keeps the
-# epilogue and the lookahead at the config's values.
+# route's ring tiles last.  A later probe drops the earlier knobs too (but
+# the exchange), whether or not they are set; the shed resets its own knob
+# and keeps the earlier ones where the tile takes them beside that reset (a
+# config with the MMA warp that only the persistent drop admits keeps the
+# warp where it fits with one tile per CTA), and otherwise resets them as
+# well, as the probe judged them.  The derived probe keeps the epilogue and
+# the lookahead at the config's values.
 _MMA_DAG_KNOB_PROBE_DEFAULTS: dict[str, object] = {
+    MMA_DAG_EXCHANGE_KEY: MMA_DAG_EXCHANGE_AUTO,
     MMA_DAG_PASS_WARPS_KEY: MMA_DAG_PASS_WARPS_OFF,
     MMA_DAG_PERSISTENT_KEY: False,
     MMA_DAG_AUX_KEY: MMA_DAG_AUX_CHOICES[0],
@@ -210,6 +220,12 @@ _MMA_DAG_KNOB_PROBE_DEFAULTS: dict[str, object] = {
 _MMA_DAG_KNOB_DROPS: tuple[
     tuple[str, object | None, tuple[str, ...], dict[str, object]], ...
 ] = (
+    (
+        MMA_DAG_EXCHANGE_KEY,
+        MMA_DAG_EXCHANGE_SMEM,
+        (MMA_DAG_EXCHANGE_KEY,),
+        {MMA_DAG_EXCHANGE_KEY: MMA_DAG_EXCHANGE_AUTO},
+    ),
     (
         MMA_DAG_PASS_WARPS_KEY,
         MMA_DAG_PASS_WARPS_MMA,
@@ -1981,6 +1997,24 @@ def _normalize_cute_mma_dag(
             sizes_by_block[block_id] = block_sizes[
                 config_spec.block_sizes.block_id_to_index(block_id)
             ]
+    # The routes that decide which tiles the warp planner allocates under
+    # ``exchange='smem'`` (``mma_dag_warp_smem``), as the config runs them:
+    # a knob without a subject is pinned to its first choice below.
+    exchange = (
+        cast("str", config[MMA_DAG_EXCHANGE_KEY])
+        if facts.identity_candidates
+        else MMA_DAG_EXCHANGE_CHOICES[0]
+    )
+    store = (
+        cast("str", config[MMA_DAG_STORE_KEY])
+        if facts.staging or facts.element_staging
+        else MMA_DAG_STORE_CHOICES[0]
+    )
+    loads = (
+        cast("str", config[MMA_DAG_LOADS_KEY])
+        if facts.tma_ring or facts.fixed_derived
+        else MMA_DAG_LOADS_CHOICES[0]
+    )
     if (
         facts.owner_only
         and MMA_DAG_KEY in unnamed
@@ -2032,17 +2066,36 @@ def _normalize_cute_mma_dag(
         and config[MMA_DAG_KEY] == MMA_DAG_WARP
     ):
         # ... and the warps and stages that run them in the warp mode
-        # elsewhere.
+        # elsewhere, under the config's routes; where none does under its
+        # exchange, under the solver's (the exchange is judged below).
+        named_warps = (
+            None
+            if MMA_DAG_WARPS_KEY in unnamed
+            else cast("int", config[MMA_DAG_WARPS_KEY])
+        )
+        named_stages = (
+            None
+            if MMA_DAG_STAGES_KEY in unnamed
+            else cast("int", config[MMA_DAG_STAGES_KEY])
+        )
         chosen = mma_dag_owner_knobs(
             facts,
             sizes_by_block,
-            None
-            if MMA_DAG_WARPS_KEY in unnamed
-            else cast("int", config[MMA_DAG_WARPS_KEY]),
-            None
-            if MMA_DAG_STAGES_KEY in unnamed
-            else cast("int", config[MMA_DAG_STAGES_KEY]),
+            named_warps,
+            named_stages,
+            exchange=exchange,
+            store=store,
+            loads=loads,
         )
+        if chosen is None and exchange != MMA_DAG_EXCHANGE_AUTO:
+            chosen = mma_dag_owner_knobs(
+                facts,
+                sizes_by_block,
+                named_warps,
+                named_stages,
+                store=store,
+                loads=loads,
+            )
         if chosen is not None:
             config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY] = chosen
     warps, stages = config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY]
@@ -2164,11 +2217,15 @@ def _normalize_cute_mma_dag(
         persistent=persistent > 0,
         pass_warps=pass_warps,
         chain_groups=chain_groups,
+        exchange=exchange,
+        store=store,
+        loads=loads,
     )
     # A refused tile sheds knobs before the tile itself is repaired
     # (``_MMA_DAG_KNOB_DROPS``): the first knob whose probe admits the
     # tile is reset; the tile stays.
     knobs: dict[str, object] = {
+        MMA_DAG_EXCHANGE_KEY: exchange,
         MMA_DAG_DERIVED_KEY: derived,
         MMA_DAG_EPILOGUE_KEY: epilogue,
         MMA_DAG_LOOKAHEAD_KEY: lookahead,
@@ -2176,6 +2233,27 @@ def _normalize_cute_mma_dag(
         MMA_DAG_PERSISTENT_KEY: persistent > 0,
         MMA_DAG_PASS_WARPS_KEY: pass_warps,
     }
+
+    def knob_reason(values: dict[str, object]) -> Reason | None:
+        """The refusal of the tile with the shed knobs at ``values``."""
+        return mma_dag_config_reason(
+            facts,
+            sizes_by_block,
+            warps,
+            stages,
+            mode,
+            cast("str", values[MMA_DAG_DERIVED_KEY]),
+            epilogue=cast("str", values[MMA_DAG_EPILOGUE_KEY]),
+            lookahead=cast("str", values[MMA_DAG_LOOKAHEAD_KEY]),
+            aux=cast("str", values[MMA_DAG_AUX_KEY]),
+            persistent=cast("bool", values[MMA_DAG_PERSISTENT_KEY]),
+            pass_warps=cast("str", values[MMA_DAG_PASS_WARPS_KEY]),
+            chain_groups=chain_groups,
+            exchange=cast("str", values[MMA_DAG_EXCHANGE_KEY]),
+            store=store,
+            loads=loads,
+        )
+
     for key, on_value, dropped, resets in _MMA_DAG_KNOB_DROPS:
         if reason is None:
             break
@@ -2183,24 +2261,12 @@ def _normalize_cute_mma_dag(
         shed = value == on_value if on_value is not None else bool(value)
         if not shed:
             continue
-        probe = {
-            **knobs,
-            **{knob: _MMA_DAG_KNOB_PROBE_DEFAULTS[knob] for knob in dropped},
-        }
         if (
-            mma_dag_config_reason(
-                facts,
-                sizes_by_block,
-                warps,
-                stages,
-                mode,
-                cast("str", probe[MMA_DAG_DERIVED_KEY]),
-                epilogue=cast("str", probe[MMA_DAG_EPILOGUE_KEY]),
-                lookahead=cast("str", probe[MMA_DAG_LOOKAHEAD_KEY]),
-                aux=cast("str", probe[MMA_DAG_AUX_KEY]),
-                persistent=cast("bool", probe[MMA_DAG_PERSISTENT_KEY]),
-                pass_warps=cast("str", probe[MMA_DAG_PASS_WARPS_KEY]),
-                chain_groups=chain_groups,
+            knob_reason(
+                {
+                    **knobs,
+                    **{knob: _MMA_DAG_KNOB_PROBE_DEFAULTS[knob] for knob in dropped},
+                }
             )
             is not None
         ):
@@ -2208,6 +2274,21 @@ def _normalize_cute_mma_dag(
         if not fix_invalid:
             raise InvalidConfig(f"{key}={value!r}: {reason}")
         config.update(resets)
+        if not set(dropped) <= resets.keys() and (
+            knob_reason(
+                {
+                    **knobs,
+                    **{knob: _MMA_DAG_KNOB_PROBE_DEFAULTS[knob] for knob in resets},
+                }
+            )
+            is not None
+        ):
+            # The probe judged the knobs ahead of this one at their
+            # defaults, and the tile does not take them beside this knob's
+            # reset: they go too, as the probe ran.
+            for earlier, _on_value, _dropped, earlier_resets in _MMA_DAG_KNOB_DROPS:
+                if earlier in dropped:
+                    config.update(earlier_resets)
         reason = None
     derived = cast("str", config[MMA_DAG_DERIVED_KEY])
     if reason is not None:
@@ -2316,6 +2397,25 @@ def _normalize_cute_mma_dag(
         ):
             # (The repair searched under the exchange route.)
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
+        if (
+            config[MMA_DAG_KEY] == MMA_DAG_WARP
+            and exchange != MMA_DAG_EXCHANGE_AUTO
+            and mma_dag_config_reason(
+                facts,
+                new_sizes,
+                config[MMA_DAG_WARPS_KEY],
+                config[MMA_DAG_STAGES_KEY],
+                MMA_DAG_WARP,
+                cast("str", config[MMA_DAG_DERIVED_KEY]),
+                exchange=exchange,
+                store=store,
+                loads=loads,
+            )
+            is not None
+        ):
+            # (... and under the solver's routes: where the repaired tile's
+            # exchange tiles do not fit beside them, the solver's routes.)
+            config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_AUTO
     if config[MMA_DAG_CLUSTER_KEY] == 1:
         # The whole axis in one CTA: the combine mode has no subject.
         config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_CLUSTER

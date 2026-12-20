@@ -1754,6 +1754,333 @@ def test_a_tma_ring_whose_barriers_do_not_fit_keeps_its_packets() -> None:
         assert "md_full" not in _kernel_body(_source(bound, configs[6]))
 
 
+def test_a_shared_memory_exchange_is_charged_what_its_plan_allocates() -> None:
+    # The delta rule's state pass at a 64-column tile, 8 warps, 4 stages:
+    # ``cute_mma_dag_exchange='smem'`` adds the exchange tiles of the
+    # fragments the layout solver routes through registers.  With the carry
+    # snapshot stored from the fragments (``store='direct'``) the plan
+    # allocates no staging tile and takes 204800 B: the config is kept.
+    # Staged, the snapshot's tile brings it to 237568 B, over the B200's
+    # 232448: refused under the plan's count, and repaired to the solver's
+    # routes, which fit.
+    bound = _bind_fwd_h_delta(dv=128)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    for store, smem in (("direct", 204800), ("staged", 237568)):
+        config = _config(
+            64,
+            warps=8,
+            stages=4,
+            cute_mma_dag_exchange="smem",
+            cute_mma_dag_store=store,
+        )
+        sizes = list(
+            _plan_of(
+                bound, _config(64, warps=8, stages=4, cute_mma_dag_store=store)
+            ).sizes
+        )
+        assert (
+            dag.mma_dag_planned_smem(
+                facts,
+                sizes,
+                4,
+                8,
+                derived="exchange",
+                aux="register",
+                exchange="smem",
+                store=store,
+                loads="lane",
+            )
+            == smem
+        )
+        if store == "direct":
+            assert _plan_of(bound, config).smem_bytes == smem
+            with bound.env:
+                kept = spec.normalized_config(config)
+            assert kept.config["cute_mma_dag_exchange"] == "smem"
+            continue
+        with (
+            bound.env,
+            pytest.raises(
+                InvalidConfig,
+                match=r"cute_mma_dag_exchange='smem': 4 stages of operand tiles need "
+                r"237568 B of shared memory \(capacity 232448\)",
+            ),
+        ):
+            spec.normalized_config(config)
+        repaired = dict(config.config)
+        with bound.env:
+            spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["cute_mma_dag_exchange"] == "auto"
+        assert (repaired["cute_mma_dag_warps"], repaired["cute_mma_dag_stages"]) == (
+            8,
+            4,
+        )
+        assert _plan_of(bound, helion.Config(**repaired)).smem_bytes == 196608
+
+
+def test_a_converted_operands_raw_tile_is_charged_where_cp_async_stages_it() -> None:
+    # The WY transform widens its bf16 k and v tiles into fp32 operand
+    # tiles.  Where cp.async can stage v the plan keeps v's raw tile beside
+    # the operand's ring; a view of v that starts four columns into wider
+    # rows (8 bytes past a 16-byte boundary) takes the synchronous pass,
+    # which stages no raw tile.  At this tile v's loop frame is the
+    # largest, so under ``cute_mma_dag_exchange='smem'`` the raw tile
+    # decides the plan's shared memory, and ``mma_dag_planned_smem``
+    # charges it only where cp.async can stage the source.
+    t = _tensors3()
+    bhn, c, _d = t["q"].shape
+    dv = t["v"].shape[2]
+    sliced = torch.empty((bhn, c, dv + 8), dtype=torch.bfloat16, device=CPU_DEVICE)
+    beta = torch.empty((bhn, c), dtype=torch.float32, device=CPU_DEVICE)
+    config = _config(16, 16, 128, warps=4, stages=2, cute_mma_dag_exchange="smem")
+    for v, staged, smem in ((t["v"], True, 98304), (sliced[..., 4:-4], False, 81920)):
+        bound = _bind(
+            "chunk_fwd_wy_delta_helion",
+            (t["q"], v, beta, None, None, None, False, False),
+        )
+        facts = bound.config_spec.cute_mma_dag_facts
+        assert facts is not None
+        # (k's raw tile is staged in both.)
+        assert [tile.source_async for tile in facts.tiles if tile.source_bytes] == [
+            True,
+            staged,
+        ]
+        plan = _plan_of(bound, config)
+        assert plan.smem_bytes == smem
+        assert (
+            dag.mma_dag_planned_smem(
+                facts,
+                list(plan.sizes),
+                2,
+                4,
+                derived="exchange",
+                aux="register",
+                exchange="smem",
+                store="staged",
+                loads="lane",
+            )
+            == smem
+        )
+
+
+def test_a_shared_memory_exchange_leaves_an_element_store_to_the_fragments() -> None:
+    # The chunk output kernel at DV = 49 writes its 98-byte output rows
+    # element by element, through a shared staging tile where that fits
+    # beside the plan's other tiles (``plan_mma_dag``).  At [1, 16, 16],
+    # 4 warps and one stage those take 6656 B under the solver's routes and
+    # 10240 B under ``cute_mma_dag_exchange='smem'``; the staging tile
+    # takes 2048 B.  On a model with 11 KiB of shared memory per CTA the
+    # staging tile fits beside the first and not beside the second: under
+    # ``smem`` the store goes out from the fragments, and the exchange
+    # stays.
+    with patch_target_facts(smem_capacity_bytes=11 * 1024):
+        bound = _bind_fwd_o(dv=49)
+        facts = bound.config_spec.cute_mma_dag_facts
+        assert facts is not None
+        assert facts.element_staging == ((3, 2, 2),)
+        assert facts.identity_candidates
+        for exchange, smem, staged in (
+            ("auto", 6656 + 2048, True),
+            ("smem", 10240, False),
+        ):
+            config = _config(
+                1, 16, 16, warps=4, stages=1, cute_mma_dag_exchange=exchange
+            )
+            with bound.env:
+                normalized = bound.config_spec.normalized_config(config)
+            assert normalized.config["cute_mma_dag_exchange"] == exchange
+            plan = _plan_of(bound, config)
+            assert plan.smem_bytes == smem
+            assert bool(plan.element_stores) is staged
+            body = _kernel_body(_source(bound, config))
+            assert (f"{RT}.copy_s2g_b16(" in body) is staged
+            assert (f"{RT}.stg_bf16(" in body) is not staged
+
+
+def test_a_shed_knob_takes_the_knobs_its_probe_dropped_where_the_tile_needs_it() -> (
+    None
+):
+    # kda's du state pass at an [8] tile, 4 warps, 6 stages with the pass
+    # route, the aux ring and ``cute_mma_dag_exchange='smem'`` needs more
+    # shared memory than the B200 has.  The aux ring's probe (the pass route
+    # kept) refuses the tile; the derived probe, which judges the aux ring
+    # at the register prefetch, admits it.  The pass route alone dropped,
+    # the aux ring and the exchange tiles still overflow (234240 B): the
+    # search's normalization drops the aux ring as well, as the probe judged
+    # it, and the result runs.
+    bf16, f32 = torch.bfloat16, torch.float32
+
+    def e(*shape: int, dtype: torch.dtype = bf16) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype, device=CPU_DEVICE)
+
+    bh, n, c, d, dv = 2, 8, 64, 64, 64
+    bound = _bind(
+        "chunk_bwd_state_du_kda_helion",
+        (
+            e(bh, n, c, d),
+            e(bh, n, c, d),
+            e(bh, n, c, d, dtype=f32),
+            e(bh, n, c, dv, dtype=f32),
+            e(bh, n, d, dv, dtype=f32),
+            e(bh, d, dv, dtype=f32),
+        ),
+    )
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    sizes = {
+        axis.block_id: 8 if axis.kind == dag.AXIS_ROOT else 1
+        for axis in facts.axes
+        if axis.kind in (dag.AXIS_ROOT, dag.AXIS_LEAD)
+    }
+    routes = {"exchange": "smem", "store": "direct", "loads": "lane"}
+    assert dag.mma_dag_config_reason(
+        facts, sizes, 4, 6, "warp", "exchange", aux="ring", **routes
+    ) == ("6 stages of operand tiles need 234240 B of shared memory (capacity 232448)")
+    config = _config(
+        8,
+        warps=4,
+        stages=6,
+        cute_mma_dag_derived="pass",
+        cute_mma_dag_aux="ring",
+        cute_mma_dag_exchange="smem",
+        cute_mma_dag_store="direct",
+    )
+    with (
+        bound.env,
+        pytest.raises(InvalidConfig, match=r"cute_mma_dag_derived='pass': 6 stages"),
+    ):
+        spec.normalized_config(config)
+    repaired = dict(config.config)
+    with bound.env:
+        spec.normalize(repaired, _fix_invalid=True)
+    assert {
+        key: repaired[key]
+        for key in (
+            "block_sizes",
+            "cute_mma_dag_warps",
+            "cute_mma_dag_stages",
+            "cute_mma_dag_derived",
+            "cute_mma_dag_aux",
+            "cute_mma_dag_exchange",
+        )
+    } == {
+        "block_sizes": [8],
+        "cute_mma_dag_warps": 4,
+        "cute_mma_dag_stages": 6,
+        "cute_mma_dag_derived": "exchange",
+        "cute_mma_dag_aux": "register",
+        "cute_mma_dag_exchange": "smem",
+    }
+    with bound.env:
+        spec.normalized_config(helion.Config(**repaired))
+    assert _plan_of(bound, helion.Config(**repaired)).smem_bytes == 232448
+
+
+def _residual_twice(
+    g: torch.Tensor, x: torch.Tensor, s: torch.Tensor, w: torch.Tensor, r: torch.Tensor
+) -> torch.Tensor:
+    """The half-chain dot with a residual tile loaded once and read by a
+    value of the K loop and by the epilogue."""
+    m, k = g.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=g.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        res = r[tile_m, tile_n]
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            lhs = (
+                2.0 * g[tile_m, tile_k] * x[tile_m, tile_k] * (1.0 - s[tile_m, tile_k])
+            )
+            acc = hl.dot(lhs, w[tile_k, tile_n] * 0.5, acc=acc)
+            acc = acc + res
+        out[tile_m, tile_n] = acc + res
+    return out
+
+
+def test_a_tile_read_per_lane_by_one_value_is_read_per_lane_by_all() -> None:
+    # The residual tile does not vary with the K loop, so the loop's value
+    # loads it per lane; under ``cute_mma_dag_loads='tma'`` the epilogue's
+    # would stage it in the root frame.  A load node has one route: both
+    # read it per lane, and it rides no ring.  (Routed per value, the K
+    # loop staged it through its ring as well, which neither the estimate
+    # nor the planner's count charged: [64, 64, 64], 4 warps, 6 stages
+    # took 253952 B, over the B200's 232448, after normalization admitted
+    # it.)
+    bf16 = torch.bfloat16
+    g = torch.empty((256, 128), dtype=bf16, device=CPU_DEVICE)
+    w = torch.empty((128, 128), dtype=bf16, device=CPU_DEVICE)
+    bound = _bind_fn(_residual_twice, (g, g, g, w, g))
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None
+    # (Read per lane under either loads route, the tile is no subject of
+    # the loads knob.)
+    assert not facts.fixed_derived
+    for exchange in ("auto", "smem"):
+        config = _config(
+            64,
+            64,
+            64,
+            warps=4,
+            stages=6,
+            cute_mma_dag_loads="tma",
+            cute_mma_dag_exchange=exchange,
+        )
+        plan = _plan_of(bound, config)
+        # The ring stages the three chain tiles that vary with the K loop.
+        ring = plan.ring_derived()
+        assert len(ring) == 3
+        assert all(itertools.starmap(plan.program.ring_derived_load, ring))
+        assert plan.fixed_derived() == ()
+        sizes = list(plan.sizes)
+        assert plan.smem_bytes == dag.mma_dag_planned_smem(
+            facts,
+            sizes,
+            6,
+            4,
+            derived="exchange",
+            aux="register",
+            exchange=exchange,
+            store="staged",
+            loads="tma",
+        )
+        assert plan.smem_bytes <= dag.mma_dag_warp_smem(
+            facts, sizes, 6, 4, exchange=exchange, loads="tma"
+        )
+
+
+def test_seed_twins_are_admitted_under_the_store_their_seeds_carry() -> None:
+    # The warp seeds of a program with an fp32 loop snapshot store it from
+    # the fragments (``mma_dag_seed_store``), which allocates no staging
+    # tile: the shared-memory exchange twins of the CTA-rich programs are
+    # admitted under that store, as the seed configs run it.
+    facts = _bind_wy_dl(
+        True, torch.bfloat16, torch.bfloat16, bhn=2048, d=128, dv=128
+    ).config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.staging == ()
+    ranked = dag.mma_dag_seed_configs(facts)
+    original = dag.mma_dag_config_reason
+    stores: list[object] = []
+
+    def admission(*args: object, **kwargs: object) -> object:
+        if kwargs.get("exchange") == "smem":
+            stores.append(kwargs.get("store"))
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    for staging, store in (((2, 1, 2),), "staged"), (((2, 1, 4),), "direct"):
+        snapshot = dataclasses.replace(
+            facts, staging=staging, staging_frames=(0,), staging_stageable=(True,)
+        )
+        assert dag.mma_dag_seed_store(snapshot) == store
+        stores.clear()
+        with patch.object(dag, "mma_dag_config_reason", admission):
+            variants = dag.mma_dag_seed_variants(snapshot, ranked)
+        assert any(exchange == "smem" for *_rest, exchange in variants)
+        assert stores and set(stores) == {store}
+
+
 def test_anchored_fwd_h_reads_the_decay_row_from_the_ring_slot() -> None:
     # full_gla's forward state kernel (``diag_anchored``): ``gc_last =
     # gc[idx, i_t, C - 1, tile_d]`` is row 63 of the ``gc[idx, i_t, :,
