@@ -895,11 +895,7 @@ def baseline_factories(case: Any) -> dict[str, Callable]:
                 else F.silu(scores)
             ) * scale
             indices = torch.arange(length, device=q.device)
-            causal = (
-                indices[:, None] > indices[None, :]
-                if module == "jagged_hstu_attn"
-                else indices[:, None] >= indices[None, :]
-            )
+            causal = indices[:, None] >= indices[None, :]
             scores = torch.where(causal, scores, 0)
             out = (scores.to(v.dtype) @ pv).transpose(1, 2)
             return out[rows, cols]

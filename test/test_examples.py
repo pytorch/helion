@@ -2890,6 +2890,13 @@ class TestExamples(RefEagerTestBase, TestCase):
             device=DEVICE,
         )
 
+        # Make each sequence's first diagonal term exceed the tolerance.
+        # Its first query can attend only to itself.
+        starts = seq_offsets[:-1]
+        q[starts, 0] = 8
+        k[starts, 0] = 8
+        v[starts, 0] = 1
+
         # The kernel expects: max_seq_len, alpha, q, k, v, seq_offsets
         alpha = 1.0 / v.size(2) ** 2
         args = (max_seq_len, alpha, q, k, v, seq_offsets)
