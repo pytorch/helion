@@ -25,6 +25,27 @@ class _FixedMessage(Base):
             msg += self.location_suffix.format(location=self.location.format())
         super().__init__(msg)
 
+    def __reduce__(self) -> tuple[object, ...]:
+        # ``Exception`` pickles as ``type(self)(*self.args)``, which hands the
+        # formatted message to an ``__init__`` that takes the fields of
+        # ``message``: unpickling fails or formats the text again, and an
+        # error raised in another process (the autotuner's benchmark worker)
+        # loses its type. Rebuild it from its text and attributes instead:
+        # ``location``, ``base_msg_len`` and what was noted on it, such as
+        # the benchmark worker's job phase. As for any exception, its
+        # ``__cause__``, ``__context__`` and traceback are not pickled.
+        return _restore_fixed_message, (type(self), self.args), self.__dict__
+
+
+def _restore_fixed_message(
+    error_type: type[_FixedMessage], args: tuple[object, ...]
+) -> _FixedMessage:
+    """``error_type`` with ``args`` as its formatted text, without running
+    its ``__init__`` (the unpickling of ``_FixedMessage.__reduce__``)."""
+    error = RuntimeError.__new__(error_type)
+    RuntimeError.__init__(error, *args)
+    return error
+
 
 class BaseError(_FixedMessage):
     message = "An error occurred."
@@ -270,7 +291,7 @@ class StackTensorDevPtrOnHost(BaseError):
 
 class StackTensorDevPtrDtype(BaseError):
     message = (
-        "StackTensor must be created from a dev_ptr tensor of dtype int64. Got: {0!s}"
+        "StackTensor must be created from a dev_ptr tensor of dtype uint64. Got: {0!s}"
     )
 
 
@@ -560,6 +581,14 @@ class RemoteReadWithoutProducer(BaseWarning):
     )
 
 
+class HostCallDropsTensorDescriptors(BaseWarning):
+    message = (
+        "The host code calls Python at {0} that Helion cannot see into: the call "
+        "may change any tensor, so {1} cannot use a tensor descriptor (TMA). Move "
+        "the call to the caller, or pass its result as an argument."
+    )
+
+
 class TensorOperationInWrapper(BaseWarning):
     message = (
         "A tensor operation outside of the `hl.tile` or `hl.grid` loop will not be fused "
@@ -591,12 +620,13 @@ class BlockSizeIgnoredInInterpretMode(BaseWarning):
 class FastMathUnused(BaseWarning):
     message = (
         "This kernel computes {0}, which the fast_math setting lowers to faster "
-        "approximate forms (div.approx fp32 division and reciprocal, ex2.approx "
-        "exponentials, approximate erf/rsqrt, on CuTe also approximate sqrt, log, "
-        "log2, sin, cos and tanh, and on Triton approximate sigmoid and max/min "
-        "without NaN propagation) that typically change results by a few ulp, flush "
-        "denormals or drop NaNs; without it the more accurate forms are used "
-        "(fp32 division is then within 2 ulp). If the kernel's consumers "
+        "approximate forms (div.approx fp32 division, ex2.approx exponentials, on "
+        "CuTe also div.approx reciprocal and approximate erf, rsqrt, sqrt, log, "
+        "log2, sin, cos and tanh, and on Triton approximate sigmoid, max/min "
+        "without NaN propagation and, under reduction_fusion, a looped max and its "
+        "exp-sum in one online-softmax loop) that typically change results by a few "
+        "ulp, flush denormals or drop NaNs; without it the more accurate forms are "
+        "used (fp32 division is then within 2 ulp). If the kernel's consumers "
         "tolerate that, set @helion.kernel(fast_math=True) or HELION_FAST_MATH=1. "
         "Silence with ignore_warnings=[helion.exc.FastMathUnused]."
     )
@@ -618,6 +648,16 @@ class NestedTileUnderGridCollapse(BaseWarning):
         "examples/paged_attention.py, and examples/grouped_gemm_capacity.py "
         "with its guide in docs/grouped_gemm_capacity.md). Silence with "
         "ignore_warnings=[helion.exc.NestedTileUnderGridCollapse]."
+    )
+
+
+class OversizedThreadTensor(BaseWarning):
+    message = (
+        "A tensor of shape {0} holds {1} elements in each of {2} threads, more "
+        "than {3}: its registers spill, and LLVM and ptxas can take minutes to "
+        "compile the kernel's unrolled code. Loop over a smaller block of the "
+        "axis, or raise num_warps. Silence with "
+        "ignore_warnings=[helion.exc.OversizedThreadTensor]."
     )
 
 

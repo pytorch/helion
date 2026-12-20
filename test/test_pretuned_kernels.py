@@ -55,6 +55,7 @@ from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessGluon
 from helion._testing import slowIfBackends
+from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -396,6 +397,41 @@ def test_flash_mla_gb300_sweep_compiles_its_recorded_controls() -> None:
     ]
 
 
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_sum_cute_selects_only_measured_inputs() -> None:
+    module = _import_pretuned_kernel_module("sum_cute")
+    heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
+    runner = _import_pretuned_runner()
+    assert module.sum_cute.fn is import_example("sum").sum_kernel.fn
+    assert "sum_cute" in runner.KERNELS
+    assert "gb300" in runner._supported_hardware("sum_cute")
+    select = heuristic.autotune_sum_cute
+
+    def sample(
+        shape: tuple[int, int],
+        *,
+        dtype: torch.dtype = torch.float32,
+        offset: int = 0,
+        contiguous: bool = True,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            shape=shape,
+            dtype=dtype,
+            is_contiguous=lambda: contiguous,
+            data_ptr=lambda: 4096 + offset,
+        )
+
+    for shape in module.SHAPES:
+        assert select(sample(shape)) is not None
+    shape = module.SHAPES[0]
+    assert select(sample(shape, dtype=torch.float16)) is None
+    assert select(sample(shape, contiguous=False)) is None
+    assert select(sample(shape, offset=4)) is None
+    assert select(sample((8192, 4096), offset=16)) is None
+    assert select(sample((1, shape[1]))) is None
+
+
 def _norm_bwd_arguments(
     name: str,
     shape: tuple[int, int],
@@ -466,6 +502,8 @@ def test_norm_bwd_cute_is_its_examples_kernel_with_a_config_per_input(
         tensors = _norm_bwd_arguments(name, (m, n))[:count]
         assert select(*tensors) is configs[0]
         assert select(*tensors, False) is None
+        assert select(*tensors, True, None) is configs[0]
+        assert select(*tensors, True, torch.float16) is None
     # ... nor for another layout of a tuned shape: a kernel is compiled for
     # its tensors' strides, and a config of the table need not compile for a
     # transposed ``x`` (the store of its gradient has no unit stride).
@@ -592,6 +630,57 @@ def test_gather_gemv_cute_triton_configs_follow_the_gpu() -> None:
         assert module._triton_configs() is module._TRITON_CONFIGS_GB300
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
         assert module._triton_configs() is module._TRITON_CONFIGS
+
+
+def _nvfp4_gemv_cute_cpu_arguments(variant: str, n: int, k: int) -> tuple[object, ...]:
+    """CPU tensors of a W4A4 (``fp4in``) or W4A16 (``bf16in``) call of the
+    pretuned kernels for an ``(N, K)`` projection: binding reads only their
+    shapes, strides and dtypes.  The scales are flat in the swizzled layout
+    (rows to 128, groups to 4)."""
+    k_bytes = k // 2
+    groups = k_bytes // 8
+    padded_groups = -(-groups // 4) * 4
+    weight = torch.empty(n, k_bytes, dtype=torch.uint8)
+    weight_scale = torch.empty(
+        -(-n // 128) * 128 * padded_groups, dtype=torch.float8_e4m3fn
+    )
+    out = torch.empty(n, dtype=torch.bfloat16)
+    if variant == "fp4in":
+        x = torch.empty(k_bytes, dtype=torch.uint8)
+        x_scale = torch.empty(128 * padded_groups, dtype=torch.float8_e4m3fn)
+        return (weight, x, weight_scale, x_scale, out, 1.0)
+    return (
+        weight,
+        torch.empty(groups, 16, dtype=torch.bfloat16),
+        weight_scale,
+        out,
+        1.0,
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("variant", ["fp4in", "bf16in"])
+@pytest.mark.parametrize(("rows", "shape"), [(2, (4096, 14336)), (4, (28672, 4096))])
+def test_nvfp4_gemv_cute_kernels_render_their_pretuned_configs(
+    variant: str, rows: int, shape: tuple[int, int]
+) -> None:
+    """Each pretuned W4A4 and W4A16 kernel (two and four rows a program) binds
+    for a B200 and renders its CuTe source under the checked-in config of a
+    benchmark shape: a compiler change that refuses one of them fails here,
+    on a pull request, rather than in the pretuned nightly."""
+    name = "nvfp4_gemv_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name)
+    assert shape in module.SHAPES
+    kernel_name = f"nvfp4_gemv_{variant}_rows{rows}_kernel"
+    args = _nvfp4_gemv_cute_cpu_arguments(variant, *shape)
+    config = helion.Config(**getattr(heuristic, f"autotune_{kernel_name}")(*args))
+    # A B200 warp-specializes, which the configs' ``range_warp_specializes``
+    # entries take for granted; a CPU device does not.
+    with patch("helion.language.loops._supports_warp_specialize", return_value=True):
+        bound = cpu_bind(getattr(module, kernel_name), args)
+        assert "@cute.kernel" in bound.to_code(config)
 
 
 _INT4_INT8_ENTRIES = {"int4_int8_gemm_cute": False, "int4_int8_gate_up_cute": True}
@@ -3118,6 +3207,38 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_sum_cute(self) -> None:
+        """Exercise the padded 3,072-column row without online tuning."""
+        self._check_sum_cute(remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_sum_cute_other_shapes(self) -> None:
+        """Check all other saved row sums against FP64 with no search."""
+        self._check_sum_cute(remaining=True)
+
+    def _check_sum_cute(self, *, remaining: bool) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("sum_cute")
+        module.sum_cute.reset()
+        with patch.object(
+            module._example_kernel,
+            "default_autotuner_fn",
+            side_effect=AssertionError("a measured row sum searched"),
+        ):
+            shapes = [s for s in module.SHAPES if (s[1] != 3072) == remaining]
+            self.assertTrue(shapes)
+            module.correctness_check(shapes)
+        heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
+        for shape, bound in zip(
+            shapes, module.sum_cute._bound_kernels.values(), strict=True
+        ):
+            expected = helion.Config.from_dict(heuristic._CUTE_CONFIGS[shape])
+            self.assertEqual(
+                bound._config, bound.config_spec.normalized_config(expected)
+            )
 
     @onlyBackends(["cute"])
     def test_norm_bwd_cute(self) -> None:

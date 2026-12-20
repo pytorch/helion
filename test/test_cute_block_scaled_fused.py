@@ -218,6 +218,7 @@ def test_cuda_fused_matches_the_reference_with_signed_scales(
     )
 
 
+@pytest.mark.cpu_only
 def test_fused_consumer_waits_for_the_preceding_grid_under_pdl() -> None:
     """The fused kernel launches with the PDL attribute like the two-kernel
     form; its TMA producer must execute griddepcontrol.wait before the first
@@ -227,10 +228,14 @@ def test_fused_consumer_waits_for_the_preceding_grid_under_pdl() -> None:
 
     source = _consumer_source()
     assert "self.pdl and not self.fused" not in source
+    producer = source.index("if warp == 5:")
     assert re.search(
-        r"if cutlass\.const_expr\(self\.pdl\):\n(?:[ \t]*#[^\n]*\n)*"
+        r"if cutlass\.const_expr\(self\.pdl and not self\.batched_pdl\):\n"
+        r"(?:[ \t]*#[^\n]*\n)*"
         r"\s*cute\.arch\.griddepcontrol_wait\(\)",
-        source,
+        source[
+            producer : source.index("state = pipeline.make_pipeline_state", producer)
+        ],
     )
     assert "use_pdl=self.pdl" in inspect.getsource(Sm100BlockScaledGemm._launch)
 
@@ -261,6 +266,18 @@ def test_epilogue_width_is_an_nvfp4_only_choice() -> None:
     plan = _fused_plan((1024, 128, 1024), cute_scaled_epilogue_n=32)
     assert plan["prepare"] == "fused" and plan["epilogue_n"] == 32
     assert _fused_plan((1024, 128, 1024))["epilogue_n"] == 64
+
+
+@pytest.mark.cpu_only
+def test_two_accumulators_decline_a_transposed_operand_before_launch() -> None:
+    with pytest.raises(BackendUnsupported, match="tightly packed K-major operands"):
+        _fused_plan(
+            (256, 128, 256),
+            cute_scaled_stages=6,
+            cute_scaled_epilogue_n=32,
+            cute_scaled_persistent=True,
+            cute_scaled_accumulator_stages=2,
+        )
 
 
 def test_epilogue_width_prices_the_shared_memory_estimate() -> None:
@@ -376,6 +393,7 @@ def test_transform_warps_spin_before_their_pipeline_waits() -> None:
     assert "_spin_wait" not in _consumer_source()
 
 
+@pytest.mark.cpu_only
 def test_transform_warps_wait_for_the_preceding_grid_under_pdl() -> None:
     """Under cute_pdl the transform warps execute griddepcontrol.wait before
     their tile loop.  Their first spin (raw stage 0 full) can only complete
@@ -386,13 +404,15 @@ def test_transform_warps_wait_for_the_preceding_grid_under_pdl() -> None:
     start = source.index("if fold_warp:")
     branch = source[start : source.index("ab_pipe.producer_tail(ab_state)", start)]
     assert re.search(
-        r"if cutlass\.const_expr\(self\.pdl\):\n(?:[ \t]*#[^\n]*\n)*"
+        r"if cutlass\.const_expr\(self\.pdl and not self\.batched_pdl\):\n"
+        r"(?:[ \t]*#[^\n]*\n)*"
         r"\s*cute\.arch\.griddepcontrol_wait\(\)",
         branch,
     )
     assert branch.index("griddepcontrol_wait()") < branch.index("fold_stage(")
 
 
+@pytest.mark.cpu_only
 def test_fused_consumer_triggers_its_dependents_early() -> None:
     """Under cute_pdl the fused kernel issues griddepcontrol.launch_dependents
     after its TMEM allocation and pipeline init, ahead of the roles, so the
@@ -400,20 +420,28 @@ def test_fused_consumer_triggers_its_dependents_early() -> None:
     release after the last MMA at 512x1024x512 and 1024x2048x1024).  The
     trigger must follow ``wait_for_alloc``: released before it, a later
     grid's CTA could take the TMEM columns a CTA of the grid it waits for has
-    not allocated yet, and the chain would hang.  The two-kernel form keeps
-    the implicit release at grid completion."""
+    not allocated yet, and the chain would hang.  The producer warp (5)
+    issues its first loads without waiting for the allocation, so the
+    trigger is the other warps'.  The two-kernel form keeps the implicit
+    release at grid completion."""
     source = _consumer_source()
     triggers = re.findall(
         r"if cutlass\.const_expr\(([^)]*)\):\n(?:[ \t]*#[^\n]*\n)*"
+        r"\s*if warp != 5:\n"
         r"\s*cute\.arch\.griddepcontrol_launch_dependents\(\)",
         source,
     )
     assert triggers == ["self.pdl and self.in_place_operands"]
-    alloc = source.index("allocator.wait_for_alloc()")
+    assert source.count("griddepcontrol_launch_dependents()") == 1
     init = source.index("pipeline_init_wait(")
+    alloc = source.index("if warp != 5:\n            allocator.wait_for_alloc()")
+    assert source.count("allocator.wait_for_alloc()") == 1
+    # The producer's loads overlap the allocation only while tensor memory
+    # is asked for behind the cluster's wait.
+    allocate = source.index("allocator.allocate(columns)")
     trigger = source.index("griddepcontrol_launch_dependents()")
     first_role = source.index("if warp == 5:")
-    assert alloc < init < trigger < first_role
+    assert init < allocate < alloc < trigger < first_role
 
 
 @pytest.mark.parametrize(

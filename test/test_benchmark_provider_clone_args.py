@@ -31,6 +31,7 @@ from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import _clone_args
 from helion.autotuner.input_banks import clone_input_banks
 from helion.autotuner.kernel_args import _clone_tensor_leaves
+from helion.autotuner.kernel_args import _input_tree_leaves
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -639,7 +640,28 @@ def test_mutated_argument_keeps_callback_alias_in_baseline_and_banks(
     torch.testing.assert_close(x, torch.arange(8, dtype=torch.float32))
 
 
-def test_clone_args_holds_neither_its_source_nor_its_clones():
+@pytest.mark.parametrize("exhaust", [True, False])
+def test_input_tree_iterator_releases_its_snapshot(exhaust):
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        source = torch.arange(4)
+        ref = weakref.ref(source)
+        iterator = _input_tree_leaves((source, 1))
+        assert next(iterator) is source
+        if exhaust:
+            assert list(iterator) == [1]
+        del source, iterator
+        assert ref() is None
+    finally:
+        if collecting:
+            gc.enable()
+
+
+@pytest.mark.parametrize(
+    "clone", [_clone_tensor_leaves, lambda args: _clone_args(args, None)]
+)
+def test_clone_args_holds_neither_its_source_nor_its_clones(clone):
     # With automatic collection off, the clones die with the caller's last
     # reference to them, and the source with its own: the helpers that walk
     # the arguments leave no cycle behind that holds either.
@@ -649,7 +671,7 @@ def test_clone_args_holds_neither_its_source_nor_its_clones():
     try:
         source = torch.arange(4)
         base = torch.arange(8)
-        cloned = _clone_args((source, base[:4], base[4:]), None)
+        cloned = clone((source, base[:4], base[4:]))
         references = [weakref.ref(source), *(weakref.ref(leaf) for leaf in cloned)]
         del cloned
         assert [ref() is not None for ref in references] == [True, False, False, False]

@@ -30,6 +30,7 @@ from typing import Any
 from typing import cast
 import unittest
 from unittest.mock import Mock
+from unittest.mock import call
 from unittest.mock import patch
 import uuid
 
@@ -56,6 +57,7 @@ from helion.autotuner.benchmark_job import BenchmarkJob
 from helion.autotuner.benchmark_job import CompiledFunctionLoadError
 from helion.autotuner.benchmark_job import _load_compiled_fn_for_worker
 from helion.autotuner.benchmark_prelude import PreludeFailed
+from helion.autotuner.benchmark_provider import CANDIDATE_WINDOW_MS
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
@@ -72,7 +74,10 @@ from helion.autotuner.benchmark_worker import PhasedJob
 from helion.autotuner.benchmark_worker import _PhaseReport
 from helion.autotuner.benchmark_worker import _set_job_phase
 from helion.autotuner.benchmark_worker import job_phase
+from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
 from helion.autotuner.benchmarking import KernelTraceUnreadable
+from helion.autotuner.benchmarking import _allocated_bytes
+from helion.autotuner.benchmarking import _bytes_taken_from_device
 from helion.autotuner.benchmarking import _estimate_runtime_and_warmup
 from helion.autotuner.benchmarking import do_bench
 from helion.autotuner.benchmarking import do_bench_generic
@@ -98,6 +103,7 @@ from helion.runtime.cute.launcher import _create_cute_wrapper
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     import contextlib
 
     from helion.runtime.kernel import CompiledConfig
@@ -553,6 +559,43 @@ class _FakeTimingEvent:
 
     def elapsed_time(self, end_event: _FakeTimingEvent) -> float:
         return self.elapsed_times.pop(0)
+
+
+# Whether allocations on ``DEVICE`` come from PyTorch's caching allocator and
+# its blocks: a CUDA device that is there, the native allocator, caching on
+# (either spelling of the variable turns it off).
+_HAS_CACHING_ALLOCATOR = (
+    torch.cuda.is_available()
+    and DEVICE.type == "cuda"
+    and torch.cuda.get_allocator_backend() == "native"
+    and os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING") != "1"
+    and os.environ.get("PYTORCH_NO_HIP_MEMORY_CACHING") != "1"
+)
+
+
+def _scripted_event_timer(
+    elapsed_times: list[float],
+    flush_buffer: Callable[[], object] = object,
+) -> Any:
+    """``do_bench`` on a stand-in Triton driver, as a patch to enter: each
+    pair of events reads the next of ``elapsed_times``, a flush does nothing
+    and the flush buffer is what ``flush_buffer`` makes."""
+    active = SimpleNamespace()
+    active.get_device_interface = lambda: SimpleNamespace(
+        Event=lambda **kwargs: _FakeTimingEvent(elapsed_times),
+        synchronize=lambda: None,
+    )
+    active.get_empty_cache_for_benchmark = flush_buffer
+    active.clear_cache = lambda cache: None
+    triton_module = ModuleType("triton")
+    triton_module.runtime = SimpleNamespace(driver=SimpleNamespace(active=active))
+    testing_module = ModuleType("triton.testing")
+    testing_module._summarize_statistics = lambda times, quantiles, return_mode: (
+        statistics.median(times)
+    )
+    return patch.dict(
+        sys.modules, {"triton": triton_module, "triton.testing": testing_module}
+    )
 
 
 @pytest.mark.cpu_only
@@ -1972,29 +2015,261 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             nonlocal invocation_count
             invocation_count += 1
 
-        active = SimpleNamespace()
-        active.get_device_interface = lambda: SimpleNamespace(
-            Event=lambda **kwargs: _FakeTimingEvent(elapsed_times),
-            synchronize=lambda: None,
-        )
-        active.get_empty_cache_for_benchmark = lambda: object()
-        active.clear_cache = lambda cache: None
-        runtime = SimpleNamespace(driver=SimpleNamespace(active=active))
-        triton_module = ModuleType("triton")
-        triton_module.runtime = runtime
-        testing_module = ModuleType("triton.testing")
-        testing_module._summarize_statistics = lambda times, quantiles, return_mode: (
-            statistics.median(times)
-        )
-
-        with patch.dict(
-            sys.modules,
-            {"triton": triton_module, "triton.testing": testing_module},
-        ):
+        with _scripted_event_timer(elapsed_times):
             result = do_bench(fn, warmup=1, rep=3, return_mode="median")
 
         self.assertEqual(invocation_count, 10)
         self.assertAlmostEqual(cast("float", result), 1.0)
+
+    def test_event_probe_is_taken_again_after_a_device_allocation(self) -> None:
+        """A benchmark worker's first candidates: the probe's call waits
+        97 ms on the host for the allocator to take its output's block from
+        the device. The probe is launched again and is no sample: the kernel
+        takes 1 ms and is timed over its window."""
+        invocation_count = 0
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+
+        # the probe, the probe again, the estimate's other four launches and
+        # the window's samples
+        elapsed_times = [98.0, 1.0, 4.0, *[1.0] * 50]
+        # read around the probe, during which the allocator took 1 GB, and
+        # around the four launches
+        taken = Mock(side_effect=[0, 1 << 30, 1 << 30, 1 << 30])
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch("helion.autotuner.benchmarking._bytes_taken_from_device", taken),
+        ):
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=50,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+            )
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        # two probes, four launches, one warm-up call and fifty samples
+        self.assertEqual(invocation_count, 2 + 4 + 1 + 50)
+
+    def test_event_probe_of_a_long_kernel_is_its_sample(self) -> None:
+        """A launch longer than the windows is its own sample: the first one
+        where the allocator held the call's blocks, the one after it where
+        the allocator took memory from the device during the first."""
+        for allocated, launches in ((0, 1), (1 << 30, 2)):
+            with self.subTest(allocated=allocated):
+                fn = Mock()
+                elapsed_times = [150.0, 98.0][-launches:]
+                with (
+                    _scripted_event_timer(elapsed_times),
+                    patch(
+                        "helion.autotuner.benchmarking._bytes_taken_from_device",
+                        Mock(side_effect=[0, allocated]),
+                    ),
+                ):
+                    result = do_bench(
+                        fn,
+                        warmup=1,
+                        rep=50,
+                        return_mode="median",
+                        probe_long_kernel=True,
+                        pre_warmed=True,
+                    )
+
+                self.assertAlmostEqual(cast("float", result), 98.0)
+                self.assertEqual(fn.call_count, launches)
+
+    def test_event_estimate_is_taken_again_after_a_device_allocation(self) -> None:
+        """Without the probe: five launches that waited 100 ms for the
+        allocator would read 21 ms a launch and leave the window one sample.
+        They are taken again and the window has its three."""
+        invocation_count = 0
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+
+        elapsed_times = [105.0, 5.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch(
+                "helion.autotuner.benchmarking._bytes_taken_from_device",
+                Mock(side_effect=[0, 1 << 30]),
+            ),
+        ):
+            result = do_bench(fn, warmup=1, rep=3, return_mode="median")
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        # the setup call, the five launches twice, one warm-up call and
+        # three samples
+        self.assertEqual(invocation_count, 1 + 5 + 5 + 1 + 3)
+
+    def test_ranks_take_the_probe_again_together(self) -> None:
+        """The ranks of a process group launch in lockstep: where a peer's
+        allocator took memory from the device during the probe, a rank whose
+        own allocator held its blocks launches again with it."""
+        fn = Mock()
+        elapsed_times = [98.0, 1.0, 4.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch(
+                "helion.autotuner.benchmarking._bytes_taken_from_device",
+                return_value=0,
+            ),
+            patch(
+                "helion.autotuner.benchmarking.all_ranks_agree",
+                side_effect=[False, True],
+            ) as settled,
+        ):
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=3,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+                process_group_name="workers",
+            )
+
+        self.assertEqual(settled.call_args_list, [call(True, "workers")] * 2)
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        # two probes, four launches, one warm-up call and three samples
+        self.assertEqual(fn.call_count, 2 + 4 + 1 + 3)
+
+    def test_timer_reads_only_aggregate_allocator_counters(self) -> None:
+        """Read current and cumulative bytes without expanding per-pool statistics."""
+        stats = {
+            "allocated_bytes": {"all": {"current": 13, "allocated": 29}},
+            "reserved_bytes": {"all": {"current": 31, "allocated": 47}},
+        }
+        with (
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="native"),
+            patch("torch.cuda.memory_stats", side_effect=AssertionError),
+            patch("torch.cuda.memory_stats_as_nested_dict", return_value=stats),
+        ):
+            self.assertEqual(_allocated_bytes(), (13, 29))
+            self.assertEqual(_bytes_taken_from_device(), 47)
+
+    def test_bytes_taken_from_device_ask_the_native_allocator_only(self) -> None:
+        """CUDA before it is initialized has no count, and neither has
+        another allocator, which is not asked for its statistics: a
+        pluggable one raises."""
+        unsupported = RuntimeError(
+            "CUDAPluggableAllocator does not yet support getDeviceStats."
+        )
+        for initialized, backend in (
+            (False, "native"),
+            (True, "pluggable"),
+            (True, "cudaMallocAsync"),
+        ):
+            with (
+                self.subTest(initialized=initialized, backend=backend),
+                patch("torch.cuda.is_initialized", return_value=initialized),
+                patch(
+                    "torch.cuda.get_allocator_backend", return_value=backend
+                ) as asked,
+                patch(
+                    "torch.cuda.memory_stats_as_nested_dict", side_effect=unsupported
+                ) as stats,
+            ):
+                self.assertEqual(_bytes_taken_from_device(), 0)
+                stats.assert_not_called()
+                # (a build without CUDA has no backend to ask)
+                self.assertEqual(asked.called, initialized)
+        with (
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="native"),
+            patch(
+                "torch.cuda.memory_stats_as_nested_dict",
+                return_value={"reserved_bytes": {"all": {"allocated": 1 << 30}}},
+            ),
+        ):
+            self.assertEqual(_bytes_taken_from_device(), 1 << 30)
+
+    def test_event_benchmark_under_another_allocator_launches_once(self) -> None:
+        """Under an allocator without the count the timer launches what it
+        always launched, and asks that allocator nothing."""
+        fn = Mock()
+        elapsed_times = [5.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="pluggable"),
+            patch(
+                "torch.cuda.memory_stats_as_nested_dict", side_effect=RuntimeError
+            ) as stats,
+        ):
+            result = do_bench(fn, warmup=1, rep=3, return_mode="median")
+
+        stats.assert_not_called()
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        # the setup call, five launches, one warm-up call and three samples
+        self.assertEqual(fn.call_count, 1 + 5 + 1 + 3)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(_HAS_CACHING_ALLOCATOR, "requires PyTorch's CUDA allocator")
+    def test_bytes_taken_from_device_rise_with_a_new_segment_only(self) -> None:
+        # In a pool of its own, whose blocks no other test left or takes.
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            before = _bytes_taken_from_device()
+            block = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+            taken = _bytes_taken_from_device()
+            self.assertGreaterEqual(taken - before, 32 << 20)
+            del block
+            # served by the block just given back
+            again = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+            self.assertEqual(_bytes_taken_from_device(), taken)
+            self.assertEqual(again.numel(), 32 << 20)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(_HAS_CACHING_ALLOCATOR, "requires PyTorch's CUDA allocator")
+    def test_event_probe_is_taken_again_when_its_call_allocates(self) -> None:
+        """A benchmark worker's candidate on the caching allocator: the flush
+        buffer, taken after the setup call, takes the block that call's
+        output gave back, so the probe's call takes a block from the device,
+        and the probe is launched again."""
+        invocation_count = 0
+
+        def block() -> torch.Tensor:
+            return torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE)
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+            block()  # the kernel's output
+
+        # the probe (which waited for the device), the probe again, the
+        # estimate's other four launches and the window's samples
+        elapsed_times = [98.0, 1.0, 4.0, *[1.0] * 50]
+        # In a pool of its own, whose blocks no other test left or takes. The
+        # flush buffer is as large as the output, so that it takes the
+        # output's block whole whatever the allocator's rule for cutting one.
+        pool = torch.cuda.MemPool()
+        with (
+            torch.cuda.use_mem_pool(pool),
+            _scripted_event_timer(elapsed_times, block),
+        ):
+            fn()  # the worker's setup call
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=50,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+                l2_flush_mode="call",
+            )
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        self.assertEqual(invocation_count, 1 + 2 + 4 + 1 + 50)
 
     def test_long_kernel_branch_uses_synchronized_probe(self) -> None:
         run_batch = Mock(return_value=0.1)
@@ -2368,12 +2643,13 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(
             run_job.call_args_list,
             [
-                unittest.mock.call(fn, warmup=1, rep=50),
+                unittest.mock.call(fn, warmup=1, rep=50, candidate=True),
                 unittest.mock.call(
                     fn,
                     warmup=1,
                     rep=50,
                     fixed_repetitions=3,
+                    candidate=True,
                 ),
             ],
         )
@@ -3014,6 +3290,48 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                                 members, use_isolated=False, use_interleaved=True
                             )
                         provider._benchmark_worker.run.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_the_worker_is_asked_whether_it_reads_graph_replays(self) -> None:
+        """Before a search on ROCm settles on graph replays in the benchmark
+        worker, it asks the worker for one re-timing window of the best
+        config on them (``worker_graph_replay_window``). A window that no
+        batch reads (the launch or the batch cannot be captured) and a job
+        that fails give no reading; a sticky device error is reported as
+        one, for the search to fail the config; the provider's timer is
+        left as it was."""
+        provider = self._job_recording_provider()
+        provider.log = Mock()
+        fn = cast("CompiledConfig", object())
+        run = provider._benchmark_worker.run
+        with patch(
+            "helion.autotuner.benchmark_provider._serialize_compiled_fn",
+            return_value=cast("SerializedCompiledFunction", object()),
+        ):
+            self.assertEqual(provider.worker_graph_replay_window(fn), 1.25)
+            (job,) = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(job.replay_batch_us, SEARCH_REPLAY_BATCH_US)
+            self.assertTrue(job.replay_batch_only)
+            self.assertEqual(job.rep, CANDIDATE_WINDOW_MS)
+            self.assertFalse(provider.replay_search_candidates)
+            run.return_value = math.inf
+            self.assertIsNone(provider.worker_graph_replay_window(fn))
+            run.side_effect = BenchmarkWorkerDied("the worker died")
+            self.assertIsNone(provider.worker_graph_replay_window(fn))
+            self.assertFalse(provider.replay_search_candidates)
+            provider.log.warning.assert_called_once()
+            run.side_effect = RuntimeError("an illegal memory access was encountered")
+            self.assertEqual(
+                provider.worker_graph_replay_window(fn),
+                IsolatedBenchmarkFailure("error"),
+            )
+            self.assertFalse(provider.replay_search_candidates)
+            # (a search that settled already keeps its timer)
+            run.side_effect = None
+            run.return_value = 1.25
+            provider.replay_search_candidates = True
+            self.assertEqual(provider.worker_graph_replay_window(fn), 1.25)
+            self.assertTrue(provider.replay_search_candidates)
 
     def test_long_kernel_probe_uses_search_or_backend_policy(self) -> None:
         # The probe applies to flash searches on both timer paths: the
@@ -5154,6 +5472,205 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
         self.assertEqual(metrics.num_isolated_rebenchmark_exceptions, 0)
         self.assertEqual(metrics.num_compile_failures, 1)
 
+    def test_helion_error_of_a_worker_job_arrives_with_its_type(self) -> None:
+        """A ``helion.exc`` error that a candidate's timing job raises in the
+        worker (the CuTe launcher's SASS check refusing a cubin before its
+        first launch, a config that code generation declines) crosses the
+        pipe with its type and is handled as that same error raised in this
+        process: before the compile phase a compile failure in the debug
+        log, after it a job that raised. It is no worker failure that the
+        parent could not restore."""
+        config = Config(block_sizes=[8], indexing="pointer")
+        make_errors: tuple[Callable[[], Exception], ...] = (
+            lambda: exc.CuteSassCheckFailed(
+                "_helion_kernel",
+                "hinted_cp_async",
+                "hinted_cp_async: LDGSTS.E.BYPASS.128 [R19+UR12], desc[UR13]"
+                "[R12.64] keeps a uniform register in its shared address beside "
+                "the cache-policy descriptor",
+            ),
+            lambda: exc.BackendUnsupported("cute", "no lowering of this config"),
+            lambda: exc.InvalidConfig("the config needs too much shared memory"),
+        )
+
+        def provider_with_worker() -> LocalBenchmarkProvider:
+            provider = self._provider_with_fakes()
+            provider.settings = Settings(
+                autotune_benchmark_subprocess=True,
+                autotune_accuracy_check=False,
+                # (the warning a job that raised past its compile gets)
+                autotune_ignore_errors=False,
+            )
+            provider._precompile_args_path = "args.pt"
+            provider.mutated_arg_indices = ()
+            provider._compile_failure_values = None
+            return provider
+
+        def restored(
+            error: Exception, reports: tuple[_PhaseReport, ...]
+        ) -> LocalBenchmarkProvider:
+            """The provider after the worker's loop sent ``reports`` and then
+            the failure of a job that raised ``error``, through a pipe."""
+            provider = provider_with_worker()
+            worker = BenchmarkWorker()
+            process = Mock(pid=123)
+            process.is_alive.return_value = True
+            parent_connection, child_connection = mp.Pipe(duplex=True)
+            worker._process = process
+            worker._parent_connection = parent_connection
+            provider._benchmark_worker = worker
+            try:
+                for report in reports:
+                    child_connection.send(report)
+                child_connection.send(
+                    benchmark_worker_module._WorkerFailure.capture(error)
+                )
+                with (
+                    patch(
+                        "helion.autotuner.benchmark_provider._serialize_compiled_fn",
+                        return_value=SerializedCompiledFunction("call", "", None, None),
+                    ),
+                    patch.object(
+                        provider,
+                        "_subprocess_benchmark_uses_wall_clock",
+                        return_value=False,
+                    ),
+                    patch.object(provider, "_probe_long_kernel", return_value=False),
+                    # (a kill would signal pid 123's process group)
+                    patch(
+                        "helion.autotuner.benchmark_worker.signal_process_tree"
+                    ) as signal_tree,
+                    patch(
+                        "helion.autotuner.benchmark_worker._wait_for_exit",
+                        return_value=True,
+                    ),
+                ):
+                    result = provider._benchmark_function_subprocess(
+                        config, cast("CompiledConfig", object())
+                    )
+                # (``poll`` first: ``recv`` waits forever for a job never sent)
+                self.assertTrue(child_connection.poll(0))
+                self.assertIsInstance(child_connection.recv(), BenchmarkJob)
+            finally:
+                parent_connection.close()
+                child_connection.close()
+            self.assertEqual(result, math.inf)
+            signal_tree.assert_not_called()
+            self.assertIs(worker._process, process)
+            return provider
+
+        def raised_here(error: Exception, phase: str | None) -> LocalBenchmarkProvider:
+            """The provider after ``error`` was raised in this process, as
+            ``BenchmarkWorker.run`` re-raises a job's error with its phase."""
+            provider = provider_with_worker()
+            _set_job_phase(error, phase)
+            with patch.object(
+                provider, "_run_subprocess_benchmark_job", side_effect=[error]
+            ):
+                result = provider._benchmark_function_subprocess(
+                    config, cast("CompiledConfig", object())
+                )
+            self.assertEqual(result, math.inf)
+            return provider
+
+        def outcome(provider: LocalBenchmarkProvider) -> tuple[object, ...]:
+            log = cast("Mock", provider.log)
+            counters = {
+                name: value
+                for name, value in dataclasses.asdict(
+                    provider._autotune_metrics
+                ).items()
+                if name.startswith("num_")
+            }
+            return (
+                log.warning.call_args_list,
+                log.debug.call_args_list,
+                counters,
+                provider._compile_failure_values,
+            )
+
+        for make_error in make_errors:
+            for phase in (None, PHASE_COMPILED):
+                error = make_error()
+                with self.subTest(error=type(error).__name__, phase=phase):
+                    reports = () if phase is None else (_PhaseReport(phase),)
+                    provider = restored(error, reports)
+                    message = (
+                        f"Benchmark subprocess raised for {config!r}: "
+                        f"{type(error).__name__}: {error}"
+                    )
+                    log = cast("Mock", provider.log)
+                    if phase is None:
+                        log.warning.assert_not_called()
+                        log.debug.assert_called_once_with(message)
+                    else:
+                        log.warning.assert_called_once_with(message)
+                    metrics = provider._autotune_metrics
+                    self.assertEqual(metrics.num_compile_failures, 1)
+                    self.assertEqual(metrics.num_worker_failures, 0)
+                    self.assertEqual(metrics.num_worker_job_exceptions, len(reports))
+                    values = provider._compile_failure_values
+                    assert values is not None
+                    ((key, (count, first)),) = values.items()
+                    self.assertEqual((key, count), (("indexing", "pointer"), 1))
+                    self.assertTrue(first.startswith(f"{type(error).__name__}: "))
+                    self.assertEqual(
+                        outcome(provider), outcome(raised_here(make_error(), phase))
+                    )
+
+    def test_unrecoverable_error_of_a_worker_accuracy_check_skips_the_candidate(
+        self,
+    ) -> None:
+        """A ``TritonUnrecoverableRuntimeError`` that a candidate's accuracy
+        check raised in the worker arrives with its type, but the CUDA
+        context it poisoned was the worker's, which was retired: the
+        candidate is skipped and the search goes on, as when the parent could
+        not restore that error. Raised in this process, it ends the search."""
+        reason = "CUDA error: an illegal memory access was encountered"
+        config = Config(block_sizes=[8])
+        fn = cast("CompiledConfig", object())
+
+        def unrecoverable() -> exc.TritonUnrecoverableRuntimeError:
+            return exc.TritonUnrecoverableRuntimeError(
+                reason=reason,
+                decorator="@helion.kernel(config=...)",
+                error=f"RuntimeError: {reason}",
+                isolation="the search ran in a benchmark worker",
+            )
+
+        def check(error: Exception) -> tuple[LocalBenchmarkProvider, float | None]:
+            provider = self._provider_with_fakes()
+            provider.kernel = Mock()
+            provider.kernel.format_kernel_decorator.return_value = "@helion.kernel(...)"
+            provider.args = ()
+            with (
+                patch.object(
+                    provider, "_run_subprocess_benchmark_job", side_effect=[1.5]
+                ),
+                patch.object(
+                    provider, "_run_subprocess_accuracy_check_job", side_effect=[error]
+                ),
+            ):
+                return provider, provider._benchmark_function_subprocess(config, fn)
+
+        failure = benchmark_worker_module._WorkerFailure.capture(unrecoverable())
+        self.assertTrue(failure.sticky)
+        restored = failure.restore()
+        self.assertIs(type(restored), exc.TritonUnrecoverableRuntimeError)
+        provider, result = check(restored)
+        self.assertEqual(result, math.inf)
+        provider.log.warning.assert_called_once_with(
+            "Skipping config that triggered an unrecoverable runtime error in the "
+            "accuracy check subprocess: TritonUnrecoverableRuntimeError: "
+            f"{failure.message}\n  Config: @helion.kernel(...)"
+        )
+        metrics = provider._autotune_metrics
+        self.assertEqual(metrics.num_compile_failures, 1)
+        self.assertEqual(metrics.num_worker_failures, 0)
+
+        with self.assertRaises(exc.TritonUnrecoverableRuntimeError):
+            check(unrecoverable())
+
     def test_isolated_timings_stop_at_the_budget_only_where_asked(self) -> None:
         """A verification's re-timings are not cut by the autotune budget:
         ``benchmark_isolated`` does not ask the budget hook.  Inside
@@ -5667,7 +6184,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
         self.assertEqual(retained.status, "ok")
         self.assertEqual(measured.perfs, [0.8, 0.75])
 
-    def test_non_cute_isolated_runtime_error_keeps_existing_inf_behavior(self) -> None:
+    def test_retimed_error_cannot_reach_in_process_final_verification(self) -> None:
         class FakeProvider:
             def __init__(self) -> None:
                 self.mutated_arg_indices: list[int] = []
@@ -5675,8 +6192,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             def benchmark_isolated(self, fns, **kwargs):
                 return [IsolatedBenchmarkFailure("error"), 0.75]
 
-            def invalidate_effective_source_hash(self, source_hash: str) -> None:
-                raise AssertionError("non-CuTe source must not be quarantined")
+            invalidate_effective_source_hash = Mock()
 
         search = object.__new__(PatternSearch)
         search.log = Mock(trace_enabled=False)
@@ -5687,12 +6203,16 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             env=SimpleNamespace(process_group_name=None)
         )
         search.config_spec = SimpleNamespace(
+            backend=SimpleNamespace(
+                generated_source_hash=lambda fn: "unsafe" if fn is failed.fn else None,
+                collapses_generated_source_aliases=lambda config_spec: False,
+            ),
             backend_name="triton",
             cute_flash_search_enabled=False,
         )
         failed = PopulationMember(
             fn=lambda: None,
-            perfs=[1.0],
+            perfs=[0.5, 1.0],
             flat_values=[],
             config=Config(num_warps=4),
             status="ok",
@@ -5705,10 +6225,31 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             status="ok",
         )
 
+        search.best_perf_so_far = 0.5
+        search.population = [failed, measured]
+        search._benchmarked_members = {}
+        search._pinned_finalist_members = {}
+        search._pinned_finalist_configs = {failed.config}
+        search.final_selection = None
+        search._autotune_budget_start = None
+        search._record_benchmarked_member(failed)
+        search._record_benchmarked_member(measured)
+        snapshot = search._pinned_finalist_members[failed.config]
+        self.assertIsNot(snapshot, failed)
+
         search.rebenchmark([failed, measured], desc="verify")
 
-        self.assertEqual(failed.perfs, [1.0, math.inf])
-        self.assertEqual(failed.status, "ok")
+        for member in (snapshot, failed):
+            self.assertEqual(member.perfs, [math.inf])
+            self.assertEqual(member.status, "error")
+            self.assertEqual(search._finalist_history_perf(member), math.inf)
+        self.assertEqual(search.best_perf_so_far, 0.75)
+        FakeProvider.invalidate_effective_source_hash.assert_called_once_with("unsafe")
+        with patch.object(search, "rebenchmark") as verify:
+            self.assertEqual(
+                search.final_rebenchmark_best(measured).config, measured.config
+            )
+            verify.assert_not_called()
         self.assertEqual(measured.perfs, [0.8, 0.75])
 
 

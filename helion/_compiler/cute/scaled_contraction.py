@@ -638,7 +638,6 @@ def expose_scaled_contractions(device_ir: DeviceIR) -> int:
         count
         and env.config_spec.cute_scaled_mma_available
         and len(device_ir.root_ids) == 1
-        and env.settings.cute_exact_division
         and not env.settings.fast_math
     ):
         stores = [
@@ -651,8 +650,12 @@ def expose_scaled_contractions(device_ir: DeviceIR) -> int:
         # of a row whatever the group. The final MMA matcher must still prove
         # the column indices, scales, layout and bounds. A gate stored as its
         # FP32 product has no BF16 pairs to pack.
-        if len(stores) == 1 and (gated := match_gated_columns(stores[0])) is not None:
+        if (
+            len(stores) == 1
+            and (gated := match_gated_columns(stores[0], env)) is not None
+        ):
             env.config_spec.tcgen05.gated_lane_pairs_available = (
                 gated.dtype == torch.bfloat16
+                and (gated.table is not None or env.settings.cute_exact_division)
             )
     return count

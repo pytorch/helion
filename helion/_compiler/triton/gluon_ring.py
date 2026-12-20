@@ -55,7 +55,7 @@ from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import warn_dropped
 from ..cross_loop_codegen import DESCRIPTOR_LOADS
-from ..cross_loop_codegen import TaggedPeerFallback
+from ..cross_loop_codegen import TaggedRefusal
 from ..cross_loop_codegen import _access_allocations
 from ..cross_loop_codegen import _all_names
 from ..cross_loop_codegen import _allocation
@@ -882,7 +882,7 @@ def _poller_registers(
     ctas: int = 1,
 ) -> list[int]:
     """Worker budgets once the tagged pollers (``added``: the extra ones) take what
-    the body leaves unused; raises ``TaggedPeerFallback`` if they cannot."""
+    the body leaves unused; raises ``TaggedRefusal`` if they cannot."""
     body = _body_registers(body_warps, workers, registers, ctas)
     while all(registers[i] + 8 <= MAX_REGISTERS for i in polling):
         more = [r + 8 * (i in polling) for i, r in enumerate(registers)]
@@ -895,7 +895,7 @@ def _poller_registers(
     )
     held = min(registers[i] for i in polling)
     if body < plain_body or held < _WORKER_REGS:
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"tagged pollers would take body registers ({body} < {plain_body}) "
             f"or hold their words in {held}"
         )
@@ -906,13 +906,6 @@ def _channel(name: str, channel: int) -> str:
     """A channel's ``full`` / ``empty`` / ``step`` / depth ``S`` (or ``pace`` /
     ``paced`` / ``run``)."""
     return f"_helion_ring_{name}{channel}"
-
-
-def _beside(full: ast.expr, name: str) -> ast.Name:
-    """The ``_channel`` ``name`` (``pace``, ``paced``, ``run``, ``S``) beside
-    ``full``."""
-    assert isinstance(full, ast.Name) and full.id.startswith(_channel("full", 0)[:-1])
-    return create(ast.Name, id=full.id.replace("_full", f"_{name}"), ctx=ast.Load())
 
 
 def _link(dot: int, group: int, name: str) -> str:
@@ -1231,7 +1224,7 @@ class RingLowering:
         swizzle: bool,
     ) -> tuple[str, tuple[int, ...]] | None:
         """A tagged load's producer arguments (words, first word, epoch) and
-        geometry, else None; raises TaggedPeerFallback for a tile it cannot poll."""
+        geometry, else None; raises TaggedRefusal for a tile it cannot poll."""
         access = tagged_access(state)
         if access is None:
             return None
@@ -1243,7 +1236,7 @@ class RingLowering:
         strides = tagged_tile(state, tensor, access, lanes, box)
         descriptor = self._descriptor(tensor, indexing, swizzle)
         if descriptor.permutation is not None or not swizzle:
-            raise TaggedPeerFallback(
+            raise TaggedRefusal(
                 f"T6: {access.tensor_name}: a ring operand not in an unpermuted, "
                 "swizzled slot"
             )
@@ -1255,7 +1248,7 @@ class RingLowering:
             index = cast("torch.fx.Node", state.fx_node).args[1]
             assert isinstance(index, (list, tuple))
             if rows != [last - 1] or index[-2] != slice(None):
-                raise TaggedPeerFallback(
+                raise TaggedRefusal(
                     f"{access.tensor_name}: a consumer tile of part of a row block"
                 )
             presence, chunk, chunks = mirror.presence, mirror.chunk, mirror.chunks
@@ -1457,7 +1450,7 @@ class RingLowering:
             statement_from_string(
                 f"{ALIAS}.ring_fill({name}, {links}, {{value}}, {name}_box, "
                 f"{name}_arrivals)",
-                value=cast("ast.AST", env[source]),
+                value=gluon_ops.computed_operand(source, cast("ast.AST", env[source])),
             )
         )
         # The MMA side's acquire (no producer puts it: no bytes link).
@@ -2293,7 +2286,7 @@ class RingLowering:
             if not any(s.tagged for s in mine):
                 continue
             if not all(s.tagged for s in mine):
-                raise TaggedPeerFallback(
+                raise TaggedRefusal(
                     "T6: a ring step's operands of one group mix tagged and TMA ones"
                 )
             tagged |= {f"{s.name}_box": cast("tuple[int, ...]", s.tagged) for s in mine}
@@ -2420,9 +2413,6 @@ class RingLowering:
         timeline = (
             df.timeline if df.timeline is not None and df.timeline.steps else None
         )
-        stamps: dict[str, set[str]] = {}
-        if timeline is not None:
-            stamps = _stamp_ring(body.body, timeline, channels, group_puts, mma)
         producers = {
             group: _Slice(df, puts, group == _GATED, tagged=(tagged, group_boxes))
             for group, puts in sorted(group_puts.items())
@@ -2455,6 +2445,15 @@ class RingLowering:
             task_depth = self.depth + _ACC_DEPTH + 1
         elif claims:
             slices.append(("claimer", _Slice(df, set(), False, claims=claims)))
+        stamps: dict[str, set[str]] = {}
+        if timeline is not None:
+            # Every slice holding a role writes its stamps: a role several hold
+            # (the gated producer's pollers) shares its task words.
+            held = collections.Counter(r for _, s in slices for r in _roles(s))
+            shared = {role for role, count in held.items() if count > 1}
+            stamps = _stamp_ring(body.body, timeline, channels, group_puts, mma, shared)
+            for _suffix, body_slice in slices:
+                _stamp_slice(body_slice, stamps, timeline, shared)
         # The weight producer paces its first fill (one load in flight) beside
         # gated producers on CTAs running a loading root ahead of the ring: there
         # the fill is a prefetch whose bulk loads would queue that root's; on the
@@ -2463,9 +2462,6 @@ class RingLowering:
         pace = int(_UNGATED in group_puts and _GATED in group_puts)
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
-        if timeline is not None:
-            for _suffix, body_slice in slices:
-                _stamp_slice(body_slice, stamps, timeline)
         for suffix, body_slice in slices:
             partition_body, read = _partition(body.body, body_slice)
             if body_slice.gated or read:
@@ -3722,6 +3718,7 @@ def _stamp_ring(
     channels: dict[bool, int],
     group_puts: dict[int, set[str]],
     mma: set[str],
+    shared: set[str],
 ) -> dict[str, set[str]]:
     """Insert the partitions' stamps into the body: around a step's first put of
     each producer, after a step's first acquire (its consumer), each dot (a
@@ -3729,7 +3726,8 @@ def _stamp_ring(
     register read or dot's release or a tail fill, takes its full wait's end)
     and the accumulator hand-offs, after the release syncs and atomics, and
     after each ticket take, written at the claimed task's head; at each task
-    mark, the channels' step counts.  Returns each role's stamps
+    mark, the channels' step counts.  The task words of a role in ``shared``
+    have several writers (``Timeline.part``).  Returns each role's stamps
     (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
     tags: dict[str, set[str]] = collections.defaultdict(set)
     consumer = {c: "mma" if issued else "body" for issued, c in channels.items()}
@@ -3742,6 +3740,9 @@ def _stamp_ring(
     def tag(role: str, statement: ast.stmt) -> ast.stmt:
         tags[role] |= _stored_names([statement])
         return statement
+
+    def part(role: str, name: str, *value: str) -> ast.stmt:
+        return tag(role, timeline.part(name, *value, shared=role in shared))
 
     def first_put(node: ast.AST, group: int) -> bool:
         return any(
@@ -3786,13 +3787,13 @@ def _stamp_ring(
                 ]
                 if not top:
                     after += [
-                        tag(f"producer{g}", timeline.part(f"gwait{g}", gwaited[g]))
+                        part(f"producer{g}", f"gwait{g}", gwaited[g])
                         for g in group_puts
                         if first_put(task, g)
                     ]
                 if claimed:
-                    after.append(tag("body", timeline.part("taken", taken)))
-                    after.append(tag("claimer", timeline.part("posted", posted)))
+                    after.append(part("body", "taken", taken))
+                    after.append(part("claimer", "posted", posted))
             elif attr == "ring_acquire" and call is not None:
                 step = _arg_name(call, "step")
                 c = step_channel[step]
@@ -3850,21 +3851,21 @@ def _stamp_ring(
                 full = timeline.held(f"full{c}")
                 after.append(tag(consumer[c], timeline.step(c, step, "full", full)))
             elif attr == "acc_commit":
-                after.append(tag("mma", timeline.part("commit")))
+                after.append(part("mma", "commit"))
             elif attr == "acc_take":
-                after.append(tag("body", timeline.part("acc")))
+                after.append(part("body", "acc"))
             elif attr == "task_take":
                 after += [
                     tag("body", timeline.hold("taken")),
                     tag("claimer", timeline.hold("posted")),
                 ]
             elif _stored_names([statement]) & releases:
-                after.append(tag("body", timeline.part("drained")))
+                after.append(part("body", "drained"))
             elif attr.startswith("atomic") and any(
                 k.arg == "sem" and ast.literal_eval(k.value) in ("release", "acq_rel")
                 for k in cast("ast.Call", call).keywords
             ):
-                after.append(tag("body", timeline.part("released")))
+                after.append(part("body", "released"))
             out += [*before, statement, *after]
             stored = _stored_names([statement])
             acquired = {key for key in acquired if key[1] not in stored}
@@ -3889,28 +3890,39 @@ def _stamp_ring(
 
 
 def _stamp_slice(
-    body_slice: _Slice, stamps: dict[str, set[str]], timeline: Timeline
+    body_slice: _Slice,
+    stamps: dict[str, set[str]],
+    timeline: Timeline,
+    shared: set[str],
 ) -> None:
-    """Hand a slice its stamps: its role's (a producer of group g, any of its
-    pollers, ``producer<g>``'s) and, claiming, the claimer's.  A producer
-    keeping a wait spin stamps it: in a task, its word; ahead of one, the clock
-    the task's head writes."""
-    group = _GATED if body_slice.gated else _UNGATED
-    # (The MMA side's seeds are no puts, the claimer's an empty set.)
-    role = (
-        f"producer{group}"
-        if body_slice.puts
-        else ("mma" if body_slice.puts is None else "claimer")
-    )
-    roles = {role} | ({"claimer"} if body_slice.claims is not None else set())
+    """Hand a slice its roles' stamps.  A producer keeping a wait spin stamps
+    it: in a task, its word (``shared``: ``_stamp_ring``); ahead of one, the
+    clock the task's head writes."""
+    roles = _roles(body_slice)
     body_slice.stamps = set().union(*(stamps.get(r, set()) for r in roles))
+    # (Every stamp is the scheduler's, made after the slice.)
+    body_slice.scheduled = set(timeline.device_function.sync_roles)
     body_slice.is_mark = timeline.is_mark
     if body_slice.puts:
+        group = _GATED if body_slice.gated else _UNGATED
         body_slice.wait_stamp = lambda in_task: (
-            timeline.part(f"gwait{group}")
+            timeline.part(f"gwait{group}", shared=f"producer{group}" in shared)
             if in_task
             else timeline.hold(f"gwaited{group}")
         )
+
+
+def _roles(body_slice: _Slice) -> set[str]:
+    """The roles whose stamps a slice keeps: a producer of group g's (any of its
+    pollers') ``producer<g>``, the MMA side's ``mma`` and, claiming, the
+    claimer's."""
+    # (The MMA side's seeds are no puts, the claimer's an empty set.)
+    role = (
+        f"producer{_GATED if body_slice.gated else _UNGATED}"
+        if body_slice.puts
+        else ("mma" if body_slice.puts is None else "claimer")
+    )
+    return {role} | ({"claimer"} if body_slice.claims is not None else set())
 
 
 def _body_stamps(
@@ -4060,16 +4072,29 @@ def _paced_fill(
     if isinstance(busy, ast.Constant) and not busy.value:
         return body  # no first fill to pace
 
-    def flush(full: ast.expr) -> ast.stmt:
-        run, paced_ = _beside(full, "run").id, _beside(full, "paced").id
+    # The channel of each full barrier a step names.
+    channel_of = {_channel("full", c): c for c in channels}
+
+    def channel(call: ast.Call) -> int:
+        return channel_of[cast("ast.Name", _arg(call, "full")).id]
+
+    def flush(c: int) -> ast.stmt:
+        names = [_channel(n, c) for n in ("full", "pace", "step", _DEPTH_NAME)]
+        run = _channel("run", c)
         return statement_from_string(
-            f"{run} = {ALIAS}.ring_pace_flush({ast.unparse(full)}, "
-            f"{_beside(full, 'pace').id}, {_beside(full, 'step').id}, "
-            f"{_beside(full, _DEPTH_NAME).id}, "
-            f"{paced_}, {run}, {K})"
+            f"{run} = {ALIAS}.ring_pace_flush({', '.join(names)}, "
+            f"{_channel('paced', c)}, {run}, {K})"
         )
 
-    flushes = [flush(_name(_channel("full", c))) for c in channels]
+    def flushed(st: ast.stmt) -> int | None:
+        """The channel a flush statement flushes (else None)."""
+        if isinstance(st, ast.Assign) and _is_tl_call(
+            st.value, frozenset(["ring_pace_flush"]), _MODULES
+        ):
+            return channel(st.value)
+        return None
+
+    flushes = [flush(c) for c in channels]
 
     def paced(block: list[ast.stmt]) -> list[ast.stmt]:
         out: list[ast.stmt] = []
@@ -4077,14 +4102,14 @@ def _paced_fill(
             if (nested := _rebuilt(st, paced)) is not None:
                 st = nested
             elif put := _ring_call(st, "ring_put"):
-                full = _arg(put, "full")
-                state = [_beside(full, "paced"), _beside(full, "run")]
+                c = channel(put)
+                state = [_name(_channel(n, c)) for n in ("paced", "run")]
                 st = statement_from_string(f"{state[0].id}, {state[1].id} = 0")
                 paced_put = _call(
                     "ring_put_paced",
                     [  # pyrefly: ignore [bad-argument-type]
                         *put.args[:2],
-                        _beside(full, "pace"),
+                        _name(_channel("pace", c)),
                         *put.args[2:],
                         *state,
                         clone_ast(busy),
@@ -4094,7 +4119,7 @@ def _paced_fill(
                 paced_put.keywords = _keywords(put, "HEAD")
                 cast("ast.Assign", st).value = paced_put
             elif skip := _ring_call(st, "ring_skip"):
-                out.append(flush(_arg(skip, "full")))
+                out.append(flush(channel(skip)))
             out.append(st)
         return out
 
@@ -4110,17 +4135,37 @@ def _paced_fill(
         if _ring_calls(st, "ring_put"):
             kept += [cast("ast.stmt", clone_ast(f)) for f in flushes]
         issued |= steps
-    if not any(_ring_calls(st, "ring_put_paced") for st in kept):
+    paced_channels = {
+        channel(put) for st in kept for put in _ring_calls(st, "ring_put_paced")
+    }
+    if not paced_channels:
         return body
+    # A channel none of whose puts is paced owes no arrivals: its flushes would
+    # forward nothing, and Triton, folding them, would find its pace barrier dead
+    # after its init and give those bytes, an mbarrier still, to a ring buffer.
+    channels = [c for c in channels if c in paced_channels]
+
+    def unowed(st: ast.stmt) -> bool:
+        return any(
+            channel(f) not in paced_channels for f in _ring_calls(st, "ring_pace_flush")
+        )
+
+    def owed(block: list[ast.stmt]) -> list[ast.stmt]:
+        """``block`` without those flushes (a statement holding none unchanged)."""
+        out: list[ast.stmt] = []
+        for st in block:
+            if not unowed(st):
+                out.append(st)
+            elif (nested := _rebuilt(st, owed)) is not None:
+                out.append(nested)
+        return out
+
+    kept = owed(kept)
     # A flush right after the same flush has nothing left to forward.
     kept = [
         st
         for i, st in enumerate(kept)
-        if not (
-            i
-            and _ring_call(st, "ring_pace_flush")
-            and ast.unparse(st) == ast.unparse(kept[i - 1])
-        )
+        if not (i and (c := flushed(st)) is not None and c == flushed(kept[i - 1]))
     ]
     counters = [_channel(n, c) for c in channels for n in ("paced", "run")]
     inits = [statement_from_string(f"{c} = tl.full([], 0, tl.int32)") for c in counters]
@@ -4345,10 +4390,6 @@ def _after_entry_prefetch(body: list[ast.stmt], state: set[str]) -> int:
 class GluonRegeneration(RetryPolicy):
     """Generate a gluon kernel again without what its codegen rejected.
 
-    - Tagged peer transport (``cross_loop_codegen``) is picked from the
-      dependency graph; when a precondition only codegen can check fails
-      (``TaggedPeerFallback``), the cross-rank pushes keep keyed peer counters
-      (``env.tagged_peer_disabled``).
     - A ring the lowering rejects (``RingFallback``) leaves the kernel's loads
       plain (``env.ring_disabled``, the rejection's reason).
     - Operand fills the ring rejects (``RingFillFallback``) leave the ring and
@@ -4359,24 +4400,16 @@ class GluonRegeneration(RetryPolicy):
     is invalid, ``DsmemRefusal``.)
     """
 
-    signals: tuple[type[BaseException], ...] = (
-        TaggedPeerFallback,
-        RingFallback,
-        RingFillFallback,
-    )
+    signals: tuple[type[BaseException], ...] = (RingFallback, RingFillFallback)
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
         env = CompileEnvironment.current()
-        saved = env.tagged_peer_disabled, env.ring_disabled, env.ring_fills_disabled
+        saved = env.ring_disabled, env.ring_fills_disabled
         try:
             yield
         finally:
-            (
-                env.tagged_peer_disabled,
-                env.ring_disabled,
-                env.ring_fills_disabled,
-            ) = saved
+            env.ring_disabled, env.ring_fills_disabled = saved
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -4388,23 +4421,18 @@ class GluonRegeneration(RetryPolicy):
             log.info("gluon ring fills disabled: %s", signal)
             env.ring_fills_disabled = str(signal) or "rejected"
             return config
-        ring = isinstance(signal, RingFallback)
-        if env.ring_disabled if ring else env.tagged_peer_disabled:
+        if env.ring_disabled:
             return None
-        what = "gluon ring" if ring else "tagged peer transport"
-        log.info("%s disabled: %s", what, signal)
-        if ring:
-            # The reason (finalize_ring names it), never empty: a set flag.
-            env.ring_disabled = str(signal) or "rejected"
-            if config.get("cross_loop_pipeline") is not None:
-                # A megakernel's ring: num_stages is its depth.
-                warn_dropped(
-                    "num_stages",
-                    config.num_stages,
-                    f"its Gluon ring falls back: {env.ring_disabled}",
-                )
-        else:
-            env.tagged_peer_disabled = True
+        log.info("gluon ring disabled: %s", signal)
+        # The reason (finalize_ring names it), never empty: a set flag.
+        env.ring_disabled = str(signal) or "rejected"
+        if config.get("cross_loop_pipeline") is not None:
+            # A megakernel's ring: num_stages is its depth.
+            warn_dropped(
+                "num_stages",
+                config.num_stages,
+                f"its Gluon ring falls back: {env.ring_disabled}",
+            )
         return config
 
 

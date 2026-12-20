@@ -3,7 +3,6 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import itertools
@@ -16,7 +15,6 @@ from typing import cast
 
 import sympy
 import torch
-from torch.utils._pytree import tree_leaves
 from torch.utils._sympy.functions import Max as TorchMax
 from torch.utils._sympy.functions import Min as TorchMin
 from torch.utils._sympy.value_ranges import ValueRanges
@@ -899,6 +897,18 @@ class MetalBackend(Backend):
     def device_code_in_strings(self) -> bool:
         return True
 
+    def min_dot_search_size(self, floor: tuple[int, int, int]) -> tuple[int, int, int]:
+        """M and N down to 8: the scalar path takes any block, the 8x8
+        ``simdgroup_matrix`` atom any multiple of 8 (a fragment group that
+        isn't a multiple of 16 keeps off the 16x16 atom,
+        ``fragment_mma.nax_refusal``), and MPP M and N multiples of 8, one of
+        them of 16 (``MetalSearchSurface`` raises a draw with both at 8).  K
+        keeps *floor*: MPP takes K in multiples of 16.  On the M5 Max the
+        decode partial at 4 query rows over 1024 keys ran 6% faster on an
+        8-row MPP tile than on the best 16-row tile."""
+        m, n, k = floor
+        return min(m, 8), min(n, 8), k
+
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
@@ -989,6 +999,15 @@ class MetalBackend(Backend):
         self.mpp_plan: MppPlan | None = None
         #: Whether this pass's MPP planner raised (``MatmulFallback``).
         self.mpp_plan_refused = False
+        #: Whether this pass's fragment planner may read rounded float32
+        #: loads as their views (``FragmentLowering.narrow``), whether its
+        #: plan read one so (``reads_narrowed_views``), and whether this pass
+        #: plans them computed (``MetalRetry``, set after a refused pass that
+        #: read them or whose planner refused with them on, as the search's
+        #: facts are planned then).
+        self.mpp_plan_narrow = False
+        self.mpp_plan_views = False
+        self.fragment_views_off = False
         #: Whether this pass reads the loads before their loops that MPP ops
         #: take as device views at the ops (``MetalRetry``, set after a pass
         #: that staged them needed too much threadgroup memory).
@@ -1108,6 +1127,11 @@ class MetalBackend(Backend):
     def name(self) -> str:
         return "metal"
 
+    def renders_start_alike(self) -> bool:
+        # Every render runs in this process (no render workers off CUDA): a
+        # config's MSL is the one it gets rendered first, after any other.
+        return True
+
     @property
     def float_floor_division(self) -> FloorDivision:
         # Eager's kernel on Metal is ``c10::metal::div_floor``.
@@ -1120,6 +1144,13 @@ class MetalBackend(Backend):
     @property
     def state(self) -> BackendState:
         return BackendState.EXPERIMENTAL
+
+    @property
+    def experimental_warning(self) -> str:
+        return (
+            f"{super().experimental_warning} PyTorch 2.16 or newer is recommended; "
+            "some kernels may not compile on older versions."
+        )
 
     def dtype_str(self, dtype: torch.dtype) -> str:
         if dtype not in DTYPE_TO_METAL:
@@ -1345,34 +1376,6 @@ class MetalBackend(Backend):
         # base docstring.
         return True
 
-    def inductor_lowering_context(
-        self, node: torch.fx.Node
-    ) -> contextlib.AbstractContextManager[object]:
-        """CPU as the default device while Inductor lowers an op of a float16
-        or bfloat16 MPS tensor that takes a Python number (bool, int or
-        float) among its arguments, dims and flags included.  Inductor rounds
-        an operand that is such a number to the tensor's dtype on the host
-        (``promote_constants``: ``torch.tensor(value, dtype=dtype).item()``),
-        on the default device, which ``KernelCompiler._compilation_context``
-        makes the kernel's (``torch.device(env.device)``).  Fake-tensor mode
-        keeps the value of a tensor off the CPU only where it may initialize
-        an accelerator, which MPS is not, so ``item()`` returned an unbacked
-        symbol (``zuf0``) that the shader never declares; on the CPU it is
-        the rounded number.  Only such host temporaries move: the IR's
-        buffers take their devices from the lowering's inputs, which
-        ``prepare_node_lowering`` builds before this context, on the
-        kernel's device."""
-        leaves = tree_leaves((node.args, node.kwargs))
-        if any(isinstance(leaf, (int, float)) for leaf in leaves) and any(
-            isinstance(leaf, torch.fx.Node)
-            and isinstance(val := leaf.meta.get("val"), torch.Tensor)
-            and val.device.type == "mps"
-            and val.dtype in (torch.float16, torch.bfloat16)
-            for leaf in leaves
-        ):
-            return torch.device("cpu")
-        return contextlib.nullcontext()
-
     def inductor_op_overrides(self) -> InductorOpOverrides:
         from .metal_overrides import MetalOverrides
 
@@ -1580,7 +1583,18 @@ class MetalBackend(Backend):
                     fragment_graphs, set(), FragmentLowering(hoist=True)
                 )
             except exc.BackendUnsupported:
-                plan = None
+                # Reading rounded float32 loads as views must not cost a
+                # kernel the fragment search it had with them computed; its
+                # configs' passes plan them computed again (``MetalRetry``).
+                fragment_graphs = [i.copy() for i in device_ir.graphs]
+                try:
+                    plan = plan_mpp_matmuls(
+                        fragment_graphs,
+                        set(),
+                        FragmentLowering(hoist=True, narrow=False),
+                    )
+                except exc.BackendUnsupported:
+                    plan = None
             splits = plan is not None and split_refusal(plan, fragment_graphs) is None
             # Register runs exist under an MPP config only, whose plan decides
             # whether their K loops split (``mpp_registers.register_split``),
@@ -1599,8 +1613,27 @@ class MetalBackend(Backend):
                 register_runs = all(
                     takes_register_runs(g, mpp, known) for g in mpp.by_matmul.values()
                 )
+            # The plan with every rounded float32 load computed
+            # (``FragmentLowering.narrow``), where this plan reads some as
+            # the views they round: a config that splits the grid rows takes
+            # it, so the row and share facts come from it, and so do the K
+            # loops' stage slots, which count as they did before views were
+            # read so.
+            row_plan, row_graphs = plan, fragment_graphs
+            if plan is not None and any(
+                o.view is not None and o.narrowed is not None
+                for g in plan.by_matmul.values()
+                for o in (g.lhs, g.rhs)
+            ):
+                row_graphs = [i.copy() for i in device_ir.graphs]
+                try:
+                    row_plan = plan_mpp_matmuls(
+                        row_graphs, set(), FragmentLowering(hoist=True, narrow=False)
+                    )
+                except exc.BackendUnsupported:
+                    row_plan = None
             row_splits = (
-                plan is not None and row_split_refusal(plan, fragment_graphs) is None
+                row_plan is not None and row_split_refusal(row_plan, row_graphs) is None
             )
             free = free_arange_blocks()
         # The MPP matmuls that stage an operand per K tile, which the staged
@@ -1694,8 +1727,10 @@ class MetalBackend(Backend):
         # hoisted one, which loads per lane where hoisting is off).
         bounds = _loop_bounds(device_ir)
 
+        pipe_groups = groups if row_plan is None else list(row_plan.by_matmul.values())
+
         def tiles_pipe(block: int) -> bool:
-            runs = [g for g in groups if g.k_block == block]
+            runs = [g for g in pipe_groups if g.k_block == block]
             return all(
                 any(can_stage(g, side) for side in (0, 1))
                 and all(
@@ -1709,7 +1744,10 @@ class MetalBackend(Backend):
         tile_pipes = {b for b in carried - known if tiles_pipe(b)}
         # The row block and its static extent, which an op over it cuts the
         # block to (``mpp_matmul.op_dims``).
-        rows = row_block(plan) if row_splits else None
+        rows = None
+        if row_splits:
+            assert row_plan is not None
+            rows = row_block(row_plan)
         row_extent = (
             None
             if rows is None
@@ -1747,11 +1785,15 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     for side in (0, 1)
                 ),
-                fragment_sharing=any(can_share(g) for g in plan.by_matmul.values()),
-                fragment_share_rows=_share_rows(plan),
-                fragment_share_tiles=tuple(
+                # Sharing needs split rows (``metal_fragment_share``).
+                fragment_sharing=row_plan is not None
+                and any(can_share(g) for g in row_plan.by_matmul.values()),
+                fragment_share_rows=None if row_plan is None else _share_rows(row_plan),
+                fragment_share_tiles=()
+                if row_plan is None
+                else tuple(
                     (g.n_block, None if whole_k(g) else g.k_block, g.k_factor)
-                    for g in plan.by_matmul.values()
+                    for g in row_plan.by_matmul.values()
                 ),
                 tile_pipelined_loops=frozenset(tile_pipes),
                 fragment_hoists=any(
@@ -1914,7 +1956,11 @@ class MetalBackend(Backend):
         tile kept for the whole loop should not be what keeps larger tiles
         from fitting.  One whose row values in registers take exchanges
         that leave too little asks for a pass without them
-        (``MppLinesUnavailable``), as before they were kept so.  A pass that
+        (``MppLinesUnavailable``), as before they were kept so.  A fragment
+        pass that read rounded float32 loads as their views, whose buffers
+        MSL assembly would not fit, is refused here, so that ``MetalRetry``
+        generates it again with them computed, as they staged no tile before
+        they were views.  A pass that
         reads loads at the op names their tensors
         (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
         shares its storage with a tensor the kernel writes.  The operands the
@@ -1922,9 +1968,11 @@ class MetalBackend(Backend):
         (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
         from .lane_reduction import record_alias_checks
         from .metal_jit import assembled_buffers_fit
+        from .metal_jit import fragment_tile_bytes
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
         from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
+        from .mpp_matmul import metal_unsupported
         from .repeated_loop import register_repeated_stores
 
         register_repeated_stores(ctx.device_function, fn_def)
@@ -1956,6 +2004,19 @@ class MetalBackend(Backend):
         # The line reductions' exchanges, which MSL emission declares, count
         # too (``mpp_lines.publish_lines``).
         exchange = plan.line_exchange_bytes
+        # The fragment runs' tiles reach the body only inside the run markers,
+        # so they go in as reserved bytes beside the exchanges, and the rest
+        # is sized as MSL assembly sizes it at this launch.
+        if self.mpp_plan_views and not assembled_buffers_fit(
+            fn_def.body,
+            statements,
+            self._launch_dims(),
+            fragment_tile_bytes(fn_def.body, statements) + exchange,
+        ):
+            raise metal_unsupported(
+                "the threadgroup buffers, with rounded float32 loads read as views, "
+                f"would not fit the threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
+            )
         if not tiles and not exchange:
             return []
         staged = least_threadgroup_bytes(fn_def.body, statements) + exchange
@@ -2006,6 +2067,7 @@ class MetalBackend(Backend):
         from .mpp_matmul import metal_unsupported
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_matmul import reads_narrowed_views
         from .mpp_registers import REGISTER_LOWERING
         from .mpp_registers import register_split
         from .mpp_support import mpp_available
@@ -2041,12 +2103,19 @@ class MetalBackend(Backend):
             for block in range(len(CompileEnvironment.current().block_sizes))
             if (tile_strategy.thread_extent_for_block_id(block) or 1) > 1
         }
+        self.mpp_plan_narrow = self.mpp_plan_views = False
         if metal_matmul(config) == "scalar":
             # Every matmul lowers on the scalar contraction (matmul_ops).
             self.mpp_plan = MppPlan()
         else:
             # MatmulFallback reads whether a failed pass's planner raised.
             self.mpp_plan_refused = True
+            self.mpp_plan_narrow = (
+                metal_matmul(config) == "fragment"
+                and metal_fragment_row_split(config) == 1
+                and not metal_fragment_share(config)
+                and not self.fragment_views_off
+            )
             # MPP builds the computed operands of ops one SIMD group runs in
             # registers (``mpp_registers``), which decides per group at codegen.
             self.mpp_plan = plan_mpp_matmuls(
@@ -2055,6 +2124,7 @@ class MetalBackend(Backend):
                 FragmentLowering(
                     hoist=metal_fragment_hoist(config),
                     share=metal_fragment_share(config),
+                    narrow=self.mpp_plan_narrow,
                 )
                 if metal_matmul(config) == "fragment"
                 else None,
@@ -2072,6 +2142,9 @@ class MetalBackend(Backend):
                 functools.partial(_once_k, config),
             )
             self.mpp_plan_refused = False
+            self.mpp_plan_views = self.mpp_plan_narrow and reads_narrowed_views(
+                self.mpp_plan
+            )
             if (
                 metal_mpp_stage_nibbles(config)
                 and metal_matmul(config) == "mpp"

@@ -22,6 +22,10 @@ from .. import exc
 from .._utils import counters
 from ..runtime.structural_policy import StructuralConfig
 from .base_search import BaseAutotuner
+from .base_search import BaseSearch
+from .base_search import _worker_replays_stand_in_for_the_trace
+from .benchmark_provider import LocalBenchmarkProvider
+from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _format_selected_multi_shape_measurement
 from .benchmark_provider import _has_valid_multi_shape_measurement
 from .benchmark_provider import _materialize_multi_shape_config
@@ -33,7 +37,6 @@ if TYPE_CHECKING:
 
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
-    from .base_search import BaseSearch
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -163,8 +166,9 @@ class BoundKernelInMemoryCacheKey(CacheKeyBase):
     specialization_key: Information about all kernel inputs.
                         For tensors this means their device, shape, size etc.
     extra_results: Information regarding `hl.specialize` decisions
-    compiler_seed_results: Device facts consumed by compiler seed heuristics
-                           that fired for this bound kernel.
+    compiler_seed_results: The compiler facts (SM counts, the exact metadata
+                           of the inputs) that the seeds or the code of a
+                           binding of this signature depend on.
     """
 
     specialization_key: tuple[Hashable, ...]
@@ -269,6 +273,11 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     """
 
     _supports_fresh_bindings = False
+    # Whether a best-of-K trial ranked its config on batched graph replays
+    # (``BaseSearch.ranks_by_graph_replays``), which the round that picks
+    # among the trials then reads on ROCm (``_run_rebench_round``).
+    _best_of_k_trials_read_replays: bool = False
+    _trial_faults: _FaultedKernels | None = None
 
     def __init__(
         self,
@@ -342,10 +351,21 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         options = config.config if isinstance(config, StructuralConfig) else config
         return spec.backend.can_reuse_autotune_result(spec, options)
 
+    def _refused(self, config: Config) -> bool:
+        """Whether the backend refuses the entry as stored
+        (``Backend.refuses_cached_config``): one that an earlier version
+        saved, of options that changed since."""
+        spec = self.autotuner.config_spec
+        options = config.config if isinstance(config, StructuralConfig) else config
+        return spec.backend.refuses_cached_config(spec, options)
+
     def _get_usable_config(self) -> Config | None:
         config = self.get()
         if config is not None and not self._can_reuse(config):
             log.info("Ignoring a cached schedule that is unusable on this host")
+            return None
+        if config is not None and self._refused(config):
+            log.info("Ignoring a cached schedule that the backend refuses")
             return None
         return config
 
@@ -544,11 +564,19 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         """
         assert self._autotuner_factory is not None
         trial_autotuner = self._autotuner_factory()
+        if self._trial_faults is not None and isinstance(trial_autotuner, BaseSearch):
+            trial_autotuner._faulted = self._trial_faults.next_stage()
         # Swap so logging/error-reporting reflects the active trial.
         self.autotuner = trial_autotuner
         self.autotuner.log(f"Best-of-K trial {i + 1}/{k} starting (seed={trial_seed})")
         trial_config = trial_autotuner.autotune(skip_cache=skip_cache)
         trial_low_water_perf = trial_autotuner.best_perf_so_far
+        if (
+            # (a custom autotuner need not be a search)
+            isinstance(trial_autotuner, BaseSearch)
+            and trial_autotuner.ranks_by_graph_replays
+        ):
+            self._best_of_k_trials_read_replays = True
         self.autotuner.log(
             f"Best-of-K trial {i + 1}/{k} complete: "
             f"low-water perf={self._format_performance(trial_low_water_perf)} "
@@ -601,6 +629,9 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                 "the factory via Cache(autotuner, autotuner_factory=...)."
             )
 
+        # Only a sticky worker error outlives a trial. A new best-of-K
+        # invocation starts clean, even if it uses this cache again.
+        self._trial_faults = _FaultedKernels()
         base_seed = settings.autotune_random_seed
         # Each trial starts from the compile timeout trial 1 saw.
         # BaseSearch.autotune puts back the timeout set_adaptive_compile_timeout
@@ -616,6 +647,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         )
 
         trial_results: list[tuple[int, Config, float]] = []
+        self._best_of_k_trials_read_replays = False
         is_multi_shape = isinstance(self.args, _MultiShapeAutotuneArgs)
         cute_flash_search = bool(
             getattr(
@@ -670,6 +702,11 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         finally:
             self.autotuner = original_autotuner
 
+        trial_results = [
+            trial
+            for trial in trial_results
+            if trial[1] not in self._trial_faults.configs
+        ]
         if not trial_results:
             raise exc.NoConfigFound
 
@@ -697,8 +734,17 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         ):
             raise exc.NoConfigFound
 
+        # The fresh provider may have just recognized an earlier
+        # winner as a source alias. Even the all-inf fallback must skip it.
+        eligible = [
+            j
+            for j, (_, config, _) in enumerate(trial_results)
+            if config not in self._trial_faults.configs
+        ]
+        if not eligible:
+            raise exc.NoConfigFound
         best_idx = min(
-            range(len(trial_results)),
+            eligible,
             key=lambda j: (
                 rebench_perfs[j] if math.isfinite(rebench_perfs[j]) else math.inf
             ),
@@ -751,19 +797,42 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         """
         assert self._autotuner_factory is not None
         rebench_autotuner = self._autotuner_factory()
+        if self._trial_faults is not None and isinstance(rebench_autotuner, BaseSearch):
+            rebench_autotuner._faulted = self._trial_faults.next_stage()
         # ``_prepare`` constructs the ``benchmark_provider``; ``setup`` /
         # ``cleanup`` bracket the provider's lifetime. Mirror the lifecycle
         # ``BaseSearch.autotune`` runs internally, its timers' L2 flush
         # sweep included (``autotune_l2_flush_sweep``).
         with l2_flush_sweep(rebench_autotuner.settings.autotune_l2_flush_sweep):
-            rebench_autotuner._prepare()
-            rebench_autotuner.benchmark_provider.setup()
             try:
-                results = rebench_autotuner.benchmark_batch(
-                    configs, desc="Best-of-K rebench"
-                )
+                rebench_autotuner._prepare()
+                provider = rebench_autotuner.benchmark_provider
+                if (
+                    self._best_of_k_trials_read_replays
+                    and _worker_replays_stand_in_for_the_trace()
+                    and isinstance(provider, LocalBenchmarkProvider)
+                ):
+                    # On ROCm the trials ranked their candidates on batched
+                    # graph replays (``_settle_on_graph_replays``), whose
+                    # order CUDA events, which read every short kernel at
+                    # one floor there, cannot reproduce: the round reads
+                    # the trials' configs on the same replays, where the
+                    # trials read them (a config that cannot be captured is
+                    # read with events, above them). A CuTe search's trials
+                    # on NVIDIA are read with events still (KNOWN_GAPS.md,
+                    # best-of-k-picks-by-cuda-events).
+                    provider.replay_search_candidates = True
+                provider.setup()
+                try:
+                    results = rebench_autotuner.benchmark_batch(
+                        configs, desc="Best-of-K rebench"
+                    )
+                finally:
+                    provider.cleanup()
             finally:
-                rebench_autotuner.benchmark_provider.cleanup()
+                # (``_prepare`` seeded the global RNG; also when the setup or
+                # the cleanup raised)
+                rebench_autotuner._restore_caller_random_state()
         return [r.perf for r in results]
 
 

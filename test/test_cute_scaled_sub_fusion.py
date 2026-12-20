@@ -11,8 +11,6 @@ import torch
 
 from .test_cute_bounded_cache_codegen import _config
 from .test_cute_bounded_cache_codegen import _cpu_target
-from .test_cute_bounded_cache_cuda import CacheCase
-from .test_cute_bounded_cache_cuda import run_guarded_cache_case
 import helion
 from helion._compiler.cute.fuse_fma import fuse_fma
 from helion._compiler.cute.hoist_loop_invariant_recip import hoist_loop_invariant_recips
@@ -21,14 +19,44 @@ from helion._compiler.cute.scaled_sub_fusion import (
     contract_distributed_scale_subtractions,
 )
 from helion._testing import cpu_render_target
-from helion._testing import import_example
 from helion._testing import pairwise
+from helion._testing.cute_bounded_cache import CacheCase
+from helion._testing.cute_bounded_cache import run_guarded_cache_case
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 
-row_softmax = import_example("aot_example").row_softmax
+
+@helion.kernel(backend="cute")
+def row_softmax(x: torch.Tensor) -> torch.Tensor:
+    """Keep the original unguarded AOT recurrence for scale fusion.
+
+    The current AOT example guards a -inf center and keeps subtraction
+    before scaling. Both kernels here need the unguarded expression.
+    """
+    m, n = x.size()
+    out = torch.empty_like(x)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    for tile_m in hl.tile(m, block_size=block_m):
+        row_max = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        row_sum = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_n):
+            values = x[tile_m, tile_n].to(torch.float32)
+            local_max = torch.amax(values, dim=1)
+            new_max = torch.maximum(row_max, local_max)
+            row_sum = row_sum * torch.exp(row_max - new_max) + torch.sum(
+                torch.exp(values - new_max[:, None]), dim=1
+            )
+            row_max = new_max
+        for tile_n in hl.tile(n, block_size=block_n):
+            values = x[tile_m, tile_n].to(torch.float32)
+            out[tile_m, tile_n] = (
+                torch.exp(values - row_max[:, None]) / row_sum[:, None]
+            ).to(out.dtype)
+    return out
+
 
 SOURCE = """
 offset = cutlass.Float32(other)
@@ -352,7 +380,7 @@ def test_scaled_sub_fusion_exact_masked_and_vector_replays(fast_math, dtype, lay
         4 if dtype == torch.float32 else 8,
         layout=layout,
     )
-    run_guarded_cache_case(case, fast_math=fast_math)
+    run_guarded_cache_case(case, row_softmax, fast_math=fast_math)
 
 
 # One call's result is the product's left operand, so that call alone

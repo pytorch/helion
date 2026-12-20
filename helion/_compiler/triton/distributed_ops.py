@@ -23,14 +23,16 @@ from ...language.distributed_ops import start_async_remote_copy_descriptor
 from ...language.distributed_ops import wait_async_remote_copy
 from ...language.distributed_ops import wait_recv_async_remote_copy
 from ...language.distributed_ops import wait_send_async_remote_copy
+from ..ast_extension import clone_ast
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
-from ..cross_loop_codegen import TaggedPeerFallback
+from ..cross_loop_codegen import TaggedRefusal
+from ..cross_loop_codegen import _is_tl_call
 from ..cross_loop_codegen import cta_threads
 from ..cross_loop_codegen import peer_state
-from ..cross_loop_codegen import tagged_allocations
+from ..cross_loop_codegen import tagged_codegen_graph
 from ..device_function import SyncRole
 from ..fx_side_effects import is_effectful_void_op
 from ..host_function import HostFunction
@@ -704,7 +706,7 @@ class InbandPoll:
 
 def _inband_access(state: CodegenState) -> tuple[TileAccess, tuple[int, ...]] | None:
     """The access an inband push or poll emits, and the node's access ids."""
-    graph = HostFunction.current().device_ir.tile_dependency_graph
+    graph = tagged_codegen_graph(state.device_function)
     assert state.fx_node is not None
     ids = state.fx_node.meta.get(TILE_ACCESS_META, ())
     if graph is None or not ids or not graph.is_inband(graph.accesses[ids[0]]):
@@ -744,6 +746,65 @@ def _inline_asm(
         f"dtype={dtype}, is_pure=False, pack={pack})",
         asm=create(ast.Constant, value=asm),
     )
+
+
+def _store_layout(
+    state: CodegenState, store: ast.AST, value: ast.AST
+) -> tuple[ast.AST, ast.AST]:
+    """Gluon: a pushed tile's local pointer store, reading ``value`` in the
+    layout that store gives it (Triton's coalesced one, ``gluon_ops.store_layout``)
+    as a new variable, and that variable: the push packs its words from the
+    registers the store writes, so one conversion serves both, and each thread's
+    words are row-adjacent.  As they are otherwise (a descriptor store stages its
+    tile in shared memory; Triton places a store's and an asm's operands itself)."""
+    if (
+        CompileEnvironment.current().backend_name != "gluon"
+        or not isinstance(value, ast.Name)
+        or not _is_tl_call(store, frozenset(["store"]))
+        or len(store.args) < 2
+        or not isinstance(store.args[1], ast.Name)
+        or store.args[1].id != value.id
+    ):
+        return store, value
+    lined = state.codegen.lift(
+        expr_from_string(
+            "_helion_gluon.store_layout({ptr}, {value})",
+            ptr=cast("ast.AST", clone_ast(store.args[0])),
+            value=value,
+        ),
+        dce=True,
+        prefix="inband_value",
+    )
+    store.args[1] = lined
+    return store, lined
+
+
+def _line_operands(
+    state: CodegenState,
+    indexing: SubscriptIndexing,
+    address: str,
+    words: list[str],
+    masks: list[str],
+    pair: bool,
+) -> tuple[str, list[str], list[str]]:
+    """A tile push's word offsets, words and masks in a layout each warp of
+    which writes whole 128-byte lines (Gluon: ``gluon_ops.line_operands``), as
+    new variables; as they are otherwise (Triton places an asm's operands
+    itself; a scalar push has no layout)."""
+    if CompileEnvironment.current().backend_name != "gluon" or not (
+        indexing.block_shaped_offset or indexing.needs_broadcast()
+    ):
+        return address, words, masks
+    operands = [address, *words, *masks]
+    names = [state.device_function.new_var("inband_line") for _ in operands]
+    line = 128 // (16 if pair else 8)
+    state.add_statement(
+        statement_from_string(
+            f"{', '.join(names)}, = _helion_gluon.line_operands("
+            f"{', '.join(operands)}, LINE={line})"
+        )
+    )
+    return names[0], names[1 : 1 + len(words)], names[1 + len(words) :]
 
 
 def _lift(
@@ -787,13 +848,19 @@ def _group_start(
     """A per-dim index or mask ``term`` at every ``count``-th last-axis element.
 
     Splitting only the last axis' vector skips the layout conversions Triton
-    emits when it splits a full tile. None when ``term``'s shape is unknown.
+    emits when it splits a full tile; a 1-D tile's term is that vector (or a
+    scalar, broadcast to it). None when ``term``'s shape is unknown.
     """
     tile_strategy = state.tile_strategy
     dims = tile_strategy.shape_dims(output_size)
     last = tile_strategy.expand_str(output_size, len(output_size) - 1)
-    if len(dims) != len(output_size) or len(dims) < 2:
+    if len(dims) != len(output_size) or not dims:
         return None
+    if len(dims) == 1:
+        vector = CompileEnvironment.current().backend.broadcast_to_expr(
+            f"({term})", f"[{dims[0]}]"
+        )
+        return _interleaved(state, vector, dims, count)[0]
     if term.endswith("None]"):
         return term
     if not term.endswith(last):
@@ -808,7 +875,10 @@ def _start_offset(
     output_size: list[int | torch.SymInt],
     count: int,
 ) -> str | None:
-    """The offset of every ``count``-th last-axis element, or None."""
+    """The offset of every ``count``-th last-axis element, or None (a 1-D
+    tile's: its whole offset is that vector)."""
+    if len(output_size) < 2:
+        return None
     terms = []
     for dim, (term, block) in enumerate(
         zip(indexing.dim_index_exprs, indexing.block_dims, strict=True)
@@ -873,8 +943,12 @@ def inband_store_codegen(
         if not isinstance(value, ast.Constant):
             value = state.codegen.lift(value, dce=True, prefix="inband_value")
         # The local store registers its tensor, which the peer state may need.
-        local_store = codegen_store(
-            state, fake_tensor, subscript, value, extra_mask, cache_modifier
+        local_store, value = _store_layout(
+            state,
+            codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            ),
+            value,
         )
         peer = peer_state(device_function)
         assert peer is not None
@@ -891,6 +965,7 @@ def inband_store_codegen(
             box.lane_bits,
         )
         slot = peer.mailbox(access.allocation_id, peer.rank)
+        lined = _line_operands(state, indexing, address, words, masks, box.pair)
         # Each word is single-copy atomic and current only in its launch (by
         # its epoch, or by its slot: readers re-arm Lamport words): no fence
         # needed, and a replicated layout's copies of a word, which all land
@@ -904,14 +979,17 @@ def inband_store_codegen(
                     push,
                     f"{store} mov.u32 $0, 0;",
                     "=r,l" + ",l" * len(words) + ",r" * len(masks),
-                    [f"{base} + ({slot}) + {address}", *words, *masks],
+                    [f"{base} + ({slot}) + {lined[0]}", *lined[1], *lined[2]],
                     "tl.int32",
                     1,
                 )
             )
         if access.allocation_id in peer.scatters:
             group = box.lanes * (2 if box.pair else 1)
-            _record_scatter(state, access, indexing, output_size, group, words, masks)
+            # The record anchors on the push's operands: one layout, no copies.
+            _record_scatter(
+                state, access, indexing, output_size, group, lined[1], lined[2]
+            )
         device_function.inband_access_ids.update(ids)
         return local_store
 
@@ -1035,14 +1113,14 @@ def _epoch_words(
 def tagged_access(state: CodegenState) -> TileAccess | None:
     """The access of a memory op on an allocation this config sends as tagged
     words (``cross_loop_codegen``), else None."""
-    graph = HostFunction.current().device_ir.tile_dependency_graph
+    graph = tagged_codegen_graph(state.device_function)
     if graph is None or state.fx_node is None:
         return None
     ids = state.fx_node.meta.get(TILE_ACCESS_META, ())
     if not ids:
         return None
     access = graph.accesses[ids[0]]
-    if access.allocation_id not in tagged_allocations(state.device_function):
+    if access.allocation_id not in graph.tagged_allocation_ids:
         return None
     return access
 
@@ -1071,6 +1149,14 @@ def tagged_store_codegen(
         device_function = state.device_function
         if not isinstance(value, ast.Constant):
             value = state.codegen.lift(value, dce=True, prefix="tagged_value")
+        # Nothing in the launch reads the copy, so the store needs no ordering.
+        local_store, value = _store_layout(
+            state,
+            codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            ),
+            value,
+        )
         peer = peer_state(device_function)
         assert peer is not None
         mirror = peer.mirrors[access.allocation_id]
@@ -1085,6 +1171,7 @@ def tagged_store_codegen(
             mirror.pair,
         )
         base = f"{peer.bases[owner]} + ({peer.mirror(access.allocation_id)})"
+        lined = _line_operands(state, indexing, address, words, masks, mirror.pair)
         # Each word is single-copy atomic and carries its epoch: no fence needed.
         push = device_function.new_var("tagged_push", dce=False)
         device_function.sync_roles[push] = SyncRole("release")
@@ -1093,7 +1180,7 @@ def tagged_store_codegen(
                 push,
                 f"{store} mov.u32 $0, 0;",
                 "=r,l" + ",l" * len(words) + ",r" * len(masks),
-                [f"{base} + {address}", *words, *masks],
+                [f"{base} + {lined[0]}", *lined[1], *lined[2]],
                 "tl.int32",
                 1,
             )
@@ -1109,10 +1196,7 @@ def tagged_store_codegen(
                 base,
                 peer.epoch,
             )
-        # Nothing in the launch reads the copy, so the store needs no ordering.
-        return codegen_store(
-            state, fake_tensor, subscript, value, extra_mask, cache_modifier
-        )
+        return local_store
 
     return push
 
@@ -1150,7 +1234,7 @@ def _push_presence(
             if isinstance(mask_node, torch.fx.Node)
             else None
         )
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"{access.tensor_name}: a push masked by more than its rows "
             f"(mask {shape}, tile {list(output_size)})"
         )
@@ -1231,8 +1315,8 @@ def tagged_tile(
     count of) mirror words wide, every dimension tiling the tensor exactly from
     whole words (the ring producer polls the whole ``box``, unmasked: a box past
     the tensor would poll words nobody pushes). Returns the tensor's strides;
-    raises TaggedPeerFallback otherwise."""
-    fallback = TaggedPeerFallback
+    raises TaggedRefusal otherwise."""
+    fallback = TaggedRefusal
     assert state.fx_node is not None
     # Each task's run along each dimension, at the config's block sizes.
     ranges = state.device_function.memory_op_ranges(state.fx_node)
@@ -1314,6 +1398,9 @@ def _record_scatter(
     env = CompileEnvironment.current()
     scatter = peer.scatters[access.allocation_id]
     root = peer.scatter_roots[scatter.root]
+    if group > 1 and len(output_size) < 2:
+        # A rank-1 tile has no row to key its words' groups by.
+        raise exc.CrossLoopSchedulingError("because an inband scatter tile is ragged")
     terms = [
         _group_start(state, term, output_size, group) if block and group > 1 else term
         for term, block in zip(

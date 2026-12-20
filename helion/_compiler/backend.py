@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import abc
 import collections
-import contextlib
 import dataclasses
 import enum
 import functools
@@ -29,6 +28,7 @@ if TYPE_CHECKING:
     import ast
     from collections.abc import Mapping
     from collections.abc import Sequence
+    import contextlib
 
     import sympy
     from torch._inductor.ops_handler import OpsHandler
@@ -399,10 +399,11 @@ class DeviceIRStage(enum.Enum):
 
 
 # Operations whose lowering has a faster approximate form under the fast_math
-# setting on the Triton and CuTe backends (``inductor_lowering`` and the cute
+# setting on the CuTe backend, and of which Triton approximates the exp and
+# exp2 (``triton/overrides.py``'s ``exp`` / ``exp2``, and the cute
 # ``exp2_fastmath`` / ``exact_division`` / gelu templates), by the name
 # ``exc.FastMathUnused`` reports them under; a backend can count more, or
-# fewer (``Backend.fast_math_name``).
+# fewer (``Backend.fast_math_name``, which also names an fp32 division).
 FAST_MATH_SENSITIVE_TARGETS: dict[object, str] = {
     torch.ops.aten.reciprocal.default: "reciprocal",
     torch.ops.aten.exp.default: "exp",
@@ -467,6 +468,11 @@ class Backend(abc.ABC):
     def state(self) -> BackendState:
         """Maturity of this backend; experimental backends emit a warning."""
         return BackendState.EXPERIMENTAL
+
+    @property
+    def experimental_warning(self) -> str:
+        """Warning shown once when this experimental backend is used."""
+        return f"The '{self.name}' backend is experimental and may have limited functionality."
 
     def device_recommendation(self, device: torch.device) -> str | None:
         """Advice to show when another backend is selected for this device.
@@ -586,6 +592,11 @@ class Backend(abc.ABC):
     def lowers_chunk_unbind(self) -> bool:
         """Whether ``torch.chunk`` / ``torch.unbind`` of a size-two axis lower
         on the device (through ``hl.split``)."""
+        return False
+
+    @property
+    def lowers_histogram(self) -> bool:
+        """Whether ``hl.histogram`` lowers on the device."""
         return False
 
     @property
@@ -881,6 +892,14 @@ class Backend(abc.ABC):
 
         return TRITON_MAX_TENSOR_NUMEL
 
+    def min_dot_search_size(self, floor: tuple[int, int, int]) -> tuple[int, int, int]:
+        """The least blocks the autotuner searches for a matmul's M, N and K,
+        whose ``min_dot_size`` is *floor*: a backend whose lowerings take
+        smaller tiles widens the search below it.  *floor* stays the least
+        block of the default config (``BlockSizeSpec.update_default_floor``),
+        so a default keeps its meaning."""
+        return floor
+
     @property
     def pads_small_matmul_dims(self) -> bool:
         """Whether a matmul output tile may be larger than a small M / N
@@ -891,6 +910,18 @@ class Backend(abc.ABC):
         lowerings read and write exactly the dimension keep the search
         ceiling at the extent.
         """
+        return False
+
+    @property
+    def squeezes_unit_tile_loads(self) -> bool:
+        """Whether a pointer load that a matmul operand reads drops the dims
+        that a tile of block size 1 indexes and reshapes the result back
+        (``PointerIndexingStrategy``): ``k[tile_b, tile_n, :]`` with
+        ``tile_b`` one wide loads a 2-D ``[tile_n, D]`` tile, which
+        ``tl.reshape`` returns to ``[1, tile_n, D]``.  The matmul lowering
+        receives that full-rank tile, as without the squeeze (for a
+        unit-batch ``bmm`` it reshapes the operands to 2-D for ``tl.dot``
+        itself); only the load's rank changes."""
         return False
 
     @property
@@ -995,9 +1026,8 @@ class Backend(abc.ABC):
         with the next power of two of ``n``.  An op between that tensor and a
         full slice of ``n`` elements then pins the slice's dim to the power
         of two, and the reductions over the pinned values take a second dim
-        of that size: the one axis has two block ids.  A backend whose lanes
-        need no power-of-two extent may give such a kernel one dim for the
-        axis instead, as a power-of-two ``n`` has.  The default keeps the
+        of that size. A backend can give the axis one dim for both uses,
+        retaining a mask for any padding lanes. The default keeps the
         padded literal.
         """
         return False
@@ -1047,6 +1077,15 @@ class Backend(abc.ABC):
         single-word stream (``word0``)."""
         return ("word0",)
 
+    @property
+    def lowers_philox_words(self) -> bool:
+        """Whether this backend generates code for ``random_ops._philox_word``
+        (one Philox4x32-10 output word). The RNG ops then draw their words
+        through it instead of the portable int64 arithmetic of
+        ``random_ops._philox_uint32x4``, whose 16-bit limb products cost
+        several times the instructions of native 32-bit multiplies."""
+        return False
+
     def collective_owns_tile(self, fn: DeviceFunction, block_id: int) -> bool:
         """Whether a typed physical collective owns an axis's element coordinates."""
         return False
@@ -1074,6 +1113,18 @@ class Backend(abc.ABC):
     def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
         """Check a cached winner's optional local runtime dependencies on this host."""
         return True
+
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        """Whether this backend refuses an entry of a local or remote autotune
+        cache, which the cache then takes as a miss and tunes again
+        (``AutotuneCacheBase._get_usable_config``), or of an AOT cache's
+        collected tuning data, whose shape the collect mode then tunes
+        again.  The default keeps every entry: ``set_config`` reports one
+        that it refuses.  The AOT evaluate and compile modes do not ask:
+        the evaluate mode replaces a config that this binding refuses
+        through its own check (``AOTAutotuneCache._binds_here``), and the
+        compile mode holds a slot to its config."""
+        return False
 
     def standalone_config(
         self, spec: ConfigSpec, config: Config, *, stored: bool = False
@@ -1510,6 +1561,16 @@ class Backend(abc.ABC):
         """Whether an axis may be launched wider than the tile it indexes."""
         return False
 
+    def elides_tile_masks_by_loop_bounds(self) -> bool:
+        """Whether a device loop's tile mask may go when the arithmetic that
+        computes its bounds proves the extent a multiple of the block
+        (``loop_bounds.whole_tile_loops``: ``begin = idx * 128`` and ``end =
+        min(begin + 128, N)`` with a 128-divisible ``N``), as well as when the
+        extent is a static multiple.  The mask is all true either way; the
+        other rules for dropping it (``force_tile_mask``,
+        ``allows_elided_tile_mask``) still apply."""
+        return False
+
     # -- reference execution ---------------------------------------------------
 
     def reference_override(
@@ -1599,6 +1660,23 @@ class Backend(abc.ABC):
     def range_warp_specializes(self, config: Config) -> list[bool | None]:
         """The loops whose warp specialization ``config`` asks the compiler for."""
         return config.range_warp_specializes
+
+    def loop_pipeline_stages(
+        self, config: Config, block_id: int, stages: int, *, program_ids: bool = False
+    ) -> int:
+        """The pipeline stages of the device loop over ``block_id``, which
+        ``config`` pipelines ``stages`` deep (its ``range_num_stages``, else
+        the kernel's ``num_stages``).  Asked only for a loop that can take a
+        per-loop option (``TileStrategy.takes_loop_num_stages``).  With
+        ``program_ids`` the loop is a persistent kernel's ``tl.range`` over
+        its program ids, which takes the option of the root's first grid
+        block (``TileStrategy.get_range_call_str``)."""
+        return stages
+
+    def kernel_num_stages(self, config: Config) -> int:
+        """The kernel's ``num_stages`` launch option, which the device loops
+        without an option of their own run at."""
+        return config.num_stages
 
     def descriptor_call(self, method: str, desc: str, args: str) -> str:
         """A tensor descriptor's ``load`` / ``store`` in generated code."""
@@ -1702,6 +1780,13 @@ class Backend(abc.ABC):
         """
         return ()
 
+    @property
+    def defers_compiler_seeds(self) -> bool:
+        """Whether ranking this backend's compiler seeds writes nothing but the
+        config spec's seed fields, so that a binding may rank them only when a
+        default config or a search asks (``deferred_seed_heuristics``)."""
+        return False
+
     def seed_fact_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         """Heuristics outside :meth:`autotuner_heuristics` that own cache facts.
 
@@ -1728,7 +1813,10 @@ class Backend(abc.ABC):
         """Rewrite the deduplicated compiler seed list after every heuristic ran.
 
         Backends append carriers and derived seeds here; the order they return
-        is kept (only exact duplicates are folded afterwards).
+        is kept (only exact duplicates are folded afterwards). The list and
+        the promoted default are final when the hook returns, so it is also
+        where a backend names the seeds a search times first
+        (``ConfigSpec.autotuner_lead_seeds``).
         """
         return configs
 
@@ -1833,6 +1921,38 @@ class Backend(abc.ABC):
         that re-times its members with another timer than the benchmark
         worker's (CuTe: the flash search, whose terminal refinement compares
         members by mirrored wall-clock sweeps in this process).
+        """
+        return None
+
+    def default_autotuner(
+        self, bound_kernel: BoundKernel[Any]
+    ) -> tuple[str, Mapping[str, object]] | None:
+        """The search that ``default_autotuner_fn`` runs for ``bound_kernel``
+        where the user names none (``HELION_AUTOTUNER`` unset or blank), by
+        its name in ``helion.autotuner.search_algorithms``, and the
+        constructor arguments that stand in for the effort profile's;
+        ``None`` for LFBOTreeSearch with the profile's.
+
+        What the user says about the search wins over the answer. A search
+        named with ``HELION_AUTOTUNER`` is built from the effort profile as
+        on any backend, and this hook is not asked. Where it is, the
+        caller's keyword arguments and the settings that name a constructor
+        argument (``autotune_max_generations`` among them; listed by
+        ``_default_search_arguments_named`` in ``helion.runtime.settings``)
+        replace the answer's, and a kernel keeps LFBOTreeSearch with the
+        profile's arguments when either names a constructor argument that
+        the answer's search does not take: until a backend answered, such
+        an argument was LFBOTreeSearch's. So does a kernel for which either
+        asks for finishing rounds (a positive ``finishing_rounds``) where
+        the answer's search takes that argument and runs none
+        (``BaseSearch.runs_finishing_rounds``).
+
+        A backend answers for the kernels its search has been run for, and
+        ``None`` for the others, which keep LFBOTreeSearch: CuTe for the
+        kernel of a ``torch.distributed`` process group, and for a kernel
+        that another kernel of its sequence runs right behind
+        (``benchmark_prelude.followed_in_sequence``, a mark of the context
+        the hook is asked in, which is the search's).
         """
         return None
 
@@ -2244,6 +2364,14 @@ class Backend(abc.ABC):
     def broadcast_to_expr(self, expr: str, shape: str) -> str:
         """Expression broadcasting ``expr`` to ``shape``."""
         raise exc.BackendUnsupported(self.name, "broadcast_to")
+
+    def one_element_block_expr(self, expr: str, shape: str) -> str | None:
+        """Expression for the one element of ``expr``, a value typed with one
+        element, as a block of the dims ``shape``, where the backend's code
+        may hold such a value with other dims than its type has.  None where
+        the code holds the typed dims, so that a subscript by them is right.
+        """
+        return None
 
     def maybe_reshape_reduction(
         self,
@@ -2693,15 +2821,6 @@ class Backend(abc.ABC):
             # Route them before Inductor creates an unsupported ReinterpretView.
             return squeeze_lowering
         return None
-
-    def inductor_lowering_context(
-        self, node: torch.fx.Node
-    ) -> contextlib.AbstractContextManager[object]:
-        """A context ``prepare_node_lowering`` enters around Inductor's
-        lowering of ``node`` (``graph_lowering.call_function``), for host-side
-        work of a lowering that the backend's device cannot do.  A no-op by
-        default."""
-        return contextlib.nullcontext()
 
     def argreduce_uses_aten_lowering(self, node: torch.fx.Node) -> bool:
         """Whether this ``argmax``/``argmin`` node takes the registered ATen
@@ -3654,9 +3773,24 @@ class Backend(abc.ABC):
 
     def after_codegen(self, bound: BoundKernel[Any], config: Config) -> None:
         """Runs in ``BoundKernel.to_code`` after a successful render, once the
-        guarded input facts are published; backends register the
-        specializations their generated code depends on here."""
+        guarded input facts are published, or, on a backend whose renders
+        start alike (``renders_start_alike``), once they are taken, still
+        in the environment and under the compile lock, before they are
+        published; backends register the specializations their generated
+        code depends on here."""
         return None
+
+    def renders_start_alike(self) -> bool:
+        """Whether every render of a bound kernel starts from the shape facts
+        its first render started from (``BoundKernel._start_codegen``): the
+        guards a render records key the binding but don't reach the renders
+        after it, so a config's code doesn't depend on what was rendered
+        before it.  Only for a backend that renders in this process alone: a
+        render worker's guards stay in the worker, and the pool's check of a
+        worker's source (``render_pool.shape_env_state``) and the guard facts
+        published for it come from this process's state (KNOWN_GAPS.md,
+        to-code-specializes-sizes-for-later-configs)."""
+        return False
 
     def render_registers_specializations(self) -> bool:
         """Whether the backend's code generation hooks (``before_codegen``,

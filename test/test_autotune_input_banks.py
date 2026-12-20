@@ -1225,8 +1225,10 @@ def test_candidate_bank_oom_does_not_discard_other_candidates(isolated):
     provider._isolated_candidate_configs = {}
     provider._autotune_metrics = SimpleNamespace(num_worker_failures=0)
     if isolated:
+        # A transient allocation failure leaves the previous measurement
+        # eligible. It must not retire the config or any source aliases.
         assert provider.benchmark_isolated([failed, good], warmup=0, rep=1) == [
-            IsolatedBenchmarkFailure("error"),
+            None,
             2.0,
         ]
         # Optional private copies still require the existing whole-phase retry.
@@ -1254,8 +1256,7 @@ def test_bank_verification_uses_worker_on_an_interleaving_backend():
 
 @pytest.mark.parametrize(
     "outcome,flash",
-    # Every worker outcome is distinct; flash additionally controls whether
-    # conclusive failures quarantine earlier accepted configurations.
+    # Every worker outcome is distinct. Flash also quarantines timeouts.
     [
         ("unavailable", False),
         ("missing_one", False),
@@ -1347,7 +1348,10 @@ def test_mirrored_refinement_uses_complete_worker_cycles(monkeypatch, outcome, f
         applied = search._apply_rebenchmark_timings.call_args
         expected = 2.0 if outcome == "timeout" and not flash else float("inf")
         assert applied.args == (members, [2.0, expected])
-        assert applied.kwargs["failure_statuses"] == [None, outcome if flash else None]
+        assert applied.kwargs["failure_statuses"] == [
+            None,
+            outcome if flash or outcome == "error" else None,
+        ]
         if not flash:
             assert applied.kwargs["trace_results"][1] == IsolatedBenchmarkFailure(
                 outcome
@@ -1387,16 +1391,14 @@ def test_missing_rebenchmark_preserves_observations(monkeypatch):
     search = object.__new__(PatternSearch)
     search.log = SimpleNamespace(trace_enabled=False)
     search.best_perf_so_far = 2.0
-    search._invalidate_cute_flash_rebenchmark_failures = Mock(return_value=[])
+    search._invalidate_rebenchmark_failures = Mock(return_value=[])
     search._refresh_benchmarked_members_after_rebenchmark = Mock()
     monkeypatch.setattr(base_search, "_refresh_handoff", Mock())
     search._apply_rebenchmark_timings([member], [2.0], trace_results=[None])
     assert member.perfs == [2.0]
     assert member.status == "ok"
     assert search.best_perf_so_far == 2.0
-    search._invalidate_cute_flash_rebenchmark_failures.assert_called_once_with(
-        [member], [None]
-    )
+    search._invalidate_rebenchmark_failures.assert_called_once_with([member], [None])
 
 
 @pytest.mark.parametrize("regime", ["replay", "off"])
@@ -1964,7 +1966,7 @@ def test_bank_retiming_settles_a_member_whose_window_gave_no_reading(
     assert calls == ["abc", "ca"]
     assert a.perfs == [2.00, 2.02]
     assert c.perfs == [2.20, 2.22]
-    assert b.perfs == ([2.10, float("inf")] if outcome == "error" else [2.10])
+    assert b.perfs == ([float("inf")] if outcome == "error" else [2.10])
 
 
 @pytest.mark.parametrize("failure", ["error", "timeout"])
@@ -2001,8 +2003,13 @@ def test_bank_retiming_keeps_a_sweeps_failures_when_a_later_sweep_is_abandoned(
     assert search._finalize() == b.config
     assert calls == ["abcd", "dc"]
     assert search._fallback_excluded_configs == {a.config, c.config}
-    # No member took a reading from the abandoned re-timing.
-    assert [m.perfs for m in members] == [[2.00], [2.10], [2.20], [2.30]]
+    # No new timings survive, but a conclusive error still invalidates a.
+    assert [m.perfs for m in members] == [
+        [float("inf")] if failure == "error" else [2.00],
+        [2.10],
+        [2.20],
+        [2.30],
+    ]
 
 
 @pytest.mark.parametrize("flash", [False, True])
@@ -2077,36 +2084,22 @@ def test_abandoned_bank_retiming_applies_the_failures_of_every_sweep(flash):
     )
     assert search._fallback_excluded_configs == {a.config, d.config, e.config}
     infinite = [float("inf")]
-    if flash:
-        # as a completed re-timing leaves a failed kernel: every config of it
-        assert selected == b.config
-        assert [m.perfs for m in members] == [
-            infinite,
-            [2.10],
-            [2.20],
-            infinite,
-            infinite,
-            infinite,
-        ]
-        assert [m.status for m in (a, d, e, alias)] == [
-            "error",
-            "timeout",
-            "timeout",
-            "error",
-        ]
-        invalidate.assert_called_once_with("shared")
-    else:
-        # the readings stay; the alias is a config like any other
-        assert selected == alias.config
-        assert [m.perfs for m in members] == [
-            [2.00],
-            [2.10],
-            [2.20],
-            [2.30],
-            [1.90],
-            [1.95],
-        ]
-        invalidate.assert_not_called()
+    assert selected == b.config
+    assert [m.perfs for m in members] == [
+        infinite,
+        [2.10],
+        [2.20],
+        infinite if flash else [2.30],
+        infinite if flash else [1.90],
+        infinite,
+    ]
+    assert [m.status for m in (a, d, e, alias)] == [
+        "error",
+        "timeout" if flash else "unknown",
+        "timeout" if flash else "unknown",
+        "error",
+    ]
+    invalidate.assert_called_once_with("shared")
 
 
 @pytest.mark.parametrize("outcome", ["error", "missing"])

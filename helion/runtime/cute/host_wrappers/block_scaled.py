@@ -16,6 +16,7 @@ from ...._compiler.cute.block_scaled_config import BALANCED_MAX_BATCHES
 from ...._compiler.cute.block_scaled_config import K_PREFIX_K_LIMIT
 from ...._compiler.cute.block_scaled_config import MXFP8_PIPELINE_STAGES
 from ...._compiler.cute.block_scaled_config import NVFP4_MAX_STAGES
+from ...._compiler.cute.block_scaled_config import RHS_BATCH_LIMITS
 from ...._compiler.cute.block_scaled_config import WIDE_TILE_N
 from ...._compiler.cute.block_scaled_config import direct_scale_threads
 from ...._compiler.cute.block_scaled_config import dual_b_second_accumulator_fits
@@ -28,8 +29,10 @@ from ...._compiler.cute.block_scaled_config import nvfp4_stage_bytes
 from ...._compiler.cute.block_scaled_config import paired_direct_tiles
 from ...._compiler.cute.block_scaled_config import valid_gate_clamp
 from ...._compiler.cute.block_scaled_epilogue import validate_pointwise_epilogue_plan
+from ...._compiler.cute.block_scaled_gated_columns import BF16_TABLE_SIZE
 from ...._compiler.cute.block_scaled_window_program import valid_window_program
 from ...._compiler.cute.companion_device import state_bytes
+from ..plan_facts import uses_dedicated_mxfp8_consumer
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 
@@ -54,9 +57,7 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or plan.get("scale_fold_threads", 256) == 0
         )
     )
-    single_mxfp8 = (
-        plan.get("format") == "mxfp8" and not batched_mxfp8 and not direct_2d_unfolded
-    )
+    single_mxfp8 = uses_dedicated_mxfp8_consumer(plan)
     plan_format = cast("str", plan.get("format", "nvfp4"))
     if (
         plan_format not in ("nvfp4", "mxfp4", "mxfp8")
@@ -91,7 +92,15 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     group_k = 32 if plan_format in ("mxfp8", "mxfp4") else 16
     row_bytes = ctx.plan_int("k") if plan_format == "mxfp8" else ctx.plan_int("k") // 2
     if "retain_rhs" in plan and not (
-        plan["retain_rhs"] is True
+        (
+            plan["retain_rhs"] is True
+            or (
+                type(plan["retain_rhs"]) is int
+                and plan["retain_rhs"] in RHS_BATCH_LIMITS
+                and "pooled" not in plan
+                and "row_prefix_idx" in plan
+            )
+        )
         and "block_scaled_batch_size" in plan
         and plan.get("fused") is not None
         and (plan.get("format", "nvfp4") == "nvfp4" or batched_mxfp8)
@@ -217,16 +226,28 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             "cute", "a mixed row order is an order of the pooled walk"
         )
     if "reuse_row_scale" in plan and (
-        plan["reuse_row_scale"] is not True or "block_scaled_batch_size" not in plan
+        plan["reuse_row_scale"] is not True
+        or "block_scaled_batch_size" not in plan
+        or "row_multiplier_idx" not in plan
+        or "post_multiplier_idx" not in plan
     ):
         raise exc.BackendUnsupported(
-            "cute", "row-scale reuse requires a batched projection"
+            "cute", "row-scale reuse requires both multipliers of a batched projection"
         )
     if "row_scale_per_tile" in plan and not (
-        plan["row_scale_per_tile"] is True and plan.get("reuse_row_scale") is True
+        plan["row_scale_per_tile"] is True
+        and (
+            plan.get("reuse_row_scale") is True
+            or (
+                batched_mxfp8
+                and plan.get("warp_route") is True
+                and "row_multiplier_idx" not in plan
+                and "post_multiplier_idx" not in plan
+            )
+        )
     ):
         raise exc.BackendUnsupported(
-            "cute", "per-tile row scales are a row-scale reuse"
+            "cute", "per-tile loads need shared row scales or an unscaled warp route"
         )
 
     if "gated_clamp" in plan and not (
@@ -235,6 +256,10 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and valid_gate_clamp(plan["gated_clamp"])
     ):
         raise exc.BackendUnsupported("cute", "invalid paired gate clamp")
+    if "gated_clamp_propagates_nan" in plan and not (
+        plan["gated_clamp_propagates_nan"] is True and "gated_clamp" in plan
+    ):
+        raise exc.BackendUnsupported("cute", "invalid paired gate clamp NaN mode")
 
     if "gated_columns" in plan and "block_scaled_batch_size" not in plan:
         raise exc.BackendUnsupported(
@@ -243,8 +268,11 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # A gate quantized again in windows: the lane that owns a row of an
     # epilogue chunk replays the program on the window it holds.
     program = plan.get("window_program")
-    if ("window_program" in plan or "window_codes_idx" in plan) and not (
-        valid_window_program(program)
+    tables = plan.get("window_table_idxs", ())
+    if not isinstance(tables, tuple) or ("window_table_idxs" in plan and not tables):
+        raise exc.BackendUnsupported("cute", "invalid gate window table operands")
+    if ("window_program" in plan or "window_codes_idx" in plan or tables) and not (
+        valid_window_program(program, len(tables))
         and isinstance(program, tuple)
         and "gated_columns" in plan
         and "gated_lane_pairs" not in plan
@@ -256,6 +284,27 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and plan.get("window_codes_idx") != plan.get("out_idx")
     ):
         raise exc.BackendUnsupported("cute", "invalid gate window program")
+    if "gate_table_idx" in plan:
+        if (
+            "gated_columns" not in plan
+            or "row_placement_slots" in plan
+            or program is not None
+            or tables
+        ):
+            raise exc.BackendUnsupported("cute", "invalid paired gate table")
+        tables = (plan["gate_table_idx"],)
+    if tables:
+        schema = ctx.schema_key
+        layout = ("tensor", "torch.float32", 1, (BF16_TABLE_SIZE,), (1,))
+        if schema is None or any(
+            type(index) is not int
+            or not 0 <= index < len(schema)
+            or len(schema[index]) not in (5, 6)
+            or schema[index][:5] != layout
+            for index in tables
+        ):
+            what = "paired gate" if "gate_table_idx" in plan else "gate window"
+            raise exc.BackendUnsupported("cute", f"invalid {what} table layout")
     # Single-matrix MXFP8 has its own staged TMA epilogue. The direct
     # accumulator ring serves batched and 2-D direct plans across NVFP4, MXFP4,
     # and MXFP8, with C slots that are disjoint or share scale columns at 256.
@@ -435,7 +484,12 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 and paired_direct_tiles(m, n, k, ctx.plan_int("bn"), ctx.plan_int("bk"))
             )
             and plan.get("persistent") is True
-            and plan.get("pdl") is False
+            and (
+                plan.get("pdl") is False
+                or plan.get("pdl") is True
+                and ctx.plan_int("cluster_m") == 1
+                and "companion" not in plan
+            )
             and k % ctx.plan_int("bk") == 0
             and n % 128 == 0
             and n % ctx.plan_int("bn") == 0
@@ -640,7 +694,9 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     f"batched block-scaled {role} does not match the bound layout",
                 )
         if "companion" in plan:
-            _check_companion(ctx, plan, batches * m, [plan[r + "_idx"] for r in roles])
+            _check_companion(
+                ctx, plan, batches * m, [*(plan[r + "_idx"] for r in roles), *tables]
+            )
     elif "companion" in plan:
         raise exc.BackendUnsupported(
             "cute", "a companion pipeline feeds a batched projection only"
@@ -778,6 +834,9 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
         trailing = (
             "(" + "".join(f"arg{index}, " for index in state_and_producer) + ")",
         )
+    if "window_table_idxs" in plan:
+        tables = cast("tuple[int, ...]", plan["window_table_idxs"])
+        trailing += ("(" + "".join(f"arg{index}, " for index in tables) + ")",)
     entry_host_call(
         body,
         plan,
@@ -804,7 +863,12 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
             ),
             *(
                 key
-                for key in ("window_codes_idx", "k_prefix_idx", "row_base_idx")
+                for key in (
+                    "gate_table_idx",
+                    "window_codes_idx",
+                    "k_prefix_idx",
+                    "row_base_idx",
+                )
                 if key in plan
             ),
             *(("rhs1_idx", "rhs1_scale_idx") if plan.get("dual_b") is True else ()),

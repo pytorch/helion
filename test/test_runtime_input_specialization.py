@@ -2074,6 +2074,73 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
         self.assertEqual(results(entries), expected)
         self.assertEqual(results(tuple(reversed(entries))), expected)
 
+    @pytest.mark.cpu_only
+    def test_a_binding_shares_a_schema_whose_optional_specialization_it_omits(
+        self,
+    ) -> None:
+        # Bindings of one signature can register different tensor-property
+        # specializations.  One that omits a published specialization shares
+        # the schema where that one is optional: its key holds the published
+        # result, its snapshot of the reusable results does not, and its own
+        # specialization extends the schema.  A required one keeps such a
+        # binding off the schema.
+        source = LocalSource("value", is_input=True)
+
+        def specialization(name: str, optional: bool) -> RuntimeInputSpecialization:
+            return RuntimeInputSpecialization(
+                sources=(source,),
+                classifier_identity=name,
+                classifier=_PrefixClassifier(name),
+                reusable_tensor_properties=frozenset(("data_ptr",)),
+                optional_in_schema=optional,
+            )
+
+        def extractor(
+            name: str, specialization: RuntimeInputSpecialization
+        ) -> _RuntimeInputSpecializationExtractor:
+            return _RuntimeInputSpecializationExtractor(
+                (operator.itemgetter(0),),
+                specialization.classifier,
+                specialization.reusable_tensor_properties,
+                name,
+                None,
+                specialization,
+            )
+
+        for optional in (True, False):
+            with self.subTest(optional=optional):
+                published = specialization("published", optional)
+                own = specialization("own", optional)
+                kernel = SimpleNamespace(
+                    _specialize_extra={
+                        ("signature",): [extractor("published", published)]
+                    },
+                    _specialize_extra_lock=threading.Lock(),
+                    _warned_uncovered_specializations=set(),
+                    name="kernel",
+                )
+                self.assertEqual(
+                    Kernel._runtime_specialization_extensions(
+                        cast("Any", kernel), ("signature",), {"own": own}
+                    ),
+                    {"own"} if optional else None,
+                )
+                env = SimpleNamespace(
+                    runtime_input_specializations={"own": own},
+                    bound_runtime_input_specialization_results={},
+                )
+                bound = SimpleNamespace(env=env)
+                recorded = BoundKernel._record_runtime_input_specialization_results(
+                    cast("Any", bound),
+                    [extractor("published", published), extractor("own", own)],
+                    ["published result", "own result"],
+                )
+                self.assertIs(recorded, optional)
+                self.assertEqual(
+                    env.bound_runtime_input_specialization_results,
+                    {"own": "own result"} if optional else {},
+                )
+
     def test_equivalent_registration_is_idempotent(self) -> None:
         env = object.__new__(CompileEnvironment)
         env.runtime_input_specializations = {}

@@ -1279,6 +1279,7 @@ class LoweredFxDag:
     aliases: dict[torch.fx.Node, torch.fx.Node]
     output_specs: dict[torch.fx.Node, PointwiseInputSpec]
     transcendental_count: int
+    input_specs: dict[torch.fx.Node, PointwiseInputSpec]
 
 
 _SILU_EXACT_TEMPLATE = "_cute_silu_exact_f32x2({x})"
@@ -2004,6 +2005,7 @@ def lower_fx_dag_to_tensorssa(
         aliases=aliases,
         output_specs={r: specs[r] for r in roots},
         transcendental_count=transcendentals,
+        input_specs=dict(leaf_specs),
     )
 
 

@@ -61,6 +61,7 @@ pretuned_kernels/
 ├── bf16_kv_prefill_attention_cute/   # RTX 50-series (sm120) CuTe prefill attention over a BF16 KV pool
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
+├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
@@ -108,6 +109,7 @@ discovery files.
 | Kernel | Shape sweep | Reference baseline |
 |---|---|---|
 | `vector_add` | `2**i for i in range(19, 29)` | `x + y` |
+| `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
 | `rms_norm` | TritonBench `(M=2048, H)` default + NPOT shapes + realistic LLM hidden-size and production-style shapes | `F.rms_norm` |
@@ -120,7 +122,7 @@ discovery files.
 | `scale_mm_cute` | Skinny-M FP8 decode + decoder-layer FP8 W8A8 serving `(M, K, N)` shapes (B200 CuTe backend only) | `torch._scaled_mm` (rowwise) + vLLM CUTLASS |
 | `grouped_gemm` | Seven CUTLASS-example-derived heterogeneous FP16 grouped-NT cases (3--4 GEMMs, including M/N tails; B200 CuTe only) | pinned NVIDIA CUTLASS CuTeDSL kernel |
 | `grouped_gemm_deepgemm` | Eight official DeepGEMM BF16 grouped-NT shapes with deterministic heterogeneous per-group M (B200 CuTe only) | pinned DeepGEMM `m_grouped_bf16_gemm_nt_contiguous` + CUDA's `cublasGemmGroupedBatchedEx` |
-| `dist_moe` | 364 GB300 bindings of 59 Helion kernels from two-rank BF16, MXFP8 and NVFP4 inference and training. The presets include the BF16 decode W2 pipeline and G8 MXFP8 W13 configurations for smoke and decode inference. `main()` checks and times the 107 bindings of nine BF16 projection, SwiGLU and MXFP8 W13 kernels with eager references (CuTe only). | eager PyTorch programs (`_dist_moe_ref_*.py`) |
+| `dist_moe` | Two-rank BF16 and MXFP8 training and inference, plus NVFP4 inference, with [GB300 presets](dist_moe/_helion_aot_dist_moe_cuda_sm103.py) for CuTe. `main()` reports how many bindings have eager references. | eager PyTorch programs (`_dist_moe_ref_*.py`) |
 | `nvfp4_gemv` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes (Llama-3 / Qwen projections), W4A4 + W4A16 (B200 Triton backend) | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `nvfp4_gemv_cute` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes, W4A4 + W4A16, using Helion kernels compiled with the CuTe backend on B200 | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `mxfp8_gemm` | Six decode-to-prefill MXFP8 dense GEMM `(M, N, K)` shapes, M from 1 to 1024, E8M0 scales packed four per int32 word in DeepGEMM's MN-major layout (B200 Triton backend) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |

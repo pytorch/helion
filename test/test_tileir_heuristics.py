@@ -377,6 +377,28 @@ def test_live_cpu_binding_recognizes_fixed_width_group_reduction() -> None:
 
 
 @skipIfRefEager("requires compiler IR")
+def test_tileir_keeps_the_logical_width_of_padded_row_statistics() -> None:
+    @helion.kernel(backend="tileir", static_shapes=True)
+    def row_stats(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        n = hl.specialize(weight.size(0))
+        out = torch.empty_like(x)
+        for rows in hl.tile(x.size(0)):
+            acc = weight.new_zeros(n)
+            values = x[rows, :]
+            variance, mean = torch.var_mean(values, -1, correction=0)
+            out[rows, :] = values * (variance + mean)[:, None] + acc[None, :]
+        return out
+
+    bound = cpu_bind(row_stats, (torch.ones(17, 96), torch.ones(96)))
+    assert bound.env.factory_joined_extents == {96}
+    # TileIR and Triton use the same reduction slot. The factory can
+    # still occupy 128 lanes, but a rolled reduction visits only 96.
+    code = bound.to_code(helion.Config(block_sizes=[8], reduction_loops=[32]))
+    assert "tl.range(0, 96," in code
+    assert "tl.range(0, 128," not in code
+
+
+@skipIfRefEager("requires compiler IR")
 def test_live_cpu_binding_recognizes_canonical_row_reduction() -> None:
     @helion.kernel(backend="tileir", static_shapes=True)
     def row_norm(x: torch.Tensor) -> torch.Tensor:

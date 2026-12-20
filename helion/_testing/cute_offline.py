@@ -36,13 +36,14 @@ import cuda.bindings.driver as cuda
 from cutlass.base_dsl.compiler import DumpDir
 from cutlass.base_dsl.compiler import KeepPTX
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import CuTeDSL
 
 from . import cpu_render_target
 from .cute_codegen import cpu_bind
 from .cute_codegen import cpu_target
 from .cute_codegen import forbid_cuda_work
 from .cute_codegen import load_generated_module
+from .cute_codegen import offline_compile
+from .cute_codegen import offline_dsl_arch
 from .cute_paged_partition import partition_attention_args
 from .cute_paged_partition import partition_attention_kernel
 from .cute_sm120 import SM120_NUM_SM
@@ -79,6 +80,9 @@ class OfflineKernel:
     launch_registers: int
     # ``nvdisasm -c`` of the cubin, or None without the disassembler.
     sass: str | None
+    # The assembler the cubin names (``sass_check.assembler``): the CuTe
+    # DSL's embedded ptxas, or None where the cubin names none.
+    assembler: str | None
 
     def ptx_quotas(self) -> list[tuple[str, int]]:
         """``setmaxnreg`` directions and counts in program order."""
@@ -113,20 +117,6 @@ def cubin_launch_registers(cubin: bytes) -> list[int]:
                     counts.append(struct.unpack_from("<II", cubin, position)[1])
                 position += value
     return counts
-
-
-class _OfflineCompile:
-    """``cute.compile`` as the launcher's compile function indexes it: the
-    option objects that function chose, plus the PTX dump, compiled without
-    the DSL's JIT engine or cache."""
-
-    def __init__(self, compile_callable: object, dump_dir: Path) -> None:
-        self._compile = cast("Any", compile_callable)
-        self._dump_dir = dump_dir
-
-    def __getitem__(self, options: tuple[object, ...]) -> Callable[..., object]:
-        kept = self._compile[(*options, KeepPTX(True), DumpDir(str(self._dump_dir)))]
-        return functools.partial(kept, no_jit_engine=True, no_cache=True)
 
 
 def _compile_launch(
@@ -168,10 +158,7 @@ def _compile_launch(
     wrapper = launcher._create_cute_wrapper(
         entry, built.schema, block, num_sm=num_sm, device=None
     )
-    with (
-        assemble(),
-        patch.object(cute, "compile", _OfflineCompile(cute.compile, dump_dir)),
-    ):
+    with assemble(), offline_compile(dump_dir):
         compiled = cast(
             "Any",
             compile_with_options(
@@ -208,7 +195,14 @@ def compile_offline(
     sass = None
     if sass_check.cutedsl_compat.nvdisasm_path() is not None:
         sass = sass_check.disassemble(cubin)
-    return OfflineKernel(source, ptx, math.prod(block), launch_registers, sass)
+    return OfflineKernel(
+        source,
+        ptx,
+        math.prod(block),
+        launch_registers,
+        sass,
+        sass_check.assembler(cubin),
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -353,14 +347,6 @@ def offline_cubins(
     with target():
         getattr(module, entry)(*args, _launcher=record)
 
-    compile_ = cute.compile
-
-    class Offline:
-        def __getitem__(self, options: object) -> Callable[..., object]:
-            return lambda function, *values: compile_[options](
-                function, *values, no_jit_engine=True, no_cache=True
-            )
-
     cubins: list[bytes] = []
     for kernel, grid, tensors, block, options in launches:
         grid3 = cast("tuple[int, int, int]", (*grid, *(1,) * (3 - len(grid))))
@@ -368,7 +354,7 @@ def offline_cubins(
         with (
             target(forbid_native=False),
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
-            patch.object(CuTeDSL._get_dsl().envar, "_arch", arch),
+            offline_dsl_arch(arch),
         ):
             pack = launcher._build_cute_schema_and_args(
                 kernel,
@@ -379,10 +365,7 @@ def offline_cubins(
             wrapper = launcher._create_cute_wrapper(
                 kernel, pack.schema, block3, num_sm=num_sm
             )
-            with (
-                forbid_cuda_work(forbid_native=False),
-                patch.object(cute, "compile", Offline()),
-            ):
+            with forbid_cuda_work(forbid_native=False), offline_compile():
                 executable = compile_with_options(
                     wrapper,
                     (*pack.launch_args, cuda.CUstream(0)),

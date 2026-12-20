@@ -1550,6 +1550,55 @@ ld_relaxed_gpu_u32 = ptx_op(
     ),
 )
 
+st_release_gpu_u32 = ptx_op(
+    "st_release_gpu_u32",
+    "st.release.gpu.global.u32 [$0], $1;",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.release.gpu`` of a u32 to the address (publishes this CTA's "
+        "earlier global writes to peers that acquire this flag)."
+    ),
+)
+
+st_relaxed_gpu_u32 = ptx_op(
+    "st_relaxed_gpu_u32",
+    "st.relaxed.gpu.global.u32 [$0], $1;",
+    (cutlass.Int64, cutlass.Uint32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of a u32 to the address (resets a self-resetting "
+        "synchronization word after every peer has arrived)."
+    ),
+)
+
+ld_relaxed_gpu_f32 = ptx_op(
+    "ld_relaxed_gpu_f32",
+    "ld.relaxed.gpu.global.f32 $0, [$1];",
+    (cutlass.Int64,),
+    (cutlass.Float32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.relaxed.gpu`` of one fp32 at the address (bypasses stale L1 "
+        "after an acquire edge on a peer's published workspace)."
+    ),
+)
+
+st_relaxed_gpu_f32 = ptx_op(
+    "st_relaxed_gpu_f32",
+    "st.relaxed.gpu.global.f32 [$0], $1;",
+    (cutlass.Int64, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of one fp32 to the address (writes a workspace "
+        "value published by a subsequent ``st.release.gpu``)."
+    ),
+)
+
 stg_u32_l2 = ptx_op(
     "stg_u32_l2",
     "st.global.L2::cache_hint.u32 [$0], $1, $2;",
@@ -1635,4 +1684,81 @@ cp_bulk_global_to_shared = ptx_op(
         "16-byte aligned and the size a multiple of 16; the bytes complete "
         "on the mbarrier, which the issuer told to expect them."
     ),
+)
+
+round_f32x2_to_bf16_f32x2 = ptx_op(
+    "round_f32x2_to_bf16_f32x2",
+    (
+        "{\n"
+        ".reg .b32 p;\n"
+        "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+        "shl.b32 $0, p, 16;\n"
+        "and.b32 $1, p, 0xffff0000;\n"
+        "}"
+    ),
+    (cutlass.Float32, cutlass.Float32),
+    (cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Round two fp32 values to bf16 (round-to-nearest-even) via "
+        "``cvt.rn.bf16x2.f32`` and widen both back to fp32."
+    ),
+)
+
+round_f32x2_to_fp16_f32x2 = ptx_op(
+    "round_f32x2_to_fp16_f32x2",
+    (
+        "{\n"
+        ".reg .b32 p;\n"
+        ".reg .b16 h0, h1;\n"
+        "cvt.rn.f16x2.f32 p, $3, $2;\n"
+        "mov.b32 {h0, h1}, p;\n"
+        "cvt.f32.f16 $0, h0;\n"
+        "cvt.f32.f16 $1, h1;\n"
+        "}"
+    ),
+    (cutlass.Float32, cutlass.Float32),
+    (cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Round two fp32 values to fp16 (round-to-nearest-even) via "
+        "``cvt.rn.f16x2.f32`` and widen both back to fp32."
+    ),
+)
+
+bf16x4_to_f32x4 = ptx_op(
+    "bf16x4_to_f32x4",
+    (
+        "shl.b32 $0, $4, 16;\n"
+        "and.b32 $1, $4, 0xffff0000;\n"
+        "shl.b32 $2, $5, 16;\n"
+        "and.b32 $3, $5, 0xffff0000;"
+    ),
+    (cutlass.Uint32, cutlass.Uint32),
+    (cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc="Unpack two little-endian bf16x2 words into four fp32 values.",
+)
+
+fp16x4_to_f32x4 = ptx_op(
+    "fp16x4_to_f32x4",
+    (
+        "{\n"
+        ".reg .b16 h0, h1, h2, h3;\n"
+        "mov.b32 {h0, h1}, $4;\n"
+        "mov.b32 {h2, h3}, $5;\n"
+        "cvt.f32.f16 $0, h0;\n"
+        "cvt.f32.f16 $1, h1;\n"
+        "cvt.f32.f16 $2, h2;\n"
+        "cvt.f32.f16 $3, h3;\n"
+        "}"
+    ),
+    (cutlass.Uint32, cutlass.Uint32),
+    (cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32),
+    side_effects=False,
+    memory=False,
+    doc="Unpack two little-endian fp16x2 words into four fp32 values.",
 )

@@ -280,7 +280,7 @@ def test_unchanged_examples_emit_logical_reduction_phases(
             in {"cute.arch.warp_reduction", "cute.arch.warp_reduction_sum"}
         ]
         assert sorted(ast.unparse(node.func) for node in reductions) == [
-            *(["cute.arch.warp_reduction"] * (2 if online_rewrite else 1)),
+            "cute.arch.warp_reduction",
             "cute.arch.warp_reduction_sum",
         ]
         for node in reductions:

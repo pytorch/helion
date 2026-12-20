@@ -360,22 +360,16 @@ INDEPENDENT_ROWS_CONFIG: dict[str, Any] = {
     **ROWS_CONFIG,
     "cute_independent_reduction": True,
 }
-# JSD configs whose masked tails the retired guard form perturbed (1-2 ulp in
-# the reductions over the quotients on 50 x 4096 and 48 x 4000): the sum of
-# products ``(1-beta)*sp + beta*tp`` and ``acc + sp*(slp - log_m)`` after
-# the quotient is what ptxas contracts differently once the loop's code
-# shape changes.  One row per thread with 128 reduction threads, and two
-# several-rows configs (the row block on one thread, 2- and 8-wide row
-# vectors).  Masked tails now fail closed: the first takes the redo form on
-# an exact vocabulary only, the other two (a partial row block on 50 rows)
-# never do.
-JSD_RAGGED_CONFIGS: list[dict[str, Any]] = [
-    {
-        **JSD_CONFIG,
-        "num_threads": [1, 128],
-        "cute_reduction_reloads": ["register_prefetch"],
-        "cute_independent_reduction": True,
-    },
+# Changing the guard for masked tails used to perturb JSD by 1-2 ulp.
+# With one row per thread the prefetch configuration takes the redo
+# form on an exact vocabulary.  The two multi-row layouts always see a
+# partial row block on RAGGED_ROWS and keep the plain form.
+PREFETCH_JSD_CONFIG: dict[str, Any] = {
+    **INDEPENDENT_JSD_CONFIG,
+    "num_threads": [1, 128],
+    "cute_reduction_reloads": ["register_prefetch"],
+}
+MULTI_ROW_JSD_CONFIGS: list[dict[str, Any]] = [
     {
         "block_sizes": [8],
         "reduction_loops": [1024],
@@ -554,7 +548,11 @@ def _bind(kernel: helion.Kernel, args: tuple[object, ...]) -> BoundKernel:
 
 
 def _render(kernel: helion.Kernel, args: tuple[object, ...], **config: Any) -> str:
-    return _kernel_body(_bind(kernel, args).to_code(helion.Config(**config)))
+    """The device function at ``config`` with ``cute_pair_lane_math`` off:
+    the pins spell the scalar lanes (``test_cute_pair_lane_math.py`` has the
+    packed ones)."""
+    scalar = helion.Config(**config, cute_pair_lane_math=False)
+    return _kernel_body(_bind(kernel, args).to_code(scalar))
 
 
 @functools.cache
@@ -2318,19 +2316,15 @@ class TestExactDivisionCuda(TestCase):
             assert 0 in fired, fired
 
     @parametrize("cols", [4096, RAGGED_COLS])
-    @parametrize("pinned", [True, False], name_fn=lambda p: "pinned" if p else "random")
+    @parametrize("case", ["independent", "prefetch", "several_rows", "random"])
     def test_jsd_configs_with_independent_reductions_match_the_plain_render(
-        self, cols: int, pinned: bool
+        self, cols: int, case: str
     ) -> None:
-        """JSD under the pinned configs, the configs whose masked tails the
-        retired guard form perturbed by 1-2 ulp, and random configs.  On an
-        exact vocabulary with a partial row block (50 x 4096) the one-row
-        configs take the redo form and equal the plain render bit for bit;
-        the several-rows configs (row-masked loads) and every config on a
-        vocabulary the lane sweeps do not divide (50 x 4000: the masked
-        packet loads reach every operand) render the plain kernel.  Each
-        config compiles its own kernels, so the pinned and the random
-        configs are separate cases."""
+        """With 4,096 columns both one-row configs take the redo form and
+        must agree bit for bit with the plain render.  Each can compile
+        both forms, so run them separately.  The multi-row layouts have
+        a partial row block and render the plain kernel.  With 4,000
+        columns every config has a masked tail and stays plain."""
         g = torch.Generator().manual_seed(0)
         student = torch.randn(RAGGED_ROWS, cols, generator=g)
         teacher = torch.randn(RAGGED_ROWS, cols, generator=g)
@@ -2340,11 +2334,14 @@ class TestExactDivisionCuda(TestCase):
         student[3, :] *= 1e30
         teacher[RAGGED_ROWS - 1, :] = -1e30
         args = (0.3, 2.0, student.to(DEVICE), teacher.to(DEVICE))
-        configs = (
-            [INDEPENDENT_JSD_CONFIG, *JSD_RAGGED_CONFIGS]
-            if pinned
-            else self._random_configs(jsd, args, 1)
-        )
+        if case == "independent":
+            configs = [INDEPENDENT_JSD_CONFIG]
+        elif case == "prefetch":
+            configs = [PREFETCH_JSD_CONFIG]
+        elif case == "several_rows":
+            configs = MULTI_ROW_JSD_CONFIGS
+        else:
+            configs = self._random_configs(jsd, args, 1)
         fired = self._forms_match_the_plain_render(
             jsd,
             jsd_plain,
@@ -2352,11 +2349,10 @@ class TestExactDivisionCuda(TestCase):
             configs,
             plain_markers=() if cols == 4096 else (" else ",),
         )
-        if cols != 4096:
+        if cols != 4096 or case == "several_rows":
             assert fired == [], fired
-        elif pinned:
-            assert set(fired) >= {0, 1}, fired
-            assert not set(fired) & {2, 3}, fired
+        elif case != "random":
+            assert fired == [0], fired
 
     @parametrize(
         "kernel,plain", ROWS_KERNELS, name_fn=lambda kernel, plain: kernel.fn.__name__

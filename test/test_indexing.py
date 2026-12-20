@@ -99,6 +99,13 @@ def reduction_sum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _distinct_values(m: int, n: int) -> torch.Tensor:
+    """An [m, n] float32 tensor of distinct values in random order: torch's
+    sort / top-k indices are defined only up to ties, which random normals
+    sometimes have."""
+    return torch.randperm(m * n, device=DEVICE).reshape(m, n).to(torch.float32)
+
+
 @helion.kernel(static_shapes=True, autotune_effort="none")
 def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     prefix = torch.empty_like(x)
@@ -2521,7 +2528,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 prods[tile, :] = torch.cumprod(x[tile, n // 2 :], dim=-1)
             return sums, prods
 
-        x = torch.randn([40, 64], device=DEVICE)
+        x = _distinct_values(40, 64)
         xp = torch.rand([40, 64], device=DEVICE) * 0.5 + 0.75
         sort_expected = (
             *torch.sort(x[:, 1::2], dim=-1),
@@ -3074,6 +3081,97 @@ class TestIndexing(RefEagerTestBase, TestCase):
             kernel = helion.kernel(fn, autotune_effort="none")
             out = kernel(x, e, start.clone())
             torch.testing.assert_close(out, result.to(torch.int32), msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_over_a_dim_of_one_element(self):
+        """A subscript over a dim of one element (``out[row, :]`` on an
+        ``[N, 1]`` tensor) leaves the pointer of ``hl.atomic_cas`` a scalar
+        beside operands that are broadcast to the region's dims, which
+        failed in Triton's MLIR parser ("error encountered during
+        parsing"): the pointer takes the region's dims, and the swap's
+        result has them."""
+
+        @helion.kernel(static_shapes=True)
+        def swap_rows(
+            out: torch.Tensor, table: torch.Tensor, seen: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_cas(out, [row, slice(None)], table[row, :], 7)
+                seen[row, :] = old + 1
+            return out, seen
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        # Every second row holds the value its swap expects.
+        start = torch.where(table % 2 == 0, table, -3)
+        zeros = torch.zeros_like(table)
+        _, (result, seen) = code_and_output(swap_rows, (start.clone(), table, zeros))
+        swapped = torch.where(table % 2 == 0, 7, -3).to(torch.int32)
+        torch.testing.assert_close(result, swapped)
+        torch.testing.assert_close(seen, start + 1)
+
+    @onlyBackends(["triton"])
+    def test_subscript_of_a_value_of_one_element(self):
+        """A value that is typed with one element is a scalar or a block in
+        Triton's code: a load and an atomic through scalars and slices of
+        one element are scalars, of which Triton takes no subscript by the
+        typed dims ("too many indices for tensor of rank 0"), and
+        ``hl.full`` builds a block.  A subscript and an ``unsqueeze`` that
+        the kernel writes give a block of the result's dims from either."""
+
+        @helion.kernel(static_shapes=True)
+        def seen_rows(
+            out: torch.Tensor,
+            x: torch.Tensor,
+            seen: torch.Tensor,
+            loaded: torch.Tensor,
+            unsqueezed: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_add(out, [row, slice(None)], 1)
+                seen[row, :, :] = old[None, :]
+                loaded[row, :, :] = x[row, None][:, None]
+                unsqueezed[row, :, :] = x[row, None].unsqueeze(0)
+            return out, seen, loaded, unsqueezed
+
+        @helion.kernel(static_shapes=True)
+        def beside_tiles(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                scalar = x[3, None]
+                block = hl.full([1], 2.0, dtype=torch.float32)
+                out[tile_m, tile_n] = (
+                    w[tile_m, tile_n]
+                    + scalar[None, :]
+                    + scalar.unsqueeze(1)
+                    + block[:, None]
+                )
+            return out
+
+        rows = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        x = torch.arange(10, 18, device=DEVICE, dtype=torch.int32)
+        zeros = torch.zeros(8, 1, 1, device=DEVICE, dtype=torch.int32)
+        _, (result, seen, loaded, unsqueezed) = code_and_output(
+            seen_rows, (rows.clone(), x, zeros, zeros.clone(), zeros.clone())
+        )
+        torch.testing.assert_close(result, rows + 1)
+        torch.testing.assert_close(seen, rows[:, :, None])
+        torch.testing.assert_close(loaded, x[:, None, None])
+        torch.testing.assert_close(unsqueezed, x[:, None, None])
+        values = torch.arange(1, 9, device=DEVICE, dtype=torch.float32)
+        w = torch.randn(16, 16, device=DEVICE)
+        # The tiles keep a dim each: a block of two dims beside tiles that
+        # ``flatten_loops`` made one dim is one dim too many (KNOWN_GAPS.md,
+        # load-through-scalars-is-rank-0).
+        _, result = code_and_output(
+            beside_tiles,
+            (values, w, torch.zeros_like(w)),
+            block_sizes=[4, 4],
+            flatten_loops=[False],
+        )
+        torch.testing.assert_close(result, w + 2 * values[3] + 2)
 
     @onlyBackends(["triton"])
     def test_operand_that_broadcasts_over_flattened_tiles(self):
@@ -5002,7 +5100,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 idx[tile, 2:6] = top_idx
             return vals, idx
 
-        x = torch.randn([40, 64], device=DEVICE)
+        x = _distinct_values(40, 64)
         top_vals, top_idx = torch.topk(x[:, 1::2], 4, dim=-1)
         vals = torch.full((40, 8), 7.0, device=DEVICE)
         idx = torch.full((40, 8), 7, device=DEVICE, dtype=torch.int64)
@@ -5045,7 +5143,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 flipped[tile, 3 - hl.arange(4)] = low_vals
             return spread, idx, flipped
 
-        x = torch.randn([37, 50], device=DEVICE)
+        x = _distinct_values(37, 50)
         top_vals, top_idx = torch.topk(x, 4, dim=-1)
         low_vals, low_idx = torch.topk(x, 4, dim=-1, largest=False)
         spread = torch.full((37, 12), 7.0, device=DEVICE)

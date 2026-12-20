@@ -160,8 +160,8 @@ class TestOnlineSoftmaxMPS(unittest.TestCase):
     def test_tile_softmax_kept_per_thread(self) -> None:
         """softmax_two_pass, whose tile loop's online max and sum each thread
         keeps until the loop ends, against the same config with the loop's
-        per-trip collectives (their special values: a row of -inf, or whose
-        first tile is all -inf, gives NaN) and against torch: special rows,
+        per-trip collectives and against torch. A row of -inf gives NaNs,
+        a finite suffix restores probabilities. Cover special rows,
         whole and masked tiles, fp16, fp32 and bf16, on a SIMD group per row
         (with and without the tile stash), four SIMD groups and persistent
         rows."""
@@ -193,6 +193,9 @@ class TestOnlineSoftmaxMPS(unittest.TestCase):
             # -inf on some threads, not on the group.
             x = _special_rows(v)
             x[9, :64] = float("-inf")
+            x = torch.cat((x, torch.full((1, v), -torch.inf)))
+            x[-1, 0] = float("nan")
+            x[-1, -1] = 1.0
             x = x.to(dtype)
             ref = torch.softmax(x.double(), dim=1)
             for i, config in enumerate(configs):
@@ -206,9 +209,7 @@ class TestOnlineSoftmaxMPS(unittest.TestCase):
                         per_trip, _, plain = run_with_msl(
                             kernel, (x.to("mps"),), config, key + "_trips"
                         )
-                    # Kept per thread: after the loop, the max collectives of
-                    # the threads' maxes and of their first tiles' and one sum
-                    # collective, where each trip had its own.
+                    # One group maximum and one group sum after the loop.
                     self.assertNotEqual(msl, plain)
                     self.assertIn("mi_thread", msl)
                     tol = tolerance[dtype]
@@ -216,7 +217,8 @@ class TestOnlineSoftmaxMPS(unittest.TestCase):
                     torch.testing.assert_close(
                         deferred, per_trip, rtol=tol, atol=tol, equal_nan=True
                     )
-                    finite = torch.isfinite(per_trip.double()).all(dim=1)
+                    self.assertTrue(torch.isnan(deferred[-1]).all())
+                    finite = torch.isfinite(ref).all(dim=1)
                     torch.testing.assert_close(
                         deferred[finite].double(),
                         ref[finite],

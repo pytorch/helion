@@ -1304,6 +1304,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 and plan.row_union.resident_ctas != 1
             ):
                 return f"({self.grid_size_expr}) * {plan.row_union.resident_ctas}"
+            if plan is not None and plan.tmem_a_two_cta_per_sm:
+                return f"({self.grid_size_expr}) * 2"
             return self.grid_size_expr
         plan = self._tcgen05_plan()
         if (
@@ -7421,9 +7423,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             plan_for_order is not None
             and plan_for_order.has_prologue_xform_warps
             and plan_for_order.epi_warp_count == 4
+            and not plan_for_order.tmem_a_two_cta_per_sm
         ):
             xform_reg_budget = prologue_register_budget(
-                plan_for_order.prologue_xform_warp_count
+                plan_for_order.prologue_xform_warp_count,
+                is_side_k=plan_for_order.has_side_k_reduction,
             )
         for i, predicate in enumerate(ordered_predicates):
             stmts = merged[predicate]
@@ -7513,6 +7517,22 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                             f"cute.arch.setmaxregister_decrease({ctrl_regs})"
                         )
                     role_prelude_stmts = [reg_stmt, *(role_prelude_stmts or ())]
+                if (
+                    plan_for_order is not None
+                    and plan_for_order.has_prologue_xform_warps
+                    and predicate == self._tcgen05_prologue_xform_role_predicate()
+                    and cute_state.tcgen05.prologue_xform_role_pdl_wait
+                    and phase != "edge"
+                ):
+                    # Wait once at xform role entry before the persistent loop
+                    # so stats-cache workspace probes never race a preceding
+                    # launch's reset (CLC launches set use_pdl=True and 2-CTA
+                    # kernels release dependents after their last MMA even when
+                    # cute_pdl=False).
+                    role_prelude_stmts = [
+                        *(role_prelude_stmts or []),
+                        statement_from_string("cute.arch.griddepcontrol_wait()"),
+                    ]
                 tma_role_prelude_stmts = self._tcgen05_tma_role_prelude_stmts
                 if (
                     predicate == self._tcgen05_tma_load_role_predicate()

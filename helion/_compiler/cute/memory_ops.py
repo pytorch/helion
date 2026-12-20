@@ -35,6 +35,7 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import map_arg
 
 from ... import exc
+from ..._utils import eval_guard_source
 from ...language import _decorators
 from ...language import _tracing_ops
 from ...language import tile_ops
@@ -363,12 +364,42 @@ def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
 
 
 _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_matrix_v3"
+# The same inputs' base residues and stride facts without their size residues:
+# what a runtime-owner binding registers in place of the key above
+# (``key_vec_alignment_by_bases``).  One binding registers one of the two
+# (``_vec_alignment_key``).
+_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_bases_v1"
+
+
+def _vec_alignment_key(env: CompileEnvironment) -> str:
+    """The key of the vector-alignment specialization ``env`` registers:
+    the bases-only one of a runtime-owner binding, else the full one."""
+    if _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY in env.runtime_input_specializations:
+        return _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY
+    return _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
 
 
 def _persistent_vec_alignment_matrix_signature(
     values: Sequence[object],
 ) -> Hashable:
     return tuple(_persistent_vec_alignment_signature((value,)) for value in values)
+
+
+def _base_alignment_matrix_signature(values: Sequence[object]) -> Hashable:
+    """``_persistent_vec_alignment_matrix_signature`` without the size
+    residues: each input's base residue and stride facts, with ``None`` in
+    place of its sizes (the key of a runtime-owner binding,
+    ``key_vec_alignment_by_bases``)."""
+    return tuple(
+        None if signature is None else (signature[0], None, signature[2])
+        for signature in (
+            cast(
+                "tuple[int, object, object] | None",
+                _persistent_vec_alignment_signature((value,)),
+            )
+            for value in values
+        )
+    )
 
 
 def _persistent_vec_alignment_prepared_guard(
@@ -391,7 +422,9 @@ def _persistent_vec_alignment_prepared_guard(
         residue = cast("tuple[int, object, object]", signature)[0]
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
         checks.append(f"{source}.data_ptr() % {_CUTE_ALIGNMENT_MAX_BYTES} == {residue}")
-    return eval(f"lambda args: {' and '.join(checks) or 'True'}", namespace)
+    return eval_guard_source(
+        f"lambda args: {' and '.join(checks) or 'True'}", namespace
+    )
 
 
 def dtype_has_vec_alignment_specialization(dtype: torch.dtype) -> bool:
@@ -428,17 +461,61 @@ def register_persistent_vec_alignment_specializations(
         return
     env.register_runtime_input_specialization(
         _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
-        RuntimeInputSpecialization(
-            sources=sources,
-            classifier_identity=(
-                "byte_alignment_matrix_v3",
-                _CUTE_ALIGNMENT_MAX_BYTES,
-                tuple(map(repr, sources)),
-            ),
-            classifier=_persistent_vec_alignment_matrix_signature,
-            reusable_tensor_properties=frozenset(("data_ptr",)),
-            prepared_guard_factory=_persistent_vec_alignment_prepared_guard,
+        _vec_alignment_specialization(sources, size_residues=True),
+    )
+
+
+def key_vec_alignment_by_bases(env: CompileEnvironment) -> None:
+    """Key a binding whose every config an MMA dataflow owner lowers over a
+    runtime extent (``ir_passes.key_runtime_owner_pass``) by its inputs'
+    base residues and strides and not their size residues: only the
+    ordinary lowering's packets read those
+    (``tensor_has_specialized_dim_multiple``), and the binding then serves
+    every size of its bucket.  The bases-only key replaces the full one
+    under a key of its own (``_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY``), so
+    that bindings of one signature that decide either way share its schema
+    (``_vec_alignment_specialization``)."""
+    specialization = env.runtime_input_specializations.pop(
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY, None
+    )
+    if specialization is not None:
+        env.register_runtime_input_specialization(
+            _VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY,
+            _vec_alignment_specialization(specialization.sources, size_residues=False),
+        )
+
+
+def _vec_alignment_specialization(
+    sources: tuple[Source, ...], *, size_residues: bool
+) -> RuntimeInputSpecialization:
+    """The vector-alignment key of ``sources``: each input's base residue,
+    sizes modulo its widest vector (unless not ``size_residues``) and stride
+    facts.
+
+    Bindings of one signature can register either form: a call whose layout
+    the MMA dataflow owner declines (a query whose columns are strided) and
+    one it lowers can share a bucket.  Each form is optional in the
+    signature's schema (``RuntimeInputSpecialization
+    .optional_in_schema``): a binding is keyed by both once both are
+    published, and its code reads its own form's results only."""
+    if size_residues:
+        name, classifier = (
+            "byte_alignment_matrix_v3",
+            _persistent_vec_alignment_matrix_signature,
+        )
+    else:
+        name, classifier = "byte_alignment_bases_v1", _base_alignment_matrix_signature
+    return RuntimeInputSpecialization(
+        sources=sources,
+        classifier_identity=(
+            name,
+            _CUTE_ALIGNMENT_MAX_BYTES,
+            tuple(map(repr, sources)),
         ),
+        classifier=classifier,
+        reusable_tensor_properties=frozenset(("data_ptr",)),
+        prepared_guard_factory=_persistent_vec_alignment_prepared_guard,
+        optional_in_schema=True,
     )
 
 
@@ -508,8 +585,9 @@ def runtime_tensor_has_specialized_alignment(
 ) -> bool:
     """``tensor_has_specialized_base_alignment``, refusing a live example
     input whose own signature (base residue, size residues and strides)
-    differs from the bound one, and every input of a binding from an outer
-    trace's FakeTensors, alive or not.
+    differs from the bound one, every input of a binding from an outer
+    trace's FakeTensors, alive or not, and every input of a binding whose key
+    holds no size residues.
 
     The bound signature decides, so the proof does not depend on which of the
     bound kernel's weakly held example inputs a direct ``to_code`` still finds
@@ -525,15 +603,17 @@ def runtime_tensor_has_specialized_alignment(
         # An outer trace's inputs (Dynamo, make_fx): those callers would read
         # that trace's chosen sizes and strides as this tensor's.
         return False
-    specialization = env.runtime_input_specializations.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
+    specialization = env.runtime_input_specializations.get(_vec_alignment_key(env))
     assert specialization is not None  # the base alignment above read it
     for source in specialization.sources:
+        bound = _bound_vec_alignment_signature(env, source)
+        if bound is not None and bound[1] is None:
+            # A runtime-owner binding keys no size residues
+            # (``key_vec_alignment_by_bases``): it serves calls of other
+            # sizes than its example inputs', whose live sizes prove nothing.
+            return False
         live = env.live_example_input(source)
-        if live is not None and _persistent_vec_alignment_signature(
-            (live,)
-        ) != _bound_vec_alignment_signature(env, source):
+        if live is not None and _persistent_vec_alignment_signature((live,)) != bound:
             return False
     return True
 
@@ -572,20 +652,19 @@ def tensor_has_specialized_tma_alignment(
 
 def _bound_vec_alignment_signature(
     env: CompileEnvironment, source: Source | None
-) -> tuple[int, tuple[int, ...], tuple[tuple[bool, int], ...]] | None:
+) -> tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None:
     """The bound alignment signature of an input source, if it was specialized.
 
     ``_persistent_vec_alignment_signature`` records ``(data_ptr % 32,
     size % max_vector_elements per dim, (stride == 1, stride_bytes % 32) per
-    dim)``; the readers below each derive one cache-key-backed fact from it
-    without retaining the example inputs.
+    dim)``, with ``None`` for the size residues in a binding that does not
+    key them (``key_vec_alignment_by_bases``); the readers below each
+    derive one cache-key-backed fact from it without retaining the example
+    inputs.
     """
-    specialization = env.runtime_input_specializations.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
-    facts = env.bound_runtime_input_specialization_results.get(
-        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-    )
+    key = _vec_alignment_key(env)
+    specialization = env.runtime_input_specializations.get(key)
+    facts = env.bound_runtime_input_specialization_results.get(key)
     if (
         source is None
         or specialization is None
@@ -594,7 +673,7 @@ def _bound_vec_alignment_signature(
     ):
         return None
     signatures = cast(
-        "tuple[tuple[int, tuple[int, ...], tuple[tuple[bool, int], ...]] | None, ...]",
+        "tuple[tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None, ...]",
         facts,
     )
     return signatures[specialization.sources.index(source)]
@@ -670,7 +749,9 @@ def tensor_has_specialized_dim_multiple(
     never reuses this code.  That holds only while the binding's dispatch
     guards are enforced (``CompileEnvironment.dispatch_guards_enforced``):
     Inductor's render of a dynamic-shape graph took the residue from a
-    placeholder input and runs at every size the graph accepts.
+    placeholder input and runs at every size the graph accepts.  A
+    runtime-owner binding keys no size residues
+    (``key_vec_alignment_by_bases``) and proves none.
     """
     if (
         not env.dispatch_guards_enforced
@@ -685,6 +766,7 @@ def tensor_has_specialized_dim_multiple(
     signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
     return (
         signature is not None
+        and signature[1] is not None
         and dim < len(signature[1])
         and signature[1][dim] % multiple == 0
     )
@@ -5776,6 +5858,7 @@ def _(state: CodegenState) -> ast.AST:
                         site.index_exprs,
                         site.mask_expr,
                         site=store_site,
+                        lane_pos=lane_axis_pos,
                     )
                 )
                 base_ptr_override: str | None = None
@@ -5939,6 +6022,8 @@ def _(state: CodegenState) -> ast.AST:
                         flush_mask,
                         tensor.dtype,
                         lane_axis_pos=vec_ctx.lane_axis_pos,
+                        scalar_stmt=_cute_masked_scalar_store(site, value),
+                        tail_stmt=tail_store,
                     )
                 if append_stmt is not None:
                     state.add_statement(append_stmt)
@@ -6390,7 +6475,7 @@ def _cute_component_lane_extent(
         or strategy.mma_mode
         or block_id not in strategy.block_ids
         or block_id in strategy.inactive_block_ids
-        or strategy.lane_context(block_id).cluster_n > 1
+        or strategy.lane_cluster_n(block_id) > 1
     ):
         return None
     lane_var = strategy._lane_var_by_block.get(block_id)
@@ -6931,9 +7016,10 @@ def _cute_looped_unroll_uniform_definitions(
 
     The packet loads before every statement the V-loop body holds so far.
     Besides register computations and loads, it may pass a packet store's
-    per-lane append (a trace-time list: the store flushes after the V-loop,
-    behind the packet either way) and, when no write in the kernel can alias
-    the loaded tensor, a read-after-write barrier
+    per-lane append (a trace-time list: the store reaches memory after the
+    V-loop, or in it once the roll restores its scalar form, behind the
+    packet either way) and, when no write in the kernel can alias the
+    loaded tensor, a read-after-write barrier
     (``HELION_RAW_BARRIER_TENSORS_ATTR``) ordering another tensor's stores
     before that tensor's load.
     """
@@ -7204,7 +7290,7 @@ def _cute_lane_base_is_vec_aligned(
         return False
     if strategy._elements_per_thread_for_block(block_id) % vec_width != 0:
         return False
-    cluster_n = strategy.lane_context(block_id).cluster_n
+    cluster_n = strategy.lane_cluster_n(block_id)
     if cluster_n > 1 and (static_block // cluster_n) % vec_width != 0:
         return False
     return _cute_tile_begins_at_multiple(owner, block_id, vec_width)
@@ -8045,7 +8131,14 @@ def component_group_refusal(
     alone: every other statement of the lane loop must have known memory
     effects (``_cute_statement_written_tensors``: no barrier, no helper of
     unknown purity) and every load in it must address a tensor argument
-    by name, so an access the names do not show cannot hide in it.
+    by name, so an access the names do not show cannot hide in it.  A name
+    in a pointer's offset shows nothing of where the pointer points: a load
+    or a store behind the siblings whose address is not built on a tensor
+    argument (``_cute_unnamed_access``) may reach the group's elements
+    ahead of the flush, and refuses the group too.  It does not where such
+    an access also stands ahead of the last sibling: a scalar store would
+    run ahead of that one in the lane's next elements, and the group stays
+    as it was.
     """
     from ._ast_pass_utils import _is_proven_relocatable_assignment
     from .packet_access import match_packet_access
@@ -8081,6 +8174,13 @@ def component_group_refusal(
             or frozenset((name, site.tensor_name)) not in disjoint
         )
 
+    unnamed_ahead = any(
+        isinstance(node, ast.Call)
+        and _cute_unnamed_access(node, tensor_names) is not None
+        for statement in scope[: positions[-1]]
+        if id(statement) not in members
+        for node in ast.walk(statement)
+    )
     for index, statement in enumerate(scope):
         if id(statement) in members:
             continue
@@ -8095,13 +8195,20 @@ def component_group_refusal(
         for node in ast.walk(statement):
             if isinstance(node, ast.Name) and node.id in tensor_names:
                 accessed.add(node.id)
+            elif not isinstance(node, ast.Call):
+                continue
             elif (
-                isinstance(node, ast.Call)
-                and (access := match_packet_access(node)) is not None
+                (access := match_packet_access(node)) is not None
                 and access.is_load
                 and not _cute_tensor_access_names(access.pointer) & tensor_names
             ):
                 return "a load in its lane loop names no tensor"
+            elif (
+                index > positions[-1]
+                and not unnamed_ahead
+                and (unnamed := _cute_unnamed_access(node, tensor_names)) is not None
+            ):
+                return f"{unnamed} accessed behind its sibling stores"
         observers = sorted(name for name in accessed if aliases(name))
         if observers:
             return f"{', '.join(observers)} accessed in its lane loop"
@@ -8113,6 +8220,157 @@ def component_group_refusal(
     return None
 
 
+def _cute_address_tensor(
+    address: ast.expr | None, tensor_names: set[str]
+) -> str | None:
+    """The tensor argument that ``address`` is built on: the ``T`` of
+    ``T.iterator`` plus or minus offsets, which is the leftmost term of that
+    chain (an atomic takes the chain's ``.llvm_ptr``), or of the receiver of
+    ``T.__setitem__``.  A guarded packet's ``(address if inside else
+    anchor)`` is built on the tensor both of its arms are built on.  None
+    for any other base, whatever tensors its offsets name: a device pointer
+    (``cute.make_ptr``), a pointer held in a name, no address at all."""
+    if isinstance(address, ast.Attribute) and address.attr == "llvm_ptr":
+        address = address.value
+    base = address
+    while isinstance(base, ast.BinOp) and isinstance(base.op, (ast.Add, ast.Sub)):
+        base = base.left
+    if isinstance(base, ast.IfExp):
+        arms = {
+            _cute_address_tensor(arm, tensor_names) for arm in (base.body, base.orelse)
+        }
+        return arms.pop() if len(arms) == 1 else None
+    if isinstance(base, ast.Attribute) and base.attr == "iterator":
+        base = base.value
+    elif base is not address:
+        return None
+    if isinstance(base, ast.Name) and base.id in tensor_names:
+        return base.id
+    return None
+
+
+def _cute_unnamed_access(call: ast.Call, tensor_names: set[str]) -> str | None:
+    """What ``call`` is when it may reach memory that no name in it says:
+    None for a call that accesses no memory, and for a load or a store
+    whose address is built on a tensor argument (``_cute_address_tensor``),
+    which reaches that tensor's storage.
+
+    The accesses are the load and store forms of ``packet_access``
+    (``match_packet_access``; ``is_store_call``, which holds the atomics,
+    the helper stores and the writes without an address operand), any other
+    call of a ``load``, and ``cute.make_ptr``, which makes a pointer of an
+    integer: a stack tensor's element.
+    """
+    from .packet_access import is_store_call
+    from .packet_access import match_packet_access
+    from .packet_access import store_pointer
+
+    if call_path_str(call.func) == "cute.make_ptr":
+        return "a device pointer"
+    access = match_packet_access(call)
+    if access is not None:
+        address: ast.expr | None = access.pointer
+    elif is_store_call(call):
+        address = store_pointer(call)
+    elif isinstance(call.func, ast.Attribute) and call.func.attr == "load":
+        address = None
+    else:
+        return None
+    if _cute_address_tensor(address, tensor_names) is not None:
+        return None
+    if address is not None and any(
+        isinstance(node, ast.Call) and call_path_str(node.func) == "cute.make_ptr"
+        for node in ast.walk(address)
+    ):
+        return "a device pointer"
+    return "an address that is no tensor argument's"
+
+
+def _cute_accesses_ahead_of_site(
+    site: CuteTileVecStoreSite,
+    ahead: Sequence[ast.AST],
+    sites: Sequence[CuteTileVecStoreSite],
+    tensor_names: set[str],
+    disjoint: set[frozenset[str]],
+) -> list[str]:
+    """What the statements ``ahead`` of ``site`` in its lane body access
+    that may be elements it stores, other than the element its own lane
+    stores; nothing when they leave the stored elements alone.
+
+    - The stored tensor, or one not proven disjoint from it, wherever a
+      statement names it, except as the whole address of a per-element load
+      or store that is the address of the site's scalar store as its
+      subscripts spell it.  That is the lane's own element; the same
+      element spelled otherwise (through a tensor passed under a second
+      name) counts as another.
+    - The tensor of another collected store (``sites``) of such a tensor at
+      another address.
+    - Any load or store whose address is not built on a tensor argument
+      (``_cute_unnamed_access``: a stack tensor's element behind a device
+      pointer, a pointer held in a name, whatever its offsets name):
+      nothing says which elements those reach.
+    """
+    from .lane_loops.owner_guards import _memory_write_calls
+    from .packet_access import match_packet_access
+
+    def address(stored: CuteTileVecStoreSite) -> str | None:
+        # A component group stores several elements per lane, and an
+        # atomic's site is no store: neither has the one address.
+        calls = _memory_write_calls(stored.scalar_stmt)
+        if stored.group is None and len(calls) == 1:
+            access = match_packet_access(calls[0])
+            if access is not None and access.kind == "store":
+                return ast.unparse(access.pointer)
+        return None
+
+    def shares(name: str) -> bool:
+        return (
+            name == site.tensor_name
+            or frozenset((name, site.tensor_name)) not in disjoint
+        )
+
+    own = address(site)
+    found: set[str] = set()
+    for statement in ahead:
+        other = next(
+            (
+                candidate
+                for candidate in sites
+                if any(statement is member for member in candidate.site_statements())
+            ),
+            None,
+        )
+        if other is not None:
+            if shares(other.tensor_name) and (own is None or address(other) != own):
+                found.add(other.tensor_name)
+            continue
+        pending = [statement]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Call):
+                unnamed = _cute_unnamed_access(node, tensor_names)
+                if unnamed is not None:
+                    found.add(unnamed)
+                elif (
+                    own is not None
+                    and (access := match_packet_access(node)) is not None
+                    and access.kind in ("load", "store")
+                    and ast.unparse(access.pointer) == own
+                ):
+                    # The lane's own element: only a stored value is left
+                    # to look at.
+                    pending.extend(node.args)
+                    continue
+            if (
+                isinstance(node, ast.Name)
+                and node.id in tensor_names
+                and shares(node.id)
+            ):
+                found.add(node.id)
+            pending.extend(ast.iter_child_nodes(node))
+    return sorted(found)
+
+
 def demote_reordered_tile_vec_stores(
     context: LaneLoopContext,
     device_function: DeviceFunction,
@@ -8120,17 +8378,29 @@ def demote_reordered_tile_vec_stores(
     *,
     inside: Sequence[ast.AST] | None = None,
     component_scope: tuple[Sequence[ast.AST], Sequence[ast.AST]] = ((), ()),
+    elementwise: bool = False,
 ) -> list[CuteTileVecStoreSite]:
     """Restore scalar stores whose deferred flush would run past a later access.
 
     A tile-vector store of ``context``'s block runs after the V-loop instead of
     in its lane, so a later statement of its lane loop (nested statements included)
     that names the stored tensor, or a tensor not proven disjoint from it,
-    would observe memory before the store.  ``inside`` lists the statements of
+    would observe memory before the store.  So would one that loads or
+    stores through an address that is not built on a tensor argument
+    (``_cute_unnamed_access``: a stack tensor's element behind a device
+    pointer), which may be any tensor's; where nothing else observes the
+    store, it is restored for such an access only while the statements
+    ahead of it leave the stored elements alone
+    (``_cute_accesses_ahead_of_site``), since it then runs ahead of them in
+    the lane's next elements.  ``inside`` lists the statements of
     ``body`` that run inside the loop, in order, when the caller has placed
     the others around it (``distribute_lane_loops`` orders those against the
     flush); by default every statement of ``body`` does.  Only the other
-    collected stores, which flush in source order, are exempt.  A component
+    collected stores, which flush in source order, are exempt, and with them
+    the tail statements of a rolled reduction's sites
+    (``CuteTileVecStoreSite.tail_stmt``): one stores, in its lane, the chunk
+    that the site's flush leaves out, so it never runs ahead of that flush,
+    and a demoted site's scalar store takes its place.  A component
     packet, whose flush also gathers the sibling stores of each lane, has its
     own conditions (``component_group_refusal``) and returns all its siblings
     to scalar stores together.  ``component_scope`` holds the statements
@@ -8141,6 +8411,21 @@ def demote_reordered_tile_vec_stores(
     returns to its scalar form.  Later sites are decided first, so a demoted
     one counts as an access for the sites before it.  Returns the demoted
     sites.
+
+    ``elementwise`` says that ``body`` is a rolled reduction's lane body:
+    its statements run element by element, and nothing orders a restored
+    store against the other elements' statements afterwards (a tile lane's
+    nest is checked and redistributed once its body is complete).  There a
+    restored store also runs, in the next elements, ahead of the statements
+    that precede it in the body, where its flush ran behind them for the V
+    lanes it gathers.  That is the same program only while those statements
+    leave the stored elements alone.  So when one of them accesses the
+    stored tensor, or one not proven disjoint from it, at another address
+    than the lane's store, or anything through an address that is not
+    built on a tensor argument (``_cute_accesses_ahead_of_site``; two views
+    shifted against each other read and write each other's elements this
+    way), no site of the body is restored and the roll renders as it did:
+    which order such views need is not decided here.
     """
     from ..device_function import TensorArg
 
@@ -8154,6 +8439,25 @@ def demote_reordered_tile_vec_stores(
         arg.name for arg in device_function.arguments if isinstance(arg, TensorArg)
     }
     disjoint = device_function.proven_disjoint_tensor_pairs()
+    if elementwise:
+        for site in sites:
+            index = next(
+                (i for i, statement in enumerate(scope) if statement is site.body_stmt),
+                None,
+            )
+            if index is None:
+                continue
+            shared = _cute_accesses_ahead_of_site(
+                site, scope[:index], sites, tensor_names, disjoint
+            )
+            if shared:
+                log.debug(
+                    "deferred stores keep their packets: %s accessed ahead of "
+                    "the store of %s",
+                    ", ".join(shared),
+                    site.tensor_name,
+                )
+                return []
     demoted: list[CuteTileVecStoreSite] = []
     for site in reversed(list(sites)):
         if site.group is not None:
@@ -8183,13 +8487,23 @@ def demote_reordered_tile_vec_stores(
                 if other is not site
                 for statement in other.site_statements()
             }
-            accessed = {
-                node.id
-                for statement in scope[index + 1 :]
-                if id(statement) not in exempt
-                for node in ast.walk(statement)
-                if isinstance(node, ast.Name) and node.id in tensor_names
-            }
+            exempt.update(
+                id(other.tail_stmt) for other in sites if other.tail_stmt is not None
+            )
+            accessed: set[str] = set()
+            unnamed: set[str] = set()
+            for statement in scope[index + 1 :]:
+                if id(statement) in exempt:
+                    continue
+                for node in ast.walk(statement):
+                    if isinstance(node, ast.Name) and node.id in tensor_names:
+                        accessed.add(node.id)
+                    elif (
+                        isinstance(node, ast.Call)
+                        and (what := _cute_unnamed_access(node, tensor_names))
+                        is not None
+                    ):
+                        unnamed.add(what)
             observers = sorted(
                 name
                 for name in accessed
@@ -8197,14 +8511,32 @@ def demote_reordered_tile_vec_stores(
                 or frozenset((name, site.tensor_name)) not in disjoint
             )
             if not observers:
-                continue
+                if not unnamed:
+                    continue
+                # Nothing but an address that names no tensor observes the
+                # store.  Restored, it would run ahead of the statements
+                # that precede it, in the lane's next elements, so they
+                # have to leave the stored elements alone (a roll's were
+                # checked above, for all its sites).
+                if not elementwise and (
+                    shared := _cute_accesses_ahead_of_site(
+                        site, scope[:index], sites, tensor_names, disjoint
+                    )
+                ):
+                    log.debug(
+                        "deferred store of %s keeps its packet: %s accessed "
+                        "ahead of it",
+                        site.tensor_name,
+                        ", ".join(shared),
+                    )
+                    continue
+            observers.extend(sorted(unnamed))
             reason = f"{', '.join(observers)} accessed later"
         log.debug(
             "deferred store of %s restored to its scalar form: %s",
             site.tensor_name,
             reason,
         )
-        assert site.group is not None or site.scalar_stmt is not None
         for statement, scalar in zip(
             site.site_statements(), site.scalar_statements(), strict=True
         ):
@@ -8216,6 +8548,8 @@ def demote_reordered_tile_vec_stores(
             # nothing nests them: all of them are here, or none.
             assert position is not None, "a collected store left its lane body"
             body[position] = scalar
+        if site.tail_stmt is not None:
+            body.remove(site.tail_stmt)
         if site.init_stmt is not None:
             lane_body.remove(site.init_stmt)
         lane_body.remove(site.flush_stmt)
@@ -9380,6 +9714,21 @@ def _cute_scalar_load_through_pointer(
     return f"({pointer}).load()"
 
 
+def cute_first_unit_stride_dim(tensor: torch.Tensor) -> int | None:
+    """The first dim of ``tensor`` with a plain ``int`` stride of 1 (a
+    symbolic stride is not specialized here), or None: the dim along which
+    ``_cute_sinkable_tile_wrapper`` takes a tile access as a packet.  A seed
+    that counts on that packet asks for the same dim."""
+    return next(
+        (
+            dim
+            for dim in range(tensor.ndim)
+            if isinstance(tensor.stride(dim), int) and tensor.stride(dim) == 1
+        ),
+        None,
+    )
+
+
 def _cute_sinkable_tile_wrapper(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -9424,15 +9773,7 @@ def _cute_sinkable_tile_wrapper(
         or "None" in index_exprs
     ):
         return None
-    # A plain ``int`` stride of 1: a symbolic stride is not specialized here.
-    stride1_dim = next(
-        (
-            dim
-            for dim in range(tensor.ndim)
-            if isinstance(tensor.stride(dim), int) and tensor.stride(dim) == 1
-        ),
-        None,
-    )
+    stride1_dim = cute_first_unit_stride_dim(tensor)
     if stride1_dim is None:
         return None
     tensor_dim = 0

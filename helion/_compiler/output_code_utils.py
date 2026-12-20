@@ -22,8 +22,12 @@ launch wrappers can instead implement ``Backend.build_standalone_code``.
 from __future__ import annotations
 
 import ast
+import builtins
+import dis
 import inspect
+import itertools
 import symtable
+from types import CodeType
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -34,6 +38,7 @@ from .backend import read_launcher_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -49,6 +54,117 @@ _SHIM_DOC = (
     "the ``helion`` namespace built from this function. The launcher is inlined in "
     "this private scope so its symbols can never collide with the kernel name."
 )
+
+
+def compiled_scopes(source: str) -> Iterator[CodeType]:
+    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
+    while scopes:
+        scope = scopes.pop()
+        yield scope
+        scopes.extend(code for code in scope.co_consts if isinstance(code, CodeType))
+
+
+def _is_class_scope(scope: CodeType) -> bool:
+    return scope.co_name != "<module>" and not (scope.co_flags & inspect.CO_OPTIMIZED)
+
+
+def _class_bindings_at_load(
+    scope: CodeType, instructions: list[dis.Instruction]
+) -> dict[int, frozenset[str]]:
+    """Names bound on every incoming path through a class body."""
+    by_offset = {instruction.offset: instruction for instruction in instructions}
+    following = {a.offset: b.offset for a, b in itertools.pairwise(instructions)}
+    exception_entries = getattr(dis.Bytecode(scope), "exception_entries", ())
+    jump_opcodes = set(dis.hasjabs) | set(dis.hasjrel)
+    no_fallthrough = {
+        "JUMP",
+        "JUMP_ABSOLUTE",
+        "JUMP_BACKWARD",
+        "JUMP_BACKWARD_NO_INTERRUPT",
+        "JUMP_FORWARD",
+        "JUMP_NO_INTERRUPT",
+        "RAISE_VARARGS",
+        "RERAISE",
+        "RETURN_CONST",
+        "RETURN_VALUE",
+    }
+    entry = instructions[0].offset
+    states: dict[int, frozenset[str]] = {entry: frozenset()}
+    pending = [entry]
+
+    def propagate(target: int, names: frozenset[str]) -> None:
+        current = states.get(target)
+        incoming = names if current is None else current & names
+        if incoming != current:
+            states[target] = incoming
+            pending.append(target)
+
+    while pending:
+        offset = pending.pop()
+        instruction = by_offset[offset]
+        before = states[offset]
+        after = before
+        name = instruction.argval
+        if instruction.opname == "SETUP_ANNOTATIONS":
+            after = before | {"__annotations__"}
+        elif isinstance(name, str):
+            if instruction.opname == "STORE_NAME":
+                after = before | {name}
+            elif instruction.opname == "DELETE_NAME":
+                after = before - {name}
+        if instruction.opcode in jump_opcodes and isinstance(name, int):
+            # Python 3.10 encodes exception handlers as setup jumps.
+            propagate(
+                name, frozenset() if instruction.opname.startswith("SETUP_") else after
+            )
+        if offset in following and instruction.opname not in no_fallthrough:
+            propagate(following[offset], after)
+        for handler in exception_entries:
+            if handler.start <= offset < handler.end:
+                propagate(handler.target, before)
+    return states
+
+
+def global_name_accesses(scope: CodeType) -> Iterator[tuple[str, str | None]]:
+    """Yield global reads and any attributes immediately accessed on them."""
+    instructions = list(dis.get_instructions(scope))
+    bindings = (
+        _class_bindings_at_load(scope, instructions) if _is_class_scope(scope) else {}
+    )
+    # Keep prefix offsets for control flow above, but pair each load with
+    # the operation it feeds even when its operand needs more than one byte.
+    operations = (op for op in instructions if op.opname != "EXTENDED_ARG")
+    for load, following in itertools.pairwise(operations):
+        name = load.argval
+        if not isinstance(name, str):
+            continue
+        if load.opname == "LOAD_GLOBAL" or (
+            load.opname == "LOAD_NAME" and name not in bindings.get(load.offset, ())
+        ):
+            attribute = following.argval
+            yield (
+                name,
+                (
+                    attribute
+                    if following.opname in ("LOAD_ATTR", "LOAD_METHOD")
+                    and isinstance(attribute, str)
+                    else None
+                ),
+            )
+
+
+def class_fallback_reads(source: str) -> dict[tuple[str, int], set[str]]:
+    """Names a class body can read from the module at runtime."""
+    fallbacks = {}
+    if "class" not in source:
+        return fallbacks
+    for scope in compiled_scopes(source):
+        if not _is_class_scope(scope):
+            continue
+        fallbacks[scope.co_name, scope.co_firstlineno] = {
+            name for name, _ in global_name_accesses(scope)
+        }
+    return fallbacks
 
 
 # The functions of the ``helion`` package that the host code of a kernel may
@@ -186,34 +302,41 @@ def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt
     from ..runtime import _grid_range_length
 
     functions = host_functions_read(body)
-    host_functions: list[ast.stmt] = []
+    host_namespace: list[ast.stmt] = []
     namespace = "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
     if functions:
-        host_functions = private_module_statements(
-            "".join(inspect.getsource(fn) for fn in functions),
-            "_make_helion_functions",
-            [fn.__name__ for fn in functions],
+        host_namespace = private_module_statements(
+            "\n".join(inspect.getsource(fn) for fn in functions)
+            + "\nruntime = _make_helion_runtime()\n",
+            "_make_helion_namespace",
+            ["runtime", *(fn.__name__ for fn in functions)],
         )
-        namespace += "helion.__dict__.update(_make_helion_functions().__dict__)\n"
+        namespace = "helion = _make_helion_namespace()\n"
     module = ast.parse(
         f"{namespace}{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
     )
     return [
         *private_module_statements(
             read_launcher_source(info.launcher_module)
-            + "\nfrom builtins import OverflowError, ValueError, any, max, range\n"
+            + "\n"
             + inspect.getsource(_grid_range_length),
             "_make_helion_runtime",
             dependency_free_runtime_names(info),
             doc=_SHIM_DOC,
+            bind_builtins=True,
         ),
-        *host_functions,
+        *host_namespace,
         *module.body,
     ]
 
 
 def private_module_statements(
-    source: str, factory: str, exports: Sequence[str], doc: str | None = None
+    source: str,
+    factory: str,
+    exports: Sequence[str],
+    doc: str | None = None,
+    *,
+    bind_builtins: bool = False,
 ) -> list[ast.stmt]:
     """Module ``source`` inlined into a private function ``factory`` that
     returns its ``exports`` on a ``types.SimpleNamespace``, as AST statements:
@@ -225,6 +348,18 @@ def private_module_statements(
     function, the module's own imports becoming function-local imports, and
     its ``global`` declarations become ``nonlocal`` (its module-level state is
     a local of ``factory`` once inlined).
+
+    ``bind_builtins``: ``factory`` starts by importing every builtin that
+    ``source`` reads (``builtins_read``), so its functions find them in its
+    scope rather than in the module's globals, where the generated kernel,
+    defined after the call of ``factory`` under its own name, hides the
+    builtin of that name (a kernel named ``type`` or ``enumerate``).  Only
+    for host code: Triton looks a name of a ``triton.jit`` function up in
+    its globals and closure before its own builtins, and would take a
+    builtin found there for its device function of that name (``min``,
+    ``max``, ``print``).  The host code of a module inlined at module level
+    (the launcher slice of Pallas's pure-JAX module) does not go through a
+    factory, and is not bound.
     """
     source_ast = ast.parse(source)
     statements = [
@@ -234,6 +369,15 @@ def private_module_statements(
     ]
     global_to_nonlocal = _GlobalToNonlocal(set(_module_level_names(source_ast)))
     statements = [global_to_nonlocal.visit(stmt) for stmt in statements]
+    if bind_builtins and (names := builtins_read(source)):
+        statements.insert(
+            0,
+            ast.ImportFrom(
+                module="builtins",
+                names=[ast.alias(name=name) for name in names],
+                level=0,
+            ),
+        )
     module = ast.parse(f"def {factory}():\n    return types.SimpleNamespace()\n")
     make_fn = module.body[0]
     assert isinstance(make_fn, ast.FunctionDef)
@@ -322,6 +466,27 @@ class _UnannotatedModuleScope(ast.NodeTransformer):
         return ast.copy_location(
             ast.Assign(targets=[node.target], value=node.value), node
         )
+
+
+def builtins_read(source: str) -> list[str]:
+    """The public builtins that some scope of module ``source`` reads as a
+    global (a name that no scope around the read binds) and that the module
+    does not bind at its top level, sorted."""
+    module = symtable.symtable(source, "<inlined>", "exec")
+    bound = {symbol.get_name() for symbol in module.get_symbols() if symbol.is_local()}
+    read: set[str] = set()
+    tables = [module]
+    while tables:
+        table = tables.pop()
+        tables.extend(table.get_children())
+        read.update(
+            symbol.get_name() for symbol in table.get_symbols() if symbol.is_global()
+        )
+    return sorted(
+        name
+        for name in read - bound
+        if not name.startswith("_") and name in vars(builtins)
+    )
 
 
 def dependency_free_runtime_source(info: LauncherInfo, body: ast.AST) -> str:

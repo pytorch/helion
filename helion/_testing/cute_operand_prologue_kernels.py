@@ -568,3 +568,16 @@ def k_mn_mul_sw128(dy: torch.Tensor, x: torch.Tensor, h: torch.Tensor) -> torch.
             acc = torch.addmm(acc, a, h[tk, tn])
         out[tm, tn] = acc.to(dy.dtype)
     return out
+
+
+@helion.kernel(static_shapes=True, backend="cute")
+def k_weight_cast_kn(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn].to(x.dtype))
+        out[tm, tn] = acc.to(x.dtype)
+    return out

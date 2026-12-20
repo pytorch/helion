@@ -1,6 +1,6 @@
 """Dist-MoE's Helion kernels under pretuned_kernels/dist_moe/kernels bind on the CPU.
 
-One case per kernel: the configuration and argument facts of one binding its
+Each recorded kernel has the configuration and argument facts of one binding its
 benchmark cells ran (test/data/cute_dist_moe_kernels.json, produced outside
 this repository from the records of the cells' runs), rendered for the device
 that binding ran on. Three cases whose bindings all hold 24,576 rows bind at
@@ -10,6 +10,7 @@ that binding ran on. Three cases whose bindings all hold 24,576 rows bind at
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import hashlib
 import importlib
 import inspect
@@ -29,6 +30,11 @@ from helion._compiler.cute import launch_shape
 from helion._compiler.cute import target_facts
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
+from helion.dist_moe.kernels.helion_blockscaled_activation import (
+    _fill_situ_bf16_factors,
+)
+from helion.dist_moe.kernels.helion_blockscaled_activation import _fill_swiglu_bf16_gate
+from helion.dist_moe.kernels.helion_routing_chunks import snapshot_chunks
 from helion.language.constexpr import ConstExpr
 from helion.runtime.kernel import Kernel
 from helion.runtime.ref_mode import RefMode
@@ -40,6 +46,64 @@ CASES = json.loads(
 )
 PACKAGE = "helion.dist_moe.kernels"
 PAGE = 4096
+
+
+def _declared_kernel_code(
+    kernel: Kernel, args: tuple[object, ...], *, fp_contraction: bool
+) -> str:
+    """Render a declared CuTe kernel even when the suite uses reference mode."""
+    physical = Kernel(
+        kernel.fn,
+        configs=list(kernel.configs),
+        settings=replace(
+            kernel.settings, ref_mode=RefMode.OFF, fp_contraction=fp_contraction
+        ),
+    )
+    with cpu_render_target(
+        target_facts.GB300, fake_device_sm_count=target_facts.GB300.num_sm
+    ):
+        return physical._bind_isolated(args).to_code(physical.configs[0])
+
+
+def test_single_rank_snapshot_separates_grid_and_lanes() -> None:
+    # 8,192 top-2 tokens occupy 128 chunks, matching the reduction width.
+    bases = torch.empty(1, dtype=torch.int64)
+    placement = torch.empty(32_768, dtype=torch.int32)
+    args = (bases, 8192, 2, 2, 128, placement)
+    code = _declared_kernel_code(
+        snapshot_chunks, args, fp_contraction=snapshot_chunks.settings.fp_contraction
+    )
+    ast.parse(code)
+    assert "@cute.kernel" in code
+
+
+def test_situ_table_rounds_the_squared_tanh_and_one_once() -> None:
+    domain = torch.empty(65536, dtype=torch.bfloat16)
+    gate = torch.empty(65536, dtype=torch.float32)
+    args = (domain, gate, torch.empty_like(gate), 4.0, 25.0)
+    code = _declared_kernel_code(_fill_situ_bf16_factors, args, fp_contraction=False)
+    # Direct G8 W13 explicitly fuses 1 + tanh(x / 4)**2. An intermediate
+    # product rounding gives gate -18 a different E4M3 payload and scale.
+    tree = ast.parse(code)
+    values = {
+        ast.unparse(node.targets[0]): ast.unparse(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+    }
+    [(tanh, denominator)] = [
+        (ast.unparse(node.left), ast.unparse(node.right))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and values.get(ast.unparse(node.left), "").startswith("cute.math.tanh(")
+    ]
+    factor = f"cutlass.Float32({tanh})"
+    assert any(
+        values[denominator]
+        == f"cute.math.fma({factor}, {factor}, cutlass.Float32({name}))"
+        for name, value in values.items()
+        if value == "cutlass.Float32(1.0)"
+    )
 
 
 def test_checkout_kernel_import_uses_the_pretuned_source() -> None:
@@ -56,6 +120,26 @@ def test_checkout_kernel_import_uses_the_pretuned_source() -> None:
     assert previous.__file__ is not None
     assert Path(current.__file__).resolve() == expected
     assert Path(previous.__file__).resolve() == expected
+
+
+@pytest.mark.parametrize("clamped", [False, True])
+def test_swiglu_gate_table_setup_renders_with_its_declared_config(
+    clamped: bool,
+) -> None:
+    domain = torch.empty(65536, dtype=torch.bfloat16)
+    table = torch.empty(65536, dtype=torch.float32)
+    args = (domain, table, clamped, 1.625, 4.75)
+    code = _declared_kernel_code(
+        _fill_swiglu_bf16_gate,
+        args,
+        fp_contraction=_fill_swiglu_bf16_gate.settings.fp_contraction,
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_launcher"
+        for node in ast.walk(ast.parse(code))
+    )
 
 
 def _tensors(case: dict) -> list[torch.Tensor | None]:
@@ -105,8 +189,8 @@ def _render(case: dict) -> str:
     module = importlib.import_module(f"{PACKAGE}.{case['module']}")
     attr = getattr(module, case["kernel"])
     fn = attr.fn if isinstance(attr, Kernel) else attr
-    # The function text is the tuning store's key: an edit would make the
-    # kernel another one than the one measured.
+    # The tuning record includes the function text. Corrected routing sources
+    # and their checked configs use rekeyed records.
     source = textwrap.dedent(inspect.getsource(fn))
     assert hashlib.sha256(source.encode()).hexdigest() == case["source_sha256"]
     config = helion.Config(**case["config"])
@@ -161,7 +245,7 @@ def test_kernel_source_is_the_measured_one(case: dict) -> None:
     assert hashlib.sha256(source.encode()).hexdigest() == case["source_sha256"]
 
 
-# One case per kernel (59): each kernel is its own program, so none stands in
+# One case per recorded kernel: each kernel is its own program, so none stands in
 # for another; every case binds once. The largest total argument storage per
 # case is _mxfp8_gathered_gated_rows's (0.39 GB), then _project_gated_mma's
 # (0.19 GB): numpy.zeros allocates the large payload storages lazily and they

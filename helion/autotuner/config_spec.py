@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import enum
 import functools
 import hashlib
@@ -11,9 +12,12 @@ import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Generic
 from typing import Iterator
 from typing import NamedTuple
+from typing import TypeVar
 from typing import cast
+from typing import overload
 import warnings
 
 import torch
@@ -24,6 +28,7 @@ from .._compat import _regs_per_block
 from .._compat import amd_base_arch
 from .._compat import device_num_sm
 from .._compat import get_triton_version
+from .._compat import is_amd_cdna_device
 from .._compat import num_compute_units
 from .._compat import supports_amd_cdna_tunables
 from .._compat import supports_maxnreg
@@ -34,6 +39,7 @@ from .._compiler.backend_registry import registry_generation
 from .._compiler.cute.autotune.config_keys import CUTE_TOPK_CHOICES
 from .._compiler.cute.flash_facts import FlashEnv
 from .._compiler.cute.flash_facts import FlashSurfaceFacts
+from .._compiler.tile_dependency import inband_rules
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import prev_power_of_2
 from .._utils import widest_halvable
@@ -55,6 +61,7 @@ from .config_fragment import ConfigSpecFragment
 from .config_fragment import EnumFragment
 from .config_fragment import IntegerFragment
 from .config_fragment import ListOf
+from .config_fragment import ListOfChoices
 from .config_fragment import NumThreadsFragment
 from .config_fragment import NumWarpsFragment
 from .config_fragment import PermutationFragment
@@ -65,6 +72,7 @@ import helion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
     from typing import SupportsIndex
@@ -812,6 +820,30 @@ def dsmem_replicated(size: int, tasks: Sequence[int | None]) -> bool:
     return len(several) > 1 or (len(several) == 1 and several[0] != size)
 
 
+class TransportEntry(NamedTuple):
+    """One ``cross_loop_transport`` entry: a symmetric allocation whose
+    cross-rank dependencies may travel as tagged words (its mailbox, or the
+    mirror of its pushed tiles where the in-band rules fail: ``mirror``), as
+    Lamport words (a Lamport candidate's mailbox: ``lamport``) or under keyed
+    peer counters.  A mailbox's facts for the rules entries break together:
+    the ranks its loads poll each launch (R4), whether every rank polls it in
+    full each launch (the mirrors' parity credit, T5), and whether it is an
+    inband scatter (its skipped tasks need static or claimed roots)."""
+
+    allocation_id: int
+    name: str
+    mirror: bool = False
+    lamport: bool = False
+    polled_ranks: frozenset[int] = frozenset()
+    credit: bool = False
+    scatter: bool = False
+
+    @property
+    def choices(self) -> tuple[str, ...]:
+        """Its values, its rule's pick first (Lamport words by request only)."""
+        return TRANSPORTS if self.lamport else ("tagged", "counter")
+
+
 class DsmemSlabFacts(NamedTuple):
     """A dsmem candidate's slab under a config (``cross_loop_dsmem``): the
     factors of its elements (the ranges its load reads), of each store's tile
@@ -1033,22 +1065,25 @@ def _get_backend_tunable_keys() -> frozenset[str]:
         return _BASE_BACKEND_TUNABLE_KEYS
 
 
-# cross_loop_inband_protocol's choices: "tagged" in-band words carry the launch
-# epoch; "lamport" words carry none, each lane xor'd with a NaN key, in three
-# launch slots that readers re-arm.
-INBAND_PROTOCOLS: tuple[str, ...] = ("tagged", "lamport")
+# cross_loop_transport's values: "tagged" words carry the launch epoch (in the
+# allocation's whole-buffer mailbox where the in-band rules hold, else in a
+# mirror of each pushed tile that ring producers poll); "lamport" words carry
+# none, each lane xor'd with a NaN key, in three launch slots that readers
+# re-arm; "counter": keyed peer counters order plain peer stores.
+TRANSPORTS: tuple[str, ...] = ("tagged", "lamport", "counter")
 
 BACKEND_TUNABLE_KEYS: frozenset[str] = _get_backend_tunable_keys()
 # Generic keys whose support is gated per backend (``supports_config_key``)
 # rather than declared by one backend's surface: the Triton host descriptor and
-# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, the
-# cross-loop pipeline and Gluon ring knobs, and the prefetch forms.
+# cache-modifier knobs, the Pallas loop knobs, the AMD XCD remap, transposed
+# dot operand loads, dot-store flattening and reduction splits, the cross-loop
+# pipeline and Gluon ring knobs, and the prefetch forms.
 _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
     {
         "cross_loop_pipeline",
         "cross_loop_tmem_prefetch",
         "cross_loop_dsmem",
-        "cross_loop_inband_protocol",
+        "cross_loop_transport",
         "worker_registers",
         "cross_loop_claim_groups",
         "load_cache_modifiers",
@@ -1063,7 +1098,10 @@ _BACKEND_GATED_GENERIC_KEYS: frozenset[str] = frozenset(
         "pallas_worklist_buffer_count",
         "pallas_indirect_access_mode",
         "pallas_pre_broadcast",
+        "transposed_dot_loads",
         "xcd_remap",
+        "flatten_dot_stores",
+        "reduction_splits",
     }
 )
 # The generic keys every backend's ``ConfigSpec`` understands.
@@ -1166,6 +1204,18 @@ def get_valid_store_cache_modifiers(backend_name: str) -> tuple[str, ...]:
     return ("",)
 
 
+def _canonical_config(config: helion.Config | None) -> str | None:
+    """``config`` as the persistent cache identity names a compiler config
+    (``ConfigSpec.cache_fingerprint_hash``)."""
+    if config is None:
+        return None
+    return json.dumps(
+        config.config,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 class SearchDimensionInfo(NamedTuple):
     """One tunable search dimension described from the config spec.
 
@@ -1180,7 +1230,84 @@ class SearchDimensionInfo(NamedTuple):
     num_items: int
 
 
+_SeedFieldT = TypeVar("_SeedFieldT")
+
+
+@dataclasses.dataclass(slots=True)
+class CompilerSeeds:
+    """All the compiler seed ranking sets (``rank_compiler_seed_configs``, its
+    heuristics and the backend's postprocessing included): a config spec's
+    ``seeds`` and its fields of these names (``_CompilerSeedField``), ranked
+    first where deferred: a reader sees what an eager ranking would leave."""
+
+    compiler_default_config: helion.Config | None = None
+    compiler_seed_configs: list[helion.Config] = dataclasses.field(default_factory=list)
+    # A compiler may request complete initial coverage of its normalized
+    # seeds after the unchanged nominal and declared-coverage population.
+    compiler_seed_overflow_requested: bool = False
+    # Compiler paths can opt their seeds into a single bounded timeout
+    # retry. ``None`` leaves all benchmark behavior unchanged.
+    compiler_seed_timeout_retry_repetitions: int | None = None
+    autotuner_heuristics: list[str] = dataclasses.field(default_factory=list)
+    # Seeds the compiler ranks first, in its order: its structural pick
+    # for this kernel among the seeds it emits. ``HeuristicSearch``, which
+    # times only some of the seeds, takes these right after a promoted
+    # default; no other search reads them. They are part of the
+    # persistent cache identity (``cache_fingerprint_hash``).
+    autotuner_lead_seeds: list[helion.Config] = dataclasses.field(default_factory=list)
+    # Set by the CuTe seed postprocessing when the compiler seeds held
+    # seeds of the gathered pipeline (``cute_collective_compute``
+    # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
+    # are searchable then. It withholds the seeds from a binding whose
+    # operand layouts the pipeline's proof refuses
+    # (``withhold_unproved_gathered_seeds``), and knobs that only the kept
+    # seeds opened would change the search space with the operands' sizes
+    # and alignment.
+    cute_gathered_mma_seeded: bool = False
+
+
+class _CompilerSeedField(Generic[_SeedFieldT]):
+    """A config spec's field of its ``seeds`` (``CompilerSeeds``)."""
+
+    def __set_name__(self, owner: type[ConfigSpec], name: str) -> None:
+        self._name = name
+
+    @overload
+    def __get__(
+        self, spec: None, owner: type[ConfigSpec]
+    ) -> _CompilerSeedField[_SeedFieldT]: ...
+
+    @overload
+    def __get__(self, spec: ConfigSpec, owner: type[ConfigSpec]) -> _SeedFieldT: ...
+
+    def __get__(
+        self, spec: ConfigSpec | None, owner: type[ConfigSpec]
+    ) -> _SeedFieldT | _CompilerSeedField[_SeedFieldT]:
+        return self if spec is None else getattr(spec.seeds, self._name)
+
+    def __set__(self, spec: ConfigSpec, value: _SeedFieldT) -> None:
+        setattr(spec.seeds, self._name, value)
+
+    def __delete__(self, spec: ConfigSpec) -> None:
+        # ``unittest.mock.patch.object`` deletes the field to restore it.
+        delattr(spec.seeds, self._name)
+
+
 class ConfigSpec:
+    compiler_default_config: _CompilerSeedField[helion.Config | None] = (
+        _CompilerSeedField()
+    )
+    compiler_seed_configs: _CompilerSeedField[list[helion.Config]] = (
+        _CompilerSeedField()
+    )
+    compiler_seed_overflow_requested: _CompilerSeedField[bool] = _CompilerSeedField()
+    compiler_seed_timeout_retry_repetitions: _CompilerSeedField[int | None] = (
+        _CompilerSeedField()
+    )
+    autotuner_heuristics: _CompilerSeedField[list[str]] = _CompilerSeedField()
+    autotuner_lead_seeds: _CompilerSeedField[list[helion.Config]] = _CompilerSeedField()
+    cute_gathered_mma_seeded: _CompilerSeedField[bool] = _CompilerSeedField()
+
     def __init__(
         self,
         *,
@@ -1295,6 +1422,9 @@ class ConfigSpec:
         # support/search/normalize decisions match the device used in codegen
         # (rather than the current device).  1 disables/no-ops xcd_remap.
         self.num_xcd: int = get_num_xcd(device)
+        # Whether a store writes a dot result (``flatten_dot_stores`` applies):
+        # set by the backend's ``register_search_surface``.
+        self.has_dot_stores: bool = False
         # Persistent grid SM/CU count of the compile device (after reserved_sms);
         # used to check XCD-alignment of the persistent_interleaved grid stride.
         # Defaults to the device CU count (consistent with num_xcd) when not
@@ -1307,7 +1437,14 @@ class ConfigSpec:
         self.l2_groupings: BlockIdSequence[L2GroupingSpec] = BlockIdSequence()
         self.flatten_loops: BlockIdSequence[FlattenLoopSpec] = BlockIdSequence()
         self.reduction_loops: BlockIdSequence[ReductionLoopSpec] = BlockIdSequence()
+        # Set by ``TritonBackend.register_search_surface``: the reduction dim
+        # of the row reduction ``reduction_splits`` can split across programs
+        # (``helion/_compiler/triton/reduction_split.py``).
+        self.reduction_splits: BlockIdSequence[ReductionSplitSpec] = BlockIdSequence()
         self.reduction_fusion_available: bool = False
+        # Set by ``TritonBackend.register_search_surface`` when a load in a
+        # device loop can take the ``transposed_dot_loads`` order.
+        self.transposed_dot_loads_available: bool = False
         self.cute_vector_widths: BlockIdSequence[VectorWidthSpec] = BlockIdSequence()
         self.cute_lane_layouts: BlockIdSequence[CuteLaneLayoutSpec] = BlockIdSequence()
         self.cute_reduction_reloads: BlockIdSequence[CuteReductionReloadSpec] = (
@@ -1682,14 +1819,15 @@ class ConfigSpec:
         # implicit cross-root dependency the backend can lower (CuTe offers
         # the barrier pipeline only).
         self.cross_loop_pipeline: EnumFragment | None = None
-        # One entry per inband allocation whose words may travel as Lamport words
-        # (TileDependencyGraph.lamport_candidate_ids, sorted).
-        self.cross_loop_inband_protocol = ListOf(
-            EnumFragment(choices=INBAND_PROTOCOLS), length=0
+        # One entry per symmetric allocation a config chooses a transport for
+        # (TileDependencyGraph.transport_entries), each its own choices, in
+        # allocation order.  These are cross-rank dependencies only; entries
+        # for same-rank ones, if they come, go after them, so a list saved
+        # before then is a prefix whose missing entries mean "counter".
+        self.cross_loop_transport_entries: tuple[TransportEntry, ...] = ()
+        self.cross_loop_transport = ListOfChoices(
+            EnumFragment(choices=TRANSPORTS), length=0
         )
-        # Whether a cross-rank dependency transports a scatter in band: its
-        # guard-skipped tasks need static or claimed (gluon ring) roots.
-        self.inband_scatter: bool = False
         # Set when a later write overlaps a load of a prefetch-only root that
         # it no longer waits for: if that leaves no dependency (no
         # cross_loop_pipeline), a config saved before still loads (normalize
@@ -2227,18 +2365,12 @@ class ConfigSpec:
         self._override_refusal_warned = False
         # Whether ``warn_wide_persistent_rows_refused`` has warned.
         self._wide_row_refusal_warned = False
-        self.compiler_default_config: helion.Config | None = None
-        self.compiler_seed_configs: list[helion.Config] = []
-        # A compiler may request complete initial coverage of its normalized
-        # seeds after the unchanged nominal and declared-coverage population.
-        self.compiler_seed_overflow_requested: bool = False
+        # A ranking that waits until the seeds are used (``defer_compiler_seeds``).
+        self._deferred_compiler_seeds: Callable[[], None] | None = None
+        self._seeds = CompilerSeeds()
         self._compiler_coverage_groups: tuple[CompilerCoverageGroup, ...] = ()
         self._compiler_coverage_fields: tuple[tuple[str | int, ...], ...] = ()
         self.cute_matmul_min_blocks_search_enabled: bool = False
-        # Compiler paths can opt their seeds into a single bounded timeout
-        # retry. ``None`` leaves all benchmark behavior unchanged.
-        self.compiler_seed_timeout_retry_repetitions: int | None = None
-        self.autotuner_heuristics: list[str] = []
         self.matmul_facts: list[MatmulFact] = []
         # Whole-kernel composed contraction fact (built for ANY kernel with >=1
         # matmul fact); both matmul front ends read it so workload analysis is
@@ -2650,6 +2782,13 @@ class ConfigSpec:
                 self.target_device_capability is not None
                 and self.backend.supports_config_key(key)
             )
+        if key == "flatten_dot_stores":
+            # By the compile device, not the GPU ``supports_amd_cdna_tunables``
+            # read first (KNOWN_GAPS.md,
+            # amd-cdna-tunables-follow-the-first-current-gpu).
+            return self.backend.supports_config_key(key) and (
+                is_amd_cdna_device(self.device)
+            )
         if (
             key == "cross_loop_pipeline"
             and self.device is not None
@@ -2804,7 +2943,9 @@ class ConfigSpec:
         block keeps its minimum and its structural pin, as ``_normalize``
         does: below the minimum it stays at the minimum, wider than its
         extent, and a pinned block stays at its pin.  ``config`` holds
-        normalized ``block_sizes`` and ``num_threads``."""
+        normalized ``block_sizes`` and ``num_threads``.  A block at or above
+        its default's floor (``BlockSizeSpec.default_floor``) stays there, so
+        a default keeps its meaning where the search goes below the floor."""
         block_sizes_list = config.get("block_sizes")
         if not isinstance(block_sizes_list, list):
             return
@@ -2821,6 +2962,9 @@ class ConfigSpec:
                 or new_block_sizes[i] is None
             ):
                 continue
+            size = new_block_sizes[i]
+            if isinstance(size, int) and size >= spec.default_floor:
+                minimum = max(minimum, spec.default_floor)
             try:
                 outer_index = self.block_sizes.block_id_to_index(bb)
             except KeyError:
@@ -2857,6 +3001,95 @@ class ConfigSpec:
                 continue
             new_num_threads[i] = fit_thread_count(num_thread, clamped[nt_spec.block_id])
         config["num_threads"] = new_num_threads
+
+    def transport_picks(self, config: Mapping[str, object]) -> list[str]:
+        """Each ``cross_loop_transport`` entry's rule pick under ``config``
+        (the key's absence): tagged words, but keyed peer counters for a mirror
+        without a Gluon ring to poll it."""
+        ring = ring_depth(config, self.backend_name) > 0
+        return [
+            "counter" if entry.mirror and not ring else "tagged"
+            for entry in self.cross_loop_transport_entries
+        ]
+
+    def _normalize_transport(self, config: dict[str, object], fix: bool) -> None:
+        """``cross_loop_transport``: a value per entry, from the entry's own
+        choices (``TransportEntry.choices``).  A config without the key takes
+        each entry's rule pick (``transport_picks``) and keeps no key (the
+        default config's case); a config with it keeps exactly its values.  A
+        value the entries refuse together refuses the config, or under ``fix`` (a
+        search's config) takes the offending entries' picks: a mirror's
+        tagged words need a ring; the mailboxes left in band keep the in-band
+        rules (``tile_dependency.inband_rules``), as all of them do."""
+        entries = self.cross_loop_transport_entries
+        supported = self.supports_config_key("cross_loop_transport")
+        if not (supported and entries):
+            requested = config.pop("cross_loop_transport", None)
+            # A request a kernel without entries cannot honor refuses.
+            if supported and requested:
+                raise InvalidConfig(
+                    f"cross_loop_transport={requested!r}: this kernel has no "
+                    "transport entry"
+                )
+            return
+        ring = ring_depth(config, self.backend_name) > 0
+        picks = self.transport_picks(config)
+        values = config.get("cross_loop_transport")
+        if values is None:
+            # Absent: the rule picks, legal by construction.
+            return
+        if not isinstance(values, (list, tuple)) or len(values) != len(entries):
+            if not fix:
+                raise InvalidConfig(
+                    f"cross_loop_transport must list one value per entry "
+                    f"(expected {len(entries)}, got {values!r})"
+                )
+            values = picks
+        values = list(values)
+
+        def refuse(indices: Iterable[int], reason: str) -> None:
+            indices = list(indices)
+            if not fix:
+                names = ", ".join(
+                    f"cross_loop_transport[{i}]={values[i]!r} ({entries[i].name})"
+                    for i in indices
+                )
+                raise InvalidConfig(f"{names}: {reason}")
+            for i in indices:
+                log.debug(
+                    "cross_loop_transport[%d] (%s): %r -> %r: %s",
+                    *(i, entries[i].name, values[i], picks[i], reason),
+                )
+                values[i] = picks[i]
+
+        bad = [i for i, v in enumerate(values) if v not in entries[i].choices]
+        if bad:
+            refuse(bad, "not among its choices")
+        mirrored = [
+            i for i, e in enumerate(entries) if e.mirror and values[i] != "counter"
+        ]
+        if mirrored and not ring:
+            refuse(mirrored, "a mirror's tagged words need a Gluon ring to poll them")
+            mirrored = []
+        inband = [
+            e
+            for e, v in zip(entries, values, strict=True)
+            if not e.mirror and v != "counter"
+        ]
+        polled = set().union(*(e.polled_ranks for e in inband))
+        ranks = [e.polled_ranks for e in entries if inband and not e.mirror]
+        credit = any(e.credit for e in inband)
+        if inband_rules(polled, set().union(*ranks), bool(mirrored), credit):
+            refuse(
+                [
+                    i
+                    for i, v in enumerate(values)
+                    if not entries[i].mirror and v == "counter"
+                ],
+                "the mailboxes left in band must poll every rank each launch (R4), "
+                "and with a mirror on tagged words one of them in full (T5)",
+            )
+        config["cross_loop_transport"] = values
 
     def _normalize_dsmem(self, config: dict[str, object]) -> None:
         """Refuse (``exc.InvalidConfig``) a config whose ``cross_loop_dsmem``
@@ -3235,7 +3468,7 @@ class ConfigSpec:
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
-            "cross_loop_inband_protocol",
+            "cross_loop_transport",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",
@@ -3259,7 +3492,7 @@ class ConfigSpec:
             "load_cache_modifiers",
             "store_cache_modifiers",
             "cross_loop_dsmem",
-            "cross_loop_inband_protocol",
+            "cross_loop_transport",
             "cross_loop_claim_groups",
             "indexing",
             "atomic_indexing",
@@ -3313,6 +3546,17 @@ class ConfigSpec:
                     config["reduction_fusion"] = False
                 else:
                     raise InvalidConfig("reduction_fusion must be a bool")
+        if self.supports_config_key("transposed_dot_loads"):
+            if self.transposed_dot_loads_available:
+                config.setdefault("transposed_dot_loads", False)
+            if (
+                "transposed_dot_loads" in config
+                and type(config["transposed_dot_loads"]) is not bool
+            ):
+                if _fix_invalid:
+                    config["transposed_dot_loads"] = False
+                else:
+                    raise InvalidConfig("transposed_dot_loads must be a bool")
         if self.supports_config_key("load_eviction_policies"):
             config.setdefault(
                 "load_eviction_policies", self.load_eviction_policies.default()
@@ -3338,13 +3582,6 @@ class ConfigSpec:
                 "one bool per cluster candidate",
                 "cluster candidate",
                 lambda value: type(value) is bool,
-            ),
-            (
-                "cross_loop_inband_protocol",
-                self.cross_loop_inband_protocol,
-                '"tagged" or "lamport" per Lamport candidate',
-                "Lamport candidate",
-                lambda value: value in INBAND_PROTOCOLS,
             ),
         ):
             if not (self.supports_config_key(key) and flags.length > 0):
@@ -3378,6 +3615,7 @@ class ConfigSpec:
                 config[key] = flags.default()
             else:
                 config[key] = list(values)
+        self._normalize_transport(config, _fix_invalid)
         if self.supports_config_key("indexing"):
             config.setdefault("indexing", self.indexing.default())
         if self.supports_config_key("atomic_indexing"):
@@ -3421,7 +3659,15 @@ class ConfigSpec:
                         f"{cross_loop_pipeline!r}"
                     )
             if (
-                self.inband_scatter
+                any(
+                    entry.scatter and value != "counter"
+                    for entry, value in zip(
+                        self.cross_loop_transport_entries,
+                        cast("list[str]", config.get("cross_loop_transport"))
+                        or self.transport_picks(config),
+                        strict=True,
+                    )
+                )
                 and config["cross_loop_pipeline"] == "dynamic"
                 and not ring_depth(config, self.backend_name)
             ):
@@ -3669,6 +3915,37 @@ class ConfigSpec:
                 config["xcd_remap"] = False
         else:
             config.pop("xcd_remap", None)
+
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            flatten_dot_stores = config.setdefault("flatten_dot_stores", False)
+            if not isinstance(flatten_dot_stores, bool):
+                raise InvalidConfig(
+                    "Invalid value for 'flatten_dot_stores': "
+                    f"{flatten_dot_stores!r} must be a bool"
+                )
+        else:
+            # A hint for stores of dot results: a kernel without them (or a
+            # target without the knob, under _fix_invalid) ignores it.
+            config.pop("flatten_dot_stores", None)
+
+        if (
+            self.supports_config_key("reduction_splits")
+            and self.reduction_splits
+            and all(spec.splittable for spec in self.reduction_splits)
+        ):
+            splits = self.reduction_splits._normalize(
+                "reduction_splits", config.get("reduction_splits", ()), flatten=True
+            )
+            # No split is the code of a config without the option.
+            if all(split == 1 for split in splits):
+                config.pop("reduction_splits", None)
+            else:
+                config["reduction_splits"] = splits
+        else:
+            # A kernel without the row reduction it splits, a binding whose
+            # extents or dtypes it cannot take (or a target without the
+            # knob, under _fix_invalid) ignores it.
+            config.pop("reduction_splits", None)
 
         surface.normalize_strategy(self, config, fix_invalid=_fix_invalid)
 
@@ -4315,8 +4592,25 @@ class ConfigSpec:
             lines[0] if lines else type(refusal).__name__,
         )
 
+    def defer_compiler_seeds(self, rank: Callable[[], None]) -> None:
+        """Have ``rank`` set the ``seeds`` when they are first used, not now: a
+        binding that can wait (``deferred_seed_heuristics``) spends the ranking only
+        on a default config or a search."""
+        self._deferred_compiler_seeds = rank
+
+    @property
+    def seeds(self) -> CompilerSeeds:
+        """The compiler seed ranking's fields, ranked first where deferred."""
+        if (rank := self._deferred_compiler_seeds) is not None:
+            self._deferred_compiler_seeds = None  # (the ranking reads its seeds)
+            rank()
+        return self._seeds
+
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())
+        # The transports' default is the rule picks, which the key's absence
+        # means: merged into another config, the default takes that config's.
+        config.config.pop("cross_loop_transport", None)
         self.search_surface.trim_reference_config(self, config)
         self._shrink_for_numel_constraints(config)
         return config
@@ -4403,7 +4697,8 @@ class ConfigSpec:
     def shrink_block_sizes_once(self, config: helion.Config) -> helion.Config | None:
         """Return a copy of *config* with its largest block size halved.
 
-        ``None`` once every block size sits at its minimum.  Used to back off a
+        ``None`` once every block size sits at its minimum, or where
+        normalization restores each halved block.  Used to back off a
         config Helion chose itself after the backend compiler rejected it for a
         hardware limit Helion cannot model (scratch space, shared memory,
         register pressure).
@@ -4411,18 +4706,26 @@ class ConfigSpec:
         block_sizes = config.config.get("block_sizes")
         if not isinstance(block_sizes, list) or not block_sizes:
             return None
-        best_idx = widest_halvable(
-            (i, value, self.block_sizes[i].shrink_minimum)
-            for i, value in enumerate(block_sizes)
-            if isinstance(value, int)
-        )
-        if best_idx is None:
-            return None
-        shrunk = [*block_sizes]
-        shrunk[best_idx] //= 2
-        new_config = helion.Config.from_dict({**config.config, "block_sizes": shrunk})
-        self.normalize(new_config, _fix_invalid=True)
-        return new_config
+        # Blocks whose halving normalization undoes (a backend's least tile
+        # for the config's other keys): the next widest is tried instead.
+        restored: set[int] = set()
+        while True:
+            best_idx = widest_halvable(
+                (i, value, self.block_sizes[i].shrink_minimum)
+                for i, value in enumerate(block_sizes)
+                if isinstance(value, int) and i not in restored
+            )
+            if best_idx is None:
+                return None
+            shrunk = [*block_sizes]
+            shrunk[best_idx] //= 2
+            new_config = helion.Config.from_dict(
+                {**config.config, "block_sizes": shrunk}
+            )
+            self.normalize(new_config, _fix_invalid=True)
+            if new_config.config.get("block_sizes") != block_sizes:
+                return new_config
+            restored.add(best_idx)
 
     def iter_search_dimensions(
         self, value_limit: int = 100
@@ -4485,6 +4788,16 @@ class ConfigSpec:
         of it.  For code generation only: the second flag can turn on under
         a search (``unversioned_aot_owner``)."""
         return self.unversioned_aot_bundle or self.unversioned_aot_owner
+
+    def searches_reduction_splits(self) -> bool:
+        """Whether the search offers splits of ``reduction_splits``: the
+        kernel has the row reduction it splits and the rows are worth
+        splitting (``ReductionSplitSpec.searched``)."""
+        return (
+            self.supports_config_key("reduction_splits")
+            and len(self.reduction_splits) > 0
+            and all(spec.searched(self) for spec in self.reduction_splits)
+        )
 
     def _flat_fields(
         self,
@@ -4560,6 +4873,10 @@ class ConfigSpec:
             "reduction_fusion"
         ):
             fields["reduction_fusion"] = BooleanFragment()
+        if self.transposed_dot_loads_available and self.supports_config_key(
+            "transposed_dot_loads"
+        ):
+            fields["transposed_dot_loads"] = BooleanFragment()
         if (
             self.supports_config_key("pallas_load_buffer_count")
             and self.has_pallas_inner_loops
@@ -4601,10 +4918,10 @@ class ConfigSpec:
         # a transport is the author's structural choice, and an entry a rule
         # rejects refuses the config.
         if (
-            self.supports_config_key("cross_loop_inband_protocol")
-            and self.cross_loop_inband_protocol.length > 0
+            self.supports_config_key("cross_loop_transport")
+            and self.cross_loop_transport.length > 0
         ):
-            fields["cross_loop_inband_protocol"] = self.cross_loop_inband_protocol
+            fields["cross_loop_transport"] = self.cross_loop_transport
         if self.supports_config_key("num_threads"):
             fields["num_threads"] = self.num_threads
         if is_tileir:
@@ -4665,6 +4982,10 @@ class ConfigSpec:
             fields["epilogue_subtile"] = EnumFragment(
                 choices=self.epilogue_subtile_autotune_choices
             )
+        if self.supports_config_key("flatten_dot_stores") and self.has_dot_stores:
+            fields["flatten_dot_stores"] = BooleanFragment()
+        if self.supports_config_key("reduction_splits") and self.reduction_splits:
+            fields["reduction_splits"] = self.reduction_splits
         fields.update(self.search_surface.extra_fields(self))
         # Add tunable parameters
         fields.update(self.user_defined_tunables)
@@ -4737,6 +5058,11 @@ class ConfigSpec:
         targets with no compiler default, seed, or user-declared built-in domain
         retain the historical structural hash verbatim. Declared domains affect
         persistent reuse but not the flat layout shared across shapes.
+
+        The seeds the compiler ranks first (``autotuner_lead_seeds``) are
+        part of that seed policy: ``HeuristicSearch`` times them before the
+        other seeds, so the ordered list is included where it is not empty.
+        A spec without lead seeds keeps the key it had.
         """
         structural_hash = self.structural_fingerprint_hash(
             advanced_controls_files=advanced_controls_files
@@ -4749,8 +5075,15 @@ class ConfigSpec:
             else hashlib.sha256(repr((legacy_hash, policy)).encode("utf-8")).hexdigest()
         )
         if self.compiler_seed_overflow_requested and self.compiler_seed_configs:
-            return hashlib.sha256(
+            result = hashlib.sha256(
                 repr((result, "compiler_seed_overflow:v1")).encode("utf-8")
+            ).hexdigest()
+        if self.autotuner_lead_seeds:
+            lead_seeds = tuple(
+                _canonical_config(config) for config in self.autotuner_lead_seeds
+            )
+            result = hashlib.sha256(
+                repr((result, "autotuner_lead_seeds:v1", lead_seeds)).encode("utf-8")
             ).hexdigest()
         return result
 
@@ -4806,18 +5139,9 @@ class ConfigSpec:
         ):
             return structural_hash
 
-        def canonical_config(config: helion.Config | None) -> str | None:
-            if config is None:
-                return None
-            return json.dumps(
-                config.config,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-
         compiler_config_identity = (
-            canonical_config(self.compiler_default_config),
-            tuple(canonical_config(config) for config in self.compiler_seed_configs),
+            _canonical_config(self.compiler_default_config),
+            tuple(_canonical_config(config) for config in self.compiler_seed_configs),
         )
         return hashlib.sha256(
             repr(
@@ -4936,7 +5260,7 @@ class ConfigSpec:
             "load_eviction_policies",
             "load_cache_modifiers",
             "store_cache_modifiers",
-            "cross_loop_inband_protocol",
+            "cross_loop_transport",
             "indexing",
             "atomic_indexing",
             "prefetch_indexing",
@@ -5033,6 +5357,11 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         bounded_hint = max(bounded_hint, 1)
         self.min_size: int = min_size
         self.autotuner_min: int = min_size
+        # The least block of the default config, which may sit above the
+        # search's ``min_size``: a backend that searches a matmul's blocks
+        # below ``min_dot_size`` keeps that as the default's floor
+        # (``update_default_floor``).
+        self.default_floor: int = 1
         # Largest power-of-two block that fits inside the dimension. allow_overshoot
         # may raise max_size above this for matmul dims, but the default block size
         # stays clamped to dim_max_size (see _fragment).
@@ -5153,6 +5482,14 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         if self.max_size < self.min_size:
             self.max_size = self.min_size
 
+    def update_default_floor(self, value: int) -> None:
+        """Keep the default config's block at least *value*, and the search's
+        ceiling with it, as ``update_min`` would, without lowering the
+        search's floor (``Backend.min_dot_search_size``)."""
+        self.default_floor = assert_integer_power_of_two(max(value, self.default_floor))
+        if self.max_size < self.default_floor:
+            self.max_size = self.default_floor
+
     @property
     def max_size(self) -> int:
         return self._max_size
@@ -5235,6 +5572,7 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             low,
             self.max_size,
             default,
+            default_floor=self.default_floor,
         )
 
 
@@ -5497,6 +5835,92 @@ _CUTE_REDUCTION_RELOAD_CHOICES: tuple[str, ...] = (
 )
 # Manual unroll of the row lane loop of a sunk vector nest (``cute_vloop_sink``).
 _CUTE_LANE_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+
+
+# The largest ``reduction_splits`` entry: the launch grid's second axis.
+MAX_REDUCTION_SPLITS = 32768
+# The search offers splits up to this many, of at least
+# ``MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS`` elements of the row per requested
+# split and at most ``MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS`` requested
+# splits per compute unit (rounded up to a power of two over the rows); the
+# programs a split launches cut the row into equal power-of-two or
+# whole-loop chunks, so the last one may hold fewer elements.
+MAX_SEARCHED_REDUCTION_SPLITS = 4096
+MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS = 256
+MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS = 8
+# The search offers splits only of rows that the kernel's loads read at least
+# this many bytes of.  A split adds host work to every call (the workspace's
+# allocation and the PyTorch reduction of the partials, about 5.5 us on an
+# MI350 host) that the ROCm autotuner does not see, since it ranks short
+# kernels by graph replay.  Called eagerly, a kernel whose unsplit program
+# reads a shorter row runs faster than that host work allows: on MI350 an
+# unsplit fp32 sum of [1, 131072] took 10.2 us a call, split 15.9 us, while
+# a row of 2 MiB ([1, 524288] fp32) broke even (16.6 us unsplit, 15.6 us
+# split) and longer rows gained.
+MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES = 1 << 21
+
+
+class ReductionSplitSpec(_PowerOfTwoBlockIdItem):
+    """The number of programs ``reduction_splits`` splits a row reduction
+    across, for the reduction dim it can split (``Config.reduction_splits``);
+    ``rows`` is the size hint of the rows the root loop tiles, ``length``
+    the row's length and ``row_bytes`` what the kernel's loads read of one
+    row. 1, the default, does not split it.  Every kernel with the row
+    reduction's structure has the field, whatever its extents and dtypes, so
+    that its search space has the same structure at every shape
+    (``structural_fingerprint``, which ``autotune_multi`` compares); a
+    binding whose extents or dtypes the split cannot take (not
+    ``splittable``) ignores the option, a config may set any split for the
+    others, and the search offers splits only where :meth:`searched` holds,
+    else 1 alone."""
+
+    def __init__(
+        self,
+        block_ids: list[int],
+        rows: int,
+        length: int,
+        row_bytes: int,
+        splittable: bool,
+    ) -> None:
+        super().__init__(block_ids)
+        self.rows = rows
+        self.length = length
+        self.row_bytes = row_bytes
+        self.splittable = splittable
+
+    def _search_high(self, base: ConfigSpec) -> int:
+        by_length = (
+            prev_power_of_2(self.length) // MIN_SEARCHED_REDUCTION_SPLIT_ELEMENTS
+        )
+        programs = MAX_SEARCHED_REDUCTION_SPLIT_PROGRAMS * base.num_sm
+        by_programs = next_power_of_2(-(-programs // max(self.rows, 1)))
+        return min(by_length, by_programs, MAX_SEARCHED_REDUCTION_SPLITS)
+
+    def searched(self, base: ConfigSpec) -> bool:
+        """Whether the search covers this split: rows of at least
+        ``MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES``, and room for two
+        programs per row within the bounds of :meth:`_search_high`."""
+        return (
+            self.splittable
+            and self.row_bytes >= MIN_SEARCHED_REDUCTION_SPLIT_ROW_BYTES
+            and self._search_high(base) >= 2
+        )
+
+    def _fragment(self, base: ConfigSpec) -> PowerOfTwoFragment:
+        high = self._search_high(base) if self.searched(base) else 1
+        return PowerOfTwoFragment(1, high, 1)
+
+    def _normalize(self, name: str, value: object) -> int | None:
+        split = super()._normalize(name, value)
+        if split is None or split > MAX_REDUCTION_SPLITS:
+            raise InvalidConfig(
+                f"{name} must be a power of two from 1 to {MAX_REDUCTION_SPLITS}, "
+                f"got {value!r}"
+            )
+        return split
+
+    def _fill_missing(self) -> int:
+        return 1
 
 
 def _as_sequence(value: object) -> list[object]:

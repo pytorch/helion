@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ...runtime.cute.plan_facts import uses_dedicated_mxfp8_consumer
 from .block_scaled_config import block_scaled_workspace_shape
 from .mxfp8_prepare import blocked_scale_position
 from .mxfp8_prepare import exec_entry
@@ -81,9 +82,16 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             ", routes: cute.Tensor, owners: cute.Tensor, other_out: cute.Tensor"
         )
         scale_call += ", placement=(routes, owners, other_out)"
+    if "gate_table_idx" in plan:
+        scale_args += ", gate_table: cute.Tensor"
+        scale_call += ", window_codes=(gate_table,)"
     if "window_program" in plan:
         scale_args += ", codes: cute.Tensor"
-        scale_call += ", window_codes=(codes,)"
+        scale_call += (
+            ", window_codes=(codes, *tables)"
+            if "window_table_idxs" in plan
+            else ", window_codes=(codes,)"
+        )
     if "k_prefix_block" in plan:
         # The bound of each batch's K blocks (``block_scaled_k_prefix``).
         scale_args += ", k_bounds: cute.Tensor"
@@ -100,6 +108,8 @@ def preparation_source(plan: Mapping[str, object]) -> str:
     if plan.get("dual_b") is True:
         scale_args += ", b1: cute.Tensor, sb1: cute.Tensor"
         scale_call += ", dual_b_operands=(b1, sb1)"
+    if "window_table_idxs" in plan:
+        scale_args += ", tables: tuple"
     if plan.get("fused") is not None:
         # Unfolded formats (MXFP8, MXFP4, or unsigned-UE4M3 NVFP4 with zero
         # scale-fold threads) read both sources as they are (``direct_entry``).
@@ -344,11 +354,7 @@ def preparation_source(plan: Mapping[str, object]) -> str:
 
 
 def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
-    if (
-        plan.get("format") == "mxfp8"
-        and "block_scaled_batch_size" not in plan
-        and plan.get("fused") is None
-    ):
+    if uses_dedicated_mxfp8_consumer(plan):
         from .mxfp8_prepare import make_mxfp8_entry
 
         return make_mxfp8_entry(plan)
@@ -421,12 +427,13 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             fused=cast("dict[str, tuple[str, int]] | None", plan.get("fused")),
             gated_columns=cast("int", plan.get("gated_columns", 0)),
             gated_clamp=cast("tuple[float, float] | None", plan.get("gated_clamp")),
+            gated_clamp_propagates_nan=plan.get("gated_clamp_propagates_nan") is True,
             accumulator_stages=cast("int", plan.get("accumulator_stages", 1)),
             scale_fold_threads=cast("int", plan.get("scale_fold_threads", 256)),
             reuse_row_scale=plan.get("reuse_row_scale") is True,
             row_scale_per_tile=plan.get("row_scale_per_tile") is True,
             gated_lane_pairs=plan.get("gated_lane_pairs") is True,
-            retain_rhs=plan.get("retain_rhs") is True,
+            retain_rhs=cast("bool | int", plan.get("retain_rhs", False)),
             stream_rhs=plan.get("stream_rhs") is True,
             idle_exit=plan.get("idle_exit") is True,
             pooled=plan.get("pooled") is True,
@@ -437,6 +444,7 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             mixed_rows=plan.get("mixed_rows") is True,
             epilogue_teams=cast("int", plan.get("epilogue_teams", 1)),
             window_program=cast("tuple | None", plan.get("window_program")),
+            window_table_count=len(cast("tuple", plan.get("window_table_idxs", ()))),
             warp_route=plan.get("warp_route") is True,
             epilogue_n=int(cast("int", plan.get("epilogue_n", 64))),
             rhs_k_leading=plan.get("rhs_k_leading") is True,

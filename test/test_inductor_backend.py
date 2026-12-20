@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +49,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import restored_triton_libdevice
+from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
@@ -108,8 +110,29 @@ import helion.language as hl
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 SOURCE_RE = re.compile(r'helion_\w+_source = """\\\n(.*?)"""', re.DOTALL)
 DOT_RE = re.compile(r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+
+@pytest.fixture(autouse=True)
+def _stock_inductor_fusion() -> Iterator[None]:
+    # The tests expect Inductor's fusion at its open-source defaults, which
+    # fbcode's builds of PyTorch change (stock_inductor_fusion()).
+    with stock_inductor_fusion():
+        yield
+
+
+# Inductor's split of a reduction scales with the GPU's SMs. Tests whose
+# expected kernels were measured on a GB300, an H100 and an A10G (80 SMs and
+# up) take other splits on smaller GPUs and partitions, such as the 16 SMs of
+# an H100's MIG slice.
+needs_80_sms = skipIfFn(
+    lambda: torch.cuda.get_device_properties(DEVICE).multi_processor_count < 80,
+    "the expected splits are those of a GPU of 80 SMs or more",
+)
 
 
 # Inductor lowers matmuls natively for a backend through
@@ -1054,7 +1077,9 @@ class InductorBackendTestCase(TestCase):
         is no farther from eager, in ulps, than stock Inductor's with the
         mode. On H100 CuTe matched eager bit for bit on all of them, where
         stock's libdevice flushes denormal inputs of tanh, erf and log1p, and
-        Triton matched stock bit for bit; sigmoid computes Triton's form on
+        Triton matched stock bit for bit. On B200 with CUDA 13.0 this covers
+        the two FP16 inputs whose FP32 intermediate rounds to a midpoint
+        (±0.0014820098876953125). Sigmoid computes Triton's form on
         every backend (fp16: 2 elements 1 ulp off eager)."""
         ops = {
             "exp": torch.exp,
@@ -2890,6 +2915,20 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_emulated_unary_ops(self):
         self.check_emulated_unary_ops("cute")
+
+    def test_emulated_erf_keeps_a_float_result(self):
+        # A half input alone does not make this a half operation. Keep
+        # the unrounded result when computing both outputs from one erf.
+        def fn(x):
+            y = x.float().erf()
+            return y, y.half()
+
+        x = torch.tensor(
+            [0.0014820098876953125, 0.5], dtype=torch.float16, device=DEVICE
+        )
+        (wide, narrow), _ = self.under_emulation(fn, x, backend="cute")
+        torch.testing.assert_close(wide, x.float().erf(), rtol=1e-6, atol=0)
+        self.assertEqual(narrow, wide.half(), atol=0, rtol=0)
 
     def test_fused_comparison_rounding(self):
         self.check_fused_comparison_rounding("cute")
@@ -4889,6 +4928,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
         self.assertEqual(len(self.compile(cat_var_mean, x, tol=1e-3)), 1)
 
+    @needs_80_sms
     def test_layout_split_pieces(self):
         # A run whose divisors skip the window around Inductor's split
         # (HelionChoices.split_runs()): the sum over N and W of a bf16
@@ -4905,6 +4945,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("for tile_z, tile_y, tile_x in hl.tile([8, 4, 151]):", first)
         self.assertNotIn("//", first)
 
+    @needs_80_sms
     def test_layout_split_in_a_subgraph_scales_its_mean(self):
         # The first kernel of a layout split in a cond's branch takes the
         # scaled mean where a run's sum overflows, as the enclosing graph's
@@ -5041,6 +5082,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             1,
         )
 
+    @needs_80_sms
     def test_masked_producer_veto_keeps_stock_fusion(self):
         # HelionChoices handles every compile once helion.inductor is
         # imported: with cuda_backend "triton", the cat of two [16, 65536]
@@ -5890,8 +5932,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIsNone(alone)
         self.assertEqual(seeds, [12345] * 3)
         # The first kernel's search knows that the second runs right behind
-        # it (followed_in_sequence, which its final selection reads); the
-        # second's two do not.
+        # it (followed_in_sequence, which the final verification of
+        # LFBOTreeSearch reads: on CuTe such a kernel keeps that search at
+        # this effort, where the default is HeuristicSearch otherwise, in
+        # this process and in the tuner process alike); the second's two do
+        # not.
         self.assertEqual(followed, [True, False, False])
         # The tuner side's kernels hold their own settings again, and no
         # binding of a search's.
@@ -6871,7 +6916,10 @@ torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
 
 
 @pytest.mark.slow
-# (two runs of a script that searches two CuTe kernels: about 160 s alone)
+# (two runs of a script that searches two CuTe kernels, each by its default
+# search at this effort: two to three minutes alone. On CuTe that is
+# LFBOTreeSearch for the first kernel, which the second runs right behind,
+# and HeuristicSearch for the second.)
 @pytest.mark.timeout(900)
 @skipIfRefEager("reference mode searches no config")
 # The script compiles for Triton or CuTe and puts its input on a CUDA device,
@@ -6900,7 +6948,8 @@ class TestTunerProcessScript(TestCase):
                 **os.environ,
                 "TORCHINDUCTOR_CACHE_DIR": str(pathlib.Path(directory) / "cache"),
                 "HELION_AUTOTUNE_EFFORT": "quick",
-                # (a short search: the test is of where it runs)
+                # (a short search, one generation of each kernel's default
+                # search at this effort: the test is of where it runs)
                 "HELION_AUTOTUNE_MAX_GENERATIONS": "1",
                 "HELION_LOGS": "+helion.inductor.tuner",
             }

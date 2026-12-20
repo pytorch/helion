@@ -21,7 +21,10 @@ The planner, the accumulator's storage and the element loops are
 - the op (``_helion_mpp_run(..., fragment=[...])``, :func:`codegen_fragment_run`)
   carries each operand as a device view (loads at the element, masked or
   clamped at the view's extents: :func:`_dim_mode`) or as the name of its
-  value, cast to the operand's dtype as staging would; and
+  value, cast to the operand's dtype as staging would; a 16-bit operand
+  that rounds a float32 load (``x.to(float16)``) is the float32 view, read
+  as a 16-bit view is (elements, four at a time, or a tile copy), each
+  element rounded as the conversion rounds it (``_Operand.narrowed``); and
 - :func:`fragment_run` (``elementize``) replaces the op with its loops: an
   operand element of a computed operand re-runs the Scalar statements that
   compute it, with the thread and lanes that hold it in the Scalar layout
@@ -1007,7 +1010,7 @@ def codegen_fragment_run(
     (``view_args``) or the names of its value cast to the operand's dtype,
     one per part over a K held as parts (:func:`_computed_parts`), and per
     operand ``(computed, view dims masked, bindings, wide, past, chain,
-    hoisted, tile, share, whole, parts)``, where the bindings make a lane
+    hoisted, tile, share, whole, parts, narrow)``, where the bindings make a lane
     act as the
     thread holding the element at
     ``(_e_m or _e_n, _e_k)`` of a computed operand, ``wide`` marks a view
@@ -1018,8 +1021,10 @@ def codegen_fragment_run(
     is built from (:func:`_chain_name`), ``hoisted`` the fragments a hoisted
     one was built into (:func:`codegen_fragment_hoist`), ``tile`` the
     layout of a tile side's copy (:data:`TILE_COPY`), ``share`` a shared
-    rhs's tiles (:func:`_share_tile`) and ``whole`` the masks of a computed
-    operand's blocks whose every tile is whole (:func:`whole_masks`).
+    rhs's tiles (:func:`_share_tile`), ``whole`` the masks of a computed
+    operand's blocks whose every tile is whole (:func:`whole_masks`) and
+    ``narrow`` the type a narrowed view's elements are rounded to
+    (``mpp_matmul._Operand.narrowed``).
     ``steps`` is the K tile's MMA steps, ``k_live`` its live length, which
     masks a computed operand's K tail
     (None when every tile is whole), ``facts`` the tile offsets' ``(offset,
@@ -1104,22 +1109,28 @@ def codegen_fragment_run(
             past = None
             if tile_side(group, side):
                 shape = (op[group.m_block], k) if side == 0 else (k, op[group.n_block])
-                tile_outer, pitch, vector = _tile_layout(view, shape, masks)
+                # A narrowed view's tile holds the operand's type, which the
+                # copy rounds each element to (``_TileCopy``); a widened
+                # view's holds the view's type, which each lane widens its
+                # fragment elements from as it loads them.
+                held = (
+                    operand.dtype if operand.narrowed is not None else view.tensor.dtype
+                )
+                tile_outer, pitch, vector = _tile_layout(view, shape, masks, held)
                 buf = tile_buffer(
-                    plan,
-                    group,
-                    backend.dtype_str(view.tensor.dtype),
-                    shape[tile_outer] * pitch,
+                    plan, group, backend.dtype_str(held), shape[tile_outer] * pitch
                 )
-                size = _TILE_TYPES[view.tensor.dtype]
-                # A widened view's tile holds the view's type; each lane
-                # widens its fragment elements as it loads them.
-                widen = (
-                    backend.dtype_str(view.tensor.dtype)
-                    if view.tensor.dtype != operand.dtype
-                    else None
+                widen = backend.dtype_str(held) if held != operand.dtype else None
+                tile = (
+                    buf,
+                    shape,
+                    tile_outer,
+                    pitch,
+                    vector,
+                    _TILE_TYPES[held],
+                    widen,
+                    backend.dtype_str(held) if operand.narrowed is not None else None,
                 )
-                tile = (buf, shape, tile_outer, pitch, vector, size, widen)
         share = None
         if side == 1 and group.share:
             # The tile's rows hold the op's K positions: ``k_factor`` per
@@ -1129,10 +1140,14 @@ def codegen_fragment_run(
             )
         parts += op_parts
         outers.append(f"[{outer}]")
+        # A narrowed view's elements are rounded to the operand's type.
+        narrow = None
+        if operand.view is not None and operand.narrowed is not None:
+            narrow = backend.dtype_str(operand.dtype)
         sides.append(
             f"({int(operand.staged)}, {masks}, [{', '.join(binds)}], {wide}, "
             f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r}, {whole!r}, "
-            f"{factor})"
+            f"{factor}, {narrow!r})"
         )
     k_live = _k_live(cg, group, k) if group.lhs.staged or group.rhs.staged else "None"
     if group.k_factor != 1 and k_live != "None":
@@ -1311,7 +1326,7 @@ _TILE_TYPES = {torch.float16: 2, torch.bfloat16: 2, torch.float32: 4}
 #: The threadgroup tiles of tile sides (:func:`tile_side`).
 TILE_PREFIX = "_frag_tile"
 #: A tile side's copy, ``_helion_frag_tile_copy(tile, (shape, outer, pitch,
-#: vector, element bytes, widen), view..., masks=, wide=, outer=)``: the third argument of its
+#: vector, element bytes, widen, narrow), view..., masks=, wide=, outer=)``: the third argument of its
 #: side's loop marker (:func:`fragment_run`), emitted by
 #: :func:`emit_tile_copy`.
 TILE_COPY = "_helion_frag_tile_copy"
@@ -1422,17 +1437,18 @@ _Share = tuple[str, int, int, int]
 
 
 def _tile_layout(
-    view: View, shape: tuple[int, int], modes: list[int]
+    view: View, shape: tuple[int, int], modes: list[int], held: torch.dtype
 ) -> tuple[int, int, int]:
-    """A tile side's ``(outer, pitch, vector)``: the op dim its tile rows
-    run over (the other, its tile columns, is the view's unit-stride dim
-    when it has one), its row pitch in elements, padded by 16 bytes so the
-    rows of an 8 x 8 load start in different banks, and the elements each
-    thread copies at a time: 8 bytes' worth where the columns are unit
-    stride, unmasked and a multiple of it, else 1."""
+    """A tile side's ``(outer, pitch, vector)`` for a tile of ``held``
+    elements: the op dim its tile rows run over (the other, its tile
+    columns, is the view's unit-stride dim when it has one), its row pitch
+    in elements, padded by 16 bytes so the rows of an 8 x 8 load start in
+    different banks, and the elements each thread copies at a time: 8 bytes'
+    worth of the tile where the columns are unit stride, unmasked and a
+    multiple of it, else 1."""
     inner = 1 if view.strides[1] == 1 or view.strides[0] != 1 else 0
     outer = 1 - inner
-    size = _TILE_TYPES[view.tensor.dtype]
+    size = _TILE_TYPES[held]
     vector = 8 // size
     if view.strides[inner] != 1 or modes[inner] != _UNMASKED or shape[inner] % vector:
         vector = 1
@@ -1590,9 +1606,11 @@ def _view_element(
     index: tuple[str, str],
     wide: int,
     element: str = "float",
+    narrow: str | None = None,
 ) -> ast.expr:
     """A view's element at ``index`` (the op's two positions from its
-    origin) as an ``element`` (the run's fragment type): a load, masked to
+    origin) as an ``element`` (the run's fragment type), rounded first to
+    ``narrow`` for a narrowed view (``mpp_matmul._Operand.narrowed``): a load, masked to
     0 past each masked dim's extent, below 0 on a dim whose base may be
     negative, and where an outer index lies outside its dim; a broadcast
     dim reads index 0, and a clamped dim its origin past its extent
@@ -1615,15 +1633,16 @@ def _view_element(
     tensor = args[0]
     offset, inside, terms = _view_terms(args, masks, outer, index, wide)
     if not terms:
-        return parse_expr(
-            f"static_cast({element}, tl.load({src(tensor)} + "
-            f"({' + '.join(offset) or '0'}), None))"
+        value = f"tl.load({src(tensor)} + ({' + '.join(offset) or '0'}), None)"
+    else:
+        value = (
+            f"tl.load({src(tensor)} + ({' + '.join(offset) or '0'}), "
+            f"{' and '.join(terms)}, other=0, "
+            f"{INSIDE_LOAD}={src(tensor)} + ({' + '.join(inside) or '0'}))"
         )
-    return parse_expr(
-        f"static_cast({element}, tl.load({src(tensor)} + "
-        f"({' + '.join(offset) or '0'}), {' and '.join(terms)}, other=0, "
-        f"{INSIDE_LOAD}={src(tensor)} + ({' + '.join(inside) or '0'})))"
-    )
+    if narrow is not None:
+        value = f"static_cast({narrow}, {value})"
+    return parse_expr(f"static_cast({element}, {value})")
 
 
 def _view_terms(
@@ -1697,6 +1716,7 @@ def _literal_view(
     outer: list[list[ast.expr]],
     index: tuple[str, str],
     wide: int,
+    narrow: str | None,
 ) -> ast.expr:
     """A view side's view as its marker carries it (:func:`_side_view`): the
     tensor by its name as a string, which the walker's counts of a buffer's
@@ -1711,6 +1731,7 @@ def _literal_view(
             ast.List([ast.Tuple(list(o), ast.Load()) for o in outer], ast.Load()),
             _literal(index),
             ast.Constant(wide),
+            ast.Constant(narrow),
         ],
         ast.Load(),
     )
@@ -1785,8 +1806,8 @@ def fragment_run(
         zip(sides.elts, fragment_run_binds(call), strict=True)
     ):
         assert isinstance(side, ast.Tuple)
-        staged, masks, wide, past, chain, hoisted, share, whole, factor = (
-            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9, 10)
+        staged, masks, wide, past, chain, hoisted, share, whole, factor, narrow = (
+            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9, 10, 11)
         )
         chains.append(chain)
         hoists.append(hoisted)
@@ -1846,10 +1867,10 @@ def fragment_run(
                 )
         else:
             value = _view_element(
-                call.args[pos : pos + 9], masks, outer[i], index, wide, element
+                call.args[pos : pos + 9], masks, outer[i], index, wide, element, narrow
             )
             views[-1] = _literal_view(
-                call.args[pos : pos + 9], masks, outer[i], index, wide
+                call.args[pos : pos + 9], masks, outer[i], index, wide, narrow
             )
             pos += 9
         put = ast.Expr(ast.Call(ast.Name(PUT, ast.Load()), [value], []))
@@ -2394,7 +2415,7 @@ def emit_fragment_run(
             # A view's loads at a lane base plus the element's constant,
             # over its dims other than one adding a base from data; 0 past a
             # clamped dim's constant extent.
-            _, masks, _, index, _ = view
+            _, masks, _, index, _, _ = view
             body = split_element_offsets(
                 body,
                 decls,
@@ -3115,18 +3136,27 @@ def _side_share(loop: ast.For) -> _Share | None:
 def _side_view(
     loop: ast.For,
 ) -> (
-    tuple[list[ast.expr], list[int], list[list[ast.expr]], tuple[str, str], int] | None
+    tuple[
+        list[ast.expr],
+        list[int],
+        list[list[ast.expr]],
+        tuple[str, str],
+        int,
+        str | None,
+    ]
+    | None
 ):
     """A view side's view (:func:`_literal_view`): its nine run arguments,
-    masks, outer indices, element positions and whether it is wide; None
-    for a side that computes, copies or hoists its fragments."""
+    masks, outer indices, element positions, whether it is wide and the
+    type a narrowed view's elements are rounded to; None for a side that
+    computes, copies or hoists its fragments."""
     assert isinstance(loop.iter, ast.Call)
     arg = loop.iter.args[4]
     if isinstance(arg, ast.Constant):
         assert arg.value is None
         return None
     assert isinstance(arg, ast.Tuple)
-    args, masks, outer, index, wide = arg.elts
+    args, masks, outer, index, wide, narrow = arg.elts
     assert isinstance(args, ast.Tuple) and isinstance(outer, ast.List)
     return (
         list(args.elts),
@@ -3134,6 +3164,7 @@ def _side_view(
         [list(cast("ast.Tuple", o).elts) for o in outer.elts],
         ast.literal_eval(index),
         ast.literal_eval(wide),
+        ast.literal_eval(narrow),
     )
 
 
@@ -3166,12 +3197,31 @@ class _VectorDim:
 class _VectorView:
     """A view side whose lane elements a run reads four at a time
     (:func:`vector_view`): the tensor, the type a lane keeps the elements in
-    (:func:`nax_storage`: ``half``, or a bfloat's bits as ``ushort``), and
-    the dims they may run along."""
+    (:func:`nax_storage`: ``half``, or a bfloat's bits as ``ushort``), the
+    dims they may run along, and whether the view holds float32 elements
+    that a lane rounds to the fragments' type (a narrowed view,
+    ``mpp_matmul._Operand.narrowed``)."""
 
     tensor: str
     storage: str
     dims: tuple[_VectorDim, ...]
+    narrowed: bool = False
+
+    def packed(self) -> str:
+        """The packed four-element type a read loads."""
+        return "packed_float4" if self.narrowed else f"packed_{self.storage}4"
+
+    def convert(self, read: str) -> str:
+        """Four elements ``read`` as :meth:`packed` loads them, as four of
+        the storage type: a narrowed view's rounded to the fragments' type
+        (to nearest even, as the conversion rounds), a bfloat kept as its
+        bits."""
+        vec = f"{self.storage}4"
+        if not self.narrowed:
+            return f"{vec}({read})"
+        element = "half" if self.storage == "half" else "bfloat"
+        rounded = f"{element}4(float4({read}))"
+        return rounded if self.storage == element else f"as_type<{vec}>({rounded})"
 
 
 def vector_view(
@@ -3179,10 +3229,11 @@ def vector_view(
 ) -> _VectorView | None:
     """A view side whose elements the run reads with one vector load per
     four (:func:`_vector_reads`): a 16-bit view of the fragments' type (no
-    conversion; a bfloat as its bits, :func:`nax_storage`), each element a
-    plain load, along a unit-stride dim that a lane's four adjacent
-    elements run along.  The four then sit at consecutive offsets, which a
-    ``packed`` (two-byte aligned) four-element load reads.
+    conversion; a bfloat as its bits, :func:`nax_storage`), or a float32
+    view a narrowed operand rounds to it, each element a plain load, along
+    a unit-stride dim that a lane's four adjacent elements run along.  The
+    four then sit at consecutive offsets, which a ``packed`` (element
+    aligned) four-element load reads.
 
     A view whose loads need no mask (the dim the four run along unmasked,
     the other unmasked or clamped, :func:`_dim_mode`, and every outer index
@@ -3195,10 +3246,13 @@ def vector_view(
     view = _side_view(loop)
     if view is None or element not in ("half", "bfloat") or len(loop.body) != 1:
         return None
-    args, masks, outer, index, wide = view
+    args, masks, outer, index, wide, narrow = view
     tensor = args[0]
     assert isinstance(tensor, ast.Constant) and isinstance(tensor.value, str)
-    if state.tensor_types.get(tensor.value) != element:
+    # A narrowed view (float32, rounded to the fragments' type) reads four
+    # float32 elements and rounds them together.
+    held = "float" if narrow == element else element
+    if state.tensor_types.get(tensor.value) != held:
         return None
     if tensor.value in state.coherent:
         # The body reads a buffer that phases hand on through its coherent
@@ -3241,7 +3295,9 @@ def vector_view(
         return None
     # Both dims may qualify; the positions (:func:`_runs_along`) pick the one
     # a lane's runs lie along.
-    return _VectorView(tensor.value, nax_storage(element), tuple(found))
+    return _VectorView(
+        tensor.value, nax_storage(element), tuple(found), narrow == element
+    )
 
 
 def _positions(
@@ -3297,16 +3353,16 @@ def _vector_load(
     """The block that loads a lane's four elements from ``first`` at
     ``step`` into ``target``, a four-element vector of the view's storage
     type, at ``offset``, through a device pointer."""
-    vec = f"{vector.storage}4"
+    read = vector.convert(
+        f"*reinterpret_cast<device const {vector.packed()}*>"
+        f"({vector.tensor} + ({offset}))"
+    )
     return [
         f"{pad}{{",
         f"{pad}    constexpr short _fs = {step};",
         f"{pad}    constexpr short _fi = {first};",
         *(f"{pad}    int {decl};" for decl in decls),
-        (
-            f"{pad}    {target} = {vec}(*reinterpret_cast<device const "
-            f"packed_{vec}*>({vector.tensor} + ({offset})));"
-        ),
+        f"{pad}    {target} = {read};",
         f"{pad}}}",
     ]
 
@@ -3351,9 +3407,9 @@ def _vector_reads(
         puts = [f"{atom.element(array, str(g + c))} = _fv[{c}];" for c in range(VECTOR)]
         if dim.guard is None:
             device = True
-            read = (
-                f"{vec}(*reinterpret_cast<device const packed_{vec}*>"
-                f"({vector.tensor} + ({dim.offset})))"
+            read = vector.convert(
+                f"*reinterpret_cast<device const {vector.packed()}*>"
+                f"({vector.tensor} + ({dim.offset}))"
             )
             lines += [
                 *head,
@@ -3363,7 +3419,9 @@ def _vector_reads(
             ]
             continue
         guarded = True
-        read = f"{vec}({PACKED_READ}<packed_{vec}>({vector.tensor} + ({dim.offset})))"
+        read = vector.convert(
+            f"{PACKED_READ}<{vector.packed()}>({vector.tensor} + ({dim.offset}))"
+        )
         lines += [
             *head,
             f"{pad}    if ({dim.guard}) {{",
@@ -3419,7 +3477,7 @@ def _tile_loads(
     (``EmitState.row_base``), its B fragments over the grid columns.  A
     fragment whose rows are the tile's columns loads transposed."""
     buf = cast("ast.Name", call.args[0]).id
-    _, outer, pitch, _, _, widen = ast.literal_eval(call.args[1])
+    _, outer, pitch, _, _, widen, _ = ast.literal_eval(call.args[1])
     k_dim = 1 - side
     role_a = side == flipped
     if state.nax:
@@ -3550,6 +3608,10 @@ _TILE_BITS = {
     (4, 1): ("uint", "0u"),
     (4, 2): ("packed_uint2", "packed_uint2(0u, 0u)"),
 }
+#: The float32 type a narrowing tile copy (:class:`_TileCopy`) reads
+#: ``vector`` elements of a view as, and the raw-bits type of as many 16-bit
+#: elements it writes them as.
+_NARROW_BITS = {1: ("float", "ushort"), 4: ("packed_float4", "ushort4")}
 
 
 def _literal(value: tuple[object, ...]) -> ast.expr:
@@ -3605,7 +3667,9 @@ class _TileCopy:
         self, call: ast.Call, state: EmitState, expr: Callable[[ast.expr], str]
     ) -> None:
         self.buf = cast("ast.Name", call.args[0]).id
-        shape, outer, pitch, vector, element_bytes, _ = ast.literal_eval(call.args[1])
+        shape, outer, pitch, vector, element_bytes, _, narrow = ast.literal_eval(
+            call.args[1]
+        )
         tensor, *dims = call.args[2:11]
         keywords = {k.arg: k.value for k in call.keywords}
         masks = ast.literal_eval(keywords["masks"])
@@ -3643,10 +3707,22 @@ class _TileCopy:
             f"*reinterpret_cast<threadgroup {self.bits}*>"
             f"({self.buf} + _tr * {pitch} + _tc)"
         )
-        self.src = (
-            f"*reinterpret_cast<device const {self.bits}*>({expr(tensor)} + "
-            f"{' + '.join(offset)})"
-        )
+        if narrow is None:
+            self.src = (
+                f"*reinterpret_cast<device const {self.bits}*>({expr(tensor)} + "
+                f"{' + '.join(offset)})"
+            )
+        else:
+            # A narrowed view (``mpp_matmul._Operand.narrowed``): its float32
+            # elements, each rounded to the tile's type as the conversion
+            # rounds it (to nearest even), written as that type's bits.
+            read, bits = _NARROW_BITS[vector]
+            lanes = "" if vector == 1 else str(vector)
+            self.src = (
+                f"as_type<{bits}>({narrow}{lanes}(float{lanes}("
+                f"*reinterpret_cast<device const {read}*>({expr(tensor)} + "
+                f"{' + '.join(offset)}))))"
+            )
         # The copy reads the tensor through a device pointer, which a runtime
         # that binds a small input in constant memory (MLX) can't give it.
         root = tensor
@@ -4245,7 +4321,7 @@ def _live_rows(
     view = _side_view(loop)
     if view is None:
         return None
-    args, masks, _, index, _ = view
+    args, masks, _, index, _, _ = view
     if "_e_m" not in index:
         return None
     d = index.index("_e_m")
@@ -4687,6 +4763,14 @@ class FragmentLowering:
     #: The config's ``metal_fragment_share``: the planner marks the groups
     #: whose rhs the SIMD groups share (:func:`share_operands`).
     share: bool = False
+    #: Whether the planner holds a 16-bit operand that rounds a float32 view
+    #: as that view (``mpp_matmul._Operand.narrowed``).  Not for a config
+    #: that splits the grid rows (``metal_fragment_row_split``) or shares
+    #: an rhs among them (``metal_fragment_share``): a view beside a
+    #: computed rhs transposes its group (:func:`transposed`), which moves
+    #: the rows the config splits from M to N, so such a config keeps the
+    #: operand computed, as it compiled before views were read so.
+    narrow: bool = True
 
     codegen_hoist = staticmethod(codegen_fragment_hoist)
     share_operands = staticmethod(share_operands)

@@ -8,11 +8,11 @@ from functools import partial
 import pytest
 import torch
 
-from test._cute_kernels import softmax_two_pass_kernel
-
 import helion
 from helion._compiler.cute.cluster_online_pair import fuse_cluster_online_pair
+from helion._testing import import_example
 from helion._testing import skipUnlessCuteAvailable
+from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
 from helion.autotuner.benchmarking import _make_cudagraph_replay
 
 pytestmark = pytest.mark.cpu_only
@@ -624,6 +624,30 @@ def _check_cluster_rows(actual: torch.Tensor, x: torch.Tensor) -> None:
     # Empty CTA slices of otherwise finite rows must contribute exact zeros.
     empty = torch.isneginf(x[1:3])
     assert torch.equal(actual[1:3][empty], torch.zeros_like(actual[1:3][empty]))
+
+
+@pytest.mark.cuda
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_guarded_softmax_centers_on_the_global_maximum() -> None:
+    columns = 32768
+    x = torch.zeros(8, columns, dtype=torch.bfloat16, device=CUDA_DEVICE)
+    x[:, : columns // 2] = torch.finfo(x.dtype).min
+    # A scaled CTA-local maximum would overflow in the first CTA.
+    kernel = helion.kernel(
+        import_example("softmax").softmax_two_pass.fn,
+        backend="cute",
+        static_shapes=True,
+        fast_math=True,
+        config=helion.Config(
+            block_sizes=[1, columns],
+            num_threads=[0, 256],
+            cute_vector_widths=[1, 8],
+            cute_lane_layouts=["blocked", "strided"],
+            cute_cluster_n=2,
+        ),
+    )
+    torch.testing.assert_close(kernel(x), x.softmax(dim=1), atol=0, rtol=0)
 
 
 @pytest.mark.cuda

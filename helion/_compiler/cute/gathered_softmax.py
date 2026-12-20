@@ -16,7 +16,7 @@ from .analysis.gathered_softmax import prove_gathered_softmax
 from .fragment_context import DenseSharedIndex
 from .fragment_context import Fragment
 from .gathered_launch import GATHERED_SEED_THREADS
-from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+from .memory_ops import _vec_alignment_key
 from .memory_ops import tensor_proven_base_alignment
 
 if TYPE_CHECKING:
@@ -55,9 +55,7 @@ def _seed_base_is_aligned(
     # the seed can already exclude a misaligned example without retaining it.
     def aligned_input(env: CompileEnvironment, source: torch.Tensor, size: int) -> bool:
         arg = env.tensor_input_source(source)
-        specialization = env.runtime_input_specializations.get(
-            _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
-        )
+        specialization = env.runtime_input_specializations.get(_vec_alignment_key(env))
         if (
             arg is None
             or specialization is None

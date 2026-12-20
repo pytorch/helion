@@ -128,6 +128,9 @@ class Arguments:
     def holds_pointers(self, name: str) -> bool:
         """Whether the argument ``name`` is a tensor of device addresses (it
         differs between two builds of one binding)."""
+        reference = REFERENCES.get(self.binding.name)
+        if reference is not None and name in reference.pointer_fields:
+            return True
         node = self.binding.args[self.names.index(name)]
         while node["t"] == "constexpr":
             node = node["v"]
@@ -165,6 +168,8 @@ class Reference:
     tolerance: ClassVar[dict[str, tuple[float, float]]] = {}
     #: Whether ``fill`` writes the binding's pointer slots.
     writes_pointers = False
+    #: Large pointer tables absent from the capture and their expert offsets.
+    pointer_fields: ClassVar[dict[str, str]] = {}
     #: Regions and ``extra`` tensors compared through ``views`` only.
     viewed: ClassVar[tuple[str, ...]] = ()
 
@@ -181,6 +186,16 @@ class Reference:
 
     def views(self, arguments: Arguments) -> dict[str, torch.Tensor]:
         """Typed fields of the memory named in ``viewed``, by name."""
+        return {}
+
+    def timing_binding(self, binding: Binding) -> Binding | None:
+        """The captured workload to time, or None to check the original binding only."""
+        return binding
+
+    def written_rows(self, arguments: Arguments) -> dict[str, torch.Tensor]:
+        """Boolean row masks for partially written tensors. Keys are argument
+        names or result components such as ``result0``. Rows outside a mask
+        keep their original bits."""
         return {}
 
     def written(self, arguments: Arguments, result: object) -> object:

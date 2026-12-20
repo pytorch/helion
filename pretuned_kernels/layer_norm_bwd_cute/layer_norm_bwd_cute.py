@@ -88,7 +88,7 @@ class _LayerNorm(torch.autograd.Function):
         grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         x, weight, mean, rstd = ctx.saved_tensors
-        return layer_norm_bwd_cute(grad_out, x, mean, rstd, weight, True)
+        return layer_norm_bwd_cute(grad_out, x, mean, rstd, weight, True, None)
 
 
 def _inputs(shape: tuple[int, int]) -> tuple[torch.Tensor, ...]:
@@ -127,7 +127,9 @@ def correctness_check(shapes: list[tuple[int, int]] | None = None) -> None:
             _layer_norm_torch(x, weight, bias), (x, weight, bias), grad_out
         )
         with torch.no_grad():
-            actual = layer_norm_bwd_cute(grad_out, x, *_statistics(x), weight, True)
+            actual = layer_norm_bwd_cute(
+                grad_out, x, *_statistics(x), weight, True, None
+            )
         for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
 

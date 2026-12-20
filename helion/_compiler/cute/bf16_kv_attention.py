@@ -44,12 +44,26 @@ source's int32 pool row ``slot * C + col`` does not overflow; the runtime's byte
   below 2^31 with ``U = Lq / 4 + S - 1`` position groups (``Lq / 4`` for the one-segment spelling; the most CTAs
   of the launch's one-dimensional grid at any knob setting: 4 warps and the largest tail split; head and byte
   offsets are 64-bit) and every tensor contiguous, the binding's exact input metadata held;
-- with ``static_shapes=False`` (one launch that takes ``Lq`` at run time, any length of at least 1, also a fixed
-  one, which takes the static plan instead when these do not hold), int32 indexing (every input under 2^31
-  elements, which bounds ``Lq`` and the grid the launch computes from it), the pool's, ``seq_info``'s and the
-  query's head-dim layouts the source's specializations, a fresh output, and the query and the output with a unit
-  head-dim stride and a kv-head stride 16 times their q-head stride; the launch takes ``Lq`` and their q-head and row
-  strides as arguments (``_dynamic_layout_keyed``).
+- with ``static_shapes=False``, a query under 2^31 elements, which bounds ``Lq`` and the grid. An int32 binding
+  can also take a fixed length at run time. With int64 indexing the runtime-length plan requires automatic
+  indexing, a symbolic length and per-call facts; a fixed length falls back to the static plan. The pool's,
+  ``seq_info``'s and the query's head-dim layouts are the source's specializations. The output must be fresh;
+  the query and output need a unit head-dim stride and a kv-head stride 16 times their q-head stride. The launch
+  takes ``Lq`` and their q-head and row strides as arguments (``_dynamic_layout_keyed``).
+
+The plan also serves the source's layout-agnostic spelling, ``bf16_kv_varlen_prefill_attention`` (and its one-segment
+form): each field of a segment a load ``<vector>[seg]`` of its own int32 vector (``q_start``, ``q_len``, ``kv_len``,
+``kv_base``; any stride below 2^31, which the launch bakes: a runtime passes its table's columns as they are), the pool
+row ``kv_base + slot * stride`` with the row stride ``kv_stride[0]`` loaded at run time, the storage seen as flat
+``[slots, H_kv, D]`` rows (``slots`` below 2^31), and the key range of a window and a ring each on its own (``slot = key
+% LK`` with a ring, ``key`` without; no clamp of ``kv_len``).  The ``seq_info`` spelling is its special case (``kv_base
+= col``, ``stride = C``, a sliding layer's ring of ``LK`` rows), and both take one launch: the runtime reads the table's
+columns at their offsets and multiplies by the constant ``C``, or reads the vectors at their strides and the stride from
+memory, the arithmetic otherwise the same, so on a storage whose row stride is its declared columns the two give the
+same bits.  A storage whose physical row pitch is narrower than its declared columns (a runtime that allocates fewer
+columns than it declares) is served by passing that pitch as the row stride.  The q4_gs32_zpf16 and NVFP4 spellings
+below have varlen forms of their own (``q4_kv_varlen_prefill_attention``, ``nvfp4_pool_varlen_prefill_attention``: flat
+history, no window or ring).
 
 The plan also serves a global layer's q4_gs32_zpf16 pool: ``helion._testing.q4_kv_attention.q4_kv_prefill_attention``
 is the segmented source over a flat history with each K and V tile decoded from the pool's packed rows
@@ -75,7 +89,10 @@ apart), and the host code checks the four views (``checked_nvfp4_kv_views``).
 ``nvfp4_pool_attention.plan_nvfp4_pool_attention`` is that plan.
 
 The caller keeps the positions below 2^30, ``col`` in ``[0, C)``, every segment's rows ``[q_start, q_start + q_len)``
-within ``[0, Lq)`` and disjoint from the others' (``sdpa_varlen``'s contract: the runtime writes such a ``seq_info``).
+within ``[0, Lq)`` and disjoint from the others' (``sdpa_varlen``'s contract: the runtime writes such a ``seq_info``),
+and, in the varlen spelling, ``kv_base`` and the row stride non-negative and every row a visible key reads, ``kv_base +
+slot * stride``, within the flat view (as the source's loads require): then ``slot * stride``, which the runtime
+computes in int32 as the source does, is below 2^31 too.
 Other shapes, and other spellings of the source, are not proved (the generic lowering does not compile this kernel).
 
 Autotuner knobs (``BF16_KV_ATTENTION_CHOICES``): ``cute_bf16_kv_attn_bn`` (keys per block), ``cute_bf16_kv_attn_rev``
@@ -87,9 +104,11 @@ position groups of each kv head that split their keys across a CTA's warps).
 from __future__ import annotations
 
 import ast
+import builtins
 import dataclasses
 import logging
 from typing import TYPE_CHECKING
+from typing import TypeVar
 from typing import cast
 
 import sympy
@@ -165,6 +184,19 @@ _SIDE_ROLES = {
     KV_FORMAT_Q4_GS32_ZPF16: ("ks", "ko", "vs", "vo"),
     KV_FORMAT_NVFP4: ("ks", "vs"),
 }
+# The varlen spelling's position vectors (int32 ``[S]``, any stride below 2^31) in place of ``info``, and its row stride
+# (int32 ``[1]``); its one-segment spelling does not read ``q_start``.  ``_VARLEN_FIELDS``: the vectors in the order the
+# launch takes them (``bf16_kv_attention_runtime``'s fields: q_start, q_len, kv_base, kv_len).
+_VARLEN_VECTORS = ("q_start", "q_len", "kv_len", "kv_base", "kv_stride")
+_VARLEN_FIELDS = ("q_start", "q_len", "kv_base", "kv_len")
+# A segment's fields: their columns of the seq_info table, and the varlen spelling's vectors (roles) of them.
+_TABLE_FIELDS = {"q_start": 0, "q_len": 1, "col": 2, "kv_end": 3}
+_FIELD_VECTORS = {
+    "q_start": "q_start",
+    "q_len": "q_len",
+    "col": "kv_base",
+    "kv_end": "kv_len",
+}
 # The roles the runtime writes (``_private_outputs``).
 _OUTPUT_ROLES = ("out",)
 _HEAD_DIM = 128
@@ -184,34 +216,58 @@ _MAX_TAIL = max(
 class _Proof(KvAttentionProof):
     """The structural proof of the BF16-KV pool attention source (``_prove_source``): ``KvAttentionProof``'s form
     with the queries as loaded, bf16 probabilities, the K and V rows of the pool, the scores scaled by the call's
-    scalar or a float constant of the source, the positions of the program's ``seq_info`` row (the root's segment, or
-    the first row in the unsegmented spelling) and the segment's rows in the mask."""
+    scalar or a float constant of the source, the positions of the program's segment (the root's segment, or the first
+    in the unsegmented spelling) and the segment's rows in the mask.
+
+    Two spellings of the positions and the pool rows (``varlen``): the ``seq_info`` table's, its fields loaded as
+    ``seq_info[seg, f]`` and the pool row ``slot * C + col`` (``C`` an integer constant of the source, the storage's
+    columns), a global layer's ``kv_len`` clamped to the storage rows; and the layout-agnostic one's
+    (``bf16_kv_varlen_prefill_attention``), each field a load ``<vector>[seg]`` of its own int32 vector, the pool row
+    ``kv_base[seg] + slot * kv_stride[0]`` (the row stride read at run time) and the key range of ``VARLEN_RANGE``."""
 
     LOOP_ARGS = ("start", "end", "col", "q", "qpos", "live", "m", "l", "acc")
+    VARLEN_LOOP_ARGS = (
+        "start", "end", "base", "stride", "q", "qpos", "live", "m", "l", "acc"
+    )  # fmt: skip
     PROBABILITY_DTYPE = torch.bfloat16
     MASKS_ROWS = True
     CONSTANT_SCALE = True
     SEGMENTS = True
 
-    def __init__(self, device_ir: DeviceIR) -> None:
+    def __init__(self, device_ir: DeviceIR, varlen: bool = False) -> None:
         super().__init__(device_ir)
+        self.varlen = varlen
+        self.VARLEN_RANGE = varlen
+        if varlen:
+            self.LOOP_ARGS = self.VARLEN_LOOP_ARGS
         # set by ``scores``: the pool row index of the KV loop's keys, and its kv head
         self.row: object = None
         self.head = cast("torch.fx.Node", None)
 
+    def field(self, value: object, name: str, what: str) -> None:
+        """``value`` is field ``name`` (``_TABLE_FIELDS``) of the program's segment: ``seq_info[seg, f]``, or the
+        varlen spelling's ``<vector>[seg]`` (``seg`` 0 in the unsegmented spelling)."""
+        if self.varlen:
+            self.load(value, _FIELD_VECTORS[name], [self.info_row()], what)
+        else:
+            self.load(value, "info", [self.info_row(), _TABLE_FIELDS[name]], what)
+
     def pool_row(self, index: object, what: str) -> tuple[object, torch.fx.Node]:
         """``(row, head)`` of the K/V load index ``[row, kvh, :]``: ``row = slot * C + col`` (``C`` the storage's
-        columns, ``col`` the carried column), ``slot`` the key, modulo ``LK`` on a ring, ``kvh`` the root's
-        ``tile_h.begin`` (a capture of its value)."""
+        columns, ``col`` the carried column), or in the varlen spelling ``row = base + slot * stride`` (both carried),
+        ``slot`` the key, modulo ``LK`` on a ring, ``kvh`` the root's ``tile_h.begin`` (a capture of its value)."""
         if not (isinstance(index, list) and len(index) == 3 and index[2] == ALL):
             raise MatchFailure(what)
         head = self.kv_head_of(index[1], "the kv head")
         for scaled, col in commuted(index[0], _aten.add.Tensor, what):
             try:
-                self.carried(col, "col", what)
+                self.carried(col, "base" if self.varlen else "col", what)
                 for slot, columns in commuted(scaled, _aten.mul.Tensor, what):
                     try:
-                        self.constant(columns, "C", what)
+                        if self.varlen:
+                            self.carried(columns, "stride", what)
+                        else:
+                            self.constant(columns, "C", what)
                         self.key_slot(through(slot))
                         break
                     except MatchFailure:
@@ -257,50 +313,74 @@ class _Proof(KvAttentionProof):
         return 0 if self.segment_block is None else self.segment
 
     def segment_start(self, value: object, what: str) -> None:
-        """``q_start = seq_info[seg, 0]`` with ``seg = tile_s.begin``."""
+        """``q_start = seq_info[seg, 0]`` (varlen: ``q_start[seg]``) with ``seg = tile_s.begin``."""
         index = node_calling(value, memory_ops.load, 4, what).args[1]
-        if not (isinstance(index, list) and len(index) == 2):
+        if not (isinstance(index, list) and len(index) == (1 if self.varlen else 2)):
             raise MatchFailure(what)
         self.segment_index(index[0], what)
-        self.load(value, "info", [self.segment, 0], what)
+        self.field(value, "q_start", what)
 
     def kv_end(self, value: object, what: str) -> None:
-        """``kv_len = seq_info[seg, 3]``."""
-        self.load(value, "info", [self.info_row(), 3], what)
+        """``kv_len = seq_info[seg, 3]`` (varlen: ``kv_len[seg]``)."""
+        self.field(value, "kv_end", what)
 
     def query_offset(self, value: object, what: str) -> None:
-        """``q_offset = kv_len - q_len`` with ``q_len = seq_info[seg, 1]``."""
+        """``q_offset = kv_len - q_len`` with ``q_len = seq_info[seg, 1]`` (varlen: ``q_len[seg]``)."""
         kv_end, q_len = node_calling(value, _aten.sub.Tensor, 2, what).args
         self.kv_end(kv_end, what)
-        self.load(q_len, "info", [self.info_row(), 1], what)
+        self.field(q_len, "q_len", what)
 
     def loop_args(
         self, args: Mapping[str, object], query: torch.fx.Node, what: str
     ) -> None:
-        """``col = seq_info[seg, 2]`` and ``live = tile_m.index < q_len``, in the segmented spelling the rows
-        that mask the query load and the output store."""
-        self.load(args["col"], "info", [self.info_row(), 2], what)
+        """``col = seq_info[seg, 2]`` (varlen: ``base = kv_base[seg]`` and ``stride = kv_stride[0]``) and ``live =
+        tile_m.index < q_len``, in the segmented spelling the rows that mask the query load and the output store."""
+        if self.varlen:
+            self.field(args["base"], "col", what)
+            self.load(args["stride"], "kv_stride", [0], what)
+        else:
+            self.field(args["col"], "col", what)
         index, q_len = node_calling(args["live"], _aten.lt.Tensor, 2, what).args
         require_same(
             node_calling(index, tile_ops.tile_index, 1, what).args[0], query, what
         )
-        self.load(q_len, "info", [self.info_row(), 1], what)
+        self.field(q_len, "q_len", what)
         if self.segment_block is not None:
             require_same(args["live"], self.live, what)
 
 
 def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool]:
-    """``(proof, sliding)`` when ``device_ir`` is the device IR of ``bf16_kv_prefill_attention``, op for op as it
-    spells it, for either layer kind; else raises ``MatchFailure`` naming the value that differs
-    (``KvAttentionProof.prove``: aliases, masking and the operand order of commutative ops are allowed; the
-    kernel's only side effect is its output store)."""
-    proof = _Proof(device_ir)
-    return proof, proof.prove(device_ir)
+    """``(proof, sliding)`` when ``device_ir`` is the device IR of ``bf16_kv_prefill_attention`` or of its varlen
+    spelling, op for op as it spells it, for either layer kind; else raises ``MatchFailure`` naming the value that
+    differs (``KvAttentionProof.prove``: aliases, masking and the operand order of commutative ops are allowed; the
+    kernel's only side effect is its output store).  ``sliding``: the source has a window or a ring
+    (``proof.windowed``, ``proof.ring``)."""
+    return _prove_spellings(device_ir, _Proof)
+
+
+_ProofT = TypeVar("_ProofT", bound="_Proof")
+
+
+def _prove_spellings(device_ir: DeviceIR, kind: type[_ProofT]) -> tuple[_ProofT, bool]:
+    """``(proof, sliding)`` of ``kind``'s proof in the ``seq_info`` table's spelling or, failing that, in the varlen
+    one; raises ``MatchFailure`` naming the values that differ in both."""
+    try:
+        proof = kind(device_ir)
+        return proof, proof.prove(device_ir)
+    except MatchFailure as table_error:
+        try:
+            proof = kind(device_ir, varlen=True)
+            return proof, proof.prove(device_ir)
+        except MatchFailure as varlen_error:
+            raise MatchFailure(
+                f"{table_error} (the varlen spelling: {varlen_error})"
+            ) from None
 
 
 class _Q4Proof(_Proof):
     """The BF16-KV pool attention source's proof with the K and V tiles decoded from q4_gs32_zpf16 rows: the codes,
-    scales and offsets loaded at the K tile's pool row ``key * C + col`` (a global layer's flat history only)."""
+    scales and offsets loaded at the K tile's pool row ``key * C + col`` (``kv_base + key * stride`` in the varlen
+    spelling; a global layer's flat history only)."""
 
     def decoded(self, value: object, roles: tuple[str, str, str], what: str) -> None:
         """``value = q4_gs32_zpf16_tile(<codes>[row, kvh, :], <scales>[row, kvh, :], <offsets>[row, kvh, :], BN, D)``
@@ -321,17 +401,19 @@ class _Q4Proof(_Proof):
 
 
 def _prove_q4_source(device_ir: DeviceIR) -> _Q4Proof:
-    """The proof of ``q4_kv_prefill_attention`` in ``device_ir``, op for op as it spells it; raises ``MatchFailure``
-    naming the value that differs.  The source serves a global layer only (``prove`` reports no window)."""
-    proof = _Q4Proof(device_ir)
-    if proof.prove(device_ir):
-        raise MatchFailure("a q4_gs32_zpf16 pool with a window")
+    """The proof of ``q4_kv_prefill_attention`` (or its varlen spelling) in ``device_ir``, op for op as it spells it;
+    raises ``MatchFailure`` naming the value that differs.  The source serves a global layer only (``prove`` reports
+    no window and no ring)."""
+    proof, sliding = _prove_spellings(device_ir, _Q4Proof)
+    if sliding:
+        raise MatchFailure("a q4_gs32_zpf16 pool with a window or a ring")
     return proof
 
 
 class _Nvfp4Proof(_Proof):
     """The BF16-KV pool attention source's proof with the K and V tiles decoded from NVFP4 rows: the codes and the
-    block scales loaded at the K tile's pool row ``key * C + col`` (a global layer's flat history only)."""
+    block scales loaded at the K tile's pool row ``key * C + col`` (``kv_base + key * stride`` in the varlen spelling;
+    a global layer's flat history only)."""
 
     def decoded(self, value: object, roles: tuple[str, str], what: str) -> None:
         """``value = nvfp4_tile(<codes>[row, kvh, :], <scales>[row, kvh, :], BN, D)`` with the roles' tensors, at the K
@@ -352,11 +434,11 @@ class _Nvfp4Proof(_Proof):
 
 
 def _prove_nvfp4_source(device_ir: DeviceIR) -> _Nvfp4Proof:
-    """The proof of ``nvfp4_pool_prefill_attention`` in ``device_ir``, op for op as it spells it; raises
-    ``MatchFailure`` naming the value that differs.  The source serves a global layer only."""
-    proof = _Nvfp4Proof(device_ir)
-    if proof.prove(device_ir):
-        raise MatchFailure("an NVFP4 pool with a window")
+    """The proof of ``nvfp4_pool_prefill_attention`` (or its varlen spelling) in ``device_ir``, op for op as it spells
+    it; raises ``MatchFailure`` naming the value that differs.  The source serves a global layer only."""
+    proof, sliding = _prove_spellings(device_ir, _Nvfp4Proof)
+    if sliding:
+        raise MatchFailure("an NVFP4 pool with a window or a ring")
     return proof
 
 
@@ -463,11 +545,10 @@ _PackedView = tuple[torch.dtype, tuple[int, ...], tuple[int, ...], int]
 
 
 def _packed_views(
-    kv_format: int, lk: int, columns: int, hkv: int
+    kv_format: int, rows: int, hkv: int
 ) -> tuple[int, tuple[dict[str, _PackedView], ...]]:
-    """A packed format's row bytes and, per side (K, then V), each view the source takes of the storage: role ->
-    (dtype, shape, strides, byte offset from the storage's start)."""
-    rows = lk * columns
+    """A packed format's row bytes and, per side (K, then V), each view the source takes of the storage of ``rows``
+    pool rows: role -> (dtype, shape, strides, byte offset from the storage's start)."""
     if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
         width = Q4_ROW_BYTES
         pairs = (
@@ -505,8 +586,7 @@ def _q4_layout_holds(
     t: dict[str, torch.Tensor],
     resolve: Callable[[object], int | None],
     input_of: Callable[[torch.Tensor], torch.Tensor | None],
-    lk: int,
-    columns: int,
+    storage: tuple[int, ...],
     hkv: int,
     kv_format: int,
 ) -> bool:
@@ -514,10 +594,17 @@ def _q4_layout_holds(
     view: for q4_gs32_zpf16, ``uint8 [LK, C, Hkv, D/2 + D/8]`` storage, per side its codes ``[LK * C, Hkv, D/2]`` at the
     rows' first byte and its groups' scales and offsets ``[LK * C, Hkv, D/32]`` fp16 at the rows' bytes ``D/2 + 4g``
     and ``D/2 + 4g + 2``; for NVFP4, ``uint8 [LK, C, Hkv, D/2 + D/16]`` storage, per side its codes at the rows' first
-    byte and its block scales ``[LK * C, Hkv, D/16]`` float8_e4m3fn at the rows' bytes ``D/2 + b``.  The launch reads
-    the codes view's rows and each row's pairs or scales 64 bytes past its codes; the host code checks, in every call,
-    that the other views start there (``_check_q4_kv_views_in_host_code``)."""
-    width, sides = _packed_views(kv_format, lk, columns, hkv)
+    byte and its block scales ``[LK * C, Hkv, D/16]`` float8_e4m3fn at the rows' bytes ``D/2 + b``.  ``storage``: the
+    storage's sizes but the row's bytes, ``(LK, C, Hkv)``, or ``(slots, Hkv)`` for the varlen spelling's flat rows.
+    The launch reads the codes view's rows and each row's pairs or scales 64 bytes past its codes; the host code
+    checks, in every call, that the other views start there (``_check_q4_kv_views_in_host_code``)."""
+    rows = 1
+    for size in storage[:-1]:
+        rows *= size
+    width, sides = _packed_views(kv_format, rows, hkv)
+    dense: list[int] = [1]
+    for size in reversed((*storage, width)[1:]):
+        dense.insert(0, dense[0] * size)
     if not _input_offsets_free(t, input_of):
         log.debug("the trace limits an input's storage offset")
         return False
@@ -530,13 +617,13 @@ def _q4_layout_holds(
         if (
             base.dtype != torch.uint8
             or base.is_neg()
-            or tuple(resolve(s) for s in base.shape) != (lk, columns, hkv, width)
-            or tuple(resolve(s) for s in base.stride()) != (columns * hkv * width, hkv * width, width, 1)
+            or tuple(resolve(s) for s in base.shape) != (*storage, width)
+            or tuple(resolve(s) for s in base.stride()) != tuple(dense)
         ):  # fmt: skip
             log.debug(
-                "the %s storage is not a dense [LK, C, Hkv, %d] uint8 tensor",
+                "the %s storage is not a dense %s uint8 tensor",
                 codes,
-                width,
+                [*storage, width],
             )
             return False
         for role, (dtype, shape, stride, offset) in expected.items():
@@ -556,20 +643,23 @@ def _q4_layout_holds(
 @dataclasses.dataclass(frozen=True)
 class Bf16KvAttentionMatch:
     q: torch.Tensor  # [Hkv, G, Lq, D] bf16 view of q [Hq, Lq, D]
-    k: torch.Tensor  # [LK * C, Hkv, D] bf16 view of the K storage [LK, C, Hkv, D]
+    k: torch.Tensor  # [LK * C, Hkv, D] bf16 view of the K storage [LK, C, Hkv, D] (varlen: [slots, Hkv, D])
     v: torch.Tensor  # the same view of the V storage
-    info: torch.Tensor  # int32 [S, 4]: the step's segments (read at run time)
+    # int32 [S, 4]: the step's segments (read at run time); None in the varlen spelling, which reads the vectors below
+    info: torch.Tensor | None
     out: torch.Tensor  # [Hkv, G, Lq, D] bf16 view of the output
     # the score scale F (log2(e) included): a scalar argument of the launch, or a float constant of the source
     scale: torch.SymFloat | float
-    window: int  # 0: global layer (flat history)
-    lk: int  # storage rows: the ring's slots on a sliding layer, the flat history's positions on a global one
-    columns: int  # storage columns (C)
+    window: int  # 0: global layer (flat history; varlen: no window)
+    # storage rows: the ring's slots on a sliding layer, the flat history's positions on a global one; varlen: the
+    # ring's slots, 0 for none
+    lk: int
+    columns: int  # storage columns (C), the pool's row stride; 0 in the varlen spelling, whose launch reads it
     hkv: int
     # the query positions; None for a runtime length (``static_shapes=False``): the launch reads the length and the
     # query's and the output's head and row strides at run time (``_dynamic_layout_keyed``)
     lq: int | None
-    # the rows of ``seq_info``, S
+    # the rows of ``seq_info``, S (varlen: the vectors' length)
     segments: int
     # the segmented spelling: every row of ``seq_info`` a segment of rows ``[q_start, q_start + q_len)``; else the
     # first row only, a segment that starts at row 0 and whose launch also writes the rows past it (zeros)
@@ -585,6 +675,32 @@ class Bf16KvAttentionMatch:
     ko: torch.Tensor | None = None
     vs: torch.Tensor | None = None
     vo: torch.Tensor | None = None
+    # the varlen spelling (``bf16_kv_varlen_prefill_attention``): the position vectors int32 ``[S]`` (``q_start``
+    # None in the one-segment spelling, which does not read it) and the row stride int32 ``[1]``, read at run time
+    q_start: torch.Tensor | None = None
+    q_len: torch.Tensor | None = None
+    kv_len: torch.Tensor | None = None
+    kv_base: torch.Tensor | None = None
+    kv_stride: torch.Tensor | None = None
+    # the vectors' element strides, in the launch's field order (``_VARLEN_FIELDS``; 0 for one not read)
+    field_strides: tuple[int, ...] = ()
+    # the pool's rows (``LK * C``, varlen: the flat view's rows)
+    rows: int = 0
+
+    @property
+    def varlen(self) -> bool:
+        """The varlen spelling: positions from per-sequence vectors and a run-time row stride."""
+        return self.kv_stride is not None
+
+    def positions(self) -> dict[str, torch.Tensor]:
+        """The tensors the launch reads the segments from, by role: ``info``, or the varlen spelling's vectors."""
+        if self.info is not None:
+            return {"info": self.info}
+        return {
+            role: tensor
+            for role in _VARLEN_VECTORS
+            if (tensor := getattr(self, role)) is not None
+        }
 
     def tensors(self) -> dict[str, torch.Tensor]:
         """The match's tensors by role."""
@@ -634,7 +750,14 @@ def match_bf16_kv_attention(
             )
             return None
     packed = kv_format != KV_FORMAT_BF16
-    q4 = kv_format == KV_FORMAT_Q4_GS32_ZPF16
+    varlen = proof.varlen
+    segmented = proof.segment_block is not None
+    vectors: tuple[str, ...] = ()
+    if varlen:
+        # the varlen spelling reads its positions from vectors (the one-segment spelling not q_start) in place of the
+        # seq_info table
+        vectors = _VARLEN_VECTORS if segmented else _VARLEN_VECTORS[1:]
+        roles = (*(r for r in roles if r != "info"), *vectors)
     assert set(proof.tensors) == set(roles) and proof.scale is not None
     scale = proof.scale if isinstance(proof.scale, float) else proof.scale.meta["val"]
     t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in roles}
@@ -646,8 +769,10 @@ def match_bf16_kv_attention(
     def shape(x: torch.Tensor) -> tuple[int | None, ...]:
         return tuple(resolve(s) for s in x.shape)
 
-    segmented = proof.segment_block is not None
-    segments = resolve(t["info"].shape[0]) if t["info"].dim() == 2 else None
+    if varlen:
+        segments = resolve(t["q_len"].shape[0]) if t["q_len"].dim() == 1 else None
+    else:
+        segments = resolve(t["info"].shape[0]) if t["info"].dim() == 2 else None
     if segments is None or segments < 1:
         return None
     # the position groups the launch's grid covers beyond Lq / 4: a segment's last group may be partial
@@ -684,34 +809,65 @@ def match_bf16_kv_attention(
                 "%d kv heads of %d query rows exceed the launch's grid X", hkv, lq
             )
             return None
-    lk, columns = proof.constants["LK"], proof.constants["C"]
-    if lk <= 0 or columns <= 0 or lk * columns >= _MAX_POOL_ROWS:
-        return None
-    if shape(t["info"]) != (segments, 4) or (
+    if varlen:
+        # a ring of LK slots (none: 0), below 2^31 (the runtime's slots are int32); the pool's rows the flat views'
+        # (the codes views' over packed storage)
+        lk, columns = proof.constants.get("LK", 0), 0
+        rows = resolve(t["k"].shape[0]) if t["k"].dim() == 3 else None
+        if (
+            rows is None
+            or not 0 <= lk < _MAX_POOL_ROWS
+            or not 0 < rows < _MAX_POOL_ROWS
+        ):
+            return None
+        positions_ok = all(
+            shape(t[r]) == (segments,) for r in vectors if r != "kv_stride"
+        ) and shape(t["kv_stride"]) == (1,)
+    else:
+        lk, columns = proof.constants["LK"], proof.constants["C"]
+        if lk <= 0 or columns <= 0 or lk * columns >= _MAX_POOL_ROWS:
+            return None
+        rows = lk * columns
+        positions_ok = shape(t["info"]) == (segments, 4)
+    if not positions_ok or (
         not packed
-        and (
-            shape(t["k"]) != (lk * columns, hkv, d)
-            or shape(t["v"]) != (lk * columns, hkv, d)
-        )
+        and (shape(t["k"]) != (rows, hkv, d) or shape(t["v"]) != (rows, hkv, d))
     ):
         log.debug("tensor shapes differ from the pool's")
         return None
+    position_roles = vectors if varlen else ("info",)
     dtypes = {"k": torch.bfloat16, "v": torch.bfloat16, "q": torch.bfloat16, "out": torch.bfloat16,
-              "info": torch.int32}  # fmt: skip
+              **dict.fromkeys(position_roles, torch.int32)}  # fmt: skip
     if any(t[r].dtype != dtypes[r] for r in dtypes if not (packed and r in ("k", "v"))):
         log.debug("tensor dtypes differ")
         return None
+    storage = (rows, hkv) if varlen else (lk, columns, hkv)
     if packed and not _q4_layout_holds(
-        t, resolve, lambda x: _input_of(env, x), lk, columns, hkv, kv_format
+        t, resolve, lambda x: _input_of(env, x), storage, hkv, kv_format
     ):
         log.debug(
             "the packed views are not the source's views of two packed storage inputs"
         )
         return None
-    dense = ("q", "info", "out") if packed else ("q", "k", "v", "info", "out")
+    dense = ("q", "out") if packed else ("q", "k", "v", "out")
+    if not varlen:
+        dense = (*dense, "info")
     if lq is not None and not all(contiguous(t[r], resolve) for r in dense):
         log.debug("non-contiguous tensor")
         return None
+    field_strides: tuple[int, ...] = ()
+    if varlen:
+        # The launch bakes each vector's element stride (keyed: the source's specializations), in elements below
+        # 2^31.  A launch that reads only element 0 of the vectors (the one-segment spelling, or one segment) reads no
+        # stride: 0 there, whatever the vector's.
+        if segmented and segments > 1:
+            strides = {r: resolve(t[r].stride(0)) for r in _VARLEN_FIELDS if r in t}
+        else:
+            strides = dict.fromkeys(_VARLEN_FIELDS, 0)
+        if any(s is None or not 0 <= s < _MAX_POOL_ROWS for s in strides.values()):
+            log.debug("a position vector's stride is not known or not below 2^31")
+            return None
+        field_strides = tuple(cast("int", strides.get(r, 0)) for r in _VARLEN_FIELDS)
     if not canonical_kv_grid(
         device_ir,
         hkv,
@@ -724,18 +880,21 @@ def match_bf16_kv_attention(
         )
         return None
     window = proof.constants.get("W", 0)
-    if sliding != (window > 0):
+    # the table's spelling: a sliding layer has a window and a ring of LK slots, a global layer neither; the varlen
+    # spelling: either, each with its constant
+    if proof.windowed != (window > 0) or proof.ring != (lk > 0 if varlen else sliding):
         return None
-    if q4:
-        return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
-                                    lq, segments, segmented, KV_FORMAT_Q4_GS32_ZPF16, t["ks"], t["ko"], t["vs"],
-                                    t["vo"])  # fmt: skip
-    if packed:
-        return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
-                                    lq, segments, segmented, KV_FORMAT_NVFP4, t["ks"], None, t["vs"],
-                                    None)  # fmt: skip
-    return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
-                                lq, segments, segmented)  # fmt: skip
+    side: dict[str, torch.Tensor | None] = {
+        role: t.get(role) for role in ("ks", "ko", "vs", "vo")
+    }
+    if not packed:
+        side = {}
+    varlen_tensors: dict[str, torch.Tensor | None] = (
+        {role: t.get(role) for role in _VARLEN_VECTORS} if varlen else {}
+    )
+    return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], None if varlen else t["info"], t["out"], scale, window, lk,
+                                columns, hkv, lq, segments, segmented, kv_format, **side, **varlen_tensors,
+                                field_strides=field_strides, rows=rows)  # fmt: skip
 
 
 def _keyed(env: CompileEnvironment, value: object) -> bool:
@@ -782,6 +941,16 @@ def _input_of(env: CompileEnvironment, x: torch.Tensor) -> torch.Tensor | None:
     return owners[0] if len(owners) == 1 else None
 
 
+def _vector_input(env: CompileEnvironment, x: torch.Tensor) -> torch.Tensor | None:
+    """The kernel input a varlen position vector is: ``x`` itself when it is an argument (a caller passes the columns
+    of one table, so several arguments share a storage), else the one input whose storage it uses (``_input_of``)."""
+    if env.tensor_has_runtime_layout(x):
+        return None
+    if any(t is x for t in env.input_sources):
+        return x
+    return _input_of(env, x)
+
+
 def _runtime_length_holds(
     env: CompileEnvironment,
     t: Mapping[str, torch.Tensor],
@@ -791,7 +960,7 @@ def _runtime_length_holds(
     side_roles: tuple[str, ...] = (),
 ) -> bool:
     """The runtime-length launch serves the binding: the query's and the output's dims but the length keyed and
-    equal, the output's length the query's, int32 indexing, and the layouts the launch bakes in keyed
+    equal, the output's length the query's, a bounded query, and the layouts the launch bakes in keyed
     (``_dynamic_layout_keyed``).  ``extra_groups``: the position groups the launch's grid covers beyond Lq / 4."""
     q_shape, out_shape = t["q"].shape, t["out"].shape
     if (
@@ -809,17 +978,20 @@ def _runtime_length_holds(
     hkv = resolve(q_shape[0])
     if hkv is None or hkv < 1:
         return False
-    # Every input of an int32-indexed binding holds at most 2^31 - 1 elements (a wider one binds with int64 indexing,
-    # ``_resolve_index_widths``), so the query's length is at most most_lq and the launch's grid X, computed at
-    # launch from it, within its bound.
+    # Only the query needs the int32 element bound for Lq and the grid. Automatic indexing keys each input's
+    # width separately (``_dynamic_tensor_key``), even if K or V selects int64 for the binding. Forced int64
+    # does not. Keep the static fallback for fixed lengths: it also works without per-call facts.
     most_lq = _INT32_MAX // (_GROUPS * hkv * _HEAD_DIM)
-    if (
-        env.index_dtype != torch.int32
-        or ((most_lq + 3) // 4 + extra_groups + 3 * _MAX_TAIL) * hkv > _MAX_GRID_X
+    if env.index_dtype != torch.int32 and not (
+        env.settings.index_dtype is None
+        and isinstance(lq_dim, torch.SymInt)
+        and (length := resolve(lq_dim)) is not None
+        and 0 < length <= most_lq
     ):
-        log.debug(
-            "a runtime query length needs int32 indexing within the launch's grid X"
-        )
+        log.debug("a runtime query length needs a query under 2^31 elements")
+        return False
+    if ((most_lq + 3) // 4 + extra_groups + 3 * _MAX_TAIL) * hkv > _MAX_GRID_X:
+        log.debug("a runtime query length exceeds the launch's grid X")
         return False
     return _dynamic_layout_keyed(env, t, resolve, side_roles)
 
@@ -841,16 +1013,27 @@ def _dynamic_layout_keyed(
     ``q.view(hkv, groups, lq, d)`` of a query with a contiguous head dim, and the same view of its fresh output,
     ``torch.zeros_like(q)``, or ``torch.empty_like(q)`` in the one-segment spelling).  The output must be a host
     allocation, whose layout the host code computes from the keyed sizes in every call: a caller's output tensor of
-    the same sizes could come with other strides, which no key fixes."""
-    for role in ("k", "v", "info"):
-        base = _input_of(env, t[role])
+    the same sizes could come with other strides, which no key fixes.  The varlen spelling's position vectors are
+    inputs (``_vector_input``) of keyed sizes and strides too, at any stride below 2^31: the launch bakes each one's."""
+    positions = tuple(r for r in ("info", *_VARLEN_VECTORS) if r in t)
+    for role in ("k", "v", *positions):
+        base = (
+            _input_of(env, t[role])
+            if role in ("k", "v", "info")
+            else _vector_input(env, t[role])
+        )
         if (
             base is None
             or not all(_keyed(env, s) for s in base.shape)
             or any(env.known_stride(base, i) is None for i in range(base.dim()))
             or not all(_keyed(env, s) for s in (*t[role].shape, *t[role].stride()))
-            # a packed pool's K and V are codes views (``_q4_layout_holds`` proves their layout)
-            or not ((side_roles and role != "info") or contiguous(t[role], resolve))
+            # a packed pool's K and V are codes views (``_q4_layout_holds`` proves their layout); a varlen position
+            # vector may have any stride (below 2^31: match_bf16_kv_attention)
+            or not (
+                (side_roles and role in ("k", "v"))
+                or role in _VARLEN_VECTORS
+                or contiguous(t[role], resolve)
+            )
         ):
             log.debug("the %s layout is not keyed in every call", role)
             return False
@@ -901,8 +1084,13 @@ def _layouts_fixed_at_render(
     symbolic = env.symbolic_stride_sources
     if not symbolic:
         return True
-    for x in (match.q, match.k, match.v, match.info):
-        base = _input_of(env, x)
+    for role, x in (
+        ("q", match.q),
+        ("k", match.k),
+        ("v", match.v),
+        *match.positions().items(),
+    ):
+        base = _vector_input(env, x) if role in _VARLEN_VECTORS else _input_of(env, x)
         if base is None or env.input_sources.get(base) in symbolic:
             return False
     return True
@@ -951,7 +1139,8 @@ def plan_bf16_kv_attention(
     """The whole-root plan of a proved attention, when the binding's exact input sizes and strides hold in every
     call (``env.exact_input_metadata_holds()``: the proof read them), or, for a runtime query length, when every
     layout the launch bakes in does (``_dynamic_layout_keyed``, checked by the match, and none of those inputs' strides
-    declared symbolic where the code renders: ``_layouts_fixed_at_render``); else None.  The generic
+    declared symbolic where the code renders: ``_layouts_fixed_at_render``). An int64 runtime-length binding
+    also needs per-call facts so that the host's query check cannot be bypassed. The generic
     lowering cannot compile the kernel, so a proved kernel bound without them does not compile.  The launcher stages
     an operand whose base is not 16-byte aligned (``STAGED_PLAN_OPERANDS``) for the runtime's vector accesses; a
     runtime-length launch reads the query and writes the output in 16-bit units, so only K and V are staged.  Over
@@ -963,6 +1152,12 @@ def plan_bf16_kv_attention(
         match is None
         or (match.lq is not None and not env.exact_input_metadata_holds())
         or (match.lq is None and not _layouts_fixed_at_render(env, match))
+        # A graph that bypasses the host function cannot rely on its query width check.
+        or (
+            match.lq is None
+            and env.index_dtype == torch.int64
+            and not env.per_call_facts_enforced
+        )
         or not _private_outputs(match, bound=True)
     ):
         return None
@@ -1020,7 +1215,7 @@ def _check_q4_kv_views_in_host_code(
     )
     df.codegen.host_statements.append(
         statement_from_string(
-            f"{k_host}, {v_host} = {check}({views}, {m.lk * m.columns}, {m.hkv})"
+            f"{k_host}, {v_host} = {check}({views}, {m.rows}, {m.hkv})"
         )
     )
     return {"k": k_host, "v": v_host}
@@ -1036,10 +1231,22 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
     ):
         return False
     m = plan.match
+    if m.lq is None and CompileEnvironment.current().index_dtype == torch.int64:
+        # The C export records this host function on symbolic inputs without the binding's width key.
+        # It verifies the resulting guard for every length served, not just the binding's example.
+        host = HostFunction.current()
+        q = host.tensor_argument_origin(m.q).host_str()
+        error = host.import_from_module(vars(builtins), "RuntimeError").host_str()
+        cg.host_statements.append(
+            statement_from_string(
+                f"if {q}.numel() > {_INT32_MAX}: raise {error}('attention query exceeds int32 indexing')"
+            )
+        )
     wrapper: dict[str, object] = {"kind": BF16_KV_ATTENTION_KIND}
     # the launch's tensor operands only (over q4_gs32_zpf16 storage, the codes views as K and V): a caller that lowers
-    # the call into a graph computes every operand there
-    tensors = {"q": m.q, "k": m.k, "v": m.v, "info": m.info, "out": m.out}
+    # the call into a graph computes every operand there.  The positions: ``info``, or the varlen spelling's vectors
+    # and row stride (``attn_q_start`` ... ``attn_kv_stride``)
+    tensors = {"q": m.q, "k": m.k, "v": m.v, **m.positions(), "out": m.out}
     hosts = (
         _check_q4_kv_views_in_host_code(df, m) if m.kv_format != KV_FORMAT_BF16 else {}
     )
@@ -1058,6 +1265,10 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
     wrapper.update(window=m.window, lk=m.lk, columns=m.columns, hkv=m.hkv, lq=m.lq, segments=m.segments,
                    segmented=m.segmented, bn=plan.bn, rev=plan.rev, warps=plan.warps, ctas=plan.ctas, tail=plan.tail,
                    fast_math=plan.fast_math, kv_format=m.kv_format)  # fmt: skip
+    if m.varlen:
+        # the varlen spelling: lk the ring's slots (0: none), no columns (the launch reads the row stride), and the
+        # position vectors' element strides in the launch's field order
+        wrapper.update(varlen=True, rows=m.rows, field_strides=list(m.field_strides))
     codegen_state = cute_codegen_state(cg)
     codegen_state.wrapper_plans.append(wrapper)
     df.placeholder_args.update(cast("str", wrapper[name]) for name in names)

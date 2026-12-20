@@ -46,7 +46,10 @@ def ring_config_fields(
     """
     spec = bound.config_spec
     facts = spec.memory_op_facts
-    count = len(spec.default_config().config["indexing"])
+    # Any full config has one indexing slot a memory op. The reference config
+    # gives the count without ranking the compiler seeds, which the default
+    # config asks for (``ConfigSpec.defer_compiler_seeds``).
+    count = len(spec.autotune_reference_config().config["indexing"])
     ring = {
         fact.indexing_index
         for fact in facts
@@ -81,6 +84,16 @@ def ring_config_fields(
         ],
         "range_warp_specializes": [True if c else None for c in chosen],
     }
+
+
+def lamport_transports(bound: BoundKernel) -> list[str]:
+    """``cross_loop_transport`` for ``bound``: Lamport words for every entry
+    that can take them (``TransportEntry.lamport``), tagged words for every
+    other one (an in-band mailbox's epoch words, a ring-polled mirror's)."""
+    return [
+        "lamport" if entry.lamport else "tagged"
+        for entry in bound.config_spec.cross_loop_transport_entries
+    ]
 
 
 def compiled(

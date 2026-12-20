@@ -43,6 +43,8 @@ from helion._testing import TestCase
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing.cute_aux import as_sm100
+from helion._testing.cute_codegen import compile_only_launcher
+from helion._testing.cute_codegen import offline_dsl_arch
 import helion.language as hl
 from helion.runtime.kernel import Kernel
 
@@ -577,47 +579,11 @@ def test_head_dim_256_pair_assembles_without_gpu(tmp_path: Path) -> None:
     namespace: dict[str, object] = {}
     exec(compile(code, str(path), "exec"), namespace)
     host = namespace["helion_flex_attention_backward_kernel"]
-    with patch.dict(os.environ, {"CUTE_DSL_ARCH": "sm_100a"}), _as_sm100_flex():
-        host(*args, _launcher=_ptx_dump_launcher(tmp_path))  # pyrefly: ignore[not-callable]
+    with offline_dsl_arch("sm_100a"), _as_sm100_flex():
+        host(*args, _launcher=compile_only_launcher(dump_dir=tmp_path))  # pyrefly: ignore[not-callable]
     ptx_files = sorted(tmp_path.glob("*.ptx"))
     assert ptx_files, list(tmp_path.iterdir())
     assert_ptx_assembles(ptx_files[-1].read_bytes())
-
-
-def _ptx_dump_launcher(dump_dir: Path) -> Callable[..., None]:
-    """A compile-only launcher (``test_cute_flash_gated._compile_only_launcher``
-    with the DSL's ``--keep-ptx`` into ``dump_dir``: the keep / dump settings
-    are per-compile options, the environment variables are read at import)."""
-
-    def launcher(
-        cute_kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
-    ) -> None:
-        import importlib
-
-        import cutlass.cute as cute
-
-        from helion.runtime.cute import launcher as cute_launcher
-
-        cuda_driver = importlib.import_module("cuda.bindings.driver")
-        block = kwargs.pop("block", (256, 1, 1))
-        assert isinstance(block, tuple)
-        with patch.object(
-            cute_launcher, "_validate_cute_launcher_tensor", lambda arg: None
-        ):
-            launch = cute_launcher._build_cute_schema_and_args(
-                cute_kernel, tuple(args), (int(grid[0]), 1, 1)
-            )
-        jit_func = cute_launcher._create_cute_wrapper(
-            cute_kernel, launch.schema, block, num_sm=148
-        )
-        cute.compile(
-            jit_func,
-            *launch.launch_args,
-            cuda_driver.CUstream(0),
-            options=f"--keep-ptx --dump-dir={dump_dir}",
-        )
-
-    return launcher
 
 
 def assert_ptx_assembles(ptx: bytes) -> None:

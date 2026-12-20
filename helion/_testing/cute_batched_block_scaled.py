@@ -36,6 +36,7 @@ def batched_contraction(
     row_count: Annotated[int | None, hl.constexpr] = None,
     slot_count: Annotated[int | None, hl.constexpr] = None,
     batch_count: torch.Tensor | None = None,
+    gate_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``row_count`` and ``slot_count`` give a row placement the row count of
     its owner tag and its slot count as literals (the form whose rows a
@@ -50,7 +51,8 @@ def batched_contraction(
     in the store of the gated product, and "indexed_lhs_row",
     "indexed_lhs_group", "indexed_rhs_group", "indexed_rhs_column" one
     subscript of a packed operand's load. "noisy" adds a random value to the
-    stored product."""
+    stored product. ``gate_table`` supplies the FP32 factor for the rounded
+    BF16 gate panel."""
     groups = a.size(2)
     for expert, m, n in hl.tile(
         (a.size(0) if batch_count is None else batch_count, a.size(1), b.size(3)),
@@ -101,7 +103,9 @@ def batched_contraction(
         result = ((acc * row[e, m].unsqueeze(1)) * post[post_e]).to(torch.bfloat16)
         if form == "noisy":
             result = result + torch.rand_like(result)
-        if form in (
+        if form == "scalar_store":
+            hl.store(out, [e, m, n], e, extra_mask=acc > 0)
+        elif form in (
             "glu4",
             "glu8",
             "glu16",
@@ -111,24 +115,36 @@ def batched_contraction(
             "other_half",
             "product_glu",
             "clamped_glu",
+            "clamp_up",
             "unequal_clamp",
         ):
             group = 4 if form == "glu4" else 16 if form == "glu16" else 8
             pairs = result.reshape(m.block_size, n.block_size // (2 * group), 2, group)
             x, y = hl.split(pairs.permute(0, 1, 3, 2))
-            x = x.reshape(m.block_size, n.block_size // 2).float()
+            raw_x = x.reshape(m.block_size, n.block_size // 2)
+            x = raw_x.float()
             y = y.reshape(m.block_size, n.block_size // 2).float()
-            if form in ("clamped_glu", "unequal_clamp"):
-                x = torch.where(x < 4.75, x, 4.75)
+            if form == "clamp_up":
+                # A table supplies the full gate. A direct gate has an
+                # ordered upper bound, which disagrees on NaN inputs.
+                y = torch.clamp(y, -4.75, 4.75) + 1.0
+            elif form in ("clamped_glu", "unequal_clamp"):
                 lo = torch.where(y > -4.75, y, -4.75)
                 y = (
                     torch.where(lo < 4.75, lo, 5.0 if form == "unequal_clamp" else 4.75)
                     + 1.0
                 )
-                sig = 1.0 / (1.0 + torch.exp(-(1.625 * x)))
+            if gate_table is not None:
+                index = raw_x.view(torch.int16).to(torch.int32) & 65535
+                factor = hl.load(gate_table, [index])
             else:
-                sig = 1.0 / (1.0 + torch.exp(-(y if form == "swapped_glu" else x)))
-            gate = (x * sig) * (x if form == "other_half" else y)
+                if form in ("clamped_glu", "clamp_up", "unequal_clamp"):
+                    x = torch.where(x < 4.75, x, 4.75)
+                    sig = 1.0 / (1.0 + torch.exp(-(1.625 * x)))
+                else:
+                    sig = 1.0 / (1.0 + torch.exp(-(y if form == "swapped_glu" else x)))
+                factor = x * sig
+            gate = factor * (x if form == "other_half" else y)
             col = n.begin // 2 + hl.arange(n.block_size // 2)
             if form == "shifted_glu":
                 col = col + 1

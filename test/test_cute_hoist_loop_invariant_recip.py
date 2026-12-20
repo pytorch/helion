@@ -194,6 +194,8 @@ class TestCuteHoistRecip(TestCase):
             "block_sizes": [1, 128],
             "num_threads": [0, 32],
             "cute_vector_widths": [1, 4],
+            # (the scalar lanes: paired, the exact division is a packed one)
+            "cute_pair_lane_math": False,
         }
         code, out = code_and_output(_reduction_kernel, (x,), **config)
         torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)

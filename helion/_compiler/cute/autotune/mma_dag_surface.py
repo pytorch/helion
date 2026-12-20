@@ -45,8 +45,10 @@ from ..cute_mma_dag import MMA_DAG_EPILOGUE_KEY
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_ROW
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_SPLIT
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_STREAMED
+from ..cute_mma_dag import MMA_DAG_EXCHANGE_AUTO
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_KEY
+from ..cute_mma_dag import MMA_DAG_EXCHANGE_SMEM
 from ..cute_mma_dag import MMA_DAG_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_OFF
@@ -62,6 +64,7 @@ from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_OFF
 from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
 from ..cute_mma_dag import MMA_DAG_MODES
 from ..cute_mma_dag import MMA_DAG_OFF
+from ..cute_mma_dag import MMA_DAG_ONE_STAGE_MAX_UNROLL
 from ..cute_mma_dag import MMA_DAG_PARTITION_BALANCED
 from ..cute_mma_dag import MMA_DAG_PARTITION_ITEM
 from ..cute_mma_dag import MMA_DAG_PARTITION_KEY
@@ -92,7 +95,10 @@ from ..cute_mma_dag import MMA_DAG_STAGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_ACCEPTED
 from ..cute_mma_dag import MMA_DAG_STORE_CHOICES
+from ..cute_mma_dag import MMA_DAG_STORE_DIRECT
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
+from ..cute_mma_dag import MMA_DAG_STORE_STAGED
+from ..cute_mma_dag import MMA_DAG_STORE_TMA
 from ..cute_mma_dag import MMA_DAG_TCGEN05
 from ..cute_mma_dag import MMA_DAG_UNROLL_CHOICES
 from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
@@ -109,7 +115,9 @@ from ..cute_mma_dag import epilogue_knob_admitted
 from ..cute_mma_dag import fixup_admitted
 from ..cute_mma_dag import mma_dag_aux_reason
 from ..cute_mma_dag import mma_dag_epilogue_reason
+from ..cute_mma_dag import mma_dag_loads_choices
 from ..cute_mma_dag import mma_dag_lookahead_reason
+from ..cute_mma_dag import mma_dag_lowers_some_config
 from ..cute_mma_dag import mma_dag_pass_warps_reason
 from ..cute_mma_dag import mma_dag_persistent_reason
 from ..cute_mma_dag import mma_dag_ragged_ceilings
@@ -173,6 +181,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ....autotuner.config_spec import ConfigSpec
+    from ....runtime.config import Config
+    from ..cute_mma_dag import Reason
     from ..paged_attention_transport import PagedAttentionScheduleFacts
 
 
@@ -183,18 +193,25 @@ if TYPE_CHECKING:
 # tile through ``mma_dag_config_reason`` with ``dropped`` at the defaults of
 # that function's parameters; the first probe that admits names the knob,
 # and the tile stays.  The order is policy, not derived from the refusal
-# (a budget sum names no single knob): the MMA warp's barriers first (they
+# (a budget sum names no single knob): the warp mode's shared-memory
+# exchange of every fragment operand first (its tiles beside the register
+# routes' are shared memory the solver's routes fit; later probes keep the
+# config's exchange), the MMA warp's barriers (they
 # overflow the shared memory the chain schedule fits, or the streamed
 # loops' accumulators live in registers at this tile), the persistent
 # layout (a region program's root items beside the frames), the aux rings
 # (shared memory or the per-thread cap the register prefetch fits), the
 # lookahead's doubled dot slot (tensor memory the program order fits), the
 # split epilogue's budget or layout (and the schedule with it), the pass
-# route's ring tiles last.  A later probe drops the earlier knobs too,
-# whether or not they are set: a config with the MMA warp that only the
-# persistent drop admits keeps the warp.  The derived probe keeps the
-# epilogue and the lookahead at the config's values.
+# route's ring tiles last.  A later probe drops the earlier knobs too (but
+# the exchange), whether or not they are set; the shed resets its own knob
+# and keeps the earlier ones where the tile takes them beside that reset (a
+# config with the MMA warp that only the persistent drop admits keeps the
+# warp where it fits with one tile per CTA), and otherwise resets them as
+# well, as the probe judged them.  The derived probe keeps the epilogue and
+# the lookahead at the config's values.
 _MMA_DAG_KNOB_PROBE_DEFAULTS: dict[str, object] = {
+    MMA_DAG_EXCHANGE_KEY: MMA_DAG_EXCHANGE_AUTO,
     MMA_DAG_PASS_WARPS_KEY: MMA_DAG_PASS_WARPS_OFF,
     MMA_DAG_PERSISTENT_KEY: False,
     MMA_DAG_AUX_KEY: MMA_DAG_AUX_CHOICES[0],
@@ -205,6 +222,12 @@ _MMA_DAG_KNOB_PROBE_DEFAULTS: dict[str, object] = {
 _MMA_DAG_KNOB_DROPS: tuple[
     tuple[str, object | None, tuple[str, ...], dict[str, object]], ...
 ] = (
+    (
+        MMA_DAG_EXCHANGE_KEY,
+        MMA_DAG_EXCHANGE_SMEM,
+        (MMA_DAG_EXCHANGE_KEY,),
+        {MMA_DAG_EXCHANGE_KEY: MMA_DAG_EXCHANGE_AUTO},
+    ),
     (
         MMA_DAG_PASS_WARPS_KEY,
         MMA_DAG_PASS_WARPS_MMA,
@@ -291,12 +314,102 @@ def enable_cute_register_subblocks_search(
     )
 
 
-def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) -> None:
+def owner_lowers_nothing(facts: CuteMmaDagFacts) -> bool:
+    """Whether the program is one the ordinary lowering refuses at its
+    default tiles and only the MMA dataflow owner was to run
+    (``CuteMmaDagFacts.owner_only``), but the owner lowers no config of it
+    at the bound inputs (``mma_dag_lowers_some_config``: a folded tile it
+    cannot stage at any config, or an admission that refuses every tile
+    of both modes).  Such a binding offers the owner's modes to configs that
+    name them; its domain leads with ``off``
+    (``enable_cute_mma_dag_search``), and its reference, default and seed
+    are the ordinary lowering at the smallest tiles
+    (``ordinary_smallest_tiles``)."""
+    return facts.owner_only and not mma_dag_lowers_some_config(facts)
+
+
+def ordinary_smallest_tiles(config_spec: ConfigSpec) -> list[int]:
+    """The block sizes of the ordinary lowering's config for a binding the
+    owner lowers nothing of (``owner_lowers_nothing``): every block at its
+    smallest size.  The paged attention example over dynamic shapes, with
+    a query 2 bytes off a 16-byte boundary, runs at block sizes [1, 1, 1],
+    decode and prefill; at its default tiles the ordinary lowering refuses
+    it or renders code that names a block size it does not define."""
+    return [block.min_size for block in config_spec.block_sizes]
+
+
+def mma_dag_owner_reference(config_spec: ConfigSpec, config: Config) -> None:
+    """The conservative reference of a kernel only the MMA dataflow owner
+    runs (``CuteMmaDagFacts.owner_only``): the owner at the smallest tiles
+    of its seed ladder for the blocks its configured rdims are multiples
+    of, with the warps and stages that run them.  (The fragments' default
+    block sizes are sized for the ordinary lowering's threads: sixteen
+    pages a tile would be a 256-row fragment.)  Where no warps or stages
+    run those tiles in a binding without ``off``, the binding's first
+    config the owner lowers (``CuteMmaDagFacts.witness``).  Where the owner
+    lowers no config (``owner_lowers_nothing``: the mode domain leads with
+    ``off``), the ordinary lowering at the smallest tiles
+    (``ordinary_smallest_tiles``), which is then the default config as
+    well."""
+    from ..cute_mma_dag import mma_dag_configured_ladder
+    from ..cute_mma_dag import mma_dag_owner_knobs
+
+    facts = config_spec.cute_mma_dag_facts
+    block_sizes = config.config.get("block_sizes")
+    if facts is None or not facts.owner_only or not isinstance(block_sizes, list):
+        return
+    if config.config.get(MMA_DAG_KEY) == MMA_DAG_OFF:
+        if owner_lowers_nothing(facts):
+            block_sizes[:] = ordinary_smallest_tiles(config_spec)
+        return
+    if config.config.get(MMA_DAG_KEY) != MMA_DAG_WARP:
+        return
+    valid = config_spec.block_sizes.valid_block_ids()
+    sizes: dict[int, object] = {}
+    for axis in facts.axes:
+        if axis.kind in (AXIS_ROOT, AXIS_LOOP) and axis.block_id in valid:
+            sizes[axis.block_id] = block_sizes[
+                config_spec.block_sizes.block_id_to_index(axis.block_id)
+            ]
+    for block_id, _low, _high in facts.configured_ranges:
+        size = min(mma_dag_configured_ladder(facts, block_id))
+        block_sizes[config_spec.block_sizes.block_id_to_index(block_id)] = size
+        sizes[block_id] = size
+    chosen = mma_dag_owner_knobs(facts, sizes, None, None)
+    if chosen is not None:
+        config.config[MMA_DAG_WARPS_KEY], config.config[MMA_DAG_STAGES_KEY] = chosen
+    elif (
+        facts.witness is not None
+        and config_spec.cute_mma_dag is not None
+        and MMA_DAG_OFF not in config_spec.cute_mma_dag.choices
+    ):
+        # No warps or stages run the smallest tiles (at head dim 512, one
+        # page a loop of 32 query heads over one KV head is a 32x16
+        # fragment that eight warps cannot tile and four cannot hold in
+        # registers), and no ordinary lowering takes a refused reference:
+        # the binding's first config the owner lowers, as normalization
+        # takes it (``_normalize_cute_mma_dag``).
+        witness = facts.witness
+        config.config[MMA_DAG_KEY] = witness.mode
+        for block_id, size in witness.sizes.items():
+            if block_id in valid:
+                index = config_spec.block_sizes.block_id_to_index(block_id)
+                block_sizes[index] = size
+        config.config[MMA_DAG_WARPS_KEY] = witness.warps
+        config.config[MMA_DAG_STAGES_KEY] = witness.stages
+
+
+def enable_cute_mma_dag_search(
+    config_spec: ConfigSpec, facts: CuteMmaDagFacts, *, ordinary_lowering: bool = True
+) -> None:
     """Expose the warp-MMA recurrence mode, warp count and stage depth.
 
     ``off`` leads the mode domain so a config that leaves the knob out
     keeps the ordinary lowering; the seed heuristic (and, on validated
-    targets, the promoted default) selects ``warp``.
+    targets, the promoted default) selects ``warp``.  Without
+    ``ordinary_lowering`` (a binding that keys none of the facts the
+    ordinary lowering reads: ``CuteEnvState.runtime_owner_only``) ``off``
+    is no value of the domain.
     """
     config_spec.cute_mma_dag_facts = facts
     ordered_phase = config_spec.cute_mma_dag_phase_index is not None
@@ -346,6 +459,32 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
         # Native decode has no admitted MMA schedule without its proved
         # attention transport. Keep explicit-config validation and ordinary
         # lowering, but do not sample modes that always normalize to off.
+        search = (MMA_DAG_OFF,)
+    if facts.owner_only:
+        # The ordinary lowering refuses the program (a view folds tile dims
+        # into the rows of its tiles): the owner leads the mode domain, so a
+        # config that leaves the knob out runs the kernel, and the search
+        # samples no other mode.  ``off`` stays a value configs can name,
+        # except in a binding over a runtime extent, which keys neither the
+        # exact input metadata the computed fragments are proved for nor
+        # the size residues the ordinary packets read.
+        modes = (
+            *(mode for mode in modes if mode != MMA_DAG_OFF),
+            MMA_DAG_OFF,
+        )
+        search = tuple(mode for mode in modes if mode != MMA_DAG_OFF)
+    if not ordinary_lowering:
+        modes = tuple(mode for mode in modes if mode != MMA_DAG_OFF)
+        search = tuple(mode for mode in search if mode != MMA_DAG_OFF) or modes
+    elif owner_lowers_nothing(facts):
+        # The owner lowers no config of this binding: it cannot stage some
+        # folded tile at the bases the binding keys, or no tile passes its
+        # admission (``mma_dag_lowers_some_config``).  ``off`` leads the
+        # mode domain, so a config that leaves the knob out runs the
+        # ordinary lowering, and the search samples nothing else.  The
+        # owner's modes stay values a config can name; normalization or
+        # code generation refuses them.
+        modes = (MMA_DAG_OFF, *(mode for mode in modes if mode != MMA_DAG_OFF))
         search = (MMA_DAG_OFF,)
     config_spec.cute_mma_dag = EnumFragment(
         choices=modes, search_choices=search if search != modes else None
@@ -599,8 +738,11 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
             config_spec.cute_mma_dag_value_metadata_read_overlap = EnumFragment(
                 choices=(False, True)
             )
-    config_spec.cute_mma_dag_loads = EnumFragment(choices=MMA_DAG_LOADS_CHOICES)
-    if facts.tma_ring:
+    # (Below sm_90 the warp mode has no bulk tensor copies: its tiles go by
+    # packets alone, and the TMA ring's slot release has no subject.)
+    loads = mma_dag_loads_choices(config_spec.target_device_capability)
+    config_spec.cute_mma_dag_loads = EnumFragment(choices=loads)
+    if facts.tma_ring and MMA_DAG_LOADS_TMA in loads:
         config_spec.cute_mma_dag_slot_release = EnumFragment(
             choices=MMA_DAG_SLOT_RELEASE_CHOICES
         )
@@ -1623,11 +1765,20 @@ def _normalize_cute_mma_dag(
     """Validate the warp-MMA dataflow knobs against the selected tiles
     and pin the knobs the replaced body ignores to one identity."""
     from ..cute_mma_dag import mma_dag_config_reason
+    from ..cute_mma_dag import mma_dag_owner_knobs
     from ..cute_mma_dag import mma_dag_repair
     from ..paged_attention_config import paged_attention_config_reason
 
     facts = config_spec.cute_mma_dag_facts
     assert facts is not None
+    # The warps and stages a config leaves out (an owner-only program then
+    # takes ones that run its tiles, below).
+    unnamed = {
+        MMA_DAG_KEY,
+        MMA_DAG_WARPS_KEY,
+        MMA_DAG_STAGES_KEY,
+        MMA_DAG_LOOKAHEAD_KEY,
+    } - config.keys()
     for key, fragment in (
         (MMA_DAG_KEY, config_spec.cute_mma_dag),
         (MMA_DAG_WARPS_KEY, config_spec.cute_mma_dag_warps),
@@ -1661,9 +1812,14 @@ def _normalize_cute_mma_dag(
             continue
         value = config.setdefault(key, fragment.default())
         # The store knob accepts ``tma`` by name, off the search fragment
-        # until its effect is measured.
+        # until its effect is measured; the loads knob accepts ``tma`` where
+        # the target has no TMA (pinned below).
         accepted = (
-            MMA_DAG_STORE_ACCEPTED if key == MMA_DAG_STORE_KEY else fragment.choices
+            MMA_DAG_STORE_ACCEPTED
+            if key == MMA_DAG_STORE_KEY
+            else MMA_DAG_LOADS_CHOICES
+            if key == MMA_DAG_LOADS_KEY
+            else fragment.choices
         )
         if value not in accepted or type(value) is bool:
             if fix_invalid:
@@ -1672,6 +1828,15 @@ def _normalize_cute_mma_dag(
                 raise InvalidConfig(
                     f"{key} must be one of {fragment.choices!r}, got {value!r}"
                 )
+    assert config_spec.cute_mma_dag_loads is not None
+    loads_choices = config_spec.cute_mma_dag_loads.choices
+    if MMA_DAG_LOADS_TMA not in loads_choices:
+        # No bulk tensor copies below sm_90 (``mma_dag_loads_choices``): the
+        # tiles load by packets, and the ``tma`` snapshot stores are the
+        # staged ones.
+        config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_LANE
+        if config[MMA_DAG_STORE_KEY] == MMA_DAG_STORE_TMA:
+            config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_STAGED
     for key, fragment, default in (
         (MMA_DAG_V_LAG_KEY, config_spec.cute_mma_dag_v_lag, 0),
         (
@@ -1809,7 +1974,7 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
         config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
         _pin_paired_knobs(config)
-        config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+        config[MMA_DAG_LOADS_KEY] = loads_choices[0]
         config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
         config[MMA_DAG_UNROLL_KEY] = 1
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
@@ -1831,11 +1996,12 @@ def _normalize_cute_mma_dag(
     derived = cast("str", config[MMA_DAG_DERIVED_KEY])
     block_sizes = config.get("block_sizes")
     assert isinstance(block_sizes, list)
+    valid_block_ids = config_spec.block_sizes.valid_block_ids()
     indices = {
         axis.block_id: config_spec.block_sizes.block_id_to_index(axis.block_id)
         for axis in facts.axes
         if axis.kind in (AXIS_ROOT, AXIS_LOOP, AXIS_LEAD)
-        and axis.block_id in config_spec.block_sizes.valid_block_ids()
+        and axis.block_id in valid_block_ids
     }
     # Leading root tiles are batch coordinates: one row per CTA.
     for axis in facts.axes:
@@ -1844,6 +2010,113 @@ def _normalize_cute_mma_dag(
     sizes_by_block: dict[int, object] = {
         block_id: block_sizes[index] for block_id, index in indices.items()
     }
+    for block_id in facts.configured_blocks:
+        # The blocks the configured rdims are multiples of.
+        if block_id in valid_block_ids:
+            sizes_by_block[block_id] = block_sizes[
+                config_spec.block_sizes.block_id_to_index(block_id)
+            ]
+    # The routes that decide which tiles the warp planner allocates under
+    # ``exchange='smem'`` (``mma_dag_warp_smem``), as the config runs them:
+    # a knob without a subject is pinned to its first choice below.
+    exchange = (
+        cast("str", config[MMA_DAG_EXCHANGE_KEY])
+        if facts.identity_candidates
+        else MMA_DAG_EXCHANGE_CHOICES[0]
+    )
+    store = (
+        cast("str", config[MMA_DAG_STORE_KEY])
+        if facts.staging or facts.element_staging
+        else MMA_DAG_STORE_CHOICES[0]
+    )
+    loads = (
+        cast("str", config[MMA_DAG_LOADS_KEY])
+        if facts.tma_ring or facts.fixed_derived
+        else cast("str", loads_choices[0])
+    )
+    if (
+        facts.owner_only
+        and MMA_DAG_KEY in unnamed
+        and facts.tcgen05 is not None
+        and config_spec.cute_mma_dag is not None
+        and MMA_DAG_TCGEN05 in config_spec.cute_mma_dag.choices
+    ):
+        # A config written for another backend names tiles alone: where the
+        # tensor-memory mode runs them (64 or 128 fragment rows), it does
+        # -- at four warps and two ring slots, the tiles of two CTAs on one
+        # SM, and with the lookahead schedule where a loop takes it (paged
+        # attention at [32, 4, 4]: 0.343 ms against the warp mode's 0.594).
+        tensor_warps = (
+            MMA_DAG_DEFAULT_WARPS
+            if MMA_DAG_WARPS_KEY in unnamed
+            else cast("int", config[MMA_DAG_WARPS_KEY])
+        )
+        tensor_stages = (
+            2
+            if MMA_DAG_STAGES_KEY in unnamed
+            else cast("int", config[MMA_DAG_STAGES_KEY])
+        )
+        tensor_lookahead = cast("str", config[MMA_DAG_LOOKAHEAD_KEY])
+        if (
+            MMA_DAG_LOOKAHEAD_KEY in unnamed
+            and mma_dag_lookahead_reason(facts, tensor_stages, MMA_DAG_TCGEN05) is None
+        ):
+            tensor_lookahead = MMA_DAG_LOOKAHEAD_ON
+        if (
+            mma_dag_config_reason(
+                facts,
+                sizes_by_block,
+                tensor_warps,
+                tensor_stages,
+                MMA_DAG_TCGEN05,
+                derived=derived,
+                epilogue=cast("str", config[MMA_DAG_EPILOGUE_KEY]),
+                lookahead=tensor_lookahead,
+            )
+            is None
+        ):
+            config[MMA_DAG_KEY] = MMA_DAG_TCGEN05
+            config[MMA_DAG_WARPS_KEY] = tensor_warps
+            config[MMA_DAG_STAGES_KEY] = tensor_stages
+            config[MMA_DAG_LOOKAHEAD_KEY] = tensor_lookahead
+    if (
+        facts.owner_only
+        and unnamed & {MMA_DAG_WARPS_KEY, MMA_DAG_STAGES_KEY}
+        and config[MMA_DAG_KEY] == MMA_DAG_WARP
+    ):
+        # ... and the warps and stages that run them in the warp mode
+        # elsewhere, under the config's routes; where none does under its
+        # exchange, under the solver's (the exchange is judged below).
+        named_warps = (
+            None
+            if MMA_DAG_WARPS_KEY in unnamed
+            else cast("int", config[MMA_DAG_WARPS_KEY])
+        )
+        named_stages = (
+            None
+            if MMA_DAG_STAGES_KEY in unnamed
+            else cast("int", config[MMA_DAG_STAGES_KEY])
+        )
+        chosen = mma_dag_owner_knobs(
+            facts,
+            sizes_by_block,
+            named_warps,
+            named_stages,
+            exchange=exchange,
+            store=store,
+            loads=loads,
+        )
+        if chosen is None and exchange != MMA_DAG_EXCHANGE_AUTO:
+            chosen = mma_dag_owner_knobs(
+                facts,
+                sizes_by_block,
+                named_warps,
+                named_stages,
+                store=store,
+                loads=loads,
+            )
+        if chosen is not None:
+            config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY] = chosen
     warps, stages = config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY]
     mode = cast("str", config[MMA_DAG_KEY])
     reason = apply_mma_dag_cluster(
@@ -1963,11 +2236,15 @@ def _normalize_cute_mma_dag(
         persistent=persistent > 0,
         pass_warps=pass_warps,
         chain_groups=chain_groups,
+        exchange=exchange,
+        store=store,
+        loads=loads,
     )
     # A refused tile sheds knobs before the tile itself is repaired
     # (``_MMA_DAG_KNOB_DROPS``): the first knob whose probe admits the
     # tile is reset; the tile stays.
     knobs: dict[str, object] = {
+        MMA_DAG_EXCHANGE_KEY: exchange,
         MMA_DAG_DERIVED_KEY: derived,
         MMA_DAG_EPILOGUE_KEY: epilogue,
         MMA_DAG_LOOKAHEAD_KEY: lookahead,
@@ -1975,6 +2252,27 @@ def _normalize_cute_mma_dag(
         MMA_DAG_PERSISTENT_KEY: persistent > 0,
         MMA_DAG_PASS_WARPS_KEY: pass_warps,
     }
+
+    def knob_reason(values: dict[str, object]) -> Reason | None:
+        """The refusal of the tile with the shed knobs at ``values``."""
+        return mma_dag_config_reason(
+            facts,
+            sizes_by_block,
+            warps,
+            stages,
+            mode,
+            cast("str", values[MMA_DAG_DERIVED_KEY]),
+            epilogue=cast("str", values[MMA_DAG_EPILOGUE_KEY]),
+            lookahead=cast("str", values[MMA_DAG_LOOKAHEAD_KEY]),
+            aux=cast("str", values[MMA_DAG_AUX_KEY]),
+            persistent=cast("bool", values[MMA_DAG_PERSISTENT_KEY]),
+            pass_warps=cast("str", values[MMA_DAG_PASS_WARPS_KEY]),
+            chain_groups=chain_groups,
+            exchange=cast("str", values[MMA_DAG_EXCHANGE_KEY]),
+            store=store,
+            loads=loads,
+        )
+
     for key, on_value, dropped, resets in _MMA_DAG_KNOB_DROPS:
         if reason is None:
             break
@@ -1982,24 +2280,12 @@ def _normalize_cute_mma_dag(
         shed = value == on_value if on_value is not None else bool(value)
         if not shed:
             continue
-        probe = {
-            **knobs,
-            **{knob: _MMA_DAG_KNOB_PROBE_DEFAULTS[knob] for knob in dropped},
-        }
         if (
-            mma_dag_config_reason(
-                facts,
-                sizes_by_block,
-                warps,
-                stages,
-                mode,
-                cast("str", probe[MMA_DAG_DERIVED_KEY]),
-                epilogue=cast("str", probe[MMA_DAG_EPILOGUE_KEY]),
-                lookahead=cast("str", probe[MMA_DAG_LOOKAHEAD_KEY]),
-                aux=cast("str", probe[MMA_DAG_AUX_KEY]),
-                persistent=cast("bool", probe[MMA_DAG_PERSISTENT_KEY]),
-                pass_warps=cast("str", probe[MMA_DAG_PASS_WARPS_KEY]),
-                chain_groups=chain_groups,
+            knob_reason(
+                {
+                    **knobs,
+                    **{knob: _MMA_DAG_KNOB_PROBE_DEFAULTS[knob] for knob in dropped},
+                }
             )
             is not None
         ):
@@ -2007,6 +2293,21 @@ def _normalize_cute_mma_dag(
         if not fix_invalid:
             raise InvalidConfig(f"{key}={value!r}: {reason}")
         config.update(resets)
+        if not set(dropped) <= resets.keys() and (
+            knob_reason(
+                {
+                    **knobs,
+                    **{knob: _MMA_DAG_KNOB_PROBE_DEFAULTS[knob] for knob in resets},
+                }
+            )
+            is not None
+        ):
+            # The probe judged the knobs ahead of this one at their
+            # defaults, and the tile does not take them beside this knob's
+            # reset: they go too, as the probe ran.
+            for earlier, _on_value, _dropped, earlier_resets in _MMA_DAG_KNOB_DROPS:
+                if earlier in dropped:
+                    config.update(earlier_resets)
         reason = None
     derived = cast("str", config[MMA_DAG_DERIVED_KEY])
     if reason is not None:
@@ -2036,6 +2337,22 @@ def _normalize_cute_mma_dag(
             # the same program.
             config[MMA_DAG_KEY] = MMA_DAG_WARP
             repaired = mma_dag_repair(facts, sizes_by_block, warps, stages)
+        if (
+            repaired is None
+            and config_spec.cute_mma_dag is not None
+            and MMA_DAG_OFF not in config_spec.cute_mma_dag.choices
+        ):
+            # No ordinary lowering to fall back to
+            # (``enable_cute_mma_dag_search``): the binding's first config
+            # the owner lowers (``CuteMmaDagFacts.witness``), which the
+            # binding has (``key_runtime_owner_pass``).  The warp repair
+            # only shrinks a tile: at head dim 512 or with 128 query heads
+            # over one KV head none runs the default request, which takes it.
+            witness = facts.witness
+            if witness is None:
+                raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
+            config[MMA_DAG_KEY] = witness.mode
+            repaired = (dict(witness.sizes), witness.warps, witness.stages)
         if repaired is None:
             config[MMA_DAG_KEY] = MMA_DAG_OFF
             _pin_paired_knobs(config)
@@ -2044,7 +2361,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
             config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
-            config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+            config[MMA_DAG_LOADS_KEY] = loads_choices[0]
             config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
             config[MMA_DAG_UNROLL_KEY] = 1
             config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
@@ -2070,6 +2387,12 @@ def _normalize_cute_mma_dag(
         for block_id, index in indices.items():
             if block_id in new_sizes:
                 block_sizes[index] = new_sizes[block_id]
+        for block_id in facts.configured_blocks:
+            # (The repair resized the configured rdims through their blocks.)
+            if block_id in new_sizes and block_id in valid_block_ids:
+                block_sizes[config_spec.block_sizes.block_id_to_index(block_id)] = (
+                    new_sizes[block_id]
+                )
         sizes_by_block = dict(new_sizes)
         # The repaired split axis slice names the split count (1 when
         # the repair kept the whole axis, or fell back to the warp mode);
@@ -2090,6 +2413,25 @@ def _normalize_cute_mma_dag(
         ):
             # (The repair searched under the exchange route.)
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
+        if (
+            config[MMA_DAG_KEY] == MMA_DAG_WARP
+            and exchange != MMA_DAG_EXCHANGE_AUTO
+            and mma_dag_config_reason(
+                facts,
+                new_sizes,
+                config[MMA_DAG_WARPS_KEY],
+                config[MMA_DAG_STAGES_KEY],
+                MMA_DAG_WARP,
+                cast("str", config[MMA_DAG_DERIVED_KEY]),
+                exchange=exchange,
+                store=store,
+                loads=loads,
+            )
+            is not None
+        ):
+            # (... and under the solver's routes: where the repaired tile's
+            # exchange tiles do not fit beside them, the solver's routes.)
+            config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_AUTO
     if config[MMA_DAG_CLUSTER_KEY] == 1:
         # The whole axis in one CTA: the combine mode has no subject.
         config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_CLUSTER
@@ -2126,6 +2468,14 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
     if not facts.staging and not facts.element_staging:
         config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
+    elif (
+        facts.folded_stores
+        and config[MMA_DAG_KEY] == MMA_DAG_TCGEN05
+        and config[MMA_DAG_STORE_KEY] == MMA_DAG_STORE_DIRECT
+    ):
+        # A folded store on tensor memory has the staged form alone
+        # (``plan_tcgen05_regions``), beside whatever else the knob stages.
+        config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_STAGED
     if not facts.aux_candidates:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
     if not facts.loops:
@@ -2153,7 +2503,7 @@ def _normalize_cute_mma_dag(
     else:
         loads_subject = facts.tma_ring or facts.fixed_derived
     if not loads_subject:
-        config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+        config[MMA_DAG_LOADS_KEY] = loads_choices[0]
     # The slot release has a subject in the warp mode's TMA ring at two
     # stages or more (the emitter decides per ring whether it applies).
     if (
@@ -2167,6 +2517,20 @@ def _normalize_cute_mma_dag(
     # applies it to the loops walking a ring).
     if config[MMA_DAG_KEY] != MMA_DAG_WARP or not facts.loops:
         config[MMA_DAG_UNROLL_KEY] = 1
+    elif (
+        cast("int", config[MMA_DAG_STAGES_KEY]) == 1
+        and cast("int", config[MMA_DAG_UNROLL_KEY]) > MMA_DAG_ONE_STAGE_MAX_UNROLL
+    ):
+        # ptxas miscompiles some one-stage rings unrolled further
+        # (``MMA_DAG_ONE_STAGE_MAX_UNROLL``).
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{MMA_DAG_UNROLL_KEY}={config[MMA_DAG_UNROLL_KEY]!r} at "
+                f"{MMA_DAG_STAGES_KEY}=1: a one-stage ring unrolls at most "
+                f"{MMA_DAG_ONE_STAGE_MAX_UNROLL} times (ptxas miscompiles some "
+                "deeper unrolls)"
+            )
+        config[MMA_DAG_UNROLL_KEY] = MMA_DAG_ONE_STAGE_MAX_UNROLL
     if config[MMA_DAG_KEY] == MMA_DAG_TCGEN05:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
         if config[MMA_DAG_EPILOGUE_KEY] == MMA_DAG_EPILOGUE_CHAIN:
@@ -2177,7 +2541,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
             config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
-            config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+            config[MMA_DAG_LOADS_KEY] = loads_choices[0]
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
             config[MMA_DAG_LOOKAHEAD_KEY] = MMA_DAG_LOOKAHEAD_OFF
             config[MMA_DAG_PERSISTENT_KEY] = 0
@@ -2278,15 +2642,40 @@ def _normalize_mma_dag_phase_owned_fields(
         config[MMA_DAG_LOADS_KEY] = projected[MMA_DAG_LOADS_KEY]
 
 
+def _keeps_root_order(facts: CuteMmaDagFacts, config: dict[str, object]) -> bool:
+    """Whether the launch keeps the configured order of its root grid dims
+    (``loop_orders``: which dim a flat program id runs through first).
+
+    The order is the order CTAs start in.  A paged-attention batch folds
+    its sequences into one grid dim and its KV heads into the other, and a
+    tile's trips vary by sequence: with the heads first, the heads of one
+    query tile start together -- a long decode's chains at the launch's
+    start instead of one head after every other tile of the head before
+    it (the example's mixed batch, B200: 0.143 -> 0.115 ms).  Only the
+    programs the owner alone runs take the knob, at one tile per CTA: a
+    persistent or clustered launch walks its tiles itself."""
+    return bool(
+        facts.owner_only
+        and not config.get(MMA_DAG_PERSISTENT_KEY)
+        and config.get(MMA_DAG_CLUSTER_KEY, 1) == 1
+    )
+
+
 def _normalize_mma_dag_owned_fields(
     config_spec: ConfigSpec, config: dict[str, object]
 ) -> None:
     """Pin layout knobs only for a launch whose body MMA-DAG replaces."""
     facts = config_spec.cute_mma_dag_facts
     assert facts is not None
-    if "loop_orders" in config:
+    orders = config.get("loop_orders")
+    if isinstance(orders, list):
+        # (Only the root grid's order reaches the kernel: the owner renders
+        # its device loops itself.)
+        root = facts.root_grid_blocks()
+        keeps = _keeps_root_order(facts, config)
         config["loop_orders"] = [
-            item._fill_missing() for item in config_spec.loop_orders
+            order if keeps and set(item.block_ids) <= root else item._fill_missing()
+            for item, order in zip(config_spec.loop_orders, orders, strict=True)
         ]
     if "l2_groupings" in config:
         config["l2_groupings"] = [1 for _ in config_spec.l2_groupings]
@@ -2336,9 +2725,12 @@ def _normalize_mma_dag_owned_fields(
         # A hinted tile keeps its cp.async packets under either loads
         # route (``plan_tma``): a ``lane`` config hinting every tile a
         # tensor map could fetch renders the ``tma`` config's kernel
-        # when no fixed epilogue tile tells them apart -- one identity.
+        # when no fixed epilogue tile tells them apart -- one identity
+        # (``tma`` where the target has it).
+        assert config_spec.cute_mma_dag_loads is not None
         if (
             config[MMA_DAG_KEY] == MMA_DAG_WARP
+            and MMA_DAG_LOADS_TMA in config_spec.cute_mma_dag_loads.choices
             and config.get(MMA_DAG_LOADS_KEY) == MMA_DAG_LOADS_LANE
             and facts.tma_slots
             and not facts.fixed_derived

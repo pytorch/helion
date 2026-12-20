@@ -103,8 +103,10 @@ from .compile_cache import (
 )
 from .fast_relaunch import HOST_CELL_ADDRESS_FLOOR as _CUTE_HOST_CELL_ADDRESS_FLOOR
 from .fast_relaunch import CuteFastRelaunch as _CuteFastRelaunch
+from .fast_relaunch import FastRelaunchTable as _CuteFastRelaunchTable
 from .fast_relaunch import PackedLaunch as _CutePackedLaunch
 from .fast_relaunch import cxx_tensor_guards as _cute_cxx_tensor_guards
+from .fast_relaunch import launch_key as _cute_launch_key
 from .fast_relaunch import packed_launch as _cute_packed_launch
 from .host_wrappers import HOST_WRAPPER_EMITTERS
 from .host_wrappers import HostWrapperContext
@@ -120,7 +122,9 @@ from .host_wrappers.recurrences import validate_gdn_recurrence_launch_args
 from .launch_caches import (
     DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT as _TCGEN05_DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT,
 )
+from .launch_caches import FAST_RELAUNCH_STATE_LIMIT as _FAST_RELAUNCH_STATE_LIMIT
 from .launch_caches import FASTPATH_ATTRIBUTE as _FASTPATH_ATTRIBUTE
+from .launch_caches import FASTPATHS_ATTRIBUTE as _FASTPATHS_ATTRIBUTE
 from .launch_caches import (
     GROUPED_STATIC_METADATA_CACHE_LIMIT as _TCGEN05_GROUPED_STATIC_METADATA_CACHE_LIMIT,
 )
@@ -170,6 +174,7 @@ from .strided_reads import read_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Hashable
     from collections.abc import Sequence
 
@@ -1043,12 +1048,14 @@ def _tcgen05_grouped_static_plans(cute_kernel: object) -> list[dict[str, object]
 def _cute_stream_workspace_plan_present(cute_kernel: object) -> bool:
     """Whether the launch arguments hold the pointer of an exchange workspace
     that is kept per (stream, capture): the split-K workspace
-    (``_tcgen05_split_k_workspace``) or the MMA DAG fix-up workspace
-    (``_mma_dag_fixup_workspace``)."""
+    (``_tcgen05_split_k_workspace``), the read-only side-K stats cache
+    workspace (``_tcgen05_side_k_stats_workspace``), or the MMA DAG fix-up
+    workspace (``_mma_dag_fixup_workspace``)."""
     descriptor = cute_launch_descriptor(cute_kernel)
     return (
         descriptor.split_k_plan is not None
         or descriptor.merged_sync_plan is not None
+        or descriptor.side_k_stats_plan is not None
         or descriptor.fixup_plan is not None
     )
 
@@ -1172,6 +1179,50 @@ def _tcgen05_merged_sync_workspace(
         device=device,
         nbytes=nbytes,
         zero_from=0,
+        capture_id=capture_id,
+        limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
+    )
+
+
+def _tcgen05_side_k_stats_workspace(
+    cute_kernel: object,
+    *,
+    device: torch.device,
+    slots: int,
+    rows_per_slot: int,
+    n_posts: int,
+    flags_byte_off: int | None = None,
+) -> torch.Tensor:
+    """Workspace for caching read-only side-K reduction post-stats across N
+    tiles of each CTA M-row slot: ``slots * n_posts * rows_per_slot`` fp32
+    stats (256-byte aligned at ``flags_byte_off``), followed by two u32 words
+    per slot (``ready``, ``done_count``) zeroed once at allocation and
+    self-reset by the last N-tile of each slot so CUDA graph replays require
+    no memset."""
+    min_stats_bytes = -(-(slots * rows_per_slot * n_posts * 4) // 256) * 256
+    stats_bytes = min_stats_bytes if flags_byte_off is None else flags_byte_off
+    if stats_bytes < min_stats_bytes or stats_bytes % 256 != 0:
+        raise exc.BackendUnsupported(
+            "cute", "invalid tcgen05 side-K stats flags_byte_off"
+        )
+    flag_bytes = -(-(slots * 2 * 4) // 256) * 256
+    stream_handle, capture_id = _cuda_stream_capture_context(device)
+    return _cached_exchange_workspace(
+        cute_kernel,
+        "_helion_tcgen05_side_k_stats_workspace_cache",
+        (
+            device.type,
+            device.index,
+            slots,
+            rows_per_slot,
+            n_posts,
+            stats_bytes,
+            stream_handle,
+            capture_id,
+        ),
+        device=device,
+        nbytes=stats_bytes + flag_bytes,
+        zero_from=stats_bytes,
         capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
@@ -1747,11 +1798,12 @@ def _cute_grouped_launch_contexts(
         if context not in contexts:
             contexts.append(context)
     if _cute_stream_workspace_plan_present(cute_kernel):
-        # The split-K and the MMA DAG fix-up workspace are cached per
-        # (stream, capture) (``_tcgen05_split_k_workspace``,
-        # ``_mma_dag_fixup_workspace``): the same pointers relaunched on
-        # another stream or under capture must miss the last-launch cache
-        # too, or they would reuse the earlier launch's workspace pointer.
+        # The split-K, side-K stats cache, and MMA DAG fix-up workspaces are
+        # cached per (stream, capture) (``_tcgen05_split_k_workspace``,
+        # ``_tcgen05_side_k_stats_workspace``, ``_mma_dag_fixup_workspace``):
+        # the same pointers relaunched on another stream or under capture must
+        # miss the last-launch cache too, or they would reuse the earlier
+        # launch's workspace pointer.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
@@ -4538,10 +4590,11 @@ def _cute_launch_arg_cache_key(
     if _cute_stream_workspace_plan_present(cute_kernel):
         # The workspace pointer in the launch arguments is cached per
         # (stream, capture) (``_tcgen05_split_k_workspace``,
-        # ``_mma_dag_fixup_workspace``): a launch on another stream must not
-        # reuse the arguments that hold this stream's workspace, where its
-        # partials and counters would mix with this stream's, nor a captured
-        # graph the arguments of an eager launch.
+        # ``_tcgen05_side_k_stats_workspace``, ``_mma_dag_fixup_workspace``):
+        # a launch on another stream must not reuse the arguments that hold
+        # this stream's workspace, where its partials and counters would mix
+        # with this stream's, nor a captured graph the arguments of an eager
+        # launch.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
@@ -4681,7 +4734,12 @@ def _build_cute_schema_and_args(
     bake_tensor_shapes: bool = True,
     *,
     signature: ArgSignature | None = None,
+    runtime_layouts: Collection[int] = (),
 ) -> _CuteLaunchArgCacheEntry:
+    # ``runtime_layouts``: the positions of tensor arguments whose layouts the
+    # schema keeps runtime values whatever the kernel bakes, for a launch
+    # compiled once for many sizes of them (the ahead-of-time C export of a
+    # kernel with a runtime size, ``_c_export_dynamic``).
     # NOTE: the returned launch args deliberately EXCLUDE the CUDA stream. The
     # stream is the only launch arg that is not a pure function of
     # (grid, tensor metadata, scalars), so it must not be baked into the cached
@@ -4733,7 +4791,7 @@ def _build_cute_schema_and_args(
         # reduction in ``smsp__inst_executed`` for reduction kernels where
         # the inner loop is dominated by stride multiplies.  Zero-sized
         # tensors keep the runtime-shape path (``TensorArgFact.bakes``).
-        bake = bake_tensor_shapes and fact.bakes()
+        bake = bake_tensor_shapes and fact.bakes() and fact.index not in runtime_layouts
         schema.append(fact.schema_entry(bake))
         if not bake:
             _ndim, sizes_t, strides_t = fact.layout()
@@ -5006,6 +5064,31 @@ def _build_cute_schema_and_args(
         launch_args.append(int(workspace.data_ptr()))
         owned_tensors.append(workspace)
 
+    if descriptor.side_k_stats_plan is not None:
+        plan = descriptor.side_k_stats_plan
+        slots = int(cast("int", plan["slots"]))
+        rows_per_slot = int(cast("int", plan["rows_per_slot"]))
+        n_posts = int(cast("int", plan["n_posts"]))
+        raw_flags_off = plan.get("flags_byte_off")
+        flags_byte_off = (
+            int(cast("int", raw_flags_off)) if raw_flags_off is not None else None
+        )
+        param = _plan_str_value(plan, "param")
+        tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if not tensor_args or slots <= 0 or rows_per_slot <= 0 or n_posts <= 0:
+            raise exc.BackendUnsupported("cute", "invalid tcgen05 side-K stats launch")
+        workspace = _tcgen05_side_k_stats_workspace(
+            cute_kernel,
+            device=tensor_args[0].device,
+            slots=slots,
+            rows_per_slot=rows_per_slot,
+            n_posts=n_posts,
+            flags_byte_off=flags_byte_off,
+        )
+        schema.append(("wrapper_host_scalar", param, "int"))
+        launch_args.append(int(workspace.data_ptr()))
+        owned_tensors.append(workspace)
+
     if descriptor.fixup_plan is not None:
         plan = descriptor.fixup_plan
         tiles, rounds, slabs, rows = (
@@ -5200,8 +5283,11 @@ def _cute_maybe_build_fastpath(
     signature: ArgSignature | None = None,
 ) -> None:
     """Build (once per kernel) the fast relaunch state after a successful
-    slow-path launch.  ``False`` marks a permanent probe failure so the
-    slow path is not re-probed on every call.
+    slow-path launch, and start the kernel's table of states
+    (``fast_relaunch.FastRelaunchTable``) with it.  ``False`` marks a
+    permanent probe failure so the slow path is not re-probed on every call.
+    The states of the kernel's other launch metadata are built by
+    ``_cute_offer_marshalled``.
 
     Not under CUDA-graph capture: a fresh compile's first launch there would
     JIT the C-API twin (``capi_function``, tens of milliseconds) and load its
@@ -5223,7 +5309,81 @@ def _cute_maybe_build_fastpath(
         compiled,
         signature=signature,
     )
-    setattr(cute_kernel, _FASTPATH_ATTRIBUTE, state if state is not None else False)
+    if state is None:
+        setattr(cute_kernel, _FASTPATH_ATTRIBUTE, False)
+        return
+    setattr(
+        cute_kernel,
+        _FASTPATHS_ATTRIBUTE,
+        _CuteFastRelaunchTable(
+            _FAST_RELAUNCH_STATE_LIMIT,
+            _cute_launch_key(args, grid, block, compile_options),
+            state,
+        ),
+    )
+    setattr(cute_kernel, _FASTPATH_ATTRIBUTE, state)
+
+
+def _cute_jits_capi_function(compiled: object) -> bool:
+    """Whether a fast relaunch build for ``compiled`` would JIT its C-API
+    twin (``CompiledCuteLauncher.capi_function``)."""
+    return isinstance(compiled, _CompiledCuteLauncher) and compiled.jits_capi_function()
+
+
+def _cute_offer_marshalled(
+    cute_kernel: object,
+    table: _CuteFastRelaunchTable,
+    key: object,
+    args: tuple[object, ...],
+    grid: tuple[int, int, int],
+    block: tuple[int, int, int],
+    compile_options: str | None,
+    weight: int,
+) -> None:
+    """Count a marshalled launch of metadata ``key`` that weighs ``weight``
+    in the kernel's table of states, and build the metadata's state once its
+    launches weigh ``BUILD_AFTER``, or ``BUILD_AFTER_JIT`` when the build
+    would JIT the compiled wrapper's C-API twin (``FastRelaunchTable``).  The
+    new state is kept, not made the kernel's current one: the launch it
+    first serves finds it by its key.
+
+    The state is built from the last-launch cache entry, which this launch
+    set or was served by: one of another launch (another thread's) leaves
+    the build to a later launch, as does a CUDA-graph capture (a build may
+    JIT the C-API twin and load its library).  A metadata with a state, or
+    one being built, builds none (``FastRelaunchTable.claim``); a build that
+    raises gives its claim up (``FastRelaunchTable.settle``)."""
+    count = table.count(key, weight)
+    if count < table.BUILD_AFTER:
+        return
+    last = getattr(cast("Any", cute_kernel), _LAST_LAUNCH_CACHE_ATTRIBUTE, None)
+    if last is None:
+        return
+    if count < table.BUILD_AFTER_JIT and _cute_jits_capi_function(last.compiled):
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    entry = _cute_last_launch_cache_entry(
+        cute_kernel, args, grid, block, compile_options
+    )
+    if entry is None or not table.claim(key):
+        return
+    state = None
+    try:
+        state = _cute_build_fast_relaunch(
+            cute_kernel,
+            args,
+            grid,
+            block,
+            compile_options,
+            entry.launch,
+            entry.compiled,
+            signature=_cute_arg_signature(cute_kernel, args, validate=False),
+        )
+    finally:
+        table.settle(
+            key, state, getattr(cast("Any", cute_kernel), _FASTPATH_ATTRIBUTE, None)
+        )
 
 
 def _cute_build_fast_relaunch(
@@ -5466,9 +5626,69 @@ def _cute_build_fast_relaunch(
             # computed from this launch's tensors.
             alias_guard=_mma_dag_alias_guard(cute_kernel, args),
             cxx_guards=_cute_cxx_tensor_guards(args, tensor_guards),
+            wrapper_ready=_cute_relaunch_wrapper_ready(
+                cute_kernel,
+                launch.schema,
+                block,
+                compile_options,
+                args,
+                tuple(index for index, _tensor, _alignment in tensors),
+            ),
         )
     except Exception:
         return None
+
+
+def _cute_relaunch_wrapper_ready(
+    cute_kernel: object,
+    schema: tuple[tuple[object, ...], ...],
+    block: tuple[int, int, int],
+    compile_options: str | None,
+    args: tuple[object, ...],
+    indices: tuple[int, ...],
+) -> Callable[[tuple[int, ...]], bool]:
+    """``CuteFastRelaunch.wrapper_ready`` of the state built from a launch
+    of ``schema`` whose tensors are the arguments at ``indices``: whether
+    the marshalled path would launch the state's metadata with the pointer
+    alignments it is given (one per tensor) through a compiled wrapper that
+    this kernel holds, compiled or loaded, with its C-API function, so that
+    a state of its own costs a build and no compile, disk load or C-API twin
+    JIT.  That wrapper's schema is the state's with those alignments
+    (``schema_with_pointer_alignment``); the rest of its key is the state's
+    (``_cute_compiled_launcher_discriminator``).  The function holds the
+    kernel's dict of compiled wrappers, which holds no state, so a state
+    that is dropped is still freed by its reference count."""
+    launchers = getattr(cast("Any", cute_kernel), "_helion_cute_compiled_launchers", {})
+    rest = _cute_compiled_launcher_discriminator(
+        schema,
+        block,
+        compile_options,
+        args,
+        getattr(cast("Any", cute_kernel), "_helion_cute_cluster_shape", None),
+    )[0][1:]
+    bases = [
+        entry if _cute_schema_pointer_alignment(entry) == 16 else entry[:-1]
+        for entry in (schema[index] for index in indices)
+    ]
+
+    def ready(alignments: tuple[int, ...]) -> bool:
+        entries = list(schema)
+        for index, base, alignment in zip(indices, bases, alignments, strict=True):
+            entries[index] = _cute_schema_with_pointer_alignment(base, alignment)
+        key = tuple(entries)
+        compiled = launchers.get((key, *rest))
+        if (
+            compiled is None
+            and (nan_key := _cute_nan_schema_cache_key(key)) is not None
+        ):
+            compiled = launchers.get((nan_key, *rest))
+        return (
+            isinstance(compiled, _CompiledCuteLauncher)
+            and cast("Any", compiled)._compiled is not None
+            and not compiled.jits_capi_function()
+        )
+
+    return ready
 
 
 def _cute_last_launch_cache_entry(
@@ -5552,7 +5772,7 @@ def default_cute_launcher(
     if not hit:
         try:
             result = _default_cute_launcher_normalized(
-                cute_kernel, grid, args, kwargs, dict(kwargs)
+                cute_kernel, grid, args, kwargs, dict(kwargs), fastpath
             )
         except Exception as error:
             # The CuTe DSL traces the kernel here: a use of an unloaded host
@@ -5596,7 +5816,12 @@ def _default_cute_launcher_normalized(
     args: tuple[object, ...],
     kwargs: dict[str, object],
     raw_kwargs: dict[str, object],
+    tried: object = None,
 ) -> object:
+    """The launch after the entry's relaunch of ``tried`` (the kernel's
+    current fast relaunch state when the entry ran) missed: the current
+    state on the normalized launch, the kernel's other states, else the
+    marshalled path."""
     block = kwargs.pop("block", (256, 1, 1))
     cute_compile_options = kwargs.pop("cute_compile_options", None)
     if cute_compile_options is not None and not isinstance(cute_compile_options, str):
@@ -5628,10 +5853,48 @@ def _default_cute_launcher_normalized(
     # tensor pointers on every call in real workloads, so pointer-keyed
     # caching alone still pays the full marshalling cost each time).
     fastpath = getattr(cast("Any", cute_kernel), _FASTPATH_ATTRIBUTE, None)
+    table = None
+    key = None
     if isinstance(fastpath, _CuteFastRelaunch):
-        hit, result = fastpath.try_launch(
-            args_tuple, grid_xyz, block_xyz, cute_compile_options
-        )
+        hit = False
+        result = None
+        # The entry asked ``tried`` with the launch as the host code spells
+        # it; when that is the spelling the state recorded, its guards have
+        # answered for this launch.
+        if (
+            fastpath is not tried
+            or fastpath.raw_grid != grid
+            or fastpath.raw_kwargs != raw_kwargs
+        ):
+            hit, result = fastpath.try_launch(
+                args_tuple, grid_xyz, block_xyz, cute_compile_options
+            )
+        if not hit:
+            # The state of another launch metadata (a batch of another
+            # size), kept under the launch's key; the marshalled launch's
+            # bookkeeping below reuses the key.
+            table = getattr(cast("Any", cute_kernel), _FASTPATHS_ATTRIBUTE, None)
+            if table.__class__ is _CuteFastRelaunchTable:
+                key = _cute_launch_key(
+                    args_tuple, grid_xyz, block_xyz, cute_compile_options
+                )
+                if key is not None:
+                    hit, result, state = table.try_launch(
+                        fastpath,
+                        key,
+                        args_tuple,
+                        grid_xyz,
+                        block_xyz,
+                        cute_compile_options,
+                    )
+                    # (Not once ``drop_relaunch_state`` has dropped the table:
+                    # a state of the dropped table stays dropped.)
+                    if (
+                        hit
+                        and state is not fastpath
+                        and getattr(cute_kernel, _FASTPATHS_ATTRIBUTE, None) is table
+                    ):
+                        setattr(cute_kernel, _FASTPATH_ATTRIBUTE, state)
         if hit:
             _cute_record_raw_launch(
                 cute_kernel, grid, raw_kwargs, grid_xyz, block_xyz, cute_compile_options
@@ -5645,9 +5908,33 @@ def _default_cute_launcher_normalized(
     # above, and the copies below are what the slower paths see and cache.
     staging = _cute_stage_under_aligned_operands(cute_kernel, args_tuple)
     if staging is None:
+        # The last-launch entry before the launch: the full marshalled path
+        # replaces it, a launch that it serves leaves it.
+        last = (
+            None
+            if key is None
+            else getattr(cast("Any", cute_kernel), _LAST_LAUNCH_CACHE_ATTRIBUTE, None)
+        )
         result = _launch_cute_marshalled(
             cute_kernel, args_tuple, grid_xyz, block_xyz, cute_compile_options
         )
+        # A staged launch is not counted: its copies have another alignment
+        # class than its own operands, whose launches no state serves.
+        if key is not None:
+            table = cast("_CuteFastRelaunchTable", table)
+            _cute_offer_marshalled(
+                cute_kernel,
+                table,
+                key,
+                args_tuple,
+                grid_xyz,
+                block_xyz,
+                cute_compile_options,
+                table.REPEAT_LAUNCH
+                if last is not None
+                and getattr(cute_kernel, _LAST_LAUNCH_CACHE_ATTRIBUTE, None) is last
+                else table.FULL_LAUNCH,
+            )
     else:
         staged_args, copy_backs = staging
         result = _launch_cute_marshalled(

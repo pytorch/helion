@@ -118,9 +118,12 @@ def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
         # so we can attach ReductionLowering instead of seeing pointwise fusions.
         "split_reductions": False,
         "unroll_reductions_threshold": 1,
+        # The kernel's setting, not the process's: Inductor's fast forms
+        # (``tl_math.exp``) would also apply under TORCHINDUCTOR_USE_FAST_MATH=1,
+        # which a kernel without fast_math does not opt into, and which its
+        # cache keys do not include.
+        "use_fast_math": settings.fast_math,
     }
-    if settings.fast_math:
-        patch["use_fast_math"] = True
     return inductor_config.patch(patch)
 
 
@@ -743,15 +746,14 @@ def prepare_node_lowering(
     prior_buffers = len(graph_lowering.buffers)
     input_names: list[str] = []
     input_layouts: dict[str, tuple[list[sympy.Expr], list[sympy.Expr]]] = {}
-    lowering_context = CompileEnvironment.current().backend.inductor_lowering_context
     # The 0-dim inputs that stand for scalar kernel arguments.
     host_scalars: list[object] = []
     in_fp32 = False
     with _patched_inductor_config():
         with node.meta["location"], graph_lowering.set_current_node(node):
-            # The operands are built in front of the backend's context, on
-            # the kernel's device; the scale eager reads is rounded on the
-            # CPU whatever the default device is (``host_number_read_in``).
+            # Build IR operands on the kernel's device. The scale that
+            # eager reads is rounded on the CPU regardless of the default
+            # device (``host_number_read_in``).
             arguments = cast(
                 "tuple[object, ...]",
                 # pyrefly: ignore [bad-argument-type]
@@ -762,9 +764,8 @@ def prepare_node_lowering(
             if _has_no_lowering(node.target):
                 raise _eager_kernel_refusal(node.target)
             try:
-                with lowering_context(node):
-                    # pyrefly: ignore [bad-argument-type]
-                    result = graph_lowering.call_function(node.target, *arguments)
+                # pyrefly: ignore [bad-argument-type]
+                result = graph_lowering.call_function(node.target, *arguments)
                 # A compound operation of 16-bit floats is lowered again, on
                 # operands widened to fp32, and its fp32 result rounded once
                 # (``compound_sixteen_bit_dtype``).  A lowering that has
@@ -797,12 +798,11 @@ def prepare_node_lowering(
                     is not None
                 ):
                     operands = fp32_operands(arguments, dtype, host_scalars)
-                    with lowering_context(node):
-                        result = to_dtype(
-                            # pyrefly: ignore [bad-argument-type]
-                            graph_lowering.call_function(node.target, *operands),
-                            dtype,
-                        )
+                    result = to_dtype(
+                        # pyrefly: ignore [bad-argument-type]
+                        graph_lowering.call_function(node.target, *operands),
+                        dtype,
+                    )
                     in_fp32 = True
             # pyrefly: ignore [implicit-import]
             except torch._inductor.exc.LoweringException as e:
@@ -1693,6 +1693,10 @@ class ReductionLowering(InductorLowering):
         env = CompileEnvironment.current()
         if isinstance(reduction_size, sympy.Symbol):
             block_index: int | None = env.get_block_id(reduction_size)
+            if block_index is None:
+                # A tile whose block size is a host value: the dim reads as
+                # that value's symbol (``CompileEnvironment.fixed_block_id``).
+                block_index = env.fixed_block_id(reduction_size)
             if block_index is not None:
                 env.record_reduction_over(block_index)
                 # A registered extent is a config value, not a tile coordinate.
@@ -2203,6 +2207,35 @@ def _is_floor_division(node: torch.fx.Node) -> bool:
 _FP32_DIVIDED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
+def libdevice_import(name: str, alternate: str) -> str:
+    """``name``, a libdevice function that the Triton backend imports by name
+    (``fast_expf``, ``fast_dividef``), as the device code calls it: imported
+    under ``alternate`` when the kernel's host or device function or an
+    ``hl.triton_kernel`` source (whose functions after the first keep their
+    names) takes the name, whose definition would otherwise replace the
+    import, and in a kernel with ``hl.inline_triton`` code, whose locals
+    could take it.  The alias is reserved against the inline Triton code's
+    names, as ``interpreter_hasattr`` reserves its helper."""
+    from .triton.inline_triton_ops import inline_module_names
+
+    fn = DeviceFunction.current()
+    names = inline_module_names(fn)
+    if (
+        name not in names
+        and not fn.codegen.device_function._has_raw_inline
+        and fn.module_helper_name(name, alternate) == name
+    ):
+        return name
+    alias = fn.reserve_module_helper_name(
+        alternate, f"{alternate}_", libdevice_import, source_names=names, libdevice=name
+    )
+    fn.codegen.ensure_module_statements(
+        f"from triton.language.extra.libdevice import {name} as {alias}",
+        generated_helpers=True,
+    )
+    return alias
+
+
 def rounds_its_quotient(node: torch.fx.Node) -> bool:
     """Whether ``node`` is a truncating or a floor division: ``div`` with a
     rounding mode, which ``//`` and ``floor_divide`` decompose to.  One wrong
@@ -2269,6 +2302,10 @@ class GenerateASTFromInductor(DefaultHandler):
         self.cg = cg
         self.input_name_lookup = input_name_lookup
         self.load_check = load_check
+        # The backends whose lowerings call module helpers they reserve
+        # against inline Triton code (``libdevice_import``, the fast_math
+        # exp's wrapper).
+        self._marks_helper_calls = backend.uses_triton_compiler
 
     def _cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         backend = CompileEnvironment.current().backend
@@ -2293,6 +2330,13 @@ class GenerateASTFromInductor(DefaultHandler):
         return backend.parse_op_expression(_unpack_opsvalue(x))
 
     def _lift(self, expr: ast.AST) -> str:
+        if self._marks_helper_calls:
+            # The lowerings call the module helpers they reserve by name (the
+            # fast_math exp's wrapper, the libdevice aliases): mark the calls,
+            # so that a raw inline snippet's name renames them with the
+            # helpers.
+            marked = ast.Expr(cast("ast.expr", expr))
+            self.cg.device_function.mark_generated_module_statement(marked)
         return self.cg.lift_pointwise(expr).id
 
     def _expected_tensor_dtype(self) -> torch.dtype | None:
@@ -2372,11 +2416,15 @@ class GenerateASTFromInductor(DefaultHandler):
             # The exponent is of -|x| so it never overflows (``fast_expf`` of a
             # large argument gave inf, and 1 / inf NaN on XPU): for x >= 0
             # sigmoid is 1 / (1 + e), for x < 0 it is e / (1 + e) = e * r.
+            fast_expf = libdevice_import("fast_expf", "_helion_libdevice_fast_expf")
+            fast_dividef = libdevice_import(
+                "fast_dividef", "_helion_libdevice_fast_dividef"
+            )
             exponential = self._lift(
-                expr_from_string(f"fast_expf(-tl.abs({inner_name}))")
+                expr_from_string(f"{fast_expf}(-tl.abs({inner_name}))")
             )
             reciprocal = self._lift(
-                expr_from_string(f"fast_dividef(1.0, 1.0 + {exponential})")
+                expr_from_string(f"{fast_dividef}(1.0, 1.0 + {exponential})")
             )
             result = expr_from_string(
                 f"tl.where({inner_name} >= 0, {reciprocal}, {exponential} * {reciprocal})"
@@ -2479,9 +2527,12 @@ class GenerateASTFromInductor(DefaultHandler):
             return self._default("truediv", (a, b), {})
         if self._division_dtype() not in _FP32_DIVIDED_DTYPES:
             return self._default("truediv", (a, b), {})
+        fast_dividef = libdevice_import(
+            "fast_dividef", "_helion_libdevice_fast_dividef"
+        )
         return self._lift(
             expr_from_string(
-                "fast_dividef({a}, {b})",
+                f"{fast_dividef}({{a}}, {{b}})",
                 a=self._create_cast_expr(a, torch.float32),
                 b=self._create_cast_expr(b, torch.float32),
             )

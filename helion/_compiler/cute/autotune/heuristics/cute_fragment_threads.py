@@ -11,6 +11,7 @@ from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...full_reduction_owner import validate_required_full_reduction_owner
+from ...state import cute_env_state
 from .cute_fragment_common import computed_fragment_discovery_supported
 from .cute_fragment_common import fragment_coverage_carrier
 from .cute_fragment_common import fragment_root_regions
@@ -46,7 +47,11 @@ class CuteFragmentThreadsHeuristic(AutotunerHeuristic):
                 validate_required_full_reduction_owner(env, graphs, supported=supported)
                 if supported:
                     roots.add(root)
-            env.config_spec.cute_fragment_thread_root_ids = frozenset(roots)
+        if cute_env_state(env).runtime_owner_only:
+            # An MMA dataflow program over a runtime extent: its owner lowers
+            # every config of the binding, which keys no exact input metadata.
+            roots.clear()
+        env.config_spec.cute_fragment_thread_root_ids = frozenset(roots)
         # Shape/stride assumptions of an admitted root must survive rebinding.
         return (
             frozenset({"input_tensor_metadata"})

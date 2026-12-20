@@ -16,8 +16,6 @@ import numpy as np
 import pytest
 import torch
 
-from test._cute_kernels import softmax_two_pass_kernel
-
 import helion
 from helion._compiler.cute.cluster_online_pair import fuse_cluster_online_pair
 from helion._compiler.cute.duplicate_reduction_carries import (
@@ -27,6 +25,7 @@ from helion._compiler.cute.hoist_warp_reduce import validate_cluster_reduce_plac
 from helion._compiler.tile_strategy import NDTileStrategy
 from helion._testing import cpu_render_target
 from helion._testing.cute_cluster_pair_kernels import softmax_shifted_by_max_of_negated
+from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
 from helion._testing.cute_cluster_pair_kernels import (
     softmax_with_scalar_from_write_sweep,
 )
@@ -537,7 +536,12 @@ def test_default_settings_pair_with_exact_exponentials() -> None:
     assert "_pair_frame_0 = cutlass.Float32(0) if _pair_negative_inf_0 else mi" in code
     assert "v_5 = v_4 - _pair_frame_0" in code
     assert "v_12 = v_11 - mi\n" in code
-    assert "v_13 = cute.math.exp(cutlass.Float32(v_12))\n" in code
+    # ``cute_pair_lane_math`` is on where a config leaves it out: the exact
+    # exponential of two lanes a call.
+    assert (
+        "= _cute_exp_f32x2_parts(cutlass.Float32(v_12), cutlass.Float32(v_12_b))\n"
+        in code
+    )
     assert code.index("mi = _pair_gmax_0") < code.index("v_12 = v_11 - mi")
     for absent in (
         "_helion_scaled_",

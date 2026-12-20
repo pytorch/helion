@@ -14,13 +14,16 @@ import helion.language as hl
 import torch
 
 
+def _clamped_up(y, limit):
+    """Preserve NaNs in both the gate product and its gate gradient."""
+    return torch.clamp(y, -limit, limit) + 1.0
+
+
 def _activation_terms(x, y, clamped, alpha, limit, situ, gate_beta, up_beta, fast):
     """Compute the unrounded gate and the factors needed for its derivative."""
     if clamped:
-        # The native min/max select their numeric operand for unordered input.
-        g = torch.where(x < limit, x, limit)
-        y_lo = torch.where(y > -limit, y, -limit)
-        u = torch.where(y_lo < limit, y_lo, limit) + 1.0
+        g = torch.clamp_max(x, limit)
+        u = _clamped_up(y, limit)
         sigmoid_arg = alpha * g
     elif situ:
         # Torch decomposes division by a compile-time beta into reciprocal
@@ -52,7 +55,7 @@ def _activation_terms(x, y, clamped, alpha, limit, situ, gate_beta, up_beta, fas
         u = y
         sigmoid_arg = x
     if situ and gate_beta == 4.0:
-        s = 0.5 + tg / (1.0 + tg * tg)
+        s = 0.5 + tg / torch.addcmul(torch.full_like(tg, 1.0), tg, tg)
     elif fast:
         # Helion's FP32 sigmoid lowers to ex2.approx/rcp.approx.ftz.
         # Avoid globally enabling fast math: SiTU's tanhs are always precise.
@@ -86,6 +89,30 @@ def _fill_situ_bf16_factors(
         up_table[i] = u
 
 
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    fast_math=False,
+    cute_exact_division=True,
+    config=helion.Config(block_sizes=[]),
+)
+def _fill_swiglu_bf16_gate(
+    domain, gate_table, clamped: hl.constexpr, alpha: hl.constexpr, limit: hl.constexpr
+):
+    """Fill the FP32 gate factors read by the G8 projection.
+
+    `domain` holds all 65,536 BF16 encodings, with bit pattern i at
+    position i. The projection uses the same clamped mode and coefficients.
+    """
+    for i in hl.tile(domain.numel(), block_size=256):
+        value = domain[i].float()
+        # The SiTU coefficients are unused for ordinary and clamped SwiGLU.
+        _, _, gate, _, _, _ = _activation_terms(
+            value, value, clamped, alpha, limit, False, 4.0, 25.0, False
+        )
+        gate_table[i] = gate
+
+
 def _gradient_pair(x, y, dz, u, s, gate, sigmoid_arg, tg, tu, clamped, limit, situ):
     """Differentiate one gate/up pair with the native operation and rounding order."""
     if clamped:
@@ -98,7 +125,7 @@ def _gradient_pair(x, y, dz, u, s, gate, sigmoid_arg, tg, tu, clamped, limit, si
             1,
         )
         dx = torch.where(x > limit, 0.0, (dz * u) * ds)
-        dy = torch.where((y > limit) | (y < -limit), 0.0, dz * gate)
+        dy = torch.where((y >= -limit) & (y <= limit), dz * gate, 0.0)
     elif situ:
         ds = (1.0 - tg * tg) * s + gate * (1.0 - s)
         dx = (dz * u) * ds

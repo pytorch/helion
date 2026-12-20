@@ -32,6 +32,7 @@ from helion._testing.row_iota_kernels import onehot_row_update
 from helion.autotuner.aot_compile import _standalone_call_key
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import OutputCodeOptions
 
 
@@ -1350,6 +1351,47 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         )
         self.assertEqual(run(*args), 2)
         self.assertIsNot(add_views.bind(args), bound)
+
+    @skipIfRefEager("Test checks generated code and bound kernel specialization")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfTileIR("TileIR loads views of inputs through pointers")
+    def test_first_binding_alignment_guards_join_a_schema_of_guard_facts(self):
+        """A bound kernel that no bind made generates its code, whose
+        broadcast of ``row`` is a shape guard: the guard facts become the
+        schema of a signature that has none.  The signature's first bind
+        adds the alignment guards of its trace to that schema, so a call
+        with a misaligned ``x`` rebinds and loads it through pointers."""
+
+        @helion.kernel(
+            config=helion.Config(block_sizes=[16, 16], indexing="tensor_descriptor"),
+            static_shapes=False,
+        )
+        def add_row(x: torch.Tensor, row: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.size()):
+                out[tile_m, tile_n] = x[tile_m, tile_n] + row[tile_m, tile_n]
+            return out
+
+        def run(x: torch.Tensor) -> int:
+            code, result = code_and_output(add_row, (x, row))
+            torch.testing.assert_close(result, x + row)
+            return code.count(get_tensor_descriptor_fn_name())
+
+        x = torch.randn(32, 64, device=DEVICE)
+        row = torch.randn(1, 64, device=DEVICE)
+        direct = BoundKernel(add_row, (x, row))
+        self.assertNotIn(direct._base_spec_key, add_row._specialize_extra)
+        direct.to_code()
+        self.assertTrue(add_row._specialize_extra[direct._base_spec_key])
+        self.assertGreater(run(x), 0)
+        bound = add_row.bind((x, row))
+        misaligned = torch.randn(32 * 64 + 1, device=DEVICE)[1:].view(32, 64)
+        self.assertNotEqual(misaligned.data_ptr() % 16, 0)
+        # Ahead of the launch: the aligned binding's code on this view is a
+        # CUDA misaligned address.
+        self.assertIsNot(add_row.bind((misaligned, row)), bound)
+        self.assertEqual(run(misaligned), 0)
+        self.assertIs(add_row.bind((x, row)), bound)
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_dynamic_output_falls_back(self):

@@ -46,6 +46,7 @@ KERNELS = [
     "rope",
     "rms_norm",
     "layer_norm",
+    "sum_cute",
     "softmax",
     "scaled_mm",
     "scale_mm_cute",

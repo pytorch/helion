@@ -7,7 +7,10 @@ the q and k projections, rotate it by its position, and hand the attention
 start .. start + R.
 
 - helion: ``head_rmsnorm_rope``, norm, rotation and transpose in one kernel.
-- mlx: ``mx.fast.rms_norm`` then ``mx.fast.rope`` on the transposed view.
+- mlx: ``mx.fast.rms_norm``, then ``mx.fast.rope`` on its [H, R, D] view,
+  which rope reads strided and writes as a new [H, R, D] array; the first
+  position comes as an int32 scalar (``offset``), as mlx-lm hands rope its
+  cache offset, so neither the offset nor the output takes a copy kernel.
 - torch_eager: ``F.rms_norm``, the rotation by cos/sin tables and a
   transpose; torch_compile fuses what it can.
 """
@@ -41,6 +44,7 @@ def inputs(case: Case, gen: torch.Generator) -> dict[str, torch.Tensor]:
         "w": (1 + 0.1 * torch.randn(d, generator=gen)).to(torch.float16),
         "pos": torch.arange(start, start + r, dtype=torch.int64),
         "inv_freq": inv_freq(d),
+        "offset": torch.tensor(start, dtype=torch.int32),
     }
 
 
@@ -60,7 +64,11 @@ def _rotate(n: torch.Tensor, pos: torch.Tensor, inv: torch.Tensor) -> torch.Tens
 
 
 def reference(
-    x: torch.Tensor, w: torch.Tensor, pos: torch.Tensor, inv: torch.Tensor
+    x: torch.Tensor,
+    w: torch.Tensor,
+    pos: torch.Tensor,
+    inv: torch.Tensor,
+    offset: torch.Tensor,
 ) -> torch.Tensor:
     x, w = f64(x, w)
     n = w * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS)
@@ -68,31 +76,40 @@ def reference(
 
 
 def eager(
-    x: torch.Tensor, w: torch.Tensor, pos: torch.Tensor, inv: torch.Tensor
+    x: torch.Tensor,
+    w: torch.Tensor,
+    pos: torch.Tensor,
+    inv: torch.Tensor,
+    offset: torch.Tensor,
 ) -> torch.Tensor:
     n = F.rms_norm(x, [x.shape[-1]], w, EPS).float()
     return _rotate(n, pos, inv).to(x.dtype).transpose(0, 1).contiguous()
 
 
 def helion(
-    x: torch.Tensor, w: torch.Tensor, pos: torch.Tensor, inv: torch.Tensor
+    x: torch.Tensor,
+    w: torch.Tensor,
+    pos: torch.Tensor,
+    inv: torch.Tensor,
+    offset: torch.Tensor,
 ) -> torch.Tensor:
     r, h, d = x.shape
     out = head_rmsnorm_rope(x.view(r, h, 2, d // 2), w.view(2, d // 2), pos, inv, EPS)
     return out.view(h, r, d)
 
 
-def mlx(x: mx.array, w: mx.array, pos: mx.array, inv: mx.array) -> mx.array:
+def mlx(
+    x: mx.array, w: mx.array, pos: mx.array, inv: mx.array, offset: mx.array
+) -> mx.array:
     import mlx.core as mx
 
     n = mx.fast.rms_norm(x, w, EPS)
-    # [1, H, R, D]: rope rotates the second-to-last axis' positions.
-    rot = mx.fast.rope(
-        n.transpose(1, 0, 2)[None],
+    # [H, R, D]: rope rotates the second-to-last axis' positions.
+    return mx.fast.rope(
+        n.swapaxes(0, 1),
         x.shape[-1],
         traditional=False,
         base=BASE,
         scale=1.0,
-        offset=pos[0],
+        offset=offset,
     )
-    return rot[0]

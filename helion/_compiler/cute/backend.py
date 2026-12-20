@@ -299,10 +299,19 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_ctc_ldg_f32x2_to_fp16x2",
         "_cute_ctc_stg_u32x4",
         "_cute_i8x8_to_bf16x8",
+        "_cute_i8x16_to_bf16x16",
         "_cute_u4sym_x8_to_bf16x8",
+        "_cute_u4sym_x16_to_bf16x16",
         "_cute_u4_x8_to_bf16x8_bias128",
+        "_cute_u4_x16_to_bf16x16_bias128",
         "_cute_e4m3x8_to_f32x8",
+        "_cute_e4m3x16_to_f32x16",
         "_cute_f32x8_to_bf16x8",
+        "_cute_ldsm_x2_trans_b8",
+        "_cute_i8x4_word_to_bf16x4",
+        "_cute_e4m3x4_word_to_f32x4",
+        "_cute_bf16x4_to_i32x2",
+        "_cute_tmem_st_16x256b_x2",
         "_cute_cpasync_bulk_s2cluster",
     }
 )
@@ -699,6 +708,7 @@ def _detect_mma_loop(
     from ..device_ir import ForLoopGraphInfo
     from ..host_function import HostFunction
     from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
 
     # MMA lowering currently relies on a single grid state that carries
@@ -744,7 +754,10 @@ def _detect_mma_loop(
             ):
                 if not _padded_operand_mma_admitted(fn, candidate):
                     continue
-                if candidate.operands.prologue is not None:
+                if (
+                    candidate.operands.prologue is not None
+                    or candidate.side_k_reduction is not None
+                ):
                     bm = fn.resolved_block_size(candidate.operands.m_block_id)
                     bn = fn.resolved_block_size(candidate.operands.n_block_id)
                     bk = fn.resolved_block_size(candidate.operands.k_block_id)
@@ -752,7 +765,18 @@ def _detect_mma_loop(
                         isinstance(bm, int)
                         and isinstance(bn, int)
                         and isinstance(bk, int)
-                        and _tcgen05_operand_prologue_planned(
+                    ):
+                        continue
+                    if (
+                        candidate.operands.prologue is not None
+                        and not _tcgen05_operand_prologue_planned(
+                            fn, candidate, bm=bm, bn=bn, bk=bk
+                        )
+                    ):
+                        continue
+                    if (
+                        candidate.side_k_reduction is not None
+                        and not _tcgen05_side_k_reduction_planned(
                             fn, candidate, bm=bm, bn=bn, bk=bk
                         )
                     ):
@@ -974,6 +998,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import _tcgen05_operand_prologue_planned
     from .cute_mma import _tcgen05_padded_operand_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -1188,6 +1213,13 @@ def _detect_specialized_mma_loop(
         if (
             candidate.operands.prologue is not None
             and not _tcgen05_operand_prologue_planned(
+                fn, candidate, bm=bm, bn=bn, bk=cand_bk
+            )
+        ):
+            continue
+        if (
+            candidate.side_k_reduction is not None
+            and not _tcgen05_side_k_reduction_planned(
                 fn, candidate, bm=bm, bn=bn, bk=cand_bk
             )
         ):
@@ -1690,6 +1722,7 @@ def _loop_may_use_mma(
     has a matmul the MMA lowering admits."""
     from ..device_ir import iter_loop_graph_nodes
     from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
 
     for node in iter_loop_graph_nodes(fn, block_ids):
@@ -1701,15 +1734,27 @@ def _loop_may_use_mma(
         ):
             if not _padded_operand_mma_admitted(fn, candidate):
                 continue
-            if candidate.operands.prologue is not None:
+            if (
+                candidate.operands.prologue is not None
+                or candidate.side_k_reduction is not None
+            ):
                 bm = fn.resolved_block_size(candidate.operands.m_block_id)
                 bn = fn.resolved_block_size(candidate.operands.n_block_id)
                 bk = fn.resolved_block_size(candidate.operands.k_block_id)
                 if not (
-                    isinstance(bm, int)
-                    and isinstance(bn, int)
-                    and isinstance(bk, int)
-                    and _tcgen05_operand_prologue_planned(
+                    isinstance(bm, int) and isinstance(bn, int) and isinstance(bk, int)
+                ):
+                    continue
+                if (
+                    candidate.operands.prologue is not None
+                    and not _tcgen05_operand_prologue_planned(
+                        fn, candidate, bm=bm, bn=bn, bk=bk
+                    )
+                ):
+                    continue
+                if (
+                    candidate.side_k_reduction is not None
+                    and not _tcgen05_side_k_reduction_planned(
                         fn, candidate, bm=bm, bn=bn, bk=bk
                     )
                 ):
@@ -1897,7 +1942,8 @@ class CuteBackend(Backend):
         the elements of its O output itself, with the streaming operator of
         its own template (``_paged_attention_io.store_output_rows``), and
         the same reader knows that kernel by the policy its call of the body
-        names.
+        names. Ragged-K grouped GEMM also follows the rule when its
+        embedded TMA output copy requests L2 evict-first.
 
         The direction is fixed, so this is a tie break with a bounded loss
         and not a claim that default stores are faster: it acts only
@@ -2472,6 +2518,16 @@ class CuteBackend(Backend):
                 priors["cute_mma_dag"] = weighted_choice({"warp": 4.0, "off": 1.0})
         return priors
 
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        # CuTe's options change with its design: a winner that an earlier
+        # version saved and this one refuses is a cache miss, which is tuned
+        # again, rather than a config that fails every call.
+        try:
+            spec.normalized_config(config)
+        except exc.InvalidConfig:
+            return True
+        return False
+
     def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
         from .autotune.config_keys import GRID_INIT_KEY
         from .cooperative_grid_init import grid_init_schedule
@@ -2639,6 +2695,14 @@ class CuteBackend(Backend):
                 ]
             except (KeyError, IndexError):
                 return True
+        for block_id in facts.configured_blocks:
+            # The blocks the configured rdims are multiples of.
+            try:
+                sizes[block_id] = block_sizes[
+                    config_spec.block_sizes.block_id_to_index(block_id)
+                ]
+            except (KeyError, IndexError):
+                return True
         if (
             apply_mma_dag_cluster(
                 facts,
@@ -2790,15 +2854,27 @@ class CuteBackend(Backend):
         operand_env: Mapping[torch.fx.Node, object],
     ) -> object | None:
         from ...language import _tracing_ops
+        from ...language import memory_ops as lang_memory_ops
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
         from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
         cute_state = cg.device_function.cute_state
-        if node in cute_state.tcgen05.prologue_suppressed_nodes:
-            if node.op == "call_function" and node.target is _tracing_ops._if:
+        if (
+            node in cute_state.tcgen05.prologue_suppressed_nodes
+            or node in cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes
+        ):
+            if (
+                node in cute_state.tcgen05.prologue_suppressed_nodes
+                and node.op == "call_function"
+                and node.target is _tracing_ops._if
+            ):
                 return []
+            return expr_from_string("cutlass.Float32(0.0)")
+        if node in cute_state.tcgen05.side_k_reduction_suppressed_root_nodes:
+            if node.op == "call_function" and node.target is lang_memory_ops.store:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
             return expr_from_string("cutlass.Float32(0.0)")
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
             staged = cute_state.tcgen05_staged_epilogue(
@@ -3191,12 +3267,12 @@ class CuteBackend(Backend):
             strides or bound base pointers fail the TensorMap proof through
             a host copy so the tcgen05 pipeline keeps its TMA producers.
         """
+        from ..compile_environment import CompileEnvironment
         from .online_to_3pass import rewrite_online_to_3pass
 
-        rewritten = rewrite_online_to_3pass(hf)
-        from ..compile_environment import CompileEnvironment
-
-        plan = cute_env_state(CompileEnvironment.current()).fission_plan
+        state = cute_env_state(CompileEnvironment.current())
+        rewritten = rewrite_online_to_3pass(hf, state=state)
+        plan = state.fission_plan
         if plan is not None:
             from .materialized_fission import apply_materialized_fission
 
@@ -3614,7 +3690,9 @@ class CuteBackend(Backend):
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
     ) -> list[Config]:
+        from .autotune.heuristics import CuteCollectiveMatmulHeuristic
         from .autotune.heuristics import postprocess_seed_configs
+        from .autotune.heuristics.cute_matmul_lead_seeds import mark_matmul_lead_seeds
         from .pdl_ops import config_conflicts_with_required_owner
         from .scalar_fragment_assertion import requires_assertion_owner
 
@@ -3637,12 +3715,24 @@ class CuteBackend(Backend):
             from .tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
             from .tcgen05_config.surface import scalar_offset_pair_config
 
-            return [
+            configs = [
                 type(seed).from_dict({**seed.config, GROUPED_SPECIALIZED_INT: True})
                 if scalar_offset_pair_config(spec.tcgen05, seed.config)
                 else seed
                 for seed in configs
             ]
+        # Last of the filters: the gathered pipeline's knobs open on the
+        # gathered seeds that every step above left in the list.
+        configs = CuteCollectiveMatmulHeuristic.withhold_unproved_gathered_seeds(
+            env, device_ir, configs
+        )
+        # The list and the promoted default are final here (the filters above
+        # can drop seeds and the default, and the grouped offset pair's tag
+        # replaces the seeds it marks): which of the matmul lists' seeds
+        # lead.  (A seed that the heuristics' postprocessing names as it
+        # appends it, the two-group GELU seed, was named ahead of the
+        # filters.)
+        mark_matmul_lead_seeds(env, device_ir, configs)
         return configs
 
     def register_coverage_groups(
@@ -4142,6 +4232,73 @@ class CuteBackend(Backend):
     # multi-second launches). Event timing avoids charging per-launch host
     # overhead to the kernel, which the wall path does.
 
+    def default_autotuner(
+        self, bound_kernel: BoundKernel[Any]
+    ) -> tuple[str, Mapping[str, object]] | None:
+        """At ``autotune_effort="quick"``: HeuristicSearch with the full
+        effort's budget of timed configs (``HEURISTIC_SEARCH_DEFAULTS``, 100),
+        under the time budget that ``autotune`` gives an effort below
+        ``full``. Two kinds of kernel keep LFBOTreeSearch (``None``):
+
+        - the kernel of a ``torch.distributed`` process group: HeuristicSearch
+          has not been run across real ranks;
+        - a kernel that another kernel of its sequence runs right behind
+          (``benchmark_prelude.followed_in_sequence``, the mark that
+          helion.inductor gives a kernel of a compiled graph which the next
+          kernel's first call is timed behind, or which the graph calls
+          back to back; it is set around this call
+          in the process that runs the graph and in the tuner process
+          alike, so both build the same search). LFBOTreeSearch's final
+          verification (``final_rebenchmark_best``) times the releasing twin
+          of such a kernel's fastest finalist and prefers a releasing config
+          within a wider band, because the kernel's own timing cannot see
+          what its release saves the kernel launched behind it. (A search
+          keeps ``cute_pdl`` off for a threaded resident or reload
+          reduction sequence, so a finalist that is one has no twin to
+          time.)
+          HeuristicSearch reads the mark nowhere, and no kernel of the
+          measurement behind this default carried it. A helion.inductor
+          kernel without the mark, the last or only kernel of its graph
+          among them unless the graph calls it back to back, gets the
+          answer above.
+
+        The answer chooses the search that runs, not the result a kernel
+        uses. An ordinary kernel's cache entry names neither its search nor
+        the mark (``local_cache._search_and_timing_policy_hash``; a flash
+        kernel's names the search), so a result that a search outside the
+        mark stored is a hit under it, and is used as stored, where the
+        rest of the key is the same. The key also names the kernels that a
+        search is timed behind (``BenchmarkPrelude.fingerprint``): this is
+        a graph's first kernel that was tuned on its own, or a later kernel
+        whose result was stored behind the same kernels in another graph.
+        That was so before this default as well: both searches were
+        LFBOTreeSearch then, and the entry of the one outside the mark had
+        no releasing twin either. What is new is that such an entry can be
+        HeuristicSearch's.
+
+        docs/api/autotuner.md ("The default search at quick effort on
+        CuTe") has what was measured, on B200s against LFBOTreeSearch at
+        quick effort, and what this default changes for a kernel. The
+        measured search is this one run by name at full effort, which
+        differs from the default in the effort's re-timing threshold.
+        HeuristicSearch reads it in one place, as one term of the cutoff of
+        the first readings that are read again when a search changes timers
+        (``PopulationBasedSearch._settled_reach``); the section says from
+        which readings that term decides.
+        ``HELION_AUTOTUNER=LFBOTreeSearch`` is the search that quick effort
+        ran until then.
+        """
+        from ...autotuner.benchmark_prelude import is_followed_in_sequence
+        from ...autotuner.effort_profile import HEURISTIC_SEARCH_DEFAULTS
+
+        if (
+            bound_kernel.settings.autotune_effort != "quick"
+            or bound_kernel.env.process_group_name is not None
+            or is_followed_in_sequence()
+        ):
+            return None
+        return "HeuristicSearch", dataclasses.asdict(HEURISTIC_SEARCH_DEFAULTS)
+
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],
@@ -4244,25 +4401,69 @@ class CuteBackend(Backend):
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "i8x8_to_bf16x8 as _cute_i8x8_to_bf16x8"
             ),
+            "_cute_i8x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x16_to_bf16x16 as _cute_i8x16_to_bf16x16"
+            ),
             "_cute_u4sym_x8_to_bf16x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "u4sym_x8_to_bf16x8 as _cute_u4sym_x8_to_bf16x8"
+            ),
+            "_cute_u4sym_x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4sym_x16_to_bf16x16 as _cute_u4sym_x16_to_bf16x16"
             ),
             "_cute_u4_x8_to_bf16x8_bias128": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "u4_x8_to_bf16x8_bias128 as _cute_u4_x8_to_bf16x8_bias128"
             ),
+            "_cute_u4_x16_to_bf16x16_bias128": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4_x16_to_bf16x16_bias128 as _cute_u4_x16_to_bf16x16_bias128"
+            ),
             "_cute_e4m3x8_to_f32x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "e4m3x8_to_f32x8 as _cute_e4m3x8_to_f32x8"
+            ),
+            "_cute_e4m3x16_to_f32x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x16_to_f32x16 as _cute_e4m3x16_to_f32x16"
             ),
             "_cute_f32x8_to_bf16x8": (
                 "from helion._compiler.cute.tcgen05.prologue_math import "
                 "f32x8_to_bf16x8 as _cute_f32x8_to_bf16x8"
             ),
+            "_cute_ldsm_x2_trans_b8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "ldsm_x2_trans_b8 as _cute_ldsm_x2_trans_b8"
+            ),
+            "_cute_i8x4_word_to_bf16x4": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x4_word_to_bf16x4 as _cute_i8x4_word_to_bf16x4"
+            ),
+            "_cute_e4m3x4_word_to_f32x4": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x4_word_to_f32x4 as _cute_e4m3x4_word_to_f32x4"
+            ),
+            "_cute_bf16x4_to_i32x2": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "bf16x4_to_i32x2 as _cute_bf16x4_to_i32x2"
+            ),
+            "_cute_tmem_st_16x256b_x2": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "tmem_st_16x256b_x2 as _cute_tmem_st_16x256b_x2"
+            ),
             "_cute_cpasync_bulk_s2cluster": (
                 "from helion._compiler.cute._flash_runtime import "
                 "cpasync_bulk_s2cluster as _cute_cpasync_bulk_s2cluster"
+            ),
+            "_cute_tma_l2_evict_first": (
+                "from helion._compiler.cute.device.ptx import "
+                "l2_policy_evict_first as _cute_tma_l2_evict_first"
+            ),
+            "_cute_tma_l2_evict_last": (
+                "from helion._compiler.cute.device.ptx import "
+                "l2_policy_evict_last as _cute_tma_l2_evict_last"
             ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -4428,6 +4629,12 @@ class CuteBackend(Backend):
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",
             "_cute_atomic_warp_fetch_add_int32": "from helion._compiler.cute.warp_atomic_runtime import warp_fetch_add_int32 as _cute_atomic_warp_fetch_add_int32",
+            "_cute_ld_acquire_gpu_u32": "from helion._compiler.cute.device.ptx import ld_acquire_gpu_u32 as _cute_ld_acquire_gpu_u32",
+            "_cute_st_release_gpu_u32": "from helion._compiler.cute.device.ptx import st_release_gpu_u32 as _cute_st_release_gpu_u32",
+            "_cute_st_relaxed_gpu_u32": "from helion._compiler.cute.device.ptx import st_relaxed_gpu_u32 as _cute_st_relaxed_gpu_u32",
+            "_cute_atom_add_acq_rel_gpu_u32": "from helion._compiler.cute.device.ptx import atom_add_acq_rel_gpu_u32 as _cute_atom_add_acq_rel_gpu_u32",
+            "_cute_ld_relaxed_gpu_f32": "from helion._compiler.cute.device.ptx import ld_relaxed_gpu_f32 as _cute_ld_relaxed_gpu_f32",
+            "_cute_st_relaxed_gpu_f32": "from helion._compiler.cute.device.ptx import st_relaxed_gpu_f32 as _cute_st_relaxed_gpu_f32",
         }
 
     def flat_tile_coordinate_expr(
@@ -7264,7 +7471,12 @@ class CuteBackend(Backend):
         statements = lower_host_sums(host, statements, layout)
         statements = lower_host_zero_fills(host, statements, env, fn.config)
         fill_kernels: list[ast.AST] = []
-        dependent = zero_fill_launches_apply(fn, env, fn.config)
+        # False in a stage of a bundle of separately launched roots, whose
+        # fills are its wrapper's.  A copy kernel in such a stage (none is
+        # built with a staged operand today) then launches as an ordinary
+        # kernel, which the stage's kernel waits for: the order of the
+        # dependent launch without its overlap.
+        dependent = zero_fill_launches_apply(host, fn, env, fn.config)
         if dependent:
             # The zero fills that survive the elision launch as
             # dependent fill kernels ahead of this (``cute_pdl``)

@@ -20,7 +20,17 @@ from .arg_signature import tensor_map_describes
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Mapping
     from collections.abc import Sequence
+
+
+def uses_dedicated_mxfp8_consumer(plan: Mapping[str, object]) -> bool:
+    """Whether this plan runs the dedicated, single-matrix MXFP8 pipeline."""
+    return (
+        plan.get("format") == "mxfp8"
+        and "block_scaled_batch_size" not in plan
+        and plan.get("fused") is None
+    )
 
 
 def plan_int_value(plan: dict[str, object], key: str) -> int:
@@ -660,7 +670,16 @@ def tcgen05_static_tensor_maps(
             for index in cast("Sequence[int]", plan.get("lhs_member_idxs") or ())
         )
         if prologue_side in ("A", "B", "AB"):
-            if prologue_raw_mode not in ("ldg", "row_gather", "tma_shifted"):
+            raw_uses_tma = prologue_raw_mode not in ("row_gather", "tma_shifted") and (
+                prologue_raw_mode != "ldg"
+                or (
+                    bool(plan.get("a_source_tmem"))
+                    and prologue_side == "A"
+                    and plan.get("prologue_raw_major", "k") == "k"
+                    and not bool(plan.get("prologue_is_packed_int4"))
+                )
+            )
+            if raw_uses_tma:
                 raw_idx = _plan_argument(plan, "prologue_raw_arg_idx")
                 if raw_idx is not None:
                     raw_order = _plan_order(plan, "prologue_raw_tma_order") or (0, 1)
@@ -710,6 +729,14 @@ def tcgen05_static_tensor_maps(
                     maps.append(
                         Tcgen05StaticTensorMap("A/B", s_idx, s_staged, len(s_order))
                     )
+            # TMEM-A TMA-staged 1-D K-vectors: rank-1, contiguous on dim 0,
+            # 16-byte aligned base.
+            for kv_entry in cast(
+                "Sequence[dict[str, object]]", plan.get("prologue_a_kvecs") or ()
+            ):
+                kv_idx = _plan_argument(kv_entry, "arg_idx")
+                if kv_idx is not None:
+                    maps.append(Tcgen05StaticTensorMap("A/B", kv_idx, 0, 1))
         return tuple(maps)
     if kind == "tcgen05_d_tma":
         # The view of ``emit_d_tma``: (M, N[, L]) of the MMA's orientation,

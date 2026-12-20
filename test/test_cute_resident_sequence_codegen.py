@@ -128,7 +128,7 @@ def test_original_sequence_seeds_roundtrip_and_emit(
             assert "sequence_acc" in source
             assert "_helion_sequence_reduce" not in source
             if kind == "softmax" and online_rewrite:
-                # Independent max/first-tile-max/sum sweeps do not require
+                # Independent max and sum sweeps do not require
                 # the dependent-phase register cache. Keep the original
                 # resident assertion below for every rewrite-disabled seed,
                 # and check the full active-rewrite reduction schedule here.
@@ -148,7 +148,7 @@ def test_original_sequence_seeds_roundtrip_and_emit(
                         or ast.unparse(node.func).startswith("_cute_grouped_reduce_")
                     )
                 ]
-                assert len(reductions) == 3
+                assert len(reductions) == 2
                 for reduction in reductions:
                     current: ast.AST = reduction
                     while current in parents:

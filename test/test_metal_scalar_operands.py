@@ -1,7 +1,6 @@
 """Scalar operands of float16 and bfloat16 ops in Metal kernels, rendered on
 CPU: the inputs are fake MPS tensors, so the kernel's device, not a Metal
-GPU, decides how Inductor lowers a literal
-(``MetalBackend.inductor_lowering_context``).  The bfloat conversions of a
+GPU, decides how Inductor lowers a literal.  The bfloat conversions of a
 kernel argument (``lane_fold.round_bf16_scalar_casts``) render from CPU
 tensors.  ``test_metal_scalar_operands_mps.py`` runs them on MPS."""
 
@@ -9,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch._dynamo import utils as dynamo_utils
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
@@ -49,6 +49,23 @@ def _converted_argument(x: torch.Tensor, s: float) -> torch.Tensor:
 def _fake_mps(dtype: torch.dtype) -> torch.Tensor:
     with FakeTensorMode():
         return torch.empty(16, 64, dtype=dtype, device=torch.device("mps"))
+
+
+def test_metal_experimental_warning_recommends_pytorch_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dynamo_utils, "warn_once_cache", set())
+    monkeypatch.setattr(torch, "__version__", "2.15.0")
+    kernel = helion.kernel(
+        _add_one.fn, backend="metal", static_shapes=True, ref_mode=helion.RefMode.OFF
+    )
+    with pytest.warns(
+        UserWarning, match=r"experimental.*PyTorch 2\.16 or newer.*older versions"
+    ) as caught:
+        first = kernel.bind((torch.zeros(4, 4),))
+        second = kernel.bind((torch.zeros(8, 4),))
+    assert first is not second
+    assert len(caught) == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

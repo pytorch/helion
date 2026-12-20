@@ -1040,6 +1040,13 @@ def _remember_worker_message(err: BaseException, message: str) -> None:
     _exception_attributes(err)[_WORKER_MESSAGE] = message
 
 
+def restored_from_worker(err: BaseException) -> bool:
+    """Whether ``err`` was raised in a benchmark worker and restored here
+    (``benchmark_worker._WorkerFailure.restore`` keeps the worker's text on
+    every ``Exception`` it restores)."""
+    return _WORKER_MESSAGE in _exception_attributes(err)
+
+
 def runtime_error_message(err: BaseException) -> str:
     """Read a runtime diagnostic even when an SDK or user formatter raises."""
     message = _exception_attributes(err).get(_WORKER_MESSAGE)

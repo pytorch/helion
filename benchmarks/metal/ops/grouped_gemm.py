@@ -11,6 +11,13 @@ Here the same tiles are one ``hl.grid`` of (group, M tile, N tile) work
 items, which the config's ``pid_type`` runs flat or as persistent workers and
 ``num_sm_multiplier`` sizes.  The tile body is the example's.  It is ordinary
 Helion with nothing backend-specific, and the example itself is unchanged.
+
+The kernel reads where each group's rows start in their concatenation, the
+int32 ``offsets`` [G + 1].  They depend only on the groups' sizes, so they are
+an input built outside timing: MLX's formulation (one concatenation, one GEMM)
+needs no such table, and building it in every call would time a host-to-device
+copy that only Helion's side makes.  The other providers ignore it.  Helion's
+call still concatenates the groups, as MLX's does.
 """
 
 from __future__ import annotations
@@ -40,33 +47,32 @@ def inputs(case: Case, gen: torch.Generator) -> dict[str, torch.Tensor]:
         f"a{i}": torch.rand(n, n, generator=gen, dtype=torch.bfloat16) for i in range(g)
     }
     host["b"] = torch.rand(n, n, generator=gen, dtype=torch.bfloat16)
+    # Each group's first row in the concatenation, and the rows' end.
+    starts = [0]
+    for i in range(g):
+        starts.append(starts[-1] + host[f"a{i}"].size(0))
+    host["offsets"] = torch.tensor(starts, dtype=torch.int32)
     return host
 
 
 def reference(*args: torch.Tensor) -> torch.Tensor:
-    *groups, b = args
+    *groups, b, _offsets = args
     b = b.to("mps", torch.float32)
     return torch.cat([a.to("mps", torch.float32) @ b for a in groups]).cpu()
 
 
 def eager(*args: torch.Tensor) -> torch.Tensor:
-    *groups, b = args
+    *groups, b, _offsets = args
     return _reference_grouped_gemm(list(groups), [b] * len(groups))
 
 
 def helion(*args: torch.Tensor) -> torch.Tensor:
-    *groups, b = args
-    starts = [0]
-    for a in groups:
-        starts.append(starts[-1] + a.size(0))
-    # A blocking host-to-device copy would wait for all queued GPU work; the
-    # offsets are only read by the kernel queued after it.
-    offsets = torch.tensor(starts, dtype=torch.int32).to(b.device, non_blocking=True)
+    *groups, b, offsets = args
     return grouped_gemm_jagged_grid(torch.cat(groups), b, offsets)
 
 
 def mlx(*args: mx.array) -> mx.array:
     import mlx.core as mx
 
-    *groups, b = args
+    *groups, b, _offsets = args
     return mx.concatenate(groups) @ b

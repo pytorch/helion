@@ -19,6 +19,7 @@ from helion._testing import assert_ref_eager_mode
 from helion._testing import onlyBackends
 import helion.language as hl
 from helion.runtime.ref_mode import RefModeContext
+from helion.runtime.ref_mode import RefModeTorchFunctionMode
 
 
 def _broadcast_index_forms(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
@@ -1036,6 +1037,129 @@ def _atomic_xchg_through_a_gathered_row(
 
 @onlyBackends(["triton", "cute"])
 class TestRefEagerMisc(TestCase):
+    @pytest.mark.cpu_only
+    def test_masked_tail_reduces_live_lanes_only(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            low = torch.empty(5)
+            high = torch.empty(5)
+            total = torch.empty(5)
+            for t in hl.tile(5, block_size=4):
+                lane = hl.arange(t.block_size)
+                v = hl.load(x, [t], extra_mask=lane >= 0)
+                low[t] = v.amin()
+                high[t] = (-v).amax()
+                total[t] = v.sum()
+            return low, high, total
+
+        for size in (1, 5):
+            low, high, total = read(torch.ones(size))
+            torch.testing.assert_close(low, torch.ones(5))
+            torch.testing.assert_close(high, -torch.ones(5))
+            torch.testing.assert_close(total, torch.tensor([4.0, 4.0, 4.0, 4.0, 1.0]))
+
+    @pytest.mark.cpu_only
+    def test_singleton_tile_load_clips_a_block_mask(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty(n, dtype=x.dtype)
+            for t in hl.tile(n, block_size=4):
+                mask = t.begin + hl.arange(t.block_size) >= n
+                out[t] = hl.load(x, [t], extra_mask=mask).sum()
+            return out
+
+        for n in (5, 6, 7):
+            for size in (1, n):
+                torch.testing.assert_close(read(torch.ones(size), n), torch.zeros(n))
+
+    @pytest.mark.cpu_only
+    def test_singleton_tile_load_clips_a_mask_around_broadcast_indices(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(3, 5)
+            for i, j in hl.tile([3, 5], block_size=[4, 4]):
+                r = hl.arange(2)
+                mask = (hl.arange(i.block_size)[:, None, None, None] < 3) & (
+                    j.begin + hl.arange(j.block_size)[None, None, None, :] >= 5
+                )
+                values = hl.load(x, [i, r[:, None], r[None, :], j], extra_mask=mask)
+                out[i, j] = values.sum()
+            return out
+
+        torch.testing.assert_close(read(torch.ones(1, 2, 2, 1)), torch.zeros(3, 5))
+
+    @pytest.mark.cpu_only
+    def test_singleton_tile_load_copies_inference_tensors(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(4)
+            for t in hl.tile(4, block_size=4):
+                v = x[t]
+                v += 1
+                out[t] = v
+            return out
+
+        with torch.inference_mode():
+            for size in (1, 4):
+                x = torch.ones(size)
+                torch.testing.assert_close(read(x), torch.full((4,), 2.0))
+                torch.testing.assert_close(x, torch.ones(size))
+
+    @pytest.mark.cpu_only
+    def test_tile_load_broadcasts_a_singleton_on_each_live_lane(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(
+            x: torch.Tensor, keep: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            plain = torch.zeros_like(keep, dtype=x.dtype)
+            loaded = torch.zeros_like(plain)
+            masked = torch.zeros_like(plain)
+            for t in hl.tile(1, keep.size(0), block_size=4):
+                plain[t] = x[t].cumsum(0)
+                loaded[t] = hl.load(x, [t]).cumsum(0)
+                masked[t] = hl.load(x, [t], extra_mask=keep[t]).cumsum(0)
+            return plain, loaded, masked
+
+        x = torch.tensor([3.0])
+        keep = torch.tensor([False, True, False, True, True, False, True])
+        plain, loaded, masked = read(x, keep)
+        expected = torch.tensor([0.0, 3.0, 6.0, 9.0, 12.0, 3.0, 6.0])
+        torch.testing.assert_close(plain, expected)
+        torch.testing.assert_close(loaded, expected)
+        torch.testing.assert_close(
+            masked, torch.tensor([0.0, 3.0, 3.0, 6.0, 9.0, 0.0, 3.0])
+        )
+
+    @pytest.mark.cpu_only
+    def test_singleton_tile_load_keeps_new_axes_and_other_tiles(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(keep, dtype=x.dtype)
+            for rows, cols in hl.tile(keep.shape, block_size=[2, 4]):
+                values = hl.load(
+                    x, [None, rows, cols], extra_mask=keep[rows, cols][None, :, :]
+                )
+                out[rows, cols] = values[0] + x[None, rows, cols][0]
+            return out
+
+        x = torch.arange(1, 6, dtype=torch.float32).view(1, 5)
+        keep = torch.arange(15).view(3, 5) % 3 == 1
+        torch.testing.assert_close(read(x, keep), torch.where(keep, x * 2, x))
+
+    @pytest.mark.cpu_only
+    def test_singleton_tile_load_does_not_expand_explicit_coordinates(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(keep, dtype=x.dtype)
+            for t in hl.tile(4, block_size=4):
+                out[t] = hl.load(x, [t.index], extra_mask=keep[t])
+            return out
+
+        x = torch.tensor([5.0])
+        torch.testing.assert_close(
+            read(x, torch.ones(4, dtype=torch.bool)), torch.tensor([5.0, 0.0, 0.0, 0.0])
+        )
+
     @pytest.mark.cpu_only
     def test_load_store_index_forms(self):
         """``hl.load``, ``hl.store`` and subscripts lay their result out as
@@ -2287,6 +2411,240 @@ class TestRefEagerMisc(TestCase):
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     @pytest.mark.cpu_only
+    def test_reshape_and_random_like_take_input_by_keyword(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(2, 8)
+            for t in hl.tile(8, block_size=4):
+                row = torch.reshape(input=x[t], shape=(t,))
+                out[0, t] = torch.rand_like(input=row)
+                out[1, t] = torch.randn_like(input=row)
+            return out
+
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(41)
+            y = read(torch.zeros(8))
+        self.assertTrue(torch.isfinite(y).all())
+        self.assertTrue(((y[0] >= 0) & (y[0] < 1)).all())
+        self.assertFalse(torch.equal(y[0], y[1]))
+
+    @pytest.mark.cpu_only
+    @unittest.skipUnless(
+        hasattr(torch.ops.aten.rand_like, "generator"), "requires rand_like.generator"
+    )
+    def test_keyword_input_aliases_and_generators(self):
+        x = torch.empty(6)
+        generator = torch.Generator().manual_seed(7)
+        expected = torch.Generator().manual_seed(7)
+        with RefModeTorchFunctionMode():
+            a = torch.rand_like(x=x, generator=generator)
+            b = torch.randn_like(a=x, generator=generator)
+            c = torch.rand(size=(6,), generator=generator)
+            d = torch.randn(6, generator=generator)
+            shaped = torch.reshape(x1=a, shape=(2, 3))
+        torch.testing.assert_close(a, torch.rand_like(x, generator=expected))
+        torch.testing.assert_close(b, torch.randn_like(x, generator=expected))
+        torch.testing.assert_close(c, torch.rand(6, generator=expected))
+        torch.testing.assert_close(d, torch.randn(6, generator=expected))
+        torch.testing.assert_close(shaped, a.reshape(2, 3))
+
+    @pytest.mark.cpu_only
+    def test_random_out_and_default_generator_preserve_seed_replay(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(
+            x: torch.Tensor, form: hl.constexpr
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            first = torch.empty_like(x)
+            if form == "out":
+                returned = torch.rand(8, out=first)
+                assert returned is first
+            elif form == "default":
+                first = torch.rand(8, generator=torch.default_generator)
+            else:
+                first = torch.rand(8)
+            second = torch.rand_like(input=x)
+            return first, second
+
+        with torch.random.fork_rng(devices=[]):
+            x = torch.zeros(8)
+            draws = []
+            for form in ("plain", "out", "default"):
+                torch.random.default_generator.manual_seed(41)
+                first, second = read(x, form)
+                draws.append((first, second, torch.random.get_rng_state()))
+            torch.testing.assert_close(draws[1], draws[0])
+            torch.testing.assert_close(draws[2], draws[0])
+
+    @pytest.mark.cpu_only
+    def test_reference_random_accepts_python_scalar_dtype(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return (
+                torch.rand(8, dtype=float, out=x),
+                torch.randn(8, dtype=float),
+                torch.rand_like(input=x, dtype=float),
+            )
+
+        with torch.random.fork_rng(devices=[]):
+            out = torch.zeros(8, dtype=torch.float64)
+            draws = read(out)
+            self.assertIs(draws[0], out)
+            for draw in draws:
+                self.assertEqual(draw.dtype, torch.float64)
+                self.assertTrue(torch.isfinite(draw).all())
+
+    @pytest.mark.cpu_only
+    def test_independent_cpu_generator_does_not_advance_default(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            generator = torch.Generator().manual_seed(23)
+            return torch.rand(x.shape, generator=generator)
+
+        state = torch.random.get_rng_state()
+        y = read(torch.zeros(8))
+        torch.testing.assert_close(
+            y, torch.rand(8, generator=torch.Generator().manual_seed(23))
+        )
+        torch.testing.assert_close(torch.random.get_rng_state(), state)
+
+    @pytest.mark.cpu_only
+    def test_random_out_checks_arguments_before_drawing(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor, key: hl.constexpr) -> torch.Tensor:
+            if key == "dtype":
+                return torch.rand(8, dtype=torch.float32, out=x)
+            if key == "device":
+                return torch.rand(8, device=torch.device("meta"), out=x)
+            return torch.rand(8, layout=torch.sparse_coo, out=x)
+
+        with torch.random.fork_rng(devices=[]):
+            state = torch.random.get_rng_state()
+            x = torch.zeros(8, dtype=torch.float64)
+            for key in ("dtype", "layout", "device"):
+                with self.assertRaisesRegex(RuntimeError, key):
+                    read(x, key)
+                torch.testing.assert_close(torch.random.get_rng_state(), state)
+                torch.testing.assert_close(x, torch.zeros_like(x))
+
+    @unittest.skipUnless(
+        DEVICE.type == "cuda" and torch.version.hip is None, "CUDA RNG"
+    )
+    def test_accelerator_generator_cannot_alias_seed_replay(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor, alias: hl.constexpr) -> torch.Tensor:
+            generator = torch.cuda.default_generators[x.device.index]
+            if alias:
+                generator = generator.graphsafe_get_state()
+            return torch.rand_like(input=x, generator=generator)
+
+        x = torch.zeros(8, device=DEVICE)
+        if not hasattr(torch.ops.aten.rand_like, "generator"):
+            self.skipTest("requires rand_like.generator")
+        self.assertEqual(read(x, False).shape, x.shape)
+        with self.assertRaisesRegex(NotImplementedError, "seed replay"):
+            read(x, True)
+
+    @pytest.mark.cpu_only
+    def test_keyword_reshape_refuses_a_partial_tile(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros(3)
+            for t in hl.tile(3, block_size=4):
+                out[t] = torch.reshape(input=x[t, :], shape=(t, -1)).sum(-1)
+            return out
+
+        with self.assertRaisesRegex(NotImplementedError, "partial tile"):
+            read(torch.arange(24.0).reshape(3, 8))
+
+    @pytest.mark.cpu_only
+    def test_mm_with_bias_keywords_and_output(self):
+        a = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        b = a.unsqueeze(0)
+        with RefModeTorchFunctionMode():
+            result = torch.addmm(input=a, mat1=a, mat2=a)
+            dest = torch.empty_like(b)
+            written = torch.baddbmm(b, batch1=b, batch2=b, alpha=2, out=dest)
+        torch.testing.assert_close(result, torch.addmm(a, a, a))
+        self.assertIs(written, dest)
+        torch.testing.assert_close(dest, torch.baddbmm(b, b, b, alpha=2))
+
+    @unittest.skipUnless(
+        DEVICE.type == "cuda"
+        and hasattr(torch.ops.aten.addmm, "dtype")
+        and hasattr(torch.ops.aten.baddbmm, "dtype"),
+        "requires CUDA out_dtype",
+    )
+    def test_mm_with_bias_output_dtype(self):
+        a = torch.ones(2, 2, dtype=torch.float16, device=DEVICE)
+        b = a.unsqueeze(0)
+        with RefModeTorchFunctionMode():
+            result = torch.addmm(a, mat1=a, mat2=a, out_dtype=torch.float32)
+            positional = torch.addmm(a, a, a, torch.float32)
+            mixed = torch.addmm(x=a.float(), mat1=a, mat2=a)
+            batched = torch.baddbmm(
+                input=b, batch1=b, batch2=b, out_dtype=torch.float32
+            )
+        torch.testing.assert_close(result, torch.full_like(a, 3.0, dtype=torch.float32))
+        torch.testing.assert_close(positional, result)
+        torch.testing.assert_close(mixed, result)
+        torch.testing.assert_close(batched, result.unsqueeze(0))
+
+    @unittest.skipUnless(DEVICE.type == "cuda", "requires CUDA")
+    def test_half_product_does_not_overflow_before_adding_bias(self):
+        a = torch.full((16, 16), 64.0, dtype=torch.float16, device=DEVICE)
+        bias = torch.full_like(a, -32768.0)
+
+        def check() -> None:
+            with RefModeTorchFunctionMode():
+                single = torch.addmm(input=bias, mat1=a, mat2=a)
+                batch = a.unsqueeze(0)
+                batched = torch.baddbmm(bias.unsqueeze(0), batch, batch)
+                mixed = torch.baddbmm(bias.float().unsqueeze(0), batch, batch)
+                legacy = torch.addmm(1, bias, a, a)
+                legacy_scaled = torch.baddbmm(
+                    0.25, bias.unsqueeze(0), 0.5, batch1=batch, batch2=batch
+                )
+                scaled = torch.baddbmm(
+                    input=bias.unsqueeze(0),
+                    batch1=a.unsqueeze(0),
+                    batch2=a.unsqueeze(0),
+                    alpha=0.5,
+                    beta=0.25,
+                )
+            torch.testing.assert_close(single, -bias)
+            torch.testing.assert_close(batched, -bias[None])
+            torch.testing.assert_close(mixed, -bias[None].float())
+            torch.testing.assert_close(legacy, single)
+            torch.testing.assert_close(scaled, torch.full_like(batched, 24576.0))
+            torch.testing.assert_close(legacy_scaled, scaled)
+
+        check()
+        matmul = torch.backends.cuda.matmul
+        if torch.version.hip is None and hasattr(matmul, "allow_fp16_accumulation"):
+            # Reproduce the H100 overflow on devices whose default GEMM
+            # algorithm would otherwise happen to keep the product finite.
+            saved = matmul.allow_fp16_accumulation
+            try:
+                matmul.allow_fp16_accumulation = True
+                with torch.autocast("cuda", dtype=torch.float16):
+                    check()
+            finally:
+                matmul.allow_fp16_accumulation = saved
+
+    @pytest.mark.cpu_only
+    def test_factories_take_size_by_keyword(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros(size=x.shape)
+            for t in hl.tile(x.size(0), block_size=4):
+                out[t] = torch.ones(size=[4]) + torch.full(size=(t,), fill_value=2.0)
+            return out
+
+        torch.testing.assert_close(read(torch.zeros(8)), torch.full((8,), 3.0))
+        with self.assertRaisesRegex(NotImplementedError, "partial tile"):
+            read(torch.zeros(7))
+
+    @pytest.mark.cpu_only
     def test_masked_load_from_empty_dim_reads_zeros(self):
         """A masked load whose index tensor or integer addresses a dim of
         size zero masks every element, and reads zeros rather than failing to
@@ -2419,6 +2777,127 @@ class TestRefEagerMisc(TestCase):
         out, out2 = kernel(x, w)
         torch.testing.assert_close(out, torch.where(x > 0, x, 0.0), rtol=0, atol=0)
         torch.testing.assert_close(out2, torch.where(w > 0, w, 0.0), rtol=0, atol=0)
+
+    def test_masked_store_value_with_leading_dims_of_one_element(self):
+        """A masked ``hl.store`` takes a value that has dims of one element
+        ahead of the stored elements' without them, as it takes its mask and
+        as compiled code takes the value: a value read over dims of one
+        element has them (``flags[row, :, :] + 1``).  The value is indexed
+        with the mask, and the store raised ``shape mismatch`` on such a
+        value.  The dims that a short subscript leaves alone stay the
+        value's."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_tiles(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=4):
+                first = tile.begin
+                hl.store(
+                    out,
+                    [tile],
+                    flags[first, :, :] + 1,
+                    extra_mask=flags[first, :, :] > 3,
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_at_loaded_rows(
+            out: torch.Tensor, rows: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            # A 0-d index tensor beside a mask and a value of one dim.
+            for tile in hl.tile(rows.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out,
+                    [rows[row]],
+                    flags[row, :, 0] + 1,
+                    extra_mask=flags[row, :, 0] > 3,
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_at_rows(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            # No index tensor: the value of two dims of one element is one
+            # element, under a 0-d mask.
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out, [row], flags[row, :, :] + 1, extra_mask=flags[row, 0, 0] > 3
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_rows(
+            out: torch.Tensor, src: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            # Tiles of one row: the value's leading dim is a row of the
+            # stored elements, and stays.
+            for tile in hl.tile(out.size(0), block_size=1):
+                hl.store(out, [tile], src[tile, :] + 1, extra_mask=keep[tile] > 0)
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_row_under_wide_mask(
+            out: torch.Tensor, src: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            # No index tensor and a mask of two elements, which then are the
+            # stored elements' dim: the value's row dim stays.
+            for _ in hl.grid(1):
+                hl.store(out, [0], src[:, :], extra_mask=keep[:] > 0)
+            return out
+
+        with assert_ref_eager_mode():
+            flags = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None, None]
+            first = torch.arange(8, device=DEVICE, dtype=torch.int32) // 4 * 4
+            zeros = torch.zeros(8, device=DEVICE, dtype=torch.int32)
+            torch.testing.assert_close(
+                store_tiles(zeros.clone(), flags), torch.where(first > 3, first + 1, 0)
+            )
+            rows = torch.tensor([7, 5, 3, 1, 6, 4, 2, 0], device=DEVICE)
+            expected = zeros.clone()
+            expected[rows[4:]] = flags[4:, 0, 0] + 1
+            torch.testing.assert_close(
+                store_at_loaded_rows(zeros.clone(), rows, flags), expected
+            )
+            rows = torch.arange(8, device=DEVICE, dtype=torch.int32)
+            torch.testing.assert_close(
+                store_at_rows(zeros.clone(), flags), torch.where(rows > 3, rows + 1, 0)
+            )
+            src = torch.arange(32, device=DEVICE, dtype=torch.int32).reshape(8, 4)
+            keep = torch.tensor([1, 0, 1, 1, 0, 0, 1, 0], device=DEVICE)
+            torch.testing.assert_close(
+                store_rows(torch.zeros_like(src), src, keep),
+                torch.where(keep[:, None] > 0, src + 1, 0),
+            )
+            src = torch.tensor([[7, 0]], device=DEVICE, dtype=torch.int32)
+            keep = torch.tensor([1, 0], device=DEVICE)
+            torch.testing.assert_close(
+                store_row_under_wide_mask(torch.zeros_like(src), src, keep), src
+            )
+
+    def test_load_mask_with_leading_dims_of_one_element(self):
+        """A masked ``hl.load`` takes a mask that has dims of one element
+        ahead of the loaded elements' without them, as the store takes its
+        mask and as compiled code takes this one: the value has the
+        elements' dims.  With the mask's dims it was ``[1, 4]`` beside a
+        tile of four, and its sum over the first dim the four elements."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def sum_tiles(
+            out: torch.Tensor, x: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=4):
+                first = tile.begin
+                kept = hl.load(x, [tile], extra_mask=flags[first, :, :] > 3)
+                out[tile] = kept.sum(0)
+            return out
+
+        with assert_ref_eager_mode():
+            x = torch.arange(1, 9, device=DEVICE, dtype=torch.int32)
+            flags = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None, None]
+            result = sum_tiles(torch.zeros_like(x), x, flags)
+            # The first tile's mask does not hold; the second sums 5..8.
+            expected = torch.tensor([0, 0, 0, 0, 26, 26, 26, 26], device=DEVICE)
+            torch.testing.assert_close(result, expected.to(torch.int32))
 
     @pytest.mark.cpu_only
     def test_store_through_none_refuses_a_value_of_too_few_dims(self):

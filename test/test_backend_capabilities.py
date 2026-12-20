@@ -203,11 +203,12 @@ class TestCapabilityHooks(unittest.TestCase):
 
     def test_transform_launch_grid_default_is_identity(self) -> None:
         grid = object()
+        # Triton's reads the device function's strategies for a split
+        # reduction (``reduction_split.py``); there is none here.
+        fn = SimpleNamespace(tile_strategy=SimpleNamespace(strategies=[]))
         for name, backend in _backends().items():
             if name != "cute":
-                self.assertIs(
-                    backend.transform_launch_grid(SimpleNamespace(), grid), grid
-                )
+                self.assertIs(backend.transform_launch_grid(fn, grid), grid)
 
     def test_codegen_hook_defaults_are_no_ops(self) -> None:
         """The hooks that replaced the CuTe branches of generate_ast,
@@ -226,8 +227,20 @@ class TestCapabilityHooks(unittest.TestCase):
         kernel's stores, which ``test_metal_repeated_loop.py`` tests, and its
         ``new_device_state`` starts them empty."""
         arg = SimpleNamespace()
+        # Triton's finalize_kernel_def reads the axes it narrows and whether
+        # the config folds a max and its exp-sum (``online_softmax.py``).
         ctx = SimpleNamespace(
-            device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
+            device_function=SimpleNamespace(
+                triton_unbounded_uint64_axes=set(),
+                config=SimpleNamespace(reduction_fusion=False),
+            )
+        )
+        # Triton's finalize_host_statements reads the device function's
+        # strategies for a split reduction (``reduction_split.py``).
+        codegen = SimpleNamespace(
+            device_function=SimpleNamespace(
+                tile_strategy=SimpleNamespace(strategies=[])
+            )
         )
         for name, backend in _backends().items():
             if name == "cute":
@@ -265,7 +278,7 @@ class TestCapabilityHooks(unittest.TestCase):
                 elif name not in ("gluon", "metal"):
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
-                result = backend.finalize_host_statements(arg, arg, statements)
+                result = backend.finalize_host_statements(codegen, arg, statements)
                 self.assertIs(result[0], statements)
                 self.assertEqual(result[1], [])
                 self.assertEqual(statements, [arg])

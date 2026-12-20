@@ -72,6 +72,7 @@ from .._compiler.loop_dependency_checker import target_tensor
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
     import helion
     from helion._compiler.loop_dependency_checker import MemoryEffect
@@ -1069,9 +1070,9 @@ def task_bytes(
             addresses = np.unique(
                 (addresses[:, None] + values[task][valid[task]][None, :]).reshape(-1)
             )
-        result.append(
-            np.unique((addresses[:, None] * layout.itemsize + lanes).reshape(-1))
-        )
+        # Sorted, distinct element offsets give sorted, distinct bytes: the
+        # bytes of one element end below the next element's.
+        result.append((addresses[:, None] * layout.itemsize + lanes).reshape(-1))
     return result, exact
 
 
@@ -1169,6 +1170,32 @@ def _masked(
         )
     except ValueError as error:
         raise Skip(f"a mask that does not broadcast to its access: {error}") from None
+
+
+def _read_only(values: np.ndarray) -> np.ndarray:
+    """``values``, marked read-only: the checker caches and shares it."""
+    values.flags.writeable = False
+    return values
+
+
+def _union(arrays: Sequence[np.ndarray]) -> np.ndarray:
+    """The sorted union of sorted, duplicate-free byte arrays (what
+    ``task_bytes`` gives per point), as ``np.unique`` of their concatenation
+    computes it: one array is returned as it is, the same array given again
+    (``task_bytes`` repeats one for every point) counts once, and the rest
+    are merged by a stable sort, which runs in about linear time over a few
+    sorted runs where ``np.unique``'s sort does not."""
+    distinct = list({id(array): array for array in arrays}.values())
+    if not distinct:
+        return np.zeros(0, np.int64)
+    if len(distinct) == 1:
+        return distinct[0]
+    merged = np.concatenate(distinct)
+    merged.sort(kind="stable")
+    keep = np.empty(merged.size, bool)
+    keep[:1] = True
+    np.not_equal(merged[1:], merged[:-1], out=keep[1:])
+    return merged[keep]
 
 
 def overlap_matrix(rows: list[np.ndarray], columns: list[np.ndarray]) -> np.ndarray:
@@ -1345,6 +1372,10 @@ class _Oracle:
         self.root_domains = root_domains
         self.site_domains = site_domains
         self.cache: dict[tuple[int, int | None], Footprints] = {}
+        # Per (access, site) and per access: the byte sets of each root task.
+        # check_order reads them once per pair of accesses.
+        self.site_bytes: dict[tuple[int, int | None], list[np.ndarray]] = {}
+        self.all_site_bytes: dict[int, tuple[list[np.ndarray], bool]] = {}
         self.parents = control_flow_parent_ids(HostFunction.current().device_ir.graphs)
 
     def name(self, access: td.TileAccess) -> str:
@@ -1402,25 +1433,31 @@ class _Oracle:
     def site_root_bytes(
         self, access: td.TileAccess, site_id: int | None
     ) -> list[np.ndarray]:
-        """Per task of the access's root, its bytes at one site."""
-        root = Points.of(self.domain(access, None), self.hints)
-        footprints = self.footprints(access, site_id)
-        parts: list[list[np.ndarray]] = [[] for _ in range(root.count)]
-        for task, values in zip(
-            footprints.points.index_in(root), footprints.bytes, strict=True
-        ):
-            parts[task].append(values)
-        return [
-            np.unique(np.concatenate(p)) if p else np.zeros(0, np.int64) for p in parts
-        ]
+        """Per task of the access's root, its bytes at one site (read-only
+        arrays, computed once)."""
+        key = (access.access_id, site_id)
+        if key not in self.site_bytes:
+            root = Points.of(self.domain(access, None), self.hints)
+            footprints = self.footprints(access, site_id)
+            parts: list[list[np.ndarray]] = [[] for _ in range(root.count)]
+            for task, values in zip(
+                footprints.points.index_in(root), footprints.bytes, strict=True
+            ):
+                parts[task].append(values)
+            self.site_bytes[key] = [_read_only(_union(p)) for p in parts]
+        return self.site_bytes[key]
 
     def root_bytes(self, access: td.TileAccess) -> tuple[list[np.ndarray], bool]:
-        """Per task of the access's root, its bytes over every site."""
-        sites = self.sites(access)
-        per_site = [self.site_root_bytes(access, site_id) for site_id in sites]
-        return [
-            np.unique(np.concatenate(task)) for task in zip(*per_site, strict=True)
-        ], all(self.footprints(access, site_id).exact for site_id in sites)
+        """Per task of the access's root, its bytes over every site (read-only
+        arrays, computed once)."""
+        if access.access_id not in self.all_site_bytes:
+            sites = self.sites(access)
+            per_site = [self.site_root_bytes(access, site_id) for site_id in sites]
+            self.all_site_bytes[access.access_id] = (
+                [_read_only(_union(task)) for task in zip(*per_site, strict=True)],
+                all(self.footprints(access, site_id).exact for site_id in sites),
+            )
+        return self.all_site_bytes[access.access_id]
 
     def check_relation(self, relation: td.TileDependencyRelation) -> None:
         dependency = next(
@@ -1593,9 +1630,7 @@ class _Oracle:
             else as_bytes(np.arange(*map(int, region.address_interval), dtype=np.int64))
         )
         per_task, exact = self.root_bytes(access)
-        truth = (
-            np.unique(np.concatenate(per_task)) if per_task else np.zeros(0, np.int64)
-        )
+        truth = _union(per_task)
         self.report.contained += 1
         for claim, claimed in (("coordinate box", box), ("address interval", interval)):
             if claimed is not None and (

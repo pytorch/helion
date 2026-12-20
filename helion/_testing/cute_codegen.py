@@ -6,6 +6,8 @@ import ast
 from contextlib import ExitStack
 from contextlib import contextmanager
 import dataclasses
+import functools
+import importlib
 import importlib.util
 import operator
 import re
@@ -26,7 +28,6 @@ from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
 from torch.utils._triton import has_triton
 
-from .._compiler.backend import Backend
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.cute import cute_mma
 from .._compiler.cute import tcgen05_constants
@@ -38,6 +39,7 @@ from .._compiler.tensor_utils import host_dispatch_mode
 from .._utils import triton_is_available
 from ..runtime.config import Config
 from ..runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
+from ..runtime.cute.compile_cache import compile_with_options
 from ..runtime.ref_mode import RefMode
 from ..runtime.ref_mode import RefModeContext
 from ..runtime.ref_mode import RefModeTorchFunctionMode
@@ -52,7 +54,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Sequence
-    from contextlib import AbstractContextManager
     from pathlib import Path
     from types import ModuleType
     from typing import Any
@@ -68,6 +69,16 @@ if TYPE_CHECKING:
 def tcgen05_mma_support() -> SimpleNamespace:
     """Fresh legacy tcgen05 support record, without supported_impls or FP8."""
     return SimpleNamespace(universal=True, warp_f16bf16=True, tcgen05_f16bf16=True)
+
+
+def warp_only_mma_support() -> SimpleNamespace:
+    """The support record of a device without tensor memory (an H100, an
+    A100): the universal and warp (``mma.sync``) atoms, no tcgen05 atom."""
+    return default_cute_mma_support(
+        supported_impls=("universal", "warp"),
+        tcgen05_f16bf16=False,
+        tcgen05_f8=False,
+    )
 
 
 def b200_target() -> ExitStack:
@@ -342,6 +353,7 @@ def cpu_bind(
     *,
     capability: tuple[int, int] | None = (10, 0),
     num_sm: int = 148,
+    is_hip: bool = False,
 ) -> BoundKernel[object]:
     """Bind ``kernel`` for code generation on a CPU-only process.
 
@@ -349,10 +361,13 @@ def cpu_bind(
     models an unknown target (``target_device_capability`` without CUDA).
     ``num_sm`` is the SM count the bind reads for its persistent grids: the
     B200's unless a test models a device with another count.
+    Set ``is_hip`` to keep a simulated ROCm target active during binding.
+    Patching the public ``is_hip`` function can leak the mock into codegen
+    modules that the first bind imports.
     """
     if reason := codegen_skip_reason(kernel.settings.backend):
         raise SkipTest(reason)
-    with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=False):
+    with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=is_hip):
         return kernel._bind_isolated(args)
 
 
@@ -620,16 +635,102 @@ def cpu_target(*, forbid_native: bool = True) -> Generator[None, None, None]:
             )
         )
         if not forbid_native:
-            from cutlass.cutlass_dsl import CuTeDSL
-
-            # The SDK caches its environment at import. Setting CUTE_DSL_ARCH
-            # later can still probe CUDA through its lazy architecture getter.
-            # Its module cache key includes this plain backing field, so change
-            # it without reading the getter and restore it on every exit.
-            stack.enter_context(
-                patch.object(CuTeDSL._get_dsl().envar, "_arch", "sm_100a")
-            )
+            stack.enter_context(offline_dsl_arch("sm_100a"))
         yield
+
+
+@contextmanager
+def offline_dsl_arch(arch: str) -> Generator[None, None, None]:
+    """Make ``arch`` (``"sm_100a"``, ``"sm_90a"``, ``"sm_80"``) the CuTe DSL's
+    compile target without probing a device, for an offline compile.
+
+    The SDK caches its environment at import. Setting CUTE_DSL_ARCH later can
+    still probe CUDA through its lazy architecture getter. Its module cache
+    key includes this plain backing field, so change it without reading the
+    getter and restore it on every exit.
+    """
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    with patch.object(CuTeDSL._get_dsl().envar, "_arch", arch):
+        yield
+
+
+@contextmanager
+def offline_compile(dump_dir: Path | None = None) -> Generator[None, None, None]:
+    """Make ``cute.compile``, indexed with option objects as the launcher's
+    compile function (``compile_with_options``) indexes it, compile without
+    the CuTe DSL's JIT engine or cache: nothing is loaded, and a function
+    compiled before is compiled again.
+
+    With ``dump_dir`` the compile keeps its PTX there, asked for in this
+    compile's own options: the SDK's dump settings would stay on for every
+    later compile of the process.
+    """
+    from cutlass.base_dsl.compiler import DumpDir
+    from cutlass.base_dsl.compiler import KeepPTX
+    import cutlass.cute as cute
+
+    compile_ = cast("Any", cute.compile)
+    kept = () if dump_dir is None else (KeepPTX(True), DumpDir(str(dump_dir)))
+
+    class Offline:
+        def __getitem__(self, options: tuple[object, ...]) -> Callable[..., object]:
+            return functools.partial(
+                compile_[(*options, *kept)], no_jit_engine=True, no_cache=True
+            )
+
+    with patch.object(cute, "compile", Offline()):
+        yield
+
+
+def compile_only_launcher(
+    *, num_sm: int = 148, dump_dir: Path | None = None
+) -> Callable[..., None]:
+    """A ``_launcher`` for a generated host function that compiles each
+    launch the way the CuTe launcher does and launches nothing.
+
+    It builds the launcher's own schema and ``@cute.jit`` wrapper for a
+    device of ``num_sm`` SMs and compiles it through the launcher's compile
+    function (``compile_with_options``) under the launch's
+    ``cute_compile_options``, and so with the launcher's defaults (the FFI
+    bridge, its division), for the CuTe DSL's target (``offline_dsl_arch``
+    without a GPU). ``offline_compile`` keeps the PTX in ``dump_dir``.
+    """
+
+    def launcher(
+        cute_kernel: object,
+        grid: tuple[int, ...],
+        *args: object,
+        block: tuple[int, ...] = (256, 1, 1),
+        cute_compile_options: str | None = None,
+    ) -> None:
+        from ..runtime.cute import launcher as cute_launcher
+
+        cuda_driver = importlib.import_module("cuda.bindings.driver")
+
+        grid_xyz = cast(
+            "tuple[int, int, int]", tuple(int(g) for g in (*grid, 1, 1)[:3])
+        )
+        block_xyz = cast(
+            "tuple[int, int, int]", tuple(int(b) for b in (*block, 1, 1)[:3])
+        )
+        with patch.object(
+            cute_launcher, "_validate_cute_launcher_tensor", lambda arg: None
+        ):
+            launch = cute_launcher._build_cute_schema_and_args(
+                cute_kernel, tuple(args), grid_xyz
+            )
+        jit_func = cute_launcher._create_cute_wrapper(
+            cute_kernel, launch.schema, block_xyz, num_sm=num_sm
+        )
+        with offline_compile(dump_dir):
+            compile_with_options(
+                jit_func,
+                (*launch.launch_args, cuda_driver.CUstream(0)),
+                cute_compile_options,
+            )
+
+    return launcher
 
 
 def cuda_fake(backend: object, tensor: torch.Tensor) -> torch.Tensor:
@@ -802,12 +903,7 @@ def full_tile_launch_plan(
 
 @contextmanager
 def cuda_metadata_trace() -> Generator[None, None, None]:
-    """Real static converter, with only the traced device replaced by CUDA.
-
-    The trace also gives a lowering's rounding of a Python number the CPU as
-    the default device, for a node with such a number and a float16 or
-    bfloat16 tensor among its arguments (``lowering_context`` below).
-    """
+    """Real static converter, with only the traced device replaced by CUDA."""
     old_init = CompileEnvironment.__init__
     old_convert = CompileEnvironment._to_fake_tensor
     old_threads = torch.get_num_threads()
@@ -841,32 +937,6 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
         result.fake_device = torch.device("cuda:0")
         return result
 
-    old_context = Backend.inductor_lowering_context
-
-    def lowering_context(
-        backend: Backend, node: torch.fx.Node
-    ) -> AbstractContextManager[object]:
-        # A lowering rounds a number beside a float16 or bfloat16 tensor on
-        # the host, ``torch.tensor(value, dtype).item()``, on the default
-        # device, which is the kernel's: Inductor's ``promote_constants``
-        # for a comparison, and ``create_fp16_to_fp32_fallback_lowering``
-        # for the operations it computes in float32 (a remainder,
-        # ``torch.fmod``, ``torch.copysign``).  Here that is a CUDA device
-        # the process must not initialize, for which fake-tensor mode keeps
-        # no value: ``item()`` was an unbacked symbol (``zuf0``), and such a
-        # kernel did not bind.  The host rounds on the CPU, as
-        # ``MetalBackend.inductor_lowering_context`` has it for MPS; the
-        # number is the one a CUDA device rounds to.
-        leaves = tree_leaves((node.args, node.kwargs))
-        if any(isinstance(leaf, (int, float)) for leaf in leaves) and any(
-            isinstance(leaf, torch.fx.Node)
-            and isinstance(val := leaf.meta.get("val"), torch.Tensor)
-            and val.dtype in (torch.float16, torch.bfloat16)
-            for leaf in leaves
-        ):
-            return torch.device("cpu")
-        return old_context(backend, node)
-
     try:
         with ExitStack() as stack:
             stack.enter_context(
@@ -886,9 +956,6 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
             )
             stack.enter_context(
                 patch.object(CompileEnvironment, "_to_fake_tensor", convert)
-            )
-            stack.enter_context(
-                patch.object(Backend, "inductor_lowering_context", lowering_context)
             )
             stack.enter_context(mock_cuda_unavailable())
             stack.enter_context(

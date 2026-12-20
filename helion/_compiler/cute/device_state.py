@@ -601,6 +601,10 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # DSMEM A-sharing (``prologue_coop_n == 2``) using an idle control warp.
     prologue_xform_warp_count: int = 0
     prologue_coop_n: int = 1
+    # True when a 1-CTA TMEM-A launch allocates 256 TMEM columns and runs
+    # without ``setmaxregister`` so 2 CTAs co-reside per SM.
+    tmem_a_two_cta_per_sm: bool = False
+    has_side_k_reduction: bool = False
     persistence_model: str = "static_persistent"
     cluster_n: int = 1
     # K splits per output tile on the cluster's N lanes

@@ -72,6 +72,16 @@ def _cute_for_loop_codegen(state: CodegenState) -> list[object]:
         return list(args)
     if (
         state.fx_node is not None
+        and state.fx_node
+        in state.device_function.cute_state.tcgen05.side_k_reduction_absorbed_loops
+    ):
+        # Preceding side K-reduction loop absorbed into the tcgen05 pipeline:
+        # emit no loop and forward carried values unchanged.
+        args = state.ast_args[3]
+        assert isinstance(args, list)
+        return list(args)
+    if (
+        state.fx_node is not None
         and (
             bypass
             := state.device_function.cute_state.tcgen05.hier_k_bypassed_outer_loops.get(

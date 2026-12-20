@@ -20,10 +20,11 @@ binding.
 
 ``main()`` runs every stored binding of the kernels that have a reference
 (``_dist_moe_ref_*.py``: inputs for a binding's layout and the eager PyTorch
-program of the kernel).  It checks the kernel against the program, then times
-both under CUDA graphs.  The baseline is eager PyTorch, not Dist-MoE's native
-kernels: those and the host code that launches the layer across two ranks are
-Dist-MoE's.
+program of the kernel). It checks each binding against eager PyTorch and
+times it with CUDA graphs. For a skipped recomputation, it checks the
+recorded input, then checks and times the matching active input when one
+is available. Dist-MoE benchmarks the complete layer
+against its native kernels across two ranks.
 """
 
 from __future__ import annotations
@@ -108,9 +109,19 @@ def _compare(
     actual: torch.Tensor,
     expected: torch.Tensor,
     tolerance: tuple[float, float] | None,
+    written_rows: torch.Tensor | None = None,
 ) -> None:
     assert actual.dtype == expected.dtype, (name, actual.dtype, expected.dtype)
     assert actual.shape == expected.shape, (name, actual.shape, expected.shape)
+    if written_rows is not None:
+        assert (
+            written_rows.dtype == torch.bool and written_rows.shape == actual.shape[:1]
+        ), name
+        untouched = ~written_rows
+        assert torch.equal(_bits(actual[untouched]), _bits(expected[untouched])), (
+            f"{name}: an unowned row changed"
+        )
+        actual, expected = actual[written_rows], expected[written_rows]
     if tolerance is None:
         assert torch.equal(_bits(actual), _bits(expected)), (
             f"{name}: the kernel and the eager program differ"
@@ -175,13 +186,20 @@ def check(binding: Binding, device: torch.device | str = "cuda") -> None:
     result = chosen(*ran.values)
     wanted = program()
     tolerance = reference.tolerances(ran)
+    written_rows = reference.written_rows(expected)
     for name, got, want in zip(ran.names, ran.values, expected.values, strict=True):
         if name in addresses:
             assert torch.equal(got, addresses[name]), (
                 f"{binding.name}: the kernel wrote the addresses of {name}"
             )
         elif isinstance(got, torch.Tensor):
-            _compare(f"{binding.name}: {name}", got, want, tolerance.get(name))
+            _compare(
+                f"{binding.name}: {name}",
+                got,
+                want,
+                tolerance.get(name),
+                written_rows.get(name),
+            )
     assert ran.extra.keys() == expected.extra.keys(), binding.name
     memory = {**ran.regions, **ran.extra}
     wanted_memory = {**expected.regions, **expected.extra}
@@ -207,8 +225,14 @@ def check(binding: Binding, device: torch.device | str = "cuda") -> None:
     got_results = _result_tensors(reference.written(ran, result))
     want_results = _result_tensors(reference.written(expected, wanted))
     assert len(got_results) == len(want_results), binding.name
-    for got, want in zip(got_results, want_results, strict=True):
-        _compare(f"{binding.name}: result", got, want, tolerance.get("result"))
+    for i, (got, want) in enumerate(zip(got_results, want_results, strict=True)):
+        _compare(
+            f"{binding.name}: result{i}",
+            got,
+            want,
+            tolerance.get("result"),
+            written_rows.get(f"result{i}"),
+        )
 
 
 def use_cudagraph() -> bool:
@@ -237,22 +261,27 @@ def main(verbose: bool = True) -> dict:
     checked = []
     referenced = len(rows)
     for row in rows:
+        label = f"{row.name} ({row.cell}, {row.binding})"
         try:
             check(row, device)
+            timed = REFERENCES[row.name].timing_binding(row)
+            if timed is None:
+                if verbose:
+                    print(f"dist_moe: {label} has no active timing input")
+                continue
+            if timed is not row:
+                check(timed, device)
         except (helion.exc.BackendUnsupported, helion.exc.InvalidConfig) as error:
-            print(
-                f"dist_moe: {row.name} ({row.cell}) is declined on this GPU: "
-                f"{type(error).__name__}"
-            )
+            print(f"dist_moe: {label} is declined on this GPU: {type(error).__name__}")
             continue
-        checked.append(row)
+        checked.append(timed)
     rows = checked
     if not referenced:
         return {"skipped": "no kernel of this GPU's bindings has a reference"}
     if not rows:
         return {
-            "skipped": "the backend declines the stored config of each of the "
-            f"{referenced} bindings that have a reference on this GPU"
+            "skipped": f"none of the {referenced} referenced bindings has a supported "
+            "config and active timing input on this GPU"
         }
 
     def make_calls(binding: Binding) -> tuple:
@@ -261,11 +290,14 @@ def main(verbose: bool = True) -> dict:
         reference.fill(ran, SEED)
         reference.fill(baseline, SEED)
         kernel = kernel_of(binding)
-        label = f"{binding.name.removeprefix('helion_')} {binding.cell}"
+        # One step can call the same kernel with several operand layouts.
+        label = f"{binding.name.removeprefix('helion_')} {binding.cell} {binding.binding[:8]}"
+        for name in reference.pointer_fields:
+            label += f" {name}={ran[name].numel()}"
         return (
             lambda: kernel(*ran.values),
             [("torch_eager", reference.eager(baseline))],
-            f"{label:<96s}",
+            f"{label:<128s}",
         )
 
     return run_sweep(
@@ -273,7 +305,7 @@ def main(verbose: bool = True) -> dict:
         make_calls,
         use_cudagraph=use_cudagraph(),
         verbose=verbose,
-        shape_header=f"{'kernel and cell':<96s}",
+        shape_header=f"{'kernel and cell':<128s}",
     )
 
 

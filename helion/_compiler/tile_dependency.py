@@ -41,9 +41,12 @@ from .variable_origin import TileIdOrigin
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
 
+    from ..autotuner.config_spec import TransportEntry
+    from ..runtime.config import Config
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
 
@@ -55,9 +58,16 @@ TILE_DEPENDENCY_SITE_ID_ATTR = "_tile_dependency_site_id"
 TILE_ACCESS_META = "tile_access_ids"
 _MAX_RELATION_PIECES = 4_096
 _MAX_RELATION_PRODUCT_STATES = 65_536
-# Caps the tagged words each rank pushes per buffer, which bounds its mailbox (two
-# parities per rank). Inband still beat peer counters at 26 MB (16-token TP4 logits).
-_INBAND_PUSH_BYTES = 1 << 25
+# A memory bound on peer state: the tagged words each rank pushes per buffer, which
+# bounds its mailbox (two parities per rank; past it a buffer is no inband
+# candidate, R7), and a kernel's tagged mirrors (two parities in every rank's
+# state; past it a config with mirrors on tagged words is refused). Sized for the
+# Muse TP4 layer's expert exchange at 4 and 8 requests (about 72 and 151 MB of
+# mirrors), where tagged beat peer counters by 44-49 us a layer at 4. Inband
+# still beat peer counters at 26 MB (16-token TP4 logits). The roadmap is
+# legality alone, with peer state that does not fit symmetric memory failing as
+# out of resources.
+_INBAND_PUSH_BYTES = 1 << 28
 DependencyObligation = tuple[int, int | None, int | None]
 # Local counters, tagged data pushed to every rank, counters every rank sees, or
 # tagged words a producer pushes into every rank's mirror of its tile.
@@ -227,11 +237,11 @@ def _is_provably_nonnegative(
             ):
                 continue
             # pyrefly: ignore [unsupported-operation]
-            remainder = sympy.simplify(expression - term)
+            remainder = expression - term
             if any(
                 _is_provably_nonnegative(
                     # pyrefly: ignore [unsupported-operation]
-                    sympy.simplify(remainder + coefficient * argument),
+                    remainder + coefficient * argument,
                     prove_nonnegative,
                 )
                 for argument in primitive.args
@@ -241,13 +251,13 @@ def _is_provably_nonnegative(
             coefficient, primitive = term.as_coeff_Mul()
             quotient = _static_integer_quotient(cast("sympy.Expr", primitive))
             # pyrefly: ignore [unsupported-operation]
-            remainder = sympy.simplify(expression - term)
+            remainder = expression - term
             if (
                 coefficient == 1
                 and quotient is not None
                 and isinstance(remainder, sympy.Integer)
                 and _is_provably_nonnegative(
-                    sympy.simplify(quotient[0] + remainder * quotient[1]),  # pyrefly: ignore [unsupported-operation]
+                    quotient[0] + remainder * quotient[1],  # pyrefly: ignore [unsupported-operation]
                     prove_nonnegative,
                 )
             ):
@@ -284,7 +294,7 @@ def _integer_expression(value: IntegerExpression, *, description: str) -> sympy.
 
 def _concrete_integer(value: IntegerExpression, *, description: str) -> int:
     """Require an integer expression to have no remaining parameters."""
-    expression = sympy.simplify(_integer_expression(value, description=description))
+    expression = _integer_expression(value, description=description)
     if expression.free_symbols:
         raise ValueError(
             f"{description} is symbolic; substitute parameters before enumeration"
@@ -376,7 +386,7 @@ def _analyze_integer_expression(
         _base, divisor, offset = parsed
         result = sympy.Integer(0 if offset.is_zero is True else 1)
         # pyrefly: ignore [unsupported-operation]
-        exact = offset.is_zero is True or sympy.simplify(offset - divisor) == 0
+        exact = offset.is_zero is True or offset - divisor == 0
         return (result, result) if exact else (sympy.Integer(0), sympy.Integer(1))
 
     def combine(
@@ -418,10 +428,10 @@ def _analyze_integer_expression(
             if child is not None:
                 # pyrefly: ignore [unsupported-operation]
                 quotients = tuple(sympy.floor(item / modulus) for item in child)
-                if sympy.simplify(quotients[0] - quotients[1]) == 0:  # pyrefly: ignore [unsupported-operation]
+                if quotients[0] - quotients[1] == 0:  # pyrefly: ignore [unsupported-operation]
                     return (
-                        sympy.simplify(child[0] - quotients[0] * modulus),  # pyrefly: ignore [unsupported-operation]
-                        sympy.simplify(child[1] - quotients[0] * modulus),  # pyrefly: ignore [unsupported-operation]
+                        child[0] - quotients[0] * modulus,  # pyrefly: ignore [unsupported-operation]
+                        child[1] - quotients[0] * modulus,  # pyrefly: ignore [unsupported-operation]
                     )
             return sympy.Integer(0), modulus - 1
         if logical and value.func in (sympy.floor, sympy.ceiling):
@@ -456,17 +466,17 @@ def _analyze_integer_expression(
             if logical:
                 return combine(value.args, sympy.Add)
             if (collapsed := _exact_quotient_remainder_replacement(value)) is not None:
-                return bounds(sympy.simplify(collapsed))
+                return bounds(collapsed)
             terms, intervals = list(value.args), []
             while terms:
                 term = terms.pop(0)
                 interval = None
                 for index, other in enumerate(terms):
                     # pyrefly: ignore [unsupported-operation]
-                    interval = quotient_bounds(sympy.simplify(term + other))
+                    interval = quotient_bounds(term + other)
                     if (
                         interval is None
-                        and (reverse := quotient_bounds(sympy.simplify(-term - other)))  # pyrefly: ignore [unsupported-operation]
+                        and (reverse := quotient_bounds(-term - other))  # pyrefly: ignore [unsupported-operation]
                         is not None
                     ):
                         interval = -reverse[1], -reverse[0]
@@ -488,9 +498,7 @@ def _analyze_integer_expression(
                     interval = bounds(cast("sympy.Expr", item))
                     if interval is None:
                         return None
-                    products = tuple(
-                        sympy.simplify(a * b) for a in result for b in interval
-                    )
+                    products = tuple(a * b for a in result for b in interval)  # pyrefly: ignore [unsupported-operation]
                     if any(not product.is_number for product in products):
                         return None
                     result = min(products), max(products)
@@ -536,8 +544,8 @@ def _analyze_integer_expression(
         )
         rebuilt = cast("sympy.Expr", rebuilt)
         interval = bounds(rebuilt)
-        if interval is not None and sympy.simplify(interval[1] - interval[0]) == 0:  # pyrefly: ignore[unsupported-operation]
-            return sympy.simplify(interval[0])
+        if interval is not None and interval[1] - interval[0] == 0:  # pyrefly: ignore[unsupported-operation]
+            return interval[0]
         if rebuilt.func in (sympy.Mod, PythonMod) and len(children) == 2:
             child = bounds(cast("sympy.Expr", children[0]))
             in_range = (
@@ -545,7 +553,7 @@ def _analyze_integer_expression(
                 and children[1].is_integer is True  # pyrefly: ignore [missing-attribute]
                 and _is_provably_nonnegative(child[0], None)
                 and _is_provably_nonnegative(
-                    sympy.simplify(children[1] - 1 - child[1]),  # pyrefly: ignore [unsupported-operation]
+                    children[1] - 1 - child[1],  # pyrefly: ignore [unsupported-operation]
                     None,  # pyrefly: ignore [unsupported-operation]
                 )
             )
@@ -553,7 +561,7 @@ def _analyze_integer_expression(
         if rebuilt.has(sympy.Mod, PythonMod):
             return rebuilt
         if rebuilt.func not in (sympy.Min, sympy.Max):
-            return sympy.simplify(rebuilt)
+            return rebuilt
         intervals = tuple(bounds(cast("sympy.Expr", child)) for child in children)
         if None in intervals:
             return rebuilt
@@ -741,7 +749,7 @@ def _domain_contains_axes(
 ) -> bool:
     counts = domain.axis_count_expressions
     return all(
-        axis in counts and sympy.simplify(counts[axis] - count) == 0
+        axis in counts and counts[axis] - count == 0
         for axis, count in contained.axis_counts_items
     )
 
@@ -750,7 +758,7 @@ def _positional_axis_renaming(
     current: CoordinateDomain, replacement: CoordinateDomain
 ) -> dict[int, int] | None:
     if len(current.axis_order) != len(replacement.axis_order) or any(
-        sympy.simplify(left - right) != 0
+        left - right != 0
         for left, right in zip(current.shape_expr, replacement.shape_expr, strict=True)
     ):
         return None
@@ -776,7 +784,7 @@ def _scalar_point_expression(piece: _CoordinateRelationPiece) -> sympy.Expr | No
         return None
     _axis, begin, end, step = piece.target_ranges[0]
     # pyrefly: ignore [unsupported-operation]
-    return begin if step == 1 and sympy.simplify(end - begin) == 1 else None
+    return begin if step == 1 and end - begin == 1 else None
 
 
 def _total_relation(
@@ -968,7 +976,7 @@ def _without_emptying_clips(
             if (
                 not edge.free_symbols
                 # pyrefly: ignore [unsupported-operation]
-                and sympy.simplify((unclipped if below else end) - point - 1) == 0
+                and (unclipped if below else end) - point - 1 == 0
             ):
                 break
         else:
@@ -1167,7 +1175,7 @@ class CoordinateRelation:
         for piece in self.pieces:
             if any(
                 # pyrefly: ignore [unsupported-operation]
-                step != 1 or sympy.simplify(end - begin) != 1
+                step != 1 or end - begin != 1
                 for _axis, begin, end, step in (
                     piece.source_bounds_items + piece.target_ranges
                 )
@@ -1347,7 +1355,7 @@ class CoordinateRelation:
                 eliminated_symbol = coordinate_axis_symbol(eliminated_axis)
                 if target_step != 1:
                     return None
-                width_expression = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                width_expression = end - begin  # pyrefly: ignore[unsupported-operation]
                 if width_expression == 1 and (
                     floor_range := _projected_floor_range(
                         begin,
@@ -1360,9 +1368,7 @@ class CoordinateRelation:
                     continue
                 expanded_begin = sympy.expand(begin)
                 stride_expression = expanded_begin.coeff(eliminated_symbol)
-                base_expression = sympy.simplify(
-                    expanded_begin - stride_expression * eliminated_symbol
-                )
+                base_expression = expanded_begin - stride_expression * eliminated_symbol
                 if (
                     stride_expression.free_symbols
                     or width_expression.free_symbols
@@ -1382,10 +1388,10 @@ class CoordinateRelation:
                     source_step == 1
                     and stride == 1
                     and width == 1
-                    and sympy.simplify(source_begin) == 0
-                    and sympy.simplify(source_end - source_count) == 0  # pyrefly: ignore[unsupported-operation]
-                    and sympy.simplify(base_expression) == 0
-                    and sympy.simplify(target_count - source_count) == 0  # pyrefly: ignore[unsupported-operation]
+                    and source_begin == 0
+                    and source_end - source_count == 0  # pyrefly: ignore[unsupported-operation]
+                    and base_expression == 0
+                    and target_count - source_count == 0  # pyrefly: ignore[unsupported-operation]
                 ):
                     target_ranges.append(
                         (
@@ -1409,8 +1415,8 @@ class CoordinateRelation:
                 target_ranges.append(
                     (
                         target_axis,
-                        sympy.simplify(base_expression + concrete_begin * stride),
-                        sympy.simplify(base_expression + final_source * stride + width),
+                        base_expression + concrete_begin * stride,
+                        base_expression + final_source * stride + width,
                         1 if width == stride * source_step else stride * source_step,
                     )
                 )
@@ -1503,14 +1509,8 @@ class CoordinateRelation:
                     for source_axis, source_count in source_counts.items()
                     if source_count == count
                     and source_axis not in (source for _target, source in retained_axes)
-                    and sympy.simplify(  # pyrefly: ignore[unsupported-operation]
-                        begin - coordinate_axis_symbol(source_axis)  # pyrefly: ignore [unsupported-operation]
-                    )
-                    == 0
-                    and sympy.simplify(  # pyrefly: ignore[unsupported-operation]
-                        end - coordinate_axis_symbol(source_axis) - 1  # pyrefly: ignore [unsupported-operation]
-                    )
-                    == 0
+                    and begin - coordinate_axis_symbol(source_axis) == 0  # pyrefly: ignore [unsupported-operation]
+                    and end - coordinate_axis_symbol(source_axis) - 1 == 0  # pyrefly: ignore [unsupported-operation]
                 ),
                 None,
             )
@@ -1689,8 +1689,8 @@ class CoordinateRelation:
         for piece in self.pieces:
             _axis, begin, end, step = piece.source_bounds_items[0]
             shifted_begin, shifted_end = (
-                sympy.simplify(begin + offset),
-                sympy.simplify(end + offset),
+                begin + offset,
+                end + offset,
             )
             if not _is_provably_nonnegative(
                 shifted_begin, None
@@ -1702,8 +1702,8 @@ class CoordinateRelation:
                     tuple(
                         (
                             axis,
-                            sympy.simplify(low.xreplace(substitutions)),
-                            sympy.simplify(high.xreplace(substitutions)),
+                            low.xreplace(substitutions),
+                            high.xreplace(substitutions),
                             target_step,
                         )
                         for axis, low, high, target_step in piece.target_ranges
@@ -1829,13 +1829,11 @@ class CoordinateRelation:
                     strict=True,
                 ):
                     width = _simplify_integer_quotients(
-                        sympy.simplify(
-                            # pyrefly: ignore [unsupported-operation]
-                            _normalize_integer_rounding(left_range[2])
-                            - _normalize_integer_rounding(left_range[1])
-                            + _normalize_integer_rounding(right_range[2])
-                            - _normalize_integer_rounding(right_range[1])
-                        )
+                        # pyrefly: ignore [unsupported-operation]
+                        _normalize_integer_rounding(left_range[2])
+                        - _normalize_integer_rounding(left_range[1])
+                        + _normalize_integer_rounding(right_range[2])
+                        - _normalize_integer_rounding(right_range[1])
                     )
                     bounds = _logical_expression_bounds(
                         width, domain=self.source_domain, source_bounds=overlap
@@ -1865,7 +1863,7 @@ class CoordinateRelation:
             self.source_domain,
         ) and all(
             all(
-                step == 1 and sympy.simplify(end - begin) == 1  # pyrefly: ignore [unsupported-operation]
+                step == 1 and end - begin == 1  # pyrefly: ignore [unsupported-operation]
                 for _axis, begin, end, step in piece.target_ranges
             )
             and _target_ranges_are_valid(
@@ -1895,13 +1893,13 @@ class CoordinateRelation:
             target_axis == expected_target_axis
             and step == 1
             # FloorDiv and Mod as floor: ``8 * (x // 8) + x % 8`` is ``x``.
-            and sympy.simplify(
+            and (
                 (begin - coordinate_axis_symbol(source_axis))  # pyrefly: ignore[unsupported-operation]
                 .replace(FloorDiv, lambda a, b: sympy.floor(a / b))
                 .rewrite(sympy.floor)
             )
             == 0
-            and sympy.simplify(end - begin) == 1  # pyrefly: ignore[unsupported-operation]
+            and end - begin == 1  # pyrefly: ignore[unsupported-operation]
             for source_axis, expected_target_axis, (
                 target_axis,
                 begin,
@@ -1934,7 +1932,7 @@ class CoordinateRelation:
             if len(piece.target_ranges) != 1 or piece.target_ranges[0][3] != 1:
                 return None
             # pyrefly: ignore [unsupported-operation]
-            return sympy.simplify(piece.target_ranges[0][2] - 1)
+            return piece.target_ranges[0][2] - 1
 
         return _max_by_source_cell(mapped, values.target_domain, maximum)
 
@@ -1962,7 +1960,7 @@ class CoordinateRelation:
         if (
             order.source_bounds_items != _full_bounds(ordinal_by_target.source_domain)
             or ordinal_step != 1
-            or sympy.simplify(ordinal_end - ordinal) != 1  # pyrefly: ignore[unsupported-operation]
+            or ordinal_end - ordinal != 1  # pyrefly: ignore[unsupported-operation]
         ):
             return None
         affine = _static_affine_coefficients(ordinal, domain=self.target_domain)
@@ -1977,7 +1975,7 @@ class CoordinateRelation:
             """The ordinal at the piece's upper corner over the cell ``bounds``."""
             total: sympy.Expr = sympy.Integer(constant)
             for axis, begin, end, step in piece.target_ranges:
-                width = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                width = end - begin  # pyrefly: ignore[unsupported-operation]
                 if step == 1:
                     last = end - 1  # pyrefly: ignore[unsupported-operation]
                 elif isinstance(width, sympy.Integer):
@@ -2036,7 +2034,7 @@ class CoordinateRelation:
             _axis, begin, end, step = piece.target_ranges[0]
             if (
                 step != 1
-                or sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+                or end - begin  # pyrefly: ignore[unsupported-operation]
                 != 1
             ):
                 return None
@@ -2104,18 +2102,18 @@ class CoordinateRelation:
             if (
                 left_step != right_step
                 or left_step != 1
-                or sympy.simplify(left_end - left_value) != 1  # pyrefly: ignore [unsupported-operation]
-                or sympy.simplify(right_end - right_value) != 1  # pyrefly: ignore [unsupported-operation]
+                or left_end - left_value != 1  # pyrefly: ignore [unsupported-operation]
+                or right_end - right_value != 1  # pyrefly: ignore [unsupported-operation]
             ):
                 return False
             difference = _logical_expression_bounds(
                 # pyrefly: ignore [unsupported-operation]
-                sympy.simplify(left_value - right_value),
+                left_value - right_value,
                 domain=left.source_domain,
                 source_bounds=bounds,
             )
             if difference is None or not _is_provably_nonnegative(
-                sympy.simplify(-difference[1] - 1),  # pyrefly: ignore [unsupported-operation]
+                -difference[1] - 1,  # pyrefly: ignore [unsupported-operation]
                 None,  # pyrefly: ignore [unsupported-operation]
             ):
                 return False
@@ -2213,12 +2211,9 @@ def _scalar_relation_is_nondecreasing(relation: CoordinateRelation) -> bool:
             or begin >= end
             or source_step != 1
             or target_step != 1
-            or sympy.simplify(value_end - value) != 1  # pyrefly: ignore [unsupported-operation]
+            or value_end - value != 1  # pyrefly: ignore [unsupported-operation]
             or (previous_last is not None and first < previous_last)
-            or (
-                end - begin > 1
-                and _monotonicity(sympy.simplify(value), source_symbol) not in (0, 1)
-            )
+            or (end - begin > 1 and _monotonicity(value, source_symbol) not in (0, 1))
         ):
             return False
         previous_last = last
@@ -2493,7 +2488,7 @@ class Incidence:
             )
             count_by_key = _constant_value_map(
                 items_by_key.source_domain,
-                sympy.simplify(fan_in),
+                fan_in,
                 other_axes=items_by_key.target_domain.axis_order,
             )
         if keys_by_item is None:
@@ -2938,7 +2933,7 @@ class Incidence:
                         for expression in (start, stop)
                     )
                     if None in bounds or any(
-                        sympy.simplify(value[1] - value[0]) != 0  # pyrefly: ignore [unsupported-operation]
+                        value[1] - value[0] != 0  # pyrefly: ignore [unsupported-operation]
                         for value in bounds
                         if value is not None
                     ):
@@ -3042,11 +3037,7 @@ def _source_extremes(
         if axis not in axes:
             continue
         if step == 1:
-            stop = (
-                end
-                if sympy.simplify(end - counts[axis]) == 0
-                else sympy.Min(end, counts[axis])
-            )
+            stop = end if end - counts[axis] == 0 else sympy.Min(end, counts[axis])
             # pyrefly: ignore [unsupported-operation]
             result[coordinate_axis_symbol(axis)] = (begin, stop - 1)
             continue
@@ -3224,7 +3215,7 @@ def _aligned_block(
         return target_range
     (symbol,) = moving
     stride = sympy.expand(begin).coeff(symbol)
-    width = sympy.simplify(end - begin)  # pyrefly: ignore [unsupported-operation]
+    width = end - begin  # pyrefly: ignore [unsupported-operation]
     if (
         not stride.is_Integer
         or symbol in sympy.expand(begin - stride * symbol).free_symbols
@@ -3293,9 +3284,9 @@ def _rectangular_fiber_spec(
             if axis != other_axis or step != 1 or other_step != 1:
                 continue
             # pyrefly: ignore [unsupported-operation]
-            left_first = sympy.simplify(end - other_begin) == 0
+            left_first = end - other_begin == 0
             # pyrefly: ignore [unsupported-operation]
-            right_first = sympy.simplify(other_end - begin) == 0
+            right_first = other_end - begin == 0
             hull = (begin, other_end) if left_first else (other_begin, end)
             if not (left_first or right_first):
                 hull = _interval_hull(
@@ -3344,16 +3335,14 @@ def _rectangular_fiber_spec(
         if (
             step == 1
             and _is_provably_nonnegative(-begin, prove_nonnegative)
-            and _is_provably_nonnegative(
-                sympy.simplify(end - target_count), prove_nonnegative
-            )
+            and _is_provably_nonnegative(end - target_count, prove_nonnegative)
         ):
             full_targets.append(target_axis)
             continue
         interval = _single_axis_interval(begin, end, domain=normalized.source_domain)
         if interval is not None:
             source_axis, stride, offset, width = interval
-            remaining = sympy.simplify(
+            remaining = (
                 target_count
                 - width * normalized.source_domain.axis_count_expressions[source_axis]
             )
@@ -3373,7 +3362,7 @@ def _rectangular_fiber_spec(
         source_axes = tuple(source_symbols.keys() & begin.free_symbols)
         if (
             step != 1
-            or sympy.simplify(end - begin) != 1  # pyrefly: ignore [unsupported-operation]
+            or end - begin != 1  # pyrefly: ignore [unsupported-operation]
             or len(source_axes) != 1
             or source_symbols[source_axes[0]] in used_sources
         ):
@@ -3383,11 +3372,10 @@ def _rectangular_fiber_spec(
         quotient = _static_integer_quotient(begin)
         width = (
             1
-            if sympy.simplify(begin - source_symbol) == 0  # pyrefly: ignore [unsupported-operation]
+            if begin - source_symbol == 0  # pyrefly: ignore [unsupported-operation]
             else (
                 quotient[1]
-                if quotient is not None
-                and sympy.simplify(quotient[0] - source_symbol) == 0  # pyrefly: ignore [unsupported-operation]
+                if quotient is not None and quotient[0] - source_symbol == 0  # pyrefly: ignore [unsupported-operation]
                 else None
             )
         )
@@ -3534,7 +3522,7 @@ class KeyPartition:
         counts = _full_point_map(
             coarse_domain,
             CoordinateDomain.scalar(capacity + 1, axis=count_axis, kind="value"),
-            (sympy.simplify(fiber),),
+            (fiber,),
         )
         return cls._from_constructed(fine_by_coarse, coarse_by_fine, counts)
 
@@ -3759,7 +3747,7 @@ def _in_domain_point_support(
     }
     for target_axis, begin, end, step in piece.target_ranges:
         # pyrefly: ignore [unsupported-operation]
-        if step != 1 or sympy.simplify(end - begin) != 1:
+        if step != 1 or end - begin != 1:
             return None
         if not begin.free_symbols:
             if not isinstance(begin, sympy.Integer):
@@ -3845,7 +3833,7 @@ def _separable_converse(relation: CoordinateRelation) -> CoordinateRelation | No
                 if arguments & used or step != 1
                 else _factor_inverse(
                     begin,
-                    sympy.simplify(end - begin),  # pyrefly: ignore [unsupported-operation]
+                    end - begin,  # pyrefly: ignore [unsupported-operation]
                     {argument: preimage[argument] for argument in arguments},
                     coordinate_axis_symbol(axis),
                     source,
@@ -4091,9 +4079,9 @@ def _key_major_order(
     spans = []
     for begin, end, step in ranges:
         # pyrefly: ignore [unsupported-operation]
-        offset = sympy.simplify(begin - base)
+        offset = begin - base
         # pyrefly: ignore [unsupported-operation]
-        count = sympy.simplify(_ceil_div(end - begin, step))
+        count = _ceil_div(end - begin, step)
         if (
             step <= 0
             or not isinstance(offset, sympy.Integer)
@@ -4132,7 +4120,7 @@ def _key_major_order(
     if keys is None or not keys.is_total_function():
         return fiber_size, None
     # pyrefly: ignore [unsupported-operation]
-    begin = sympy.simplify(base + spans[0][0])
+    begin = base + spans[0][0]
     segment_count = len(spans)
     grouped_domain = CoordinateDomain.scalar(
         item_domain.size,
@@ -4159,7 +4147,7 @@ def _key_major_order(
         key = _scalar_point_expression(piece)
         if key is None:
             return fiber_size, None
-        delta = sympy.simplify(item - begin.xreplace({key_symbol: key}))
+        delta = item - begin.xreplace({key_symbol: key})
         segment = FloorDiv(delta, segment_stride) if segment_count > 1 else 0
         # pyrefly: ignore [unsupported-operation]
         within_delta = delta - segment * segment_stride
@@ -4338,7 +4326,7 @@ def _target_ranges_are_valid(
         if step <= 0 or (clipped and step != 1):
             return False
         # pyrefly: ignore [unsupported-operation]
-        count = sympy.simplify(_ceil_div(end - begin, step))
+        count = _ceil_div(end - begin, step)
         bounds = tuple(
             _logical_expression_bounds(
                 expression, domain=source_domain, source_bounds=source_bounds
@@ -4346,7 +4334,7 @@ def _target_ranges_are_valid(
             for expression in (
                 (begin, end, end - begin)  # pyrefly: ignore[unsupported-operation]
                 if clipped
-                else (begin, count, begin + (count - 1) * step)
+                else (begin, count, begin + (count - 1) * step)  # pyrefly: ignore [unsupported-operation]
             )
         )
         if None in bounds:
@@ -4402,22 +4390,16 @@ def _relation_piece_covers(
     for axis, begin, end, step in required.target_ranges:
         available_begin, available_end, available_step = available_ranges[axis]
         if available_step != 1:
-            phase = sympy.simplify(begin - available_begin)  # pyrefly: ignore[unsupported-operation]
-            if (
-                step % available_step != 0
-                or sympy.simplify(sympy.Mod(phase, available_step)) != 0
-            ):
+            phase = begin - available_begin  # pyrefly: ignore[unsupported-operation]
+            if step % available_step != 0 or sympy.Mod(phase, available_step) != 0:
                 return False
         if (
-            sympy.simplify(available_begin) == 0
-            and sympy.simplify(  # pyrefly: ignore[unsupported-operation]
-                available_end - target_domain.axis_count_expressions[axis]  # pyrefly: ignore[unsupported-operation]
-            )
-            == 0
+            available_begin == 0
+            and available_end - target_domain.axis_count_expressions[axis] == 0
         ):
             continue
-        begin_delta = sympy.simplify(begin - available_begin)  # pyrefly: ignore[unsupported-operation]
-        end_delta = sympy.simplify(available_end - end)  # pyrefly: ignore[unsupported-operation]
+        begin_delta = begin - available_begin  # pyrefly: ignore[unsupported-operation]
+        end_delta = available_end - end  # pyrefly: ignore[unsupported-operation]
         if (
             begin_delta.is_nonnegative is not True
             or end_delta.is_nonnegative is not True
@@ -4434,7 +4416,7 @@ def _single_axis_interval(
 ) -> tuple[int, int, int, int] | None:
     """Recognize ``[stride * axis + offset, ... + width)`` exactly."""
     affine = _static_affine_coefficients(begin, domain=domain)
-    width_expression = sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+    width_expression = end - begin  # pyrefly: ignore[unsupported-operation]
     if (
         affine is None
         or width_expression.free_symbols
@@ -4461,7 +4443,7 @@ def _static_affine_coefficients(
     coefficients: dict[int, int] = {}
     for axis in domain.axis_order:
         symbol = coordinate_axis_symbol(axis)
-        coefficient = sympy.simplify(expanded.coeff(symbol))
+        coefficient = expanded.coeff(symbol)
         if coefficient.free_symbols or coefficient.is_integer is not True:
             return None
         value = int(coefficient)
@@ -4469,7 +4451,6 @@ def _static_affine_coefficients(
             return None
         coefficients[axis] = value
         remainder -= coefficient * symbol  # pyrefly: ignore[unsupported-operation]
-    remainder = sympy.simplify(remainder)
     if remainder.free_symbols or remainder.is_integer is not True:
         return None
     return coefficients, int(remainder)
@@ -4495,7 +4476,7 @@ def _linearize_fibers(
     target_axis, expression, end, step = order_piece.target_ranges[0]
     affine = _static_affine_coefficients(expression, domain=incidence.target_domain)
     # pyrefly: ignore [unsupported-operation]
-    if step != 1 or sympy.simplify(end - expression) != 1 or affine is None:
+    if step != 1 or end - expression != 1 or affine is None:
         return None
     coefficients, offset = affine
     pieces = []
@@ -4504,7 +4485,7 @@ def _linearize_fibers(
         ranked = []
         for axis, begin, stop, axis_step in piece.target_ranges:
             # pyrefly: ignore [unsupported-operation]
-            extent = sympy.simplify(_ceil_div(stop - begin, axis_step))
+            extent = _ceil_div(stop - begin, axis_step)
             if (
                 extent.free_symbols
                 or not isinstance(extent, sympy.Integer)
@@ -4533,8 +4514,8 @@ def _linearize_fibers(
                 (
                     (
                         target_axis,
-                        sympy.simplify(start),
-                        sympy.simplify(start + span),
+                        start,
+                        start + span,
                         output_step,
                     ),
                 ),
@@ -4573,7 +4554,7 @@ def _single_axis_floor_point(
         if quotient is None
         else _static_affine_coefficients(quotient[0], domain=domain)
     )
-    output_offset = sympy.simplify(expression - floor_term)  # pyrefly: ignore [unsupported-operation]
+    output_offset = expression - floor_term  # pyrefly: ignore [unsupported-operation]
     if (
         quotient is None
         or affine is None
@@ -4633,7 +4614,7 @@ def _point_expression_preimage(
             None,
         )
         coefficient = sympy.expand(expression).coeff(symbol)
-        offset = sympy.simplify(expression - coefficient * symbol)
+        offset = expression - coefficient * symbol
         if (
             axis is not None
             and coefficient.is_integer is True
@@ -4714,7 +4695,7 @@ def _compose_point_relations(
         step != 1
         or (
             end != begin + 1  # pyrefly: ignore[unsupported-operation]
-            and sympy.simplify(end - begin)  # pyrefly: ignore[unsupported-operation]
+            and end - begin  # pyrefly: ignore[unsupported-operation]
             != 1
         )
         for piece in first.pieces
@@ -4844,10 +4825,8 @@ def _integer_partition_expressions_equal(
     right: IntegerExpression,
 ) -> bool:
     """Compare integer expressions after canonical quotient simplification."""
-    difference = _simplify_integer_quotients(
-        sympy.simplify(sympy.sympify(left) - sympy.sympify(right))
-    )
-    return sympy.simplify(difference) == 0
+    difference = _simplify_integer_quotients(sympy.sympify(left) - sympy.sympify(right))
+    return difference == 0
 
 
 def _normalize_integer_rounding(expression: sympy.Expr) -> sympy.Expr:
@@ -4879,9 +4858,7 @@ def _normalize_integer_rounding(expression: sympy.Expr) -> sympy.Expr:
         else:
             # pyrefly: ignore [unsupported-operation]
             remainder += term
-    return sympy.simplify(
-        integer_part + sympy.floor(remainder / divisor)  # pyrefly: ignore[bad-argument-type, unsupported-operation]
-    )
+    return integer_part + sympy.floor(remainder / divisor)  # pyrefly: ignore [bad-argument-type, unsupported-operation]
 
 
 def _static_integer_quotient(
@@ -4931,11 +4908,11 @@ def _static_quotient_difference(
         return None
     base, denominator = negative
     # pyrefly: ignore [unsupported-operation]
-    offset = sympy.simplify(positive[0] - base)
+    offset = positive[0] - base
     if (
         offset.is_integer is not True
         or offset.is_nonnegative is not True
-        or sympy.simplify(denominator - offset).is_nonnegative is not True
+        or (denominator - offset).is_nonnegative is not True
     ):
         return None
     return base, denominator, offset
@@ -4968,8 +4945,8 @@ def _exact_quotient_remainder_replacement(expression: sympy.Expr) -> sympy.Expr 
                 quotient_index == modulo_index
                 or quotient is None
                 or quotient[1] != int(modulus)  # pyrefly: ignore [bad-argument-type]
-                or sympy.simplify(candidate_coefficient - coefficient * modulus) != 0
-                or sympy.simplify(sympy.Mod(quotient[0], modulus) - modulo) != 0  # pyrefly: ignore [unsupported-operation]
+                or candidate_coefficient - coefficient * modulus != 0
+                or sympy.Mod(quotient[0], modulus) - modulo != 0  # pyrefly: ignore [unsupported-operation]
             ):
                 continue
             return sympy.Add(
@@ -5001,20 +4978,20 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
         if replacement is None and result.func == sympy.Add:
             terms = result.args
             for left_index, left in enumerate(terms):
-                left_coefficient, left_quotient = left.as_coeff_Mul()
+                left_coefficient, left_quotient = left.as_coeff_Mul()  # pyrefly: ignore [missing-attribute]
                 if _static_integer_quotient(cast("sympy.Expr", left_quotient)) is None:
                     continue
                 for right_index, right in enumerate(
                     terms[left_index + 1 :], left_index + 1
                 ):
-                    right_coefficient, right_quotient = right.as_coeff_Mul()
+                    right_coefficient, right_quotient = right.as_coeff_Mul()  # pyrefly: ignore [missing-attribute]
                     difference = _static_quotient_difference(
-                        sympy.simplify(left_quotient - right_quotient)
+                        left_quotient - right_quotient
                     )
                     if (
                         right_coefficient == -left_coefficient
                         and difference is not None
-                        and sympy.simplify(difference[2] - difference[1]) == 0  # pyrefly: ignore [unsupported-operation]
+                        and difference[2] - difference[1] == 0  # pyrefly: ignore [unsupported-operation]
                     ):
                         replacement = sympy.Add(
                             *(
@@ -5029,7 +5006,7 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
                     break
         if replacement is None:
             break
-        simplified = sympy.simplify(replacement)
+        simplified = replacement
         if simplified == result:
             break
         result = simplified
@@ -5040,16 +5017,14 @@ def _simplify_integer_quotients(expression: sympy.Expr) -> sympy.Expr:
             smaller = node.func in (sympy.Min, SymbolicMin)
             if all(
                 _is_provably_nonnegative(
-                    sympy.simplify(other - candidate if smaller else candidate - other),
+                    (other - candidate if smaller else candidate - other),
                     None,
                 )
                 for other in node.args
                 if other != candidate
             ):
-                return _simplify_integer_quotients(
-                    sympy.simplify(result.xreplace({node: candidate}))
-                )
-    return sympy.simplify(result)
+                return _simplify_integer_quotients(result.xreplace({node: candidate}))
+    return result
 
 
 def _ceil_div(
@@ -5366,19 +5341,23 @@ class TileDependencyGraph:
     site_ids_by_access: tuple[tuple[int, ...], ...] = ()
     # Loop axes whose coordinates are shifted by a begin or a step.
     noncanonical_axes: frozenset[int] = frozenset()
-    # Symmetric allocations whose cross-rank dependencies poll tagged data.
+    # Symmetric allocations whose cross-rank dependencies poll tagged data: all
+    # that may (R1-R11) in the bound graph, those a config leaves in band in
+    # its codegen graph (``with_transports``).
     inband_allocation_ids: frozenset[int] = frozenset()
-    # Roots of inband stores every task of which each rank's launch waits for
-    # (built and explained where inband_read_roots is computed).
-    inband_read_roots: frozenset[int] = frozenset()
-    # Inband allocations whose words may travel as Lamport words (_lamport_failure);
-    # codegen sends the ones config cross_loop_inband_protocol enables so.
+    # Inband allocations every rank polls at root, unmasked, every launch (the
+    # mirrors' parity credit), and those of them it surely reads in full.
+    inband_read_ids: frozenset[int] = frozenset()
+    read_in_full_ids: frozenset[int] = frozenset()
+    # The symmetric allocations with a dependency across ranks in the bound
+    # graph (kept by graphs that drop dependencies: ``with_dependencies``).
+    crossing_allocation_ids: frozenset[int] = frozenset()
+    # Inband allocations whose words may travel as Lamport words (_lamport_failure).
     lamport_candidate_ids: frozenset[int] = frozenset()
-    # Symmetric allocations whose pushes may travel as tagged words (rules T1-T3,
-    # T5 and T8 of _tagged_failure); codegen picks the ones it enables for a
-    # config.
+    # Symmetric allocations whose pushes may travel as tagged words in a mirror
+    # (rules T1-T3, T5 and T8 of _tagged_failure).
     tagged_candidate_ids: frozenset[int] = frozenset()
-    # The candidates this config enables: their dependency is "tagged".
+    # The candidates a config sends so: their dependency is "tagged".
     tagged_allocation_ids: frozenset[int] = frozenset()
     # The loads this config carries in launch clusters (``cross_loop_dsmem``):
     # their dependencies on their allocations' stores are "cluster".
@@ -5389,6 +5368,80 @@ class TileDependencyGraph:
     # The roots an explicit hl.barrier() precedes in a megakernel: a same-rank
     # dependency crossing one is ordered by a root barrier (``barrier_ordered``).
     barrier_starts: frozenset[int] = frozenset()
+
+    @property
+    def inband_read_roots(self) -> frozenset[int]:
+        """Roots of inband stores every task of which each rank's launch waits
+        for: polls at root on every rank that surely read each polled rank's
+        whole buffer.  A root that also accesses an allocation crossing ranks
+        through keyed counters (a peer load or its local store) is left out:
+        keyed peer data may arrive after the push."""
+        keyed = {
+            access.root
+            for access in self.accesses
+            if access.allocation_id in self.crossing_allocation_ids
+            and access.allocation_id not in self.inband_allocation_ids
+        }
+        return frozenset(
+            access.root
+            for access in self.accesses
+            if access.allocation_id
+            in self.read_in_full_ids & self.inband_allocation_ids
+            and access.kind == "store"
+            and access.root not in keyed
+        )
+
+    def transport_entries(self, mirrors: bool) -> tuple[TransportEntry, ...]:
+        """The allocations whose transport a config chooses
+        (``cross_loop_transport``), in allocation order: the inband ones and,
+        where a Gluon ring's producers poll them (``mirrors``), the tagged
+        candidates."""
+        from ..autotuner.config_spec import TransportEntry
+
+        names: dict[int, set[str]] = {}
+        for access in self.accesses:
+            if access.tensor_name is not None:
+                names.setdefault(access.allocation_id, set()).add(access.tensor_name)
+        mirrored = self.tagged_candidate_ids if mirrors else frozenset()
+        entries = []
+        for allocation_id in sorted(self.inband_allocation_ids | mirrored):
+            name = "/".join(sorted(names.get(allocation_id, ())))
+            if allocation_id in mirrored:
+                entries.append(TransportEntry(allocation_id, name, mirror=True))
+                continue
+            polled = _polled_ranks(
+                self.accesses, {allocation_id}, self.task_families, self.runs_at_root
+            )
+            entries.append(
+                TransportEntry(
+                    allocation_id,
+                    name,
+                    lamport=allocation_id in self.lamport_candidate_ids,
+                    polled_ranks=frozenset(polled),
+                    credit=allocation_id in self.inband_read_ids,
+                    scatter=self.scatter_position(allocation_id) is not None,
+                )
+            )
+        return tuple(entries)
+
+    def with_transports(self, transports: Mapping[int, str]) -> TileDependencyGraph:
+        """This graph under a config's transports by allocation
+        (``configured_transports``): an inband allocation on keyed peer
+        counters leaves the inband ones, a tagged candidate on tagged words
+        joins the tagged ones."""
+        return dataclasses.replace(
+            self,
+            inband_allocation_ids=frozenset(
+                allocation_id
+                for allocation_id in self.inband_allocation_ids
+                if transports.get(allocation_id) != "counter"
+            ),
+            tagged_allocation_ids=frozenset(
+                allocation_id
+                for allocation_id in self.tagged_candidate_ids
+                if transports.get(allocation_id) == "tagged"
+            ),
+        )
 
     def barrier_ordered(self, producer_root: int, consumer_root: int) -> bool:
         """Whether an hl.barrier() lies between the two roots in source order."""
@@ -5735,7 +5788,7 @@ def task_interval(
         counts = domain.axis_count_expressions
         if span.axis not in counts:
             return None
-        if sympy.simplify(counts[span.axis] - 1) != 0:
+        if counts[span.axis] - 1 != 0:
             # pyrefly: ignore [unsupported-operation]
             lo = lo + coordinate_axis_symbol(span.axis) * size
         elif lo == 0 and _nonnegative(size - access.tensor_shape[dim]):
@@ -9051,7 +9104,7 @@ def _inband_failure(
     if _misses_a_polled_rank(region, peer_loads, task_families, exact=False):
         return "R6: peer loads read the whole buffer of each polled rank"
     if 8 * world_size * numel > _INBAND_PUSH_BYTES:
-        return "R7: each rank pushes at most 32 MiB of tagged words"
+        return f"R7: each rank pushes at most {_INBAND_PUSH_BYTES >> 20} MiB of tagged words"
     # Every rank then reads each scatter row it may have to fetch from the owner.
     if scatter and not all(
         runs_at_root(load) and not load.has_explicit_mask for load in peer_loads
@@ -9225,14 +9278,16 @@ def _inband_row(
     block_size: Callable[[int], int],
 ) -> int:
     """``TileDependencyGraph.inband_row``: one element unless the value's last
-    axis takes the last dimension's indices lane after lane."""
+    axis takes the last dimension's indices lane after lane.  A tile that does
+    not divide the dimension (its last one masked short, or past its end)
+    still covers aligned runs of the elements both counts divide."""
     dim = len(store.tensor_shape) - 1
     if store.lane_axes[dim:] != (-1,):
         return 1
     row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
     extent = _inband_extent(store, dim, block_size) or 1
     stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
-    return extent if stride == 1 and row % extent == 0 else 1
+    return math.gcd(extent, row) if stride == 1 else 1
 
 
 def _lamport_failure(
@@ -9284,15 +9339,31 @@ def _lamport_failure(
     return None
 
 
-def _polls_every_rank(
+def configured_transports(config: Config) -> dict[int, str]:
+    """A normalized config's transport by allocation (``cross_loop_transport``,
+    one value per ``ConfigSpec.cross_loop_transport_entries``; the rule picks
+    without the key)."""
+    spec = CompileEnvironment.current().config_spec
+    values = cast(
+        "list[str]",
+        config.config.get("cross_loop_transport")
+        or spec.transport_picks(config.config),
+    )
+    return {
+        entry.allocation_id: value
+        for entry, value in zip(spec.cross_loop_transport_entries, values, strict=True)
+    }
+
+
+def _polled_ranks(
     accesses: tuple[TileAccess, ...],
-    inband_allocation_ids: set[int],
+    inband_allocation_ids: Collection[int],
     task_families: tuple[TaskFamily, ...],
     runs_at_root: Callable[[TileAccess], bool],
-    world_size: int,
-) -> bool:
-    """Whether each launch polls every rank at least once (the parity credit)."""
-    polled_ranks = {
+) -> set[int]:
+    """The ranks each launch surely polls at least once (the parity credit
+    needs every rank)."""
+    return {
         access.owner_rank
         for access in accesses
         if access.allocation_id in inband_allocation_ids
@@ -9304,7 +9375,20 @@ def _polls_every_rank(
             for axis in task_families[access.root].axes
         )
     }
-    return polled_ranks >= set(range(world_size))
+
+
+def inband_rules(
+    polled: Collection[int], ranks: Collection[int], mirrored: bool, credit: bool
+) -> str | None:
+    """The in-band rule the mailboxes left in band break (None: none), polling
+    ``polled`` of the ``ranks`` each launch: R4, every rank; T5, a mirror on
+    tagged words (``mirrored``), reused two launches later, needs words every
+    rank polls in full each launch (``credit``) to order its readers first."""
+    if not set(polled) >= set(ranks):
+        return "R4: each launch polls every rank at least once"
+    if mirrored and not credit:
+        return "T5: every launch polls every rank in full (the parity credit)"
+    return None
 
 
 def build_tile_dependency_graph(
@@ -9648,39 +9732,22 @@ def build_tile_dependency_graph(
         if len(blocks) > 1:
             failures[allocation_id] = "R11: a root's scatter stores share one block"
     inband_allocation_ids = {key for key, failure in failures.items() if not failure}
-    if inband_allocation_ids and not _polls_every_rank(
-        accesses, inband_allocation_ids, task_families, runs_at_root, world_size
-    ):
-        failures.update(
-            dict.fromkeys(
-                inband_allocation_ids,
-                "R4: each launch polls every rank at least once",
-            )
-        )
+    polled = _polled_ranks(accesses, inband_allocation_ids, task_families, runs_at_root)
+    if r4 := inband_rules(polled, range(world_size), False, True):
+        failures.update(dict.fromkeys(inband_allocation_ids, r4))
         inband_allocation_ids = set()
-    # Polls at root on every rank that surely read each polled rank's whole
-    # buffer wait for every task of the store's root to push. A root that also
-    # accesses an allocation crossing ranks through keyed counters (a peer load
-    # or its local store) is left out: keyed peer data may arrive after the
-    # push.
-    keyed_peer_roots = {
-        access.root
-        for access in accesses
-        if access.allocation_id in crossing_allocation_ids
-        and access.allocation_id not in inband_allocation_ids
-    }
     # R6 covers each polled rank; polls at root on every rank read every task,
     # and with exact regions every word.
     inband_read_ids = {
         allocation_id
         for allocation_id in inband_allocation_ids
-        if _polls_every_rank(
+        if _polled_ranks(
             tuple(accesses_by_allocation[allocation_id]),
             {allocation_id},
             task_families,
             runs_at_root,
-            world_size,
         )
+        >= set(range(world_size))
         and all(
             runs_at_root(access) and not access.has_explicit_mask
             for access in accesses_by_allocation[allocation_id]
@@ -9691,12 +9758,6 @@ def build_tile_dependency_graph(
         allocation_id
         for allocation_id in inband_read_ids
         if _surely_read_in_full(accesses_by_allocation[allocation_id], task_families)
-    }
-    inband_read_roots = {
-        access.root
-        for allocation_id in read_in_full_ids
-        for access in accesses_by_allocation[allocation_id]
-        if access.kind == "store" and access.root not in keyed_peer_roots
     }
 
     def fixed_block_size(block_id: int) -> int | None:
@@ -9753,7 +9814,9 @@ def build_tile_dependency_graph(
         site_ids_by_access=tuple(site_ids_by_access),
         noncanonical_axes=noncanonical_task_origin_block_ids,
         inband_allocation_ids=frozenset(inband_allocation_ids),
-        inband_read_roots=frozenset(inband_read_roots),
+        inband_read_ids=frozenset(inband_read_ids),
+        read_in_full_ids=frozenset(read_in_full_ids),
+        crossing_allocation_ids=frozenset(crossing_allocation_ids),
         lamport_candidate_ids=frozenset(
             allocation_id
             for allocation_id, failure in lamport_failures.items()
@@ -9875,12 +9938,7 @@ def _tagged_failure(
         )
     ):
         return "T3: one later root reads its own copy inside a loop"
-    # T5: a rank reuses a mirror two launches later. Some inband words that every
-    # rank polls in full each launch (``polled_in_full``) order every rank's
-    # readers before that; which roots those polls end does not matter here.
-    if not polled_in_full:
-        return "T5: every launch polls every rank in full (the parity credit)"
-    return None
+    return inband_rules((), (), True, polled_in_full)  # (T5)
 
 
 def _runs_at_root(site_ids: tuple[int, ...], sites: tuple[ExecutionSite, ...]) -> bool:

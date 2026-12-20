@@ -86,7 +86,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    `lane_loops/nest_check.py` (the nest exactness check and redistribution
    of `placement.py`, then the barriers of `barriers.py`);
    `demote_grid_tile_vec_stores` / `demote_loop_tile_vec_stores` ->
-   `memory_ops.demote_reordered_tile_vec_stores`.
+   `memory_ops.demote_reordered_tile_vec_stores`, which a rolled
+   reduction's packet stores take from
+   `CuteLoopedReductionEmitter.finish_lane_loop_body`.
 4. **generate_ast** (`generate_ast.py`, core) -- `retry_policy()` wraps every
    pass (`CuteRegeneration`: six signals, each fires at most once per call,
    section 3.3); `kernel_generators()` is tried
@@ -241,6 +243,87 @@ strides. The initial consumer is the paged attention transport for original
 transport proves the request/head relation, nonoverlapping output strides, and
 masked query tails; `_paged_attention_io.py` renders those addresses without packing.
 Ordinary MMA, packet loads, auxiliary rings, and TMA routes reject these maps.
+
+`examples/paged_attention.py` is an MMA dataflow program as written (no
+semantic matcher): the owner admits the forms it is made of and both of its
+modes lower them.
+
+- A root `if` around the whole body (`MmaDagProgram.guard`), uniform scalars
+  that are the sum of a one-dim recipe over `hl.arange` (the rank of a query
+  block among the sequences: `scalar_reductions`), and tile loops over a
+  runtime range (`Loop.step`: the trips count from zero).  A count that does
+  not fit the loop's Int32 index stops the kernel where the loop is to run
+  (behind the root guard: `emit_trip_guards`).
+- The tile mask of such a loop.  `hl.arange(pages)` is the loop's tile where
+  `pages` is its block size: Helion masks the elements of a last tile at or
+  past the range's end in every load and store, and no access indexes the
+  tile itself.  A folded tile takes the mask as a row limit over the part
+  whose index is the tile (`_Matcher.arange_tile_loop`, `RowLimit.part`):
+  the page id of a slot past the range is not read and its rows load as
+  zero.  On tensor memory such a limit over a table part keeps or drops
+  whole boxes (`box_limit`).  A tile whose limits are all of that kind
+  needs no pass over the landed rows, so its loop keeps the lookahead
+  schedule, and the box of a dropped page sits off the tensor, where it
+  lands as zeros; a tile that takes the limit pass anyway (the boundary
+  loop's, for the keys past the sequence's length) fetches page 0 for a
+  dropped page and the pass clears it, the faster of the two where pages
+  are dropped often.
+- A loop whose range is proved to hold whole tiles has nothing to mask
+  (`analysis/whole_range.py`, `Loop.whole_trips`): the example's full-pages
+  loop ends at `minimum((diag // (pages * page_size)) * pages, num_blocks)`,
+  whose first operand is the smaller one under the root guard.  Its page ids
+  are read without a predicate (a predicate in front of every box of that
+  loop costs the prefill workloads 3 %).  The proof takes the kernel's
+  integers exactly, so the kernel asserts the proved property where the
+  loop runs and stops on a range that breaks it.
+- Rows and columns the config sizes (`Axis.configured`): `4 * q_block` rows,
+  `16 * pages` keys.  The facts size them per config
+  (`CuteMmaDagFacts.block_size`), and the seeds walk the blocks they are
+  multiples of.
+- Folded rows (`Access.row_map`, a `RowMap`): a view merges tensor dims into
+  the rows of a tile (`q[tokens, heads, :].flatten(0, 1)`), a part may read
+  its index through a table (`key_cache[page_ids, ...]`), and rows at or past
+  a limit (`RowLimit`) load as zero and are not stored.  The ordinary
+  lowering refuses these programs at their default tiles, so the owner
+  leads the mode domain (`CuteMmaDagFacts.owner_only`) and a config that
+  names tiles alone takes the mode, warps and stages that run them.  Over a
+  runtime extent the binding keys only what the owner reads, and `off` is
+  no value of its domain (`ir_passes.key_runtime_owner_pass`).  A binding
+  the owner lowers no config of (`mma_dag_surface.owner_lowers_nothing`)
+  leads with `off` instead, and its default is the ordinary lowering at
+  the smallest tiles.
+- The warp mode stages a folded tile with `cp.async` packets, each thread
+  forming its row's address from the parts.  The tensor-memory mode (64 or
+  128 fragment rows) fetches it with tensor-map boxes
+  (`cute_mma_dag_tcgen05_regions.mapped_box`): one box spans the trailing
+  parts whose dims nest in the tensor's order, and every index of the parts
+  ahead of them -- a page -- is a box of its own whose coordinate the issuing
+  thread reads from the table.  A limit pass zeroes the landed rows a limit
+  drops, and a partial tile is stored as guarded packets instead of a box.
+- An online-softmax loop on tensor memory keeps its vectors in the threads
+  holding their rows (no vector scratch: `region_needs_scratch`, which is
+  what lets two such CTAs share an SM), its weights in registers
+  (`derived_needs_tmem`), and under `cute_mma_dag_lookahead="on"` issues the
+  scores' dot of the next iteration with this one's last batch
+  (`region_ahead_loops`).  The epilogue warps none of whose rows exists skip
+  their work (`region_live_rows`).
+- A tile of few live rows (a decode token) is one long chain of iterations,
+  and its latency is what a mixed batch waits for.  Rows fill the warps in
+  order, so the last warp issues (`Tcgen05MmaDagEmitter.lead`) beside the
+  first warp's softmax; the boxes of a ring refill are shared by the four
+  warps' elected threads (`emit_ahead_iteration`); a tile of at most sixteen
+  live rows issues 64-row MMAs (`define_live_rows`: rows 0-15 sit in the same
+  tensor-memory lanes); and the accumulator's in-place rescale is skipped
+  where a warp vote finds every live row's factor at exactly 1.0
+  (`rescale_scaled`).
+- The uniform scalars that sum a recipe are summed by a warp's lanes
+  (`define_scalar_reductions`: one global load a round of 32 elements instead
+  of one an element), and the totals, trip counts and flags computed from
+  them are marked warp-uniform so the branches on them stay uniform.
+- The launch keeps a configured order of the root grid's dims
+  (`loop_orders`; `mma_dag_surface._keeps_root_order`): it is the order CTAs
+  start in.  The seeds try the KV heads first (`fixed_first_orders`): the
+  heads of one query tile, and a long decode's chains, then start together.
 
 The explicit paged-attention schedules honor `load_eviction_policies` on their
 four TMA inputs: raw K, K scales, raw V and V scales. Their original load slots

@@ -15,6 +15,7 @@ import textwrap
 import threading
 import types
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Callable
 from typing import Iterator
 from typing import NamedTuple
@@ -47,8 +48,11 @@ from .. import language as hl
 from .._utils import next_power_of_2
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import ConfigSpecFragment
+from ..autotuner.config_fragment import EnumFragment
+from ..autotuner.config_fragment import ListOfChoices
 from ..autotuner.config_spec import FULL_EXTENT_CATEGORIES
 from ..autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
+from ..autotuner.config_spec import TRANSPORTS
 from ..autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
 from ..autotuner.config_spec import CrossLoopTmemPrefetchSpec
 from ..autotuner.config_spec import MatmulWithReductionEpilogueFact
@@ -118,7 +122,6 @@ from .node_masking import remove_unnecessary_masking
 from .roll_reduction import EffectfulReductionReplay
 from .roll_reduction import ReductionRoller
 from .source_location import current_location
-from .tuple_constants import TupleConstants
 from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import ClassType
@@ -418,7 +421,9 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
             "device assertions in hl.reduce or hl.associative_scan combine functions"
         )
 
-    table = select_decomp_table().copy()
+    # Inductor also keys the table by higher-order operators. Keep those
+    # entries when copying it for FX, which expects OpOverload on older torch.
+    table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
     table[torch.ops.aten._assert_async.default] = reject_assertion
     table[torch.ops.aten._assert_async.msg] = reject_assertion
     return table
@@ -427,7 +432,7 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
 def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
     from ..language._gelu_tanh_approx import install_gelu_decomp
 
-    decomp_table = select_decomp_table().copy()
+    decomp_table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
     # An inherited no-op for the message overload would erase both checks.
     # Keep FX's effectful message form unless the backend explicitly overrides it.
     decomp_table.pop(torch.ops.aten._assert_async.msg, None)
@@ -1582,11 +1587,34 @@ class DeviceIR:
 
     def semantic_debug_str(self) -> str:
         """Render graph operations without layout-dependent FX metadata."""
-        return "\n\n".join(
-            f"{type(graph_info).__name__} {graph_info.name}\n"
-            f"{graph_info.graph.python_code('self').src}"
-            for graph_info in self.graphs
-        )
+        # Unit tests may call semantic_debug_str() outside `with self.env:`.
+        env = CompileEnvironment.current() if CompileEnvironment.has_current() else None
+        parts: list[str] = []
+        for graph_info in self.graphs:
+            names = {node: f"%{i}" for i, node in enumerate(graph_info.graph.nodes)}
+            lines = [f"{type(graph_info).__name__} {graph_info.name}"]
+            for node in graph_info.graph.nodes:
+                if (
+                    env is not None
+                    and node.target is _tracing_ops._get_symnode
+                    and isinstance(
+                        val := node.meta.get("val"), proxy_tensor.py_sym_types
+                    )
+                ):
+                    args: object = (env.sympy_debug(val._sympy_()),)
+                else:
+                    args = torch.fx.node.map_arg(node.args, names.__getitem__)
+                kwargs = torch.fx.node.map_arg(node.kwargs, names.__getitem__)
+                target = (
+                    node.target
+                    if isinstance(node.target, str)
+                    else torch.fx.node._get_qualified_name(node.target)
+                )
+                lines.append(
+                    f"{names[node]} = {node.op}[{target}]({args!r}, {kwargs!r})"
+                )
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
 
     def add_graph(
         self,
@@ -2435,7 +2463,7 @@ class DeviceIR:
         if roll_reductions:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
-        temp._hoist_inband_polls()
+        temp._hoist_inband_polls(config)
         temp._rebind_control_flow_captures()
         return temp.graphs
 
@@ -2544,19 +2572,24 @@ class DeviceIR:
         finally:
             env.bound_runtime_input_specialization_results = saved
 
-    def _hoist_inband_polls(self) -> None:
-        """Move each inband peer load, with its pure inputs, up to the previous
-        impure node or load, so consecutive polls share one wait.
+    def _hoist_inband_polls(self, config: Config) -> None:
+        """Move each inband peer load (of the inband allocations ``config``
+        leaves in band), with its pure inputs, up to the previous impure node
+        or load, so consecutive polls share one wait.
 
         Memory ops keep their order, and with it their config slots.
         """
         from ..language import memory_ops
         from ..language.inline_asm_ops import inline_asm_elementwise
         from .tile_dependency import TILE_ACCESS_META
+        from .tile_dependency import configured_transports
 
         dependency_graph = self.tile_dependency_graph
         if dependency_graph is None or not dependency_graph.inband_allocation_ids:
             return
+        dependency_graph = dependency_graph.with_transports(
+            configured_transports(config)
+        )
 
         def is_poll(node: torch.fx.Node) -> bool:
             ids = node.meta.get(TILE_ACCESS_META)
@@ -2869,9 +2902,7 @@ class WalkDeviceAST(NodeVisitor):
         super().__init__()
         self.device_ir = device_ir
         hf = device_ir.host_function
-        self.tuple_constants = (
-            TupleConstants(hf.fn.__code__) if hf is not None else None
-        )
+        self.tuple_constants = hf.tuple_constants if hf is not None else None
         self.scope: dict[str, object] = {}
         # Static unrolling changes values without changing the shared AST types.
         # Preserve their actual input paths for folded comparison guards.
@@ -5591,8 +5622,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     with func, device_ir, compile_lock:
         env = CompileEnvironment.current()
         env.renew_pinned_subscript_extents()
-        if env.backend.joins_factory_extents(func):
-            env.renew_factory_pinned_extents()
+        env.renew_factory_pinned_extents()
         visitor = WalkHostAST(device_ir)
         for stmt in func.body:
             visitor.visit(stmt)
@@ -5624,7 +5654,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend = CompileEnvironment.current().backend
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_RANDOM_OPS, func, device_ir)
         for graph in device_ir.graphs:
-            rewrite_implicit_random_ops(graph.graph)
+            rewrite_implicit_random_ops(
+                graph.graph,
+                native_words=not isinstance(graph, HelperFunctionGraphInfo),
+            )
         fast_math_ops = fast_math_unused_ops(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
         # After the backend's rewrites: a native plan they prove may ignore the setting.
@@ -5827,9 +5860,16 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 )
             device_ir.tile_dependency_graph = graph
             cross_rank = device_ir.tile_dependency_graph.crosses_ranks()
-            if config_spec.supports_config_key("cross_loop_inband_protocol"):
-                config_spec.cross_loop_inband_protocol.length = len(
-                    device_ir.tile_dependency_graph.lamport_candidate_ids
+            if config_spec.supports_config_key("cross_loop_transport"):
+                # A mirror is polled by a Gluon ring's producers only.
+                entries = device_ir.tile_dependency_graph.transport_entries(
+                    mirrors=env.backend_name == "gluon"
+                )
+                config_spec.cross_loop_transport_entries = entries
+                config_spec.cross_loop_transport = ListOfChoices(
+                    EnumFragment(choices=TRANSPORTS),
+                    length=len(entries),
+                    choices=tuple(entry.choices for entry in entries),
                 )
             _install_dependency_phases(
                 device_ir,
@@ -5866,14 +5906,13 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 # (ConfigSpec.normalize checks the config), mark guard-skipped
                 # tasks for inband scatters.
                 graph = device_ir.tile_dependency_graph
-                config_spec.inband_scatter = any(
-                    graph.scatter_position(allocation_id) is not None
-                    for allocation_id in graph.inband_allocation_ids
-                )
                 allowed = (
                     ("static", "dynamic") if cross_rank else VALID_CROSS_LOOP_PIPELINES
                 )
-                if config_spec.inband_scatter and env.backend_name != "gluon":
+                if env.backend_name != "gluon" and any(
+                    graph.scatter_position(allocation_id) is not None
+                    for allocation_id in graph.inband_allocation_ids
+                ):
                     allowed = ("static",)
                 choices = tuple(
                     pipeline

@@ -39,6 +39,8 @@ from helion._testing.cute_operand_prologue_kernels import k_scale_q_only_rank4_a
 from helion._testing.cute_operand_prologue_kernels import k_scale_qk_dual_ab
 from helion._testing.cute_operand_prologue_kernels import k_softmax_pv_a
 from helion._testing.cute_operand_prologue_kernels import k_swiglu_a
+from helion._testing.cute_operand_prologue_kernels import k_weight_cast_kn
+from helion._testing.cute_operand_prologue_kernels import k_weight_cast_nk
 import helion.language as hl
 
 
@@ -681,6 +683,146 @@ class TestCuteTcgen05OperandPrologueGPU(TestCase):
             )
             out_sw = bk_sw.compile_config(sk2_sw)(dy, x2, h)
             torch.testing.assert_close(out_sw, ref_sw, atol=5e-2, rtol=2e-2)
+
+    @onlyBackends(["cute"])
+    def test_tmem_a_256col_evict_first_sk8_gpu(self) -> None:
+        """Swapped streaming decode TMEM-A with dynamic 256-col TMEM allocation,
+        L2::evict_first TMA cache policy, and sk=8 ab=2 matches eager."""
+        torch.manual_seed(0)
+        x = torch.randn((1, 4096), device=DEVICE, dtype=torch.bfloat16) * 0.25
+        w = torch.randn((4096, 4096), device=DEVICE, dtype=torch.float32) * 0.1
+        ref_wc = x @ w.to(torch.bfloat16).t()
+        bk_wc = k_weight_cast_nk.bind((x, w))
+        sk8 = next(
+            s
+            for s in bk_wc.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_a_source") == "tmem"
+            and s.config.get("tcgen05_split_k") == 8
+            and s.config.get("tcgen05_ab_stages") == 2
+        )
+        out_wc = bk_wc.compile_config(sk8)(x, w)
+        torch.testing.assert_close(out_wc, ref_wc, atol=5e-2, rtol=2e-2)
+
+    @onlyBackends(["cute"])
+    def test_simt_gemv_b_cast_prologue_sm100_gpu_parity(self) -> None:
+        """SM100 parity, rounding-boundary, col-major [K, N], and launch-contract
+        checks for simt_gemv B-cast prologues."""
+
+        @helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+        def k_cast_nk_fp32_out(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n, _ = w.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].to(x.dtype).t())
+                out[tm, tn] = acc
+            return out
+
+        for m, n, k, dtype in (
+            (1, 4096, 4096, torch.bfloat16),
+            (1, 512, 4096, torch.float16),
+            (1, 512, 1024, torch.bfloat16),
+            (3, 512, 1024, torch.float16),
+            (4, 512, 1024, torch.bfloat16),
+        ):
+            x = torch.randn((m, k), device=DEVICE, dtype=dtype) * 0.25
+            w = torch.randn((n, k), device=DEVICE, dtype=torch.float32) * 0.1
+            ref = x @ w.to(dtype).t()
+            bk = k_weight_cast_nk.bind((x, w))
+            self.assertTrue(bk.config_spec.tcgen05.simt_gemv_admitted)
+            seed = next(
+                s
+                for s in bk.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            fn = bk.compile_config(seed)
+            out = fn(x, w)
+            torch.testing.assert_close(out, ref, atol=5e-2, rtol=2e-2)
+            if m == 1 and k == 4096 and dtype is torch.bfloat16:
+                # 32B cooperative kernel must refuse a 16B-only aligned base
+                # (offset by 4 fp32 elements = 16 bytes), while binding on that
+                # base falls back to the 16B cooperative path and matches ref.
+                w_align16 = torch.empty(
+                    (n * k + 4,), device=DEVICE, dtype=torch.float32
+                )[4:].view(n, k)
+                w_align16.copy_(w)
+                with self.assertRaises(helion.exc.BackendUnsupported):
+                    fn(x, w_align16)
+                bk_a16 = k_weight_cast_nk.bind((x, w_align16))
+                s_a16 = next(
+                    s
+                    for s in bk_a16.config_spec.compiler_seed_configs
+                    if s.config.get("cute_matmul_family") == "simt_gemv"
+                )
+                torch.testing.assert_close(
+                    bk_a16.compile_config(s_a16)(x, w_align16),
+                    ref,
+                    atol=5e-2,
+                    rtol=2e-2,
+                )
+            if m == 3:
+                # Wrong raw weight dtype, truncated N, and under-aligned 4-byte
+                # offset fp32 weight base must all fail closed.
+                with self.assertRaises(helion.exc.BackendUnsupported):
+                    fn(x, w.to(dtype))
+                with self.assertRaises(helion.exc.BackendUnsupported):
+                    fn(x, w[: n - 4])
+                w_unaligned = torch.empty(
+                    (n * k + 1,), device=DEVICE, dtype=torch.float32
+                )[1:].view(n, k)
+                with self.assertRaises(helion.exc.BackendUnsupported):
+                    fn(x, w_unaligned)
+
+        # Positive non-square column-major [K, N] cases (rhs_n_stride_dim=1):
+        # M=1 K=1024 (16B cooperative), M=1 K=2048 (32B cooperative), and
+        # M=2 K=1024 (warp-per-column).
+        for m_col, k_col in ((1, 1024), (1, 2048), (2, 1024)):
+            x_col = (
+                torch.randn((m_col, k_col), device=DEVICE, dtype=torch.bfloat16) * 0.25
+            )
+            w_col = (
+                torch.randn((256, k_col), device=DEVICE, dtype=torch.float32) * 0.1
+            ).t()
+            bk_col = k_weight_cast_kn.bind((x_col, w_col))
+            self.assertTrue(bk_col.config_spec.tcgen05.simt_gemv_admitted)
+            s_col = next(
+                s
+                for s in bk_col.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            out_col = bk_col.compile_config(s_col)(x_col, w_col)
+            torch.testing.assert_close(
+                out_col, x_col @ w_col.to(torch.bfloat16), atol=5e-2, rtol=2e-2
+            )
+
+        # Deterministic rounding-boundary checks with FP32 output across both
+        # 16B (K=1024) and 32B (K=4096) cooperative modes and both bf16/fp16:
+        # 1.0 + 2**-9 rounds to 1.0 in bf16; 1.0 + 2**-12 rounds to 1.0 in fp16.
+        for det_k, det_dt, det_val in (
+            (1024, torch.bfloat16, 1.0 + 2.0**-9),
+            (4096, torch.bfloat16, 1.0 + 2.0**-9),
+            (4096, torch.float16, 1.0 + 2.0**-12),
+        ):
+            x_det = torch.ones((1, det_k), device=DEVICE, dtype=det_dt)
+            w_det = torch.full(
+                (128, det_k), det_val, device=DEVICE, dtype=torch.float32
+            )
+            bk_det = k_cast_nk_fp32_out.bind((x_det, w_det))
+            self.assertTrue(bk_det.config_spec.tcgen05.simt_gemv_admitted)
+            s_det = next(
+                s
+                for s in bk_det.config_spec.compiler_seed_configs
+                if s.config.get("cute_matmul_family") == "simt_gemv"
+            )
+            out_det = bk_det.compile_config(s_det)(x_det, w_det)
+            torch.testing.assert_close(
+                out_det,
+                torch.full((1, 128), float(det_k), device=DEVICE, dtype=torch.float32),
+                atol=0.0,
+                rtol=0.0,
+            )
 
 
 if __name__ == "__main__":

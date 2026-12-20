@@ -6,8 +6,13 @@ import contextlib
 from typing import TYPE_CHECKING
 from typing import ClassVar
 
+from ..... import exc
+from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ....compile_environment import CompileEnvironment
+from ...cute_mma_dag import MMA_DAG_KEY
+from ...cute_mma_dag import MMA_DAG_OFF
+from ...cute_mma_dag import mma_dag_lowers_some_config
 from ...cute_mma_dag_seeds import SEED_TCGEN05
 from ...cute_mma_dag_seeds import SEED_TILES
 from ...cute_mma_dag_seeds import MmaDagSeedPlanner
@@ -15,13 +20,15 @@ from ...cute_mma_dag_seeds import streaming_regions
 from ...cute_mma_dag_seeds import wide_epilogue_rows
 from ...pdl_release import capture_policy_available
 from ...phase_load_policies import scatter_load_policies
+from ...state import cute_env_state
 from ..mma_dag_surface import enable_cute_mma_dag_search
+from ..mma_dag_surface import ordinary_smallest_tiles
+from ..mma_dag_surface import owner_lowers_nothing
 from .cute_launch_bounds import MIN_BLOCKS_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from .....runtime.config import Config
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....device_ir import DeviceIR
     from ...cute_mma_dag import CuteMmaDagFacts
@@ -193,9 +200,31 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         facts = cls._facts(env, device_ir)
+        runtime_owner = cute_env_state(env).runtime_owner_only
+        if runtime_owner and (
+            facts is None
+            or not facts.owner_only
+            or not any(axis.dynamic for axis in facts.axes)
+            or not mma_dag_lowers_some_config(facts)
+            or env.config_spec.cute_mma_dag_phase_index is not None
+        ):
+            # The binding's key was read without the exact input metadata
+            # and size residues the ordinary lowering reads, on the word of
+            # ``key_runtime_owner_pass``'s trial match, which this match
+            # (or the configs the owner lowers of it: its tiles' admission
+            # and staging at the bound bases) contradicts: no config may
+            # lower the kernel under that key.
+            raise exc.InternalError(
+                AssertionError(
+                    "the trial match of an owner-only MMA dataflow program "
+                    "over a runtime extent disagrees with the heuristic's match"
+                )
+            )
         if facts is None:
             return frozenset()
-        enable_cute_mma_dag_search(env.config_spec, facts)
+        enable_cute_mma_dag_search(
+            env.config_spec, facts, ordinary_lowering=not runtime_owner
+        )
         if facts.attention is not None:
             return cls.ATTENTION_SPECIALIZATION_FACTS
         if _has_runtime_extent(env):
@@ -235,6 +264,10 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         ):
             return False
         facts = env.config_spec.cute_mma_dag_facts
+        if facts is not None and owner_lowers_nothing(facts):
+            # The seed is the ordinary lowering at the smallest tiles, which
+            # the reference config is already (``mma_dag_owner_reference``).
+            return False
         if facts is not None and facts.int8_dots:
             from ....autotuner_heuristics.common import matches_hardware
 
@@ -291,6 +324,17 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         facts = spec.cute_mma_dag_facts
         if facts is None or spec.cute_mma_dag is None:
             return None
+        if owner_lowers_nothing(facts):
+            # No seed of the owner's modes runs (``owner_lowers_nothing``):
+            # the ordinary lowering at the smallest tiles, the reference.
+            return [
+                Config.from_dict(
+                    {
+                        "block_sizes": ordinary_smallest_tiles(spec),
+                        MMA_DAG_KEY: MMA_DAG_OFF,
+                    }
+                )
+            ]
         planner = MmaDagSeedPlanner(facts, spec, occupancy_key=MIN_BLOCKS_KEY)
         ranked = planner.ranked()
         if spec.cute_mma_dag_phase_index is not None:

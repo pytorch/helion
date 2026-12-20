@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from contextlib import ExitStack
 from contextlib import contextmanager
+from contextlib import nullcontext
 import dataclasses
 import functools
 from functools import partial
@@ -384,7 +385,7 @@ def interpret_triton_selection(
     of ``_INTERPRETED_LIBDEVICE`` with numpy.  The interpreter truncates
     where a cast to bfloat16 rounds.
     """
-    from triton.runtime.interpreter import interpreter_builder
+    from triton.runtime import interpreter
 
     if libdevice:
         _interpret_libdevice(monkeypatch)
@@ -392,11 +393,20 @@ def interpret_triton_selection(
     # Compiled kernels check integer overflow only in debug mode, and the
     # ordered images (_emit_ordered_image) rely on unsigned wraparound. The
     # interpreter checks by default, so turn that off to run the body as
-    # compiled.
+    # compiled. Newer Triton builds fresh InterpreterOptions on every launch
+    # (InterpretedFunction.run), so the default changes as well as the
+    # builder's current options.
+    @dataclasses.dataclass(frozen=True)
+    class UncheckedOverflowOptions(interpreter.InterpreterOptions):
+        sanitize_overflow: bool = False
+
+    monkeypatch.setattr(interpreter, "InterpreterOptions", UncheckedOverflowOptions)
     monkeypatch.setattr(
-        interpreter_builder,
+        interpreter.interpreter_builder,
         "options",
-        dataclasses.replace(interpreter_builder.options, sanitize_overflow=False),
+        dataclasses.replace(
+            interpreter.interpreter_builder.options, sanitize_overflow=False
+        ),
     )
     return _host_wrapper(source, path)(
         *inputs, _launcher=partial(interpret_triton_kernel, selected_ops=selected_ops)
@@ -429,12 +439,15 @@ def compile_ttgir(
     on ``inputs`` (CPU tensors), compiled on the CPU for an explicit CUDA
     target, and the names of its arguments (the parameters that are no
     constexpr), in order.  Each tensor is a 16-byte aligned pointer, as Triton
-    specializes a fresh allocation; each persistent state is a ``*u32``."""
+    specializes a fresh allocation; each persistent state is its own dtype, a
+    symmetric one (a peer state) with its ranks' ``*i64`` bases."""
     import torch
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
     from triton.runtime.jit import mangle_type
+
+    from .._compat import gluon_api_available
 
     launches: list[tuple[JITFunction, list[object], dict[str, object]]] = []
 
@@ -444,11 +457,13 @@ def compile_ttgir(
         *args: object,
         num_warps: int,
         num_stages: int,
-        _persistent_state_specs: tuple[object, ...] = (),
+        _persistent_state_specs: tuple[tuple[object, int, torch.dtype, bool], ...] = (),
         **_options: object,
     ) -> None:
-        state = torch.empty(0, dtype=torch.uint32)
-        values = [*args, *(state for _ in _persistent_state_specs)]
+        bases = torch.empty(0, dtype=torch.int64)
+        values = [*args]
+        for _like, _numel, dtype, symmetric in _persistent_state_specs:
+            values += [torch.empty(0, dtype=dtype), *([bases] if symmetric else [])]
         launches.append(
             (kernel, values, {"num_warps": num_warps, "num_stages": num_stages})
         )
@@ -467,11 +482,23 @@ def compile_ttgir(
             signature[param.name] = mangle_type(value)
             if isinstance(value, torch.Tensor):
                 attrs[(index,)] = [["tt.divisibility", 16]]
-    compiled = triton.compile(
-        ASTSource(fn=kernel, signature=signature, constexprs=constexprs, attrs=attrs),
-        target=GPUTarget("cuda", capability[0] * 10 + capability[1], 32),
-        options=options,
-    )
+    # A native Gluon kernel traces with Helion's layout semantic, as its launch does.
+    source_type, native = ASTSource, nullcontext()
+    if gluon_api_available():
+        from triton.experimental.gluon._runtime import GluonASTSource
+
+        from .._compiler.triton import gluon_ops
+
+        if isinstance(kernel, gluon_ops.NativeJITFunction):
+            source_type, native = GluonASTSource, gluon_ops.compiling_native()
+    with native:
+        compiled = triton.compile(
+            source_type(
+                fn=kernel, signature=signature, constexprs=constexprs, attrs=attrs
+            ),
+            target=GPUTarget("cuda", capability[0] * 10 + capability[1], 32),
+            options=options,
+        )
     arguments = [param.name for param in kernel.params if not param.is_constexpr]
     return compiled.asm["ttgir"], arguments
 

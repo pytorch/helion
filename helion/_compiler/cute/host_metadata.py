@@ -89,6 +89,7 @@ _BAKING_PLAN_KINDS = frozenset(
         "block_scaled_warp_mma_sm120",
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
+        "helion_tcgen05_side_k_stats",
         # a whole-root plan whose wrapper passes addresses to a standalone launch compiled for the exact input
         # metadata the plan requires: the kernel's (empty) device body reads no layout (a runtime-length launch,
         # which takes the query's length and the query's and output's strides as arguments, never bakes:
@@ -116,6 +117,12 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_k_name",
     "attn_v_name",
     "attn_info_name",
+    # the BF16-KV attention plan's varlen spelling: its position vectors and row stride
+    "attn_q_start_name",
+    "attn_q_len_name",
+    "attn_kv_len_name",
+    "attn_kv_base_name",
+    "attn_kv_stride_name",
     "attn_scale_name",
     "lhs_name",
     "rhs_name",
@@ -131,6 +138,7 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "route_index_name",
     "inverse_owner_name",
     "other_out_name",
+    "gate_table_name",
     "window_codes_name",
     "rhs_scale_name",
     "row_scale_name",
@@ -204,6 +212,21 @@ def can_bake_tensor_shapes(cg: GenerateAST) -> bool:
     ):
         # the runtime-length BF16-KV attention launch reads the query's length and the query's and output's
         # strides from the wrapper's runtime layout parameters
+        return False
+    if (
+        state.wrapper_plans
+        and all(
+            plan.get("kind") == "helion_mma_dag_alias" for plan in state.wrapper_plans
+        )
+        and cute_env_state(CompileEnvironment.current()).runtime_owner_only
+    ):
+        # The warp mode of an MMA dataflow program over a runtime extent: its
+        # kernel addresses its tensors through their base pointers and the
+        # strides the binding keys, and reads no layout, so one compiled
+        # launcher serves every size the binding does.  (The tensor-memory
+        # mode's launcher takes runtime layouts already, although this check
+        # lets its ``helion_mma_dag_tma`` plan bake: the launch descriptor's
+        # veto, ``wrapper_plan_bakes_tensor_shapes``, does not.)
         return False
     if not state.uses_matmul:
         return True
@@ -445,6 +468,11 @@ def _resolve_plan_arg_positions(
             resolved["program_tensor_idx"] = [
                 launcher_arg_positions[str(name)] for name in program_names
             ]
+        table_names = resolved.pop("window_table_names", None)
+        if isinstance(table_names, list):
+            resolved["window_table_idxs"] = tuple(
+                launcher_arg_positions[name] for name in table_names
+            )
         a_prologue_aux_names = resolved.pop("a_prologue_aux_names", None)
         if isinstance(a_prologue_aux_names, list):
             resolved["a_prologue_aux_idxs"] = [
@@ -461,5 +489,16 @@ def _resolve_plan_arg_positions(
                         s_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
                     resolved_sides.append(s_copy)
             resolved["prologue_side_2d"] = resolved_sides
+        a_kvec_entries = resolved.get("prologue_a_kvecs")
+        if isinstance(a_kvec_entries, list):
+            resolved_kvecs: list[dict[str, object]] = []
+            for entry in a_kvec_entries:
+                if isinstance(entry, dict):
+                    k_copy = dict(entry)
+                    arg_name = k_copy.pop("arg_name", None)
+                    if arg_name is not None:
+                        k_copy["arg_idx"] = launcher_arg_positions[str(arg_name)]
+                    resolved_kvecs.append(k_copy)
+            resolved["prologue_a_kvecs"] = resolved_kvecs
         resolved_plans.append(resolved)
     return resolved_plans
