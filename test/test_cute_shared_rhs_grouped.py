@@ -487,6 +487,43 @@ def test_normalization_rejects_unproven_programs(before: str, after: str) -> Non
     assert ast.dump(root) == ast.dump(original)
 
 
+@pytest.mark.parametrize(
+    "index_dtype,rewritten", [(torch.int32, False), (torch.int64, True)]
+)
+def test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows(
+    index_dtype: torch.dtype, rewritten: bool
+) -> None:
+    """A prelude that calls ``helion.cdiv`` compiles through the generic
+    lowering unless the normalization takes it, so the normalization takes
+    it only where its clamps name the rows the source names: not for int64
+    offsets under 32-bit row indices (KNOWN_GAPS.md,
+    cute-segmented-matmul-clamps-wide-offsets, which
+    ``test_rewrite_clamps_a_wide_start_that_the_source_narrows`` pins for a
+    prelude without the call)."""
+    source = inspect.getsource(_offset_mm)
+    before = "    groups = offsets.size(0) - 1\n"
+    assert source.count(before) == 1
+    module = PyCodeCache.load(
+        "import torch\nimport helion\nimport helion.language as hl\n"
+        + source.replace(before, before + "    halves = helion.cdiv(n, 2)\n")
+    )
+    kernel = helion.kernel(
+        module._offset_mm,
+        backend="cute",
+        static_shapes=False,
+        autotune_effort="none",
+        cute_segmented_matmul_tiling=True,
+        index_dtype=index_dtype,
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    )
+    args = (*_inputs()[:2], torch.tensor([0, 0, 1, 129, 640], dtype=torch.int64))
+    with _target():
+        bound = kernel._bind_isolated(args)
+    assert bound.host_function is not None
+    root = next(node for node in bound.host_function.body if isinstance(node, ast.For))
+    assert isinstance(root.target, ast.Tuple) == rewritten
+
+
 def test_normalization_is_opt_in() -> None:
     bound = _bind(_offset_mm, _inputs(), enabled=False)
     assert bound.host_function is not None

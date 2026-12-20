@@ -29,6 +29,10 @@ Two source shapes reach that segment tile space:
   (the two ``register_block_size`` tiles, any positive ``group_m`` tunable,
   and tile-count helpers derived from them — the grouped scheduler brings its
   own tiles), and emits the same segment tile space as for the first shape.
+  Of these, only the strided grid in the row- or column-fastest order, with
+  its tile counts written out by ``//`` in the loop, is rewritten whatever
+  the width of the offsets; the other forms are where the offsets are no
+  wider than the row indices (``_admits_offsets_width``).
 """
 
 from __future__ import annotations
@@ -89,13 +93,41 @@ def _matrix_subscript(node: ast.AST) -> tuple[str, ast.expr, ast.expr] | None:
     return None
 
 
+def _names(node: ast.AST, ctx: type[ast.expr_context]) -> set[str]:
+    return {
+        item.id
+        for item in ast.walk(node)
+        if isinstance(item, ast.Name) and isinstance(item.ctx, ctx)
+    }
+
+
 def _metadata_aliases(host: HostFunction) -> dict[str, ast.expr]:
+    """What the names of the host prelude stand for where the loops read
+    them: the value of a name's last binding (``NAME = value``, or the
+    dimension that ``a, b = t.shape`` unpacks).
+
+    The map holds one value per name, so it keeps only the bindings whose
+    value means at the loops what it meant where it was bound. A binding that
+    reads a name which that statement or a later one rebinds does not: in
+    ``n = 32; tiles = cdiv(n, B); k, n = b.shape`` the count is of 32
+    columns, not of ``b.shape[1]``. Such a binding is left out, as is the
+    binding of a name that a statement rebinds in a form not read here. A
+    proof that needs one of those names finds no definition and the program
+    is kept."""
     result: dict[str, ast.expr] = {}
     for statement in host.body:
         if isinstance(statement, ast.For):
             break
+        rebound = _names(statement, ast.Store)
+        for name in [
+            name
+            for name, value in result.items()
+            if name in rebound or _names(value, ast.Load) & rebound
+        ]:
+            del result[name]
+        bound: dict[str, ast.expr] = {}
         if assigned := name_assignment(statement):
-            result[assigned[0]] = assigned[1]
+            bound[assigned[0]] = assigned[1]
         elif (
             isinstance(statement, ast.Assign)
             and len(statement.targets) == 1
@@ -105,11 +137,16 @@ def _metadata_aliases(host: HostFunction) -> dict[str, ast.expr]:
         ):
             for dim, target in enumerate(statement.targets[0].elts):
                 if isinstance(target, ast.Name):
-                    result[target.id] = ast.Subscript(
+                    bound[target.id] = ast.Subscript(
                         value=statement.value,
                         slice=ast.Constant(dim),
                         ctx=ast.Load(),
                     )
+        result.update(
+            (name, value)
+            for name, value in bound.items()
+            if not _names(value, ast.Load) & rebound
+        )
     return result
 
 
@@ -221,6 +258,9 @@ class _SegmentedMatmul:
     # Prelude statements the rewrite deletes: the worklist shape's block-size
     # registrations, which only its schedule indexed with.
     removed: tuple[ast.stmt, ...] = ()
+    # The worklist is written in a form other than the strided one
+    # (``_admits_offsets_width``).
+    extended: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -549,6 +589,8 @@ class _Expand(ast.NodeTransformer):
         self.local_names = local_names
         self.used: set[str] = set()
         self.cyclic = False
+        # A ``helion.cdiv`` or ``torch.clamp`` call was read as its arithmetic.
+        self.canonicalized = False
         self._stack: list[str] = []
 
     def expand(self, node: ast.AST) -> ast.expr:
@@ -581,6 +623,7 @@ class _Expand(ast.NodeTransformer):
             return dimension
         function = _global_value(node.func, self.host, self.local_names)
         if function is cdiv and len(node.args) == 2 and not node.keywords:
+            self.canonicalized = True
             numerator = cast("ast.expr", self.visit(node.args[0]))
             denominator = cast("ast.expr", self.visit(node.args[1]))
             return ast.BinOp(
@@ -605,6 +648,7 @@ class _Expand(ast.NodeTransformer):
                 and node.args[1].value is None
             )
         ):
+            self.canonicalized = True
             limit = node.keywords[0].value if node.keywords else node.args[2]
             return ast.Call(
                 func=ast.Name(id="_torch_clamp_max", ctx=ast.Load()),
@@ -1063,6 +1107,52 @@ def _match_worklist(
         cast("ast.Subscript", lhs_statement.value),
         convert,
         removed,
+        # Beyond the strided worklist: a stepped grid, the L2-grouped order,
+        # ``helion.cdiv`` or ``torch.clamp`` in the schedule, or a prelude
+        # statement of the schedule other than a block-size registration (a
+        # ``group_m`` tunable, a tile count).
+        extended=(
+            guard_test is None
+            or matched_group_m is not None
+            or expand.canonicalized
+            or len(removed) > len(registered)
+        ),
+    )
+
+
+def _admits_offsets_width(
+    host: HostFunction,
+    matched: _SegmentedMatmul,
+    prelude: list[ast.stmt],
+    local_names: set[str],
+) -> bool:
+    """Whether ``matched`` is rewritten at the width of its offsets.
+
+    ``normalize_segmented_matmuls`` clamps a group's start and extent in the
+    offsets' type. The source adds a start to row indices in the indices'
+    type, so offsets wider than the row indices (int64 offsets under 32-bit
+    indices) meet them as their low bits, where the clamps drop the rows of
+    a start that is negative in the wider type (KNOWN_GAPS.md,
+    ``cute-segmented-matmul-clamps-wide-offsets``). That gap is of the
+    per-group tile loop and of the strided worklist. The worklist's other
+    forms (``_SegmentedMatmul.extended``) and a prelude that calls
+    ``helion.cdiv`` are rewritten only where the offsets are no wider than
+    the row indices: elsewhere they keep the generic lowering, which narrows
+    as the source does."""
+    env = CompileEnvironment.current()
+    offsets = host.params.arguments[matched.offsets]
+    assert isinstance(offsets, torch.Tensor)
+    rows = env.backend.tile_index_dtype(env.index_dtype)
+    if offsets.dtype.itemsize <= rows.itemsize:
+        return True
+    return not (
+        matched.extended
+        or any(
+            isinstance(node, ast.Call)
+            and _global_value(node.func, host, local_names) is cdiv
+            for statement in prelude
+            for node in ast.walk(statement)
+        )
     )
 
 
@@ -1120,7 +1210,9 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
             tunables,
             fresh,
         )
-    if matched is None:
+    if matched is None or not _admits_offsets_width(
+        host, matched, prelude_statements, local_names
+    ):
         return False
     following = host.body[host.body.index(root) + 1 :]
     if not (

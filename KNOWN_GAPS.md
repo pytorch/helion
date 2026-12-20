@@ -13090,9 +13090,18 @@ these labelled lines.
   `cute_segmented_matmul_tiling=True` alone; the setting is off by
   default): a kernel of one of its two source shapes whose offsets are
   wider than its row indices, int64 offsets under the default 32-bit index
-  type, and hold a start below zero whose low 32 bits are a row. Every CuTe
-  config of such a kernel compiles the rewritten host function, the generic
-  lowering and the device worklist alike.
+  type, and hold a start below zero whose low 32 bits are a row. Of the
+  second shape, the hand-rolled persistent worklist, that is the strided
+  form alone (`for t in hl.grid(num_tiles)` under
+  `if t * num_sms + w < num_tiles`, in the row- or column-fastest order,
+  with its tile counts written by `//` in the loop). The worklist's other
+  forms (a stepped `hl.grid`, the L2-grouped order, `helion.cdiv` or
+  `torch.clamp` in the schedule, a `group_m` tunable or a tile count in the
+  prelude) and a kernel of either shape whose prelude calls `helion.cdiv`
+  are not rewritten for such offsets (`segmented_matmul._admits_offsets_width`)
+  and keep the generic lowering. Every CuTe
+  config of a kernel that is rewritten compiles the rewritten host function,
+  the generic lowering and the device worklist alike.
 - What is wrong: the source adds a group's start to the indices of its row
   tile, in the indices' type, so a 64-bit start meets 32-bit row indices as
   its low 32 bits.
@@ -13146,6 +13155,11 @@ these labelled lines.
   by side) and
   `test_emitted_device_metadata_preserves_clipped_signed_ranges` (the
   worklist's table for the rewritten clamps), both in
+  `test/test_cute_shared_rhs_grouped.py`. The forms that are not rewritten
+  for such offsets, beside the strided worklist that is:
+  `test_offsets_wider_than_the_row_indices` in
+  `test/test_cute_grouped_persistent_admission.py` and
+  `test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows` in
   `test/test_cute_shared_rhs_grouped.py`.
 
 ## index-type-chosen-from-element-count

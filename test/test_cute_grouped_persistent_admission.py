@@ -13,7 +13,9 @@ tcgen05 grouped scheduler takes over.  The refusal cases pin the proof: a
 schedule that skips a tile, a wider row mask, a changed store value or a
 dropped column mask keep the original program, while the column-fastest
 linearization, a commuted tile index and a constant worker count are the
-same schedule.
+same schedule.  So does a schedule that reads a prelude name at a value the
+prelude rebinds afterwards, and a schedule in one of the forms beyond the
+strided worklist whose offsets are wider than the row indices.
 """
 
 from __future__ import annotations
@@ -48,6 +50,10 @@ if TYPE_CHECKING:
 
     from helion.runtime.kernel import BoundKernel
 
+# Every test binds on the modelled B200 (``_cpu_only``) and reads the host
+# function or the rendered source; none needs a GPU.
+pytestmark = pytest.mark.cpu_only
+
 
 # (total_M, N, K, groups): the sweep's ``groupedp`` cell and the example's
 # own ``main()`` shapes.
@@ -64,7 +70,9 @@ def _cpu_only() -> Generator[None, None, None]:
     torch.set_num_threads(previous)
 
 
-def _args(shape: tuple[int, int, int, int]) -> tuple[torch.Tensor, ...]:
+def _args(
+    shape: tuple[int, int, int, int], offsets_dtype: torch.dtype = torch.int32
+) -> tuple[torch.Tensor, ...]:
     total_m, n, k, groups = shape
     offsets = [0]
     for rows in _group_rows(total_m, groups, seed=groups):
@@ -73,7 +81,7 @@ def _args(shape: tuple[int, int, int, int]) -> tuple[torch.Tensor, ...]:
     return (
         torch.empty(total_m, k, dtype=torch.bfloat16),
         torch.empty(k, n, dtype=torch.bfloat16),
-        torch.tensor(offsets, dtype=torch.int32),
+        torch.tensor(offsets, dtype=offsets_dtype),
     )
 
 
@@ -153,7 +161,8 @@ _SOURCE = _SOURCE[_SOURCE.index("def ") :]
 # (replacements, rewritten): schedule variants of the live persistent example
 # (stepped ``hl.grid`` + ``group_m`` L2 swizzle). Each case isolates one
 # distinct admission or rejection check (worker count, group_m form, swizzle
-# arithmetic, keyword step, tile coverage, non-positive group_m, masks, store).
+# arithmetic, keyword step, tile coverage, non-positive group_m, masks, store,
+# a prelude tile count of a name that the prelude rebinds afterwards).
 _VARIANTS = {
     "constant_worker_count": (
         (("helion.runtime.get_num_sm(A_packed.device)", "8"),),
@@ -200,6 +209,25 @@ _VARIANTS = {
             (
                 "helion.autotuner.PowerOfTwoFragment(1, 16, 8)",
                 "helion.autotuner.IntegerFragment(0, 16, 8)",
+            ),
+        ),
+        False,
+    ),
+    # The count is of 32 columns: the source visits one column of 32-wide
+    # tiles, whatever B's width.
+    "tile_count_of_a_rebound_name": (
+        (
+            (
+                "    K2, N = B.shape\n",
+                (
+                    "    N = 32\n"
+                    "    num_n_tiles = helion.cdiv(N, BLOCK_N)\n"
+                    "    K2, N = B.shape\n"
+                ),
+            ),
+            (
+                "    num_n_tiles = helion.cdiv(N, BLOCK_N)\n    num_pid_in_group",
+                "    num_pid_in_group",
             ),
         ),
         False,
@@ -306,6 +334,77 @@ _STRIDED_VARIANTS = {
         ),
         False,
     ),
+    # The mask keeps 32 columns: ``n_cols`` was bound before ``N`` became
+    # B's width.
+    "mask_bound_of_a_rebound_name": (
+        (
+            (
+                "    K2, N = B.shape\n",
+                "    N = 32\n    n_cols = N\n    K2, N = B.shape\n",
+            ),
+            ("cols_valid = col_idx < N", "cols_valid = col_idx < n_cols"),
+        ),
+        False,
+    ),
+    # ``N`` is rebound in a form the alias map does not read: the columns
+    # tiled and masked are 32, not B's width.
+    "width_rebound_by_a_tuple": (
+        (("    assert K == K2\n", "    assert K == K2\n    N, K2 = 32, K\n"),),
+        False,
+    ),
+}
+
+# The strided source with the count of its column tiles moved to the prelude.
+_PRELUDE_COUNT = (
+    (
+        "    G = group_offsets.size(0) - 1\n",
+        (
+            "    G = group_offsets.size(0) - 1\n"
+            "    num_n_tiles = (N + BLOCK_N - 1) // BLOCK_N\n"
+        ),
+    ),
+    ("                num_n_tiles = (N + BLOCK_N - 1) // BLOCK_N\n", ""),
+)
+
+# (replacements, source, offsets dtype, index dtype, rewritten): the rewrite
+# clamps a group's start and extent in the offsets' type, which differs from
+# the source for offsets wider than the row indices (KNOWN_GAPS.md,
+# cute-segmented-matmul-clamps-wide-offsets). The strided worklist is
+# rewritten all the same; the forms beyond it (the example's stepped grid,
+# L2 order, ``group_m`` tunable and prelude counts; ``helion.cdiv``; a count
+# in the prelude) keep the generic lowering there. ``index_dtype`` is given
+# so that HELION_INDEX_DTYPE does not decide which kernel a case binds.
+_WIDTH_CASES = {
+    "example_wide_offsets": ((), "example", torch.int64, torch.int32, False),
+    "example_wide_rows": ((), "example", torch.int64, torch.int64, True),
+    "example_narrow_offsets": ((), "example", torch.int32, torch.int64, True),
+    "strided_wide_offsets": ((), "strided", torch.int64, torch.int32, True),
+    "strided_cdiv_wide_offsets": (
+        (
+            (
+                "num_n_tiles = (N + BLOCK_N - 1) // BLOCK_N",
+                "num_n_tiles = helion.cdiv(N, BLOCK_N)",
+            ),
+        ),
+        "strided",
+        torch.int64,
+        torch.int32,
+        False,
+    ),
+    "strided_prelude_count_wide_offsets": (
+        _PRELUDE_COUNT,
+        "strided",
+        torch.int64,
+        torch.int32,
+        False,
+    ),
+    "strided_prelude_count": (
+        _PRELUDE_COUNT,
+        "strided",
+        torch.int32,
+        torch.int32,
+        True,
+    ),
 }
 
 
@@ -315,6 +414,8 @@ def _run_variant(
     replacements: tuple[tuple[str, str], ...],
     rewritten: bool,
     tmp_path: Path,
+    offsets_dtype: torch.dtype = torch.int32,
+    **settings: object,
 ) -> None:
     source = base_source
     for old, new in replacements:
@@ -329,11 +430,12 @@ def _run_variant(
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    args = _args(EXAMPLE)
+    args = _args(EXAMPLE, offsets_dtype)
     bound = _bind(
         module.grouped_gemm_jagged_persistent,
         args,
         cute_segmented_matmul_tiling=True,
+        **settings,
     )
     loop = _root_loop(bound)
     assert isinstance(loop.target, ast.Tuple) == rewritten
@@ -351,4 +453,18 @@ def test_strided_schedule_variants(variant: str, tmp_path: Path) -> None:
     replacements, rewritten = _STRIDED_VARIANTS[variant]
     _run_variant(
         _STRIDED_SOURCE, f"strided_{variant}", replacements, rewritten, tmp_path
+    )
+
+
+@pytest.mark.parametrize("case", sorted(_WIDTH_CASES))
+def test_offsets_wider_than_the_row_indices(case: str, tmp_path: Path) -> None:
+    replacements, base, offsets_dtype, index_dtype, rewritten = _WIDTH_CASES[case]
+    _run_variant(
+        _SOURCE if base == "example" else _STRIDED_SOURCE,
+        f"width_{case}",
+        replacements,
+        rewritten,
+        tmp_path,
+        offsets_dtype,
+        index_dtype=index_dtype,
     )
