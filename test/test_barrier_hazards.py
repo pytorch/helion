@@ -1490,8 +1490,8 @@ def test_a_run_through_a_descriptor_keeps_its_tile_mask() -> None:
     assert "mask_1 & " in store, store
     assert "tl.arange(0, 32)[None, :] < 64" in store, store
     position = code.index(store)
-    assert position < code.index(_BARRIER, position), code
-    assert position < code.index("x_desc.load", position), code
+    barrier = code.index(_BARRIER, position)
+    assert barrier < code.index("x_desc.load", position), code
 
 
 @skipUnlessTritonBarriers

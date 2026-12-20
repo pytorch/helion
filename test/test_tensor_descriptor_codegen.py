@@ -424,6 +424,32 @@ def test_guarded_descriptor_takes_its_pointer_arm_in_a_warp_specialized_loop(
         assert torch.equal(buffers[name][32:], torch.full((8, 32), fill)), name
 
 
+def test_half_atomic_extrema_through_a_tiles_own_lanes(sm90_descriptors: None) -> None:
+    """``tile.begin + hl.arange(tile.block_size)`` has the tile's lanes, those
+    of a partial last tile masked. Along a dim that the loop ends with they
+    lie past the tensor, where a descriptor's bounds drop them: the atomic
+    keeps its box, which a half-precision maximum needs (Triton has it
+    through TMA only). Where the loop ends short of the dim the box would
+    write rows of the tensor, and the kernel is refused by name."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def extrema(x, out):
+        for m, n in hl.tile([20, 16], block_size=[16, 16]):
+            rows = m.begin + hl.arange(m.block_size)
+            hl.atomic_max(out, [rows, n], x[m, n], sem="relaxed")
+
+    x = torch.empty((32, 16), dtype=torch.float16)
+    # The loop's 20 rows are all of ``ended`` and the first of ``longer``.
+    ended = torch.empty((20, 16), dtype=torch.float16)
+    longer = torch.empty((32, 16), dtype=torch.float16)
+    config = helion.Config(indexing="pointer", atomic_indexing="tensor_descriptor")
+    code = cpu_bind(extrema, (x, ended)).to_code(config)
+    assert "out_desc.atomic_max(" in code, code
+    assert "tl.atomic_max(" not in code, code
+    with pytest.raises(helion.exc.BackendUnsupported, match="takes every lane"):
+        cpu_bind(extrema, (x, longer)).to_code(config)
+
+
 @pytest.mark.parametrize("operation", ["load", "store", "atomic_add"])
 def test_descriptor_fallback_widens_before_multiplying_a_large_stride(
     sm90_descriptors: None, operation: str

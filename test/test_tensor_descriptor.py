@@ -904,12 +904,14 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             x: torch.Tensor,
             out: torch.Tensor,
             shifted: torch.Tensor,
+            ended: torch.Tensor,
             sums: torch.Tensor,
         ) -> torch.Tensor:
             for m, n in hl.tile([20, 16], block_size=[16, 16]):
                 rows = m.begin + hl.arange(m.block_size)
                 out[rows, n] = x[m, n]
                 shifted[rows + 1, n] = x[m, n]
+                ended[rows, n] = x[m, n]
                 sums[m.id, n] = x[rows, n].sum(0)
             return out
 
@@ -919,9 +921,14 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         # to row 20, past the tensor, where a descriptor drops it.
         buffer = torch.full([24, 16], -7.0, device=DEVICE)
         shifted = buffer[:20]
+        # The loop ends with this tensor's 20 rows: the masked lanes lie past
+        # it, where a descriptor's bounds drop them, so its store keeps a box.
+        ended = torch.full([20, 16], -7.0, device=DEVICE)
         sums = torch.zeros([2, 16], device=DEVICE)
         code, result = code_and_output(
-            copy_and_sum, (x, out, shifted, sums), indexing="tensor_descriptor"
+            copy_and_sum,
+            (x, out, shifted, ended, sums),
+            indexing="tensor_descriptor",
         )
 
         expected = torch.full([32, 16], -7.0, device=DEVICE)
@@ -930,6 +937,7 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         expected_buffer = torch.full([24, 16], -7.0, device=DEVICE)
         expected_buffer[1:20] = x[:19]
         torch.testing.assert_close(buffer, expected_buffer)
+        torch.testing.assert_close(ended, x[:20])
         torch.testing.assert_close(
             sums, torch.stack([x[:16].sum(0), x[16:20].sum(0)]), rtol=1e-4, atol=1e-5
         )
@@ -937,6 +945,7 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertIn("x_desc.load(", code)
         self.assertNotIn("out_desc", code)
         self.assertNotIn("shifted_desc", code)
+        self.assertIn("ended_desc.store(", code)
 
     @skipUnlessTensorDescriptor("TensorDescriptor support is required")
     def test_tensor_descriptor_wide_scalars_narrow_as_the_index(self):
@@ -950,7 +959,7 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         ) -> torch.Tensor:
             out = torch.zeros([16, 16], dtype=x.dtype, device=x.device)
             for _ in hl.tile(1, block_size=1):
-                rows = bounds[0] + hl.arange(16) + steps[0] + steps[1]
+                rows = hl.arange(16) + steps[0] + steps[1] + bounds[0]
                 cols = hl.arange(16)
                 row_end = bounds[1]
                 out[hl.arange(16), cols] = hl.load(
@@ -982,9 +991,9 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
     def test_tensor_descriptor_store_and_atomic_values_and_dtypes(self):
         """A descriptor takes a value of its box's shape and dtype, and
         Triton's descriptor atomics take some dtypes: a number, a value of
-        fewer dims or with a dim of size 1 is expanded, a float32 value into
-        a bfloat16 tensor is converted, and a float32 maximum keeps the
-        pointer atomic."""
+        fewer dims, with dims of one element ahead of the subscript's or
+        with a dim of size 1 is expanded, a float32 value into a bfloat16
+        tensor is converted, and a float32 maximum keeps the pointer atomic."""
 
         @helion.kernel(autotune_effort="none", static_shapes=True)
         def fill(
@@ -1003,9 +1012,16 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                 r = 16 + hl.arange(16)
                 c = hl.arange(16)
                 hl.store(out, [r, c], row[c], extra_mask=(r < out.size(0))[:, None])
+                below = r + 16
+                hl.store(
+                    out,
+                    [below, c],
+                    row[c][None, None, :] * 2,
+                    extra_mask=(below < out.size(0))[:, None],
+                )
             return out
 
-        out = torch.zeros([32, 16], device=DEVICE)
+        out = torch.zeros([48, 16], device=DEVICE)
         counts = torch.zeros([16, 16], device=DEVICE)
         totals = torch.ones([16, 16], device=DEVICE, dtype=torch.bfloat16)
         peak = torch.full([16, 16], 4.5, device=DEVICE)
@@ -1017,14 +1033,15 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             atomic_indexing="tensor_descriptor",
         )
 
-        expected = torch.ones([32, 16], device=DEVICE)
-        expected[16:] = row
+        expected = torch.ones([48, 16], device=DEVICE)
+        expected[16:32] = row
+        expected[32:] = row * 2
         torch.testing.assert_close(result, expected)
         torch.testing.assert_close(counts, torch.full([16, 16], 2.0, device=DEVICE))
         torch.testing.assert_close(totals, (row + 1).to(torch.bfloat16).expand(16, 16))
         torch.testing.assert_close(peak, row.clamp(min=4.5).expand(16, 16))
         stores = len(re.findall(r"\bout_desc\w*\.store\(", code))
-        self.assertTrueIfInNormalMode(stores == 2, f"{stores} descriptor stores")
+        self.assertTrueIfInNormalMode(stores == 3, f"{stores} descriptor stores")
         self.assertIn("tl.atomic_max(peak", code)
         self.assertNotIn("peak_desc", code)
         if _get_backend() != "tileir":

@@ -1102,7 +1102,7 @@ class RingLowering:
             state, tensor, subscript
         ):
             return None
-        if masks_contiguous_index_lanes(state, subscript, for_store=False):
+        if masks_contiguous_index_lanes(state, tensor, subscript, for_store=False):
             # A slot holds a whole box, with the tensor's data in the lanes
             # that the pointer path masks: the plain load keeps them at 0.
             return None

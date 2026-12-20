@@ -3207,12 +3207,13 @@ def _gather_masked_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Ten
 
 @helion.kernel(static_shapes=True, backend="gluon")
 def _matmul_through_runs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    m, k = x.size()
-    _, n = y.size()
+    m, n = x.size(0), y.size(1)
     out = torch.empty([m, n], dtype=torch.float32, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(k):
+        # 96 of the operands' K: a 64-wide tile's second box holds 32 lanes
+        # past the loop.
+        for tile_k in hl.tile(96):
             ks = tile_k.begin + hl.arange(tile_k.block_size)
             acc = torch.addmm(acc, x[tile_m, ks], y[ks, tile_n])
         out[tile_m, tile_n] = acc
@@ -3221,12 +3222,17 @@ def _matmul_through_runs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 class TestMaskedRuns(TestCase):
     @skipIfRefEager("generates code")
-    def test_a_run_of_a_partial_tile_takes_no_ring_slot(self) -> None:
+    def test_a_run_of_a_partial_tile_takes_a_ring_slot_at_the_tensors_end(
+        self,
+    ) -> None:
         """A ring slot holds a whole box. A dot operand through ``tile.begin +
         hl.arange(tile.block_size)`` has masked lanes in a partial last K
-        tile, which the dot reads as 0: it is loaded under the tile's mask,
-        outside the ring. Whole tiles take their slots."""
-        for k, acquires in ((96, 0), (128, 2)):
+        tile, which the dot reads as 0. Where the loop ends with the
+        operands' K they lie past the tensor, and TMA fills them with zeros:
+        the operands take their slots. Where the operands are longer the
+        lanes hold their data: they are loaded under the tile's mask,
+        outside the ring."""
+        for k, acquires in ((96, 2), (128, 0)):
             args = (
                 torch.empty([256, k], dtype=torch.bfloat16),
                 torch.empty([k, 256], dtype=torch.bfloat16),
