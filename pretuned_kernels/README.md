@@ -61,6 +61,7 @@ pretuned_kernels/
 ├── bf16_kv_prefill_attention_cute/   # RTX 50-series (sm120) CuTe prefill attention over a BF16 KV pool
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
+├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
@@ -108,6 +109,7 @@ discovery files.
 | Kernel | Shape sweep | Reference baseline |
 |---|---|---|
 | `vector_add` | `2**i for i in range(19, 29)` | `x + y` |
+| `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
 | `rms_norm` | TritonBench `(M=2048, H)` default + NPOT shapes + realistic LLM hidden-size and production-style shapes | `F.rms_norm` |
