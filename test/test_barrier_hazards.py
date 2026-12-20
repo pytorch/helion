@@ -1458,10 +1458,12 @@ def test_a_store_restoring_itself_in_a_warp_specialized_loop_skips_tma() -> None
 
 
 @skipUnlessTritonBarriers
-def test_a_run_through_a_descriptor_stores_its_whole_box() -> None:
-    # A descriptor's box stores every lane of the loop's partial second tile
-    # (rows 32 to 63, no tile mask): the read of rows 48 to 63 after the loop
-    # drains the store and waits for it.
+def test_a_run_through_a_descriptor_keeps_its_tile_mask() -> None:
+    # A descriptor's box would store every lane of the loop's partial second
+    # tile (rows 32 to 63), where the tile's mask keeps rows 48 to 63 as they
+    # are: the store goes through pointers under that mask and the
+    # descriptor's bounds. The read of rows 48 to 63 after the loop still
+    # waits for the loop's stores behind a barrier.
     bound = _bind(_stores_a_run_past_its_loop, (torch.randn(4, 64),) * 2)
     default = bound.config_spec.default_config()
     with (
@@ -1483,9 +1485,13 @@ def test_a_run_through_a_descriptor_stores_its_whole_box() -> None:
                 }
             )
         )
-    store = code.index("x_desc.store")
-    assert store < code.index("async_store_drain", store), code
-    assert store < code.index(_BARRIER, store), code
+    assert "x_desc.store" not in code, code
+    (store,) = (line for line in code.splitlines() if "tl.store(x + " in line)
+    assert "mask_1 & " in store, store
+    assert "tl.arange(0, 32)[None, :] < 64" in store, store
+    position = code.index(store)
+    assert position < code.index(_BARRIER, position), code
+    assert position < code.index("x_desc.load", position), code
 
 
 @skipUnlessTritonBarriers
