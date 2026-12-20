@@ -2993,8 +2993,14 @@ class MmaDagEmitterBase:
             and not self._is_lead_dim(source, i)
         ]
         assert len(positions) == 2
-        # The shared tile's rows are the source's non-contiguous tile dim.
-        rows_first = operand.load is None or operand.load.stride_at(positions[0]) != 1
+        # The shared tile's rows are the source's non-contiguous tile dim;
+        # a folded load's rows (``row_map``) come first, whatever the
+        # source's dims of one element.
+        rows_first = (
+            operand.load is None
+            or operand.load.row_map is not None
+            or operand.load.stride_at(positions[0]) != 1
+        )
         native = [prow, col] if rows_first else [col, prow]
         if operand.swap:
             native.reverse()

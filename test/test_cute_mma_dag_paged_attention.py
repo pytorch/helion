@@ -216,6 +216,58 @@ def test_tile_only_config_takes_the_mode_that_runs_it(
     )
 
 
+# The example with its query scaled after the flatten: a folded tile with
+# row limits, which a pointwise pass rewrites.
+_SCALED_QUERY = (
+    "qt = qt.flatten(start_dim=0, end_dim=1)\n",
+    "qt = qt.flatten(start_dim=0, end_dim=1) * 2.0\n",
+)
+
+
+def test_tensor_memory_refuses_a_folded_tile_whose_limit_a_pass_drops(
+    tmp_path: Path,
+) -> None:
+    # The tensor-memory planner declines every config of the scaled query,
+    # whose box the pass would rewrite whole, rows past the limit included:
+    # the mode is not admitted.  A config that names tiles alone takes the
+    # warp mode, which renders, and the seeds plant no tensor-memory config.
+    module = example_variant(tmp_path, "scaled_query", _SCALED_QUERY)
+    args = paged_batch([40, 33], [100, 200], num_heads=8, num_kv_heads=8, head_dim=64)
+    bound = _bind(module, args)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is None
+    config = helion.Config(block_sizes=[64, 2, 2])
+    with cpu_target(), bound.env:
+        assert spec.normalized_config(config)["cute_mma_dag"] == "warp"
+        seeds = CuteMmaDagHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+    assert seeds
+    assert all(seed.config["cute_mma_dag"] != "tcgen05" for seed in seeds)
+    with cpu_target():
+        assert "_helion_mma_dag" in bound.to_code(config)
+
+
+def test_a_pass_over_a_head_group_query_is_declined(tmp_path: Path) -> None:
+    # The scaled query at four queries a KV head: the passes address an
+    # element of their source by two tile dims (``tile_coords``), and the
+    # query of a head group, [q_block, G, head_dim], has three.  A config
+    # that names tiles alone takes the warp mode, whose planner declines
+    # it, rather than failing an assertion in code generation.
+    module = example_variant(tmp_path, "scaled_group_query", _SCALED_QUERY)
+    args = paged_batch([40, 33], [100, 200], num_heads=8, num_kv_heads=2, head_dim=64)
+    bound = _bind(module, args)
+    config = helion.Config(block_sizes=[16, 2, 2])
+    with cpu_target(), bound.env:
+        assert bound.config_spec.normalized_config(config)["cute_mma_dag"] == "warp"
+    with (
+        cpu_target(),
+        pytest.raises(helion.exc.BackendUnsupported, match="other than two dims"),
+    ):
+        bound.to_code(config)
+
+
 def test_seeds_lead_with_tensor_memory() -> None:
     bound = _bound()
     with cpu_target(), bound.env:

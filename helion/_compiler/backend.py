@@ -1115,6 +1115,18 @@ class Backend(abc.ABC):
         """Check a cached winner's optional local runtime dependencies on this host."""
         return True
 
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        """Whether this backend refuses an entry of a local or remote autotune
+        cache, which the cache then takes as a miss and tunes again
+        (``AutotuneCacheBase._get_usable_config``), or of an AOT cache's
+        collected tuning data, whose shape the collect mode then tunes
+        again.  The default keeps every entry: ``set_config`` reports one
+        that it refuses.  The AOT evaluate and compile modes do not ask:
+        the evaluate mode replaces a config that this binding refuses
+        through its own check (``AOTAutotuneCache._binds_here``), and the
+        compile mode holds a slot to its config."""
+        return False
+
     def standalone_config(
         self, spec: ConfigSpec, config: Config, *, stored: bool = False
     ) -> Config:

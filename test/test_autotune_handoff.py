@@ -82,6 +82,9 @@ class _Backend:
     def can_reuse_autotune_result(self, spec: object, config: Config) -> bool:
         return True
 
+    def refuses_cached_config(self, spec: object, config: Config) -> bool:
+        return False
+
     def autotune_config_is_viable(self, spec: object, config: Config) -> bool:
         return True
 

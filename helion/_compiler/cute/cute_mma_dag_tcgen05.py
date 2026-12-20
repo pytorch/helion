@@ -133,6 +133,7 @@ from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
 from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import staged_store_reason
+from .cute_mma_dag import tensor_memory_folded_pass_reason
 from .cute_mma_dag_codegen import emit_mma_dag_module_statements
 from .cute_mma_dag_codegen import mma_dag_alias_plan
 from .cute_mma_dag_emitter_base import _RUNTIME
@@ -493,6 +494,11 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     env = CompileEnvironment.current()
     target = env.config_spec.target_device_capability
     if target is None or target[0] != 10:
+        return None
+    if tensor_memory_folded_pass_reason(program) is not None:
+        # A folded tile's row limit that a pass would drop: the planner
+        # declines every config (``plan_mma_dag``), so the mode is no
+        # choice of the search, its seeds or a config that names tiles alone.
         return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
