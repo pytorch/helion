@@ -83,6 +83,7 @@ from .backend import DeviceIRStage
 from .clamp_bounds import drop_written_bounds
 from .clamp_bounds import mark_written_bounds
 from .clamp_bounds import written_clamp_bounds
+from .compile_environment import DESCRIPTOR_BASE_ALIGNMENT
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
@@ -5261,6 +5262,17 @@ def _register_tensor_descriptor_layout_guards(
         tensor = tensor_arg_value(node.args[0])
         assert isinstance(tensor, torch.Tensor)
         env.register_prefetch_alignment_guard(tensor)
+
+    def base_alignments(node: torch.fx.Node) -> tuple[int, ...]:
+        # A load a Gluon ring may land padded (an E2M1 operand beside a
+        # non-E2M1 one) needs a wider base under a descriptor too.
+        if env.backend_name == "gluon" and node.target is memory_ops.load:
+            from .triton import gluon_ops
+
+            if gluon_ops.padded_fp4_load(node):
+                return (DESCRIPTOR_BASE_ALIGNMENT, gluon_ops.FP4_PADDED_ALIGNMENT)
+        return (DESCRIPTOR_BASE_ALIGNMENT,)
+
     # The slots of the configs that roll no reduction; one that rolls can
     # reorder them (``BoundKernel`` maps them through
     # ``DeviceIR.config_memory_op_fact_pairs``).
@@ -5273,6 +5285,7 @@ def _register_tensor_descriptor_layout_guards(
                 tensor,
                 memory_op_index=slot,
                 has_derived_block_extent=has_derived_block_extent(node),
+                alignments=base_alignments(node),
             )
         else:
             env.register_tensor_descriptor_layout_guard(

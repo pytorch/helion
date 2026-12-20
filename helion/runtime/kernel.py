@@ -71,6 +71,7 @@ from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import get_backend_class
 from .._compiler.backend_registry import registry_generation
 from .._compiler.compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
+from .._compiler.compile_environment import DESCRIPTOR_BASE_ALIGNMENT
 from .._compiler.compile_environment import STORAGE_BASE_ALIGNMENT
 from .._compiler.compile_environment import CodegenFacts
 from .._compiler.compile_environment import CompileEnvironment
@@ -1357,12 +1358,13 @@ class PreparedMetadataSpecializationExtractor:
 @dataclasses.dataclass(frozen=True, eq=False)
 class _TensorDescriptorAlignmentExtractor:
     """Whether a host-descriptor tensor's base pointer meets its alignment
-    guard on the input ``source``.  Prepared metadata guards do not cover base
-    pointers, so this runs on every call."""
+    guard (``alignment`` bytes) on the input ``source``.  Prepared metadata
+    guards do not cover base pointers, so this runs on every call."""
 
     extract_tensor: Callable[[Sequence[object]], Hashable]
     requires_zero_storage_offset: bool
     source: Source
+    alignment: int = DESCRIPTOR_BASE_ALIGNMENT
 
     def __call__(self, args: Sequence[object]) -> Hashable:
         tensor = self.extract_tensor(args)
@@ -1371,30 +1373,31 @@ class _TensorDescriptorAlignmentExtractor:
             # ``_concrete_tensor_satisfies_alignment_guard`` for a concrete
             # tensor, inline: this runs on every dispatch.
             tensor = cast("torch.Tensor", tensor)
-            return tensor.data_ptr() % 16 == 0 and (
+            return tensor.data_ptr() % self.alignment == 0 and (
                 not self.requires_zero_storage_offset or tensor.storage_offset() == 0
             )
         return _concrete_tensor_satisfies_alignment_guard(
-            tensor, self.requires_zero_storage_offset
+            tensor, self.requires_zero_storage_offset, self.alignment
         )
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class _StorageBaseAlignmentExtractor:
-    """Whether the storage base of the input ``source`` is 16-byte aligned
-    (``STORAGE_BASE_ALIGNMENT``).  Runs on every call."""
+    """Whether the storage base of the input ``source`` is ``alignment``-byte
+    aligned (``STORAGE_BASE_ALIGNMENT``).  Runs on every call."""
 
     extract_tensor: Callable[[Sequence[object]], Hashable]
     source: Source
+    alignment: int = DESCRIPTOR_BASE_ALIGNMENT
 
     def __call__(self, args: Sequence[object]) -> Hashable:
         tensor = self.extract_tensor(args)
         tensor_type = type(tensor)
         if tensor_type is torch.Tensor or tensor_type is torch.nn.Parameter:
             storage = cast("torch.Tensor", tensor).untyped_storage()
-            return storage.data_ptr() % 16 == 0
+            return storage.data_ptr() % self.alignment == 0
         return _concrete_tensor_satisfies_alignment_guard(
-            tensor, STORAGE_BASE_ALIGNMENT
+            tensor, STORAGE_BASE_ALIGNMENT, self.alignment
         )
 
 
@@ -8126,7 +8129,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 )
             )
 
-        for (source, mode), guard in sorted(
+        for (source, mode, alignment), guard in sorted(
             tensor_descriptor_alignment_guards.items(),
             key=lambda item: repr(item[0]),
         ):
@@ -8147,13 +8150,17 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 )
             )
             if descriptor or prefetch:
+                # (A wider guard than a TMA map's keys its bytes too.)
+                wider = () if alignment == DESCRIPTOR_BASE_ALIGNMENT else (alignment,)
                 extractors.append(
                     (
-                        ("tensor_descriptor_alignment", source, mode),
-                        _StorageBaseAlignmentExtractor(make_extractor(source), source)
+                        ("tensor_descriptor_alignment", source, mode, *wider),
+                        _StorageBaseAlignmentExtractor(
+                            make_extractor(source), source, alignment
+                        )
                         if mode == STORAGE_BASE_ALIGNMENT
                         else _TensorDescriptorAlignmentExtractor(
-                            make_extractor(source), mode, source
+                            make_extractor(source), mode, source, alignment
                         ),
                     )
                 )

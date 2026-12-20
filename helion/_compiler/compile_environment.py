@@ -359,25 +359,30 @@ def tensor_descriptor_runtime_alignment_signature(
     return value.data_ptr() % 16 == 0, isinstance(offset, int) and offset == 0
 
 
-def _concrete_tensor_base_is_aligned(value: object) -> bool:
-    return tensor_descriptor_runtime_alignment_signature(value)[0]
-
-
 # The mode of an alignment guard on an input's storage base
 # (``CompileEnvironment.tensor_descriptor_alignment_keys``), beside False (the
 # input's base) and True (its base, at a zero storage offset).
 STORAGE_BASE_ALIGNMENT = "storage_base"
+# An alignment guard's bytes (the key's last item): a TMA map's base, unless a
+# descriptor needs a wider one (``register_tensor_descriptor_layout_guard``).
+DESCRIPTOR_BASE_ALIGNMENT = 16
 
 
-def _concrete_tensor_satisfies_alignment_guard(value: object, mode: bool | str) -> bool:
+def _concrete_tensor_satisfies_alignment_guard(
+    value: object, mode: bool | str, alignment: int = DESCRIPTOR_BASE_ALIGNMENT
+) -> bool:
     if mode == STORAGE_BASE_ALIGNMENT:
         return (
             isinstance(value, torch.Tensor)
             and type(value).__name__ not in ("FakeTensor", "FunctionalTensor")
-            and value.untyped_storage().data_ptr() % 16 == 0
+            and value.untyped_storage().data_ptr() % alignment == 0
         )
     aligned, zero_storage_offset = tensor_descriptor_runtime_alignment_signature(value)
-    return aligned and (not mode or zero_storage_offset)
+    return (
+        aligned
+        and typing.cast("torch.Tensor", value).data_ptr() % alignment == 0
+        and (not mode or zero_storage_offset)
+    )
 
 
 # Wrapper factories whose result is a fresh allocation (new storage starting
@@ -1466,10 +1471,10 @@ class CompileEnvironment:
         # accesses, one for the views derived from it at a constant traced
         # storage offset and one for its storage base.
         self.tensor_descriptor_alignment_guards: dict[
-            tuple[Source, bool | str], TensorDescriptorAlignmentGuard
+            tuple[Source, bool | str, int], TensorDescriptorAlignmentGuard
         ] = {}
         self.bound_tensor_descriptor_alignments: dict[
-            tuple[Source, bool | str], bool
+            tuple[Source, bool | str, int], bool
         ] = {}
         self.runtime_input_specializations: dict[str, RuntimeInputSpecialization] = {}
         # Original inputs/proxies are retained only until frontend compilation
@@ -2026,8 +2031,12 @@ class CompileEnvironment:
         memory_op_index: int | None = None,
         atomic_op_index: int | None = None,
         has_derived_block_extent: bool = False,
+        alignments: tuple[int, ...] = (DESCRIPTOR_BASE_ALIGNMENT,),
     ) -> None:
-        """Specialize kernels on replayable tensor-descriptor predicates."""
+        """Specialize kernels on replayable tensor-descriptor predicates;
+        ``alignments``: the base alignments (bytes) a descriptor of the
+        tensor can need (a TMA map's 16; a Gluon ring's padded E2M1 slot's
+        too, ``gluon_ops.padded_fp4_load``)."""
         if not tensor_descriptor_supports_dtype(fake_tensor.dtype):
             # No descriptor takes this tensor (``TensorDescriptorIndexingStrategy``
             # declines it), so its layout cannot change the code.
@@ -2042,7 +2051,11 @@ class CompileEnvironment:
         # their existing legality checks and must not acquire this runtime
         # specialization.
         alignment_keys = (
-            self.tensor_descriptor_alignment_keys(fake_tensor)
+            [
+                key
+                for alignment in alignments
+                for key in self.tensor_descriptor_alignment_keys(fake_tensor, alignment)
+            ]
             if self.backend.uses_triton_compiler and self.device.type in ("cuda", "xpu")
             else ()
         )
@@ -2092,9 +2105,9 @@ class CompileEnvironment:
 
     def _prefetch_alignment_keys(
         self, fake_tensor: torch.Tensor
-    ) -> tuple[tuple[Source, bool | str], ...]:
+    ) -> tuple[tuple[Source, bool | str, int], ...]:
         keys = self.tensor_descriptor_alignment_keys(fake_tensor)
-        return ((keys[0][0], False), *keys[1:]) if keys else ()
+        return ((keys[0][0], False, keys[0][2]), *keys[1:]) if keys else ()
 
     def register_native_packed_mxfp8_guard(self, fake_tensor: torch.Tensor) -> None:
         """Key the bound kernel on what the native packed MXFP8 lowering
@@ -2173,14 +2186,21 @@ class CompileEnvironment:
                 self._reported_descriptor_refusals.update((site, name) for name in new)
                 warning(exc.HostCallDropsTensorDescriptors(str(site), ", ".join(new)))
 
-    def tensor_descriptor_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool:
-        """Whether a tensor descriptor can prove its runtime base is 16B aligned."""
-        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+    def tensor_descriptor_base_is_aligned(
+        self, fake_tensor: torch.Tensor, alignment: int = DESCRIPTOR_BASE_ALIGNMENT
+    ) -> bool:
+        """Whether a tensor descriptor can prove its runtime base is
+        ``alignment``-byte aligned (a TMA map's 16 by default)."""
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor, alignment)
         bound = self.bound_tensor_descriptor_alignments
         if keys and all(key in bound for key in keys):
             return all(bound[key] for key in keys)
         runtime_value = self.runtime_value_for_tensor(fake_tensor)
-        if _concrete_tensor_base_is_aligned(runtime_value):
+        # (An unkeyed runtime value proves only a TMA map's base: a wider
+        # alignment needs its key.)
+        if alignment == DESCRIPTOR_BASE_ALIGNMENT and (
+            _concrete_tensor_satisfies_alignment_guard(runtime_value, False)
+        ):
             return True
         if isinstance(runtime_value, torch.Tensor):
             return False
@@ -2192,7 +2212,7 @@ class CompileEnvironment:
         storage_offset = fake_tensor.storage_offset()
         return (
             isinstance(storage_offset, int)
-            and (storage_offset * fake_tensor.element_size()) % 16 == 0
+            and (storage_offset * fake_tensor.element_size()) % alignment == 0
         )
 
     def _tensor_input_storage_owners(
@@ -2328,13 +2348,14 @@ class CompileEnvironment:
         )
 
     def tensor_descriptor_alignment_keys(
-        self, fake_tensor: torch.Tensor
-    ) -> tuple[tuple[Source, bool | str], ...]:
-        """The alignment guards a descriptor of ``fake_tensor`` needs, empty
-        when none proves its base 16-byte aligned.
+        self, fake_tensor: torch.Tensor, alignment: int = DESCRIPTOR_BASE_ALIGNMENT
+    ) -> tuple[tuple[Source, bool | str, int], ...]:
+        """The alignment guards a descriptor of ``fake_tensor`` needs for an
+        ``alignment``-byte aligned base (the keys' last item; a TMA map's 16
+        by default), empty when none proves it.
 
         First its owner's (``_tensor_alignment_owner``, when ``fake_tensor``
-        starts a multiple of 16 bytes past it): the owner's base, and whether
+        starts a multiple of the alignment past it): the owner's base, and whether
         ``fake_tensor`` is a view derived from it at a constant traced storage
         offset.  Such a view's guard also requires the input at a zero storage
         offset: there the view's storage offset, which the trace fixes, is its
@@ -2345,17 +2366,21 @@ class CompileEnvironment:
         distance past the owner's offset in one of their storages, so its base
         residue is the distance's when every storage base is aligned."""
         owner = self._tensor_alignment_owner(fake_tensor)
-        if owner is None or owner[1] % 16 != 0:
+        if owner is None or owner[1] % alignment != 0:
             return ()
         source, _, candidates = owner
         key = (
             source,
             source != self.tensor_input_source(fake_tensor)
             and not _storage_offset_is_symbolic(fake_tensor),
+            alignment,
         )
         if len(candidates) == 1:
             return (key,)
-        return (key, *((input_, STORAGE_BASE_ALIGNMENT) for input_ in candidates))
+        return (
+            key,
+            *((input_, STORAGE_BASE_ALIGNMENT, alignment) for input_ in candidates),
+        )
 
     def tensor_descriptor_alignment_source(
         self, fake_tensor: torch.Tensor
@@ -2374,7 +2399,7 @@ class CompileEnvironment:
     ) -> None:
         """Capture descriptor base-alignment facts for this bound kernel."""
         self.bound_tensor_descriptor_alignments = {
-            key: _concrete_tensor_satisfies_alignment_guard(value, key[1])
+            key: _concrete_tensor_satisfies_alignment_guard(value, key[1], key[2])
             for key in self.tensor_descriptor_alignment_guards
             if (value := _replay_tensor_input_source(key[0], root_values)) is not None
         }

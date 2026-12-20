@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from .tile_dispatch import TileStrategyDispatch
     from .triton.distributed_ops import InbandPoll
     from .triton.gluon_ring import RingLowering
+    from .triton.gluon_ring import SlotLayout
     from helion._compiler.pallas.dma import DmaResources
     from helion._compiler.pallas.ordered_carry import CarryBoundaryTile
     from helion._compiler.pallas.ordered_carry import CarryScratchKey
@@ -1816,21 +1817,22 @@ class DeviceFunction:
         fake_value: torch.Tensor,
         block_size: list[int | torch.SymInt],
         *,
-        ring_swizzle: bool | None = None,
+        ring_swizzle: SlotLayout | None = None,
         force_host: bool = False,
         gather_rows: int = 0,
         dynamic_bounds: Mapping[int, ast.AST] | None = None,
     ) -> TensorDescriptorArg:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
-        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales;
+        slots (``gluon_ring.ring_descriptor``) in that layout;
         ``gather_rows``: a TMA gather's, its one-row box laid out for that many
         rows (``indexing_strategy._row_gather``)."""
         host_function = HostFunction.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
         # A gluon plain descriptor is the ring's swizzled one: one per box (an
-        # unswizzled scale slot keeps its own).
+        # unswizzled or padded slot keeps its own).
         gluon = CompileEnvironment.current().backend_name == "gluon"
-        swizzle = True if gluon and ring_swizzle is None else ring_swizzle
+        layout = None if ring_swizzle is None else ring_swizzle.value
+        swizzle = True if gluon and layout is None else layout
         use_host = (
             force_host
             or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
@@ -1928,7 +1930,7 @@ class DeviceFunction:
                     descriptor = f"{alias}("
                 else:
                     descriptor = "_helion_ring.ring_descriptor("
-                ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
+                ring_layout = "" if layout is None else f", {layout!r}"
                 if gather_rows:
                     ring_layout += f", gather_rows={gather_rows}"
                 arg = TensorDescriptorArg(

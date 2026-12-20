@@ -3941,8 +3941,12 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         subscript: list[object],
         *,
         for_store: bool = False,
+        unswizzled: bool = False,
     ) -> bool:
-        """Check if tensor descriptor indexing is supported with additional requirements."""
+        """Check if tensor descriptor indexing is supported with additional
+        requirements.  ``unswizzled``: a load into an unswizzled shared tile (a
+        Gluon ring's block scales for ``tcgen05.cp``), whose rows form no
+        swizzle atom."""
         # First check the basic BlockedSubscriptIndexing requirements
         if not BlockedSubscriptIndexing.is_supported(
             state,
@@ -4056,9 +4060,13 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             order = [d for d in range(fake_tensor.ndim) if d != stride_one_dim]
             batch = idx in order[: fake_tensor.ndim - 2]
             # TMA itself constrains only the contiguous box dimension; a load's
-            # other tile dimension needs only a swizzle atom of rows.
+            # other tile dimension needs only a swizzle atom of rows (none
+            # unswizzled).
             outer_load = (
-                exceed and not for_store and idx != stride_one_dim and block_size >= 8
+                exceed
+                and not for_store
+                and idx != stride_one_dim
+                and (unswizzled or block_size >= 8)
             )
             return batch or outer_load or block_size * element_size >= 16
 

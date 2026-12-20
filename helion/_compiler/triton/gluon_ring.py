@@ -11,6 +11,7 @@ import ast
 import collections
 import contextlib
 import dataclasses
+import enum
 import functools
 import inspect
 import itertools
@@ -93,6 +94,7 @@ from ..emitter_protocols import RetryPolicy
 from ..host_function import HostFunction
 from ..indexing_strategy import BlockedSubscriptIndexing
 from ..indexing_strategy import TensorDescriptorIndexingStrategy
+from ..indexing_strategy import _origin_multiple
 from ..indexing_strategy import _row_gather
 from ..indexing_strategy import _RowGather
 from ..indexing_strategy import concrete_extents
@@ -141,18 +143,44 @@ _MODULES = (ALIAS, gluon_ops.ALIAS)
 # alias), and the step's MMA (or register read) frees the slot.
 
 
+class SlotLayout(enum.Enum):
+    """A ring slot's shared layout (``_Site.slot_type``); its value is
+    ``ring_descriptor``'s ``swizzle`` argument."""
+
+    # Triton's default for the box (128-byte swizzled for an operand's).
+    SWIZZLED = True
+    # Whole unswizzled rows: block scales for ``tcgen05.cp``.
+    UNSWIZZLED = False
+    # Packed E2M1 that TMA lands padded (16U4_ALIGN16B: 16 values in 16
+    # bytes), swizzled, as tcgen05 reads E2M1 beside an 8-bit operand
+    # (kind::f8f6f4; ``RingLowering._fp4_padded``).
+    FP4_PADDED = "fp4_padded"
+
+    def __bool__(self) -> bool:
+        raise TypeError("a SlotLayout has no truth value")
+
+    @property
+    def expansion(self) -> int:
+        """A slot's bytes per byte of its box: two padded, where TMA's
+        transaction count stays the box's (``_Site.tx_bytes``)."""
+        return 2 if self is SlotLayout.FP4_PADDED else 1
+
+
 def ring_descriptor(
     base: torch.Tensor,
     shape: list[int],
     strides: list[int],
     block_shape: list[int],
-    swizzle: bool = True,
+    swizzle: bool | str = True,
     gather_rows: int = 0,
 ) -> TensorDescriptor:
     """Host descriptor of a ring operand in Triton's default shared layout; an
-    unswizzled slot (scales for ``tcgen05.cp``) keeps its whole contiguous rows.
-    A TMA gather's one-row box lands in a buffer of ``gather_rows`` such rows
-    (``gluon_ops._descriptor_gather``), laid out for that buffer."""
+    unswizzled slot (scales for ``tcgen05.cp``) keeps its whole contiguous rows;
+    a padded one (``SlotLayout.FP4_PADDED``) is padded (Triton's launcher then
+    maps the box as 16U4_ALIGN16B over twice the packed extent).  ``swizzle``:
+    a ``SlotLayout``'s value.  A TMA gather's one-row box lands in a buffer of
+    ``gather_rows`` such rows (``gluon_ops._descriptor_gather``), laid out for
+    that buffer."""
     layout_shape = (gather_rows, *block_shape[1:]) if gather_rows else block_shape
     layout = _ring_layout(tuple(layout_shape), base.dtype, swizzle)
     return TensorDescriptor(base, shape, strides, block_shape, layout)
@@ -160,11 +188,14 @@ def ring_descriptor(
 
 @functools.cache
 def _ring_layout(
-    block_shape: tuple[int, ...], dtype: torch.dtype, swizzle: bool
+    block_shape: tuple[int, ...], dtype: torch.dtype, swizzle: SlotLayout | bool | str
 ) -> gl.NVMMASharedLayout:  # per launch otherwise (host overhead)
-    if swizzle:
+    layout = SlotLayout(swizzle)
+    if layout is not SlotLayout.UNSWIZZLED:
         return gl.NVMMASharedLayout.get_default_for(  # pyrefly: ignore [bad-return]
-            list(block_shape), torch_dtype_to_tl(dtype)
+            list(block_shape),
+            torch_dtype_to_tl(dtype),
+            fp4_padded=layout is SlotLayout.FP4_PADDED,
         )
     return gl.NVMMASharedLayout(0, dtype.itemsize * 8, len(block_shape))
 
@@ -1330,8 +1361,9 @@ class _Site:
     descriptor: TensorDescriptorArg | None
     # The body's name for the site's ring buffer (resolved by ``emit``).
     name: str
+    # The slot's shared-memory bytes: its box's times ``SlotLayout.expansion``.
     nbytes: int
-    slot_type: tuple[torch.dtype, tuple[int, ...], bool]
+    slot_type: tuple[torch.dtype, tuple[int, ...], SlotLayout]
     # A tagged operand's ``ring_put_tagged`` geometry (ROWS, ROW_WORDS, WORDS,
     # PRESENCE, CHUNK, CHUNKS), else None: a TMA copy.
     tagged: tuple[int, ...] | None = None
@@ -1344,6 +1376,12 @@ class _Site:
     # A register read riding its MMA step (``RingLowering._lane_read``): its box
     # lands in its channel's lane, not the step's slot.
     lane: bool = False
+
+    @property
+    def tx_bytes(self) -> int:
+        """The bytes a TMA copy of the site completes on its full barrier (its
+        expect): the box's, half a padded slot's."""
+        return self.nbytes // self.slot_type[2].expansion
 
     @property
     def tile(self) -> tuple[object, ...]:
@@ -1591,7 +1629,7 @@ class RingLowering:
                 torch.Tensor,
                 BlockedSubscriptIndexing | _RowGather,
                 int,
-                bool,
+                SlotLayout,
             ],
         ] = {}
         # An operand several dots read in one slot (``_take_shared``), by its
@@ -1687,7 +1725,9 @@ class RingLowering:
         ):
             log.info("the ring: %s feeds a register dot: a register read", node.name)
             uses = []
-        if not strategy.is_supported(state, tensor, subscript):
+        # (A scale tcgen05.cp copies lands unswizzled: rows of any count.)
+        unswizzled = bool(uses) and all(itertools.starmap(gluon_ops.copied_scale, uses))
+        if not strategy.is_supported(state, tensor, subscript, unswizzled=unswizzled):
             return self._gather(state, node, tensor, subscript, uses, eviction_policy)
         if (group := self._group(node, tensor)) is None:
             return None
@@ -1730,15 +1770,15 @@ class RingLowering:
                 tensor,
                 indexing,
                 group,
-                self._tagged(state, tensor, indexing, True),
+                self._tagged(state, tensor, indexing, SlotLayout.SWIZZLED),
                 joined,
             )
         block_shape = concrete_extents(indexing.block_shape)
         # A scale tcgen05.cp copies takes an unswizzled slot (as Triton's): whole
         # rows of a 16-byte multiple, at most one TMA box row (256 elements).
-        swizzles = {not gluon_ops.copied_scale(d, p) for d, p in uses}
+        swizzles = {SlotLayout(not gluon_ops.copied_scale(d, p)) for d, p in uses}
         if len(swizzles) > 1 or (
-            swizzles == {False}
+            swizzles == {SlotLayout.UNSWIZZLED}
             and (
                 block_shape[-1] % (16 // tensor.element_size())
                 or block_shape[-1] > CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
@@ -1746,6 +1786,10 @@ class RingLowering:
         ):
             return None
         (swizzle,) = swizzles
+        if swizzle is SlotLayout.SWIZZLED and self._fp4_padded(
+            state, node, tensor, indexing, subscript, uses
+        ):
+            swizzle = SlotLayout.FP4_PADDED
         tagged = self._tagged(state, tensor, indexing, swizzle)
         self.eviction[node] = eviction_policy
         # An operand of several dots, or loaded ahead of another dot than its
@@ -1835,7 +1879,7 @@ class RingLowering:
             )
             return None
         group = max(cast("list[int]", groups))
-        swizzles = {not gluon_ops.copied_scale(d, p) for d, p in uses}
+        swizzles = {SlotLayout(not gluon_ops.copied_scale(d, p)) for d, p in uses}
         if len(swizzles) > 1:
             return None
         (swizzle,) = swizzles
@@ -1928,7 +1972,7 @@ class RingLowering:
         step = self.dots.setdefault(dot, len(self.dots))
         stacked = self._lane_stacks(state, node, tensor, indexing, dot)
         slot, descriptor = self._acquire(
-            state, node, tensor, indexing, step, group, True, lane=True
+            state, node, tensor, indexing, step, group, SlotLayout.SWIZZLED, lane=True
         )
         site = self.sites[node]
         if stacked:
@@ -1967,7 +2011,7 @@ class RingLowering:
         if part is None or tagged_access(state) is not None:
             return False
         block = concrete_extents(indexing.block_shape)
-        if self._descriptor(tensor, indexing, True).permutation is not None:
+        if self._descriptor(tensor, indexing).permutation is not None:
             return False
         unswizzled = (
             _ring_layout(tuple(block), tensor.dtype, True).swizzle_byte_width == 0
@@ -2021,7 +2065,7 @@ class RingLowering:
         else:
             self.joined.add(step)
         slot, descriptor = self._acquire(
-            state, node, tensor, indexing, step, group, True, tagged
+            state, node, tensor, indexing, step, group, SlotLayout.SWIZZLED, tagged
         )
         value = self.device_function.new_var("ring_value")
         links = _links(step, group, "empty", "step")
@@ -2056,7 +2100,7 @@ class RingLowering:
         state: CodegenState,
         tensor: torch.Tensor,
         indexing: BlockedSubscriptIndexing,
-        swizzle: bool,
+        swizzle: SlotLayout,
     ) -> tuple[str, tuple[int, ...]] | None:
         """A tagged load's producer arguments (words, first word, epoch) and
         geometry, else None; raises TaggedRefusal for a tile it cannot poll."""
@@ -2070,7 +2114,7 @@ class RingLowering:
         box = concrete_extents(indexing.block_shape)
         strides = tagged_tile(state, tensor, access, lanes, box)
         descriptor = self._descriptor(tensor, indexing, swizzle)
-        if descriptor.permutation is not None or not swizzle:
+        if descriptor.permutation is not None or swizzle is SlotLayout.UNSWIZZLED:
             raise TaggedRefusal(
                 f"T6: {access.tensor_name}: a ring operand not in an unpermuted, "
                 "swizzled slot"
@@ -2146,12 +2190,67 @@ class RingLowering:
         dims = [d for d in block if d != 1]
         return (
             tagged_access(state) is None
-            and self._descriptor(tensor, indexing, True).permutation is None
+            and self._descriptor(tensor, indexing).permutation is None
             and math.prod(block) * tensor.element_size() % 128 == 0
             and len(dims) == 2
             and dims[0] % 8 == 0
             and dims[1] * tensor.element_size() <= 128
         )
+
+    def _fp4_padded(
+        self,
+        state: CodegenState,
+        node: torch.fx.Node,
+        tensor: torch.Tensor,
+        indexing: BlockedSubscriptIndexing,
+        subscript: list[object],
+        uses: list[tuple[torch.fx.Node, int]],
+    ) -> bool:
+        """Whether load ``node``'s slot holds its packed E2M1 padded
+        (``SlotLayout.FP4_PADDED``): a load ``gluon_ops.padded_fp4_load``
+        names (no cat's part), each use a tcgen05 dot's that reads it in
+        place K-major, so
+        ``gluon_ops._fp4_operand`` need not restage the slot (through
+        registers, the MMA waited for) at every step.  A padded TMA copy
+        (Triton's checks, and the 16U4_ALIGN16B map's) takes a box in the
+        descriptor's order, not tagged, 128-byte swizzled rows of a 64-byte
+        multiple, a contiguous extent of a 64-byte multiple, and a base and
+        strides of ``gluon_ops.FP4_PADDED_ALIGNMENT`` multiples (the base's
+        guard ``device_ir`` registers for such loads), from a contiguous
+        origin of a 64-byte multiple."""
+        if not gluon_ops.padded_fp4_load(node) or tagged_access(state) is not None:
+            return False
+        for dot, position in uses:
+            if (
+                dot in self.register_dots
+                or gluon_ops._read_in_place(self.device_function, node, dot, position)
+                is not False
+            ):
+                return False
+        env = CompileEnvironment.current()
+        block = concrete_extents(indexing.block_shape)
+        # (Bytes, and elements: ``padded_fp4_load`` takes byte-wide ones.)
+        aligned = gluon_ops.FP4_PADDED_ALIGNMENT
+        if (
+            self._descriptor(tensor, indexing).permutation is not None
+            or block[-1] % 64
+            or _ring_layout(
+                tuple(block), tensor.dtype, SlotLayout.FP4_PADDED
+            ).swizzle_byte_width
+            != 128
+            or not env.specialized_multiple(tensor.size(-1), 64)
+            or not all(
+                env.specialized_multiple(st, aligned) for st in tensor.stride()[:-1]
+            )
+            or not env.tensor_descriptor_base_is_aligned(tensor, aligned)
+        ):
+            return False
+        # The contiguous origin: a slice's start, else a proven multiple (an
+        # integer index would leave a box of one element, refused above).
+        pos, k = [(n, k) for n, k in enumerate(subscript) if k is not None][-1]
+        if isinstance(k, slice):
+            return k.start is None or (isinstance(k.start, int) and k.start % 64 == 0)
+        return _origin_multiple(state, k, pos, block[-1], 64)
 
     def _stacked(
         self, cg: GenerateAST, cat: torch.fx.Node, sites: list[_Site], after: str
@@ -2207,7 +2306,7 @@ class RingLowering:
         self,
         tensor: torch.Tensor,
         indexing: BlockedSubscriptIndexing | _RowGather,
-        swizzle: bool,
+        swizzle: SlotLayout = SlotLayout.SWIZZLED,
     ) -> TensorDescriptorArg:
         if isinstance(indexing, _RowGather):
             # A row gather's: one row's column box, laid out for its rows.
@@ -2229,7 +2328,7 @@ class RingLowering:
         indexing: BlockedSubscriptIndexing | _RowGather,
         step: int,
         group: int,
-        swizzle: bool,
+        swizzle: SlotLayout,
         tagged: tuple[str, tuple[int, ...]] | None = None,
         stack: tuple[torch.fx.Node, int, int] | None = None,
         lane: bool = False,
@@ -2249,7 +2348,10 @@ class RingLowering:
         descriptor = self._descriptor(tensor, indexing, swizzle)
         site = self.sites.get(node)
         if site is None:
-            nbytes = functools.reduce(operator.mul, block_shape, tensor.element_size())
+            nbytes = (
+                functools.reduce(operator.mul, block_shape, tensor.element_size())
+                * swizzle.expansion
+            )
             # The slot holds the descriptor's box, in its dimension order.
             order = descriptor.permutation or range(len(block_shape))
             slot_type = (tensor.dtype, tuple(block_shape[i] for i in order), swizzle)
@@ -2450,9 +2552,7 @@ class RingLowering:
         while source.op == "call_function" and source.target in gluon_ops._TRANSPOSES:
             orders.append(gluon_ops._permutation(source))
             source = cast("torch.fx.Node", source.args[0])
-        root = source
-        while gluon_ops._is_view(root):
-            root = cast("torch.fx.Node", root.args[0])
+        root = cast("torch.fx.Node", gluon_ops.view_source(source))
         value = cast("torch.Tensor", source.meta["val"])
         shape = concrete_extents(value.shape)
         if (
@@ -2473,7 +2573,7 @@ class RingLowering:
                 None,
                 f"_helion_ring_site{len(self.sites)}",
                 math.prod(shape) * value.element_size(),
-                (value.dtype, tuple(shape), True),
+                (value.dtype, tuple(shape), SlotLayout.SWIZZLED),
             )
         name, group = site.name, site.group
         links = _links(dot_index, group, "full", "empty", "step", "depth")
@@ -2868,7 +2968,7 @@ class RingLowering:
             or transposes != int(transposed)
             or site.descriptor is None
             or site.descriptor.permutation is not None
-            or not site.slot_type[2]
+            or site.slot_type[2] is not SlotLayout.SWIZZLED
             or site.slot_type[1][-1] != k
         ):
             return None
@@ -2891,9 +2991,7 @@ class RingLowering:
         a = cast("torch.fx.Node", node.args[a_pos]).meta["val"]
         k, element = concrete_extents(a.shape)[1], a.element_size()
         for position, transposed in ((a_pos, False), (b_pos, True)):
-            arg = cast("torch.fx.Node", node.args[position])
-            while gluon_ops._is_view(arg):
-                arg = cast("torch.fx.Node", arg.args[0])
+            arg = cast("torch.fx.Node", gluon_ops.view_source(node.args[position]))
             if (
                 self._site_key(arg, node) in self.sites
                 and self._slot_of(node, position, transposed) is None
@@ -3315,8 +3413,12 @@ class RingLowering:
             reason = "its dot issues from the body"
         elif site is None or site.dot != dot_index:
             reason = "operand A is no slot of its dot's step"
-        elif site.tagged or not site.slot_type[2] or site.descriptor.permutation:  # pyrefly: ignore [missing-attribute]
-            reason = "operand A's slot is tagged, unswizzled or permuted"
+        elif (
+            site.tagged
+            or site.slot_type[2] is not SlotLayout.SWIZZLED
+            or site.descriptor.permutation  # pyrefly: ignore [missing-attribute]
+        ):
+            reason = "operand A's slot is tagged, unswizzled, padded or permuted"
         elif site.gather:
             reason = "operand A is a row gather"
         elif [
@@ -4076,7 +4178,7 @@ class RingLowering:
             # (its fill) arrives for.
             key = (site.dot, site.group)
             stored = site.tagged or site.descriptor is None
-            expects[key] = expects.get(key, 0) + (0 if stored else site.nbytes)
+            expects[key] = expects.get(key, 0) + (0 if stored else site.tx_bytes)
             dot_groups.setdefault(site.dot, set()).add(site.group)
             channel_groups.setdefault(issuer[site.dot], set()).add(site.group)
         # Tagged puts' geometry by box; by a group step's last box, the step's
@@ -4740,7 +4842,7 @@ class RingLowering:
                     or acquire.keywords
                     or site.tagged is not None
                     or site.descriptor is None
-                    or not site.slot_type[2]
+                    or site.slot_type[2] is not SlotLayout.SWIZZLED
                     or name not in operands
                     or any(
                         name in _read_names(other)
@@ -4839,7 +4941,7 @@ class RingLowering:
                 if (call := _op(s, "acquire")) is not None:
                     site = sites[cast("ast.Name", _arg(call, "ring")).id]
                     key = (i // m, site.group)
-                    nbytes[key] = nbytes.get(key, 0) + site.nbytes
+                    nbytes[key] = nbytes.get(key, 0) + site.tx_bytes
         kept: list[ast.stmt] = []
         skips: dict[tuple[int, int], ast.stmt] = {}
         firsts: set[tuple[int, int]] = set()
@@ -5031,7 +5133,10 @@ class RingLowering:
             while any(left):
                 widest = max(
                     (unit[0] for unit in left if unit),
-                    key=lambda u: (sum(map(size, u)), u[0].slot_type[2]),
+                    key=lambda u: (
+                        sum(map(size, u)),
+                        u[0].slot_type[2] is not SlotLayout.UNSWIZZLED,
+                    ),
                 )
                 width = sum(map(size, widest))
                 buffer = f"_helion_ring_buf{len(buffers) + len(lanes)}"

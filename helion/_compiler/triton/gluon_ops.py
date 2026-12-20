@@ -12,6 +12,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+from itertools import starmap
 import math
 import operator
 import threading
@@ -1799,13 +1800,25 @@ def _slot_scale(slots, shape: gl.constexpr, index):
 
 
 @gluon.constexpr_function
+def _mma_reads_padded(fmt: Any, other: Any) -> bool:
+    """Whether tcgen05 reads an operand of format ``fmt`` beside one of format
+    ``other`` padded: E2M1 beside a non-E2M1 operand (kind::f8f6f4).  A
+    constexpr function, so that ``_restaged`` may read it at trace time; the
+    compiler calls it as plain Python (``padded_fp4_operand``)."""
+    return fmt == "e2m1" and other != "e2m1"
+
+
+@gluon.constexpr_function
 def _restaged(layout: Any, fmt: Any, other: Any, b: Any) -> bool:
     """Whether tcgen05 cannot read an fp4 operand's slot (``layout``) as is:
-    it reads fp4 K-major, padded beside an 8-bit operand (kind::f8f6f4)."""
+    it reads fp4 K-major, padded beside an 8-bit operand
+    (``_mma_reads_padded``)."""
     return (
         fmt == "e2m1"
         and isinstance(layout, gl.NVMMASharedLayout)
-        and (layout.transposed != b or layout.fp4_padded != (fmt != other))
+        and (
+            layout.transposed != b or layout.fp4_padded != _mma_reads_padded(fmt, other)
+        )
     )
 
 
@@ -1814,7 +1827,7 @@ def _fp4_operand(x, FORMAT: gl.constexpr, OTHER: gl.constexpr, B: gl.constexpr):
     """An fp4 operand's slot, restaged if tcgen05 cannot read it (as Triton's)."""
     if _restaged(x.type.layout, FORMAT, OTHER, B):
         x = stage(
-            x.load(vector_layout(x.shape, x.dtype, gl.num_warps())), B, None, FORMAT != OTHER  # pyrefly: ignore [bad-argument-count]
+            x.load(vector_layout(x.shape, x.dtype, gl.num_warps())), B, None, _mma_reads_padded(FORMAT, OTHER)  # pyrefly: ignore [bad-argument-count]
         )  # fmt: skip
     return x
 
@@ -2136,6 +2149,46 @@ def _is_view(node: torch.fx.Node) -> bool:
         or node.target in _RESHAPES
         or node.target is aten.view.dtype
         or _is_identity(node)
+    )
+
+
+def view_source(value: object) -> object:
+    """The value ``value`` is a memory view of (``_is_view``, any depth): itself
+    if it views nothing."""
+    while isinstance(value, torch.fx.Node) and _is_view(value):
+        value = value.args[0]
+    return value
+
+
+def padded_fp4_operand(dot_node: torch.fx.Node, position: int) -> bool:
+    """Whether operand ``position`` of ``dot_node`` is one its MMA reads only
+    padded (``_mma_reads_padded``: E2M1 beside a non-E2M1 operand of a
+    ``dot_scaled``; a ring lands it so, ``gluon_ring.SlotLayout.FP4_PADDED``)."""
+    if dot_node.target is not dot_scaled:
+        return False
+    a, b = matmul_operand_positions()[dot_scaled]
+    fmt, other = (dot_node.args[i] for i in _FORMATS)
+    if position == b:
+        fmt, other = other, fmt
+    return position in (a, b) and _mma_reads_padded(fmt, other)
+
+
+# The byte alignment a padded E2M1 TMA map (16U4_ALIGN16B) needs of its base
+# and its strides.
+FP4_PADDED_ALIGNMENT = 32
+
+
+def padded_fp4_load(node: torch.fx.Node) -> bool:
+    """Whether a Gluon ring may land load ``node`` padded: bytes (packed E2M1
+    pairs) that only dots read, each as an operand its MMA reads only padded
+    (``padded_fp4_operand``).  ``device_ir`` keys the inputs of such loads on
+    a ``FP4_PADDED_ALIGNMENT`` base for the ring's check
+    (``RingLowering._fp4_padded``)."""
+    uses = dot_operands(node)
+    return (
+        bool(uses)
+        and cast("torch.Tensor", node.meta["val"]).element_size() == 1
+        and all(starmap(padded_fp4_operand, uses))
     )
 
 
