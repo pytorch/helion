@@ -609,6 +609,25 @@ class PallasBackend(Backend):
 
         return PallasKernelOverrides()
 
+    def pointwise_result_ast(self, node: torch.fx.Node, result: ast.AST) -> ast.AST:
+        # Inductor folds these powers to a scalar one without reading the
+        # tensor. Restore its shape here so reductions as well as ref writes
+        # see the tile that was traced.
+        if node.target is torch.ops.aten.pow.Tensor_Scalar:
+            literal, expected = node.args[1], 0
+        elif node.target is torch.ops.aten.pow.Scalar:
+            literal, expected = node.args[0], 1
+        else:
+            return result
+        if not isinstance(literal, (int, float)) or literal != expected:
+            return result
+        from ..device_function import DeviceFunction
+
+        shape = DeviceFunction.current().tile_strategy.shape_str(
+            list(node.meta["val"].shape)
+        )
+        return expr_from_string(self.broadcast_to_expr("{value}", shape), value=result)
+
     def cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         return expr_from_string(
             f"lax.convert_element_type({{x}}, {self.dtype_str(target_dtype)})", x=x

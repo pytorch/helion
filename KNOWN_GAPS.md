@@ -5578,44 +5578,6 @@ these labelled lines.
   hand to compare with eager; only the Pallas interpreter runs here.
 - Pinned by: none.
 
-## pallas-power-that-is-a-fill-with-ones
-
-- Area: the Pallas backend: a power whose result is one constant, stored
-  into a tile. Inductor lowers a power with a literal exponent of 0 or a
-  literal base of 1 to a fill with ones (`x ** 0`, `1 ** x`, `1.0 ** x`).
-- What is wrong: the kernel binds and fails when it runs.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] ** 0
-  ```
-
-  Under the Pallas interpreter on the CPU (`HELION_PALLAS_INTERPRET=1`),
-  with an fp32 or an int32 `x` of 16 elements: "ValueError: Invalid shape
-  for `swap`. Ref shape: (16,). Expected shape: (16,). Value shape: ()."
-  The same for `1 ** x` (int32, fp32) and `1.0 ** x` (fp32). The fill
-  reads no tensor, and the generated kernel stores a value without
-  dimensions:
-
-  ```python
-  v_0 = jnp.array(1, dtype=jnp.float32)
-  out[:] = v_0
-  ```
-
-  `broadcast_value_for_store` (`helion/_compiler/pallas/codegen.py`)
-  broadcasts a stored value when its traced shape is not the tile's, and
-  the traced shape of the fill is the tile's. `torch.ones_like(v)`,
-  `torch.full_like(v, 1.0)`, `v * 0 + 1` and `v ** 0 + v` store eager's
-  values: the first two are built with their shape (`jnp.full`), the
-  others read `v`. Not run on a TPU.
-- Since: on `main` when this entry was added.
-- Why deferred: the Pallas backend has to give a value that reads no
-  tensor the shape of its tile, where it prints the constant or at every
-  store. Either changes the code that it generates for kernels that work,
-  and the interpreter is the only Pallas execution on this hardware:
-  judging the change takes a TPU.
-- Pinned by: none.
-
 ## loop-scalar-exponent-out-of-range
 
 - Area: device code, a backend that compiles a float power by a scalar
