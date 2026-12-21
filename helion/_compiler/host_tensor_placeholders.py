@@ -15,9 +15,11 @@ or, where only addressing prints it, its first use), under a key of its
 globals that no name of Python code can take (``RECORD``). Each backend's
 launcher hands its failure to ``raise_unloaded_host_tensor`` with the globals
 of the kernel's own module, which raises ``HostTensorDirectUsage`` for the
-compiler's diagnostic of an undefined placeholder. The record is part of the
-code that fails: a module with another record is another code, so a record
-names only tensors of the kernel whose launch failed.
+compiler's diagnostic of an undefined placeholder. In a standalone module a
+record names only tensors of that kernel; in an Inductor wrapper shared by
+several templates, :func:`namespace_inductor_record` suffixes each template's
+placeholders and merges their entries so every lookup still resolves to its
+own template.
 """
 
 from __future__ import annotations
@@ -77,6 +79,72 @@ def record_statement(record: Mapping[str, tuple[str, str]]) -> ast.stmt:
     return ast.fix_missing_locations(
         ast.Assign([target], ast.Dict(keys, values), lineno=0)
     )
+
+
+def namespace_inductor_record(
+    module: ast.Module, suffix: str, *, device_code_in_strings: bool
+) -> None:
+    """Give a template's diagnostic placeholders unique names in a shared wrapper."""
+    for pos, stmt in enumerate(module.body):
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        if not (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Call)
+            and isinstance(target.value.func, ast.Name)
+            and target.value.func.id == "globals"
+            and not target.value.args
+            and not target.value.keywords
+            and isinstance(target.slice, ast.Constant)
+            and target.slice.value == RECORD
+        ):
+            continue
+        if not isinstance(stmt.value, ast.Dict):
+            continue
+        names: dict[str, str] = {}
+        keys: list[ast.expr | None] = []
+        for key in stmt.value.keys:
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                renamed_key = f"{key.value}_{suffix}"
+                names[key.value] = renamed_key
+                keys.append(ast.Constant(renamed_key))
+            else:
+                keys.append(key)
+        if names:
+            tokens = re.compile(r"\b(?:" + "|".join(map(re.escape, names)) + r")\b")
+            # The record follows device code and precedes the Python host
+            # wrapper. Only device code owns diagnostic placeholders.
+            for device_stmt in module.body[:pos]:
+                for child in ast.walk(device_stmt):
+                    if isinstance(child, ast.Name) and child.id in names:
+                        child.id = names[child.id]
+                    elif (
+                        device_code_in_strings
+                        and isinstance(child, ast.Constant)
+                        and isinstance(child.value, str)
+                    ):
+                        child.value = tokens.sub(
+                            lambda m, ns=names: ns[m[0]], child.value
+                        )
+        setdefault = ast.Call(
+            ast.Attribute(
+                ast.Call(ast.Name("globals", ast.Load()), [], []),
+                "setdefault",
+                ast.Load(),
+            ),
+            [ast.Constant(RECORD), ast.Dict([], [])],
+            [],
+        )
+        update = ast.Expr(
+            ast.Call(
+                ast.Attribute(setdefault, "update", ast.Load()),
+                [ast.Dict(keys, list(stmt.value.values))],
+                [],
+            )
+        )
+        module.body[pos] = ast.fix_missing_locations(ast.copy_location(update, stmt))
+        return
 
 
 def module_globals(function: object) -> Mapping[str, object]:
