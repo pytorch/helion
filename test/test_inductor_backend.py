@@ -1516,6 +1516,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
         elif case == "native_matmul_off":
             self.enterContext(helion_config.patch(native_matmul=False))
         elif case == "size_1":
+            # The Triton backend keeps this extern. CuTe covers the native
+            # product in TestInductorCute.test_singleton_mm.
             args = [randn(1, 64), b]
         expect_dot = case == "none"
         sources = self.compile(
@@ -2168,6 +2170,51 @@ def check_max_pool_gradient_written_indices(
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
+    @needs_native_matmul
+    def test_singleton_returned_operand(self):
+        def fn(a, b):
+            y = a.relu()
+            return y @ b, y
+
+        self.compile(fn, randn(64, 128), randn(128, 1), backend="cute")
+
+    @needs_native_matmul
+    def test_singleton_mm(self):
+        self.compile(torch.mm, randn(1, 1024), randn(128, 1024).t(), backend="cute")
+        self.compile(
+            lambda a, b: (a @ b).relu(), randn(128, 256), randn(256, 1), backend="cute"
+        )
+        self.compile(torch.matmul, randn(1, 1), randn(1, 128), backend="cute")
+
+    @needs_native_matmul
+    def test_outer_product_overflow(self):
+        def overflow(a, b):
+            return (
+                torch.isinf(a @ b),
+                torch.isinf(torch.mm(a, b, out_dtype=torch.float16)),
+                torch.isinf(torch.mm(a, b, out_dtype=torch.float32)),
+            )
+
+        a = torch.full((1, 1), 400.0, dtype=torch.float16, device=DEVICE)
+        b = a.expand(1, 128).contiguous()
+        self.compile(overflow, a, b, expected=overflow(a, b), backend="cute")
+
+    @needs_native_matmul
+    def test_singleton_bmm(self):
+        self.compile(torch.bmm, randn(3, 1, 256), randn(3, 256, 128), backend="cute")
+        self.compile(
+            lambda a, b: torch.bmm(a, b).relu(),
+            randn(3, 128, 256),
+            randn(3, 256, 1),
+            backend="cute",
+        )
+        self.compile(
+            lambda a, b: torch.bmm(a, b),
+            randn(1, 1, 256),
+            randn(1, 256, 128),
+            backend="cute",
+        )
+
     @needs_native_matmul
     def test_bmm_epilogue(self):
         self.check_bmm_epilogue("cute")

@@ -202,12 +202,20 @@ def split_k_reduction(dtypes: Iterable[torch.dtype]) -> str:
     ]
 
 
-def dot_rows_on_x(node: BaseSchedulerNode) -> OrderedSet[bool]:
+def dot_layouts(
+    node: BaseSchedulerNode,
+) -> OrderedSet[tuple[bool, tuple[sympy.Expr, ...]]]:
     """For each native matmul in `node`, whether its dot's rows are the x loop
     var rather than y: the var whose coefficient in the output's store index
     is the output's row stride (an N-contiguous output, as lowering/mm.py's
-    transposed product writes, puts them on x)."""
-    rows_on_x: OrderedSet[bool] = OrderedSet()
+    transposed product writes, puts them on x).
+
+    With one row or column Inductor drops that axis. Restore the matrix
+    shape for the Helion tiles, with rows on y, columns on x and a batch
+    of one omitted as usual. Dots of a kernel must agree on this shape:
+    [M, 1] and [1, M] have identical flattened iteration spaces.
+    """
+    layouts: OrderedSet[tuple[bool, tuple[sympy.Expr, ...]]] = OrderedSet()
     for snode in node.get_nodes():
         if not (
             isinstance(snode, SchedulerNode)
@@ -215,10 +223,16 @@ def dot_rows_on_x(node: BaseSchedulerNode) -> OrderedSet[bool]:
             and snode.is_native_matmul()
         ):
             continue
+        size = snode.node.get_size()
+        if 1 in size[-2:]:
+            shape = size[1:] if len(size) == 3 and size[0] == 1 else size
+            layouts.add((False, tuple(shape)))
+            continue
         body = snode._body
         pointwise = list(body.var_ranges)[: len(snode._sizes[0])]
         (store,) = body.memory_usage[MemoryUsageType.STORE_REDUCTION]
         index = body.indexing_exprs[store.index_name]
         row_stride = snode.node.get_layout().stride[-2]
-        rows_on_x.add(len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride)
-    return rows_on_x
+        rows_on_x = len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride
+        layouts.add((rows_on_x, ()))
+    return layouts

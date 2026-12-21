@@ -49,7 +49,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
-from ..support import dot_rows_on_x
+from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
 from ..support import names_rdim
@@ -341,9 +341,10 @@ def feeds_only_dots(node: torch.fx.Node | None) -> bool:
     )
 
 
-def rounded_dot_dtype(node: torch.fx.Node | None) -> torch.dtype | None:
-    """The dtype loop-body dot `node` rounds its product to before anything else
-    reads it: its reduction's dtype, reached through casts to that dtype only, as
+def dot_reduction(node: torch.fx.Node | None) -> tuple[bool, torch.dtype | None]:
+    """Whether loop-body dot `node` has a dot reduction, and the dtype
+    it rounds its product to before anything else reads it. This is its
+    reduction's dtype, reached through casts to that dtype only, as
     in ops.reduction(bf16, bf16, "dot", dot) for a bf16 a @ b, or with
     to_dtype(dot, bf16) between them when the product is saved for backward.
     None for a product read in fp32, as torch.mm(a, b, out_dtype=torch.float32)
@@ -353,12 +354,12 @@ def rounded_dot_dtype(node: torch.fx.Node | None) -> torch.dtype | None:
         (node,) = node.users
         if node.target == "to_dtype":
             dtypes.append(cast("torch.dtype", node.args[2]))
-        elif node.target == "reduction":
+        elif node.target == "reduction" and node.args[3] == "dot":
             dtypes.append(cast("torch.dtype", node.args[1]))
-            return dtypes[0] if len(set(dtypes)) == 1 else None
+            return True, dtypes[0] if len(set(dtypes)) == 1 else None
         else:
-            return None
-    return None
+            break
+    return False, None
 
 
 @dataclass(frozen=True)
@@ -523,7 +524,15 @@ class HelionCSEProxy(CSEProxy):
 
     def dot(self, x: CSEVariable, y: CSEVariable) -> CSEVariable:
         kernel = cast("HelionKernel", self.kernel)
-        rounded = rounded_dot_dtype(V.interpreter.current_node)
+        reduced, rounded = dot_reduction(V.interpreter.current_node)
+        if not reduced:
+            # For K=1 Inductor drops the reduction. The pointwise dot may
+            # itself be inlined into the operands of another, reduced dot.
+            return self._default(
+                "mul",
+                (self.to_dtype(x, torch.float32), self.to_dtype(y, torch.float32)),
+                {},
+            )
         return kernel.dot(kernel.as_tensor(x), kernel.as_tensor(y), rounded)
 
     def to_dtype(
@@ -1215,13 +1224,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def dot_axes(self) -> tuple[str, str]:
         """The axes of the dot's rows and columns: (y, x), or (x, y) where the loop
         order Inductor picks from the output's layout puts the rows on x
-        (dot_rows_on_x()), as for the transposed product of lowering/mm.py,
+        (dot_layouts()), as for the transposed product of lowering/mm.py,
         whose dot then reads [tile_x, tile_r] @ [tile_r, tile_y]. The kernel's
         dots agree (HelionScheduling.can_fuse())."""
         rows_on_x: OrderedSet[bool] = OrderedSet()
         for node in self.features.node_schedule:
             if isinstance(node, SchedulerNode):
-                rows_on_x |= dot_rows_on_x(node)
+                rows_on_x.update(rows for rows, _ in dot_layouts(node))
         assert len(rows_on_x) <= 1, "a kernel's dots run their rows on one axis"
         return ("x", "y") if True in rows_on_x else ("y", "x")
 
@@ -2190,7 +2199,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             expected = layout.offset + sum(  # pyrefly: ignore [unsupported-operation]
                 self.symbols[dim] * stride  # pyrefly: ignore [unsupported-operation]
                 for dim, stride in zip(dims, layout.stride, strict=True)
+                # Restored unit matrix axes contribute zero to the index,
+                # whatever stride the original operand has on that axis.
                 if dim is not None
+                and (not self.is_native_matmul or self.extents[dim] != 1)
             )
             if V.graph.sizevars.statically_known_equals(index, expected):
                 kept = [i for i, dim in enumerate(dims) if dim is not None]
@@ -3075,12 +3087,36 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if deallocate_ws:
             self.deallocate_workspaces()
 
+    def dot_load_axes(self, axes: list[str]) -> list[str]:
+        """Keep a singleton matrix axis on a direct dot load. Without it a
+        [1, K] GEMV operand loads as [K] and expands inside the K loop,
+        hiding its matrix layout from the backend."""
+        node = V.interpreter.current_node
+        while node is not None and len(node.users) == 1:
+            user = next(iter(node.users))
+            if user.target == "dot" and dot_reduction(user)[0]:
+                lhs, rhs = user.args[1:]
+                if node is lhs and node is not rhs and self.extents[self.dot_rows] == 1:
+                    return [*axes[:-1], self.dot_rows, "r0_"]
+                if node is rhs and node is not lhs and self.extents[self.dot_cols] == 1:
+                    return [*axes, self.dot_cols]
+            if user.target != "to_dtype":
+                break
+            node = user
+        return axes
+
     def load(self, name: str, index: sympy.Expr) -> CSEVariable:
         if name in self.outer_stores:
             return self.outer_stores[name]
         buffer = V.graph.get_buffer(name)
         index = self.tile_index(index)
         axes = self.index_axes(index)
+        if (
+            self.is_native_matmul
+            and "r0_" in axes
+            and 1 in (self.extents["y"], self.extents["x"])
+        ):
+            axes = self.dot_load_axes(axes)
         if (
             self.persistent_reduction
             and "r0_" in axes
@@ -4086,7 +4122,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def dot(
         self, lhs: CSEVariable, rhs: CSEVariable, rounded: torch.dtype | None
     ) -> CSEVariable:
-        """`lhs @ rhs`, whose product is rounded to `rounded` (rounded_dot_dtype())
+        """`lhs @ rhs`, whose product is rounded to `rounded` (dot_reduction())
         before anything else reads it."""
         batch = ["z0_"] if "z0_" in self.numels else []
         lhs = self.dot_operand(lhs, [*batch, self.dot_rows, "r0_"])

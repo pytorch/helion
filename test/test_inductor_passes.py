@@ -1530,6 +1530,73 @@ class TestPaddedFactoryRdim(TestCase):
         self.assertNotIn("for tile_r", source)
 
 
+@skipUnlessBackends(["cute"])
+class TestSingletonMatmul(TestCase):
+    def test_returned_operand_precedes_dot(self):
+        def left(a, b):
+            y = a.relu()
+            return y @ b, y
+
+        def right(a, b):
+            y = b.relu()
+            return a @ y, y
+
+        for batch in ((), (1,), (3,)):
+            for fn, m, n in ((left, 64, 1), (right, 1, 64)):
+                with self.subTest(batch=batch, m=m, n=n):
+                    a = cuda_tensor(*batch, m, 128, dtype=torch.bfloat16)
+                    b = cuda_tensor(*batch, 128, n, dtype=torch.bfloat16)
+                    producer, product = helion_sources(fn, a, b)
+                    self.assertIn("torch.relu(", producer)
+                    self.assertRegex(product, r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+    def test_gemv_keeps_matrix_loads(self):
+        # A [K] load expanded in the kernel hides the layout from simt_gemv.
+        a = cuda_tensor(1, 1024, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 1024, dtype=torch.bfloat16).t()
+        (source,) = helion_sources(torch.mm, a, b)
+        self.assertIn("for tile_y, tile_x in hl.tile([1, 128]):", source)
+        self.assertIn("in0[tile_y, tile_r]", source)
+        self.assertIn("in1[tile_r, tile_x]", source)
+        self.assertIn("torch.addmm(", source)
+        self.assertIn("out0[tile_y, tile_x]", source)
+        self.assertNotIn(".expand(", source)
+
+    def test_bmm_matrix_and_batch_axes(self):
+        for batch, m, n in ((3, 1, 128), (3, 128, 1), (3, 1, 1), (1, 1, 128)):
+            with self.subTest(batch=batch, m=m, n=n):
+                a = cuda_tensor(batch, m, 1024, dtype=torch.bfloat16)
+                b = cuda_tensor(batch, 1024, n, dtype=torch.bfloat16)
+                (source,) = helion_sources(torch.bmm, a, b)
+                dims = [m, n] if batch == 1 else [batch, m, n]
+                self.assertIn(f"hl.tile({dims})", source)
+                self.assertRegex(
+                    source,
+                    r"torch\.(?:addmm|mm)\("
+                    if batch == 1
+                    else r"torch\.(?:baddbmm|bmm)\(",
+                )
+                self.assertNotIn(".expand(", source)
+
+    def test_inner_dimension_one(self):
+        # K=1 leaves a pointwise dot, even inside another dot's operands.
+        a = cuda_tensor(1, 1, dtype=torch.bfloat16)
+        b = cuda_tensor(1, 512, dtype=torch.bfloat16)
+        c = cuda_tensor(512, 256, dtype=torch.bfloat16)
+        (source,) = helion_sources(lambda a, b, c: (a @ b) @ c, a, b, c)
+        self.assertIn(" * ", source)
+        self.assertEqual(source.count("torch.addmm("), 1)
+
+    def test_opposite_vectors(self):
+        # One flat output axis for both products, with different matrix axes.
+        a = cuda_tensor(1, 512, dtype=torch.bfloat16)
+        b = cuda_tensor(512, 256, dtype=torch.bfloat16)
+        sources = helion_sources(lambda a, b: (a @ b, b.t() @ a.t()), a, b)
+        self.assertEqual(len(sources), 2)
+        self.assertIn("hl.tile([1, 256])", "".join(sources))
+        self.assertIn("hl.tile([256, 1])", "".join(sources))
+
+
 class TestTransposeMatmul(TestCase):
     # HelionChoices.transpose_matmul() hands the skinny rule the operands' storage
     # offsets: on GB300, bf16 [128, 1024] @ [1024, 3072] over a row-major b transposes
