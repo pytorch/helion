@@ -21,9 +21,13 @@ import torch
 
 import helion
 from helion._compiler.autotuner_heuristics.triton import TritonReductionHeuristic
+from helion._compiler.device_function import MEMORY_OP_SLOT_OVERRIDE_META
+from helion._compiler.device_function import MemoryOpSlotOverride
 from helion._compiler.device_ir import MEMORY_OP_FACT_META
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import GraphInfo
+from helion._compiler.device_ir import codegen_memory_op_fact_pairs
+from helion._compiler.device_ir import iter_memory_op_slots
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import onlyOn
@@ -100,6 +104,45 @@ def _evict_first_tensors(code: str, names: tuple[str, ...]) -> set[str]:
         if "evict_first" in line or "'first'" in line:
             found.update(name for name in names if re.search(rf"\b{name}\b", line))
     return found
+
+
+@skipUnlessBackends(["triton", "cute"])
+@helion._testing.skipIfRefEager("inspects config slots and code; ref mode has neither")
+def test_backend_rewrite_preserves_logical_memory_slots() -> None:
+    def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for i in hl.tile(x.size(0)):
+            out[i] = x[i] + y[i]
+        return out
+
+    def rewrite(ir: DeviceIR, config: helion.Config) -> None:
+        visits = list(iter_memory_op_slots(ir.graphs, ir.root_ids))
+        for order, (_, node, slot) in enumerate(visits):
+            node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = MemoryOpSlotOverride(
+                slot, None, None, order
+            )
+        (_, x, _), (_, y, _), _ = visits
+        # Physical order: y, x, x, store. Logical order: x, y, store.
+        y.append(x)
+        with x.graph.inserting_after(x):
+            x.graph.node_copy(x)
+        x.graph.lint()
+
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(add, static_shapes=True), (torch.empty(64), torch.empty(64))
+        )
+        assert bound.host_function is not None
+        ir = bound.host_function.device_ir
+        with bound.env, bound.host_function:
+            expected = codegen_memory_op_fact_pairs(ir.graphs, ir.root_ids)
+            with patch.object(
+                bound.env.backend, "rewrite_codegen_graphs", side_effect=rewrite
+            ) as hook:
+                graphs = ir.build_codegen_graphs(bound.config_spec.default_config())
+            hook.assert_called_once()
+            assert codegen_memory_op_fact_pairs(graphs, ir.root_ids) == expected
+            assert codegen_memory_op_fact_pairs(ir.graphs, ir.root_ids) == expected
 
 
 @skipUnlessBackends(["triton", "cute"])

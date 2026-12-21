@@ -883,6 +883,67 @@ def takes_indexing_slot(node: torch.fx.Node) -> bool:
     return not isinstance(tensor, (tuple, list))
 
 
+def _logical_memory_ops(
+    nodes: Iterator[tuple[int, torch.fx.Node]],
+) -> Iterator[tuple[int, torch.fx.Node]]:
+    """Collapse slices of a visit before numbering slots, not visits of a node."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from .device_function import MemoryOpSlotOverride
+
+    visits: dict[torch.fx.Node, int] = {}
+    pinned: dict[int, tuple[int, torch.fx.Node]] = {}
+    for graph_id, node in nodes:
+        if node.op != "call_function" or (
+            node.target not in (memory_ops.load, memory_ops.store)
+            and node.target not in ATOMIC_OPS
+        ):
+            continue
+        override = MemoryOpSlotOverride.for_visit(node, visits)
+        if override is not None:
+            pinned.setdefault(override.logical_order, (graph_id, node))
+            continue
+        # Unreached graphs follow the pinned, reachable operations.
+        if pinned:
+            yield from (pinned[key] for key in sorted(pinned))
+            pinned.clear()
+        yield graph_id, node
+    yield from (pinned[key] for key in sorted(pinned))
+
+
+def iter_memory_op_slots(
+    graphs: Sequence[GraphInfo],
+    root_ids: Sequence[int],
+    *,
+    repeat_conditions: bool | None = None,
+    unreached: bool = True,
+    include_epilogue_pieces: bool = False,
+) -> Iterator[tuple[int, torch.fx.Node, int | None]]:
+    """Yield codegen slots, leaving loads without an indexing slot unnumbered."""
+    from ..language.atomic_ops import ATOMIC_OPS
+
+    atomic_slots = itertools.count()
+    indexing_slots = itertools.count()
+    groups: dict[tuple[int, object], int] = {}
+    nodes = codegen_node_order(
+        graphs, root_ids, repeat_conditions=repeat_conditions, unreached=unreached
+    )
+    for graph_id, node in _logical_memory_ops(nodes):
+        if not takes_indexing_slot(node):
+            yield graph_id, node, None
+            continue
+        counter = atomic_slots if node.target in ATOMIC_OPS else indexing_slots
+        group = node.meta.get("epilogue_subtile_group_id")
+        if group is not None and not node.meta.get("epilogue_subtile_primary_output"):
+            if include_epilogue_pieces:
+                yield graph_id, node, groups[graph_id, group]
+            continue
+        slot = next(counter)
+        if include_epilogue_pieces and group is not None:
+            groups[graph_id, group] = slot
+        yield graph_id, node, slot
+
+
 def memory_op_slots(
     graphs: Sequence[GraphInfo],
     root_ids: Sequence[int],
@@ -898,45 +959,21 @@ def memory_op_slots(
     others, which code generation never reads, so the ``indexing`` list
     keeps one slot for each load and store.  The pieces of a subtiled
     epilogue store or atomic share their primary's slot, so only the
-    primary is listed."""
-    from ..language import memory_ops
+    primary is listed. For pinned operations, restore the pre-rewrite order
+    and count all slices of a single visit just once."""
     from ..language.atomic_ops import ATOMIC_OPS
 
-    ops = [
-        (graph_id, node)
-        for graph_id, node in codegen_node_order(
+    ops = list(
+        iter_memory_op_slots(
             graphs, root_ids, repeat_conditions=repeat_conditions, unreached=unreached
         )
-        if node.op == "call_function"
-        and (
-            node.target in (memory_ops.load, memory_ops.store)
-            or node.target in ATOMIC_OPS
-        )
-        and (
-            "epilogue_subtile_group_id" not in node.meta
-            or node.meta.get("epilogue_subtile_primary_output", False)
-        )
-    ]
-    indexed = [
-        node.target not in ATOMIC_OPS and takes_indexing_slot(node)
-        for _graph_id, node in ops
-    ]
-    atomic_slots = itertools.count()
-    indexing_slots = itertools.count()
-    unread_slots = itertools.count(sum(indexed))
+    )
+    unread_slots = itertools.count(
+        sum(slot is not None and node.target not in ATOMIC_OPS for _, node, slot in ops)
+    )
     return [
-        (
-            graph_id,
-            node,
-            next(
-                indexing_slots
-                if takes_slot
-                else atomic_slots
-                if node.target in ATOMIC_OPS
-                else unread_slots
-            ),
-        )
-        for (graph_id, node), takes_slot in zip(ops, indexed, strict=True)
+        (graph_id, node, slot if slot is not None else next(unread_slots))
+        for graph_id, node, slot in ops
     ]
 
 
@@ -2463,6 +2500,15 @@ class DeviceIR:
         if roll_reductions:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
+        if CompileEnvironment.has_current():
+            with (
+                self.host_function.lent_device_ir(temp)
+                if self.host_function is not None
+                else contextlib.nullcontext()
+            ):
+                CompileEnvironment.current().backend.rewrite_codegen_graphs(
+                    temp, config
+                )
         temp._hoist_inband_polls(config)
         temp._rebind_control_flow_captures()
         return temp.graphs
