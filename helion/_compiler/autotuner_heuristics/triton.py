@@ -5326,19 +5326,24 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         env: CompileEnvironment,
         candidate: _ReductionCandidate,
         spanning: int | None = None,
+        beside: bool = False,
     ) -> int:
         """Return peak register-live bytes across the complete timeline, or
-        across the steps with a tile that spans the axis ``spanning``."""
+        across the steps with a tile that spans the axis ``spanning``: of all
+        their tiles, or with ``beside`` of those that do not span it."""
         kf = env.config_spec.reduction_kernel_fact
         assert kf is not None
         block_of = cls._reduction_candidate_block_map(env, candidate)
         peak_bytes = 0
         for step in kf.live_tile_steps:
             tiles = [tile for tile in step if tile.kind != "global"]
-            if spanning is not None and not any(
-                spanning in tile.dim_block_ids for tile in tiles
-            ):
-                continue
+            if spanning is not None:
+                if not any(spanning in tile.dim_block_ids for tile in tiles):
+                    continue
+                if beside:
+                    tiles = [
+                        tile for tile in tiles if spanning not in tile.dim_block_ids
+                    ]
             step_bytes = sum(
                 TritonH100MatmulHeuristic._resolve_tile_bytes(tile, block_of)
                 for tile in tiles
@@ -5862,7 +5867,14 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             copied_extents[block_id] = loop.size_hint
             copied_widths[block_id] = min(8, full_width)
             reduction_floors[block_id] = copied_widths[block_id]
-            reduction_maximums[block_id] = full_width
+            # A symbolic extent is seeded from the hint of the first call, and
+            # the seed serves every later size: a whole axis (None) is then as
+            # wide as that call's extent. Where the default bounds the chunk,
+            # the widest chunk short of the hinted extent keeps it bounded.
+            bounded = default_chunk is not None and not isinstance(
+                env.block_sizes[block_id].size, int
+            )
+            reduction_maximums[block_id] = full_width // 2 if bounded else full_width
         raw_rolled_extents = raw_reduction_extents | copied_extents
 
         def wide_copies_fit(current: _ReductionCandidate) -> bool:
@@ -5948,6 +5960,27 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         for block_id in sorted(descriptors_by_block, key=reduction_order_key):
             if block_id not in fixed_reduction_ids:
                 grow(block_id, reduction_maximums[block_id])
+        # A step whose other tiles are past the budget stays past it whatever
+        # the chunk of a copied axis: a smaller chunk relieves nothing there
+        # and adds iterations. Such an axis keeps its default chunk.
+        for block_id in sorted(copied_extents):
+            if (
+                cls._reduction_peak_live_bytes(
+                    env, candidate, spanning=block_id, beside=True
+                )
+                > cls.NORMAL_LIVE_BUDGET
+            ):
+                del copied_extents[block_id], raw_rolled_extents[block_id]
+                del reduction_floors[block_id], reduction_maximums[block_id]
+                candidate = make_candidate(
+                    list(candidate.block_sizes),
+                    dict(candidate.reduction_widths),
+                    {
+                        copied_id: width
+                        for copied_id, width in candidate.copied_widths
+                        if copied_id != block_id
+                    },
+                )
         for block_id in sorted(copied_extents):
             grow(block_id, reduction_maximums[block_id])
 
@@ -6155,6 +6188,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 and cls._reduction_spill_pressure(persistent_resources)
                 <= cls.SPILL_PRESSURE_THRESHOLD
                 and occupancy_not_hurt
+                and wide_copies_fit(persistent_trial)
             ):
                 candidate = persistent_trial
 

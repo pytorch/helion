@@ -15125,12 +15125,21 @@ class TestTritonReductionHeuristic(TestCase):
         self.assertNotIn("reduction_loops", seed)
 
     def _meta_seed(
-        self, body: object, *shapes: tuple[int, ...], static_shapes: bool = True
+        self,
+        body: object,
+        *shapes: tuple[int, ...],
+        static_shapes: bool = True,
+        int64_args: tuple[int, ...] = (),
     ) -> dict[str, object]:
-        """The Hopper reduction seed of ``body`` bound to meta fp32 tensors."""
+        """The Hopper reduction seed of ``body`` bound to meta tensors: fp32,
+        or int64 at the positions ``int64_args``."""
         args = tuple(
-            torch.empty(shape, device="meta")  # @ignore-device-lint
-            for shape in shapes
+            torch.empty(
+                shape,
+                device="meta",  # @ignore-device-lint
+                dtype=torch.int64 if position in int64_args else torch.float32,
+            )
+            for position, shape in enumerate(shapes)
         )
         with (
             patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE),
@@ -15148,6 +15157,7 @@ class TestTritonReductionHeuristic(TestCase):
         assert seed is not None
         return seed.config
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_copied_full_slice_keeps_the_seed(self) -> None:
@@ -15166,6 +15176,7 @@ class TestTritonReductionHeuristic(TestCase):
         seed = self._meta_seed(sum_and_copy, (1024, 128), (2, 2**21))
         self.assertEqual(seed["reduction_loops"], [None, 16384])
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_axis_a_reduction_keeps_is_rolled_within_the_live_budget(self) -> None:
@@ -15201,6 +15212,7 @@ class TestTritonReductionHeuristic(TestCase):
         self.assertNotIn("reduction_loops", seed)
         self.assertEqual((seed["block_sizes"], seed["num_warps"]), ([1], 32))
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_copied_axis_asks_for_no_warps(self) -> None:
@@ -15214,6 +15226,7 @@ class TestTritonReductionHeuristic(TestCase):
         seed = self._meta_seed(scale_rows, (1024, 128), (1024, 4096))
         self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([None], 4))
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_axis_outside_the_live_set_keeps_the_default_chunk(self) -> None:
@@ -15230,6 +15243,7 @@ class TestTritonReductionHeuristic(TestCase):
         seed = self._meta_seed(sum_and_fill, (1024, 128), (2, 2**21))
         self.assertEqual(seed["reduction_loops"], [None, 4096])
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_copied_axis_fits_the_budget_beside_a_root_past_it(self) -> None:
@@ -15250,8 +15264,12 @@ class TestTritonReductionHeuristic(TestCase):
             assert isinstance(blocks, list) and isinstance(loops, list)
             # Two fp32 tiles of one chunk for each row of the program.
             self.assertGreater(loops[1], 4096)
-            self.assertLessEqual(2 * 4 * loops[1] * blocks[1], 240 * 1024)
+            self.assertLessEqual(
+                2 * 4 * loops[1] * blocks[1],
+                TritonReductionHeuristic.NORMAL_LIVE_BUDGET,
+            )
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_copied_axis_beside_an_unseen_tile_keeps_the_default_chunk(self) -> None:
@@ -15328,6 +15346,7 @@ class TestTritonReductionHeuristic(TestCase):
                 seed = self._meta_seed(body, (1024, 128), *shapes)
                 self.assertEqual(seed["reduction_loops"], [None, 4096])
 
+    @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_copy_between_arguments_keeps_the_default_chunk(self) -> None:
@@ -15380,6 +15399,93 @@ class TestTritonReductionHeuristic(TestCase):
                 into_allocation, (1024, 128), (16, 4096), static_shapes=static_shapes
             )
             self.assertEqual(seed["reduction_loops"], [None, 1024])
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_store_in_a_nested_loop_keeps_the_default_chunk(self) -> None:
+        # Rolling the 4096-wide axis moves the ``i`` loop into each chunk. With
+        # ``idx`` the identity and its reverse, the first pass of a later chunk
+        # would overwrite what the second pass of an earlier chunk stored. On a
+        # B200 half of ``dst`` then held the first plane of ``y``.
+        def nested_store(
+            x: torch.Tensor, y: torch.Tensor, idx: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty([y.size(0), y.size(2)], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(x.size(0)):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=16):
+                for i in hl.grid(2):
+                    dst[tile_k, idx[i, :]] = y[tile_k, i, :]
+            return sums, dst
+
+        seed = self._meta_seed(
+            nested_store, (1024, 128), (16, 2, 4096), (2, 4096), int64_args=(2,)
+        )
+        self.assertEqual(seed["reduction_loops"], [None, None])
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_symbolic_copied_axis_keeps_a_bounded_chunk(self) -> None:
+        # Two rows of 8192 fit the budget whole. With dynamic shapes the seed
+        # of this call serves every later size, and a whole row is as wide as
+        # the call's: 2**21 elements would not compile. The default bounds the
+        # chunk of such an axis, and so does the seed.
+        def into_allocation(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty_like(y)
+            for tile_m in hl.tile(x.size(0)):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=2):
+                dst[tile_k, :] = y[tile_k, :] * 2
+            return sums, dst
+
+        seed = self._meta_seed(into_allocation, (1024, 128), (2, 8192))
+        self.assertEqual(seed["reduction_loops"], [None, None])
+        seed = self._meta_seed(
+            into_allocation, (1024, 128), (2, 8192), static_shapes=False
+        )
+        self.assertEqual(seed["reduction_loops"], [None, 4096])
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_copied_axis_beside_tiles_past_the_budget_keeps_the_default_chunk(
+        self,
+    ) -> None:
+        # The 65536-wide row of ``x`` is 256 KiB, is not rolled, and is live
+        # with the row of ``y``: no chunk of ``y`` brings the step within the
+        # budget. At the floor of 8 the copy took 512 trips and the kernel 18
+        # times as long on a B200.
+        def scale_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(y)
+            for tile in hl.tile(x.size(0)):
+                out[tile, :] = y[tile, :] * x[tile, :].sum(-1)[:, None]
+            return out
+
+        def normalize_beside_copy(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out = torch.empty_like(x)
+            dst = torch.empty_like(y)
+            for tile in hl.tile(x.size(0)):
+                wide = y[tile, :]
+                row = x[tile, :]
+                out[tile, :] = row / row.sum(-1)[:, None]
+                dst[tile, :] = wide * 2
+            return out, dst
+
+        seed = self._meta_seed(scale_rows, (1024, 65536), (1024, 4096))
+        self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([None], 32))
+        seed = self._meta_seed(normalize_beside_copy, (64, 32768), (64, 8192))
+        self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([4096], 32))
+        # A row of ``x`` within the budget leaves the copy its share of it.
+        seed = self._meta_seed(scale_rows, (1024, 32768), (1024, 65536))
+        self.assertEqual(seed["reduction_loops"], [16384])
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")

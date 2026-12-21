@@ -45,6 +45,7 @@ from .indexing_strategy import is_block_size_index
 from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_index_scale
 from .indexing_strategy import subscript_tile_info
+from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .tile_dependency import TILE_ACCESS_META
 from .utils import compute_slice_size
 from .utils import dim_subscripts
@@ -1789,25 +1790,37 @@ class DeviceIRAnalysis:
         of its graph (nested graphs included) have storages proven disjoint, or
         address the same elements position by position: one tensor that does not
         overlap itself, at one subscript without an index tensor, which may
-        repeat an element.
+        repeat an element. That compares one run of each access, so it passes
+        no store in a loop nested in the graph: rolling moves such a loop into
+        each chunk, and the first iteration's store of a later chunk then
+        follows a later iteration's store of an earlier chunk.
 
         The live tiles show every tile that the chunk sizes. They do not show
         the region of a store wider than its value (a constant, a broadcast) or
         of a prefetch, nor any access of ``kernel_has_unsized_value_or_access``.
         """
         from .device_ir import control_flow_child_graph_ids
-        from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
         if self.kernel_has_unsized_value_or_access():
             return False
-        nodes_by_graph = {graph.graph_id: graph.nodes for graph in self.graphs}
 
-        def accesses(graph_id: int) -> Iterator[torch.fx.Node]:
-            for node in nodes_by_graph[graph_id]:
+        def accesses(
+            graph_id: int, in_loop: bool = False
+        ) -> Iterator[tuple[torch.fx.Node, bool]]:
+            """The loads, stores and prefetches of a graph and of the graphs it
+            runs, each with whether a loop below ``graph_id`` repeats it."""
+            for node in self.by_id[graph_id].nodes:
                 if node.target in (hl.load, hl.store, hl.prefetch):
-                    yield node
+                    yield node, in_loop
+                repeats = in_loop or (
+                    node.op == "call_function"
+                    and (
+                        _tracing_ops.is_for_loop_target(node.target)
+                        or node.target is _tracing_ops._while_loop
+                    )
+                )
                 for child in control_flow_child_graph_ids(node):
-                    yield from accesses(child)
+                    yield from accesses(child, repeats)
 
         def index_of(node: torch.fx.Node) -> list[object]:
             return cast(
@@ -1840,13 +1853,15 @@ class DeviceIRAnalysis:
             return tensors_have_proven_disjoint_storage(env, stored, accessed)
 
         for graph in self.non_reduction_graphs:
-            nodes = tuple(accesses(graph.graph_id))
+            found = tuple(accesses(graph.graph_id))
+            nodes = tuple(node for node, _in_loop in found)
             if any(node.target is hl.prefetch for node in nodes):
                 return False
-            for store in nodes:
-                if store.target is hl.store and not (
-                    stores_its_region(store)
-                    and all(
+            for store, in_loop in found:
+                if store.target is hl.store and (
+                    in_loop
+                    or not stores_its_region(store)
+                    or not all(
                         other is store or keeps_order(store, other) for other in nodes
                     )
                 ):
