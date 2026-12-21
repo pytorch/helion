@@ -31,6 +31,7 @@ from torch._inductor.ir import IRNode
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import ReductionHint
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
@@ -1083,6 +1084,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         matmul = self.is_native_matmul
         outer = self.inside_reduction and self.reads_strided_rdim(self.features)
         self.dot_rows, self.dot_cols = self.dot_axes() if matmul else ("y", "x")
+        self.swap_dot_inputs = matmul and self.transpose_shared_rhs()
+        if self.swap_dot_inputs:
+            self.dot_rows, self.dot_cols = self.dot_cols, self.dot_rows
         order = (
             ("z0_", self.dot_rows, "r0_", self.dot_cols)
             if matmul or outer
@@ -1224,6 +1228,58 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 rows_on_x |= dot_rows_on_x(node)
         assert len(rows_on_x) <= 1, "a kernel's dots run their rows on one axis"
         return ("x", "y") if True in rows_on_x else ("y", "x")
+
+    def transpose_shared_rhs(self) -> bool:
+        """Put a common operand on the left of independent CuTe matmuls.
+
+        For (a @ b, c @ b) this emits b.T @ a.T and b.T @ c.T, writing
+        the transposed tiles into the original outputs. This also undoes
+        lowering's transpose of (a @ b, a @ c), where the common a.T
+        would be on the right. Keep the skinny orientation below CuTe's
+        64-row MMA minimum in either direction.
+        """
+        schedule = self.features.node_schedule
+        if (
+            helion_config.backend != "cute"
+            or len(schedule) < 2
+            or self.numels.keys() != {"x", "y", "r0_"}
+            or min(self.numels["x"], self.numels["y"]) < 64
+        ):
+            return False
+        plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
+        shared = None
+        for node in schedule:
+            if not isinstance(node, SchedulerNode) or not node.is_native_matmul():
+                return False
+            body = node._body
+            loads = body.memory_usage[MemoryUsageType.LOAD]
+            if (
+                len(body.iter_vars) != 2
+                or len(body.reduce_vars) != 1
+                or len(loads) != 2
+                or not body.op_counts.keys() <= plain
+            ):
+                return False
+            y, x = body.iter_vars
+            (k,) = body.reduce_vars
+            col = x if self.dot_cols == "x" else y
+            # The same buffer can supply two different slices of weights.
+            # Match the complete load, including its offset.
+            rhs = None
+            for load in loads:
+                name = load.buffer_name
+                if name is None or V.graph.get_dtype(name) not in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    return False
+                index = body.indexing_exprs[load.index_name]
+                if index.free_symbols == {col, k}:
+                    rhs = (name, index)
+            if rhs is None or (shared is not None and shared != rhs):
+                return False
+            shared = rhs
+        return True
 
     def __enter__(self) -> Self:
         if self.mix_order_reduction and "y" not in self.symbols:
@@ -4089,6 +4145,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         """`lhs @ rhs`, whose product is rounded to `rounded` (rounded_dot_dtype())
         before anything else reads it."""
         batch = ["z0_"] if "z0_" in self.numels else []
+        if self.swap_dot_inputs:
+            lhs, rhs = rhs, lhs
         lhs = self.dot_operand(lhs, [*batch, self.dot_rows, "r0_"])
         rhs = self.dot_operand(rhs, [*batch, "r0_", self.dot_cols])
         self.has_fp32_dot |= torch.float32 in (lhs.dtype, rhs.dtype)
