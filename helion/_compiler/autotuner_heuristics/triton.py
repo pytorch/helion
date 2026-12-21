@@ -5868,6 +5868,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         def wide_copies_fit(current: _ReductionCandidate) -> bool:
             """Whether the tiles over each copied axis past its default chunk fit
             the budget on their own, whatever another root already holds."""
+            # A peak of 0 is an axis that no live tile spans: nothing shows what
+            # a wider chunk of it would hold, so it does not pass its default.
             return all(
                 0
                 < cls._reduction_peak_live_bytes(env, current, spanning=block_id)

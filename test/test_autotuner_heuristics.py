@@ -15195,6 +15195,11 @@ class TestTritonReductionHeuristic(TestCase):
         # for the warps of 4096 elements, not of 256.
         seed = self._meta_seed(softmax, (64, 16, 256))
         self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([None], 8))
+        # Two full slices of one extent share one reduction dim, which does not
+        # roll: the seed has no chunk to choose and keeps the whole tile.
+        seed = self._meta_seed(softmax, (16, 512, 512))
+        self.assertNotIn("reduction_loops", seed)
+        self.assertEqual((seed["block_sizes"], seed["num_warps"]), ([1], 32))
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
