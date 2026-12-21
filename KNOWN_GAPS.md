@@ -11783,8 +11783,8 @@ these labelled lines.
     with 8 x 512 x 4096: the seed of the first call, which keeps the 512
     rows whole, serves the second.
 - Since: on `main` when the entry was added, where the seed kept the
-  default chunk of every such axis and each of these kernels failed with
-  the same error. "[autotuner] Size the axis a reduction keeps in the
+  default chunk of every such axis and each of these kernels failed in
+  the same way. "[autotuner] Size the axis a reduction keeps in the
   Triton reduction seed" narrowed it on sm90 and sm100 to the forms under
   Area.
 - Why deferred: each form takes a change of its own, outside the seed.
