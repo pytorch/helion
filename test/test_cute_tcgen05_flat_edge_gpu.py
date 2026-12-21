@@ -600,10 +600,12 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             "l2_groupings": [1],
             "tcgen05_l2_swizzle_size": 1,
         }
+        stream = multicast | {"load_eviction_policies": ["streaming", "streaming"]}
         slow = (17, 768, 384, 256, False, 256, 192, 4, "batch_slowest", multicast)
         fast = (17, 768, 384, 256, False, 256, 192, 4, "batch_fastest", multicast)
-        self._run_batched_aligned_pairs((slow, fast))
-        self._run_batched_aligned_pairs((slow,), b_k_major=True)
+        hinted = (17, 768, 384, 256, False, 256, 192, 4, "batch_slowest", stream)
+        self._run_batched_aligned_pairs((slow, fast, hinted))
+        self._run_batched_aligned_pairs((slow, hinted), b_k_major=True)
 
     def test_batched_256_row_pairs_run_aligned_widths(self) -> None:
         # As written, the 256-row pair at 160 (480 = 3 x 160) and 224 columns

@@ -14479,22 +14479,28 @@ def _late_grouped_tma_policy(
     return ""
 
 
-def _grouped_tma_cache_keywords(
+def _tma_cache_keywords(
     df: DeviceFunction, plan: Tcgen05PipelinePlan
 ) -> tuple[str, str, str]:
-    """TMA cache keywords for the persistent grouped plan's physical A, B and second B."""
+    """Cache hints for the TMA copies of A and B, including a second grouped B."""
     policies = df.config.get("load_eviction_policies", [])
-    if (
-        not policies
-        or not plan.tcgen05_grouped_static_persistent
-        or not plan.rhs_operand.rhs_is_grouped
-    ):
+    if not policies:
+        return "", "", ""
+    grouped = plan.tcgen05_grouped_static_persistent and plan.rhs_operand.rhs_is_grouped
+    batched = (
+        not plan.rhs_operand.rhs_is_grouped
+        and plan.lhs_operand.is_leading_passthrough
+        and plan.rhs_operand.is_leading_passthrough
+    )
+    if not grouped and not batched:
         return "", "", ""
 
     def keyword(operand: _MmaOperandInfo) -> str:
         if operand.grouped_a_prologue_root is not None:
             return ""
         slot = df.cute_state.load_eviction_slots.get(operand.load)
+        if batched and slot is None:
+            return ""
         if isinstance(policies, str):
             if slot is None and _grouped_tma_policy_slot(operand) is None:
                 return ""
@@ -34645,7 +34651,7 @@ def _emit_mma_pipeline(
     dec_a_pipeline = ""
     gcoop_a_full_mbar = ""
     gcoop_a_empty_mbar = ""
-    tma_cache_keywords = _grouped_tma_cache_keywords(df, plan)
+    tma_cache_keywords = _tma_cache_keywords(df, plan)
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
         # ``tcgen05_matmul_plan`` is initialized in the same

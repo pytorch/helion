@@ -1559,6 +1559,9 @@ def test_tma_l2_prefetch_covers_batched_one_cta_grids() -> None:
         # bulk TMA prefetch so the shared B is not prefetched once per batch.
         b_shared = torch.empty((4096, 4096), dtype=torch.bfloat16).t()
         bound_mixed = _shared_b_bf16_bmm._bind_isolated((a, b_shared, out))
+        assert "load_eviction_policies" not in {
+            field[0] for field in bound_mixed.config_spec.structural_fingerprint()
+        }
         mixed_cfg = {
             **bound_mixed.config_spec.default_config().config,
             "block_sizes": [1, 64, 256, 64],
