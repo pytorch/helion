@@ -45,6 +45,9 @@ from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteSubwarpRowHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteWideRowReloadHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import _full_slices_meet
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     _row_is_no_run_of_packets,
@@ -56,8 +59,10 @@ from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     slice_packet_entries,
 )
 from helion._testing import cpu_render_target
+from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import without_wide_row_reload_seed
 from helion._testing.cute_dropout_rows import dropout_residual_norm
 from helion._testing.cute_row_seed_kernels import batch_norm_training_flat_runs
 from helion._testing.cute_row_seed_kernels import grid_first_elements_then_row_norm
@@ -219,6 +224,19 @@ def rmsnorm_in_place(x: torch.Tensor) -> torch.Tensor:
         rstd = torch.rsqrt((row * row).mean(-1, keepdim=True) + 1e-6)
         x[tile, :] = (row * rstd).to(x.dtype)
     return x
+
+
+def rmsnorm_per_row_scale(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :].to(torch.float32)
+        inv = torch.rsqrt((row * row).mean(-1) + 1e-6)
+        if scale.size(0) == x.size(0):
+            weight = scale[tile]
+        else:
+            weight = scale[2 * tile.index]
+        out[tile, :] = (row * inv[:, None] * weight[:, None]).to(out.dtype)
+    return out
 
 
 def rmsnorm_first_quarter(x: torch.Tensor) -> torch.Tensor:
@@ -1183,6 +1201,68 @@ def test_evict_first_rows_decline_misaligned_or_overlapping_inputs() -> None:
         )
         assert (
             CuteEvictFirstRowsHeuristic.name
+            not in bound.config_spec.autotuner_heuristics
+        )
+
+
+@pytest.mark.parametrize("width, threads", [(3072, 128), (8192, 256)])
+def test_wide_row_reload_keeps_two_passes(width: int, threads: int) -> None:
+    fn = import_example("rms_norm").rms_norm_fwd.fn
+    bound = _bound(fn, (256, width), (width,))
+    spec = bound.config_spec
+    assert spec.autotuner_heuristics[-1] == CuteWideRowReloadHeuristic.name
+    seed = spec.compiler_seed_configs[-1]
+    assert seed.config["num_threads"] == [1, threads]
+    assert seed.config["reduction_loops"] == [threads * 16]
+    assert seed.config["load_eviction_policies"] == [
+        "last",
+        "l2_last",
+        "l2_last",
+        "",
+        "",
+    ]
+    code = _render(bound, seed)
+    if width == 3072:
+        assert seed.config["cute_vector_widths"] == [16, 1]
+        assert "_cute_load_l2_evict_last_32b(x.iterator" in code
+        assert "_cute_load_l2_evict_last_32b(weight.iterator" in code
+    else:
+        assert seed.config["cute_vector_widths"] == [8, 1]
+        assert seed.config["cute_store_policy"] == "streaming"
+        assert "_cute_load_l2_evict_last(x.iterator" in code
+        assert "_cute_load_l2_evict_last(weight.iterator" in code
+        assert "_cute_store_u16x8_streaming(out.iterator" in code
+
+
+def test_wide_row_reload_preserves_the_seed_prefix() -> None:
+    fn = import_example("rms_norm").rms_norm_fwd.fn
+    args = (
+        torch.empty(8, 3072, dtype=torch.bfloat16),
+        torch.empty(3072, dtype=torch.bfloat16),
+    )
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+    with cpu_target():
+        with without_wide_row_reload_seed():
+            prior = cpu_bind(kernel, args).config_spec
+            prefix = list(prior.compiler_seed_configs)
+        current = cpu_bind(kernel, args).config_spec
+        assert current.compiler_seed_configs[:-1] == prefix
+        assert current.autotuner_heuristics[-1] == CuteWideRowReloadHeuristic.name
+        assert current.compiler_default_config == prior.compiler_default_config
+
+
+def test_wide_row_reload_needs_aligned_rows_and_a_shared_vector() -> None:
+    fn = import_example("rms_norm").rms_norm_fwd.fn
+    for bound in (
+        _bound(fn, (256, 1024), (1024,)),
+        _bound(fn, (256, 4096), (4096,), padded=(0,)),
+        _bound(fn, (256, 4096), (4096,), dtype=torch.float32),
+        _bound(rmsnorm_per_row_scale, (3072, 3072), (3072,)),
+        _bound(rmsnorm_per_row_scale, (1536, 3072), (3072,)),
+        _bound(row_sums, (256, 4096)),
+    ):
+        assert (
+            CuteWideRowReloadHeuristic.name
             not in bound.config_spec.autotuner_heuristics
         )
 

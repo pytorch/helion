@@ -43,7 +43,8 @@ These families add candidates without changing defaults. They belong to
 ``postprocess_seed_configs`` outside the ranked registry. The first five
 share a plan in ``row_packet_seed_configs``. After the existing seeds,
 the postprocessor also tries ``CuteEvictFirstRowsHeuristic`` on FP32
-inputs that can be reduced in complete trips.
+inputs that can be reduced in complete trips and ``CuteWideRowReloadHeuristic``
+on wide 16-bit rows read twice alongside a shared vector.
 """
 
 from __future__ import annotations
@@ -2035,4 +2036,106 @@ class CuteEvictFirstRowsHeuristic(AutotunerHeuristic):
         if slot is None or not 0 <= slot < len(policies):
             return None
         policies[slot] = "first"
+        return Config.from_dict(values | {"load_eviction_policies": policies})
+
+
+class CuteWideRowReloadHeuristic(AutotunerHeuristic):
+    """Try a cached second pass over a wide row with a shared vector.
+
+    A reduction followed by scaling can reread the row from cache.
+    This frees the registers that would hold the row across the reduction.
+    Keep the first read in L1 and favor L2 for the reread and shared vector.
+    """
+
+    name = "cute_wide_row_reload"
+    backend = "cute"
+    ELEMENTS_PER_TRIP = 16
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        spec = env.config_spec
+        if (
+            len(spec.block_sizes) != 1
+            or not _loads_32_byte_packets(spec)
+            or not _block_size_value_reachable(spec, 0, 1)
+            or not spec.supports_config_key("load_eviction_policies")
+            or not {"last", "l2_last"}.issubset(spec.search_surface.eviction_policies())
+            or not any(f.kind == "load" and f.ndim == 1 for f in spec.memory_op_facts)
+        ):
+            return None
+        plan = _row_plan(env, device_ir)
+        if plan is None or plan.vec != 8:
+            return None
+        # Cover the padded row in two trips with four or eight warps.
+        chunk = (1 << (plan.extent - 1).bit_length()) // 2
+        threads = chunk // cls.ELEMENTS_PER_TRIP
+        if (
+            not 4 * WARP_THREADS <= threads <= 8 * WARP_THREADS
+            or _row_packet_elements(env, device_ir, plan, 32, require_aligned_base=True)
+            != cls.ELEMENTS_PER_TRIP
+        ):
+            return None
+        # At eight warps two narrower packets and streaming stores gave
+        # steadier times on GB300. At four warps a single wide load won.
+        stream = threads == 8 * WARP_THREADS
+        values = CuteReductionTileHeuristic.rolled_rows_seed(
+            spec,
+            row_index=plan.row_index,
+            block_id=plan.block_id,
+            extent=chunk,
+            rows=1,
+            threads=threads,
+            vec=plan.vec if stream else cls.ELEMENTS_PER_TRIP,
+        )
+        # Leave reloads at their automatic policy.
+        values.pop("cute_reduction_reloads", None)
+        if stream:
+            values["cute_store_policy"] = "streaming"
+        else:
+            values.update(
+                cute_independent_reduction=True,
+                cute_replicated_reduction=True,
+                cute_wide_packet_hints=True,
+            )
+        try:
+            seed = spec.normalized_config(Config.from_dict(values))
+        except InvalidConfig:
+            return None
+        if any(seed.config.get(k) != v for k, v in values.items()):
+            return None
+
+        facts = device_ir.config_memory_op_facts(seed)
+        streams = row_streams(spec, facts)
+        if len(streams) != 1:
+            return None
+        (slots,) = streams.values()
+        if len(slots) != 2:
+            return None
+        policies = spec.load_eviction_policies.default()
+        shared = False
+        for fact in facts:
+            if fact.kind != "load":
+                continue
+            slot = fact.eviction_index
+            if slot is None or not 0 <= slot < len(policies):
+                return None
+            if fact.tensor_name not in streams:
+                if (
+                    fact.ndim != 1
+                    or fact.indexed_block_ids != (plan.block_id,)
+                    # A per-row scale can have the same length as a row.
+                    # Only a full slice is shared across the grid.
+                    or fact.subscript_block_ids != (None,)
+                    or fact.subscript_affine_block_ids != (None,)
+                    or fact.gather_numel is not None
+                    or fact.subscript_is_scalar != (False,)
+                    or fact.subscript_strides != (1,)
+                ):
+                    return None
+                shared = True
+            policies[slot] = "last" if slot == slots[0] else "l2_last"
+        if not shared:
+            return None
         return Config.from_dict(values | {"load_eviction_policies": policies})

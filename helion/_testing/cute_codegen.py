@@ -495,16 +495,24 @@ def mock_cuda_unavailable() -> Generator[None, None, None]:
 
 
 @contextmanager
-def without_unrolled_masked_row_seeds() -> Generator[None, None, None]:
-    """Seed families without the unrolled masked row's
-    (``unrolled_masked_row_seed_configs``), which ``postprocess_seed_configs``
-    appends after every other: for a test that pins an older family as the
-    last of a kernel's seeds.  Also a decorator; the family's own tests pin
-    its seeds after the others (``test/test_cute_unrolled_masked_rows.py``).
-    """
+def without_wide_row_reload_seed() -> Generator[None, None, None]:
+    """Hide the wide-row reload seed when checking earlier seed families' order."""
     with patch(
-        "helion._compiler.cute.autotune.heuristics.unrolled_masked_row_seed_configs",
-        return_value=[],
+        "helion._compiler.cute.autotune.heuristics.CuteWideRowReloadHeuristic.get_seed_config",
+        return_value=None,
+    ):
+        yield
+
+
+@contextmanager
+def without_unrolled_masked_row_seeds() -> Generator[None, None, None]:
+    """Isolate tests that pin families earlier than the unrolled masked rows."""
+    with (
+        without_wide_row_reload_seed(),
+        patch(
+            "helion._compiler.cute.autotune.heuristics.unrolled_masked_row_seed_configs",
+            return_value=[],
+        ),
     ):
         yield
 
