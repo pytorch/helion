@@ -76,6 +76,7 @@ import collections
 import contextvars
 import copy
 import dataclasses
+import functools
 import itertools
 import math
 import operator
@@ -124,6 +125,7 @@ from ._constants import SIMD_WIDTH
 from .factored_dims import FactoredValue
 from .factored_dims import factored_size
 from .factored_dims import widened_iota
+from .free_arange import free_arange_blocks
 from .free_arange import live_graphs
 from .lane_fold import BF16_CAST
 from .lane_fold import LANE_FOLD
@@ -920,6 +922,11 @@ class Graphs:
                 elif n.target is _tracing_ops._while_loop:
                     self.whiles[n.args[0]] = self.whiles[n.args[1]] = n
 
+    @functools.cached_property
+    def free_blocks(self) -> frozenset[int]:
+        """Free ``hl.arange`` block ids of this kernel, computed once per pass."""
+        return frozenset(free_arange_blocks())
+
     def info(self, gid: object) -> GraphInfo:
         """The graph a control-flow node's graph-id argument names."""
         assert isinstance(gid, int)
@@ -1132,6 +1139,15 @@ def _view_dim(index: object, size: object, graphs: Graphs) -> Dim:
     block = block_id_of(node.meta["val"].size(0))
     if block is None:
         raise _NotAView("an MPP view hl.arange whose length is not a block")
+    env = CompileEnvironment.current()
+    if not env.block_sizes[block].reduction and block not in graphs.free_blocks:
+        if (
+            isinstance(base, Node)
+            and (origin := graphs.origin(base)).target is tile_begin
+            and block_id_of(_node(origin.args[0]).meta["val"]) == block
+        ):
+            return Dim(block, index=index_node)
+        raise _NotAView("an MPP view hl.arange over an active tile block")
     return Dim(block, iota=node, base=base, index=index_node)
 
 
@@ -4147,7 +4163,10 @@ class Recomputable:
         blocks = self.blocks()
         if node.target is _IOTA:
             assert isinstance(val, torch.Tensor)
-            ok = block_id_of(val.size(0)) in blocks
+            size0 = val.size(0)
+            ok = (
+                (isinstance(size0, int) and size0 == 1) or block_id_of(size0) in blocks
+            ) and all(map(self, node.all_input_nodes))
         elif node.target is tile_index:
             # The element loop binds the thread and lanes that hold the element
             # in the Scalar layout, which give the tile's index.

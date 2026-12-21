@@ -24,11 +24,11 @@ plan rejects every layout where those differ:
 - a stored tensor with another access (:func:`_check_write_once`);
 - more thread axes than Metal has.
 
-The iota length must be exactly a free block's symbol: a tile-bound, derived
-or literal length is rejected by the lowering, except a tile widened by a
-constant, which :mod:`factored_dims` holds as per-thread parts, and the
-whole extent of a reduction dim (a ``:`` slice's) whose loop holds the iota,
-which is that dim's index (:func:`_reduction_dim_index`).
+The iota length must be a free block's symbol, an active tile's block size
+(:func:`_active_tile_local_index`), a literal 1 (only the start value, with no
+thread axis), a tile widened by a constant (held as per-thread parts by
+:mod:`factored_dims`), or the full extent of a reduction dim inside its own
+loop (:func:`_reduction_dim_index`). Other lengths are rejected.
 """
 
 from __future__ import annotations
@@ -811,8 +811,17 @@ def _codegen_iota(
         dtype if isinstance(dtype, torch.dtype) else env.index_dtype
     )
     if planned is None:
+        if isinstance(length, int) and length == 1:
+            # A singleton range broadcasts its first value and needs no axis.
+            return expr_from_string(
+                backend.cast_expr("{start}", dtype_str), start=ctx.to_ast(start)
+            )
         if (factored := factored_iota(ctx, node)) is not None:
             return factored
+        if (index := _active_tile_local_index(ctx, node, block_id)) is not None:
+            return _offset_iota(
+                ctx, backend.cast_expr(index, dtype_str), dtype_str, start, step
+            )
         if (index := _reduction_dim_index(ctx, length)) is not None:
             return _offset_iota(
                 ctx, backend.cast_expr(index, dtype_str), dtype_str, start, step
@@ -820,10 +829,11 @@ def _codegen_iota(
         raise exc.BackendUnsupported(
             "metal",
             f"hl.arange() of length {length}: Metal lowers only a range over a "
-            "block size that no loop owns (hl.register_block_size), a tile "
-            "widened by a constant c (start c * tile.begin, length c * "
-            "block_size), or the whole extent of a reduction dim (a ':' "
-            "slice's) inside its loop",
+            "block size that no loop owns (hl.register_block_size), an active "
+            "tile's block size, a tile widened by a constant c (start c * "
+            "tile.begin, length c * block_size), the whole extent of a "
+            "reduction dim (a ':' slice's) inside its loop, or a literal "
+            "singleton",
         )
     assert block_id is not None
     axis, threads, lanes = planned
@@ -838,6 +848,33 @@ def _codegen_iota(
     if lanes > 1:
         expr = backend.cast_expr(f"{expr} * {lanes} + {lane_name(block_id)}", dtype_str)
     return _offset_iota(ctx, expr, dtype_str, start, step)
+
+
+def _active_tile_local_index(
+    ctx: LoweringContext, node: Node, block_id: int | None
+) -> str | None:
+    """The tile-local offset ``index - tile_begin`` of an active tile whose
+    block size is ``block_id``, or None when ``block_id`` is not an active
+    non-reduction tile loop."""
+    from ..generate_ast import GenerateAST
+    from ..tile_strategy import FlattenedTileStrategy
+
+    if block_id is None:
+        return None
+    env = CompileEnvironment.current()
+    if env.block_sizes[block_id].reduction:
+        return None
+    assert isinstance(ctx.cg, GenerateAST)
+    active_id = env.resolve_codegen_block_id(block_id, ctx.cg, node.graph)
+    loops = ctx.cg.active_device_loops.get(active_id)
+    if not loops:
+        return None
+    strategy = loops[-1].strategy
+    if isinstance(strategy, FlattenedTileStrategy) and strategy.block_ids != [
+        active_id
+    ]:
+        return None
+    return f"(({ctx.cg.index_var(active_id)}) - ({ctx.cg.tile_begin_var(active_id)}))"
 
 
 def _reduction_dim_index(ctx: LoweringContext, length: object) -> str | None:
