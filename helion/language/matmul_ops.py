@@ -11,6 +11,7 @@ from .._compiler.compile_environment import _to_sympy
 from .._compiler.compile_environment import format_shape
 from .._compiler.compile_environment import shape_env_var_hints
 from .._compiler.matmul_utils import _compute_out_dtype
+from .._utils import next_power_of_2
 from ..autotuner.config_spec import MatmulFact
 from . import _decorators
 
@@ -243,7 +244,8 @@ def enforce_dot_requirements(
     from ..autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 
     env = CompileEnvironment.current()
-    floor = min_dot_size(lhs.device, *(mma_dtypes or (lhs.dtype, rhs.dtype)))
+    lhs_dtype, rhs_dtype = mma_dtypes or (lhs.dtype, rhs.dtype)
+    floor = min_dot_size(lhs.device, lhs_dtype, rhs_dtype, env.backend_name)
     # The default config keeps min_dot_size; the search may go below it where
     # the backend's lowerings take smaller tiles.
     search = env.backend.min_dot_search_size(floor)
@@ -253,15 +255,13 @@ def enforce_dot_requirements(
     ):
         block_idx = env.get_block_id(shape)
         if block_idx is not None:
-            # On Pallas, clamp min to the tensor dimension so we don't
-            # force blocks larger than the tensor (Pallas BlockSpecs can't
-            # handle that, unlike Triton which masks out-of-bounds accesses).
-            # The dot-level padding in matmul_utils.py will pad the smaller
-            # tile up to min_dot_size at codegen time.
             if env.backend_name == "pallas":
                 try:
                     bspec = env.config_spec.block_sizes.block_id_lookup(block_idx)
-                    min_size = min(min_size, bspec.size_hint)
+                    # update_min requires a power of two. min(128, 20) is 20,
+                    # so use the same cap as adjust_block_size_constraints:
+                    # round the extent up to one covering tile (32 for 20).
+                    min_size = min(min_size, next_power_of_2(bspec.size_hint))
                 except KeyError:
                     pass
             block = env.block_sizes[block_idx]
