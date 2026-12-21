@@ -1371,7 +1371,7 @@ class Config(Mapping[str, object]):
     @classmethod
     def from_dict(cls, config_dict: Mapping[str, object]) -> Config:
         """Create a Config from a plain dictionary."""
-        obj = Config()
+        obj = cls()
         obj.config = dict(config_dict)
         return obj
 
@@ -1453,13 +1453,20 @@ class Config(Mapping[str, object]):
 
     def save(self, path: str | Path) -> None:
         """Save the config to a JSON file."""
-        # Write to temp dir and rename to make the operation atomic
-        # in case we are in a multithreaded environment
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        # Serialize before creating a temporary file so invalid configs do not
+        # leave behind orphan files, and use os.replace for cross-platform
+        # atomic replacement.
+        payload = self.to_json()
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
 
-        tmp = Path(path).parent / f"tmp.{uuid.uuid4()!s}"
-        tmp.write_text(self.to_json())
-        os.rename(str(tmp), str(path))
+        tmp = target.parent / f"tmp.{uuid.uuid4()!s}"
+        try:
+            tmp.write_text(payload)
+            os.replace(str(tmp), str(target))
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path: str | Path) -> Config:
