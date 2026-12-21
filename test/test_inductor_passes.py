@@ -2047,6 +2047,36 @@ class TestZeroPadLowering(TestCase):
         self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
 
 
+@skipUnlessBackends(["cute"])
+class TestMatmulFusion(TestCase):
+    def test_product_rounding_before_epilogue(self):
+        def fn(base, wide, a, b, c):
+            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
+            return (y.float() - base).to(a.dtype) @ c
+
+        for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
+            a = cuda_tensor(64, 128, dtype=dtype)
+            b = cuda_tensor(128, 64, dtype=dtype)
+            c = cuda_tensor(64, 64, dtype=dtype)
+            for wide in (False, True):
+                with self.subTest(dtype=dtype, wide=wide):
+                    first, second = helion_sources(
+                        functools.partial(fn, base, wide), a, b, c
+                    )
+                    epilogue = first[first.index("torch.addmm(") : first.index(" - ")]
+                    self.assertEqual(f"acc.to({dtype})" in epilogue, not wide)
+                    self.assertIn("torch.addmm(", second)
+
+    def test_pointwise_between_products(self):
+        a = cuda_tensor(128, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 512, dtype=torch.bfloat16)
+        c = cuda_tensor(512, 384, dtype=torch.bfloat16)
+        first, second = helion_sources(lambda a, b, c: F.gelu(a @ b) @ c, a, b, c)
+        self.assertLess(first.index("torch.addmm("), first.index("torch.erf("))
+        self.assertIn("torch.addmm(", second)
+        self.assertNotIn("torch.erf(", second)
+
+
 class TestMatmulPlan(TestCase):
     def test_broadcast_operand_is_not_staged(self):
         # A K-major operand expanded along N (a 0 stride) is read as it is, as

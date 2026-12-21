@@ -2210,6 +2210,46 @@ def check_max_pool_gradient_written_indices(
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
     @needs_native_matmul
+    @skipIfRefEager("ref mode does not trace Helion template kernels")
+    def test_matmul_epilogue_feeds_template(self):
+        # The next SchedulerNode wraps a template, not a native matmul.
+        # Asking it for its reduction type raises on HelionTemplateBuffer.
+        def fn(a, b):
+            return scale_kernel(torch.relu(a @ b))
+
+        a = torch.ones((64, 4096), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.ones((4096, 128), dtype=torch.bfloat16, device=DEVICE)
+        self.compile(fn, a, b, expected=fn(a, b), expect_helion=False, backend="cute")
+
+    @needs_native_matmul
+    def test_product_rounding_before_epilogue(self):
+        def fn(base, wide, a, b, c):
+            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
+            return (y.float() - base).to(a.dtype) @ c
+
+        # The first column is base + 1, halfway between base and base + 2.
+        # Reading the fp32 accumulator directly gives one instead of zero.
+        for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
+            a = torch.zeros((64, 128), device=DEVICE, dtype=dtype)
+            b = torch.zeros((128, 64), device=DEVICE, dtype=dtype)
+            c = torch.zeros((64, 64), device=DEVICE, dtype=dtype)
+            a[:, 0] = base
+            a[:, 1] = 1
+            b[:2, 0] = 1
+            c[0, :] = 1
+            for wide in (False, True):
+                with self.subTest(dtype=dtype, wide=wide):
+                    self.compile(
+                        functools.partial(fn, base, wide),
+                        a,
+                        b,
+                        c,
+                        expected=torch.full_like(c, int(wide)),
+                        tol=0,
+                        backend="cute",
+                    )
+
+    @needs_native_matmul
     def test_singleton_returned_operand(self):
         def fn(a, b):
             y = a.relu()
