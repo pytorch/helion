@@ -740,24 +740,24 @@ def q38_gdn(
                 )
 
     # 4. out_proj partials per (128 rows, K chunk of 4 value heads)
-    for on_, oc, ot in hl.tile(
+    for on_, oc, otok in hl.tile(
         [hidden, out_chunks, gated.size(0)], block_size=[128, 1, tokb]
     ):
-        o_acc = hl.zeros([on_, ot], dtype=torch.float32)
+        o_acc = hl.zeros([on_, otok], dtype=torch.float32)
         for ok in hl.tile(out_chunk, block_size=128):
             o_acc = hl.dot(
                 hl.load(w_out, [on_, oc.begin, ok], eviction_policy="evict_first"),
-                gated[ot, oc.begin, ok].T,
+                gated[otok, oc.begin, ok].T,
                 acc=o_acc,
             )
         if atomic_out:
-            hl.atomic_add(op_acc, [ot, on_], o_acc.T)
+            hl.atomic_add(op_acc, [otok, on_], o_acc.T)
         else:
             hl.store(
                 op_part,
-                [oc.begin, ot.index[:, None], on_.index[None, :]],
+                [oc.begin, otok.index[:, None], on_.index[None, :]],
                 o_acc.T,
-                extra_mask=(ot.index < tokens)[:, None],
+                extra_mask=(otok.index < tokens)[:, None],
             )
 
     hl.pdl_launch_dependents()

@@ -73,7 +73,7 @@ def q38_ple_commit(
         hl.specialize(conv.size(2)),
     )
     rows, width = hl.specialize(iconv.size(1)), hl.specialize(iconv.size(2))
-    cslots, clen = hl.specialize(ctx.size(0)), hl.specialize(ctx.size(1))
+    cslots, ctx_len = hl.specialize(ctx.size(0)), hl.specialize(ctx.size(1))
     crows, cwidth = hl.specialize(ictx.size(0)), hl.specialize(ictx.size(1))
     for ci, ce in hl.tile([n * layers, entry], block_size=[1, CONV_CHUNK]):
         i = ci.index // layers
@@ -93,7 +93,7 @@ def q38_ple_commit(
             v,
             extra_mask=ok[:, None],
         )
-    for ti, te in hl.tile([n * layers, entry], block_size=[1, CONV_CHUNK]):
+    for ti, tent in hl.tile([n * layers, entry], block_size=[1, CONV_CHUNK]):
         if has_track:
             i2 = ti.index // layers
             layer2 = ti.index % layers
@@ -110,12 +110,12 @@ def q38_ple_commit(
             )
             v2 = hl.load(
                 iconv,
-                [layer2[:, None], r2[:, None], s2[:, None], te.index[None, :]],
+                [layer2[:, None], r2[:, None], s2[:, None], tent.index[None, :]],
                 extra_mask=ok2[:, None],
             )
             hl.store(
                 conv,
-                [layer2[:, None], d2[:, None], te.index[None, :]],
+                [layer2[:, None], d2[:, None], tent.index[None, :]],
                 v2,
                 extra_mask=ok2[:, None],
             )
@@ -132,7 +132,7 @@ def q38_ple_commit(
             & (r3 >= 0)
             & (r3 < crows)
         )
-        m3 = ok3[:, None] & (lanes < clen)[None, :]
+        m3 = ok3[:, None] & (lanes < ctx_len)[None, :]
         c3 = hl.load(ictx, [r3[:, None], s3[:, None], lanes[None, :]], extra_mask=m3)
         hl.store(ctx, [d3[:, None], lanes[None, :]], c3, extra_mask=m3)
     for yi in hl.tile(n, block_size=1):
@@ -149,7 +149,7 @@ def q38_ple_commit(
                 & (r4 >= 0)
                 & (r4 < crows)
             )
-            m4 = ok4[:, None] & (lanes4 < clen)[None, :]
+            m4 = ok4[:, None] & (lanes4 < ctx_len)[None, :]
             c4 = hl.load(
                 ictx, [r4[:, None], s4[:, None], lanes4[None, :]], extra_mask=m4
             )

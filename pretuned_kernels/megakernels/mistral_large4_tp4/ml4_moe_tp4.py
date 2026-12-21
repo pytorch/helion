@@ -1054,16 +1054,16 @@ def distinct_counts(tokens: int) -> tuple[int, ...]:
     return DISTINCT.get(tokens, (picks // 2, picks))
 
 
-def dense_activation(sc: dict, tokens: int, nd: int) -> tuple:
-    """The routed activation as [nd, T, ...] per distinct expert (ascending):
+def dense_activation(sc: dict, tokens: int, distinct: int) -> tuple:
+    """The routed activation as [distinct, T, ...] per distinct expert (ascending):
     packed gathered from the chunk slots (absent picks stay 0)."""
     if not packed(tokens):
-        return sc["activation_q"][:nd], sc["activation_scale"][:nd]
+        return sc["activation_q"][:distinct], sc["activation_scale"][:distinct]
     experts = sorted({int(e) for e in sc["topk_ids"][:tokens].flatten()})
     rank = {e: j for j, e in enumerate(experts)}
     aq, as_ = sc["activation_q"], sc["activation_scale"]
-    q = aq.new_zeros(nd, tokens, aq.size(-1))
-    s = as_.new_zeros(nd, tokens, as_.size(-1))
+    q = aq.new_zeros(distinct, tokens, aq.size(-1))
+    s = as_.new_zeros(distinct, tokens, as_.size(-1))
     for c in range(aq.size(0)):
         n = int(sc["slot_count"][c])
         if n == 0:
@@ -1121,8 +1121,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             sc = {k: v.clone() for k, v in scratch(device, T, H).items()}
             got_ids = sc["topk_ids"][:T].long()
             d = len(set(got_ids.flatten().tolist()))
-            nd = len(sorted({int(e) for e in got_ids.flatten()}))
-            act_q, act_s = dense_activation(sc, T, nd)
+            act_q, act_s = dense_activation(sc, T, d)
             reference, ids, wts, quant = _setup.moe_reference(
                 x, w, (sc["input_q"], sc["input_scale"], act_q, act_s), shape
             )
