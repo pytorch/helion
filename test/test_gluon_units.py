@@ -3190,6 +3190,70 @@ def _gather_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_masked_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(rows.shape, dtype=torch.float32, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        total = hl.zeros([rows.size(1)], dtype=torch.float32)
+        # The second tile of 96 columns is partial: its last 32 lanes are
+        # masked, and the sum reads them.
+        for tile_c in hl.tile(96, block_size=64):
+            columns = tile_c.begin + hl.arange(tile_c.block_size)
+            block = cache[rows[tile_b.begin, :], columns]
+            total = total + block.to(torch.float32).sum(1)
+        out[tile_b.begin, :] = total
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _matmul_through_runs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.size(0), y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        # 96 of the operands' K: a 64-wide tile's second box holds 32 lanes
+        # past the loop.
+        for tile_k in hl.tile(96):
+            ks = tile_k.begin + hl.arange(tile_k.block_size)
+            acc = torch.addmm(acc, x[tile_m, ks], y[ks, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+class TestMaskedRuns(TestCase):
+    @skipIfRefEager("generates code")
+    def test_a_run_of_a_partial_tile_takes_a_ring_slot_at_the_tensors_end(
+        self,
+    ) -> None:
+        """A ring slot holds a whole box. A dot operand through ``tile.begin +
+        hl.arange(tile.block_size)`` has masked lanes in a partial last K
+        tile, which the dot reads as 0. Where the loop ends with the
+        operands' K they lie past the tensor, and TMA fills them with zeros:
+        the operands take their slots. Where the operands are longer the
+        lanes hold their data: they are loaded under the tile's mask,
+        outside the ring."""
+        for k, acquires in ((96, 2), (128, 0)):
+            args = (
+                torch.empty([256, k], dtype=torch.bfloat16),
+                torch.empty([k, 256], dtype=torch.bfloat16),
+            )
+            with self.subTest(k=k), gluon_cpu_codegen():
+                bound = _matmul_through_runs.bind(args)
+                code = bound.to_triton_code(
+                    helion.Config(
+                        **{
+                            **_RING,
+                            "block_sizes": [128, 128, 64],
+                            "range_warp_specializes": [True],
+                            "num_warps": 4,
+                            "num_stages": 4,
+                        }
+                    )
+                )
+                self.assertEqual(code.count("ring_acquire("), acquires, code)
+                self.assertEqual("mask_" in code, not acquires, code)
+
+
 class TestLoopDots(TestCase):
     @skipIfRefEager("generates code")
     def test_flash_loop_dots(self) -> None:
@@ -3284,14 +3348,16 @@ class TestRowGathers(TestCase):
     @skipIfRefEager("generates code")
     def test_rows_a_tma_gather_cannot_read_stay_pointer_gathers(self) -> None:
         """Fewer than 8 rows, a column start off 16 bytes, a partial tile of row
-        indices (a masked row would read the row its index names, not 0), or
-        gathered columns: a pointer gather, the reason logged."""
+        indices (a masked row would read the row its index names, not 0),
+        gathered columns, or a partial tile of columns whose masked lanes a
+        sum reads: a pointer gather, the reason logged."""
         cache = torch.empty([4096, 128], dtype=torch.bfloat16)
         for kernel, rows, reason in (
             (_gather_few_rows, [6, 4], "at least 8 rows"),
             (_gather_misaligned, [6, 128], "not provably 16-byte aligned"),
             (_gather_partial_tile, [200], "a partial tile"),
             (_gather_columns, [6, 128], "no t[rows, columns]"),
+            (_gather_masked_columns, [6, 128], "the column index has masked lanes"),
         ):
             args = (cache, torch.empty(rows, dtype=torch.int32))
             with (

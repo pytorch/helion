@@ -293,6 +293,9 @@ class TritonBackend(Backend):
     def lowers_integer_powers(self) -> bool:
         return True
 
+    def tracks_statement_owners(self) -> bool:
+        return True
+
     @property
     def lowers_philox_words(self) -> bool:
         # ``tl.randint4x`` (``random_ops.py``): Triton's own Philox4x32-10,

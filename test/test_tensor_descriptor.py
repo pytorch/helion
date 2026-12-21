@@ -17,6 +17,7 @@ from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
+from helion._testing import _get_backend
 from helion._testing import check_example
 from helion._testing import code_and_output
 from helion._testing import import_example
@@ -627,26 +628,426 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertNotIn("_helion_tensor_descriptor(", code)
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
-    def test_host_tensor_descriptor_multiple_tensor_indices_fall_back(self):
+    def test_host_tensor_descriptor_multiple_tensor_indices(self):
         @helion.kernel(autotune_effort="none", static_shapes=True)
-        def gather_diagonal(x: torch.Tensor) -> torch.Tensor:
+        def copy_cartesian_block(x: torch.Tensor) -> torch.Tensor:
             out = torch.empty([16, 16], dtype=x.dtype, device=x.device)
             for _ in hl.tile(1, block_size=1):
                 row_index = hl.arange(16)
                 column_index = hl.arange(16)
-                out[row_index, column_index] = x[row_index, column_index]
+                # Masks that repeat a tensor's extent are the descriptor's
+                # own bounds: neither sends the access to pointers.
+                indices = [row_index, column_index]
+                value = hl.load(x, indices, extra_mask=(row_index < x.size(0))[:, None])
+                hl.store(
+                    out,
+                    indices,
+                    value,
+                    extra_mask=(column_index < out.size(1))[None, :],
+                )
             return out
 
         x = torch.randn([32, 32], device=DEVICE)
         code, result = code_and_output(
-            gather_diagonal,
+            copy_cartesian_block,
             (x,),
-            indexing=["tensor_descriptor", "pointer"],
+            indexing="tensor_descriptor",
             host_tensor_descriptors=True,
         )
 
         torch.testing.assert_close(result, x[:16, :16])
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 2, f"{calls} descriptor calls")
+
+    @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
+    def test_host_tensor_descriptor_non_cartesian_tensor_indices_fall_back(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def gather_diagonal(x: torch.Tensor, plane: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([16], dtype=x.dtype, device=x.device)
+            for _ in hl.tile(1, block_size=1):
+                row_index = hl.arange(16)
+                column_index = hl.arange(16)
+                out[row_index] = x[plane[()], row_index, column_index]
+            return out
+
+        x = torch.randn([4, 32, 32], device=DEVICE)
+        plane = torch.tensor(2, dtype=torch.int64, device=DEVICE)
+        code, result = code_and_output(
+            gather_diagonal,
+            (x, plane),
+            indexing=["pointer", "tensor_descriptor", "pointer"],
+            host_tensor_descriptors=True,
+        )
+
+        torch.testing.assert_close(result, x[2, :16, :16].diagonal())
         self.assertNotIn("_helion_tensor_descriptor(", code)
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_tensor_descriptor_cartesian_tensor_indices(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def copy_cartesian_block(
+            x: torch.Tensor, offsets: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty([16, 16], dtype=x.dtype, device=x.device)
+            for idx in hl.grid(1):
+                base_r = offsets[idx]
+                base_c = offsets[idx + 1]
+                row_index = base_r + hl.arange(16)
+                column_index = base_c + hl.arange(16)
+                out[hl.arange(16), hl.arange(16)] = x[row_index, column_index]
+            return out
+
+        x = torch.randn([32, 32], device=DEVICE, dtype=torch.float32)
+        offsets = torch.tensor([16, 8], dtype=torch.int32, device=DEVICE)
+        code, result = code_and_output(
+            copy_cartesian_block,
+            (x, offsets),
+            indexing=["pointer", "pointer", "tensor_descriptor", "tensor_descriptor"],
+        )
+
+        torch.testing.assert_close(result, x[16:32, 8:24])
+        calls = code.count(get_tensor_descriptor_fn_name())
+        self.assertTrueIfInNormalMode(calls == 2, f"{calls} descriptors")
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_tensor_descriptor_nested_loop_cross_scope_indices(self):
+        @helion.kernel(
+            autotune_effort="none",
+            static_shapes=True,
+            config=helion.Config(
+                indexing=[
+                    "pointer",
+                    "pointer",
+                    "pointer",
+                    "tensor_descriptor",
+                    "tensor_descriptor",
+                ],
+            ),
+        )
+        def accumulate_shifted_blocks(
+            x: torch.Tensor, bounds: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty([32, 16], dtype=x.dtype, device=x.device)
+            for worker in hl.grid(1):
+                base_r = bounds[worker]
+                for step in hl.grid(2):
+                    row_end = bounds[1]
+                    if step > 0:
+                        row_end = bounds[2]
+                    row_index = base_r + hl.arange(16)
+                    col_index = hl.arange(16)
+                    rows_valid = row_index < row_end
+                    acc = hl.zeros([16, 16], dtype=torch.float32)
+                    for k_tile in hl.tile(32, block_size=16):
+                        blk = hl.load(
+                            x,
+                            [row_index, k_tile],
+                            extra_mask=rows_valid[:, None],
+                        )
+                        acc = acc + blk
+                    hl.store(
+                        out,
+                        [step * 16 + hl.arange(16), col_index],
+                        acc.to(out.dtype),
+                    )
+                    base_r = base_r + 16
+            return out
+
+        x = torch.randn([40, 32], device=DEVICE, dtype=torch.float32)
+        bounds = torch.tensor([4, 16, 30], dtype=torch.int32, device=DEVICE)
+        code, result = code_and_output(accumulate_shifted_blocks, (x, bounds))
+
+        expected = torch.zeros([32, 16], device=DEVICE, dtype=torch.float32)
+        expected[:12] = x[4:16, :16] + x[4:16, 16:32]
+        expected[16:26] = x[20:30, :16] + x[20:30, 16:32]
+        torch.testing.assert_close(result, expected)
+        calls = code.count(get_tensor_descriptor_fn_name())
+        self.assertTrueIfInNormalMode(calls == 2, f"{calls} descriptors")
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_tensor_descriptor_extra_mask_fallback_and_nonpositive_bounds(self):
+        """Folded dynamic bounds preserve extra_mask on misaligned/negative
+        fallback paths and treat non-positive dynamic bounds as empty."""
+
+        @helion.kernel(
+            autotune_effort="none",
+            static_shapes=True,
+            config=helion.Config(
+                indexing=[
+                    "pointer",
+                    "pointer",
+                    "pointer",
+                    "tensor_descriptor",
+                    "tensor_descriptor",
+                ],
+            ),
+        )
+        def copy_bounded_window(
+            x: torch.Tensor,
+            out: torch.Tensor,
+            window: torch.Tensor,
+        ) -> torch.Tensor:
+            for i in hl.grid(window.size(0)):
+                base_r = window[i, 0]
+                base_c = window[i, 1]
+                row_end = window[i, 2]
+                row_idx = base_r + hl.arange(16)
+                col_idx = base_c + hl.arange(16)
+                rows_valid = row_idx < row_end
+                cols_valid = col_idx < x.size(1)
+                blk = hl.load(
+                    x,
+                    [row_idx, col_idx],
+                    extra_mask=rows_valid[:, None] & cols_valid[None, :],
+                )
+                hl.store(
+                    out,
+                    [row_idx, col_idx],
+                    blk + 1.0,
+                    extra_mask=rows_valid[:, None] & cols_valid[None, :],
+                )
+            return out
+
+        x = torch.arange(32 * 32, device=DEVICE, dtype=torch.float32).reshape(32, 32)
+        cases = ([0, 1, 10], [-4, 0, 6], [0, 0, 0], [0, 0, -3], [4, 0, 10])
+        if self._in_ref_eager_mode:
+            runner = copy_bounded_window
+        else:
+            sample_window = torch.tensor([cases[0]], dtype=torch.int32, device=DEVICE)
+            sample_out = torch.full((32, 32), -7.0, device=DEVICE, dtype=torch.float32)
+            bound = copy_bounded_window.bind((x, sample_out, sample_window))
+            code = bound.to_triton_code()
+            self.assertEqual(code.count(get_tensor_descriptor_fn_name()), 2)
+            runner = bound.compile_config()
+        # Case 0: misaligned base_c=1 with dynamic row_end=10 (hits pointer fallback).
+        # Case 1: negative base_r=-4 with dynamic row_end=6 (hits pointer fallback).
+        # Case 2: non-positive row_end=0 (must be a no-op, not write row 0).
+        # Case 3: negative row_end=-3 (must be a no-op).
+        # Case 4: aligned positive base_r=4, base_c=0 with row_end=10 (descriptor path).
+        for case in cases:
+            window = torch.tensor([case], dtype=torch.int32, device=DEVICE)
+            out = torch.full((32, 32), -7.0, device=DEVICE, dtype=torch.float32)
+            result = runner(x, out, window)
+            expected = torch.full((32, 32), -7.0, device=DEVICE, dtype=torch.float32)
+            br, bc, re = case
+            for r in range(br, br + 16):
+                for c in range(bc, bc + 16):
+                    if 0 <= r < min(re, 32) and 0 <= c < 32:
+                        expected[r, c] = x[r, c] + 1.0
+            torch.testing.assert_close(result, expected)
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_tensor_descriptor_block_multiple_whole_box_and_aligned_store(self):
+        """A block-size multiple base hits branchless whole_box_descriptor on
+        loads and omits the runtime alignment check on stores."""
+
+        @helion.kernel(
+            autotune_effort="none",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[16, 16],
+                indexing=[
+                    "pointer",
+                    "tensor_descriptor",
+                    "tensor_descriptor",
+                ],
+            ),
+        )
+        def copy_block_multiple(
+            x: torch.Tensor, tile_ids: torch.Tensor
+        ) -> torch.Tensor:
+            BLOCK_M = hl.register_block_size(16, 32)
+            BLOCK_N = hl.register_block_size(16, 32)
+            out = torch.zeros([32, 48], dtype=x.dtype, device=x.device)
+            for i in hl.grid(tile_ids.size(0)):
+                n_tile = tile_ids[i]
+                col_idx = n_tile * BLOCK_N + hl.arange(BLOCK_N)
+                cols_valid = col_idx < x.size(1)
+                for m_tile in hl.tile(x.size(0), block_size=BLOCK_M):
+                    blk = hl.load(
+                        x,
+                        [m_tile, col_idx],
+                        extra_mask=cols_valid[None, :],
+                    )
+                    hl.store(
+                        out,
+                        [m_tile, col_idx],
+                        blk,
+                        extra_mask=cols_valid[None, :],
+                    )
+            return out
+
+        x = torch.randn([32, 48], device=DEVICE, dtype=torch.float32)
+        tile_ids = torch.tensor([0, 1, 2], dtype=torch.int32, device=DEVICE)
+        code, result = code_and_output(copy_block_multiple, (x, tile_ids))
+
+        torch.testing.assert_close(result, x)
+        calls = code.count(get_tensor_descriptor_fn_name())
+        self.assertTrueIfInNormalMode(calls == 2, f"{calls} descriptors")
+        # x load uses whole_box_descriptor (only tile_ids uses tl.load).
+        loads = code.count("tl.load(")
+        self.assertTrueIfInNormalMode(loads == 1, f"{loads} pointer loads")
+        # col_idx is proven 16-byte aligned, so no runtime modulo alignment check.
+        self.assertNotIn("% 4 == 0", code)
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    @skipIfRefEager(
+        "reference mode gives hl.arange(tile.block_size) a whole block of a partial tile"
+    )
+    def test_tensor_descriptor_vector_index_keeps_its_tile_mask(self):
+        """``hl.arange(tile.block_size)`` has the tile's lanes: those past a
+        partial last tile are masked. A box would store them, and a load of
+        them that a reduction reads would hold rows of the tensor."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def copy_and_sum(
+            x: torch.Tensor,
+            out: torch.Tensor,
+            shifted: torch.Tensor,
+            ended: torch.Tensor,
+            sums: torch.Tensor,
+        ) -> torch.Tensor:
+            for m, n in hl.tile([20, 16], block_size=[16, 16]):
+                rows = m.begin + hl.arange(m.block_size)
+                out[rows, n] = x[m, n]
+                shifted[rows + 1, n] = x[m, n]
+                ended[rows, n] = x[m, n]
+                sums[m.id, n] = x[rows, n].sum(0)
+            return out
+
+        x = torch.randn([32, 16], device=DEVICE)
+        out = torch.full([32, 16], -7.0, device=DEVICE)
+        # The first 20 rows of a longer buffer: row 19 of the tile is shifted
+        # to row 20, past the tensor, where a descriptor drops it.
+        buffer = torch.full([24, 16], -7.0, device=DEVICE)
+        shifted = buffer[:20]
+        # The loop ends with this tensor's 20 rows: the masked lanes lie past
+        # it, where a descriptor's bounds drop them, so its store keeps a box.
+        ended = torch.full([20, 16], -7.0, device=DEVICE)
+        sums = torch.zeros([2, 16], device=DEVICE)
+        code, result = code_and_output(
+            copy_and_sum,
+            (x, out, shifted, ended, sums),
+            indexing="tensor_descriptor",
+        )
+
+        expected = torch.full([32, 16], -7.0, device=DEVICE)
+        expected[:20] = x[:20]
+        torch.testing.assert_close(result, expected)
+        expected_buffer = torch.full([24, 16], -7.0, device=DEVICE)
+        expected_buffer[1:20] = x[:19]
+        torch.testing.assert_close(buffer, expected_buffer)
+        torch.testing.assert_close(ended, x[:20])
+        torch.testing.assert_close(
+            sums, torch.stack([x[:16].sum(0), x[16:20].sum(0)]), rtol=1e-4, atol=1e-5
+        )
+        # The plain tile load still goes through a descriptor.
+        self.assertIn("x_desc.load(", code)
+        self.assertNotIn("out_desc", code)
+        self.assertNotIn("shifted_desc", code)
+        self.assertIn("ended_desc.store(", code)
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_tensor_descriptor_wide_scalars_narrow_as_the_index(self):
+        """PyTorch adds a 0-d tensor to an int32 range, and compares one
+        with it, in int32: an int64 scalar is narrowed, and two int8 scalars
+        are summed in int32. The box origin and the folded bound follow."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def copy_rows(
+            x: torch.Tensor, bounds: torch.Tensor, steps: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.zeros([16, 16], dtype=x.dtype, device=x.device)
+            for _ in hl.tile(1, block_size=1):
+                rows = hl.arange(16) + steps[0] + steps[1] + bounds[0]
+                cols = hl.arange(16)
+                row_end = bounds[1]
+                out[hl.arange(16), cols] = hl.load(
+                    x, [rows, cols], extra_mask=(rows < row_end)[:, None]
+                )
+            return out
+
+        x = torch.randn([248, 16], device=DEVICE)
+        # 100 + 100 leaves int8.
+        steps = torch.tensor([100, 100], dtype=torch.int8, device=DEVICE)
+        expected = torch.zeros([16, 16], device=DEVICE)
+        expected[:12] = x[216:228]
+        config = helion.Config(indexing="tensor_descriptor")
+        if self._in_ref_eager_mode:
+            runner = copy_rows
+        else:
+            sample = torch.tensor([16, 228], dtype=torch.int64, device=DEVICE)
+            bound = copy_rows.bind((x, sample, steps))
+            code = bound.to_triton_code(config)
+            self.assertEqual(code.count("x_desc.load("), 1)
+            runner = bound.compile_config(config)
+        for wrap in (0, 2**32):
+            bounds = torch.tensor(
+                [wrap + 16, wrap + 228], dtype=torch.int64, device=DEVICE
+            )
+            torch.testing.assert_close(runner(x, bounds, steps), expected)
+
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_tensor_descriptor_store_and_atomic_values_and_dtypes(self):
+        """A descriptor takes a value of its box's shape and dtype, and
+        Triton's descriptor atomics take some dtypes: a number, a value of
+        fewer dims, with dims of one element ahead of the subscript's or
+        with a dim of size 1 is expanded, a float32 value into a bfloat16
+        tensor is converted, and a float32 maximum keeps the pointer atomic."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def fill(
+            out: torch.Tensor,
+            counts: torch.Tensor,
+            totals: torch.Tensor,
+            peak: torch.Tensor,
+            row: torch.Tensor,
+        ) -> torch.Tensor:
+            for m, n in hl.tile([16, 16], block_size=[16, 16]):
+                out[m, n] = 1.0
+                hl.atomic_add(counts, [m, n], 2.0, sem="relaxed")
+                hl.atomic_add(totals, [m, n], row[n], sem="relaxed")
+                hl.atomic_max(peak, [m, n], row[n][None, :], sem="relaxed")
+            for _ in hl.tile(1, block_size=1):
+                r = 16 + hl.arange(16)
+                c = hl.arange(16)
+                hl.store(out, [r, c], row[c], extra_mask=(r < out.size(0))[:, None])
+                below = r + 16
+                hl.store(
+                    out,
+                    [below, c],
+                    row[c][None, None, :] * 2,
+                    extra_mask=(below < out.size(0))[:, None],
+                )
+            return out
+
+        out = torch.zeros([48, 16], device=DEVICE)
+        counts = torch.zeros([16, 16], device=DEVICE)
+        totals = torch.ones([16, 16], device=DEVICE, dtype=torch.bfloat16)
+        peak = torch.full([16, 16], 4.5, device=DEVICE)
+        row = torch.arange(16, device=DEVICE, dtype=torch.float32)
+        code, result = code_and_output(
+            fill,
+            (out, counts, totals, peak, row),
+            indexing="tensor_descriptor",
+            atomic_indexing="tensor_descriptor",
+        )
+
+        expected = torch.ones([48, 16], device=DEVICE)
+        expected[16:32] = row
+        expected[32:] = row * 2
+        torch.testing.assert_close(result, expected)
+        torch.testing.assert_close(counts, torch.full([16, 16], 2.0, device=DEVICE))
+        torch.testing.assert_close(totals, (row + 1).to(torch.bfloat16).expand(16, 16))
+        torch.testing.assert_close(peak, row.clamp(min=4.5).expand(16, 16))
+        stores = len(re.findall(r"\bout_desc\w*\.store\(", code))
+        self.assertTrueIfInNormalMode(stores == 3, f"{stores} descriptor stores")
+        self.assertIn("tl.atomic_max(peak", code)
+        self.assertNotIn("peak_desc", code)
+        if _get_backend() != "tileir":
+            # TileIR takes pointer atomics throughout.
+            self.assertIn("counts_desc.atomic_add(", code)
+            self.assertIn("totals_desc.atomic_add(", code)
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_scaled_subtraction_falls_back(self):

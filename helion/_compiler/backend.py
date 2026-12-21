@@ -2881,8 +2881,11 @@ class Backend(abc.ABC):
 
     def tracks_statement_owners(self) -> bool:
         """Whether ``GenerateAST`` records, per owning fx node, the statements
-        a lowering emitted (``_statements_by_owner_node_id``): the bookkeeping
-        a backend's root rewrites consult.  ``False`` by default."""
+        a lowering emitted (``_statements_by_owner_node_id``) and the result
+        it returned: the bookkeeping a backend's root rewrites consult, and
+        what names a value of an enclosing graph for a tensor descriptor's
+        origin or bound (``indexing_strategy._resolve_node_ast``).  ``False``
+        by default."""
         return False
 
     def tile_begin_expr(self, codegen: GenerateAST, block_idx: int) -> str | None:
