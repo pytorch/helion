@@ -341,7 +341,13 @@ def descriptor_dim_order(
     env: CompileEnvironment,
 ) -> list[int]:
     """Order tensor dims for a hardware descriptor: scalar dims first, then
-    remaining tiled dims in original order, with ``stride_one_dim`` last."""
+    remaining tiled dims in original order, with ``stride_one_dim`` last.
+
+    Gluon keeps non-contiguous dims in tensor order because its ring slots drop
+    unit dims natively and treat a descriptor permutation as a transposed layout.
+    """
+    if env.backend_name == "gluon":
+        return [*(d for d in range(ndim) if d != stride_one_dim), stride_one_dim]
     scalar_dims = [
         d
         for d in range(ndim)

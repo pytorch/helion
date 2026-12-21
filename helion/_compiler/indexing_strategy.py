@@ -4053,6 +4053,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         # fine for batch/head dimensions but invalid if it lands on the
         # contiguous dimension checked below.
         descriptor_block_shape: list[int | torch.SymInt] = []
+        scalar_dims: set[int] = set()
         sizes = fake_tensor.size()
         strides = fake_tensor.stride()
         if env.index_dtype == torch.int64 and not env.backend.host_tensor_descriptors(
@@ -4080,6 +4081,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             if isinstance(k, int):
                 # Python integer indexing collapses this tensor dimension to a
                 # scalar offset, so the descriptor block in that dimension is 1.
+                scalar_dims.add(len(descriptor_block_shape))
                 descriptor_block_shape.append(1)
             elif isinstance(k, slice):
                 # Slices with steps are not supported in tensor descriptor mode
@@ -4118,6 +4120,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                     # dimension to block_shape=1. The final stride-one check
                     # below decides whether that scalar dimension is legal for
                     # tensor descriptors.
+                    scalar_dims.add(len(descriptor_block_shape))
                     descriptor_block_shape.append(1)
                     if not _scalar_symint_can_codegen_as_scalar(k):
                         return False
@@ -4129,6 +4132,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                         # Device-produced scalar descriptor coordinates are part
                         # of the host-descriptor feature.
                         return False
+                    scalar_dims.add(len(descriptor_block_shape))
                     descriptor_block_shape.append(1)
                     continue
                 info = _contiguous_integer_tensor_index_at(state, k, i)
@@ -4142,6 +4146,8 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
 
         if len(descriptor_block_shape) != fake_tensor.ndim:
             return False
+        if not valid_block_size(descriptor_block_shape[stride_one_dim], stride_one_dim):
+            return False
         # Tensor-descriptor path (TMA + WGMMA / stmatrix writes)
         # moves data in 16-byte chunks. Enforce a 16-byte minimum on the inner
         # tile dimensions so the generated stores stay aligned and avoid
@@ -4154,6 +4160,10 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         batch_dims = set(order[: fake_tensor.ndim - 2])
         for idx, bsize in enumerate(descriptor_block_shape):
             assert isinstance(bsize, int)
+            # Non-contiguous scalar subscripts collapse the axis to block_size=1
+            # and are always valid as outer offsets (including 2D row accesses).
+            if idx in scalar_dims and idx != stride_one_dim:
+                continue
             # TMA itself constrains only the contiguous box dimension; a load's
             # other tile dimension needs only a swizzle atom of rows.
             outer_load = (
@@ -4414,7 +4424,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             state, indexing, subscript, desc_arg.dynamic_bound_vars
         )
         env = CompileEnvironment.current()
-        shaped_value = _block_shaped_value(state, indexing, fake_tensor, subscript, value)
+        shaped_value = _block_shaped_value(
+            state, indexing, fake_tensor, subscript, value
+        )
         # Apply permutation only if non-unit dimensions were reordered
         if desc_arg.permutation is not None:
             if self._permutation_reorders_non_unit_dims(
@@ -4557,7 +4569,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         guarded = not whole_box_descriptor(state, indexing, subscript)
         desc_arg = indexing.tensor_descriptor_arg(state)
         env = CompileEnvironment.current()
-        shaped_value = _block_shaped_value(state, indexing, fake_tensor, subscript, value)
+        shaped_value = _block_shaped_value(
+            state, indexing, fake_tensor, subscript, value
+        )
         if desc_arg.permutation is not None:
             if self._permutation_reorders_non_unit_dims(
                 desc_arg.permutation, indexing.block_shape, env
@@ -7080,14 +7094,14 @@ class BlockedSubscriptIndexing:
                             record_tile_id(
                                 _resolve_codegen_block_id(state, origin.block_id)
                             )
-                    # Arithmetic on a grid index or tile.begin carries its
-                    # root's width, through a temporary too.
+                    # Arithmetic on a grid index, tile.begin, or tile.id carries
+                    # its root's width, through a temporary too.
                     if prove_origins and symbol is not None:
                         for free in symbol.free_symbols:
                             source = HostFunction.current().expr_to_origin.get(free)
                             origin = source.origin if source is not None else None
                             if type(origin) is GridOrigin or isinstance(
-                                origin, TileBeginOrigin
+                                origin, (TileBeginOrigin, TileIdOrigin)
                             ):
                                 note_wide(
                                     _resolve_codegen_block_id(state, origin.block_id)
