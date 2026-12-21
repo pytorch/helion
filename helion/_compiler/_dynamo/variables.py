@@ -27,6 +27,8 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.experimental.symbolic_shapes import guard_int
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 import torch.utils._pytree as pytree
+from torch.utils._sympy.interp import sympy_interp
+from torch.utils._sympy.reference import PythonReferenceAnalysis
 
 import helion
 from helion._compat import shape_env_size_hint
@@ -1690,6 +1692,8 @@ def infer_output_spec(
                 raise exc.DataDependentOutputShapeNotSupported(
                     op_desc=f"`{ast.unparse(return_value)}`"
                 )
+            if expr.free_symbols and expr.free_symbols.issubset(sym_remap.keys()):
+                return sympy_interp(PythonReferenceAnalysis, sym_remap, expr)
             if bound.host_function.stable_alias_sources and expr.free_symbols:
                 unrepresented_alias_dimension = True
             return shape_env_size_hint(helion_shape_env, expr)

@@ -3455,6 +3455,28 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                     )
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_output_exprs(self):
+        """Compound symbolic output shapes/strides (e.g. 2 * m, 2 * m * n) must
+        stay symbolic under dynamic=True rather than collapsing to size hints."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_double_mid(x: torch.Tensor) -> torch.Tensor:
+            b, m, n = x.shape
+            out = torch.empty([b, 2 * m, n], dtype=x.dtype, device=x.device)
+            for bi, mi, ni in hl.tile([b, m, n]):
+                out[bi, mi, ni] = x[bi, mi, ni]
+                out[bi, mi + m, ni] = x[bi, mi, ni]
+            return out
+
+        torch._dynamo.reset()
+        fn = torch.compile(
+            lambda x: k_double_mid(x) + 1.0, fullgraph=True, dynamic=True
+        )
+        for shape in ((4, 8, 12), (6, 10, 16)):
+            x = torch.randn(shape, device=DEVICE)
+            torch.testing.assert_close(fn(x), torch.cat([x, x], dim=1) + 1.0)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_specialize(self):
         """hl.specialize on dynamic dims installs Dynamo guards and matches lowering."""
 
