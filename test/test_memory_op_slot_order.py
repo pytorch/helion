@@ -580,6 +580,64 @@ def test_a_subtiled_store_reads_its_own_descriptor_slot() -> None:
     ], code
 
 
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfTileIR("TileIR does not support descriptor atomics")
+@helion._testing.skipIfRefEager("inspects subtiled codegen graphs")
+def test_epilogue_pieces_share_indexing_but_not_store_cache_slots() -> None:
+    def kernel(
+        x: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out = torch.empty_like(x)
+        other = torch.empty_like(x)
+        for i in hl.tile(x.size(0)):
+            row = x[i, :]
+            out[i, :] = row * 2
+            hl.atomic_add(a, [i, slice(None)], row * 3)
+            other[i, :] = row * 4
+            hl.atomic_add(b, [i, slice(None)], row * 5)
+        return out, other
+
+    with (
+        cpu_render_target(fake_device_sm_count=148),
+        patch("helion._compat._supports_tensor_descriptor", return_value=True),
+    ):
+        bound = cpu_bind(
+            helion.kernel(kernel, static_shapes=True),
+            tuple(torch.empty(64, 64) for _ in range(3)),
+        )
+        cfg = helion.Config(
+            block_sizes=[16],
+            epilogue_subtile=2,
+            indexing="tensor_descriptor",
+            atomic_indexing=["pointer", "tensor_descriptor"],
+        )
+        assert bound.host_function is not None
+        ir = bound.host_function.device_ir
+        with bound.env, bound.host_function:
+            graphs = ir.build_codegen_graphs(cfg)
+            assert codegen_memory_op_fact_pairs(graphs, ir.root_ids) == (
+                codegen_memory_op_fact_pairs(ir.graphs, ir.root_ids)
+            )
+            pieces = [
+                node.meta[MEMORY_OP_SLOT_OVERRIDE_META][0]
+                for info in graphs
+                for node in info.graph.nodes
+                if "epilogue_subtile_group_id" in node.meta
+            ]
+        stores = [p for p in pieces if p.cache_modifier_index is not None]
+        atomics = [p for p in pieces if p.cache_modifier_index is None]
+        assert [(p.indexing_index, p.cache_modifier_index) for p in stores] == [
+            (1, 0),
+            (1, 1),
+            (2, 2),
+            (2, 3),
+        ]
+        assert [p.indexing_index for p in atomics] == [0, 0, 1, 1]
+        code = bound.to_code(cfg)
+        assert code.count("tl.atomic_add(") == 2
+        assert code.count("_desc.atomic_add(") == 2
+
+
 def _softmax_rows_then_double(x: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
     a = torch.empty_like(x)

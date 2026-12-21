@@ -480,11 +480,8 @@ def _rewrite_output_node(
             )
             new_output.meta = {
                 **output_node.meta,
-                # Split pieces still represent one logical store/atomic.  The
-                # codegen path uses this group id to reuse the original indexing
-                # strategy slot across all pieces.
+                # Dependency analysis and store fusion must recognize siblings.
                 "epilogue_subtile_group_id": group_id,
-                "epilogue_subtile_primary_output": piece_idx == 0,
             }
 
     graph.erase_node(output_node)

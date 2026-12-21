@@ -170,6 +170,7 @@ if TYPE_CHECKING:
     from .compile_environment import BlockSizeInfo
     from .cute.execution_plans import CuTeGridExecutionPlan
     from .device_function import DeviceFunction
+    from .device_function import MemoryOpSlotOverride
     from .device_ir_analysis import DeviceIRAnalysis
     from .tile_dependency import TaskFamily
     from .tile_dependency import TileDependencyGraph
@@ -917,14 +918,12 @@ def iter_memory_op_slots(
     *,
     repeat_conditions: bool | None = None,
     unreached: bool = True,
-    include_epilogue_pieces: bool = False,
 ) -> Iterator[tuple[int, torch.fx.Node, int | None]]:
     """Yield codegen slots, leaving loads without an indexing slot unnumbered."""
     from ..language.atomic_ops import ATOMIC_OPS
 
     atomic_slots = itertools.count()
     indexing_slots = itertools.count()
-    groups: dict[tuple[int, object], int] = {}
     nodes = codegen_node_order(
         graphs, root_ids, repeat_conditions=repeat_conditions, unreached=unreached
     )
@@ -933,15 +932,7 @@ def iter_memory_op_slots(
             yield graph_id, node, None
             continue
         counter = atomic_slots if node.target in ATOMIC_OPS else indexing_slots
-        group = node.meta.get("epilogue_subtile_group_id")
-        if group is not None and not node.meta.get("epilogue_subtile_primary_output"):
-            if include_epilogue_pieces:
-                yield graph_id, node, groups[graph_id, group]
-            continue
-        slot = next(counter)
-        if include_epilogue_pieces and group is not None:
-            groups[graph_id, group] = slot
-        yield graph_id, node, slot
+        yield graph_id, node, next(counter)
 
 
 def memory_op_slots(
@@ -957,10 +948,8 @@ def memory_op_slots(
     atomics the ``atomic_indexing`` ones.  The loads that take no
     ``indexing`` slot (``takes_indexing_slot``) get the slots after the
     others, which code generation never reads, so the ``indexing`` list
-    keeps one slot for each load and store.  The pieces of a subtiled
-    epilogue store or atomic share their primary's slot, so only the
-    primary is listed. For pinned operations, restore the pre-rewrite order
-    and count all slices of a single visit just once."""
+    keeps one slot for each load and store. For pinned operations, restore
+    the pre-rewrite order and count all slices of a single visit just once."""
     from ..language.atomic_ops import ATOMIC_OPS
 
     ops = list(
@@ -975,6 +964,43 @@ def memory_op_slots(
         (graph_id, node, slot if slot is not None else next(unread_slots))
         for graph_id, node, slot in ops
     ]
+
+
+def snapshot_memory_op_slots(
+    device_ir: DeviceIR,
+) -> dict[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]]:
+    """Capture all reachable visits, reusing slots pinned by an earlier pass."""
+    from ..language import memory_ops
+    from .device_function import MEMORY_OP_SLOT_OVERRIDE_META
+    from .device_function import MemoryOpSlotOverride
+    from .device_ir_analysis import _load_needs_eviction_tunable
+
+    slots: dict[torch.fx.Node, list[MemoryOpSlotOverride]] = {}
+    evictions = itertools.count()
+    load_modifiers = itertools.count()
+    store_modifiers = itertools.count()
+    ops = iter_memory_op_slots(device_ir.graphs, device_ir.root_ids, unreached=False)
+    for order, (_, node, slot) in enumerate(ops):
+        if MEMORY_OP_SLOT_OVERRIDE_META in node.meta:
+            # The logical iterator skips sibling pieces. A subsequent rewrite
+            # needs the physical nodes as well, including their cache slots.
+            return {
+                n: n.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+                for info in device_ir.graphs
+                for n in info.graph.nodes
+                if MEMORY_OP_SLOT_OVERRIDE_META in n.meta
+            }
+        evict = modifier = None
+        if node.target is memory_ops.load:
+            if _load_needs_eviction_tunable(node):
+                evict = next(evictions)
+            modifier = next(load_modifiers)
+        elif node.target is memory_ops.store:
+            modifier = next(store_modifiers)
+        slots.setdefault(node, []).append(
+            MemoryOpSlotOverride(slot, evict, modifier, order)
+        )
+    return {node: tuple(overrides) for node, overrides in slots.items()}
 
 
 def codegen_memory_op_fact_pairs(
@@ -2798,6 +2824,7 @@ class DeviceIR:
             return
 
         from ..language import memory_ops
+        from .device_function import MEMORY_OP_SLOT_OVERRIDE_META
         from .epilogue_subtiling import apply_epilogue_subtiling
 
         env = CompileEnvironment.current()
@@ -2812,12 +2839,10 @@ class DeviceIR:
             block_id: env.config_value(size, config)
             for block_id, size in configured_block_sizes.items()
         }
-        descriptor_output_nodes_by_graph: dict[int, set[torch.fx.Node]] = {}
-        # The slots of these graphs, the ones this config lowers: numbered in
-        # the order codegen lowers them, as codegen does.
-        for graph_id, node, slot in memory_op_slots(
-            self.graphs, self.root_ids, unreached=False
-        ):
+        descriptor_outputs: set[torch.fx.Node] = set()
+        slots = snapshot_memory_op_slots(self)
+        for node, overrides in slots.items():
+            node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = overrides
             if node.target is memory_ops.load:
                 continue
             indexing = (
@@ -2825,19 +2850,42 @@ class DeviceIR:
                 if node.target is memory_ops.store
                 else config.atomic_indexing
             )
-            if _indexing_uses_tensor_descriptor(indexing, slot):
-                descriptor_output_nodes_by_graph.setdefault(graph_id, set()).add(node)
+            if any(
+                visit.indexing_index is not None
+                and _indexing_uses_tensor_descriptor(indexing, visit.indexing_index)
+                for visit in overrides
+            ):
+                descriptor_outputs.add(node)
 
+        changed = False
+        reachable = {node.graph for node in slots}
         for graph_info in self.graphs:
-            # Epilogue output ops can live in nested/reduction/control-flow graphs,
-            # not just roots.  The indexing configs are global across codegen_graphs.
-            apply_epilogue_subtiling(
+            # Leave unused reduction alternatives intact: they have no pinned visits.
+            if graph_info.graph not in reachable:
+                continue
+            changed |= apply_epilogue_subtiling(
                 graph_info.graph,
                 split_factor,
                 configured_block_sizes,
-                descriptor_output_nodes_by_graph.get(graph_info.graph_id, set()),
+                descriptor_outputs,
                 configured_extents,
             )
+        if not changed:
+            for node in slots:
+                del node.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+            return
+
+        # Store pieces share indexing but consume cache modifiers in
+        # physical order, including stores following a split.
+        stores: dict[torch.fx.Node, list[MemoryOpSlotOverride]] = {}
+        modifiers = itertools.count()
+        for _, node in codegen_node_order(self.graphs, self.root_ids, unreached=False):
+            if node.target is memory_ops.store:
+                visits = stores.setdefault(node, [])
+                original = node.meta[MEMORY_OP_SLOT_OVERRIDE_META][len(visits)]
+                visits.append(original._replace(cache_modifier_index=next(modifiers)))
+        for node, visits in stores.items():
+            node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = tuple(visits)
 
     def __enter__(self) -> None:
         try:
