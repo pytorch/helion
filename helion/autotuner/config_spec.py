@@ -600,6 +600,9 @@ class ReductionKernelFact(NamedTuple):
     # that cannot be shown), and the ``ReductionOperand.index`` of each
     # reduction its value feeds.
     load_vectors: tuple[tuple[int, LiveTile, int, frozenset[int]], ...] = ()
+    # Whether a seed may change the chunk of a rollable axis that no sized
+    # reduction reads (``DeviceIRAnalysis.kernel_resizes_copied_axes``).
+    resizes_copied_axes: bool = False
 
 
 class MatmulWithReductionEpilogueFact(NamedTuple):

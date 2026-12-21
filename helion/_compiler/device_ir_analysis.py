@@ -40,10 +40,12 @@ from .compile_environment import _symint_sympy_expr
 from .compile_environment import _to_sympy
 from .fx_side_effects import is_effectful_void_op
 from .fx_side_effects import is_impure_node
+from .indexing_strategy import SubscriptIndexing
 from .indexing_strategy import is_block_size_index
 from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_index_scale
 from .indexing_strategy import subscript_tile_info
+from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .tile_dependency import TILE_ACCESS_META
 from .utils import compute_slice_size
 from .utils import dim_subscripts
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Container
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..autotuner.config_spec import ConfigSpec
@@ -1777,6 +1780,93 @@ class DeviceIRAnalysis:
         return any(
             graph.has_unsized_value_or_access for graph in self.non_reduction_graphs
         )
+
+    def kernel_resizes_copied_axes(self, env: CompileEnvironment) -> bool:
+        """Whether a seed may change the chunk of a rollable axis that no sized
+        reduction reads, shown for the whole kernel. Two things have to hold.
+
+        Another chunk keeps the order of the accesses. Rolling an axis runs the
+        accesses over it a chunk at a time, so each store and each other access
+        of its graph (nested graphs included) have storages proven disjoint, or
+        address the same elements position by position: one tensor that does not
+        overlap itself, at one subscript without an index tensor, which may
+        repeat an element. That compares one run of each access, so it passes
+        no store in a loop nested in the graph: rolling moves such a loop into
+        each chunk, and the first iteration's store of a later chunk then
+        follows a later iteration's store of an earlier chunk.
+
+        The live tiles show every tile that the chunk sizes. They do not show
+        the region of a store wider than its value (a constant, a broadcast) or
+        of a prefetch, nor any access of ``kernel_has_unsized_value_or_access``.
+        """
+        from .device_ir import control_flow_child_graph_ids
+
+        if self.kernel_has_unsized_value_or_access():
+            return False
+
+        def accesses(
+            graph_id: int, in_loop: bool = False
+        ) -> Iterator[tuple[torch.fx.Node, bool]]:
+            """The loads, stores and prefetches of a graph and of the graphs it
+            runs, each with whether a loop below ``graph_id`` repeats it."""
+            for node in self.by_id[graph_id].nodes:
+                if node.target in (hl.load, hl.store, hl.prefetch):
+                    yield node, in_loop
+                repeats = in_loop or (
+                    node.op == "call_function"
+                    and (
+                        _tracing_ops.is_for_loop_target(node.target)
+                        or node.target is _tracing_ops._while_loop
+                    )
+                )
+                for child in control_flow_child_graph_ids(node):
+                    yield from accesses(child, repeats)
+
+        def index_of(node: torch.fx.Node) -> list[object]:
+            return cast(
+                "list[object]",
+                torch.fx.map_arg(node.args[1], lambda arg: arg.meta["val"]),
+            )
+
+        def stores_its_region(store: torch.fx.Node) -> bool:
+            stored, value = _accessed_tensor_fake(store), store.args[2]
+            if isinstance(value, torch.fx.Node):
+                value = value.meta.get("val")
+            if stored is None or not isinstance(value, torch.Tensor):
+                return False
+            region = SubscriptIndexing.compute_shape(stored, index_of(store))
+            return len(region) == value.ndim and all(
+                starmap(env.known_equal, zip(region, value.shape, strict=True))
+            )
+
+        def keeps_order(store: torch.fx.Node, other: torch.fx.Node) -> bool:
+            stored, accessed = (
+                _accessed_tensor_fake(store),
+                _accessed_tensor_fake(other),
+            )
+            if stored is None or accessed is None:
+                return False
+            if stored is accessed and store.args[1] == other.args[1]:
+                return env.layout_is_non_overlapping(stored) and not any(
+                    isinstance(entry, torch.Tensor) for entry in index_of(store)
+                )
+            return tensors_have_proven_disjoint_storage(env, stored, accessed)
+
+        for graph in self.non_reduction_graphs:
+            found = tuple(accesses(graph.graph_id))
+            nodes = tuple(node for node, _in_loop in found)
+            if any(node.target is hl.prefetch for node in nodes):
+                return False
+            for store, in_loop in found:
+                if store.target is hl.store and (
+                    in_loop
+                    or not stores_its_region(store)
+                    or not all(
+                        other is store or keeps_order(store, other) for other in nodes
+                    )
+                ):
+                    return False
+        return True
 
     def kernel_load_vectors(
         self,

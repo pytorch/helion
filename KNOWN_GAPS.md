@@ -11745,6 +11745,76 @@ these labelled lines.
 - Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph`
   (`slab_numel == 576`).
 
+## whole-kept-axis-passes-the-triton-tensor-limit
+
+- Area: the chunk of a rollable axis that no sized reduction reads: the
+  axis that `x[tile, :, :].sum(-1)` keeps, or the row of a copy. Triton at
+  the default config (`ReductionLoopSpec._flat_fragment`,
+  `helion/autotuner/config_spec.py`), and on sm90 and sm100, where the
+  reduction seed (`TritonReductionHeuristic`) is the autotune-off default
+  and sizes such an axis, three forms: a kernel that
+  `DeviceIRAnalysis.kernel_resizes_copied_axes` does not pass; a tile that
+  is past the limit at a chunk of 2; and, with dynamic shapes, a later
+  call of a binding with wider rows than the call that seeded it.
+- What is wrong: the default keeps such an axis whole up to 4096 elements,
+  whatever the other dims of its tile hold, and Triton refuses a tensor of
+  more than 2**20 elements. With `x` fp32 of 8 x 512 x 4096 and `out` a
+  tensor argument of 8 x 512:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile, :] = x[tile, :, :].sum(-1)
+  ```
+
+  one row of the grid loads 512 x 4096 elements, and with autotuning off
+  the kernel does not compile on a B200: a `CompilationError`, "numel
+  (2097152) exceeds triton maximum tensor numel (1048576)". At
+  `block_sizes [1]`, `reduction_loops [8]` it compiles and is right. The
+  seed keeps the default chunk because `out` may overlap `x`. With `out`
+  allocated in the kernel the seed rolls the axis at 8 and the kernel
+  compiles. The forms that fail with that kernel all the same:
+  - A second store beside the first, `flags[tile, :] = 1.0` into another
+    allocation: the live tiles do not show the region of a constant store,
+    so the seed keeps the default chunk.
+  - `x` of 2 x 16 x 1048576: the seed rolls the axis at 2, the least
+    chunk a config holds, and 2 rows are 2**21 elements.
+  - Dynamic shapes, a first call with `x` of 8 x 512 x 16 and a second
+    with 8 x 512 x 4096: the seed of the first call, which keeps the 512
+    rows whole, serves the second.
+- Since: on `main` when the entry was added, where the seed kept the
+  default chunk of every such axis and each of these kernels failed in
+  the same way. "[autotuner] Size the axis a reduction keeps in the
+  Triton reduction seed" narrowed it on sm90 and sm100 to the forms under
+  Area.
+- Why deferred: each form takes a change of its own, outside the seed.
+  - A chunk below the default runs the kernel's accesses in another
+    order, so a kernel can take one only where that order is shown not to
+    matter and the chunk's tiles are known. For two tensor arguments that
+    takes keying the binding on which arguments overlap
+    (`register_tensor_alias_specializations`), a check of the storage
+    spans of the tensor arguments at every call of such a kernel, and it
+    changes the seed, and so the default code, of kernels with an output
+    argument that compile today: both take timings of their own. For two
+    views of one buffer it takes the proof per element that
+    `rolled-sweep-interleaves-overlapping-views` waits for, and for a
+    constant or broadcast store, a prefetch or an atomic, live tiles that
+    record their regions.
+  - Rows of more than 2**19 elements take a chunk of 1, which no config
+    holds (`ReductionLoopSpec._normalize` raises it to 8, and the looped
+    reduction rejects a block of 1), or a roll of the reduced axis, for
+    which the roller gives the kernel no slot beside the kept one.
+  - A seed is sized for the extents of the call that binds it. Sizing it
+    for every later call takes a bound on the other dims of the tile, or
+    a binding keyed on them, which splits the bindings of kernels that
+    share one today.
+  - On other targets no seed stands in for the default: the default chunk
+    itself would have to read the other dims of the tile, which changes
+    the default config of every Triton kernel with such an axis.
+- Pinned by: none for the error. The seeds that keep the default chunk are
+  in `test/test_autotuner_heuristics.py::TestTritonReductionHeuristic`:
+  `test_copy_between_arguments_keeps_the_default_chunk` and
+  `test_copied_axis_beside_an_unseen_tile_keeps_the_default_chunk`.
+
 ## cute-seed-opens-search-knobs-at-some-extents
 
 - Area: the CuTe search space (`cute_flat_fields`,
