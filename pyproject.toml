@@ -196,7 +196,7 @@ force-single-line = true  # better merge conflicts
 force-sort-within-sections = true
 
 # Publish the checked-in Dist-MoE kernels and presets under their public
-# import name. The benchmark driver and its eager references are checkout tools.
+# import name. Keep the benchmark, eager references and launch records in the checkout.
 [tool.hatch.build.targets.wheel]
 only-include = ["helion", "pretuned_kernels/dist_moe"]
 
@@ -218,6 +218,7 @@ exclude = [
   "test/**/*",
   "pretuned_kernels/dist_moe/dist_moe.py",
   "pretuned_kernels/dist_moe/_dist_moe_*.py",
+  "pretuned_kernels/dist_moe/*.launches.*.json",
 ]
 
 [tool.hatch.metadata]
