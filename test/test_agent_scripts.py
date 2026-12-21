@@ -1082,6 +1082,37 @@ def test_cli_pick_claim_say_release(board, capsys):
 # run_tests
 
 
+@pytest.mark.parametrize(
+    ("implementation", "version", "system", "machine", "dump_timeout"),
+    [
+        ("cpython", (3, 12), "linux", "aarch64", 0),
+        ("cpython", (3, 12), "linux", "arm64", 0),
+        ("cpython", (3, 12), "linux", "x86_64", 120),
+        ("cpython", (3, 13), "linux", "aarch64", 120),
+        ("cpython", (3, 12), "darwin", "arm64", 120),
+        ("pypy", (3, 12), "linux", "aarch64", 120),
+    ],
+)
+def test_timed_traceback_keeps_test_deadline(
+    monkeypatch, tmp_path, implementation, version, system, machine, dump_timeout
+):
+    monkeypatch.setattr(
+        run_tests,
+        "sys",
+        types.SimpleNamespace(
+            implementation=types.SimpleNamespace(name=implementation),
+            version_info=(*version, 16, "final", 0),
+            platform=system,
+            executable=sys.executable,
+        ),
+    )
+    monkeypatch.setattr(run_tests.platform, "machine", lambda: machine)
+    argv = run_tests.pytest_argv(tmp_path / "out.xml", "", [], [], serial=False)
+    assert f"faulthandler_timeout={dump_timeout}" in argv
+    assert f"--timeout={run_tests.TEST_TIMEOUT}" in argv
+    assert "--timeout-method=thread" in argv
+
+
 def test_lane_markers_match_the_ci_workflow():
     workflow = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text()
     assert f'MARK="{run_tests.GPU_LANE_MARK}"' in workflow
