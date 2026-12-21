@@ -9,8 +9,11 @@ loops instead) and its three thread axes, when no reduction or free
 while planning a kernel, and the shared planner then fits each loop's tiles
 to the axes (``demote_auto_thread_axes``); the search surface's
 ``fit_threads`` runs them over the whole kernel (:func:`launch_threads`) to
-tell which threadgroup a config launches before any codegen.  One copy, so
-the two can't disagree.
+tell which threadgroup a config launches before any codegen.  One copy of the
+budget rules, so the two can't disagree on them.  Codegen alone then shrinks a
+nested loop's explicit counts that still pass Metal's 1024 threads
+(``MetalBackend._fit_enclosing_loops``): there :func:`launch_threads` keeps the
+counts the config asks for, and ``fit_threads`` rewrites the config.
 """
 
 from __future__ import annotations
@@ -108,11 +111,13 @@ def launch_threads(
     run one thread per element.  Each loop's tiles shrink to the budget
     (:func:`shrink_tile_threads`); a nested loop's auto tiles then shrink to
     what the other loops' requests leave (:func:`serialize_auto_threads`).
-    A nested explicit count stays as given, and nothing fills a threadgroup
-    short of the budget.  Last, the tiles fit the three thread axes
-    (:func:`demote_auto_tiles`), a fit that leaves out the literal-size
-    tiles, which the planner counts as auto tiles; a config whose explicit
-    counts still take a fourth fails in codegen (``MetalBackend.thread_index``).
+    A nested explicit count stays as given (codegen shrinks one past Metal's
+    1024-thread limit, ``MetalBackend._fit_enclosing_loops``), and nothing
+    fills a threadgroup short of the budget.  Last, the tiles fit the three
+    thread axes (:func:`demote_auto_tiles`), a fit that leaves out the
+    literal-size tiles, which the planner counts as auto tiles; a config whose
+    explicit counts still take a fourth fails in codegen
+    (``MetalBackend.thread_index``).
     The launch is the product of the returned threads and ``fixed``."""
     threads = list(starmap(requested_threads, zip(sizes, configured, strict=True)))
     requested = list(threads)

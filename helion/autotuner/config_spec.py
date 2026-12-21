@@ -89,10 +89,10 @@ if TYPE_CHECKING:
     from .._compiler.cute.cute_flash_bwd_row_mma import FlashBwdRowFacts
     from .._compiler.cute.cute_mma_dag import CuteMmaDagFacts
     from .._compiler.cute.cute_register_subblocks import RegisterSubblockFacts
-    from .._compiler.cute.loop_nesting import TileLoopPath
     from .._compiler.cute.selection.radix_selection import RadixSelectionGraph
     from .._compiler.cute.split_k_cluster import ClusterKFacts
     from .._compiler.cute.tcgen05_config import CuteTcgen05Config
+    from .._compiler.loop_nesting import TileLoopPath
     from ..runtime.config import IndexingLiteral
     from ..runtime.config import PidTypeLiteral
     from .config_generation import ConfigGeneration
