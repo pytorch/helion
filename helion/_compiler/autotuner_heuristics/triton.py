@@ -5355,26 +5355,23 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         return peak_bytes
 
     @classmethod
-    def _reduction_widest_tile_numel(
+    def _reduction_tile_numels(
         cls,
         env: CompileEnvironment,
         candidate: _ReductionCandidate,
         spanning: int,
-    ) -> int:
-        """Return the most elements that one live tile over the axis
-        ``spanning`` holds."""
+    ) -> tuple[int, ...]:
+        """Return the elements of each live tile over the axis ``spanning``,
+        in the order of the timeline."""
         kf = env.config_spec.reduction_kernel_fact
         assert kf is not None
         block_of = cls._reduction_candidate_block_map(env, candidate)
-        return max(
-            (
-                TritonH100MatmulHeuristic._resolve_tile_bytes(tile, block_of)
-                // max(1, tile.itemsize)
-                for step in kf.live_tile_steps
-                for tile in step
-                if tile.kind != "global" and spanning in tile.dim_block_ids
-            ),
-            default=0,
+        return tuple(
+            TritonH100MatmulHeuristic._resolve_tile_bytes(tile, block_of)
+            // max(1, tile.itemsize)
+            for step in kf.live_tile_steps
+            for tile in step
+            if tile.kind != "global" and spanning in tile.dim_block_ids
         )
 
     @classmethod
@@ -5961,7 +5958,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             while (
                 max_numel is not None
                 and candidate.rolled_width(block_id) > 2
-                and cls._reduction_widest_tile_numel(env, candidate, block_id)
+                and max(cls._reduction_tile_numels(env, candidate, block_id), default=0)
                 > max_numel
             ):
                 candidate = with_axis(
@@ -5972,15 +5969,20 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         def grows_past_limit(trial: _ReductionCandidate) -> bool:
             """Whether a trial widens a tile over a copied axis that is then
             past the backend's element limit. The limit's constraints on the
-            block sizes leave out a tile over a rollable axis."""
-            return max_numel is not None and any(
-                cls._reduction_widest_tile_numel(env, trial, block_id)
-                > max(
-                    max_numel,
-                    cls._reduction_widest_tile_numel(env, candidate, block_id),
-                )
-                for block_id in copied_extents
-            )
+            block sizes do not cover a tile over a rollable axis."""
+            if max_numel is None:
+                return False
+            for block_id in copied_extents:
+                after = cls._reduction_tile_numels(env, trial, block_id)
+                if max(after, default=0) <= max_numel:
+                    continue
+                before = cls._reduction_tile_numels(env, candidate, block_id)
+                if any(
+                    wider > max_numel and wider > numel
+                    for wider, numel in zip(after, before, strict=True)
+                ):
+                    return True
+            return False
 
         # The copied axes that are grown against their own tiles (below).
         sized_alone: set[int] = set()
