@@ -11614,6 +11614,22 @@ def _nibble_codes(wpt: torch.Tensor, signed: bool) -> torch.Tensor:
 
 
 @helion.kernel(**S)
+def nibble_centered_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """int8 x centered unsigned 4-bit codes ``(nib - 8)``."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.int32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.int32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(xq[tm, tk], (nib - 8).to(torch.int8).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
 def nibble_int8_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
     """int8 x signed 4-bit codes, unpacked from bytes packed along K
     (wpt [N, K / 2]), accumulated by the op: an int4b view."""
@@ -12206,6 +12222,118 @@ class TestMppNibbles(_MppCase):
                 if kernel is nibble_int8_acc:
                     ref = _d(xq) @ _nibble_codes(wpt, signed=True).T
                     torch.testing.assert_close(view.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    def test_centered_unsigned_nibbles_and_2d_stepped_grids(self) -> None:
+        """Centered unsigned 4-bit codes ``(nib - 8)`` match exact int64 math
+        under forms 0, 1 and 3 (whole, partial-N and odd-byte partial-K tiles),
+        2-D SIMD-group stepped grids and partial-M tiles with idle-SG skip
+        match exact math at M = 16, 24 and 48, and one compiled versioned
+        stepped kernel handles aligned and unaligned slices with the same
+        strides."""
+        torch.manual_seed(0)
+
+        def ref_centered(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+            n, hk = wpt.shape
+            lo = (wpt.cpu().to(torch.int32) & 0xF) - 8
+            hi = ((wpt.cpu().to(torch.int32) >> 4) & 0xF) - 8
+            w = torch.stack([lo, hi], dim=-1).reshape(n, hk * 2)
+            return (xq.cpu().to(torch.int64) @ w.to(torch.int64).T).to(torch.int32)
+
+        # Whole and partial-N tiles across forms 0, 1 and 3 (buffers 2).
+        for m, k, n in ((64, 512, 128), (64, 512, 100)):
+            xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+            wpt = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE)
+            ref = ref_centered(xq, wpt)
+            for cfg in (
+                helion.Config(block_sizes=[64, 64, 256], num_warps=4),
+                helion.Config(
+                    block_sizes=[64, 64, 256],
+                    num_warps=4,
+                    metal_mpp_stage_nibbles=1,
+                ),
+                helion.Config(
+                    block_sizes=[64, 64, 256],
+                    num_warps=4,
+                    metal_mpp_stage_nibbles=3,
+                    metal_mpp_stage_buffers=2,
+                    metal_flat_threadgroup=True,
+                ),
+            ):
+                out, _, msl = _run(nibble_centered_acc, (xq, wpt), cfg)
+                if cfg.config.get("metal_mpp_stage_nibbles") == 3:
+                    self.assertNotIn("^ 0x88888888u", msl)
+                    self.assertNotIn("_rs_o", msl)
+                    self.assertIn("__builtin_expect(", msl)
+                torch.testing.assert_close(out.cpu(), ref, atol=0, rtol=0)
+
+        # Odd-byte partial-K + partial-N (K=158, 158 % 32 != 0) under form 1.
+        xq_pk = torch.randint(-127, 128, (64, 158), dtype=torch.int8, device=DEVICE)
+        wpt_pk = torch.randint(0, 256, (100, 79), dtype=torch.uint8, device=DEVICE)
+        out_pk, _, _ = _run(
+            nibble_centered_acc,
+            (xq_pk, wpt_pk),
+            helion.Config(
+                block_sizes=[64, 64, 64], num_warps=4, metal_mpp_stage_nibbles=1
+            ),
+        )
+        torch.testing.assert_close(
+            out_pk.cpu(), ref_centered(xq_pk, wpt_pk), atol=0, rtol=0
+        )
+
+        # 2-D SIMD-group grids and partial-M tiles at M = 16, 24, 48.
+        for m, bm, bn, warps in (
+            (16, 16, 64, 2),
+            (16, 32, 64, 4),
+            (24, 32, 64, 4),
+            (24, 32, 32, 2),
+            (48, 64, 64, 4),
+        ):
+            xq = torch.randint(-127, 128, (m, 512), dtype=torch.int8, device=DEVICE)
+            wpt = torch.randint(0, 256, (128, 256), dtype=torch.uint8, device=DEVICE)
+            cfg = helion.Config(
+                block_sizes=[bm, bn, 256],
+                num_warps=warps,
+                metal_mpp_stage_nibbles=3,
+                metal_mpp_stage_buffers=2,
+                metal_flat_threadgroup=True,
+            )
+            out, _, _ = _run(nibble_centered_acc, (xq, wpt), cfg)
+            torch.testing.assert_close(out.cpu(), ref_centered(xq, wpt), atol=0, rtol=0)
+
+        # Same compiled stepped kernel (matching shape & strides) handles
+        # aligned and unaligned slices through the versioned loop.
+        cfg_step = helion.Config(
+            block_sizes=[64, 64, 256],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=2,
+        )
+        wpt = torch.randint(0, 256, (128, 256), dtype=torch.uint8, device=DEVICE)
+        xq_buf = torch.randint(-127, 128, (64, 528), dtype=torch.int8, device=DEVICE)
+        xq_aligned = xq_buf[:, :512]
+        xq_unaligned = xq_buf[:, 1:513]
+        self.assertEqual(xq_aligned.stride(), xq_unaligned.stride())
+        self.assertEqual(xq_aligned.storage_offset() % 16, 0)
+        self.assertNotEqual(xq_unaligned.storage_offset() % 16, 0)
+        compiled = helion.kernel(
+            nibble_centered_acc.fn,
+            backend="metal",
+            static_shapes=True,
+            config=cfg_step,
+        )
+        torch.testing.assert_close(
+            compiled(xq_aligned, wpt).cpu(),
+            ref_centered(xq_aligned, wpt),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            compiled(xq_unaligned, wpt).cpu(),
+            ref_centered(xq_unaligned, wpt),
+            atol=0,
+            rtol=0,
+        )
 
     @_mpp_4bit_formats
     def test_half_by_unsigned_codes(self) -> None:

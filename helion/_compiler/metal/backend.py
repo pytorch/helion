@@ -870,7 +870,9 @@ def _staged_matmuls(plan: MppPlan) -> tuple[tuple[int, int, int], ...]:
     found = []
     for group in plan.by_matmul.values():
         per_tile = [
-            op.staged and op.hoist is None and op.elements is None
+            (op.staged or (op.view is not None and op.view.centered))
+            and op.hoist is None
+            and op.elements is None
             for op in (group.lhs, group.rhs)
         ]
         # A per-K-tile product's op runs once per K tile as an
@@ -1531,6 +1533,7 @@ class MetalBackend(Backend):
         from .mpp_matmul import has_matmuls
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_matmul import rows_unobserved
         from .mpp_registers import takes_register_runs
         from .operand_elements import is_additive_fold
         from .operand_elements import split_refusal
@@ -1574,7 +1577,10 @@ class MetalBackend(Backend):
                     CompileEnvironment.current().device.type == "mps"
                 )
                 mpp = plan_mpp_matmuls(
-                    mpp_graphs, set(), nibble_k=lambda block: formats
+                    mpp_graphs,
+                    set(),
+                    nibble_k=lambda block: formats,
+                    centered_nibbles=True,
                 )
             except exc.BackendUnsupported:
                 mpp = None
@@ -1643,21 +1649,41 @@ class MetalBackend(Backend):
             free = free_arange_blocks()
         # The MPP matmuls that stage an operand per K tile, which the staged
         # matmul heuristic seeds tall tiles for.
+        nibble_groups = (
+            ()
+            if mpp is None
+            else tuple(g for g in mpp.by_matmul.values() if nibble_stageable(g))
+        )
+        env = CompileEnvironment.current()
         launch_facts = MetalKernelFacts(
             scalar_matmuls=True,
             staged_matmuls=() if mpp is None else _staged_matmuls(mpp),
             mpp_unstaged=mpp is not None
             and len(mpp.by_matmul) == len(config_spec.matmul_facts)
             and not any(
-                op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
+                op.staged or (op.view is not None and op.view.centered)
+                for g in mpp.by_matmul.values()
+                for op in (g.lhs, g.rhs)
             ),
             register_runs=register_runs,
-            nibble_matmuls=()
-            if mpp is None
-            else tuple(
-                (g.m_block, g.n_block, g.k_block)
-                for g in mpp.by_matmul.values()
-                if nibble_stageable(g)
+            nibble_matmuls=tuple(
+                (g.m_block, g.n_block, g.k_block) for g in nibble_groups
+            ),
+            nibble_extents=tuple(
+                (
+                    ms
+                    if isinstance(ms := env.block_sizes[g.m_block].size, int)
+                    else None,
+                    ns
+                    if isinstance(ns := env.block_sizes[g.n_block].size, int)
+                    else None,
+                    rows_unobserved(g),
+                )
+                for g in nibble_groups
+            ),
+            nibble_centered=bool(nibble_groups)
+            and all(
+                g.rhs.view is not None and g.rhs.view.centered for g in nibble_groups
             ),
         )
         reductions = any(
@@ -2155,6 +2181,10 @@ class MetalBackend(Backend):
                 and has_row_reductions(graphs)
                 else None,
                 functools.partial(_once_k, config),
+                centered_nibbles=(
+                    metal_matmul(config) == "mpp"
+                    and metal_mpp_stage_nibbles(config) in (1, 3)
+                ),
             )
             self.mpp_plan_refused = False
             self.mpp_plan_views = self.mpp_plan_narrow and reads_narrowed_views(
@@ -2167,8 +2197,9 @@ class MetalBackend(Backend):
             ):
                 if not any(nibble_stageable(g) for g in self.mpp_plan.groups()):
                     raise metal_unsupported(
-                        "metal_mpp_stage_nibbles: no MPP matmul reads the 4-bit "
-                        "view of signed codes beside an int8 operand"
+                        "metal_mpp_stage_nibbles: no MPP matmul reads a 4-bit "
+                        "view of signed (two's-complement or centered) codes "
+                        "beside an int8 operand"
                     )
                 self.mpp_plan.stage_nibbles = metal_mpp_stage_nibbles(config)
                 self.mpp_plan.stage_buffers = metal_mpp_stage_buffers(config)

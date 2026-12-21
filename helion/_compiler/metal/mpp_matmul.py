@@ -152,6 +152,7 @@ from .search_surface import STEP_HALF
 from .search_surface import STEP_K
 from .search_surface import STEP_ROWS
 from .search_surface import op_dim
+from .search_surface import step_grid
 
 _T = TypeVar("_T")
 
@@ -513,6 +514,11 @@ class View:
     #: count elements (a byte stride of ``s`` across the bytes is ``2 s``),
     #: as the outer dims' strides do at codegen (``view_args``).
     nibbles: str | None = None
+    #: True when :func:`_nibble_view` matched unsigned 4-bit codes centered by
+    #: subtracting 8 (``(nib - 8).to(torch.int8)``) rather than two's-complement
+    #: codes (``((nib ^ 8) - 8)``).  Lowered only through int8-expanded staging
+    #: (``metal_mpp_stage_nibbles`` 1 or 3), never raw ``int4b_format``.
+    centered: bool = False
 
 
 def view_size(view: View, position: int) -> int | torch.SymInt:
@@ -1322,6 +1328,7 @@ def _operand(
     nibbles: bool = False,
     left: _Operand | None = None,
     narrow: bool = False,
+    centered_nibbles: bool = False,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
@@ -1348,10 +1355,14 @@ def _operand(
         assert isinstance(val, torch.Tensor)
         odd_codes = None
         if nibbles and batch is None and left is not None:
-            nibble_view = _nibble_view(node, dims, graphs, left)
+            nibble_view = _nibble_view(
+                node, dims, graphs, left, centered=centered_nibbles
+            )
             if nibble_view is not None:
                 return _Operand(val.dtype, nibble_view)
-            odd_codes = _nibble_view(node, dims, graphs, left, odd_k=True)
+            odd_codes = _nibble_view(
+                node, dims, graphs, left, odd_k=True, centered=centered_nibbles
+            )
         widened = _widened_view(node, dims, batch, graphs)
         if widened is not None and widen and _few_rows(widened):
             return _Operand(val.dtype, widened, few_rows=True)
@@ -1571,6 +1582,7 @@ def _nibble_view(
     graphs: Graphs,
     left: _Operand,
     odd_k: bool = False,
+    centered: bool = False,
 ) -> View | None:
     """The 4-bit view (``View.nibbles``) of a right operand that unpacks
     4-bit codes from bytes packed two to a byte along K, or None.
@@ -1622,6 +1634,7 @@ def _nibble_view(
     out_dtype = value.meta["val"].dtype
     codes = graphs.origin(value.args[0])
     signed = False
+    is_centered = False
     if (
         codes.target is torch.ops.aten.sub.Tensor
         and codes.args[1] == 8
@@ -1629,14 +1642,19 @@ def _nibble_view(
         and isinstance(codes.args[0], Node)
     ):
         flipped = graphs.origin(codes.args[0])
-        if not (
+        if (
             flipped.target is torch.ops.aten.bitwise_xor.Scalar
             and flipped.args[1] == 8
             and isinstance(flipped.args[0], Node)
         ):
+            codes = graphs.origin(flipped.args[0])
+            signed = True
+        elif centered and out_dtype == torch.int8 and left.dtype == torch.int8:
+            codes = flipped
+            signed = True
+            is_centered = True
+        else:
             return None
-        codes = graphs.origin(flipped.args[0])
-        signed = True
     fmt, lefts = _NIBBLE_LEFTS[signed]
     if out_dtype not in lefts or left.dtype not in lefts:
         return None
@@ -1746,14 +1764,16 @@ def _nibble_view(
         (1, 2 * n_stride),
         outer,
         nibbles=fmt,
+        centered=is_centered,
     )
 
 
 def nibble_stageable(group: MppGroup) -> bool:
-    """Whether ``metal_mpp_stage_nibbles`` can stage the group's rhs: the
-    4-bit view of signed codes (:func:`_nibble_view`) beside an int8 lhs,
-    which the staged tile holds as int8 codes, in an op of its own (no
-    chained ops share its accumulator)."""
+    """Whether ``metal_mpp_stage_nibbles`` can stage the group's rhs: a 4-bit
+    view of signed codes (:func:`_nibble_view`, either two's-complement
+    ``((nib ^ 8) - 8)`` or centered unsigned ``(nib - 8)``) beside an int8 lhs,
+    which the staged tile holds as int8 codes, in an op of its own (no chained
+    ops share its accumulator)."""
     rhs = group.rhs
     return (
         rhs.view is not None
@@ -1938,6 +1958,7 @@ def plan_mpp_matmuls(
     nibble_k: Callable[[int], bool] | None = None,
     lines: MppLines | None = None,
     once_k: Callable[[int], bool] | None = None,
+    centered_nibbles: bool = False,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -1992,7 +2013,7 @@ def plan_mpp_matmuls(
     take_dots = (
         bool(dots)
         and all(_dot_admissible(m, dot_ks) for m in dots)
-        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k)
+        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k, centered_nibbles)
     )
     # Only the kept plan's operands: _takes_dots's trial plans record none.
     runtime_strides: dict[str, tuple[int, ...]] = {}
@@ -2008,6 +2029,7 @@ def plan_mpp_matmuls(
             nibble_k,
             lines,
             once_k,
+            centered_nibbles,
         )
     finally:
         _RUNTIME_STRIDE_OPERANDS.reset(token)
@@ -2067,6 +2089,7 @@ def _plan_matmuls(
     nibble_k: Callable[[int], bool] | None = None,
     lines: MppLines | None = None,
     once_k: Callable[[int], bool] | None = None,
+    centered_nibbles: bool = False,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
@@ -2176,6 +2199,7 @@ def _plan_matmuls(
                 nibbles=nibbles,
                 take_links=fragment is None and matmul.target in ATEN_MATMULS,
                 narrow=fragment is not None and fragment.narrow,
+                centered_nibbles=centered_nibbles,
             )
         else:
             group = _plan_full_k(
@@ -2187,6 +2211,7 @@ def _plan_matmuls(
                 views,
                 nibbles,
                 narrow=fragment is not None and fragment.narrow,
+                centered_nibbles=centered_nibbles,
             )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
@@ -2446,6 +2471,7 @@ def _takes_dots(
     fragment: FragmentLowering | None = None,
     widen_k: Callable[[int], bool] | None = None,
     nibble_k: Callable[[int], bool] | None = None,
+    centered_nibbles: bool = False,
 ) -> bool:
     """Whether the planner takes the kernel's ``hl.dot`` calls: it
     plans a copy of the graphs with them, with ``fragment``'s lowering when
@@ -2472,6 +2498,7 @@ def _takes_dots(
             fragment=fragment,
             widen_k=widen_k,
             nibble_k=nibble_k,
+            centered_nibbles=centered_nibbles,
         )
     except exc.BackendUnsupported:
         return False
@@ -2625,6 +2652,7 @@ def _plan_group(
     nibbles: bool = False,
     take_links: bool = False,
     narrow: bool = False,
+    centered_nibbles: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``take_links``: whether the matmuls chained ahead of it on
@@ -2705,6 +2733,7 @@ def _plan_group(
                 nibbles=nibbles,
                 left=lhs_operand,
                 narrow=narrow,
+                centered_nibbles=centered_nibbles,
             ),
         ),
         k_factor=kdim[1],
@@ -3085,6 +3114,7 @@ def _plan_full_k(
     invariant_views: bool = False,
     nibbles: bool = False,
     narrow: bool = False,
+    centered_nibbles: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
@@ -3142,6 +3172,7 @@ def _plan_full_k(
                 nibbles=nibbles,
                 left=lhs_operand,
                 narrow=narrow,
+                centered_nibbles=centered_nibbles,
             ),
         ),
         batch_block=batch,
@@ -5331,15 +5362,19 @@ def _acc_expr(
                 "matmul computes"
             )
         groups = launch_thread_count(cg) // SIMD_WIDTH
-        if m != STEP_ROWS * groups or n not in STEP_COLUMNS or k % STEP_HALF:
+        m_size = CompileEnvironment.current().block_sizes[group.m_block].size
+        single_m_tile = isinstance(m_size, int) and m_size <= block_m
+        grid = step_grid(m, n, groups, single_m_tile=single_m_tile)
+        if grid is None or k % STEP_HALF:
             raise metal_unsupported(
                 f"metal_mpp_stage_nibbles=3 over a {m}x{n}x{k} tile on {groups} "
                 f"SIMD groups: it takes {STEP_ROWS} rows per SIMD group, "
                 f"{STEP_COLUMNS} columns and whole {STEP_HALF}-code halves of K"
             )
+        sg_m, sg_n, atom_n = grid
         atom = (
             STEP_ROWS,
-            n,
+            atom_n,
             STEP_K,
             "int8_t",
             "int8_t",
@@ -5349,8 +5384,8 @@ def _acc_expr(
             False,
             True,
         )
-        keywords = f", registers={atom!r}, grid=({groups}, 1)"
-        m, k = STEP_ROWS, STEP_K
+        keywords = f", registers={atom!r}, grid=({sg_m}, {sg_n})"
+        m, n, k = STEP_ROWS, atom_n, STEP_K
         current_plan().register_groups[group.gid] = launch_thread_count(cg)
     else:
         if m > MAX_OP_TILE[0] or n > MAX_OP_TILE[1]:
@@ -6528,7 +6563,10 @@ def _codegen_matmul(
         buf = alloc_threadgroup_buffer(
             "uint", buffers * rows * pitch // 4, prefix=NIBBLE_TILE
         )
-        nibbles = f", nibbles=[{side}, {buf}, {pitch}, {form}, {buffers}]"
+        nibble_view = (lhs, rhs)[side].view
+        assert nibble_view is not None
+        centered_kw = ", centered=True" if nibble_view.centered else ""
+        nibbles = f", nibbles=[{side}, {buf}, {pitch}, {form}, {buffers}]{centered_kw}"
     outer_list = ", ".join(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
