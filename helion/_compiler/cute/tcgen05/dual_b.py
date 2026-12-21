@@ -448,7 +448,6 @@ def match_dual_b_pair(
     """Validate a shared-input two-dot K-loop pair (from ``cute_mma._mma_member_chains``)
     and its fused cross-accumulator epilogue stores. Returns ``None`` unless
     every consumer of both accumulators is covered by the dual-B epilogue."""
-    from ..cute_mma import TCGEN05_SWAP_AB_MAX_M
     from ..cute_mma import _analyze_mma_operands
     from ..cute_mma import _is_zero_init_acc_node
     from ..cute_mma import _member_dot_operands
@@ -627,8 +626,6 @@ def match_dual_b_pair(
     m_extent = op0.lhs.matrix_rows
     n_extent = op0.rhs.matrix_cols
     if type(m_extent) is not int or type(n_extent) is not int:
-        return None
-    if shared_rhs and m_extent <= TCGEN05_SWAP_AB_MAX_M:
         return None
     expected_mn = (m_extent, n_extent)
 

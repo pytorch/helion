@@ -10108,6 +10108,16 @@ def analyze_cute_mma_node(
     env = CompileEnvironment.current()
     tcgen05 = env.config_spec.tcgen05
     graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+    if (
+        dual_b is not None
+        and dual_b.shared_rhs
+        and isinstance(operands.lhs.matrix_rows, int)
+        and operands.lhs.matrix_rows <= TCGEN05_SWAP_AB_MAX_M
+        and not tcgen05_swap_ab_preferred(candidate, node, graph_list)
+    ):
+        # For small shared inputs only use dual-B when it can run as a
+        # swapped pair: A0 @ B, A1 @ B, with no transpose at all.
+        return None
     if node.name in tcgen05.swap_ab_nodes and _tcgen05_swap_ab_admissible(
         candidate,
         node,
@@ -10188,7 +10198,8 @@ def _tcgen05_dual_b_swap_ab_admissible(
     """Whether a dual-B pair may run swapped (``C^T = [Wg; Wu] @ X^T``) on
     1-CTA tcgen05: unbatched rank-2 combined-output dual-B with K-major
     weights (``[N, K]``) and K-major input (``[M, K]``), broadcast-only aux
-    loads (if any), and K a multiple of one 128B swizzle atom."""
+    loads (if any), and K a multiple of one 128B swizzle atom. The output
+    in this frame is the program's ``out.mT`` for a shared-right pair."""
     dual_b = candidate.dual_b
     operands = candidate.operands
     if (
@@ -10217,6 +10228,8 @@ def _tcgen05_dual_b_swap_ab_admissible(
     if rhs2.ndim != 2 or _tcgen05_tma_matrix_major(rhs2) != "row":
         return False
     out = dual_b.combined_tensor
+    if dual_b.shared_rhs:
+        out = out.mT
     extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
     if (
         out.ndim != 2

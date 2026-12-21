@@ -48,8 +48,10 @@ def _direct(
     return out
 
 
-def _args(n: int, dtype: torch.dtype = torch.bfloat16) -> tuple[torch.Tensor, ...]:
-    m, k = 512, 256
+def _args(
+    n: int, dtype: torch.dtype = torch.bfloat16, *, k: int = 256
+) -> tuple[torch.Tensor, ...]:
+    m = 512
     weights = torch.empty(2 * m, k, dtype=dtype)
     b = torch.empty(n, k, dtype=dtype)
     out = torch.empty(n, m, dtype=dtype)
@@ -201,3 +203,31 @@ def test_shared_rhs_requires_common_input_and_single_pointwise_output() -> None:
             helion.kernel(_combined.fn, static_shapes=False)._bind_isolated(args),
         ):
             assert bound.config_spec.tcgen05.dual_b_count == 1
+
+
+@pytest.mark.parametrize("n", [16, 13])
+def test_shared_rhs_decode_store(n: int) -> None:
+    args = _args(n)
+    with gb300_target():
+        bound = _combined._bind_isolated(args)
+        tc = bound.config_spec.tcgen05
+        assert tc.dual_b_count == 2 and tc.swap_ab
+        assert tc.matmul_block_ids == (0, 1, 2)
+        src = bound.to_triton_code(bound.config_spec.compiler_seed_configs[0])
+        (ab,) = wrapper_plans(src)
+        assert (ab["m_size"], ab["n_size"]) == (512, n)
+        assert "tma_atom_a_m1" in src
+        if n == 16:
+            assert (
+                "out[cutlass.Int32(tile_offset_0) + cutlass.Int32(_sw_rc[0]), " in src
+            )
+        else:
+            assert "_sw_m < cutlass.Int32(13) and _sw_n < cutlass.Int32(512)" in src
+            assert "out[_sw_n, _sw_m]" in src
+
+
+def test_shared_rhs_ineligible_decode() -> None:
+    with gb300_target():
+        # K=264 is TMA aligned, but includes a partial 64-element K atom.
+        for args in (_args(4), _args(16, k=264)):
+            assert _combined._bind_isolated(args).config_spec.tcgen05.dual_b_count == 1
