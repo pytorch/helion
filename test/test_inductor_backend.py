@@ -2812,6 +2812,48 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertIn("for tile_y, tile_x in hl.tile([4096, 1024]):", sources[-1])
 
     @needs_native_matmul
+    def test_reduction_before_dot_operand(self):
+        def fn(a):
+            return (a * a.square().sum(-1, keepdim=True)) @ a.mT
+
+        a = torch.ones((1, 256), device=DEVICE, dtype=torch.bfloat16)
+        self.compile(fn, a, expected=fn(a), tol=0, backend="cute")
+
+    @needs_native_matmul
+    def test_tanh_on_dot_inputs(self):
+        def fn(a, b):
+            return a.tanh() @ b.tanh()
+
+        a = randn(128, 256, dtype=torch.bfloat16)
+        b = randn(256, 128, dtype=torch.bfloat16)
+        # Each torch.tanh(tmp).to(torch.bfloat16) rounds before the dot.
+        # FP32 eager skips both casts and differs near cancellation.
+        (source,) = self.compile(fn, a, b, expected=fn(a, b), backend="cute")
+        self.assertEqual(source.count("torch.tanh("), 2)
+
+    @needs_native_matmul
+    def test_matmul_prologues_and_epilogue(self):
+        def fn(a, b, c):
+            return (a.relu() @ b.neg()).relu() @ c
+
+        # With signs as inputs the first product is exact in bf16.
+        a = randn(128, 256).sign()
+        b = randn(256, 512).sign()
+        c = randn(512, 384).sign()
+        first, second = self.compile(fn, a, b, c, backend="cute")
+        self.assertEqual(first.count("torch.relu("), 2)
+        self.assertNotIn("torch.relu(", second)
+
+    @needs_native_matmul
+    def test_bmm_sliced_operands(self):
+        def fn(a, b):
+            return torch.bmm(a[:, :, 1:].relu(), b[:, :, 1:].neg().mT)
+
+        a = randn(3, 37, 66, dtype=torch.float16)
+        b = randn(3, 61, 66, dtype=torch.float16)
+        self.compile(fn, a, b, backend="cute")
+
+    @needs_native_matmul
     @config.patch(force_shape_pad=True)
     def test_padded_operand(self):
         # pad_mm pads N from 1001 to 1008; over an N-major b the pad is a kernel of its

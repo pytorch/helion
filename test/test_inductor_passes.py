@@ -1568,6 +1568,34 @@ class TestPaddedFactoryRdim(TestCase):
 
 @skipUnlessBackends(["cute"])
 class TestSingletonMatmul(TestCase):
+    def test_private_operands_with_unit_axes(self):
+        def fn(a, b):
+            return a.relu() @ b.abs()
+
+        for batch in ((), (3,)):
+            for m, n in ((1, 128), (128, 1), (1, 1)):
+                with self.subTest(batch=batch, m=m, n=n):
+                    a = cuda_tensor(*batch, m, 256, dtype=torch.bfloat16)
+                    b = cuda_tensor(*batch, 256, n, dtype=torch.bfloat16)
+                    (source,) = helion_sources(fn, a, b)
+                    self.assertIn("torch.relu(", source)
+                    self.assertIn("torch.abs(", source)
+                    self.assertRegex(source, r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+    def test_private_operands_with_unit_k(self):
+        for m, n in ((1, 128), (128, 1), (128, 256), (1, 1)):
+            a = cuda_tensor(m, 1, dtype=torch.bfloat16)
+            b = cuda_tensor(1, n, dtype=torch.bfloat16)
+            for fn in (
+                lambda a, b: a.relu() @ b.abs(),
+                lambda a, b: torch.mm(a.relu(), b.abs(), out_dtype=torch.float32),
+            ):
+                with self.subTest(m=m, n=n, fn=fn):
+                    (source,) = helion_sources(fn, a, b)
+                    self.assertIn("torch.relu(", source)
+                    self.assertIn("torch.abs(", source)
+                    self.assertIn(" * ", source)
+
     def test_returned_operand_precedes_dot(self):
         def left(a, b):
             y = a.relu()
@@ -2075,6 +2103,118 @@ class TestMatmulFusion(TestCase):
         self.assertLess(first.index("torch.addmm("), first.index("torch.erf("))
         self.assertIn("torch.addmm(", second)
         self.assertNotIn("torch.erf(", second)
+
+    def test_reduction_before_dot_operand(self):
+        a = cuda_tensor(1, 256, dtype=torch.bfloat16)
+        (src,) = helion_sources(
+            lambda a: (a * a.square().sum(-1, keepdim=True)) @ a.mT, a
+        )
+        self.assertLess(src.index("torch.sum("), src.index("torch.mm("))
+        self.assertNotIn("in1[()]", src)
+
+    def test_dense_input_reuse(self):
+        for m, n, fused in (
+            (256, 512, False),
+            (2048, 128, True),
+            (2048, 512, False),
+            (8192, 512, True),
+            (1024, 1024, False),
+            (8192, 1024, True),
+            (8192, 768, False),
+        ):
+            with self.subTest(m=m, n=n):
+                a = cuda_tensor(m, 4096, dtype=torch.bfloat16)
+                w = cuda_tensor(n, 4096, dtype=torch.bfloat16)
+                kernels = helion_sources(lambda a, w: F.linear(F.gelu(a), w), a, w)
+                self.assertEqual(len(kernels), 1 if fused else 2)
+
+    def test_broadcast_rsqrt_reuse(self):
+        def fn(x, var, w):
+            return (x.float() * torch.rsqrt(var + 1e-5)).to(x.dtype) @ w
+
+        x = cuda_tensor(128, 512, dtype=torch.bfloat16)
+        var = cuda_tensor(128, 1, dtype=torch.float32)
+        for n in (1024, 4096):
+            with self.subTest(n=n):
+                w = cuda_tensor(n, 512, dtype=torch.bfloat16).t()
+                sources = helion_sources(fn, x, var, w)
+                self.assertEqual(len(sources), 1 if n == 1024 else 2)
+                self.assertIn("torch.rsqrt(", sources[0])
+                self.assertIn("torch.addmm(", sources[-1])
+                self.assertEqual("torch.rsqrt(" in sources[-1], n == 1024)
+
+    def test_gelu_reuse_on_either_operand(self):
+        # GELU on A repeats across N, GELU on B across M, even when
+        # linear transposes B. The other operand's abs stays in the dot.
+        for m, n in ((4096, 512), (512, 4096)):
+            a = cuda_tensor(m, 256, dtype=torch.bfloat16)
+            b = cuda_tensor(256, n, dtype=torch.bfloat16)
+            w = cuda_tensor(n, 256, dtype=torch.bfloat16)
+            for fn, rhs, extent in (
+                (lambda a, b: F.gelu(a) @ b.abs(), b, n),
+                (lambda a, b: a.abs() @ F.gelu(b), b, m),
+                (lambda a, w: F.linear(a.abs(), F.gelu(w)), w, m),
+            ):
+                with self.subTest(m=m, n=n, extent=extent, rhs=rhs.shape):
+                    sources = helion_sources(fn, a, rhs)
+                    self.assertEqual(len(sources), 1 if extent == 512 else 2)
+                    self.assertIn("torch.erf(", sources[0])
+                    self.assertIn("torch.abs(", sources[-1])
+                    self.assertIn("torch.addmm(", sources[-1])
+                    if extent == 4096:
+                        self.assertNotIn("torch.erf(", sources[-1])
+
+    def test_two_cheap_operands(self):
+        a = cuda_tensor(4096, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 4096, dtype=torch.bfloat16)
+        (source,) = helion_sources(lambda a, b: a.relu() @ b.abs(), a, b)
+        dot = source.index("torch.addmm(")
+        self.assertLess(source.index("torch.relu("), dot)
+        self.assertLess(source.index("torch.abs("), dot)
+        self.assertNotIn(".expand(", source)
+
+    def test_bmm_scales_over_flattened_heads(self):
+        def fn(x, y, scale):
+            q = (x * scale).transpose(1, 2).flatten(0, 1)
+            k = (y * 0.25).transpose(1, 2).flatten(0, 1)
+            return torch.bmm(q, k.mT)
+
+        scale = cuda_tensor(3, 1, dtype=torch.bfloat16)
+        for m, n in ((128, 256), (1, 256), (128, 1)):
+            with self.subTest(m=m, n=n):
+                x = cuda_tensor(2, m, 3, 64, dtype=torch.bfloat16)
+                y = cuda_tensor(2, n, 3, 64, dtype=torch.bfloat16)
+                (source,) = helion_sources(fn, x, y, scale)
+                self.assertIn("tile_z.index % 3", source)
+                self.assertIn("// 3", source)
+                self.assertRegex(source, r"torch\.(?:baddbmm|bmm)\(")
+
+    def test_bmm_over_flattened_heads(self):
+        def scores(q, k):
+            q = F.gelu(q.transpose(1, 2)).flatten(0, 1)
+            k = (k.transpose(1, 2) * 0.3).flatten(0, 1)
+            return torch.bmm(q, k.mT)
+
+        q = cuda_tensor(2, 128, 3, 64, dtype=torch.float16)
+        k = cuda_tensor(2, 4096, 3, 64, dtype=torch.float16)
+        gelu, dot = helion_sources(scores, q, k)
+        self.assertIn("torch.erf(", gelu)
+        self.assertNotIn("torch.erf(", dot)
+        self.assertIn("0.3", dot)
+        self.assertIn("torch.baddbmm(", dot)
+
+    def test_returned_operand_is_computed_once(self):
+        def fn(a, b):
+            x = a.relu()
+            return x, x @ b
+
+        a = cuda_tensor(128, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 384, dtype=torch.bfloat16)
+        operand, dot = helion_sources(fn, a, b)
+        self.assertIn("hl.tile(32768)", operand)
+        self.assertIn("torch.relu(", operand)
+        self.assertIn("torch.addmm(", dot)
+        self.assertNotIn("torch.relu(", dot)
 
 
 class TestMatmulPlan(TestCase):

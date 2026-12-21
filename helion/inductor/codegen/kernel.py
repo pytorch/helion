@@ -1225,6 +1225,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.segment_pass = 0
         self.segment_passes: dict[int, int] = {}
 
+    @staticmethod
+    def _split_iteration_ranges(
+        groups: Iterable[sympy.Expr], lengths: Sequence[Sequence[sympy.Expr]]
+    ) -> tuple[
+        list[list[sympy.Expr]], list[list[Callable[[list[sympy.Expr]], sympy.Expr]]]
+    ]:
+        # A fused producer of [M, K] may have one flat loop spanning
+        # [M, 1, K]. The restored unit axis has no loop variable.
+        groups = list(groups)
+        ranges, getters = SIMDKernel._split_iteration_ranges(
+            [size for size in groups if size != 1], lengths
+        )
+        nonunit = iter(ranges)
+        return [next(nonunit) if size != 1 else [] for size in groups], getters
+
     def dot_axes(self) -> tuple[str, str]:
         """The axes of the dot's rows and columns: (y, x), or (x, y) where the loop
         order Inductor picks from the output's layout puts the rows on x
