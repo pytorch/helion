@@ -2641,6 +2641,20 @@ class Backend(abc.ABC):
         """
         return self.function_decorator
 
+    def scope_inductor_kernel_globals(
+        self,
+        fn: ast.FunctionDef,
+        original_name: str,
+        renamed_globals: Mapping[str, str],
+    ) -> None:
+        """Scope a device kernel's globals in Inductor's namespaced wrapper.
+
+        Most backends resolve the renamed names from the wrapper's module. A
+        backend whose launcher interprets the device body may bind metadata
+        with the original names instead.
+        """
+        return None
+
     @property
     @abc.abstractmethod
     def constexpr_type(self) -> str:

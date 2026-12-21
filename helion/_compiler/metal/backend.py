@@ -3,6 +3,7 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import functools
 import itertools
@@ -58,7 +59,6 @@ from .thread_counts import serialize_auto_threads
 from .thread_counts import shrink_tile_threads
 
 if TYPE_CHECKING:
-    import ast
     from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Mapping
@@ -1176,6 +1176,47 @@ class MetalBackend(Backend):
     @property
     def function_decorator(self) -> str:
         return "metal_jit"
+
+    def scope_inductor_kernel_globals(
+        self,
+        fn: ast.FunctionDef,
+        original_name: str,
+        renamed_globals: Mapping[str, str],
+    ) -> None:
+        from .lane_reduction import ALIAS_CHECKS_PREFIX
+
+        # The MSL translator reads the device body as data. Keep its symbols
+        # and the compiler metadata in the same namespace, even when the
+        # surrounding Python module contains several generated kernels.
+        original = {new: old for old, new in renamed_globals.items()}
+        for stmt in fn.body:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and node.id in original:
+                    node.id = original[node.id]
+        alias_key = f"{ALIAS_CHECKS_PREFIX}{original_name}"
+        metadata = {
+            f"{ALIAS_CHECKS_PREFIX}{fn.name}" if k == alias_key else k: v
+            for k, v in renamed_globals.items()
+        }
+        metadata_dict = ast.Dict(
+            keys=[ast.Constant(key) for key in metadata],
+            values=[ast.Name(id=name, ctx=ast.Load()) for name in metadata.values()],
+        )
+        for i, decorator in enumerate(fn.decorator_list):
+            if (
+                isinstance(decorator, ast.Name)
+                and decorator.id == self.function_decorator
+            ):
+                call = ast.Call(
+                    func=ast.Name(id=self.function_decorator, ctx=ast.Load()),
+                    args=[],
+                    keywords=[ast.keyword(arg="metadata", value=metadata_dict)],
+                )
+                fn.decorator_list[i] = ast.fix_missing_locations(
+                    ast.copy_location(call, decorator)
+                )
+                return
+        raise AssertionError("missing Metal device decorator")
 
     @property
     def constexpr_type(self) -> str:
