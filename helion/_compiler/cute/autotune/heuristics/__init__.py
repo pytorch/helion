@@ -238,6 +238,7 @@ from .cute_row_packets import CuteFlooredPacketRowHeuristic
 from .cute_row_packets import CuteLaneSplitCtaRowHeuristic
 from .cute_row_packets import CuteLaneSplitRowHeuristic
 from .cute_row_packets import CuteLooplessVectorRowHeuristic
+from .cute_row_packets import CuteWideRowReloadHeuristic
 from .cute_row_packets import row_packet_seed_configs
 from .cute_row_resident import register_row_resident_coverage
 from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
@@ -988,6 +989,12 @@ def postprocess_seed_configs(
     if streamed is not None:
         configs.append(streamed)
         env.config_spec.autotuner_heuristics.append(CuteEvictFirstRowsHeuristic.name)
+    # The reload seed reuses the rolled layout of the reduction tile family.
+    if CuteReductionTileHeuristic.name in env.config_spec.autotuner_heuristics:
+        reload_seed = CuteWideRowReloadHeuristic.get_seed_config(env, device_ir)
+        if reload_seed is not None:
+            configs.append(reload_seed)
+            env.config_spec.autotuner_heuristics.append(CuteWideRowReloadHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
