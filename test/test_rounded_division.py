@@ -43,7 +43,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing.cute_codegen import cpu_bind
-from helion._testing.cute_codegen import cuda_fake
+from helion._testing.cute_codegen import device_inputs
 from helion._testing.cute_thread_program import run_cute_thread_program
 from helion._testing.floor_division import floor_division_operands
 from helion._testing.floor_division import floor_divisions
@@ -409,13 +409,7 @@ def _render(
             if fn is _addcdiv:
                 args = (x, x, y)
             stack.enter_context(cpu_render_target(fake_device_sm_count=148))
-            stack.enter_context(
-                patch(
-                    "helion._compiler.triton.backend.TritonBackend"
-                    ".normalize_input_fake_tensor",
-                    new=cuda_fake,
-                )
-            )
+            stack.enter_context(device_inputs(TritonBackend))
         else:
             stack.enter_context(cpu_render_target())
         bound = cpu_bind(helion.kernel(fn, static_shapes=True, **settings), args)
