@@ -48,6 +48,7 @@ KERNELS = [
     "layer_norm",
     "sum_cute",
     "softmax",
+    "bmm_cute",
     "scaled_mm",
     "scale_mm_cute",
     "nvfp4_gemv",
