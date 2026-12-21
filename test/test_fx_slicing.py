@@ -1,7 +1,8 @@
-"""Unit tests for generic FX axis-slicing, and slot-pinning primitives."""
+"""Unit tests for generic FX axis-slicing, carry-slot splitting, and slot-pinning primitives."""
 
 from __future__ import annotations
 
+import operator
 import re
 from typing import TYPE_CHECKING
 from typing import Literal
@@ -11,8 +12,11 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.device_function import MEMORY_OP_SLOT_OVERRIDE_META
+from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._compiler.device_ir import codegen_memory_op_fact_pairs
 from helion._compiler.device_ir import snapshot_memory_op_slots
+from helion._compiler.indexing_strategy import SLICE_RDIM_BLOCK_IDS_META
 from helion._compiler.triton._fx_slicing import allocate_private_subtile_rdim
 from helion._compiler.triton._fx_slicing import attach_untouched_memory_op_slots
 from helion._compiler.triton._fx_slicing import can_slice_elementwise_step
@@ -27,11 +31,15 @@ from helion._compiler.triton._fx_slicing import has_intervening_impure_ops
 from helion._compiler.triton._fx_slicing import is_fresh_non_aliasing_host_tensor
 from helion._compiler.triton._fx_slicing import loads_safe_to_relocate_to
 from helion._compiler.triton._fx_slicing import store_operands_dominate
+from helion._compiler.triton._loop_partition import analyze_for_loop_carry_slot
+from helion._compiler.triton._loop_partition import iter_for_loop_carry_slots
+from helion._compiler.triton._loop_partition import split_for_loop_carry_slot
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
+from helion.language import _tracing_ops
 from helion.language import matmul_ops
 from helion.language import memory_ops
 
@@ -88,6 +96,31 @@ def _stack_and_while_slots(
             it = it + 1
         out[row, :] = acc
     return out
+
+
+def _multi_carry_for_loop(
+    x: torch.Tensor, bias: torch.Tensor, seqlen: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    b, d, n = x.shape
+    d = hl.specialize(d)
+    final_s = torch.empty([b, d, n], dtype=torch.bfloat16)
+    scalar_out = torch.empty([b, n], dtype=torch.float32)
+    for tile_b, tile_n in hl.tile([b, n], block_size=[1, None]):
+        ib = tile_b.id
+        bv = bias[tile_n].to(torch.float32)
+        s = hl.zeros([d, tile_n], dtype=torch.float32)
+        c2 = hl.zeros([tile_n], dtype=torch.float32)
+        for t_i in hl.tile(seqlen, block_size=16):
+            s = (
+                bv[None, :] * 0.1
+                + s * 0.5
+                + x[ib, :, tile_n].to(torch.float32)
+                + (t_i.id * 0.0)
+            )
+            c2 = c2 + 1.0
+        final_s[ib, :, tile_n] = s.to(torch.bfloat16)
+        scalar_out[ib, tile_n] = c2
+    return final_s, scalar_out
 
 
 def _fresh_tensor_kernel(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -400,6 +433,182 @@ def test_memory_op_slot_pinning_stack_and_while_visits() -> None:
             code_pinned = bound.to_code(cfg)
 
         assert code_pinned == code_baseline
+
+
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("tests ForLoopGraphInfo carry-slot splitting")
+def test_split_for_loop_carry_slot() -> None:
+    """Splitting a carry shifts trailing getitems and preserves store slots."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(_multi_carry_for_loop, static_shapes=True),
+            (
+                torch.empty(2, 128, 64, dtype=torch.bfloat16),
+                torch.empty(64, dtype=torch.bfloat16),
+                32,
+            ),
+        )
+        assert bound.host_function is not None
+        with bound.env, bound.host_function:
+            rdim_64 = allocate_private_subtile_rdim(bound.env, 64)
+
+        def _split_carry(device_ir: object, _config: helion.Config) -> None:
+            from helion._compiler.device_ir import DeviceIR
+
+            assert isinstance(device_ir, DeviceIR)
+            slots = snapshot_memory_op_slots(device_ir)
+            root_info = device_ir.graphs[device_ir.root_ids[0]]
+            parent_graph = root_info.graph
+            loop_node = next(
+                n
+                for n in parent_graph.nodes
+                if n.op == "call_function" and n.target is _tracing_ops._for_loop
+            )
+            body_info = device_ir.graphs[loop_node.args[0]]
+            assert isinstance(body_info, ForLoopGraphInfo)
+            body_graph = body_info.graph
+            carries = iter_for_loop_carry_slots(loop_node, body_info)
+            assert len(carries) == 2
+            arg_idx, slot_idx, init_node, ph_node, ret_node = carries[0]
+            # Read-only captured `bv` precedes `s` in loop_node.args[3] (arg_idx=1, slot_idx=0).
+            assert arg_idx == 1
+            assert slot_idx == 0
+
+            # Mismatched _phi(other_init, gi) must be rejected by analyze_for_loop_carry_slot.
+            gi_node = next(
+                u
+                for u in loop_node.users
+                if u.op == "call_function"
+                and u.target is operator.getitem
+                and u.args[1] == slot_idx
+            )
+            with parent_graph.inserting_after(gi_node):
+                bogus_phi = parent_graph.call_function(
+                    _tracing_ops._phi, (carries[1][2], gi_node)
+                )
+            assert (
+                analyze_for_loop_carry_slot(
+                    bound.env,
+                    parent_graph,
+                    loop_node,
+                    body_info,
+                    slot_idx,
+                    init_node,
+                    ph_node,
+                    ret_node,
+                    0,
+                    128,
+                    arg_idx=arg_idx,
+                )
+                is None
+            )
+            parent_graph.erase_node(bogus_phi)
+
+            iface = analyze_for_loop_carry_slot(
+                bound.env,
+                parent_graph,
+                loop_node,
+                body_info,
+                slot_idx,
+                init_node,
+                ph_node,
+                ret_node,
+                0,
+                128,
+                arg_idx=arg_idx,
+            )
+            assert iface is not None
+            assert iface.arg_idx == 1
+            assert iface.slot_idx == 0
+            assert len(iface.post_loop_stores) == 1
+
+            def _body_rewriter(
+                sliced_phs: list[torch.fx.Node], sliced_svars: list[torch.fx.Node]
+            ) -> list[torch.fx.Node]:
+                out_rets: list[torch.fx.Node] = []
+                with body_graph.inserting_before(ret_node):
+                    for idx, start in enumerate((0, 64)):
+                        s_map = {
+                            iface.s_var: sliced_svars[idx],
+                            ph_node: sliced_phs[idx],
+                        }
+                        out_rets.append(
+                            clone_sliced_node(
+                                bound.env,
+                                body_graph,
+                                ret_node,
+                                0,
+                                128,
+                                start,
+                                start + 64,
+                                rdim_64,
+                                s_map,
+                                {},
+                                slots,
+                            )
+                        )
+                return out_rets
+
+            split_for_loop_carry_slot(
+                bound.env,
+                device_ir,
+                parent_graph,
+                loop_node,
+                body_info,
+                slot_idx,
+                init_node,
+                ph_node,
+                iface,
+                64,
+                rdim_64,
+                _body_rewriter,
+                slots,
+            )
+            # Second carry's getitem index must have shifted from 1 -> 2.
+            getitem_indices = sorted(
+                u.args[1]
+                for u in loop_node.users
+                if u.op == "call_function" and u.target is operator.getitem
+            )
+            assert getitem_indices == [0, 1, 2]
+
+            sliced_stores = [
+                n
+                for n in parent_graph.nodes
+                if n.op == "call_function"
+                and n.target is memory_ops.store
+                and SLICE_RDIM_BLOCK_IDS_META in n.meta
+            ]
+            assert len(sliced_stores) == 2
+            orig_pstore = iface.post_loop_stores[0]
+            for store in sliced_stores:
+                assert store.meta[SLICE_RDIM_BLOCK_IDS_META] == {
+                    orig_pstore.slice_pos: rdim_64.block_id
+                }
+                assert (
+                    store.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+                    == slots[orig_pstore.store_node]
+                )
+
+            attach_untouched_memory_op_slots(device_ir, slots)
+            finalize_rewritten_graphs(device_ir, [root_info, body_info])
+
+        with (
+            patch.object(
+                bound.env.backend, "rewrite_codegen_graphs", side_effect=_split_carry
+            ),
+            patch.object(
+                bound.env.backend,
+                "inactive_reduction_block_ids",
+                side_effect=lambda fn: compute_inactive_reduction_block_ids(
+                    fn, {rdim_64.block_id}, {rdim_64.block_id}
+                ),
+            ),
+        ):
+            code = bound.to_code(helion.Config(block_sizes=[32]))
+
+        assert "tl.store" in code
+        assert "bias" in code
 
 
 @skipUnlessBackends(["triton"])

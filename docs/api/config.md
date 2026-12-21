@@ -318,7 +318,9 @@ settings between configurations.
 `dot_subtile_size` partitions an eligible 2D intermediate shared by two
 `hl.dot` operations. For example, `helion.Config(dot_subtile_size=64)`
 splits a shared dimension of 256 into four independent pieces. The producer
-computes separate output tiles and the consumer accumulates across them.
+computes separate output tiles and the consumer accumulates across them. A
+loop-carried state stays partitioned across iterations; the kernel does not
+need to gather pieces from a full state tensor.
 
 The size is a width in elements, not a split factor like `epilogue_subtile`.
 Omitting the key or setting it to `None` disables partitioning.

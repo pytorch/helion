@@ -1194,7 +1194,8 @@ class Config(Mapping[str, object]):
             epilogue_subtile: Split factor for the epilogue (post-matmul pointwise + store) along
                 the N dimension. None = disabled (default), valid values are 2 or 4.
             dot_subtile_size: Triton backend only. Subtile width (power of two >= 16)
-                used to split the shared dimension of eligible direct dot pairs. None = disabled (default).
+                used to split the shared dimension of eligible direct or loop-carried
+                dot pairs. None = disabled (default).
             xcd_remap: AMD CDNA only. Remap program IDs into contiguous per-XCD regions to
                 improve L2 locality on multi-XCD GPUs (MI300/MI350). Supported for pid_type
                 "flat", "persistent_blocked", and "persistent_interleaved"; composes with
