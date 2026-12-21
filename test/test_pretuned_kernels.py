@@ -399,6 +399,40 @@ def test_flash_mla_gb300_sweep_compiles_its_recorded_controls() -> None:
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
+    name = "rms_norm_fwd_cute"
+    entry = _import_pretuned_kernel_module(name)
+    assert entry.rms_norm_fwd_cute.fn is import_example("rms_norm").rms_norm_fwd.fn
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    select = _import_pretuned_heuristic(name, "sm103").autotune_rms_norm_fwd_cute
+
+    def tensor(shape: tuple[int, ...], offset: int = 0) -> SimpleNamespace:
+        return SimpleNamespace(
+            shape=shape,
+            device=torch.device("cuda"),
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 4096 + offset,
+        )
+
+    for shape in entry.SHAPES:
+        x = tensor(shape)
+        weight = tensor((shape[1],))
+        selected = select(x, weight)
+        assert selected is not None
+        assert select(x, weight, 1e-6) == selected
+    x = tensor((16384, 3072))
+    weight = tensor((3072,))
+    assert select(tensor((128, 3072)), weight, 1e-6) is None
+    assert select(x, tensor((3072,), 2), 1e-6) is None
+    assert select(x, tensor((1, 3072)), 1e-6) is None
+    weight.dtype = torch.float32
+    assert select(x, weight, 1e-6) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 def test_sum_cute_selects_only_measured_inputs() -> None:
     module = _import_pretuned_kernel_module("sum_cute")
     heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
@@ -430,6 +464,28 @@ def test_sum_cute_selects_only_measured_inputs() -> None:
     assert select(sample(shape, offset=4)) is None
     assert select(sample((8192, 4096), offset=16)) is None
     assert select(sample((1, shape[1]))) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_bmm_cute_selects_the_two_measured_layouts() -> None:
+    name = "bmm_cute"
+    module = _import_pretuned_kernel_module(name)
+    assert module.bmm_cute.fn is import_example("bmm").bmm.fn
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    select = _import_pretuned_heuristic(name, "sm103").autotune_bmm_cute
+    a = torch.empty(16, 512, 1024, dtype=torch.bfloat16)
+    b = torch.empty(16, 1024, 768, dtype=a.dtype)
+    assert select(a, b)["tcgen05_warp_spec_ab_load_warps"] == 2
+    assert select(a, b.mT.contiguous().mT)["tcgen05_warp_spec_ab_load_warps"] == 1
+    assert select(a[:8], b[:8]) is None
+    assert (
+        select(a, torch.empty_strided(b.shape, (1024 * 769, 769, 1), dtype=a.dtype))
+        is None
+    )
+    misaligned = torch.empty(a.numel() + 1, dtype=a.dtype)[1:].view_as(a)
+    assert select(misaligned, b) is None
 
 
 def _norm_bwd_arguments(
@@ -3133,6 +3189,23 @@ class TestPretunedCuteCodegen(TestCase):
         module = _import_pretuned_kernel_module(name)
         module.correctness_check()
 
+    def test_bmm_cute(self) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("bmm_cute")
+        module.bmm_cute.reset()
+        with patch.object(
+            module._example_kernel,
+            "default_autotuner_fn",
+            side_effect=AssertionError("a measured BMM layout searched"),
+        ):
+            module.correctness_check()
+        select = _import_pretuned_heuristic("bmm_cute", "sm103").autotune_bmm_cute
+        for layout, bound in zip(
+            module._LAYOUTS, module.bmm_cute._bound_kernels.values(), strict=True
+        ):
+            expected = helion.Config.from_dict(select(*module._inputs(layout)))
+            self.assertEqual(bound._config, expected)
+
     def test_projection_rotary(self) -> None:
         self._run_tcgen05_fragment_epilogue_correctness("projection_rotary")
 
@@ -3211,30 +3284,38 @@ class TestPretunedCuteCodegen(TestCase):
     @onlyBackends(["cute"])
     def test_sum_cute(self) -> None:
         """Exercise the padded 3,072-column row without online tuning."""
-        self._check_sum_cute(remaining=False)
+        self._check_gb300_rows("sum_cute", remaining=False)
 
     @pytest.mark.slow
     @onlyBackends(["cute"])
     def test_sum_cute_other_shapes(self) -> None:
         """Check all other saved row sums against FP64 with no search."""
-        self._check_sum_cute(remaining=True)
+        self._check_gb300_rows("sum_cute", remaining=True)
 
-    def _check_sum_cute(self, *, remaining: bool) -> None:
+    @onlyBackends(["cute"])
+    def test_rms_norm_fwd_cute(self) -> None:
+        self._check_gb300_rows("rms_norm_fwd_cute", remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_rms_norm_fwd_cute_other_shapes(self) -> None:
+        self._check_gb300_rows("rms_norm_fwd_cute", remaining=True)
+
+    def _check_gb300_rows(self, name: str, *, remaining: bool) -> None:
         _require_table_gpu(self, "sm103")
-        module = _import_pretuned_kernel_module("sum_cute")
-        module.sum_cute.reset()
+        module = _import_pretuned_kernel_module(name)
+        kernel = getattr(module, name)
+        kernel.reset()
         with patch.object(
             module._example_kernel,
             "default_autotuner_fn",
-            side_effect=AssertionError("a measured row sum searched"),
+            side_effect=AssertionError(f"a measured {name} input searched"),
         ):
             shapes = [s for s in module.SHAPES if (s[1] != 3072) == remaining]
             self.assertTrue(shapes)
             module.correctness_check(shapes)
-        heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
-        for shape, bound in zip(
-            shapes, module.sum_cute._bound_kernels.values(), strict=True
-        ):
+        heuristic = _import_pretuned_heuristic(name, "sm103")
+        for shape, bound in zip(shapes, kernel._bound_kernels.values(), strict=True):
             expected = helion.Config.from_dict(heuristic._CUTE_CONFIGS[shape])
             self.assertEqual(
                 bound._config, bound.config_spec.normalized_config(expected)

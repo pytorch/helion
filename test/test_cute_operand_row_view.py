@@ -38,6 +38,7 @@ from helion._compiler.cute import cute_mma
 from helion._compiler.cute import grouped_row_placement
 from helion._compiler.cute import target_facts
 from helion._compiler.cute import thread_budget
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.grouped_prefix_adaptive_n import (
     grouped_prefix_adaptive_n_analysis_eligible,
 )
@@ -62,7 +63,6 @@ from helion._testing import cpu_render_target
 from helion._testing import cute_epilogue
 from helion._testing import cute_worklist_program as wp
 from helion._testing import default_cute_mma_support
-from helion._testing.cute_codegen import cuda_fake
 from helion._testing.cute_codegen import require_cute_codegen
 from helion._testing.cute_device_layout import device_layout_table
 from helion._testing.far_tensors import apart
@@ -1874,9 +1874,11 @@ def _a_second_device(placed: list[tuple[int, ...]] | None = None):
     leaves the call's tensors, and with them the kernel's key, what they
     are for a call on one device: a key holds no device index."""
 
-    def home(backend: object, tensor: torch.Tensor) -> torch.Tensor:
+    normalize = CuteBackend.normalize_input_fake_tensor
+
+    def home(backend: CuteBackend, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type != "meta" and tuple(tensor.shape) not in (placed or ()):
-            return cuda_fake(backend, tensor)
+            return normalize(backend, tensor)
         assert isinstance(tensor, FakeTensor)
         with torch._C._DisableTorchDispatch():
             meta = torch.empty_strided(
@@ -1884,10 +1886,7 @@ def _a_second_device(placed: list[tuple[int, ...]] | None = None):
             )
         return FakeTensor(tensor.fake_mode, meta, torch.device("cuda:1"))
 
-    with patch(
-        "helion._compiler.cute.backend.CuteBackend.normalize_input_fake_tensor",
-        new=home,
-    ):
+    with patch.object(CuteBackend, "normalize_input_fake_tensor", home):
         yield
 
 

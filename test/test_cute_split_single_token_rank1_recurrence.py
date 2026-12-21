@@ -15,10 +15,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 import helion
+from helion._compiler.cute.backend import CuteBackend
 from helion._testing import onlyBackends
+from helion._testing.cute_codegen import device_inputs
 import helion.language as hl
 from helion.language._tracing_ops import _get_symnode
 
@@ -146,18 +147,6 @@ _precise_split_t1 = helion.kernel(
 )
 
 
-def _to_cuda_fake_tensor(_backend: object, tensor: torch.Tensor) -> torch.Tensor:
-    assert isinstance(tensor, FakeTensor)
-    with torch._C._DisableTorchDispatch():
-        elem = torch.empty_strided(
-            tensor.size(),
-            tensor.stride(),
-            dtype=tensor.dtype,
-            device="meta",  # @ignore-device-lint
-        )
-    return FakeTensor(tensor.fake_mode, elem, torch.device("cuda"))
-
-
 def _inputs(
     *,
     width: int = 128,
@@ -226,12 +215,7 @@ def _compile_with_production_hooks(
                 return_value=torch.device("cuda"),
             )
         )
-        stack.enter_context(
-            patch(
-                "helion._compiler.cute.backend.CuteBackend.normalize_input_fake_tensor",
-                new=_to_cuda_fake_tensor,
-            )
-        )
+        stack.enter_context(device_inputs(CuteBackend))
         stack.enter_context(
             patch(
                 "helion.runtime.kernel.target_device_capability",
