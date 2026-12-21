@@ -928,6 +928,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     isinstance(lhs, torch.Tensor) and isinstance(rhs, torch.Tensor)
                 ):
                     continue
+                if candidate.dual_b is not None and candidate.dual_b.shared_rhs:
+                    lhs, rhs = rhs.mT, lhs.mT
                 # Operand analysis may prove an FP32 upcast lossless.
                 # Search must use the same source dtype as MMA codegen;
                 # these are fake values, not changes to the FX inputs.
@@ -1647,6 +1649,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 member_major=tcgen05_member_major(candidate),
                 member_major_offered=tcgen05_member_major_offered(candidate),
                 dual_b_count=2 if is_dual_b else 1,
+                dual_b_shared_rhs=dual_b is not None and dual_b.shared_rhs,
                 dual_b_has_preact=dual_b_has_preact,
                 dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
                 dual_b_interleaved_only=dual_b_interleaved_only,

@@ -297,6 +297,9 @@ class CuteTcgen05Config:
         # kernel's K-loop carries two contractions sharing A lowered into one
         # ``2 * block_n``-wide tcgen05 UMMA; 1 otherwise.
         self.dual_b_count: int = 1
+        # A pair A0 @ B, A1 @ B shares B.T in the stacked orientation.
+        # Its program grid is (N, M) unless swap-AB cancels the transpose.
+        self.dual_b_shared_rhs: bool = False
         self.dual_b_has_preact: bool = False
         self.dual_b_preact_dtype_bytes: int = 0
         self.dual_b_interleaved_only: bool = False

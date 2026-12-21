@@ -13423,6 +13423,19 @@ def normalize_strategy(
         config.get("tcgen05_cluster_m", 1),
         config.get("tcgen05_cluster_n", 1),
     )
+    # A shared-RHS pair walks [N, M] in the program. A multicast cluster
+    # must vary physical N, so its peers share the same A (= B.T) tile.
+    if (
+        state.dual_b_shared_rhs
+        and not state.swap_ab
+        and cluster_shape[1] != 1
+        and config.get("l2_groupings", [1]) != [1]
+    ):
+        # The grouped decoder forms N peers on its second PID axis.
+        # Our second axis is M, so leave the physical cluster walk alone.
+        if not fix_invalid:
+            raise InvalidConfig("shared-RHS multicast requires l2_groupings=[1]")
+        config["l2_groupings"] = [1]
     # The clustered scheduler binds physical M/N dimensions to work-tile
     # coordinates 0/1. Reordering is safe for a single CTA, but clustered
     # scheduling must become block-ID-aware before those coordinates move.

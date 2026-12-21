@@ -405,6 +405,25 @@ def test_dual_b_2cta_codegen_and_seeds(layout: str) -> None:
         assert "tcgen05_dual_t2r" in src
 
 
+def test_dual_b_shared_left_respects_loop_order() -> None:
+    x = torch.empty(128, 512, dtype=torch.bfloat16)
+    wg = torch.empty(1536, 512, dtype=x.dtype)
+    with gb300_target():
+        bound = _glu_silu._bind_isolated((x, wg, torch.empty_like(wg)))
+        config = helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=2,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+            loop_orders=[[1, 0]],
+        )
+        src = bound.to_triton_code(config)
+        assert "PersistentTileSchedulerParams(((1536 + _BLOCK_SIZE_1" in src
+
+
 def test_dual_b_seeded_variants_clc_bk128_and_split_k() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         # Prefill: verify CLC-persistent and bk=128 seeds render cleanly.

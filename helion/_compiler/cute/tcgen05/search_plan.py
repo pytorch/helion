@@ -2612,6 +2612,7 @@ def enable_cute_tcgen05_search(
     member_major: bool = False,
     member_major_offered: bool = False,
     dual_b_count: int = 1,
+    dual_b_shared_rhs: bool = False,
     dual_b_has_preact: bool = False,
     dual_b_preact_dtype_bytes: int = 0,
     dual_b_interleaved_only: bool = False,
@@ -2749,6 +2750,7 @@ def enable_cute_tcgen05_search(
         max_search_m = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
     spec.tcgen05.search_enabled = True
     spec.tcgen05.dual_b_count = dual_b_count
+    spec.tcgen05.dual_b_shared_rhs = dual_b_shared_rhs
     spec.tcgen05.dual_b_has_preact = dual_b_has_preact
     spec.tcgen05.dual_b_preact_dtype_bytes = dual_b_preact_dtype_bytes
     spec.tcgen05.dual_b_interleaved_only = dual_b_interleaved_only
