@@ -1,6 +1,6 @@
 ---
 name: cute-hillclimb
-description: Iteratively optimize a Helion kernel under HELION_BACKEND=cute until it matches or beats the best available baseline — via general backend/autotuner changes (knobs and seeds, not kernel-specific hacks) — then clean up history and report before/after numbers.
+description: Optimize a Helion kernel under HELION_BACKEND=cute through general compiler and autotuner changes. Verify against the fastest baseline, publish successful public kernels with their tuned configs, and check for regressions in earlier kernels.
 hooks:
   Stop:
     - hooks:
@@ -8,7 +8,7 @@ hooks:
           command: python3 "$CLAUDE_PROJECT_DIR/.claude/skills/cute-hillclimb/scripts/check_goal.py" --gate
 ---
 
-Your task is to improve the performance of a specific Helion kernel (with `HELION_BACKEND=cute`) until it matches the state of the art. Limit your changes to the Helion CuTe backend and autotuner; do not make changes to the Helion frontend language. Make your changes as general as possible, so optimizations are likely to apply to many different kernels — don't over-specialize to one specific kernel. When you hit a meaningful choice (e.g. A is better for one kernel and B is better for another), add an autotuner knob so we can find the answer automatically. Avoid hardcoding shape- or kernel-specific heuristics. The one place heuristics are OK is autotuner seeds: a seed gives the autotuner a head start without hardcoding the choice. If the CuTe backend's design is a limiting factor, feel free to change the design and refactor.
+Your task is to improve the performance of a specific Helion kernel (with `HELION_BACKEND=cute`) until it matches the state of the art. Limit compiler changes to the CuTe backend and autotuner. Keep the Helion language unchanged. Make your changes as general as possible, so optimizations are likely to apply to many different kernels — don't over-specialize to one specific kernel. When you hit a meaningful choice (e.g. A is better for one kernel and B is better for another), add an autotuner knob so we can find the answer automatically. Avoid hardcoding shape- or kernel-specific heuristics. The one place heuristics are OK is autotuner seeds: a seed gives the autotuner a head start without hardcoding the choice. If the CuTe backend's design is a limiting factor, feel free to change the design and refactor.
 
 # Goal contract — do not stop early
 
@@ -46,6 +46,18 @@ Each of these has produced a convincing-but-fake regression on this hardware; gu
 - **One config per process.** `kernel.bind(args)` memoizes by args: binding the same kernel+args twice returns the same object, so a second `set_config` clobbers the first and an in-process A/B silently measures one config twice. Compare configs in separate processes.
 - **Background runs re-read the working tree.** Benchmark and autotune subprocesses import the repo at spawn time, so editing compiler sources or running `git checkout`/`stash` while a background run is live corrupts or crashes it. Freeze the tree for the duration; do bisections and side experiments in a separate `git worktree`.
 - **Small-shape readings can be bimodal.** Kernels in the tens-of-µs range can flip between two stable do_bench readings (up to ~2× apart) across processes, even when profilers show identical kernels. Anchor every probe batch with a re-run of a known-good config and discard the batch if the anchor moved; never act on a single reading.
+
+## Check previously tuned kernels
+
+Before handing off a stack that changes the compiler, runtime or autotuner, run `python scripts/pretuned_codegen.py compare` once on the finished stack for each target with records. The default is B200. Use `--hardware gb300` for GB300. During development, use `--kernels softmax,scale_mm_cute` to investigate specific kernels. This is a local CPU check. It adds no per-PR benchmark.
+
+The script compares recorded launches against the merge base with `origin/main`. It uses fixed configs and compares generated source, imported helpers and compiler dependencies. It cannot establish numerical correctness, runtime speed or what a fresh search selects.
+
+- `IDENTICAL` means the comparable launches matched. Read the coverage notes for stale or missing records, unsupported devices and launches the CPU could not reproduce. A new kernel has no before measurement in the base.
+- On `DIFFERENT`, inspect the diffs and changed modules. Retime affected kernels on their hardware. If the hardware is unavailable, name the unmeasured kernels and the missing coverage in the PR.
+- On `INCOMPLETE`, investigate the failed comparisons and rerun. Report any remaining gaps explicitly.
+
+For timings, claim one idle GPU through the board for both worktrees. Alternate the base and candidate on that GPU. In each checkout run `env -u HELION_BACKEND python pretuned_kernels/run.py --kernels <names> --output <unique-path>` with a separate output under `artifacts/<run-name>/` for every run. Check for skipped kernels, errors and missing baselines. Fix confirmed regressions before handoff. For search changes, also verify the affected selection with fresh full searches.
 
 ## Commit your work as you go
 
@@ -105,19 +117,32 @@ It applies the goal contract mechanically: every variant's ratio must be >= 0.99
 
 GOAL MET is a floor, not a ceiling: once the checker passes, go above and beyond — spend some time pushing the speedups higher still (remaining backlog ideas, structural tricks the baseline has that you haven't adopted), and move on to Step 4 only after all good performance leads are explored. Otherwise go back to Step 2 and attack the worst failing variant. A gap that persists on a subset of variants (often the largest shapes, which should be the easiest to saturate) means the backend is missing a capability the baseline has; the fix is usually structural, not another knob sweep. Keep looping until the checker passes (the goal contract lists the only legitimate exits).
 
-## Step 4: Clean up git history
+## Step 4: Publish each successful kernel
+
+After the goal check passes, add **every successfully tuned public kernel** to `pretuned_kernels/` as part of the hillclimb. Extend the existing entry for that kernel and backend when possible. Keep private code, data, exploratory configs and held-out evaluation cases out of the submission.
+
+1. Follow `pretuned_kernels/README.md`. Keep a single kernel definition. For an existing example, reuse the wrapper in `pretuned_kernels/_example_kernel.py` as in `rms_norm_bwd_cute`. For a standalone kernel, define it beside its heuristic with `@helion.aot_kernel(backend="cute", ...)`. Preserve the settings used for tuning.
+2. Check in the winning configs from the verified cold searches for the measured hardware and shapes. Guard their inputs and preserve the fallback for other shapes. Add a correctness test that exercises the saved config.
+3. Provide a `main()` that measures the tuned shapes against the named baselines. Register the entry once in `KERNELS` in `pretuned_kernels/run.py` and update the README. The nightly and manual benchmark workflows use this list on supported runners. Ordinary PR tests cover correctness separately.
+4. Run the registered benchmark on the target GPU through the board, with `HELION_BACKEND` unset. Check that it uses the saved configs and reproduces the final performance within noise. Save the JSON under `artifacts/<run-name>/`. Record or refresh launch data on that device as described in the README. Inspect the record for skipped launches and private data before committing it. If the device lacks a CPU model, report the gap.
+
+Commit the entry with its tests above any compiler changes it needs. Include the kernel name, shapes, device, baselines and measured speedup in the PR description.
+
+## Step 5: Clean up git history
 
 You should now have a git history (relative to `origin/main`) of all the optimization work. Rewrite this history into clear logical chunks with good commit messages:
 
-- All benchmarking/baseline changes go in a single commit at the start of the history.
-- Planning files, plots, and anything else that should not be submitted upstream go in a single `[noland]` commit at the end of the history; these files must not be referenced by other commits. Raw benchmark artifacts, autotuner configs, and the goal file stay uncommitted under `artifacts/` (save the final checker output there too).
+- Put shared benchmark harnesses and baselines before the optimizations that use them. Put each published pretuned entry, including its benchmark, verified configs and launch records, after the changes it needs.
+- Keep raw search logs, exploratory configs, timing files, plans and the goal file under `artifacts/`. Preserve the final checker output there.
 - Group the remaining work into logical pieces that are easy to review. Avoid numerous small commits, but use your best judgment.
 - Prefix CuTe backend commits with `[cutedsl]`.
+- Each commit message is a pull request description. Near its top it says which kernels the commit makes faster and by how much: before and after against the baseline, with the shapes and the GPU, or that the commit changes no performance on its own.
+- Summarize the stack comparison in a `Regression check:` paragraph on the relevant PR. Include the base revision, verdict, coverage gaps and timings for changed kernels. Distinguish stack-wide measurements from the effect of an individual commit.
 
-The stack-history skill has the rewriting recipes; use the verify skill to review and test each commit.
+Use the stack-history skill for rewriting and the verify skill to test and review the changes. Keep the repository's rules for submission and landing.
 
-## Step 5: Final report
+## Step 6: Final report
 
 Prepare a final report for the user. Write it only once `check_goal.py` prints GOAL MET (or the user has explicitly accepted a paused/blocked outcome), and include the checker output in the report. It should include a table listing the performance of each variant and each baseline, with Helion+CuTe numbers from both before this hillclimbing process and after, ending with a summary row: geomean for speedup/ratio columns, arithmetic mean for absolute-value columns (GB/s, TFLOPS). Every number in the table must be traceable to a raw artifact under `artifacts/<run-name>/` (name the backing file for each row) — the "before" column comes from the Step 1 artifacts. Label the numbers with version numbers and the GPU model and power cap.
 
-The report should also summarize the changes made, and flag anything risky or with possible impact on parts of Helion beyond the CuTe backend.
+Summarize the changes. Name the entries added or updated in `pretuned_kernels/`, summarize the regression check and flag any risks for other kernels or backends.
