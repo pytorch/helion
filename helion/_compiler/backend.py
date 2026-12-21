@@ -2950,6 +2950,16 @@ class Backend(abc.ABC):
         when they don't)."""
         return every_root
 
+    def inactive_reduction_block_ids(self, fn: DeviceFunction) -> frozenset[int]:
+        """Reduction block ids unused by ``fn``'s codegen graphs for this config.
+
+        Backends that pre-allocate reduction dimensions at bind time for
+        per-config graph rewrites can exclude the unused dimensions here so
+        tile dispatch neither builds a reduction strategy nor emits an unused
+        ``_RDIM_SIZE_*`` constexpr parameter for them.
+        """
+        return frozenset()
+
     def shares_sibling_thread_axes(self) -> bool:
         """Whether sibling tile loops and mutually exclusive pid branches share
         CUDA thread axes: the dispatcher then widens narrower siblings to the

@@ -112,10 +112,12 @@ def reduction_strategy_block_ids(
         # branch is never emitted; its strategy would only claim an axis.
         live = backend.constexpr_live_block_ids(fn, live_graph_ids)
         active_block_ids = live if active_block_ids is None else active_block_ids & live
+    inactive_block_ids = backend.inactive_reduction_block_ids(fn)
     return [
         bs.block_id
         for bs in env.block_sizes
         if bs.reduction
+        and bs.block_id not in inactive_block_ids
         and (active_block_ids is None or bs.block_id in active_block_ids)
     ]
 

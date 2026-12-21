@@ -26,6 +26,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..backend import Backend
 from ..backend import BackendState
+from ..backend import DeviceIRStage
 from ..backend import FloorDivision
 from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from ...autotuner.config_fragment import ConfigSpecFragment
     from ...autotuner.config_spec import ConfigSpec
     from ...autotuner.llm.profile import LlmPromptProfile
+    from ...autotuner.search_surface import BackendSearchSurface
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ...runtime.kernel import OutputCodeOptions
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
+    from ..device_ir_analysis import DeviceIRAnalysis
     from ..emitter_protocols import KernelGenerator
     from ..emitter_protocols import RetryPolicy
     from ..generate_ast import GenerateAST
@@ -645,6 +648,13 @@ class TritonBackend(Backend):
         if fake_value.dtype is torch.float4_e2m1fn_x2:
             return f"{host_str}.view(torch.uint8)"
         return host_str
+
+    def config_spec_extension(self) -> BackendSearchSurface:
+        if self.name != "triton":
+            return super().config_spec_extension()
+        from .search_surface import TRITON_SEARCH_SURFACE
+
+        return TRITON_SEARCH_SURFACE
 
     def supports_config_key(self, key: str) -> bool:
         if key == "host_tensor_descriptors":
@@ -1763,6 +1773,54 @@ class TritonBackend(Backend):
             "wait": "tl.extra.cuda.gdc_wait()",
             "launch_dependents": "tl.extra.cuda.gdc_launch_dependents()",
         }[operation]
+
+    def new_env_state(self) -> object | None:
+        if self.name != "triton":
+            return super().new_env_state()
+        from .state import TritonEnvState
+
+        return TritonEnvState()
+
+    def rewrite_device_ir(
+        self,
+        stage: DeviceIRStage,
+        func: HostFunction | None,
+        device_ir: DeviceIR,
+        analysis: DeviceIRAnalysis | None = None,
+    ) -> None:
+        if self.name != "triton" or stage is not DeviceIRStage.AFTER_KERNEL_MATMUL_FACT:
+            return
+        from ..compile_environment import CompileEnvironment
+        from .dot_subtiling import analyze_dot_pairs
+
+        # register_search_surface runs before the matmul facts are available.
+        spec = CompileEnvironment.current().config_spec
+        if not spec.matmul_facts:
+            return
+        analyze_dot_pairs(func, device_ir)
+
+    def rewrite_codegen_graphs(self, device_ir: DeviceIR, config: Config) -> None:
+        if self.name != "triton" or config.dot_subtile_size is None:
+            return
+        from .dot_subtiling import apply_dot_subtiling
+
+        apply_dot_subtiling(device_ir.host_function, device_ir, config)
+
+    def inactive_reduction_block_ids(self, fn: DeviceFunction) -> frozenset[int]:
+        if self.name != "triton":
+            return frozenset()
+        from ..compile_environment import CompileEnvironment
+        from ._fx_slicing import compute_inactive_reduction_block_ids
+        from .state import triton_env_state
+
+        state = triton_env_state(CompileEnvironment.current())
+        if not state.dot_subtile_reserved_rdim_ids:
+            return frozenset()
+        return compute_inactive_reduction_block_ids(
+            fn,
+            state.dot_subtile_reserved_rdim_ids,
+            {rdim.block_id for rdim in state.dot_subtile_rdims.values()},
+        )
 
     @staticmethod
     def reserved_launch_param_names() -> frozenset[str]:

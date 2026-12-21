@@ -313,6 +313,22 @@ settings between configurations.
    autotuner searches it for kernels with such a store.
 ```
 
+### Dot subtiling (Triton)
+
+`dot_subtile_size` partitions an eligible 2D intermediate shared by two
+`hl.dot` operations. For example, `helion.Config(dot_subtile_size=64)`
+splits a shared dimension of 256 into four independent pieces. The producer
+computes separate output tiles and the consumer accumulates across them.
+
+The size is a width in elements, not a split factor like `epilogue_subtile`.
+Omitting the key or setting it to `None` disables partitioning.
+Explicit widths must be powers of two of at least 16. A dot pair is left
+unchanged if its shared dimension cannot be divided into 2 to 16 equal pieces
+at that width.
+Partitioning also skips dots whose explicit `out_dtype` differs from the
+accumulator dtype, preserving rounding before accumulation.
+Kernels with tile dependencies between top-level loops stay unsplit.
+
 ### Memory and Caching
 
 ```{eval-rst}

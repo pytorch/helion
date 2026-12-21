@@ -28,6 +28,7 @@ from helion._compiler.pallas.backend import PallasBackend
 from helion._compiler.triton.backend import GluonBackend
 from helion._compiler.triton.backend import TileIRBackend
 from helion._compiler.triton.backend import TritonBackend
+from helion._compiler.triton.search_surface import TRITON_SEARCH_SURFACE
 from helion.autotuner.config_spec import BACKEND_SPECIFIC_KEYS
 from helion.autotuner.config_spec import DEBUG_KEYS
 from helion.autotuner.config_spec import VALID_KEYS
@@ -261,6 +262,7 @@ _BASE_VALID_KEYS = """
     cross_loop_transport
     worker_registers
     cross_loop_claim_groups
+    dot_subtile_size
     cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
@@ -483,6 +485,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cross_loop_transport
     worker_registers
     cross_loop_claim_groups
+    dot_subtile_size
     cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 
@@ -779,7 +782,7 @@ _BASE_CUTE_ACCEPTED = """
 # The same census for ``TritonBackend``.
 _BASE_TRITON_ACCEPTED = """
     advanced_controls_file atomic_indexing block_sizes
-    cross_loop_transport cross_loop_pipeline
+    cross_loop_transport cross_loop_pipeline dot_subtile_size
     epilogue_subtile flatten_loops host_tensor_descriptors indexing l2_groupings
     load_cache_modifiers load_eviction_policies loop_orders maxnreg
     num_sm_multiplier num_stages num_warps pallas_internal_scratch pid_type
@@ -945,7 +948,9 @@ def test_empty_surface_declares_nothing() -> None:
 def test_backends_hand_out_one_surface_object() -> None:
     # The surfaces are stateless; ``supports_config_key`` runs per key, so the
     # hook returns a shared object rather than building one per call.
-    assert TritonBackend().config_spec_extension() is EMPTY_SEARCH_SURFACE
+    assert TritonBackend().config_spec_extension() is TRITON_SEARCH_SURFACE
+    assert GluonBackend().config_spec_extension() is EMPTY_SEARCH_SURFACE
+    assert TileIRBackend().config_spec_extension() is EMPTY_SEARCH_SURFACE
     assert PallasBackend().config_spec_extension() is EMPTY_SEARCH_SURFACE
     assert CuteBackend().config_spec_extension() is CUTE_SEARCH_SURFACE
     assert type(EMPTY_SEARCH_SURFACE) is BackendSearchSurface

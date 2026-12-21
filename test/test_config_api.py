@@ -997,6 +997,7 @@ class TestConfigAPI(TestCase):
             "num_stages",
             "pid_type",
             "cross_loop_pipeline",
+            "dot_subtile_size",
             "host_tensor_descriptors",
             "indexing",
         }
