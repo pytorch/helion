@@ -5892,7 +5892,6 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 continue
             copied_extents[block_id] = loop.size_hint
             copied_widths[block_id] = min(8, full_width)
-            reduction_floors[block_id] = copied_widths[block_id]
             # A chunk past the default is sized for the extents of this call.
             # Where an extent of a tile over the axis is symbolic (its own, or
             # that of another untiled axis), the seed serves later calls with
@@ -5970,6 +5969,19 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 )
             reduction_floors[block_id] = candidate.rolled_width(block_id)
 
+        def grows_past_limit(trial: _ReductionCandidate) -> bool:
+            """Whether a trial widens a tile over a copied axis that is then
+            past the backend's element limit. The limit's constraints on the
+            block sizes leave out a tile over a rollable axis."""
+            return max_numel is not None and any(
+                cls._reduction_widest_tile_numel(env, trial, block_id)
+                > max(
+                    max_numel,
+                    cls._reduction_widest_tile_numel(env, candidate, block_id),
+                )
+                for block_id in copied_extents
+            )
+
         # The copied axes that are grown against their own tiles (below).
         sized_alone: set[int] = set()
 
@@ -6006,7 +6018,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                         current_peak > cls.NORMAL_LIVE_BUDGET
                         and trial_peak <= current_peak
                     )
-                if not fits or not wide_copies_fit(trial):
+                if not fits or not wide_copies_fit(trial) or grows_past_limit(trial):
                     break
                 candidate = trial
                 current = value
@@ -6276,7 +6288,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 maximums=maximums,
                 with_axis=with_axis,
             )
-            if wide_copies_fit(packed):
+            if wide_copies_fit(packed) and not grows_past_limit(packed):
                 candidate = packed
         rolled_loop_sizes = {
             block_id: (
