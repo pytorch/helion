@@ -7689,41 +7689,6 @@ these labelled lines.
 - Pinned by: none for the remaining program case. The generated source
   reproducer above shows the collision.
 
-## pytest-faulthandler-dump-crashes-concurrent-linear-examples
-
-- Area: the CuTe GPU test lane on aarch64, CPython 3.12.16+meta,
-  pytest 9.2.0, PyTorch 2.17.0.dev20261204+cu132 and a GB300.
-- What is wrong: two pytest workers can exit with SIGSEGV while emitting
-  a Python thread dump. On the original four-worker run both traces
-  stopped partway through printing a frame. The two affected tests can
-  also pass on their own. On pristine main, run the four neighboring
-  examples together:
-
-  ```sh
-  python scripts/run_tests.py --backend cute --lane gpu \
-    test/test_examples.py::TestExamples::test_linear_retention \
-    test/test_examples.py::TestExamples::test_linear_mamba2_ssd \
-    test/test_examples.py::TestExamples::test_linear_delta_rule \
-    test/test_examples.py::TestExamples::test_linear_gated_delta_rule \
-    -- -n 4 -vv
-  ```
-
-  At the standard 120-second diagnostic dump, both delta-rule workers
-  crashed and the retention and Mamba examples passed. Both isolated
-  reruns passed. Running the same four tests with only the diagnostic
-  timer changed (`-o faulthandler_timeout=600` in the pytest arguments)
-  passed all four in 2m39s. Their existing assertion checks and
-  per-example 600-second failure timeouts remained in effect.
-- Since: reproduced on pristine `b1244f4e1`. The runner and the four
-  examples are identical in `64b6f8405`.
-- Why deferred: isolating the native fault during Python frame dumping
-  requires debugging the interpreter and its interaction with the
-  runtime. Moving the shared runner's diagnostic timer changes hang
-  reporting for all backends. The packet lowering leaves that mechanism
-  unchanged.
-- Pinned by: the four existing tests above, when run concurrently on the
-  affected build. Their isolated numerical checks pass.
-
 ## second-holder-reads-the-rebound-value
 
 - Area: code generation for the merge behind a loop or branch (`_phi` in
