@@ -9503,11 +9503,18 @@ def dense_aligned_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         )
     ]
     if sixteen_bit:
+        assert dense_facts is not None
+        if dense_facts.batch is not None:
+            # Try sharing A across neighboring N tiles after the original
+            # seeds in the search's starting population.
+            for seed in tuple(seeds):
+                paired = seed.config | {"tcgen05_cluster_n": 2}
+                if facts._dense_aligned_n_plan(state, paired) is not None:
+                    seeds.append(Config.from_dict(paired))
         # Tall 16-bit GEMMs read every A row block once per N tile; the
         # grouped persistent raster keeps a band of them L2-resident.
         # 25216x768x768 at width 192: grouping 2 0.93, 8 0.96, 16 1.00 of
         # cuBLAS; 32768x768x768: 8 0.98, 16 0.96.
-        assert dense_facts is not None
         if (
             dense_facts.shape[0]
             >= TCGEN05_ALIGNED_N_TALL_PAIR_ROWS * TCGEN05_TWO_CTA_BLOCK_M

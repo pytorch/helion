@@ -84,6 +84,7 @@ from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
+from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import output_alias_reading_mm
@@ -2666,6 +2667,38 @@ def test_batched_aligned_widths_take_flat_edge_partial_tiles() -> None:
         None,
         0,
     )
+
+
+def test_batched_multicast_pairs_physical_n_tiles() -> None:
+    # Four 192-column tiles can share A in pairs, although the 256-column
+    # block size in the public config would give only three tiles.
+    bound = bind_bmm((16, 512, 768, 1024), torch.bfloat16)
+    state = bound.config_spec._cute_tcgen05_config
+    with bound.env:
+        generation = ConfigGeneration(bound.config_spec)
+        options = {
+            cfg.config["tcgen05_cluster_n"]: cfg
+            for _, cfg in generation.seed_flat_config_pairs()
+            if cfg.config.get("tcgen05_tile_n") == 192
+        }
+    assert set(options) == {1, 2}
+    paired = options[2]
+    assert paired.block_sizes == [1, 256, 256, 64]
+    code = bound.to_code(paired)
+    assert "_helion_cute_cluster_shape = (2, 2, 1)" in code
+    implicit = paired.config.copy()
+    implicit.pop("l2_groupings")
+    assert bound.to_code(helion.Config.from_dict(implicit)) == code
+    for change in ({"l2_groupings": [2]}, {"tcgen05_l2_swizzle_size": 2}):
+        assert facts._dense_aligned_n_plan(state, paired.config | change) is None
+
+    # Five full tiles or four with a partial last tile. The unpaired
+    # schedule can handle both, but the multicast peers need whole pairs.
+    for n in (960, 736):
+        other = bind_bmm((16, 512, n, 1024), torch.bfloat16)
+        target = other.config_spec._cute_tcgen05_config
+        assert facts._dense_aligned_n_plan(target, options[1].config) is not None
+        assert facts._dense_aligned_n_plan(target, paired.config) is None
 
 
 def test_a_compute_bound_batch_keeps_its_default() -> None:

@@ -1175,11 +1175,22 @@ def dense_aligned_n_plan(
             config.get("tcgen05_cluster_n") == 2
             and not n_paired_tile
             and not facts.output_column_major
-            # (a batch keeps one N tile per cluster: its N-paired clusters
-            # take whole N-tile pairs without an L2 grouping or swizzle,
-            # ``cute_mma._ragged_batched_pair_config``, which no aligned
-            # width was measured under)
-            and facts.batch is None
+            # In a batch the two peers must read the same A tile. Require
+            # whole tile pairs on the plain raster, counting N tiles at
+            # their physical width.
+            and (
+                facts.batch is None
+                or (
+                    facts.plain_epilogue
+                    and sixteen_bit
+                    and m % bm == 0
+                    and n % (2 * width) == 0
+                    and k % bk == 0
+                    and block_m == TCGEN05_TWO_CTA_BLOCK_M
+                    and store_mode == "normal"
+                    and config.get("l2_groupings", [1]) == [1]
+                )
+            )
             and n_tiles % 2 == 0
             and (n % width == 0 or clipped_n_clc_ok)
         ):
