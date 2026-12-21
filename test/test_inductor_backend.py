@@ -5596,7 +5596,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A copy that transposes, x[b, c, s] -> y[b * s, c] with x contiguous
         # along s and y along c, keeps its pointwise kernel (transposes_onto()):
         # reindexed onto the split, it would read x 512 elements apart along
-        # the c the split's first kernel walks contiguously.
+        # the c the split's first kernel walks contiguously. A GB300's split,
+        # 128 chunks of 128 (split_as_on_gb300()): on 16 SMs (an H100's MIG
+        # slice) Inductor takes 32 chunks of 512, one run of s each, and
+        # fuses the copy by permuting its loops, which transposes_onto() does
+        # not see.
+        self.enterContext(split_as_on_gb300())
         self.enterContext(config.patch({"triton.mix_order_reduction": True}))
 
         def fn(x):
@@ -5631,15 +5636,17 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A fused node one of whose nodes transposes keeps its kernel, though
         # that node does not access the buffer the split reads: t = x
         # transposed (returned) and y = 2 * t fuse, and the split's first
-        # kernel would read x 512 elements apart (transposes_onto()).
+        # kernel would read x 512 elements apart (transposes_onto()). A
+        # GB300's split, as in test_split_reduction_keeps_transposing_producer.
         def transposed_double(x):
             t = x.permute(0, 2, 1).contiguous()
             y = (t * 2).view(-1, x.size(1))
             return t, y, y.sum(0)
 
-        first, second, _ = self.compile(
-            transposed_double, randn(32, 384, 512, dtype=f32), tol=1e-3
-        )
+        with split_as_on_gb300():
+            first, second, _ = self.compile(
+                transposed_double, randn(32, 384, 512, dtype=f32), tol=1e-3
+            )
         self.assertNotIn("acc", first)
         self.assertIn("acc = acc + torch.sum(", second)
 
