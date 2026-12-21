@@ -73,6 +73,13 @@ def pretuned(kernel: str) -> Callable[..., object]:
     and config."""
 
     def call(*args: object) -> object:
+        # Preserve the original positional calls from before these two
+        # publishers accepted optional peer destinations.
+        if (kernel, len(args)) in (
+            ("helion_mxfp8_batched._quant_mx_route_words", 6),
+            ("helion_nvfp4_wire._quant_nv_routes_into_wire", 9),
+        ):
+            args = (*args, None, None)
         selected = find_pretuned_kernel(kernel, args, _HERE)
         if selected is None:
             raise LookupError(
