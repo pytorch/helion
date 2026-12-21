@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
 
+from cutlass.base_dsl import env_manager as cute_dsl_env
+from cutlass.base_dsl.common import DSLUserCodeError
 import pytest
 
 from .._compiler.cute import cutedsl_compat
@@ -38,12 +40,43 @@ def cute_launcher_cubins(compiled: Callable[..., object]) -> list[bytes]:
 
 
 def skip_unless_nvdisasm_runs() -> None:
-    """Skip a test that reads SASS on a host whose ``nvdisasm`` cannot run
-    (``cutedsl_compat.nvdisasm_unusable_reason``: the aarch64 wheel's binary
-    on the GB300 hosts dies at startup)."""
+    """Skip a test that reads SASS on a host where no installed ``nvdisasm``
+    runs and is recent enough (``cutedsl_compat.nvdisasm_unusable_reason``:
+    the aarch64 wheel's binary on the GB300 hosts dies at startup, and a host
+    may have no other, or only one older than CUDA 13).  For SASS that the
+    SASS checks' disassembler writes (``sass_check.disassemble``,
+    ``cute_launcher_sass``); SASS the DSL dumps is
+    ``skip_unless_cute_dsl_dumps_sass``'s."""
     reason = cutedsl_compat.nvdisasm_unusable_reason()
     if reason is not None:
         raise unittest.SkipTest(f"nvdisasm cannot run on this host: {reason}")
+
+
+def skip_unless_cute_dsl_dumps_sass() -> None:
+    """Skip a test that has the CuTe DSL write the SASS itself
+    (``CUTE_DSL_KEEP=sass``, in a child process) on a host where the DSL
+    refuses to.
+
+    The DSL disassembles with a binary of its own choosing, not the SASS
+    checks' (``skip_unless_nvdisasm_runs``): the ``nvidia-cuda-nvdisasm``
+    wheel's when the wheel is installed, else the CUDA toolkit's it finds
+    (``CUDA_HOME``, ``CUDA_PATH``, ``nvcc`` on ``PATH``, ``/usr/local/cuda*``),
+    and only if that one's ``--version`` names a release no older than the
+    CUDA the DSL was built with (13.4 for the validated cu13 libraries);
+    otherwise importing the DSL with ``CUTE_DSL_KEEP=sass`` raises, and the
+    child dies before it compiles anything.  On the aarch64 GB300 hosts the
+    wheel's binary dies at startup, so the DSL dumps no SASS there even
+    where the SASS checks disassemble with a CUDA 13.0 toolkit's binary
+    (which the DSL would refuse too, as older than 13.4).  So the DSL's own
+    lookup decides, in the environment the test hands its child."""
+    try:
+        cute_dsl_env._find_nvdisasm_binary()
+    except DSLUserCodeError as error:
+        major, minor = cute_dsl_env._min_nvdisasm_version()
+        raise unittest.SkipTest(
+            "the CuTe DSL cannot dump SASS on this host (CUTE_DSL_KEEP=sass): "
+            f"{error.message} It requires nvdisasm >= {major}.{minor}."
+        ) from None
 
 
 @pytest.fixture
@@ -51,8 +84,8 @@ def hinted_packets_render() -> Iterator[None]:
     """Render hinted cp.async packets whatever the host's disassembler.
 
     For CPU tests of the emitted packets and seeds, which the launcher's SASS
-    check verifies at launch: a host whose ``nvdisasm`` cannot run (the
-    aarch64 GB300 wheel's) renders plain packets instead
+    check verifies at launch: a host where no installed ``nvdisasm`` runs
+    (the aarch64 GB300 wheel's dies at startup) renders plain packets instead
     (``test_cute_mma_dag.py::test_hinted_packets_fall_back_where_nvdisasm_cannot_run``).
     Import it into a test module and name it in ``pytest.mark.usefixtures``.
     """

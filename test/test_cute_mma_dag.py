@@ -8443,6 +8443,37 @@ def test_staged_tiles_carry_the_l2_policy_of_their_slot() -> None:
 
 
 @pytest.mark.usefixtures("hinted_packets_render")
+def test_sass_checked_kernels_are_not_exported() -> None:
+    # The exported launcher has no SASS verification step
+    # (``helion.runtime.cute.sass_check``), so a config whose render needs
+    # one -- hinted mma_dag packets, ``_helion_cute_sass_checks`` -- is
+    # refused at export; the plain config of the same kernel exports.
+    # ``hinted_packets_render``: a host where no installed nvdisasm runs
+    # normalizes the hinted slots to plain packets, so the hinted config
+    # would render without the check and export.
+    bound = _bind_fn(
+        _head_sum_logits_batched, _head_sum_inputs(h=32), autotune_effort="none"
+    )
+    hinted = _config(
+        1, 64, warps=4, stages=4, load_eviction_policies=["l2_last"] * 2 + [""] * 5
+    )
+    with bound.env:
+        hinted = bound.config_spec.normalized_config(hinted)
+        plain = bound.config_spec.normalized_config(_config(1, 64, warps=4, stages=4))
+    options = helion.OutputCodeOptions(allow_helion_deps=False)
+    assert "_helion_cute_sass_checks" in bound.to_code(hinted)
+    # The export reads the SM count from the device properties: the modelled
+    # B200's 148.
+    with patch(
+        "torch.cuda.get_device_properties",
+        return_value=SimpleNamespace(multi_processor_count=148),
+    ):
+        with pytest.raises(NotImplementedError, match="SASS"):
+            bound.to_code(hinted, options=options)
+        assert "_helion_cute_sass_checks" not in bound.to_code(plain, options=options)
+
+
+@pytest.mark.usefixtures("hinted_packets_render")
 def test_the_normalizer_keeps_the_staged_slots_canonical_and_pins_the_rest() -> None:
     # One value per packet form on the staged slots ("l2_last" for the
     # evict_last hint, "streaming" for evict_first); the side loads' slots,
@@ -8513,9 +8544,10 @@ def test_hinted_packets_need_a_disassembler() -> None:
 
 def test_hinted_packets_fall_back_where_nvdisasm_cannot_run() -> None:
     # A disassembler that dies at startup (the aarch64 wheel's binary on the
-    # GB300 hosts) verifies nothing either: the render is the plain one, as
-    # without a disassembler, where the launcher's SASS check used to refuse
-    # the hinted kernel ("could not disassemble: nvdisasm failed (-11)").
+    # GB300 hosts), with no other installed binary that runs, verifies
+    # nothing either: the render is the plain one, as without a
+    # disassembler, where the launcher's SASS check used to refuse the
+    # hinted kernel ("could not disassemble: nvdisasm failed (-11)").
     # The probe's child is a stand-in that ends with that status, and no
     # process is started here: a real child's start and its reaping take the
     # host's time (one that kills itself is reaped only after the core-dump
@@ -8525,10 +8557,12 @@ def test_hinted_packets_fall_back_where_nvdisasm_cannot_run() -> None:
     crashing = "/no/such/directory/nvdisasm"
     died = subprocess.CompletedProcess([crashing, "--version"], -signal.SIGSEGV)
     hinted = _config(1, 64, warps=4, stages=4, load_eviction_policies=["l2_last"] * 7)
-    cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
+    cutedsl_compat._probe_nvdisasm.cache_clear()
     try:
         with (
-            patch.object(cutedsl_compat, "_nvdisasm_binary", return_value=crashing),
+            patch.object(
+                cutedsl_compat, "_nvdisasm_candidates", return_value=[crashing]
+            ),
             patch.object(subprocess, "run", wraps=subprocess.run) as real_run,
         ):
             with patch.object(subprocess, "run", return_value=died) as probe:
@@ -8559,14 +8593,14 @@ def test_hinted_packets_fall_back_where_nvdisasm_cannot_run() -> None:
             # around the stand-in, was never called, and the cache counts one
             # miss since the test cleared it.
             assert not real_run.called, real_run.call_args_list
-            assert cutedsl_compat.nvdisasm_unusable_reason.cache_info().misses == 1
+            assert cutedsl_compat._probe_nvdisasm.cache_info().misses == 1
     finally:
-        cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
+        cutedsl_compat._probe_nvdisasm.cache_clear()
     assert "cp_async_16_l2" not in source and "_helion_cute_sass_checks" not in source
     assert source == plain
     # The stand-in's answer is gone and nothing has probed the installed
-    # binary in its place: the next reader asks for itself.
-    assert cutedsl_compat.nvdisasm_unusable_reason.cache_info().currsize == 0
+    # binaries in its place: the next reader asks for itself.
+    assert cutedsl_compat._probe_nvdisasm.cache_info().currsize == 0
 
 
 def test_a_disassembler_that_hangs_counts_as_unusable(tmp_path: Path) -> None:
@@ -8576,10 +8610,12 @@ def test_a_disassembler_that_hangs_counts_as_unusable(tmp_path: Path) -> None:
     hanging = tmp_path / "nvdisasm"
     hanging.write_text("#!/bin/sh\nexec sleep 30\n")
     hanging.chmod(0o755)
-    cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
+    cutedsl_compat._probe_nvdisasm.cache_clear()
     try:
         with (
-            patch.object(cutedsl_compat, "_nvdisasm_binary", return_value=str(hanging)),
+            patch.object(
+                cutedsl_compat, "_nvdisasm_candidates", return_value=[str(hanging)]
+            ),
             patch.object(cutedsl_compat, "_NVDISASM_PROBE_TIMEOUT_S", 0.2),
         ):
             assert cutedsl_compat.nvdisasm_unusable_reason() == (
@@ -8587,7 +8623,7 @@ def test_a_disassembler_that_hangs_counts_as_unusable(tmp_path: Path) -> None:
             )
             assert cutedsl_compat.nvdisasm_path() is None
     finally:
-        cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
+        cutedsl_compat._probe_nvdisasm.cache_clear()
 
 
 @pytest.mark.usefixtures("hinted_packets_render")

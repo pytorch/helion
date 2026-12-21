@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import importlib.metadata
 import logging
+import re
 import subprocess
 
 from packaging.version import InvalidVersion
@@ -227,43 +228,114 @@ def emit_producer_tail_tma_umma(
     return f"{indent}{pipeline_expr}.producer_tail({state_expr})"
 
 
-@lru_cache(maxsize=1)
-def _nvdisasm_binary() -> str | None:
-    """The ``nvdisasm`` binary installed here: the one the
-    ``nvidia-cuda-nvdisasm`` wheel ships (installed by Helion's cute extra
-    and installer through the DSL libraries' SASS extra), else one on ``PATH`` or under
-    ``CUDA_HOME``; None when there is none."""
+def _nvdisasm_candidates() -> list[str]:
+    """The ``nvdisasm`` binaries installed here, in the order the SASS checks
+    try them: the one the ``nvidia-cuda-nvdisasm`` wheel ships (installed by
+    Helion's cute extra and installer through the DSL libraries' SASS
+    extra), the first one on ``PATH``, then the ones under ``CUDA_HOME`` and
+    ``CUDA_PATH``; each path once with its symlinks resolved."""
     import os
     import shutil
 
+    found: list[str] = []
     try:
         dist = importlib.metadata.distribution("nvidia-cuda-nvdisasm")
     except importlib.metadata.PackageNotFoundError:
         dist = None
     if dist is not None and dist.files is not None:
-        for entry in dist.files:
-            if entry.name == "nvdisasm":
-                path = str(dist.locate_file(entry))
-                if os.path.isfile(path):
-                    return path
-    found = shutil.which("nvdisasm")
-    if found is not None:
-        return found
-    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
-    if cuda_home:
-        candidate = os.path.join(cuda_home, "bin", "nvdisasm")
-        if os.path.isfile(candidate):
-            return candidate
-    return None
+        found.extend(
+            str(dist.locate_file(entry))
+            for entry in dist.files
+            if entry.name == "nvdisasm"
+        )
+    on_path = shutil.which("nvdisasm")
+    if on_path is not None:
+        found.append(on_path)
+    for variable in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(variable)
+        if root:
+            found.append(os.path.join(root, "bin", "nvdisasm"))
+    candidates: list[str] = []
+    files: set[str] = set()
+    for path in found:
+        if os.path.isfile(path) and os.path.realpath(path) not in files:
+            files.add(os.path.realpath(path))
+            candidates.append(path)
+    return candidates
 
 
 # Seconds ``nvdisasm --version`` may take (it answers in milliseconds).
 _NVDISASM_PROBE_TIMEOUT_S = 30
+# The toolkit release ``nvdisasm --version`` names, as in "Cuda compilation
+# tools, release 13.0, V13.0.85".
+_NVDISASM_RELEASE_RE = re.compile(rb"Cuda compilation tools, release (\d+)\.(\d+)")
+
+
+def _nvdisasm_failure(tool: str) -> str | None:
+    """Why ``tool`` is no disassembler for the SASS checks (None: it is one).
+
+    It has to run, and its ``--version`` has to name a CUDA release no older
+    than the one the backend requires (``CUTE_MIN_CUDA_VERSION``): an older
+    ``nvdisasm`` answers ``--version`` but may not decode the cubins the
+    DSL's CUDA 13 assembler writes (CUDA 12.8's stops with "Cannot decode
+    architecture 'SM103'"), and with it taken every hinted kernel would be
+    refused at its launch instead of rendering plain.
+
+    Bounded: the probe runs on the compile path, the normalizer's and the
+    seeds', where a disassembler that hangs would hang every compile that
+    reaches mma_dag."""
+    try:
+        result = subprocess.run(
+            [tool, "--version"],
+            capture_output=True,
+            check=False,
+            timeout=_NVDISASM_PROBE_TIMEOUT_S,
+        )
+    except OSError as error:
+        return f"{tool} does not start: {error}"
+    except subprocess.TimeoutExpired:
+        return f"{tool} --version does not answer within {_NVDISASM_PROBE_TIMEOUT_S} s"
+    if result.returncode != 0:
+        return f"{tool} --version exits with status {result.returncode}"
+    release = _NVDISASM_RELEASE_RE.search(result.stdout or b"")
+    if release is None:
+        return f"{tool} --version names no CUDA release"
+    major, minor = (int(part) for part in release.groups())
+    if major < int(CUTE_MIN_CUDA_VERSION):
+        return (
+            f"{tool} is from CUDA {major}.{minor}, older than the CUDA "
+            f"{CUTE_MIN_CUDA_VERSION} the backend requires"
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class _NvdisasmProbe:
+    # The first candidate that runs and is recent enough, or None.
+    path: str | None = None
+    # Without one: each candidate's failure, or that there is none.
+    unusable_reason: str | None = None
 
 
 @lru_cache(maxsize=1)
+def _probe_nvdisasm() -> _NvdisasmProbe:
+    """The disassembler of the SASS checks: the first of
+    ``_nvdisasm_candidates`` that runs and is recent enough
+    (``_nvdisasm_failure``), each probed once per process and within
+    ``_NVDISASM_PROBE_TIMEOUT_S`` seconds."""
+    failures: list[str] = []
+    for tool in _nvdisasm_candidates():
+        failure = _nvdisasm_failure(tool)
+        if failure is None:
+            return _NvdisasmProbe(path=tool)
+        failures.append(failure)
+    return _NvdisasmProbe(unusable_reason="; ".join(failures) or "no nvdisasm binary")
+
+
 def nvdisasm_unusable_reason() -> str | None:
-    """Why the SASS checks have no disassembler here (None: they have one).
+    """Why the SASS checks have no disassembler here (None: they have one):
+    no installed binary runs and is recent enough (``_nvdisasm_failure``),
+    or none is installed.
 
     An installed binary counts only if it runs: the aarch64 build of the CUDA
     13 wheel's ``nvidia/cu13/bin/nvdisasm`` dies at startup on the GB300
@@ -278,36 +350,20 @@ def nvdisasm_unusable_reason() -> str | None:
         CuteSassCheckFailed: The SASS check hinted_cp_async refused kernel
         '_helion__head_sum_logits_batched': could not disassemble: nvdisasm
         failed (-11)
+
+    So the checks take the next candidate that runs and is recent enough
+    (``_probe_nvdisasm``), such as a CUDA toolkit's binary on ``PATH`` or
+    under ``CUDA_HOME``; the reason lists every candidate's failure when none
+    is.
     """
-    tool = _nvdisasm_binary()
-    if tool is None:
-        return "no nvdisasm binary"
-    try:
-        # (bounded: the probe runs on the compile path, the normalizer's and
-        # the seeds', where a disassembler that hangs would hang every
-        # compile that reaches mma_dag)
-        result = subprocess.run(
-            [tool, "--version"],
-            capture_output=True,
-            check=False,
-            timeout=_NVDISASM_PROBE_TIMEOUT_S,
-        )
-    except OSError as error:
-        return f"{tool} does not start: {error}"
-    except subprocess.TimeoutExpired:
-        return f"{tool} --version does not answer within {_NVDISASM_PROBE_TIMEOUT_S} s"
-    if result.returncode != 0:
-        return f"{tool} --version exits with status {result.returncode}"
-    return None
+    return _probe_nvdisasm().unusable_reason
 
 
 def nvdisasm_path() -> str | None:
-    """The ``nvdisasm`` binary the SASS checks disassemble with
-    (``_nvdisasm_binary``), or None when there is none or it does not run
-    (``nvdisasm_unusable_reason``)."""
-    if nvdisasm_unusable_reason() is not None:
-        return None
-    return _nvdisasm_binary()
+    """The ``nvdisasm`` binary the SASS checks disassemble with: the first
+    installed one that runs and is recent enough (``_probe_nvdisasm``), or
+    None when none is (``nvdisasm_unusable_reason``)."""
+    return _probe_nvdisasm().path
 
 
 def hinted_cp_async_available() -> bool:
