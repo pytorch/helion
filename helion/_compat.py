@@ -217,21 +217,8 @@ if triton_is_available():
         if torch.version.hip is not None:
             return False
 
-        def _cuda_tensor_desc_available() -> bool:
-            if not torch.cuda.is_available():
-                return False
-            major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
-            return major >= 9
-
-        def _xpu_tensor_desc_available() -> bool:
-            if not torch.xpu.is_available():
-                return False
-
-            return get_triton_version() >= version.parse("3.5")
-
-        if not (_cuda_tensor_desc_available() or _xpu_tensor_desc_available()):
-            return False
-
+        # Cache the installed API, leaving device availability and
+        # architecture to the caller.
         return hasattr(triton.language, "make_tensor_descriptor") or hasattr(
             triton.language, "_experimental_make_tensor_descriptor"
         )
@@ -400,9 +387,26 @@ def get_triton_version() -> version.Version:
     return version.parse(triton.__version__)
 
 
-def supports_tensor_descriptor() -> bool:
-    # call private func we can patch in testing
-    return _supports_tensor_descriptor()
+def supports_tensor_descriptor(
+    capability: tuple[int, int] | None = None,
+    device: torch.device | None = None,
+) -> bool:
+    """Whether Triton supports descriptors for this CUDA target or the
+    current accelerator when called without a target."""
+    if not _supports_tensor_descriptor():
+        return False
+    if device is not None and device.type == "xpu":
+        return torch.xpu.is_available() and get_triton_version() >= version.parse("3.5")
+    if capability is not None:
+        return capability >= (9, 0)
+    if device is not None and device.type == "cuda":
+        # An explicit target with unknown capability must not inherit
+        # support from another GPU.
+        return False
+    current = target_device_capability()
+    if current is not None:
+        return current >= (9, 0)
+    return torch.xpu.is_available() and get_triton_version() >= version.parse("3.5")
 
 
 def supports_host_tensor_descriptor() -> bool:
@@ -464,6 +468,25 @@ def target_device_capability(
         return _target_device_capability(index)
     except _CudaUnavailable:
         return None
+
+
+def config_device_capability(device: torch.device) -> tuple[int, int] | None:
+    """Capability of a direct config spec's device, if that ordinal exists."""
+    try:
+        return target_device_capability(device)
+    except AssertionError as error:
+        # Torch's get_device_properties rejects a missing visible ordinal
+        # with this assertion. A real driver/initialization error must
+        # still reach the caller. Successful (cached) queries do no extra
+        # device discovery, and the failed query cannot populate the cache.
+        if (
+            device.type == "cuda"
+            and device.index is not None
+            and error.args == ("Invalid device id",)
+            and device.index >= torch.cuda.device_count()
+        ):
+            return None
+        raise
 
 
 class _CudaUnavailable(Exception):

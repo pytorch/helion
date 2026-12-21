@@ -615,7 +615,7 @@ def _search(search: _Search) -> _Found | _Declined:
             bound_kernel = kernel.bind(args)
             # The config space can depend on the GPU that was current where
             # it was built (KNOWN_GAPS.md,
-            # tensor-descriptor-choices-use-the-current-gpu), here the
+            # grid-floors-use-the-current-gpu), here the
             # kernel's, in the parent maybe another: a winner from another
             # space might be no config of the parent's.
             if _config_space(bound_kernel) != search.config_space:

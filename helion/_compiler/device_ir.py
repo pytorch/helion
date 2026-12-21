@@ -5228,11 +5228,10 @@ def _register_tensor_descriptor_layout_guards(
 ) -> None:
     env = CompileEnvironment.current()
 
-    from .._compat import supports_tensor_descriptor
     from ..language import memory_ops
     from .indexing_strategy import _contiguous_integer_tensor_index
 
-    if not supports_tensor_descriptor():
+    if not env.config_spec.tensor_descriptor_supported:
         return
 
     def tensor_arg_value(arg: object) -> object:
