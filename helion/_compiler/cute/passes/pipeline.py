@@ -88,6 +88,7 @@ from ...device_function import TensorDescriptorArg
 from ...device_function import TensorPropertyArg
 from ...host_function import HostFunction
 from ..autotune.config_keys import PIPELINE_ROW_PACKETS_KEY
+from ..autotune.config_keys import ROW_LOOKAHEAD_KEY
 from ..autotune.search_surface import cute_fragment_mma_fact
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..ring_mma_dot import RING_MMA_KEY
@@ -2215,6 +2216,56 @@ def _share_row_invariant_operands(s: _KernelDefState) -> None:
     )
 
 
+def _stage_row_lookahead(s: _KernelDefState) -> None:
+    # ``cute_row_lookahead_stages``: a top-level row loop's read-only packets
+    # copied one trip ahead into each thread's own shared-memory slots.
+    from .. import target_facts
+    from ..cute_mma_dag import MMA_DAG_HINTED_CP_ASYNC_CHECK
+    from ..cutedsl_compat import fixed_l2_evict_last_store_policy_supported
+    from ..cutedsl_compat import hinted_cp_async_available
+    from ..row_lookahead import stage_row_lookahead
+    from ..smem_footprint import kernel_smem_footprint
+    from .pdl import _smem_per_sm
+
+    ctx = s.ctx
+    env = ctx.env
+    renamed = ctx.rename_groups
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+
+    def footprint(definition: ast.FunctionDef) -> tuple[int | None, int]:
+        bounds = kernel_smem_footprint(definition, ctx.constexpr_values, s.fn.pid)
+        return bounds.high, bounds.padding
+
+    blocks = ctx.config.get("cute_min_blocks_per_mp", 0)
+    hinted = stage_row_lookahead(
+        s.definition,
+        thread_block_dims=ctx.exact_thread_block_dims,
+        tensors=frozenset(tensors),
+        proven_disjoint_tensor_pairs=disjoint,
+        constexpr_values=ctx.constexpr_values,
+        uniform_names=frozenset(
+            renamed.get(name, name) for name in ctx.param_uniform_names
+        ),
+        footprint=footprint,
+        # The limit of the backend's final check (``check_smem_budget``).
+        smem_budget=target_facts.max_smem_per_block(
+            env.device, env.config_spec.target_device_capability
+        ),
+        smem_per_sm=_smem_per_sm(env.device),
+        declared_blocks=blocks if type(blocks) is int else 0,
+        # A copy keeps its load's L2 policy where the fixed descriptors are
+        # validated and the launcher can verify the hinted ``cp.async``
+        # encoding (``helion.runtime.cute.sass_check``).
+        hinted_copies=fixed_l2_evict_last_store_policy_supported(
+            ctx.target_device_capability, torch.version.cuda
+        )
+        and hinted_cp_async_available(),
+    )
+    lanes = s.fn.cute_state.lanes
+    if hinted and MMA_DAG_HINTED_CP_ASYNC_CHECK not in lanes.sass_checks:
+        lanes.sass_checks = (*lanes.sass_checks, MMA_DAG_HINTED_CP_ASYNC_CHECK)
+
+
 def _validate_shared_arenas(s: _KernelDefState) -> None:
     for request in s.fn.cute_state.shared_arena_requests:
         request.validate(s.definition.body, s.ctx.rename_groups)
@@ -2758,6 +2809,18 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # calls and copies them verbatim into the lead group's staging.
         # Before ``insert_spread_pad`` and ``check_smem_budget`` (the
         # backend's finalize step), which count its images.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "stage_row_lookahead",
+        _config_flag(ROW_LOOKAHEAD_KEY),
+        _stage_row_lookahead,
+        # After every pass that rewrites a load (the policy lowerings, the
+        # staged images, the element-load hints, the shared operand
+        # staging): its packets are the loop's final loads, and its effects
+        # proof reads every write.  Before ``insert_spread_pad`` and
+        # ``check_smem_budget``, which count its buffer, and before
+        # ``module_statements``, which emits its SASS check.
         requires=(RENAMED,),
     ),
     KernelDefPass(

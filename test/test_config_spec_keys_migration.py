@@ -162,6 +162,7 @@ _BASE_VALID_KEYS = """
     cute_register_subblocks_warps cute_register_tile_cooperative_fold
     cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
     cute_scalar_store_policy
@@ -390,6 +391,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_register_subblocks_warps cute_register_tile_cooperative_fold
     cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
     cute_scalar_store_policy
@@ -542,6 +544,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_register_row cute_register_row_tensor_copy
     cute_register_tile_cooperative_fold cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
     cute_scalar_store_policy
@@ -698,6 +701,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_register_subblocks_warps cute_register_tile_cooperative_fold
     cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
     cute_scalar_store_policy

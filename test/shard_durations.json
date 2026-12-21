@@ -404,6 +404,7 @@
  "test/test_cute_rolled_online_epilogue.py": 8.1,
  "test/test_cute_rolled_packet_hoist.py": 2.5,
  "test/test_cute_root_grid_index.py": 29.4,
+ "test/test_cute_row_lookahead.py": 16.6,
  "test/test_cute_row_reduction.py": 1.2,
  "test/test_cute_row_stream_seeds.py": 12.2,
  "test/test_cute_scalar_float_operands.py": 30.6,

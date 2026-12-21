@@ -64,6 +64,10 @@ ROW_DOT_KEY = "cute_warp_row_dot"
 # both (78 registers, 12) and 7.95 with both under 72 registers.
 PIPELINE_ROW_PACKETS_KEY = "cute_pipeline_row_packets"
 PIPELINE_ROW_PACKET_CHOICES: tuple[bool | int, ...] = (False, True, 64, 72, 80)
+# A top-level row loop's read-only packets copied into each thread's own
+# shared-memory slots one trip ahead (``row_lookahead``): 0 or 1.  No flat
+# search field carries it; a config or ``autotune_config_overrides`` names it.
+ROW_LOOKAHEAD_KEY = "cute_row_lookahead_stages"
 
 # -- recurrence / scan / top-k families (keys owned by their emitters) --------
 CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY = "cute_chunk_recurrence_dv_partitions"
@@ -269,6 +273,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_share_invariant_operands",
     "cute_pair_lane_math",
     PIPELINE_ROW_PACKETS_KEY,
+    ROW_LOOKAHEAD_KEY,
     "cute_lane_unroll",
     "cute_unpadded_rows",
     "cute_bool_byte_packets",
