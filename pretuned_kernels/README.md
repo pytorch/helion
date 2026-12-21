@@ -37,7 +37,8 @@ pretuned_kernels/
 ├── vector_add/
 │   ├── vector_add.py                          # the kernel + main()
 │   ├── _helion_aot_vector_add_cuda_sm100.py   # B200 heuristic
-│   └── _helion_aot_vector_add_cuda_sm90.py    # H100 heuristic
+│   ├── _helion_aot_vector_add_cuda_sm90.py    # H100 heuristic
+│   └── vector_add.launches.b200.json          # what main() compiles on a B200
 ├── softmax/
 ├── layer_norm/
 ├── rms_norm/
@@ -448,3 +449,57 @@ See the [Ahead-of-Time (AOT) Heuristic Tuning](../docs/deployment_autotuning.md#
 section of `docs/deployment_autotuning.md` for the end-to-end workflow,
 runner CLI, generated artifacts, and runtime fallback rules — including
 a worked "Pretuning a kernel for new hardware" walkthrough.
+
+## Launch records
+
+Register a benchmark in `KERNELS` in [run.py](run.py) to include it in the
+nightly and manual sweeps. Those sweeps time the checked-in configs against
+the named baselines on GPUs with a matching heuristic. The Pretuned dashboard
+tracks results over time. Registration adds no performance job to pull requests.
+
+To check a compiler change locally, run the following from the repository root.
+
+```bash
+python scripts/pretuned_codegen.py compare --kernels softmax
+python scripts/pretuned_codegen.py compare
+```
+
+The CPU comparison replays recorded launches against the merge base with
+`origin/main`. A record file has one entry per distinct compilation. Each
+entry stores the kernel function, argument shapes, layouts, aliasing, small
+integer tables, inference mode and config. Repeated launches can share an entry.
+
+`IDENTICAL` means the comparable launches had the same generated source
+and Helion dependencies. `DIFFERENT` identifies changes in source, dependencies
+or rendering. Inspect those kernels and time them on their target GPU.
+`INCOMPLETE` means the comparison could not finish or no launch rendered.
+Read the coverage notes for missing, partial or stale records. The CPU check
+cannot verify results, speed or a fresh autotuner choice.
+
+Record on the actual target GPU when adding a kernel or changing its module,
+benchmark or heuristic. The comparison defaults to B200 records. Use
+`--hardware gb300` to compare GB300 records separately.
+
+```bash
+scripts/gpu_board.py run -n 1 --purpose "record softmax" -- \
+    env -u HELION_BACKEND python scripts/pretuned_codegen.py record --kernels softmax
+```
+
+`record` runs the benchmark and needs the same dependencies. It passes
+`HELION_CUTLASS_GROUPED_GEMM_SOURCE` and `HELION_DEEPGEMM_ROOT` to the
+worker for the external baselines. It rejects `HELION_BACKEND` and
+`HELION_HEURISTIC_DIR` overrides and clears other `HELION_*` settings
+from the shell to reproduce the nightly defaults. If a benchmark stops,
+inspect the record for partial results before checking it in.
+
+Only B200 and GB300 have CPU models. On those GPUs, `record` also checks
+each launch on CPU. `cpu_matches_device` tells you whether the rendered
+source matches what the GPU compiled. If rendering fails, `cpu_renders`
+is false. Other GPUs can produce records, but `compare` cannot replay them yet.
+
+The record tracks kernel definitions, matching heuristics, JSON binding
+tables and benchmark imports from the checkout outside `helion/`. Changes
+to a preset factory under `helion/` can go unnoticed because replay uses
+the saved settings. Refresh the record when changing how a factory builds
+its presets. The staleness check excludes the runner and recorder themselves.
+`compare` also reports new heuristic files and missing records.

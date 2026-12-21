@@ -1,0 +1,18 @@
+{
+  "kernel": "vector_add",
+  "hardware": "b200",
+  "files": {"pretuned_kernels/_bench.py": "31cf7e3756320ee467859ca271072fa0b4d0219ee34f891aac00b06945e42b73", "pretuned_kernels/vector_add/_helion_aot_vector_add_cuda_sm100.py": "f02f7dd59812276c4228975ccbb074925991134efd5de252d4d0d58f4d1569da", "pretuned_kernels/vector_add/_helion_aot_vector_add_cuda_sm90.py": "025257aec7c8c19dd432d37a3e182f56b4d58b155276940c52e41482033aba05", "pretuned_kernels/vector_add/vector_add.py": "22bc579b6fd991ed645a12d1d2144b075973f6b9205a8cfe8a5a184f2045c393"},
+  "configs": [
+    {"atomic_indexing": [], "block_sizes": [1024], "indexing": ["pointer", "tensor_descriptor", "tensor_descriptor"], "load_eviction_policies": ["", ""], "num_stages": 4, "num_warps": 8, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null]},
+    {"atomic_indexing": [], "block_sizes": [512], "indexing": ["tensor_descriptor", "pointer", "tensor_descriptor"], "load_eviction_policies": ["last", "last"], "num_stages": 8, "num_warps": 4, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null]},
+    {"atomic_indexing": [], "block_sizes": [512], "indexing": ["pointer", "tensor_descriptor", "tensor_descriptor"], "load_eviction_policies": ["first", ""], "num_stages": 7, "num_warps": 4, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null]},
+    {"atomic_indexing": [], "block_sizes": [1024], "indexing": ["tensor_descriptor", "tensor_descriptor", "tensor_descriptor"], "load_eviction_policies": ["", ""], "num_stages": 3, "num_warps": 1, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "float32", "shape": [524288]}, {"dtype": "float32", "shape": [524288]}], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "1f001b243e68b766", "function": ["pretuned_kernels/vector_add/vector_add.py", "vector_add"], "module": "_helion_pretuned_run_vector_add"},
+    {"args": [{"dtype": "float32", "shape": [1048576]}, {"dtype": "float32", "shape": [1048576]}], "backend": "triton", "config": 1, "cpu_matches_device": true, "device_source": "a6bbb4048523f870", "function": ["pretuned_kernels/vector_add/vector_add.py", "vector_add"], "module": "_helion_pretuned_run_vector_add"},
+    {"args": [{"dtype": "float32", "shape": [2097152]}, {"dtype": "float32", "shape": [2097152]}], "backend": "triton", "config": 2, "cpu_matches_device": true, "device_source": "f7c38e0ed25b85ff", "function": ["pretuned_kernels/vector_add/vector_add.py", "vector_add"], "module": "_helion_pretuned_run_vector_add"},
+    {"args": [{"dtype": "float32", "shape": [8388608]}, {"dtype": "float32", "shape": [8388608]}], "backend": "triton", "config": 3, "cpu_matches_device": true, "device_source": "a36643c2c81907d0", "function": ["pretuned_kernels/vector_add/vector_add.py", "vector_add"], "module": "_helion_pretuned_run_vector_add"}
+  ],
+  "skipped": []
+}
