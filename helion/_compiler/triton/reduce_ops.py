@@ -16,6 +16,8 @@ import torch
 
 from ...language import _decorators
 from ...language.reduce_ops import _reduce
+from ...language.reduce_ops import histogram
+from ..ast_extension import expr_from_string
 
 if TYPE_CHECKING:
     from ..device_function import DeviceFunction
@@ -58,13 +60,14 @@ def interpreter_hasattr(function: DeviceFunction) -> str:
 def match_bfloat16_combine_slots(
     helper: HelperFunctionGraphInfo, parameters: list[ast.AST], returned: ast.AST
 ) -> None:
-    """A Triton bf16 extremum combine must return in each physical slot's dtype."""
-    from torch._inductor import config as inductor_config
+    """A Triton bf16 extremum combine must return in each physical slot's dtype.
 
+    Its caller runs it only for kernels without ``fast_math``, whose combine
+    functions get the strict extremum
+    (``TritonHandlerOpOverrides._bf16_helper_extremum``, which reads the
+    same setting): it runs after the lowering, outside the patch that sets
+    Inductor's ``use_fast_math`` to the kernel's (``_patched_inductor_config``)."""
     from ..ast_extension import expr_from_string
-
-    if inductor_config.use_fast_math:
-        return
 
     def bfloat16_tensor(node: object) -> bool:
         value = node.meta.get("val") if isinstance(node, torch.fx.Node) else None
@@ -270,4 +273,24 @@ def _create_reduce_expression(
         input_tensor=input_tensor,
         # pyrefly: ignore [bad-argument-type]
         dim_value=ast.Constant(value=dim),
+    )
+
+
+@_decorators.codegen(histogram, "triton")
+def _(state: CodegenState) -> ast.AST:
+    """``tl.histogram`` (on Gluon, ``gl.histogram``: ``gluon_layout`` gives its
+    result a layout), counting the given mask's elements that a lane of the
+    values holds: not the lanes past the end of a tile or of a padded literal
+    extent."""
+    from .scan_ops import _scanned_lanes_valid
+
+    num_bins = state.proxy_arg(1)
+    masks = ["{mask}"] if state.proxy_arg(2) is not None else []
+    if (valid := _scanned_lanes_valid(state, state.proxy_tensor_arg(0), 0)) is not None:
+        masks.append(valid)
+    mask = " & ".join(f"({m})" for m in masks) if masks else "None"
+    return expr_from_string(
+        f"tl.histogram({{value}}, {num_bins}, mask={mask})",
+        value=state.ast_arg(0),
+        **({"mask": state.ast_arg(2)} if state.proxy_arg(2) is not None else {}),
     )

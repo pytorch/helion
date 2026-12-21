@@ -544,12 +544,16 @@ _TYPING_SHIMS = frozenset({"_compiler/cute/_mlir_compat.py"})
 # analysis imports are outside the device-declaration closure checked below.
 _HOST_PLANNERS = frozenset(
     {
-        "_compiler/cute/bf16_kv_attention_sm120.py",
+        "_compiler/cute/bf16_kv_attention.py",
         "_compiler/cute/kv_attention_proof.py",
         "_compiler/cute/mxfp8_mma.py",
         "_compiler/cute/mxfp8_sm120.py",
         "_compiler/cute/nvfp4_attention_sm120.py",
+        "_compiler/cute/nvfp4_pool_attention.py",
+        "_compiler/cute/nvfp4_pool_proof.py",
         "_compiler/cute/nvfp4_sm120.py",
+        "_compiler/cute/q4_gs32_zpf16_proof.py",
+        "_compiler/cute/q4_kv_attention.py",
         "_compiler/cute/sm120_block_scaled_plan.py",
         "_compiler/cute/sm120_prepared_scales.py",
         "_compiler/cute/w4a8_sm120.py",

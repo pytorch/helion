@@ -247,16 +247,9 @@ _OPERATIONS_WITH_A_NUMBER = (
 def test_cpu_metadata_fixture_binds_a_16_bit_tensor_beside_a_number(
     backend: str, dtype: torch.dtype
 ) -> None:
-    # A lowering rounds a Python number beside a float16 or bfloat16 tensor
-    # on the host, ``torch.tensor(number, dtype=dtype).item()``, on the
-    # kernel's device: Inductor's ``promote_constants`` for a comparison,
-    # Helion's ``create_fp16_to_fp32_fallback_lowering`` for a remainder and
-    # ``torch.fmod``.  For this trace's CUDA device, which the process does
-    # not initialize, the item was an unbacked symbol (``zuf0``) and the
-    # kernel did not bind: an elementwise comparison, one of a tile's sum or
-    # maximum, as a value, a branch's condition and a loop's; a remainder
-    # and ``torch.fmod``.  A float argument in the number's place is no such
-    # number, and bound.
+    # This fixture test uses CuTe's PyTorch nightly, where Inductor rounds
+    # FP16/BF16 comparison literals without losing their value on fake CUDA.
+    # Remainder and fmod exercise the same invariant via Helion's host rounding.
     if backend == "triton" and not triton_is_available():
         pytest.skip("Triton is not installed")
     x = torch.linspace(0.5, 9.0, 64).to(dtype)

@@ -140,11 +140,34 @@ CHECKS = {
     "xsa": ("check", [(1, 4, 256, 64), (2, 8, 1024, 64), (2, 16, 2048, 128)]),
 }
 
+# Workload indices past the three of ``CHECKS``, for modules whose three
+# sizes are launch-bound or miss a serving regime (the arguments of the same
+# check function).
+#
+# paged_attention: (query_lens, seq_lens[, num_heads, num_kv_heads]). Index 3
+# and 4 are the example's own batches; the rest are compute-bound serving
+# shapes: decode at a long context, whole and chunked prefill, a decode-heavy
+# mixed batch, and two other head layouts (eight query heads per KV head, and
+# no grouping).
+EXTRA_CHECKS = {
+    "paged_attention": [
+        ([1, 1, 1, 128, 512, 2048, 333, 1], [4096, 1023, 77, 512, 1024, 2048, 1000, 3]),
+        ([1] * 32, [1024 + 7 * i for i in range(32)]),
+        ([1] * 256, [4096 - 5 * i for i in range(256)]),
+        ([2048] * 4, [2048] * 4),
+        ([512] * 8, [4096] * 8),
+        ([1] * 64 + [1024] * 2, [512 + 120 * i for i in range(64)] + [1024, 3072]),
+        ([1] * 64, [2048 + 3 * i for i in range(64)], 64, 8),
+        ([1024] * 4, [1024] * 4, 16, 16),
+    ],
+}
+
 CUSTOM = [
     "concatenate",
     "cross_entropy",
     "embedding",
     "grouped_gemm",
+    "grouped_gemm_capacity",
     "grpo_loss",
     "jagged_dense_add",
     "jagged_dense_bmm",
@@ -204,35 +227,15 @@ COMPILE_RECURRENT_MAX_T = 512
 
 def shape_count(module: str) -> int:
     """Number of workload indices collect() accepts for a module."""
-    return len(LINEAR_SHAPES) if module in LINEAR else 3
+    if module in LINEAR:
+        return len(LINEAR_SHAPES)
+    return 3 + len(EXTRA_CHECKS.get(module, ()))
 
 
 def rand(
     *shape: int, dtype: torch.dtype = torch.float32, grad: bool = False
 ) -> torch.Tensor:
     return torch.randn(*shape, device="cuda", dtype=dtype, requires_grad=grad)
-
-
-def reference_hstu_strict(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    offsets: torch.Tensor,
-    targets: Any,
-    length: int,
-) -> torch.Tensor:
-    # Match the kernel's tile_q > tile_kv mask. The shipped reference instead
-    # includes the diagonal, which compares different attention operations.
-    lengths = (offsets[1:] - offsets[:-1]).tolist()
-    outputs = []
-    for qi, ki, vi in zip(
-        q.split(lengths), k.split(lengths), v.split(lengths), strict=True
-    ):
-        qi, ki, vi = qi.transpose(0, 1), ki.transpose(0, 1), vi.transpose(0, 1)
-        scores = (qi @ ki.transpose(-1, -2)) / v.shape[-1] ** 2
-        scores = (scores / (1 + torch.exp(-scores))) / length
-        outputs.append((scores.tril(diagonal=-1) @ vi).transpose(0, 1))
-    return torch.cat(outputs, dim=0)
 
 
 def reference_jsd_logits(
@@ -375,8 +378,11 @@ def collect(module: str, shape_index: int) -> list[Case]:
         i = shape_index
         if module in CHECKS:
             fn, shapes = CHECKS[module]
-            shape = shapes[i]
+            shape = [*shapes, *EXTRA_CHECKS.get(module, ())][i]
             description = f"{fn}{shape}"
+            if len(description) > 160:
+                # (A batch of hundreds of sequences lists every length.)
+                description = description[:157] + "..."
             extra = (
                 {"dtype": torch.bfloat16}
                 if module
@@ -392,8 +398,6 @@ def collect(module: str, shape_index: int) -> list[Case]:
                 # This example has an extra timing call after run_example.
                 stack.enter_context(patch.object(m, "do_bench", lambda fn: 1.0))
             getattr(m, fn)(*shape, **extra)
-            if module == "jagged_hstu_attn":
-                cases[0].baselines["torch"] = reference_hstu_strict
             if module == "softmax":
                 cases[0].kernels["helion decomposed"] = m.softmax_decomposed
             if module == "exp":
@@ -401,10 +405,14 @@ def collect(module: str, shape_index: int) -> list[Case]:
             if module == "fused_linear_jsd":
                 beta, ignore_index, temperature, sw, tw, sx, tx = cases[0].args
                 # The example's forward precomputes the input and weight
-                # gradients for its backward (chunked over batch rows), so a
-                # forward-only reference does strictly less work. The timed
-                # alternatives take the same two gradients; the first one still
-                # provides the expected loss.
+                # gradients for its backward (chunked over batch rows; check()
+                # marks the student's input and weight as requiring them), so a
+                # forward-only reference does strictly less work. It takes them
+                # for every input that requires grad whatever the grad mode
+                # (ctx.needs_input_grad follows requires_grad), so also under
+                # the torch.no_grad of the timing. The timed alternatives take
+                # the same two gradients; the first one still provides the
+                # expected loss.
                 forward_only = cases[0].baselines["aten"]
                 compiled_forward = torch.compile(forward_only, fullgraph=True)
 
@@ -443,7 +451,14 @@ def collect(module: str, shape_index: int) -> list[Case]:
                 record(
                     m.fused_linear_jsd_kernel,
                     reference_jsd_logits,
-                    (beta, ignore_index, temperature, sx @ sw.T, tx @ tw.T),
+                    # Plain logits: no autograd graph on the loss-only case.
+                    (
+                        beta,
+                        ignore_index,
+                        temperature,
+                        (sx @ sw.T).detach(),
+                        (tx @ tw.T).detach(),
+                    ),
                 )
             if module == "attention":
                 cases[0].kernels["output only"] = m.attention_output
@@ -734,6 +749,47 @@ def collect(module: str, shape_index: int) -> list[Case]:
                     },
                     reference,
                     (packed_a, packed_b, offsets),
+                    rtol=1e-2,
+                    atol=0.05,
+                )
+            elif module == "grouped_gemm_capacity":
+                groups, cap, k, n = [
+                    (4, 64, 128, 128),
+                    (8, 128, 512, 512),
+                    (16, 256, 1024, 1024),
+                ][i]
+                # Deterministic skewed counts spanning empty (0) groups up
+                # to exactly-full (cap) groups across the three shapes, as
+                # the capacity-dispatched regime guarantees.
+                counts = [(cap // 4) * (j % 5) for j in range(groups)]
+                starts = [0]
+                for count in counts:
+                    starts.append(starts[-1] + count)
+                offsets = torch.tensor(starts, device="cuda", dtype=torch.int32)
+                aa = rand(starts[-1], k, dtype=torch.bfloat16)
+                bb = rand(groups, n, k, dtype=torch.bfloat16)
+
+                def reference(
+                    a: torch.Tensor,
+                    w: torch.Tensor,
+                    o: torch.Tensor,
+                    cap_: int,
+                    block_m: int,
+                    trans_b: bool,
+                ) -> torch.Tensor:
+                    return torch.cat(
+                        [
+                            a[int(o[g]) : int(o[g + 1])]
+                            @ w[g].transpose(-2, -1).to(a.dtype)
+                            for g in range(w.size(0))
+                        ]
+                    )
+
+                # block_m must divide cap (padded-space group id invariant).
+                record(
+                    m.gg_capacity_fwd,
+                    reference,
+                    (aa, bb, offsets, cap, 64, True),
                     rtol=1e-2,
                     atol=0.05,
                 )

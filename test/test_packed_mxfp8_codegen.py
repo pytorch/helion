@@ -525,7 +525,6 @@ def test_inductor_render_keeps_warp_specialization_only_for_a_whole_dot() -> Non
 
 
 @skipUnlessBackends(["triton"])
-@skipIfTileIR(_TILEIR)
 @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
 def test_inductor_render_keeps_warp_specialization_of_generic_loads() -> None:
     """A config whose own code keeps the generic loads in a warp-specialized
@@ -555,7 +554,6 @@ def test_inductor_render_keeps_warp_specialization_of_generic_loads() -> None:
 
 
 @skipUnlessBackends(["triton"])
-@skipIfTileIR(_TILEIR)
 @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
 def test_write_through_device_pointers_keeps_generic_loads() -> None:
     """The native loads are issued at the dot, after the loads they replace,

@@ -49,6 +49,7 @@ from helion._compiler.cute.persistent_branch_vec import (
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import without_wide_row_reload_seed
 from helion._testing.cute_row_seed_kernels import argmax_rows
 import helion.language as hl
 
@@ -354,8 +355,9 @@ def test_a_padded_row_past_one_warp_holds_packets_on_all_its_threads() -> None:
     # 64 threads x 2 chunks of 8 cover the 672 elements: the second chunk is
     # live in the first 20 threads.  Each sweep unrolls the 16 lanes; the
     # loads are one predicated 16-byte packet per chunk, the stores one
-    # flush per chunk, and the two warps combine in shared memory.
-    code = _code(_bn_train, _bn_args(), _config(64, 8))
+    # flush per chunk, and the two warps combine in shared memory.  (One
+    # lane per loop body: ``cute_pair_lane_math`` off.)
+    code = _code(_bn_train, _bn_args(), _config(64, 8, cute_pair_lane_math=False))
     assert "block=(64, 1, 1)" in code
     assert set(_lane_loops(code)) == {"cutlass.range_constexpr(16)"}
     loads = _lines(code, "_cute_load_v16b_if(x.iterator")
@@ -374,8 +376,9 @@ def test_a_padded_row_past_one_warp_holds_packets_on_all_its_threads() -> None:
 def test_the_padded_chunks_are_decided_at_their_first_index() -> None:
     # 672 is a multiple of the width, so a chunk lies wholly inside the row
     # or past it: its first index decides its packet, its flush and the
-    # lanes' mask, with no per-lane compare.
-    code = _code(_bn_train, _bn_args(), _config(64, 8))
+    # lanes' mask, with no per-lane compare.  (One lane, and its mask, per
+    # loop body: ``cute_pair_lane_math`` off.)
+    code = _code(_bn_train, _bn_args(), _config(64, 8, cute_pair_lane_math=False))
     (second,) = [
         line
         for line in _lines(code, "_cute_load_v16b_if(x.iterator")
@@ -464,8 +467,9 @@ def test_scalar_lanes_of_a_padded_row_unroll_on_several_warps() -> None:
 
 def test_a_one_warp_padded_row_takes_vectors() -> None:
     # 32 threads x 3 chunks of 8: one warp at V > 1 takes the layout too,
-    # and folds its lanes with a warp shuffle.
-    code = _code(_bn_train, _bn_args(), _config(32, 8))
+    # and folds its lanes with a warp shuffle.  (One lane per loop body:
+    # ``cute_pair_lane_math`` off.)
+    code = _code(_bn_train, _bn_args(), _config(32, 8, cute_pair_lane_math=False))
     assert "block=(32, 1, 1)" in code
     assert set(_lane_loops(code)) == {"cutlass.range_constexpr(24)"}
     assert len(_lines(code, "_cute_load_v16b_if(x.iterator")) == 3
@@ -984,6 +988,7 @@ def test_rows_outside_the_layout_get_no_seed(width: int, reason: str) -> None:
         ),
     ],
 )
+@without_wide_row_reload_seed()
 def test_the_unpadded_seeds_are_preferred_to_the_masked_ones(
     width: int, layouts: list[tuple[object, ...]]
 ) -> None:

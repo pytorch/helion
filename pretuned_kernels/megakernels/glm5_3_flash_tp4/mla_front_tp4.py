@@ -41,6 +41,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_reference
@@ -177,8 +178,8 @@ RING_LOADS = frozenset(["w_a", "x_a", "w_qb", "q_lora_chunked", "w_uk"])
 
 def mk_config(bound) -> helion.Config:
     """The weights and their activation operands through the TMA ring; the dot roots
-    warp-specialized; q_b's weight tiles stream into tensor memory ahead of its
-    tasks' waits (T=1, cold: 13.4 vs 14.5 us; the absorb's W_UK loop, the other
+    warp-specialized; q_b's weight tiles (all 6 of its K steps) stream into tensor
+    memory ahead of its tasks' waits (T=1, cold: 13.4 vs 14.5 us; the absorb's W_UK loop, the other
     candidate, takes none: its dot issues from the body)."""
     fields = ring_config_fields(bound, RING_LOADS)
     return helion.Config(
@@ -189,7 +190,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_tmem_prefetch=[True, False],
+        cross_loop_tmem_prefetch=[6, 0],
     )
 
 
@@ -248,7 +249,7 @@ def kernel_args(x, pw, cache_loc, kv_cache) -> tuple:
 
 def compile_kernel(args: tuple):
     """``glmf_mla_front_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_mla_front_tp4, mk_config, args)
+    return compiled(glmf_mla_front_tp4, mk_config, args)
 
 
 # ---------- check and timing (torch.distributed.run, 4 ranks; no communication)

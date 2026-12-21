@@ -1163,13 +1163,15 @@ def full_size(node: torch.fx.Node, numel: int) -> bool:
 
 
 def gradient_sums_stay_whole(node: torch.fx.Node) -> bool:
-    """Whether FX node `node` is a sum of a BatchNorm's input gradient that
-    keeps its one kernel on 16-bit values: its region (normalize_region())
-    reads 16-bit values (sums_16bit_reads()), and one of the region's sums
-    of as many values into as many outputs as `node` is a gradient sum of a
-    normalize (gradient_sum_of_normalize()). Every such sum of the region,
-    the region being the same from each of its sums, answers alike: the two
-    sums of a backward keep one kernel or take the layout split together."""
+    """Whether FX node `node` is a sum of a BatchNorm's input gradient (or a
+    sibling sum reducing the same pre-conversion tensor over the same dims)
+    that keeps its one kernel on 16-bit values: its region
+    (normalize_region()) reads 16-bit values (sums_16bit_reads()), and one of
+    the region's sums of as many values into as many outputs as `node` is a
+    gradient sum of a normalize (gradient_sum_of_normalize()). Every such sum
+    of the region, the region being the same from each of its sums, answers
+    alike: the backward's sums and their sibling sums keep one kernel or take
+    the layout split together."""
     key = sum_numels(node) if is_sum(node) else None
     if key is None:
         return False
@@ -1235,23 +1237,87 @@ class NormalizeRegion:
     normalizes: dict[tuple[int, int], bool]
 
 
+def sum_reduced_dims(node: torch.fx.Node) -> frozenset[int] | None:
+    """The canonical non-negative dims FX node `node`, an aten.sum, reduces,
+    or None unless its input tensor rank and reduced dims are static ints."""
+    assert callable(node.target)
+    normalized = normalize_function(
+        node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
+    )
+    if normalized is None:
+        return None
+    inp = normalized.kwargs.get("input")
+    if not isinstance(inp, torch.fx.Node) or not isinstance(
+        value := inp.meta.get("val"), torch.Tensor
+    ):
+        return None
+    ndim = value.ndim
+    dims = normalized.kwargs.get("dim")
+    if isinstance(dims, int):
+        dims = [dims]
+    if dims is None:
+        return frozenset(range(ndim))
+    if not isinstance(dims, (list, tuple)):
+        return None
+    if not dims:
+        return frozenset(range(ndim))
+    if ndim == 0 or not all(isinstance(d, int) for d in dims):
+        return None
+    return frozenset(d % ndim for d in dims)
+
+
+def sibling_sums(node: torch.fx.Node) -> list[torch.fx.Node]:
+    """Other aten.sum nodes reducing the same pre-conversion tensor
+    (input_sources()[-1]) over the same dims (sum_reduced_dims()): e.g. a
+    bfloat16 sum of a ReLU backward's output alongside a BatchNorm backward's
+    float32 sum of that same output. Walking forward only through CONVERSIONS
+    keeps the relation symmetric — two sums match iff they share
+    (input_sources()[-1], sum_reduced_dims()) — without pulling in unrelated
+    users such as a ResNet residual add."""
+    dims = sum_reduced_dims(node)
+    sources = input_sources(node)
+    if dims is None or not sources:
+        return []
+    source = sources[-1]
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    pending = [source]
+    siblings: list[torch.fx.Node] = []
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for user in current.users:
+            if user.target in CONVERSIONS:
+                pending.append(user)
+            elif (
+                user is not node
+                and is_sum(user)
+                and input_sources(user)[-1] is source
+                and sum_reduced_dims(user) == dims
+            ):
+                siblings.append(user)
+    return siblings
+
+
 def normalize_region(node: torch.fx.Node) -> NormalizeRegion | None:
     """The region of FX node `node`, a sum, or None past REGION_NODES nodes:
     the nodes that can join it (in_region()) reached from `node` through
-    their operands, and through the users of the nodes computed from a sum.
-    It holds the sums, what they add up and is computed from (g and x of a
-    BatchNorm backward, and what g is computed from), and what is computed
-    from them (dx, which combines a backward's two sums); a user of g that
-    computes nothing from a sum, such as a ResNet's shortcut add, stays out.
-    Graph inputs and the outputs of other ops (a convolution's, a getitem's,
-    a cat's) are what it reads.
+    their operands, through the users of the nodes computed from a sum, and
+    through sibling sums reducing the same pre-conversion tensor over the same
+    dims (sibling_sums()). It holds the sums, what they add up and is computed
+    from (g and x of a BatchNorm backward, and what g is computed from), and
+    what is computed from them (dx, which combines a backward's two sums); a
+    user of g that computes nothing from a sum, such as a ResNet's shortcut
+    add, stays out. Graph inputs and the outputs of other ops (a convolution's,
+    a getitem's, a cat's) are what it reads.
 
     The region is the same from each of its sums: a path between two sums
-    runs through nodes computed from a sum only (a node computed from none
-    has no sum among its inputs), and backwards it takes a user of such a
-    node, or an operand, so each sum reaches the other. The region is kept
-    in each sum's meta (NORMALIZE_REGION), and a region past the cap is past
-    it from each of its sums."""
+    runs through nodes computed from a sum (and backwards through their
+    operands) or between sibling sums sharing (input_sources()[-1],
+    sum_reduced_dims()), both symmetric, so each sum reaches the other. The
+    region is kept in each sum's meta (NORMALIZE_REGION), and a region past
+    the cap is past it from each of its sums."""
     if NORMALIZE_REGION in node.meta:
         return node.meta[NORMALIZE_REGION]
     found: OrderedSet[torch.fx.Node] = OrderedSet()
@@ -1269,9 +1335,12 @@ def normalize_region(node: torch.fx.Node) -> NormalizeRegion | None:
             found.add(current)
             queue.extend((operand, False) for operand in current.all_input_nodes)
         if (from_sum or is_sum(current)) and current not in computed:
-            # Computed from a sum: what it computes joins the region too.
+            # Computed from a sum: what it computes joins the region too, as do
+            # sibling sums over the same pre-conversion tensor and dims.
             computed.add(current)
             queue.extend((user, True) for user in current.users)
+            if is_sum(current):
+                queue.extend((sibling, True) for sibling in sibling_sums(current))
     region = None
     if complete:
         reads = OrderedSet(
@@ -1472,7 +1541,8 @@ def fills_the_sms(
     one_trip: bool = True,
 ) -> bool:
     """Whether the one kernel of FX node `node`, a var_mean (or, without
-    `one_trip`, a BatchNorm backward's sum, gradient_sum_of_normalize()) over
+    `one_trip`, a BatchNorm backward's sum or sibling sum,
+    gradient_sums_stay_whole()) over
     `numel` channels of `runs` runs and `reduction_numel` values whose
     statistics normalize its input, keeps the SMs of `device` busy. Its persistent
     kernel (an rdim of up to PERSISTENT_WELFORD_RDIM) puts each channel on
@@ -1483,10 +1553,11 @@ def fills_the_sms(
     CTA runs alone on its SM, so the channels need to be at least
     PERSISTENT_CHANNELS_PER_SM per SM. A loop over the rdim (also with
     config.triton.persistent_reductions off), more runs read flat, or a
-    channel one trip holds keep the SMs busy as they are. The two sums of a
-    BatchNorm backward read different operands (g, and g and x), which would
-    weigh one trip differently for each: without `one_trip` the channel count
-    alone decides, the same for both, so their kernel stays one."""
+    channel one trip holds keep the SMs busy as they are. The sums of a
+    BatchNorm backward and any sibling sum read different operands (g, and g
+    and x), which would weigh one trip differently for each: without `one_trip`
+    the channel count alone decides, the same for all of them, so their kernel
+    stays one."""
     if (
         runs > UNROLL_RUNS_MAX
         or reduction_numel > PERSISTENT_WELFORD_RDIM
@@ -2166,7 +2237,8 @@ class HelionChoices(InductorChoices):
         (parts_stay_persistent()). A sum of a BatchNorm's input gradient
         over 16-bit values (gradient_sums_stay_whole()) keeps it on the same
         values and outputs bounds where its channels keep the SMs busy
-        (fills_the_sms() without one trip, the same for both sums)."""
+        (fills_the_sms() without one trip, the same for all sums in the
+        region)."""
         if not HelionChoices.whole_batch_norm_fits(reduction_numel, numel):
             return False
         node = V.graph.current_node

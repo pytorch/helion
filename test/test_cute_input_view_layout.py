@@ -193,3 +193,73 @@ def test_host_view_origin_and_effects_are_checked(kernel: Kernel[torch.Tensor]) 
     ):
         facts = input_view_copy_facts(bound.env, source)
     assert (facts is not None) == (kernel in (_known_view, _asserted_view))
+
+
+@skipUnlessBackends(["cute"])
+def test_input_view_copy_facts_host_slices() -> None:
+    """Relative static tensor slices (e.g. ``w[k0:k1]``) preserve 16-byte base
+    alignment iff their relative byte offset is a multiple of 16; misaligned
+    slices and tensor-indexed subscripts are declined."""
+
+    @helion.kernel(static_shapes=True)
+    def _aligned_slice(w: torch.Tensor) -> torch.Tensor:
+        w1 = w[64:128]
+        out = torch.empty_like(w1)
+        for tile_m, tile_n in hl.tile(w1.size()):
+            out[tile_m, tile_n] = w1[tile_m, tile_n]
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _unaligned_slice(w: torch.Tensor) -> torch.Tensor:
+        w1 = w[:, 1:65]
+        out = torch.empty_like(w1)
+        for tile_m, tile_n in hl.tile(w1.size()):
+            out[tile_m, tile_n] = w1[tile_m, tile_n]
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def _unrelated_tensor_indexed_beside_view(
+        w: torch.Tensor, other: torch.Tensor, idx: torch.Tensor
+    ) -> torch.Tensor:
+        _sel = other[idx]
+        w1 = w.t()
+        out = torch.empty_like(w1)
+        for tile_m, tile_n in hl.tile(w1.size()):
+            out[tile_m, tile_n] = w1[tile_m, tile_n]
+        return out
+
+    for kernel, args, expected in (
+        (_aligned_slice, (torch.empty((128, 64), dtype=torch.bfloat16),), True),
+        (_unaligned_slice, (torch.empty((128, 128), dtype=torch.bfloat16),), False),
+        (
+            _unrelated_tensor_indexed_beside_view,
+            (
+                torch.empty((128, 64), dtype=torch.bfloat16),
+                torch.empty((128, 64), dtype=torch.bfloat16),
+                torch.zeros((32,), dtype=torch.int64),
+            ),
+            True,
+        ),
+    ):
+        bound = cpu_bind(kernel, args)
+        host = bound.host_function
+        assert host is not None
+        source = next(
+            node.args[0].meta["val"]
+            for graph in host.device_ir.graphs
+            for node in graph.graph.nodes
+            if node.target is memory_ops.load
+        )
+        bound.env.compiler_fact_specialization_facts |= frozenset(
+            {"input_tensor_metadata"}
+        )
+        with (
+            bound.env,
+            host,
+            patch(
+                "helion._compiler.cute.input_view_layout.tensor_has_specialized_base_alignment",
+                return_value=True,
+            ),
+        ):
+            facts = input_view_copy_facts(bound.env, source)
+        assert (facts is not None) is expected

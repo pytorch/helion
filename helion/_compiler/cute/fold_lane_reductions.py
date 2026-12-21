@@ -194,6 +194,18 @@ def fold_site_key(call: ast.Call | str) -> str:
     return ast.unparse(ast.fix_missing_locations(expression))
 
 
+def fold_site_identity(call: ast.Call | str) -> tuple[str, str]:
+    """A fold site's key (``fold_site_key``) with the text of the value it
+    reduces.  Two reduces of one shape share a key; the input tells them
+    apart where nothing has rewritten it since the emission, as in a lane
+    loop that ``hoist_warp_reduce`` leaves alone."""
+    node = ast.parse(call if isinstance(call, str) else ast.unparse(call), mode="eval")
+    expression = node.body
+    if not isinstance(expression, ast.Call) or not expression.args:
+        raise _reject(f"{ast.unparse(expression)} is not a reduce call")
+    return fold_site_key(expression), ast.unparse(expression.args[0])
+
+
 def _reduce_calls(node: ast.AST) -> list[ast.Call]:
     """Every cross-thread reduce call (grouped helper or direct) in ``node``."""
     return [

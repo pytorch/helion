@@ -13,6 +13,11 @@ import numpy as np
 import pytest
 import sympy
 import torch
+from torch._dynamo.source import ConstantSource
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import DimDynamic
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.fx.experimental.symbolic_shapes import StatelessSymbolicContext
 
 import helion
 from helion import _compat
@@ -73,6 +78,337 @@ def test_proven_nonnegative_tile_divmod_uses_plain_integer_instructions():
     assert not any(isinstance(n, ast.Invert) for n in ast.walk(device))
     assert "signbit" not in ast.unparse(device)
     assert "div_floor_integer" not in ast.unparse(device)
+
+
+@skipUnlessBackends(["triton"])
+def test_iota_over_a_block_size_product_divmod_uses_plain_integer_instructions():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def split(out, width: hl.constexpr):
+        for t in hl.tile(out.size(1) // width):
+            flat = hl.arange(t.block_size * width)
+            out[0, t.begin * width + flat] = flat // width
+            out[1, t.begin * width + flat] = flat % width
+
+    with cpu_render_target():
+        bound = cpu_bind(split, (torch.empty((2, 256), dtype=torch.int32), 8))
+        code = bound.to_code(helion.Config(block_sizes=[4]), output_origin_lines=False)
+    device = next(
+        fn
+        for fn in ast.parse(code).body
+        if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_helion_")
+    )
+    operations = [n.op for n in ast.walk(device) if isinstance(n, ast.BinOp)]
+    assert sum(isinstance(op, ast.FloorDiv) for op in operations) == 1
+    assert sum(isinstance(op, ast.Mod) for op in operations) == 1
+    assert not any(isinstance(n, ast.Invert) for n in ast.walk(device))
+    assert "signbit" not in ast.unparse(device)
+
+
+@skipUnlessBackends(["triton"])
+def test_a_tile_id_below_zero_divides_with_its_sign():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def ids(out):
+        for g in hl.grid(out.size(0)):
+            lanes = hl.arange(16)
+            for t in hl.tile(-64, 0, block_size=16):
+                # The tiles' ids count from -4: Python's floor division.
+                out[g, t.index + 64] = (lanes * 0 + t.id) // 3
+
+    with cpu_render_target():
+        bound = cpu_bind(ids, (torch.empty((4, 64), dtype=torch.int32),))
+        code = bound.to_code(helion.Config(), output_origin_lines=False)
+    device = next(
+        fn
+        for fn in ast.parse(code).body
+        if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_helion_")
+    )
+    assert any(isinstance(n, ast.Invert) for n in ast.walk(device))
+
+
+def _halving_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a + b // 2
+
+
+@skipUnlessBackends(["triton"])
+def test_a_division_in_a_combine_function_compiles():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def scan(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile, :] = hl.associative_scan(_halving_sum, x[tile, :], dim=1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(scan, (torch.zeros((4, 16), dtype=torch.int32),))
+        code = bound.to_code(helion.Config(block_sizes=[1]), output_origin_lines=False)
+    assert "_halving_sum" in code
+
+
+def _wraps_an_iota(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # int32 lanes 2**31 and up are negative.
+        lanes = hl.arange(0, 2**33, 2**30)
+        out[g, hl.arange(8)] = lanes % 3
+
+
+def _divides_an_int_argument(out: torch.Tensor, k: int) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        # The index dtype bounds tensor sizes, not k: int32 makes 2**31 negative.
+        out[g, lanes] = (lanes * 0 + max(k, 0)) // 7
+
+
+def _narrows_a_wide_tile_index(out: torch.Tensor, n: int) -> None:
+    for t in hl.tile(n, block_size=1024):
+        # Past 2**31 the int32 copy of the 64-bit index is negative.
+        narrow = t.index.to(torch.int64).to(torch.int32)
+        hl.atomic_add(out, [narrow % 64], torch.ones_like(t.index, dtype=torch.float32))
+
+
+def _selects_between_two_wraps(out: torch.Tensor) -> None:
+    for t in hl.tile(out.size(0)):
+        i = t.index
+        narrow = (i * 0 + 65536) * 65536 * 65536 * 32768  # 0 in int32
+        wide = (i.to(torch.int64) * 0 + 2**62) * 2  # -2**63 in int64
+        # The device's values are those modulo 2**32: -2**62 here.
+        out[t] = (torch.where(i < 0, wide, narrow) - 2**62) // 3
+
+
+def _shifts_a_grid_index(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # g << 20 is computed in int32: negative from g = 2048 on.
+        out[g, hl.arange(16)] = hl.full([16], g << 20, torch.int32) // 7
+
+
+def _takes_the_absolute_value_of_a_product(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # abs reads the int32 product, which wraps from g = 2148 on.
+        out[g, hl.arange(16)] = hl.full([16], abs(g * 1000003), torch.int32) // 7
+
+
+def _doubles_a_one_iteration_grid_index(out: torch.Tensor) -> None:
+    for r in hl.grid(out.size(0)):
+        for g in hl.grid(2**30, 2**30 + 1):
+            # The device computes 2 g + 1 = 2**31 + 1 in int32.
+            out[r, hl.arange(16)] = hl.full([16], g * 2 + 1, torch.int32) // 7
+
+
+def _multiplies_two_sizes(out: torch.Tensor, y: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # Each size fits int32; their product need not.
+        out[g, hl.arange(16)] = hl.full([16], out.size(0) * y.size(0), torch.int32) // 7
+
+
+def _divides_a_size_less_one(x: torch.Tensor, out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        # A dynamic kernel serves x.size(0) == 0 too: -1.
+        out[g, hl.arange(16)] = (hl.arange(16) * 0 + (x.size(0) - 1)) // 7
+
+
+def _divides_an_inner_tile_count(x: torch.Tensor, out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(x.size(0), block_size=1024):
+            # cdiv(end - begin + 1023) passes 2**31 for an end near it.
+            out[g, lanes] = (lanes * 0 + t.count) // 7
+
+
+def _divides_an_inner_tile_end(x: torch.Tensor, out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(x.size(0), block_size=1024):
+            # min(begin + 1024, end) passes 2**31 for an end near it.
+            out[g, lanes] = (lanes * 0 + t.end) // 7
+
+
+def _divides_a_count_from_a_negative_begin(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    hl.specialize(y.size(1))
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for t in hl.tile(-x.size(0), y.size(0), block_size=8):
+            # cdiv(end - begin, 8): end - begin passes 2**31 though both fit.
+            out[g, lanes] = (lanes * 0 + t.count) // 7
+
+
+def _divides_a_begin_beside_an_empty_size(x: torch.Tensor, out: torch.Tensor) -> None:
+    hl.specialize(x.size(2))
+    for t in hl.tile(x.size(0), block_size=2**20):
+        # x.size(1) == 0 leaves x.size(0) up to 2**31 - 1: 16 begin wraps.
+        out[t.id, hl.arange(16)] = (hl.arange(16) * 0 + t.begin * 16) // 7
+
+
+def _divides_an_int32_argument_product(x: torch.Tensor, out: torch.Tensor) -> None:
+    hl.specialize(x.size(1))
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16).to(torch.int64)
+        # The size argument is an i32 below 2**31 even with 64-bit indices.
+        out[g, lanes] = (lanes * 0 + x.size(0) * 8) // 7
+
+
+def _divides_a_wide_empty_grid_begin(x: torch.Tensor, out: torch.Tensor) -> None:
+    for t in hl.tile(x.size(1), block_size=2**20):
+        lanes = hl.arange(16)
+        # An empty x may be wider than int32: the begin wraps in the add.
+        out[t.id % 16, lanes] = (lanes * 0 + t.begin) // 7
+
+
+def _divides_a_cube_of_a_runtime_block(x: torch.Tensor, out: torch.Tensor) -> None:
+    for t in hl.tile(out.size(0), block_size=x.size(1)):
+        lanes = hl.arange(16)
+        s = x.size(1)
+        # A block size from a tensor's size is the device's int32 argument.
+        out[t.begin, lanes] = (lanes * 0 + min(s * s * s, 2**30)) // 7
+
+
+def _divides_a_minimum_of_a_one_iteration_index(out: torch.Tensor) -> None:
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(16)
+        for h in hl.grid(4096, 4097):
+            # The device's int32 h * 2**19 is -2**31: so is the minimum.
+            out[g, lanes] = (lanes * 0 + min(h * 2**19, 2**30)) // 7
+
+
+def _divides_a_tile_of_a_loop_that_runs_no_task(out: torch.Tensor, n: int) -> None:
+    for g in hl.grid(out.size(0)):
+        for t in hl.tile(n, n, block_size=16):
+            # No task runs: the evaluator has no coordinate to prove on.
+            out[g, :] = t.index // 2
+
+
+def _divides_a_tile_of_a_loop_over_no_columns(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    for g in hl.grid(out.size(0)):
+        for t in hl.tile(x.size(1), x.size(1), block_size=16):
+            out[g, :] = t.index // 2
+
+
+def _divides_lanes_past_their_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    block = hl.register_block_size(16, 16)
+    for g in hl.grid(out.size(0)):
+        acc = hl.zeros([block], dtype=torch.int32)
+        for t in hl.tile(12, block_size=block):
+            acc = acc + x[t]
+        lanes = hl.arange(block)
+        # Past the loop no tile mask is in scope: lanes 12 and up run too.
+        out[g, lanes] = (11 - lanes) // 4 + acc
+
+
+def _divides_lanes_beside_their_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    block = hl.register_block_size(16, 16)
+    for t in hl.tile(12, block_size=block):
+        x[t] = t.index
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(block)
+        # A root without a loop over the block runs every lane.
+        out[g, lanes] = (11 - lanes) // 4
+
+
+def _ints(*shape: int) -> torch.Tensor:
+    return torch.zeros(shape, dtype=torch.int32)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize(
+    ("kernel", "args", "settings"),
+    [
+        (_wraps_an_iota, (_ints(4, 8),), {}),
+        (_divides_an_int_argument, (_ints(4, 16), 2**31), {}),
+        (_narrows_a_wide_tile_index, (torch.zeros(64), 2**32), {}),
+        (_selects_between_two_wraps, (torch.zeros(64, dtype=torch.int64),), {}),
+        (_shifts_a_grid_index, (_ints(4096, 16),), {}),
+        (_takes_the_absolute_value_of_a_product, (_ints(4096, 16),), {}),
+        (_doubles_a_one_iteration_grid_index, (_ints(4, 16),), {}),
+        (_divides_a_minimum_of_a_one_iteration_index, (_ints(4, 16),), {}),
+        (_divides_lanes_past_their_loop, (_ints(12), _ints(4, 16)), {}),
+        (_divides_lanes_beside_their_loop, (_ints(12), _ints(4, 16)), {}),
+        (
+            _multiplies_two_sizes,
+            (_ints(4, 16), torch.zeros(8)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_a_size_less_one,
+            (torch.zeros(5), _ints(4, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_an_inner_tile_count,
+            (torch.zeros(4096), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_an_inner_tile_end,
+            (torch.zeros(4096), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_a_count_from_a_negative_begin,
+            (torch.zeros(64), torch.zeros(8, 16), _ints(4, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_a_begin_beside_an_empty_size,
+            (torch.zeros(64, 4, 16), _ints(2048, 16)),
+            {"static_shapes": False},
+        ),
+        (
+            _divides_an_int32_argument_product,
+            (torch.zeros(64, 16), torch.zeros(4, 16, dtype=torch.int64)),
+            {"static_shapes": False, "index_dtype": torch.int64},
+        ),
+        (
+            _divides_a_wide_empty_grid_begin,
+            (torch.empty(0, 2**32), _ints(16, 16)),
+            {"static_shapes": False, "index_dtype": torch.int32},
+        ),
+        (
+            _divides_a_cube_of_a_runtime_block,
+            (torch.zeros(4, 8), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (_divides_a_tile_of_a_loop_that_runs_no_task, (_ints(4, 16), 5), {}),
+        (
+            _divides_a_tile_of_a_loop_over_no_columns,
+            (torch.zeros(4, 8), _ints(4, 16)),
+            {"static_shapes": False},
+        ),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_a_division_of_a_value_the_device_may_wrap_keeps_its_sign(
+    kernel, args, settings
+):
+    from helion._compiler.triton.overrides import HelionTritonOverrides
+
+    proofs = []
+    prove = HelionTritonOverrides._can_simplify_div
+
+    def recorded():
+        proofs.append(prove())
+        return proofs[-1]
+
+    with (
+        patch.object(
+            HelionTritonOverrides, "_can_simplify_div", staticmethod(recorded)
+        ),
+        cpu_render_target(),
+    ):
+        bound = cpu_bind(
+            helion.kernel(
+                kernel, backend="triton", **{"static_shapes": True, **settings}
+            ),
+            args,
+        )
+        default = bound.config_spec.default_config()
+        bound.to_code(
+            helion.Config(
+                **{**default.config, "block_sizes": [16] * len(default.block_sizes)}
+            )
+        )
+    assert proofs and not any(proofs)
 
 
 def _persistent_count(source: str) -> CodeType:
@@ -348,6 +684,339 @@ def test_tensor_computed_in_the_root_loop_call_is_refused_at_bind():
             pytest.raises(helion.exc.InvalidAPIUsage, match=re.escape(expected)),
         ):
             cpu_bind(kernel, (x, b, torch.empty_like(x)))
+
+
+def _outer_trace_slice(
+    b: torch.Tensor, static_out: bool = False
+) -> tuple[torch.Tensor, ...]:
+    """Arguments ``(x, b, out)`` with ``x`` a slice ``whole[1:]`` of a
+    FakeTensor of another FakeTensorMode with dynamic sizes, as Dynamo hands
+    one in under ``dynamic=True``: its first size is ``s0 - 1``, whose symbol
+    no host name holds.  ``out`` is a tensor like ``x``, or with
+    ``static_out`` a 5 x 8 tensor of static sizes, one row longer than ``x``
+    and with no size that names ``s0`` (``whole`` itself would)."""
+    mode = FakeTensorMode(shape_env=ShapeEnv(), static_shapes=False)
+    whole = mode.from_tensor(
+        torch.zeros(5, 8),
+        source=ConstantSource("x"),
+        symbolic_context=StatelessSymbolicContext(
+            dynamic_sizes=[DimDynamic.DYNAMIC, DimDynamic.DYNAMIC]
+        ),
+    )
+    with mode:
+        sliced = whole[1:]
+        out = torch.empty(5, 8) if static_out else torch.empty_like(sliced)
+        args = (sliced, mode.from_tensor(b), out)
+    assert not isinstance(sliced.size(0), int)
+    return args
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen():
+    # A number that host code computes inside the loop call has a host
+    # origin only once a host variable holds it.  Code generation finds no
+    # name for it and names the argument to assign instead; the bind takes
+    # the kernel, since a name or a value can still come from the loop body,
+    # an hl.specialize after the loop or the config.  An item read in the
+    # call, through a bound method, a choice between numbers that an item
+    # decides (a symbol of its own, also after the item is named), an item
+    # in a starred tuple, and a step that the config leaves holding an item.
+    # The argument named is the one whose number has no name, also where an
+    # earlier argument holds the same symbol under a host name: the step
+    # beside a begin that a host variable holds, a slice's end beside its
+    # size.
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def tile_bound(x, b, out):
+        for tile in hl.tile(b[0].item()):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def grid_step(x, b, out):
+        for i in hl.grid(0, x.size(0), b[0].item()):
+            out[i] = x[i] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def bound_method(x, b, out):
+        read = b[0].item
+        for tile in hl.tile(read()):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def chosen_by_an_item(x, b, out):
+        m = b[0].item()
+        for tile in hl.tile(4 if m else 8):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def starred(x, b, out):
+        for i in hl.grid(*(0, b[0].item())):
+            out[i] = x[i] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def beside_a_held_begin(x, b, out):
+        m = b[0].item() + 1
+        for i in hl.grid(m, 32, m + 1):
+            out[i] = x[i] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def beside_a_sliced_size(x, b, out):
+        for tile in hl.tile(x.size(0), x.size(0) + 1):
+            out[tile, :] = x[tile, :] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def gated_step(x, b, out):
+        for i in hl.grid(
+            0,
+            x.size(0),
+            1 + hl.register_tunable("gate", EnumFragment((0, 1))) * b[0].item(),
+        ):
+            out[i] = x[i] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def beside_a_begin_the_config_makes_equal(x, out):
+        # At bias=0 the begin's number is the step's, but code generation
+        # reads the begin by `m`: the step is named at both values.
+        m = x.stride(0) + hl.register_tunable("bias", EnumFragment((0, 1)))
+        for i in hl.grid(m, 32, x.stride(0)):
+            out[0, i] = out[0, i] + 1
+
+    def expected(api: str, written: str, verb: str, assigned: str, passed: str):
+        return re.escape(
+            f"hl.{api} argument `{written}` {verb} a number that host code "
+            "computes inside the loop call and that no host variable holds. A "
+            "bound, step or block size of a top-level loop that host code "
+            f"computes must be held by a host variable: write `<name> = {assigned}` "
+            f"before the first top-level loop and pass `{passed}` in its place."
+        )
+
+    x, b = torch.zeros(8), torch.tensor([2])
+    args = (x, b, torch.empty_like(x))
+    for kernel, kernel_args, message in (
+        (
+            tile_bound,
+            args,
+            expected("tile", "b[0].item()", "is", "b[0].item()", "<name>"),
+        ),
+        (
+            grid_step,
+            args,
+            expected("grid", "b[0].item()", "is", "b[0].item()", "<name>"),
+        ),
+        (bound_method, args, expected("tile", "read()", "is", "read()", "<name>")),
+        (
+            chosen_by_an_item,
+            args,
+            expected("tile", "4 if m else 8", "is", "4 if m else 8", "<name>"),
+        ),
+        (
+            starred,
+            args,
+            expected(
+                "grid", "*(0, b[0].item())", "holds", "(0, b[0].item())", "*<name>"
+            ),
+        ),
+        (beside_a_held_begin, args, expected("grid", "m + 1", "is", "m + 1", "<name>")),
+        (
+            beside_a_sliced_size,
+            _outer_trace_slice(b),
+            expected("tile", "x.size(0) + 1", "is", "x.size(0) + 1", "<name>"),
+        ),
+    ):
+        with cpu_render_target():
+            bound = cpu_bind(kernel, kernel_args)
+            with pytest.raises(helion.exc.InvalidAPIUsage, match=message):
+                bound.to_code(bound.config_spec.default_config())
+
+    matrix = torch.zeros(4, 8)
+    with cpu_render_target():
+        bound = cpu_bind(
+            beside_a_begin_the_config_makes_equal, (matrix, torch.zeros(1, 32))
+        )
+        default = bound.config_spec.default_config()
+        for bias in (0, 1):
+            with pytest.raises(
+                helion.exc.InvalidAPIUsage,
+                match=expected("grid", "x.stride(0)", "is", "x.stride(0)", "<name>"),
+            ):
+                bound.to_code(helion.Config(**{**default.config, "bias": bias}))
+
+    step = "1 + hl.register_tunable('gate', EnumFragment((0, 1))) * b[0].item()"
+    with cpu_render_target():
+        bound = cpu_bind(gated_step, args)
+        default = bound.config_spec.default_config()
+        with pytest.raises(
+            helion.exc.InvalidAPIUsage,
+            match=expected("grid", step, "is", step, "<name>"),
+        ):
+            bound.to_code(helion.Config(**{**default.config, "gate": 1}))
+        # The binding that refused gate=1 generates gate=0's code, as an
+        # autotune search relies on: at 0 the step is 1.
+        source = bound.to_code(helion.Config(**{**default.config, "gate": 0}))
+    assert "_launcher(" in source
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_numbers_derived_from_held_arguments_ask_for_their_common_number():
+    # Host variables hold the begin and the step as a whole, but the setup
+    # derives the extent 32 - m from both, which only a name of the item
+    # they are computed from can write: the error names both arguments and
+    # asks for that number; computing both from a variable compiles.
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def both_held(x, b, out):
+        m = b[0].item() + 1
+        step = m + 1
+        for i in hl.grid(m, 32, step):
+            out[i] = x[i] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def item_held(x, b, out):
+        k = b[0].item()
+        m = k + 1
+        step = k + 2
+        for i in hl.grid(m, 32, step):
+            out[i] = x[i] + 1
+
+    x, b = torch.zeros(32), torch.tensor([2])
+    with cpu_render_target():
+        bound = cpu_bind(both_held, (x, b, torch.empty_like(x)))
+        with pytest.raises(
+            helion.exc.InvalidAPIUsage,
+            match=re.escape(
+                "hl.grid arguments `m`, `step` are numbers that host code computes "
+                "from a number that no host variable holds by itself, and the loop "
+                "needs another number computed from them, which only a name of "
+                "that number can write. Assign that number to a new variable "
+                "before the first top-level loop and compute the arguments from "
+                "the variable."
+            ),
+        ):
+            bound.to_code(bound.config_spec.default_config())
+        bound = cpu_bind(item_held, (x, b, torch.empty_like(x)))
+        source = bound.to_code(bound.config_spec.default_config())
+    assert "_launcher(" in source
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_number_held_by_a_host_variable_generates_code():
+    # The spellings the refusal names: the whole argument assigned first.
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def tile_bound(x, b, out):
+        m = b[0].item()
+        for tile in hl.tile(m):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def grid_step(x, b, out):
+        m = b[0].item()
+        for i in hl.grid(0, x.size(0), m):
+            out[i] = x[i] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def chosen_by_an_item(x, b, out):
+        m = 4 if b[0].item() else 8
+        for tile in hl.tile(m):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def starred(x, b, out):
+        m = (0, b[0].item())
+        for i in hl.grid(*m):
+            out[i] = x[i] + 1
+
+    x, b = torch.zeros(8), torch.tensor([2])
+    for kernel in (tile_bound, grid_step, chosen_by_an_item, starred):
+        with cpu_render_target():
+            bound = cpu_bind(kernel, (x, b, torch.empty_like(x)))
+            source = bound.to_code(bound.config_spec.default_config())
+        (launch,) = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "_launcher"
+        ]
+        # The launch reads the number by its host name.
+        assert "m" in {
+            node.id for node in ast.walk(launch) if isinstance(node, ast.Name)
+        }
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_root_loop_numbers_that_code_generation_can_name_are_not_refused():
+    # An item in a branch that type propagation drops leaves the bound a
+    # literal or a size; a slice's size from an outer trace (Dynamo under
+    # dynamic=True) is ``s0 - 1``, whose symbol no host name holds but whose
+    # whole expression the argument's size does.  A stride that the loop
+    # body reads too has the origin that device IR records for the body's
+    # read; an hl.specialize after the loop makes a step of 1 (the config's
+    # gate=0 that removes an item: the refusal test).  The slice's end that
+    # the refusal names compiles once a host variable holds it, and is
+    # refused written inline, with an `out` whose sizes name no symbol.
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def stride_read_by_the_body(x, out):
+        for tile in hl.tile(x.stride(0)):
+            out[0, tile] = x[0, tile] * x.stride(0)
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def specialized_after_the_loop(x, b, out):
+        for i in hl.grid(0, 8, 1 + (x.size(0) - 8) * b[0].item()):
+            out[i] = x[i] + 1
+        hl.specialize(x.size(0))
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def sliced_end_inline(x, b, out):
+        for tile in hl.tile(x.size(0), x.size(0) + 1):
+            out[tile, :] = out[tile, :] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def sliced_end_held(x, b, out):
+        # Writes the row x.size(0) of `out`, one row longer than `x`.
+        end = x.size(0) + 1
+        for tile in hl.tile(x.size(0), end):
+            out[tile, :] = out[tile, :] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def discarded_branch(x, b, out):
+        for tile in hl.tile(8 if True else b[0].item()):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def discarded_operand(x, b, out):
+        for tile in hl.tile(8 or b[0].item()):  # noqa: SIM222
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def times_zero(x, b, out):
+        for tile in hl.tile(x.size(0) + 0 * b[0].item()):
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=False)
+    def sliced_size(x, b, out):
+        for tile in hl.tile(x.size(0)):
+            out[tile, :] = x[tile, :] + 1
+
+    x, b = torch.zeros(8), torch.tensor([2])
+    matrix = torch.zeros(4, 8)
+    for kernel, args in (
+        (discarded_branch, (x, b, torch.empty_like(x))),
+        (discarded_operand, (x, b, torch.empty_like(x))),
+        (times_zero, (x, b, torch.empty_like(x))),
+        (sliced_size, _outer_trace_slice(b)),
+        (stride_read_by_the_body, (matrix, torch.empty_like(matrix))),
+        (specialized_after_the_loop, (x, b, torch.empty_like(x))),
+    ):
+        with cpu_render_target():
+            bound = cpu_bind(kernel, args)
+            source = bound.to_code(bound.config_spec.default_config())
+        assert "_launcher(" in source
+
+    with cpu_render_target():
+        bound = cpu_bind(sliced_end_inline, _outer_trace_slice(b, static_out=True))
+        with pytest.raises(
+            helion.exc.InvalidAPIUsage, match=re.escape("argument `x.size(0) + 1`")
+        ):
+            bound.to_code(bound.config_spec.default_config())
+        bound = cpu_bind(sliced_end_held, _outer_trace_slice(b, static_out=True))
+        source = bound.to_code(bound.config_spec.default_config())
+    assert "_launcher(" in source
 
 
 @skipUnlessBackends(["triton", "cute"])
@@ -3817,3 +4486,30 @@ def test_persistent_flattened_tile_clamps_each_axis_before_multiplying(tmp_path)
         for height, width in ((25, 20), (6, 7), (6, 12), (10, 20), (30, 30)):
             module.copied(data, out, height, width, _launcher=capture)
     assert observed == [2, 0, 0, 0, 4]
+
+
+@skipUnlessBackends(["triton"])
+def test_zero_step_check_is_not_shadowed_by_a_kernel_variable(tmp_path):
+    # The check of a zero step raises ValueError through the module's import
+    # of ``builtins``, whose alias is no variable of the kernel: a step called
+    # ``_global_source0`` (that import's alias in a kernel that imports nothing
+    # else) is refused with Python's error, not an AttributeError of the step.
+    @helion.kernel(backend="triton", static_shapes=True)
+    def stepped(x, _global_source0):
+        out = torch.zeros_like(x)
+        for i in hl.grid(0, x.size(0), _global_source0):
+            out[i] = x[i] + 1
+        return out
+
+    x = torch.zeros(8)
+    with cpu_render_target():
+        bound = cpu_bind(stepped, (x, 2))
+        source = bound.to_code(bound.config_spec.default_config())
+    path = tmp_path / "stepped.py"
+    path.write_text(source)
+    run = load_generated_module(path).stepped
+    launches = []
+    run(x, 2, _launcher=lambda *args, **kwargs: launches.append(args))
+    assert len(launches) == 1
+    with pytest.raises(ValueError, match="arg 3 must not be zero"):
+        run(x, 0, _launcher=lambda *a, **kw: pytest.fail("launched with zero step"))

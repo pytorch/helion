@@ -8,7 +8,8 @@ history).  The step's segment comes at run time from ``seq_info``, the int32 ``[
 position ``kv_end - q_len + r`` and attends column ``col``, rows past ``q_len`` give zeros.  One compiled kernel
 serves every chunk of a chunked prefill at a fixed ``Lq`` (the static kernel compiles once per ``Lq``); the window
 is a compile-time constant (one kernel per layer kind).  The source is
-``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, op for op.
+``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention_one_segment``, op for op (the segmented
+``bf16_kv_prefill_attention`` serves every row of ``seq_info``; on a step of one segment it gives the same bits).
 
 ``bf16_kv_prefill_attention_cute_dynamic`` takes the query length T at run time, at the config of T's range for the
 pool.

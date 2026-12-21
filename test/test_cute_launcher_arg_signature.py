@@ -33,6 +33,7 @@ import torch
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion.runtime.cute import arg_signature
 from helion.runtime.cute import launcher
+from helion.runtime.cute.arg_signature import ArgSignature
 
 pytestmark = pytest.mark.cpu_only
 
@@ -297,6 +298,40 @@ def test_arg_signature_matches_golden(name: str) -> None:
     arena = _Arena()
     case = next(case for case in _cases(arena) if case.name == name)
     assert _record(case, arena) == golden[name]
+
+
+def test_a_runtime_int_that_int64_cannot_hold_is_refused() -> None:
+    """The wrapper takes a runtime int as ``cutlass.Int64``.  A launch
+    classifies its scalars through ``ArgSignature.build``: an int outside
+    int64 raises there, before a wrapper is compiled, reloaded from the
+    on-disk cache or called.  The error names the kernel and its parameter,
+    which the launcher's argument tuple gives no position of the caller's
+    for (it holds the tensors that host code allocates)."""
+
+    def build(*args: object, constexpr: tuple[bool, ...] = ()) -> ArgSignature:
+        return ArgSignature.build(args, constexpr, lambda tensor: None)
+
+    def kernel(x: object, out: object, n: int) -> None:
+        pass
+
+    x = torch.zeros(4)
+    for value in (2**63, 2**64 - 1, 2**64, -(2**63) - 1):
+        does_not_fit = f"is {value}, which does not fit in int64"
+        with pytest.raises(
+            OverflowError,
+            match=f"argument `n` of the CuTe kernel kernel {does_not_fit}",
+        ):
+            launcher._cute_arg_signature(kernel, (x, x, value), validate=False)
+        # Without a kernel to read the names from, the position.
+        with pytest.raises(
+            OverflowError, match=f"at position 1 of a CuTe kernel {does_not_fit}"
+        ):
+            build(1.5, value)
+    # The edges of int64 are taken, and so are a bool and a float.
+    taken = build(-(2**63), 2**63 - 1, True, 1e30)
+    assert [fact.value for fact in taken.scalars] == [-(2**63), 2**63 - 1, True, 1e30]
+    # A Constexpr int is a value of the compiled wrapper, not of a launch.
+    assert build(2**63, constexpr=(True,)).scalars[0].is_constexpr
 
 
 def test_golden_covers_every_case() -> None:

@@ -120,6 +120,13 @@ _POINTER_OPS = {
     77: "store mx_ba_partials",  # mixer ba
     80: "store mx_qkv_partials",  # mixer in_proj q|k|v
     83: "store mx_z_partials",  # mixer in_proj z
+    # mixer core: the checkpoint rows, the history keys and the window's q / k
+    # rows, row gathers kept pointer accesses (as TMA gathers: not measured)
+    111: "load mx_h0_2",
+    112: "load mx_kc2",
+    113: "load mx_mixed_qkv",
+    114: "load mx_mixed_qkv",
+    128: "load mx_core_out",  # mixer gated norm: the core's output rows (ditto)
     143: "load residual_output",  # mixer all-reduce
     148: "store mx_residual_output",
     149: "store mx_norm_partial",
@@ -174,7 +181,7 @@ def _indexing():
         num_stages=4,
         range_warp_specializes=[True] * 16 + [False] * 2 + [True] * 12 + [False] * 2,
         indexing=_indexing(),
-        cross_loop_inband_protocol=["lamport", "tagged"],
+        cross_loop_transport=["lamport", "tagged"],
         # Over DSMEM, as the standalone MoE: W13's expert bitmaps (every cluster
         # routes) and a token's norm input and row partial sums.
         cross_loop_dsmem=[False] * 7

@@ -26,7 +26,6 @@ import importlib
 import inspect
 import json
 import logging
-import marshal
 import operator
 import os
 from pathlib import Path
@@ -47,7 +46,7 @@ from .. import exc
 from .._hardware import get_hardware_info
 from .._utils import indexing_uses_tensor_descriptor
 from ..runtime.config import Config
-from ..runtime.cute.structural_config import CuteStructuralConfig
+from ..runtime.config import _copy_config_structure
 from ..runtime.cute.structural_config import config_artifact_json
 from ..runtime.cute.structural_config import decode_structural_policy
 from ..runtime.kernel import _BoolValueKey
@@ -74,6 +73,7 @@ from .base_cache import AutotuneCacheBase
 from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
+from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
 from .benchmarking import l2_flush_sweep
@@ -178,8 +178,7 @@ def find_heuristic_file(
     The data directory is resolved, for the search and for the key, and the
     answer is the name of the file found in its resolved directory: a
     relative ``HELION_AOT_DATA_DIR`` is another directory once the working
-    directory changes, and what callers keep by the answer (a module, its
-    selections) is kept by the file. The name itself is not resolved: a
+    directory changes. Callers cache the loaded module by its file. A
     heuristic that is a link is read through the link, as a file rewritten
     in place is read anew. Under a structural policy, whose model is read
     at each selection, the key holds the other two directories a candidate
@@ -421,12 +420,6 @@ class AOTAutotuneCache(AutotuneCacheBase):
     _heuristic_modules: ClassVar[dict[Path | tuple[Path, str], Any]] = {}
     # Held while the module of a plain heuristic is executed for its path
     _heuristic_import_lock: ClassVar[Any] = threading.RLock()
-    # Maps (kernel_source_file, kernel_name, shape_features_hash,
-    # heuristic file) -> Config
-    # Using source file ensures kernels with same name in different modules don't collide
-    _heuristic_results: ClassVar[
-        dict[tuple[str, ...], Config | CuteStructuralConfig]
-    ] = {}
     # Tracks which kernels have shown the "no heuristic" warning (to avoid spam)
     _no_heuristic_warned: ClassVar[set[str]] = set()
     # Tracks which kernels have already been compiled in compile mode
@@ -468,10 +461,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     @classmethod
     def clear_caches(cls) -> None:
-        """Clear all class-level caches (heuristic modules and results)."""
+        """Clear the loaded heuristics and standalone export state."""
         with cls._heuristic_import_lock:
             cls._heuristic_modules.clear()
-        cls._heuristic_results.clear()
         cls._no_heuristic_warned.clear()
         cls._compiled_kernels.clear()
         with cls._compiled_kernel_variants_lock:
@@ -768,6 +760,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
     def _get_usable_config(self) -> Config | None:
         # In evaluate/compile mode get() selects a heuristic or a default.
         # A missing compiler capability must never turn that into search.
+        # The collect mode screens its own entries in get().
         return self.get()
 
     def get(self) -> Config | None:
@@ -782,9 +775,11 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     and tc.cute_structural_policy
                     == bound_structural_policy(self.kernel)
                     and self._can_reuse(tc.config)
-                    # Not a config that only the caller may name here: the
-                    # shape is tuned instead.
+                    # Not a config that only the caller may name here, nor
+                    # one that an earlier version tuned and the backend
+                    # refuses now (``_refused``): the shape is tuned instead.
                     and self._tuner_may_apply(tc.config)
+                    and not self._refused(tc.config)
                 ):
                     log.info(f"AOT collect: Using existing config for {kernel_name}")
                     return (
@@ -805,7 +800,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 config = self._get_heuristic_config(self.args, snapshot=snapshot)
                 if config is not None:
                     config = self._bundle_config(config)
-                self._maybe_run_compile(snapshot=snapshot)
+                self._maybe_run_compile(snapshot=snapshot, selected_config=config)
         else:
             config = self._get_heuristic_config(self.args)
         if config is not None:
@@ -1027,7 +1022,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
         """
         # (with the search's L2 flush sweep, ``autotune_l2_flush_sweep``)
         with l2_flush_sweep(self.autotuner.settings.autotune_l2_flush_sweep):
-            return self._measure_all_configs()
+            try:
+                return self._measure_all_configs()
+            finally:
+                # (``_prepare`` seeded the global RNG: the caller's stream
+                # goes on as after a search)
+                self.autotuner._restore_caller_random_state()
 
     def _measure_all_configs(self) -> list[tuple[Config, float]]:
         self.autotuner._prepare()
@@ -1154,8 +1154,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         Args:
             args: Optional arguments to use. If None, uses self.args.
             snapshot: The heuristic file and its bytes as the caller read
-                them: the selection is made from them and kept by their
-                digest. Without one, a kernel under a structural policy
+                them. The module is cached by their digest. Without a
+                snapshot, a kernel under a structural policy
                 reads the file here, and a kernel without a policy selects
                 from the module kept for the path.
 
@@ -1172,46 +1172,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
             args = self.args
 
         kernel_name = self.kernel.kernel.name
-        kernel_source_file = self.kernel.kernel.__code__.co_filename
-
-        # Compute cache key based on shape features
-        shape_features = self._extract_shape_features(args)
-        shape_hash = hashlib.sha256(
-            json.dumps(shape_features, sort_keys=True).encode()
-        ).hexdigest()[:16]
-
-        # Check if we already have a cached result for this kernel+shape
+        # Training features need not distinguish every input the model
+        # distinguishes (e.g. strides). Reuse the loaded module and ask
+        # its selector about this call, including any user-defined key.
         policy = bound_structural_policy(self.kernel)
-        cache_key = (kernel_source_file, kernel_name, shape_hash)
         source = snapshot[1] if snapshot is not None else None
-        if policy is not None or source is not None:
-            if source is None:
-                source = heuristic_file.read_bytes()
-            cache_key = (
-                *cache_key,
-                policy.identity() if policy is not None else "",
-                str(heuristic_file.resolve()),
-                hashlib.sha256(source).hexdigest(),
-            )
-        else:
-            # The results of the module kept for this heuristic file
-            # (``_load_heuristic_module``), by the path the lookup answers
-            # with, which names a resolved directory: two caches over one
-            # kernel may have their tuning data in different files.
-            cache_key = (*cache_key, str(heuristic_file))
-        if cache_key in AOTAutotuneCache._heuristic_results:
-            log.debug(
-                f"Using cached heuristic result for {kernel_name} shape={shape_hash}"
-            )
-            result = AOTAutotuneCache._heuristic_results[cache_key]
-            if isinstance(result, StructuralConfig):
-                require_same_structural_policy(
-                    result.policy, policy, context="Cached AOT heuristic"
-                )
-                return result.config
-            require_same_structural_policy(None, policy, context="Cached AOT heuristic")
-            return result
-
+        if source is None and policy is not None:
+            source = heuristic_file.read_bytes()
         try:
             module = self._load_heuristic_module(heuristic_file, policy, source)
             model_configs(module, kernel_name, policy, required=False)
@@ -1239,18 +1206,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     require_same_structural_policy(
                         None, policy, context="Unversioned AOT heuristic"
                     )
-                    config = Config(**config_dict)
-
-            # Cache the result
-            if config is not None:
-                AOTAutotuneCache._heuristic_results[cache_key] = (
-                    CuteStructuralConfig(config, policy)
-                    if policy is not None
-                    else config
-                )
-                log.debug(
-                    f"Cached heuristic result for {kernel_name} shape={shape_hash}"
-                )
+                    # The selector can return the very dict in CONFIGS.
+                    # A caller mutating block_sizes must not edit the model.
+                    config = Config(**_copy_config_structure(dict(config_dict)))
 
             return config
         except StructuralPolicyError:
@@ -1273,8 +1231,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         and so does a policy-bearing heuristic, whose file is read here. A
         plain heuristic without ``source`` is the module kept for its path:
         the last one executed for it, or one executed here, once, from the
-        bytes the file then holds. ``_get_heuristic_config`` keeps its
-        selections by the path as well (``clear_caches`` drops both)."""
+        bytes the file then holds. ``clear_caches`` drops both kinds of
+        module."""
         key: Path | tuple[Path, str] = path
         if source is not None or policy is not None:
             if source is None:
@@ -1304,7 +1262,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
             return None
         return path, path.read_bytes()
 
-    def _maybe_run_compile(self, *, snapshot: tuple[Path, bytes] | None = None) -> None:
+    def _maybe_run_compile(
+        self,
+        *,
+        snapshot: tuple[Path, bytes] | None = None,
+        selected_config: Config | types.EllipsisType | None = ...,
+    ) -> None:
         """
         In compile mode, generate code for all heuristic-selected configs and
         write a standalone ``.py`` file. Backends with a dependency-free
@@ -1318,6 +1281,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         kernel_name = self.kernel.kernel.name
         # Use one model snapshot for the return value, children, owner and
         # selector even if the file is replaced during compilation.
+        # get() has already selected and validated this call's bundle.
+        # A direct export does its own selection below.
         if snapshot is None:
             snapshot = self._compile_snapshot()
             if snapshot is None:
@@ -1381,6 +1346,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 kernel_name,
                 tensor_descriptor_guards=tensor_descriptor_guards,
                 model_source=model_source,
+                selected_config=selected_config,
             )
             return
 
@@ -1440,11 +1406,11 @@ class AOTAutotuneCache(AutotuneCacheBase):
             from .aot_structural_export import _export_call_key
             from .aot_structural_export import export_runtime_guards
 
-            source_digest = hashlib.sha256(
-                source.read_bytes()
+            source_digest = (
+                hashlib.sha256(source.read_bytes()).hexdigest()
                 if source.is_file()
-                else marshal.dumps(self.kernel.kernel.__code__)
-            ).hexdigest()
+                else _code_digest(self.kernel.kernel.__code__)
+            )
             guards, guard_key = export_runtime_guards(self.kernel, args)
             observed_widths: list[int] = []
             call_keys = (
@@ -1772,11 +1738,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
         code_object = self.kernel.kernel.__code__
         source_path = Path(code_object.co_filename).resolve()
         source_file = str(source_path) if source_path.is_file() else None
-        if (
-            source_digest
-            != hashlib.sha256(
-                source_path.read_bytes() if source_file else marshal.dumps(code_object)
-            ).hexdigest()
+        if source_digest != (
+            hashlib.sha256(source_path.read_bytes()).hexdigest()
+            if source_file
+            else _code_digest(code_object)
         ):
             raise StructuralPolicyError(
                 "Kernel source changed during standalone compilation"
@@ -1879,27 +1844,29 @@ class AOTAutotuneCache(AutotuneCacheBase):
         *,
         tensor_descriptor_guards: bool = False,
         model_source: bytes | None = None,
+        selected_config: Config | types.EllipsisType | None = ...,
     ) -> None:
         """Compile one observed static call and update its exact dispatcher."""
         normalized_args = self.kernel.kernel.normalize_args(*self.args)
-        if model_source is None:
-            config = self._get_heuristic_config(normalized_args)
-            model_source = heuristic_file.read_bytes()
-        else:
-            config = self._get_heuristic_config(
-                normalized_args, snapshot=(heuristic_file, model_source)
-            )
-        if config is None:
+        if isinstance(selected_config, types.EllipsisType):
+            if model_source is None:
+                selected_config = self._get_heuristic_config(normalized_args)
+                model_source = heuristic_file.read_bytes()
+            else:
+                selected_config = self._get_heuristic_config(
+                    normalized_args, snapshot=(heuristic_file, model_source)
+                )
+            if selected_config is not None:
+                selected_config = self._bundle_config(selected_config)
+        if selected_config is None:
             log.warning(
                 "No heuristic config for static kernel '%s', skipping standalone compile",
                 kernel_name,
             )
             return
-        # The bundle's program for the selection, as ``get`` returns it. No
-        # search under the kernel's overrides produced it: it is exported as
-        # the kernel compiles it, in an entry of the overrides the backend
-        # holds it to (``_maybe_run_compile``, ``_selected_config``).
-        config = self._left_to_the_tuner(self._bundle_config(config))
+        assert model_source is not None
+        # Apply the same backend overrides as for the config get() returns.
+        config = self._left_to_the_tuner(selected_config)
         config = self.kernel._unsearched_config(config)
         held = self.kernel._unsearched_overrides_identity() or ""
 
@@ -1920,7 +1887,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 )
             )
         else:
-            source_digest = hashlib.sha256(marshal.dumps(code_object)).hexdigest()
+            source_digest = _code_digest(code_object)
             kernel_source_file = None
             output_identity = str(
                 policy_path(
@@ -2124,6 +2091,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self.kernel,
             tuple(self.args),
             self.kernel.kernel._base_specialization_key(self.args),
+            persistent=True,
         )
 
     def _list_cache_entries(self) -> Sequence[tuple[str, LooseAutotuneCacheKey]]:

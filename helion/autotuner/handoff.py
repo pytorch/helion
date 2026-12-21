@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .base_search import BaseSearch
     from .base_search import PopulationMember
     from .benchmark_provider import BenchmarkResult
+    from .benchmark_provider import _FaultedKernels
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,10 +146,12 @@ def _observe_handoff(search: BaseSearch, results: list[BenchmarkResult]) -> None
         session.observe(search, results)
 
 
-def _refresh_handoff(members: Sequence[PopulationMember]) -> None:
+def _refresh_handoff(
+    members: Sequence[PopulationMember], invalidated: Sequence[PopulationMember]
+) -> None:
     session = _active_handoff.get()
     if session is not None:
-        session.refresh(members)
+        session.refresh(members, invalidated)
 
 
 class _HandoffSession:
@@ -158,6 +161,12 @@ class _HandoffSession:
         self.start = time.perf_counter()
         self.trials = 0
         self.sources: set[str] = set()
+        self._failed_sources: set[str] = set()
+        self._failed_configs = ConfigSet()
+        # External kernels may expose neither source nor a source hash.
+        # Retain their callables so identity survives until confirmation.
+        self._unkeyed_functions: MutableMapping[Config, object] = ConfigCache()
+        self._failed_functions: dict[int, object] = {}
         self.measurements: list[HandoffMeasurement] = []
         self.candidates: MutableMapping[Config, HandoffMeasurement] = ConfigCache()
         self.reason: str | None = None
@@ -233,11 +242,46 @@ class _HandoffSession:
             )
         return measurement
 
-    def refresh(self, members: Sequence[PopulationMember]) -> None:
+    def refresh(
+        self,
+        members: Sequence[PopulationMember],
+        invalidated: Sequence[PopulationMember] = (),
+    ) -> None:
+        # Handoff has its own source keys, including for backends without
+        # source hashes. An alias may already have left the population.
+        if invalidated:
+            from .benchmark_provider import _unset_fn
+
+            self._failed_configs.update(member.config for member in invalidated)
+            self._failed_functions.update(
+                (id(member.fn), member.fn)
+                for member in invalidated
+                if member.fn is not _unset_fn
+            )
+            for measurement in self.measurements:
+                if (
+                    measurement.config in self._failed_configs
+                    and measurement.source_hash is not None
+                ):
+                    self._failed_sources.add(measurement.source_hash)
+            for config, candidate in list(self.candidates.items()):
+                if (
+                    config in self._failed_configs
+                    or candidate.source_hash in self._failed_sources
+                    or (
+                        config in self._unkeyed_functions
+                        and id(self._unkeyed_functions[config])
+                        in self._failed_functions
+                    )
+                ):
+                    self._failed_configs.add(config)
+                    self.candidates.pop(config)
+                    self._unkeyed_functions.pop(config, None)
         # Update ranking without rewriting observations or counting new trials.
         for member in members:
             if not math.isfinite(member.perf) or member.perf <= 0:
                 self.candidates.pop(member.config, None)
+                self._unkeyed_functions.pop(member.config, None)
             elif (previous := self.candidates.get(member.config)) is not None:
                 self.candidates[previous.config] = dataclasses.replace(
                     previous, perf=member.perf
@@ -247,10 +291,21 @@ class _HandoffSession:
         for result in results:
             measurement = self._measurement(search, result, "search")
             self.trials += 1
-            if measurement.perf is not None:
+            self._unkeyed_functions.pop(measurement.config, None)
+            if (
+                measurement.source_hash in self._failed_sources
+                or id(result.fn) in self._failed_functions
+            ):
+                self._failed_configs.add(measurement.config)
+            if (
+                measurement.perf is not None
+                and measurement.config not in self._failed_configs
+            ):
                 self.candidates[measurement.config] = measurement
                 if measurement.source_hash is not None:
                     self.sources.add(measurement.source_hash)
+                else:
+                    self._unkeyed_functions[measurement.config] = result.fn
             else:
                 self.candidates.pop(result.config, None)
 
@@ -285,12 +340,19 @@ class _HandoffSession:
             self.reason = reason
             raise _HandoffStop
 
-    def confirm(self, extra: Config | None = None) -> tuple[HandoffCandidate, ...]:
+    def confirm(
+        self,
+        extra: Config | None = None,
+        *,
+        trial_faults: _FaultedKernels | None = None,
+    ) -> tuple[HandoffCandidate, ...]:
         from .benchmark_provider import MultiShapeBenchmarkProvider
+        from .benchmark_provider import _baseline_faults
         from .benchmark_provider import _MultiShapeAutotuneArgs
         from .metrics import AutotuneMetrics
 
         search = self.search
+        faults = search._faulted if trial_faults is None else trial_faults
         ranked = sorted(
             self.candidates.values(),
             key=lambda m: m.perf if m.perf is not None else math.inf,
@@ -313,7 +375,11 @@ class _HandoffSession:
                 break
         # Include the returned config even if its search timing did not place
         # it in the top K.
-        if extra is not None and extra not in seen_configs:
+        if (
+            extra is not None
+            and extra not in seen_configs
+            and extra not in self._failed_configs
+        ):
             configs.append(_stored_config(extra.config))
         configs = sync_object(configs, search.kernel.env.process_group_name)
         if not configs:
@@ -339,14 +405,15 @@ class _HandoffSession:
             # order across passes without perturbing the search's random state.
             offset = repetition % len(configs)
             ordered = configs[offset:] + configs[:offset]
-            provider = provider_cls(
-                kernel=search.kernel,
-                settings=settings,
-                config_spec=search.config_spec,
-                args=search.args,
-                log=confirmation_log,
-                autotune_metrics=AutotuneMetrics(),
-            )
+            with _baseline_faults(search.kernel, faults):
+                provider = provider_cls(
+                    kernel=search.kernel,
+                    settings=settings,
+                    config_spec=search.config_spec,
+                    args=search.args,
+                    log=confirmation_log,
+                    autotune_metrics=AutotuneMetrics(),
+                )
             if isinstance(provider, MultiShapeBenchmarkProvider):
                 for child in provider.children:
                     child.settings = copy.copy(child.settings)
@@ -430,13 +497,21 @@ def find_handoff(
     token = _active_handoff.set(session)
     try:
         with search.log.autotune_tracing("find_handoff"):
+            # Best-of-K restores the original, unrun search on both
+            # completion and early stop. Only consult a record created
+            # by this invocation, never an older one on a cache hit.
+            cache = autotuner if isinstance(autotuner, AutotuneCacheBase) else None
+            previous = cache._trial_faults if cache is not None else None
             returned = None
             with contextlib.suppress(_HandoffStop):
                 returned = autotuner.autotune(skip_cache=skip_cache)
             if session.callback_error is not None:
                 raise RuntimeError(session.callback_error)
             reason = session.reason or "completed"
-            finalists = session.confirm(returned)
+            trials = cache._trial_faults if cache is not None else None
+            finalists = session.confirm(
+                returned, trial_faults=trials if trials is not previous else None
+            )
             if not finalists:
                 raise exc.NoConfigFound
             best = finalists[0]

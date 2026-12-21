@@ -12,6 +12,7 @@ from torch.utils._pytree import tree_leaves
 from .. import exc
 from .._utils import next_power_of_2
 from . import active_blocks
+from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_sympy_expr
 from .compile_environment import _to_sympy
@@ -40,6 +41,7 @@ from .tile_strategy import host_grid_axes
 from .variable_origin import TensorSizeOrigin
 
 if TYPE_CHECKING:
+    import ast
     from collections.abc import Callable
     from collections.abc import ItemsView
     from collections.abc import Iterable
@@ -332,6 +334,16 @@ class TileStrategyDispatch:
         self, block_ids: list[int], fn: DeviceFunction, config: Config
     ) -> None:
         env = CompileEnvironment.current()
+        if len(set(block_ids)) != len(block_ids):
+            # ``hl.tile([m, n], block_size=[bs, bs])`` with one registered
+            # block size hands both dimensions the same block.  Every
+            # strategy keeps a tile's offset, index and mask by block id, so
+            # the dimensions would share them and the kernel would walk the
+            # diagonal blocks.
+            raise env.backend.unsupported(
+                "a tile whose dimensions share one block size symbol "
+                f"(block ids {block_ids}); register a block size per dimension"
+            )
         strategy = env.backend.create_loop_strategy(fn, block_ids, config)
         self._register_strategy(block_ids, strategy)
 
@@ -636,6 +648,22 @@ class TileStrategyDispatch:
     def shape_dims(self, shape: ShapeLike) -> list[str]:
         compacted_shapes = self.compact_shape(shape)
         return [s.size_str for s in compacted_shapes]
+
+    def one_element_block(
+        self, value: ast.AST, dims: ShapeLike, shape: ShapeLike
+    ) -> ast.AST | None:
+        """``value``, typed with one element (``dims``: one dim or more, each
+        the literal 1), as a block of the dims ``shape``: for a lowering
+        that would subscript the value by its typed dims.  None for a value
+        typed otherwise, and where the backend's code holds the typed dims
+        (``Backend.one_element_block_expr``).
+        """
+        if not dims or not all(isinstance(size, int) and size == 1 for size in dims):
+            return None
+        text = CompileEnvironment.current().backend.one_element_block_expr(
+            "{value}", self.shape_str(shape)
+        )
+        return None if text is None else expr_from_string(text, value=value)
 
     def physical_dims(self, shape: ShapeLike) -> list[list[int]]:
         """The logical dims of ``shape`` that each physical dimension holds.
@@ -1735,14 +1763,28 @@ class TileStrategyDispatch:
             return ""
         return f"[{', '.join(result)}]"
 
-    def jagged_tile_expand_str(self, src_shape: ShapeLike, dst_shape: ShapeLike) -> str:
+    def jagged_tile_expand_str(
+        self,
+        src_shape: ShapeLike,
+        dst_shape: ShapeLike,
+        position: int,
+    ) -> str:
         """Return suffix to transform src to dst using permute + None indexing.
 
         Examples:
-            (u0, u2) -> (u0, u2, u1) => "[:, :, None]"
-            (u2, u0) -> (u0, u2, u1) => ".permute(1, 0)[:, :, None]"
-            (u0, u2) -> (1, u2)      => ""   (u0 absorbed by dst size-1 via
-                                              broadcast; no transform needed)
+            (u0, u2) -> (u0, u2, u1), position=1 => "[:, :, None]"
+            (u2, u0) -> (u0, u2, u1), position=0 => ".permute(1, 0)[:, :, None]"
+            (u0, u2) -> (1, u2), position=1 => ""   (u0 absorbed by dst size-1
+                                              via broadcast; no transform needed)
+            (u0, u2) -> (u0, u2, u2), position=2 => "[:, None, :]"
+
+        ``src_shape`` is the shape of a jagged tile's mask: a dim for each
+        tile it depends on, then the tile's own.  Each finds its place in
+        ``dst_shape`` by its size.  A jagged tile can stand at several dims
+        of one value, which all have its size, so the first of them would be
+        found whichever the mask is wanted for.  ``position`` names the dim
+        of ``dst_shape`` that the tile's own dim lies along: the other dims
+        of that size are left out of the matching.
         """
         if not self.supports_index_rank_expansion():
             return ""
@@ -1755,6 +1797,12 @@ class TileStrategyDispatch:
         # Map each source dim to a unique destination dim with equal symbolic size.
         src_to_dst: list[int] = []
         used_dst: set[int] = set()
+        if env.known_equal(src_shape[-1], dst_shape[position]):
+            used_dst = {
+                dst_i
+                for dst_i, dst_dim in enumerate(dst_shape)
+                if dst_i != position and env.known_equal(dst_dim, dst_shape[position])
+            }
         for src_dim in src_shape:
             match: int | None = None
             for dst_i, dst_dim in enumerate(dst_shape):

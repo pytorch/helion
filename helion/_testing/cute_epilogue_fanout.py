@@ -17,8 +17,7 @@ from helion._compiler.cute.epilogue_fanout import render_chain
 import helion.language as hl
 
 if TYPE_CHECKING:
-    from helion._compiler.cute.cute_epilogue import _AuxiliaryTensorLoadExpr
-    from helion._compiler.cute.cute_epilogue import _RuntimeScalarExpr
+    from helion._compiler.cute.cute_epilogue import _LeafBindings
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -53,7 +52,7 @@ def fanout_store_records() -> tuple[FanoutStore, FanoutStore]:
     leaves = plan.chains[1].auxiliary_tensor_loads
     assert len(leaves) == 1
 
-    aux: dict[_AuxiliaryTensorLoadExpr | _RuntimeScalarExpr, str] = {leaves[0]: "aux"}
+    aux: _LeafBindings = {leaves[0]: "aux"}
     names = count()
     records = []
     for index, chain in enumerate(plan.chains):

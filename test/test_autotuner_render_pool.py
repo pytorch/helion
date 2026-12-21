@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import gc
 import itertools
 import logging
 import multiprocessing as mp
-from multiprocessing import connection
 import multiprocessing.context
 import operator
 import os
@@ -25,19 +25,25 @@ from unittest.mock import patch
 import zlib
 
 import pytest
+import sympy
 import torch
 from torch._dynamo.convert_frame import compile_lock
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion._compiler import inductor_lowering_extra
 from helion._compiler.backend import autotune_precompile_mode
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import TestCase
+from helion._testing import is_cuda
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
-from helion._testing.released_process import assert_released
+from helion._testing.released_process import assert_worker_released
+from helion._testing.released_process import recorded_workers
+from helion._testing.render_workers import render_all
 from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_provider as benchmark_provider_module
@@ -47,8 +53,8 @@ from helion.autotuner import render_pool
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import EnumFragment
-from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.precompile_future import PrecompileFuture
+from helion.autotuner.process_utils import SupervisedWorker
 from helion.autotuner.process_utils import isolate_forked_worker
 from helion.autotuner.process_utils import release_exited_process
 from helion.autotuner.process_utils import start_without_collection
@@ -61,6 +67,17 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from helion.autotuner.render_pool import RenderFuture
+
+# (``recorded_workers`` replaces the module's name)
+_REAL_WORKER = SupervisedWorker
+
+
+def _write_a_render_and_sleep(result_path: str) -> None:
+    precompile_future_module._write_result_file(
+        result_path,
+        {"status": "ok", "code": "source", "record": None, "elapsed": 0.0},
+    )
+    time.sleep(600)
 
 
 class _VaryingDefault(EnumFragment):
@@ -92,6 +109,9 @@ def _kernel_settings(**settings: object) -> dict[str, object]:
         "autotune_precompile": "fork",
         "autotune_compile_timeout": 60,
         "autotune_budget_seconds": None,
+        # A worker for every config of a test's batch (8 at most), whatever
+        # the host's CPU count: with one worker a batch renders in the parent.
+        "autotune_precompile_jobs": 8,
         **settings,
     }
 
@@ -215,7 +235,7 @@ def _render_statuses_while_held(
     ``lock``; every future's status."""
     statuses: list[str] = []
     with _held_by_another_thread(lock):
-        _render_all(
+        render_all(
             bound,
             configs,
             timeout=30,
@@ -246,6 +266,7 @@ def _fail_in_child(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a render that fails in the worker only."""
     render_pool._write_result_file(
@@ -264,6 +285,7 @@ def _sleep_in_child(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a worker that does not finish."""
     time.sleep(600)
@@ -275,10 +297,10 @@ def _leave_a_deaf_sleeper(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a worker whose code generation started a
     process that ignores SIGTERM."""
-    process_utils.start_isolated_process_group()
     # The shell says it is ready once it ignores the signal, which stays
     # ignored in the ``sleep`` it becomes.
     subprocess.Popen(
@@ -294,33 +316,13 @@ def _leave_a_deaf_sleeper(
 
 
 def _gone(pid: int) -> bool:
-    """Whether process ``pid`` has exited (a zombie counts)."""
+    """Whether process ``pid`` has exited (a zombie counts, and one that is
+    being reaped: ``X``, which a read beside the reap finds)."""
     try:
         state = pathlib.Path(f"/proc/{pid}/stat").read_text()
     except (FileNotFoundError, ProcessLookupError):
         return True
-    return state.rpartition(")")[2].split()[0] == "Z"
-
-
-def _close_descriptors_and_sleep(seconds: float) -> None:
-    """Fork target: a child that closes its end of the sentinel long before
-    it exits, as one in teardown does."""
-    os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-    time.sleep(seconds)
-    os._exit(0)
-
-
-def _exit_leaving_a_sentinel_holder(conn: object) -> None:
-    """Fork target: a child that exits shortly after it started and leaves
-    a process of its own, which holds the child's end of the sentinel open;
-    its pid goes to ``conn``."""
-    holder = os.fork()
-    if holder == 0:
-        time.sleep(600)
-        os._exit(0)
-    conn.send(holder)  # pyrefly: ignore[missing-attribute]
-    time.sleep(0.2)
-    os._exit(0)
+    return state.rpartition(")")[2].split()[0] in ("Z", "X")
 
 
 def _render_with_sigchld_ignored(conn: object, tmp: str) -> None:
@@ -346,11 +348,26 @@ def _leave_malformed_result(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a worker whose result loads and is not
     what a render leaves: a source without its record and time."""
     render_pool._write_result_file(result_path, {"status": "ok", "code": "source"})
     os._exit(0)
+
+
+def _close_then_interrupt_once() -> Callable[..., bool]:
+    """A ``SupervisedWorker.close`` whose first call is interrupted (Ctrl-C)
+    once it has let go of the worker."""
+    interrupts = [KeyboardInterrupt()]
+
+    def close(worker: process_utils.SupervisedWorker, timeout: float = 0.0) -> bool:
+        released = _REAL_WORKER.close(worker, timeout)
+        if interrupts:
+            raise interrupts.pop()
+        return released
+
+    return close
 
 
 def _stub_pool(tmp: str, count: int = 1, **kwargs: object) -> RenderAhead:
@@ -389,9 +406,24 @@ def _render_once(tmp: str) -> RenderFuture:
         pool.close()
 
 
-def _precompile_once(result_path: str) -> mp.process.BaseProcess:
+def _start_time(pid: int) -> str:
+    """When the process ``pid`` started, as the system counts it."""
+    stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    return stat.rpartition(")")[2].split()[19]
+
+
+def _kill_if_still(pid: int, started: str) -> None:
+    """Kill the process ``pid`` if it is the one that started at
+    ``started``: the number alone is another process's once that one was
+    reaped."""
+    with contextlib.suppress(OSError):
+        if _start_time(pid) == started:
+            os.kill(pid, signal.SIGKILL)
+
+
+def _precompile_once(result_path: str) -> int | None:
     """Run a fork-mode precompile worker whose precompiler collects garbage,
-    started by ``PrecompileFuture.start``; the exited process."""
+    started by ``PrecompileFuture.start``; the worker's exit code."""
     process = mp.get_context("fork").Process(
         target=precompile_future_module._run_kernel_in_subprocess_fork,
         args=(gc.collect, helion.Config(), None, result_path, ""),
@@ -404,38 +436,7 @@ def _precompile_once(result_path: str) -> mp.process.BaseProcess:
         result_path=result_path,
     ).start()
     _join(process, 60)
-    return process
-
-
-def _render_all(
-    bound: object,
-    configs: list[helion.Config],
-    timeout: float,
-    each: Callable[[int, RenderFuture], None],
-) -> list[str]:
-    """Render ``configs`` in a pool of three workers, calling ``each`` with
-    every config's index and future in turn (between the pool's ``take``
-    calls, as the provider's streaming loop does); the files left in the
-    pool's result directory."""
-    facts = CudaDeviceFacts.capture(bound.env.device)  # pyrefly: ignore[missing-attribute]
-    assert facts is not None
-    with tempfile.TemporaryDirectory() as tmp:
-        counter = iter(range(10**6))
-        pool = RenderAhead(
-            bound,  # pyrefly: ignore[bad-argument-type]
-            configs,
-            jobs=3,
-            timeout=timeout,
-            facts=facts,
-            result_path=lambda: os.path.join(tmp, f"render_{next(counter)}.pkl"),
-            log=AutotuningLogger(bound.settings),  # pyrefly: ignore[missing-attribute]
-        )
-        try:
-            for index in range(len(configs)):
-                each(index, pool.take(index))
-        finally:
-            pool.close()
-        return os.listdir(tmp)
+    return process.exitcode
 
 
 class _RecordedPools:
@@ -530,8 +531,7 @@ class TestForkedWorkerIsolation(TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp, _parent_cuda_event_garbage():
             result_path = os.path.join(tmp, "result.pkl")
-            process = _precompile_once(result_path)
-            self.assertEqual(process.exitcode, 0)
+            self.assertEqual(_precompile_once(result_path), 0)
             with open(result_path, "rb") as f:
                 self.assertEqual(pickle.load(f), {"status": "ok"})
 
@@ -606,56 +606,107 @@ class TestRenderAheadBookkeeping(TestCase):
     """The pool's handling of its workers, and the provider's plan for them."""
 
     def test_finished_and_cancelled_workers_are_closed(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
+            recorded_workers() as started,
         ):
             pool = _stub_pool(tmp, count=4, jobs=2)
             try:
                 taken = [pool.take(0), pool.take(1)]
                 self.assertEqual([f.status for f in taken], ["ok", "ok"])
-                # A joined worker keeps two pipe descriptors until it is
-                # closed, and a batch's futures outlive its renders.
+                # A worker and its supervisor keep descriptors until they
+                # are released, and a batch's futures outlive its renders.
                 self.assertEqual(len(started), 3)
-                for process in started[:2]:
-                    assert_released(process)
+                for worker in started[:2]:
+                    assert_worker_released(worker)
             finally:
                 pool.close()
             self.assertEqual(
                 [f.status for f in pool.futures], ["ok", "ok", "cancelled", "pending"]
             )
-            assert_released(started[2])
-            self.assertEqual([f.process for f in pool.futures], [None] * 4)
+            assert_worker_released(started[2])
+            self.assertEqual([f.worker for f in pool.futures], [None] * 4)
 
-    def test_interrupted_release_leaves_the_cleanup_working(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-        interrupts = [KeyboardInterrupt()]
+    def test_close_releases_the_supervisors_of_its_workers(self) -> None:
+        # A search without a precompile phase ends with the pool's close:
+        # no later release reaps the supervisors, which exit a few
+        # milliseconds after their workers.
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers() as started,
+        ):
+            pool = _stub_pool(tmp, count=2, jobs=2)
+            try:
+                self.assertEqual(pool.take(0).status, "ok")
+            finally:
+                pool.close()
+            self.assertEqual(len(started), 2)
+            for worker in started:
+                assert worker._retired is not None
+                self.assertTrue(worker._retired.released)
 
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
+    def test_start_interrupted_after_the_worker_was_made_is_cleaned_up(self) -> None:
+        # Ctrl-C once the supervisor runs, raised in the pool: its group
+        # has the worker by then, and the close lets go of it.
+        start = _REAL_WORKER.start
 
-        def release_then_interrupt(process: mp.process.BaseProcess) -> None:
-            release_exited_process(process)
-            if interrupts:
-                raise interrupts.pop()
+        def start_then_interrupt(worker: process_utils.SupervisedWorker) -> None:
+            start(worker)
+            raise KeyboardInterrupt
 
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
-            patch.object(render_pool, "release_exited_process", release_then_interrupt),
+            recorded_workers(start=start_then_interrupt) as started,
+        ):
+            pool = _stub_pool(tmp)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    pool.take(0)
+                (worker,) = started
+                self.assertEqual(worker.state, "running")
+            finally:
+                pool.close()
+            assert_worker_released(worker)
+            self.assertEqual([f.worker for f in pool.futures], [None])
+            assert worker._retired is not None
+            self.assertTrue(worker._retired.released)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_error_raised_as_a_start_returns_closes_the_started_worker(self) -> None:
+        # A signal handler's exception (a time limit's ``TimeoutError``)
+        # raised as the start returns: the pool gives up on workers, as
+        # for a start that failed, and lets go of the one that runs.
+        start = _REAL_WORKER.start
+
+        def start_then_raise(worker: process_utils.SupervisedWorker) -> None:
+            start(worker)
+            raise TimeoutError("the caller's time limit")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers(start=start_then_raise) as started,
+        ):
+            pool = _stub_pool(tmp)
+            try:
+                self.assertEqual(pool.take(0).status, "unavailable")
+                (worker,) = started
+                assert_worker_released(worker)
+                self.assertIsNotNone(worker._retired)
+            finally:
+                pool.close()
+            self.assertTrue(pool.unavailable)
+            self.assertEqual([f.worker for f in pool.futures], [None])
+            assert worker._retired is not None
+            self.assertTrue(worker._retired.released)
+
+    def test_interrupted_release_leaves_the_cleanup_working(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers(close=_close_then_interrupt_once()) as started,
         ):
             pool = _stub_pool(tmp, count=3, jobs=2)
             try:
-                # Ctrl-C inside the close of the first worker's process
-                # object, which on Python 3.12 and later can no longer be
-                # asked or joined.
+                # Ctrl-C inside the release of the first worker.
                 with self.assertRaises(KeyboardInterrupt):
                     pool.take(0)
             finally:
@@ -663,43 +714,88 @@ class TestRenderAheadBookkeeping(TestCase):
                 # the one in flight.
                 pool.close()
             self.assertEqual(len(started), 2)
-            assert_released(started[1])
-            self.assertEqual([f.process for f in pool.futures], [None] * 3)
+            assert_worker_released(started[1])
+            self.assertEqual([f.worker for f in pool.futures], [None] * 3)
             self.assertEqual(pool.futures[1].status, "cancelled")
             self.assertEqual(os.listdir(tmp), [])
 
     def test_interrupt_in_a_release_inside_close_reaches_the_other_workers(
         self,
     ) -> None:
-        started: list[mp.process.BaseProcess] = []
-        interrupts = [KeyboardInterrupt()]
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
-        def release_then_interrupt(process: mp.process.BaseProcess) -> None:
-            release_exited_process(process)
-            if interrupts:
-                raise interrupts.pop()
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
+            recorded_workers(close=_close_then_interrupt_once()) as started,
             patch.object(render_pool, "_render_in_child", _sleep_in_child),
-            patch.object(render_pool, "release_exited_process", release_then_interrupt),
         ):
             pool = _stub_pool(tmp, count=3, jobs=3)
             pool._start_ahead(0)
             self.assertEqual(len(started), 3)
             # Ctrl-C inside the release of the first worker: the other two
-            # are cancelled all the same, and the interrupt is raised then.
+            # are cancelled all the same, the first is released again by
+            # the same close (no other may follow), and the interrupt is
+            # raised then.
             with self.assertRaises(KeyboardInterrupt):
                 pool.close()
             self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 3)
-            self.assertEqual([f.process for f in pool.futures], [None] * 3)
-            for process in started[1:]:
-                assert_released(process)
+            self.assertEqual([f.worker for f in pool.futures], [None] * 3)
+            for worker in started:
+                assert_worker_released(worker)
+
+    def test_release_interrupted_before_the_close_is_made_again(self) -> None:
+        interrupts = [KeyboardInterrupt()]
+        close_connection = _REAL_WORKER._close_connection
+
+        def interrupted(worker: process_utils.SupervisedWorker) -> None:
+            # Ctrl-C before the worker's connection is closed.
+            if interrupts:
+                raise interrupts.pop()
+            close_connection(worker)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers(_close_connection=interrupted) as started,
+        ):
+            pool = _stub_pool(tmp, count=1, jobs=1)
+            pool._start_ahead(0)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    pool.futures[0].wait(Mock(), pool.group)
+                self.assertIs(pool.futures[0].worker, started[0])
+                self.assertIsNotNone(started[0]._connection)
+            finally:
+                pool.close()
+            self.assertIsNone(pool.futures[0].worker)
+            assert_worker_released(started[0])
+
+    def test_only_close_interrupted_before_a_worker_is_let_go_releases_it(
+        self,
+    ) -> None:
+        # The search's one ``close``, with Ctrl-C before the worker's
+        # connection is closed: the same close lets go of the worker, and
+        # its supervisor is reaped.
+        interrupts = [KeyboardInterrupt()]
+        close_connection = _REAL_WORKER._close_connection
+
+        def interrupted(worker: process_utils.SupervisedWorker) -> None:
+            if interrupts:
+                raise interrupts.pop()
+            close_connection(worker)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers(_close_connection=interrupted) as started,
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+        ):
+            pool = _stub_pool(tmp, count=1, jobs=1)
+            pool._start_ahead(0)
+            with self.assertRaises(KeyboardInterrupt):
+                pool.close()
+            self.assertIsNone(pool.futures[0].worker)
+            (worker,) = started
+            assert_worker_released(worker)
+            assert worker._retired is not None
+            self.assertTrue(process_utils.release_retired_supervisors(30))
+            self.assertTrue(worker._retired.released)
 
     def test_worker_starts_with_the_code_generation_locks_free(self) -> None:
         # Another parent thread may hold either at the fork (a torch.compile,
@@ -721,100 +817,95 @@ class TestRenderAheadBookkeeping(TestCase):
                 finally:
                     pool.close()
 
-    def test_worker_without_an_exit_status_is_dropped(self) -> None:
-        # With SIGCHLD ignored the system reaps the worker, and its process
-        # object never learns that it exited: ``close`` would refuse it.
+    def test_process_without_an_exit_status_is_dropped(self) -> None:
+        # With SIGCHLD ignored the system reaps a supervisor, and its
+        # process object never learns that it exited: ``close`` would
+        # refuse it.
         process = Mock(exitcode=None)
-        future = render_pool.RenderFuture(
-            config=helion.Config(), result_path="unused", timeout=1, process=process
-        )
         children = {process}
         with patch.object(mp.process, "_children", children):
-            future._release_process()
-        self.assertIsNone(future.process)
+            release_exited_process(process)
         process.close.assert_not_called()
         # Nor does multiprocessing keep it, with its two descriptors.
         self.assertEqual(children, set())
 
+    @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
     def test_workers_that_outlive_their_kill_are_given_up(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            # (a join would wait for the worker without a deadline)
-            process.join = Mock(side_effect=AssertionError("unbounded join"))  # pyrefly: ignore[missing-attribute]
-            started.append(process)
-            start_without_collection(process)
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
-            patch.object(render_pool, "_render_in_child", _sleep_in_child),
             # Workers that SIGKILL does not end (uninterruptible I/O).
-            patch.object(render_pool, "signal_process_tree"),
-            patch.object(render_pool, "_REAP_TIMEOUT_SECONDS", 1.0),
+            recorded_workers(kill=lambda self: None) as started,
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+            patch.object(process_utils, "KILL_WAIT_SECONDS", 1.0),
         ):
             pool = _stub_pool(tmp, count=4, jobs=4)
             pool._start_ahead(0)
             self.assertEqual(len(started), 4)
-            try:
-                before = time.monotonic()
-                pool.close()
-                # One deadline for the batch, not one per worker.
-                self.assertLess(time.monotonic() - before, 3.0)
-                # Each is reported in the autotuner's log.
-                warnings = pool.log.warning.call_args_list  # pyrefly: ignore[missing-attribute]
-                self.assertEqual(len(warnings), 4)
-                self.assertIn("did not exit", warnings[0].args[0])
-                # The search goes on without the workers.
-                self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 4)
-                self.assertEqual([f.process for f in pool.futures], [None] * 4)
-                # multiprocessing would join them without a deadline when
-                # the process exits; they are off its list of children.
-                children = mp.process._children  # pyrefly: ignore[missing-attribute]
-                self.assertTrue(children.isdisjoint(started))
-                self.assertTrue(all(process.is_alive() for process in started))
-            finally:
-                for process in started:
-                    process.kill()
-                for process in started:
-                    self.assertTrue(render_pool._wait_for_exit(process, 60))
+            before = time.monotonic()
+            pool.close()
+            # One deadline for the batch, not one per worker.
+            self.assertLess(time.monotonic() - before, 3.0)
+            # Each is reported in the autotuner's log.
+            warnings = pool.log.warning.call_args_list  # pyrefly: ignore[missing-attribute]
+            self.assertEqual(len(warnings), 4)
+            self.assertIn("did not exit", warnings[0].args[0])
+            # The search goes on without the workers.
+            self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 4)
+            self.assertEqual([f.worker for f in pool.futures], [None] * 4)
+            # Nothing of them is left to join when the process exits, and
+            # their supervisors killed them when they were let go.
+            for worker in started:
+                assert_worker_released(worker)
+                assert worker.pid is not None
+                deadline = time.monotonic() + 60
+                while not _gone(worker.pid) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(_gone(worker.pid))
 
-    def test_interrupted_reap_leaves_the_worker_for_the_close(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-        interrupts = [KeyboardInterrupt()]
-        wait_for_exit = render_pool._wait_for_exit
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
-        def interrupt_once(process: mp.process.BaseProcess, timeout: float) -> bool:
-            if interrupts:
-                raise interrupts.pop()
-            return wait_for_exit(process, timeout)
-
+    def test_timeout_whose_release_was_interrupted_stays_a_timeout(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
+            recorded_workers(close=_close_then_interrupt_once()) as started,
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+        ):
+            pool = _stub_pool(tmp, count=1, jobs=1)
+            pool._start_ahead(0)
+            (future,) = pool.futures
+            # Past its deadline, and Ctrl-C once the worker was let go.
+            future.timeout = 0.0
+            with self.assertRaises(KeyboardInterrupt):
+                pool.take(0)
+            self.assertEqual(future.status, "pending")
+            self.assertIs(future.worker, started[0])
+            pool.close()
+            self.assertEqual(future.status, "timeout")
+            self.assertIsNone(future.worker)
+            assert_worker_released(started[0])
+
+    def test_interrupted_reap_inside_close_lets_go_of_the_worker(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers() as started,
             patch.object(render_pool, "_render_in_child", _sleep_in_child),
         ):
             pool = _stub_pool(tmp, count=2, jobs=2)
             pool._start_ahead(0)
             self.assertEqual(len(started), 2)
-            # Ctrl-C in the wait for the first killed worker: the other is
-            # cancelled all the same, and the first stays the pool's.
+            # Ctrl-C in the wait for the first killed worker: it is let go
+            # of all the same (no other close may follow), the other is
+            # cancelled, and the interrupt is raised then.
             with (
-                patch.object(render_pool, "_wait_for_exit", interrupt_once),
+                patch.object(started[0], "wait", side_effect=KeyboardInterrupt),
                 self.assertRaises(KeyboardInterrupt),
             ):
                 pool.close()
-            self.assertEqual([f.status for f in pool.futures], ["pending", "cancelled"])
-            self.assertIs(pool.futures[0].process, started[0])
-            # A later close reaps it.
-            pool.close()
             self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 2)
-            for process in started:
-                assert_released(process)
+            self.assertEqual([f.worker for f in pool.futures], [None] * 2)
+            for worker in started:
+                assert_worker_released(worker)
+            # (not reported as one that outlived its kill)
+            pool.log.warning.assert_not_called()  # pyrefly: ignore[missing-attribute]
+            self.assertTrue(process_utils.release_retired_supervisors(30))
 
     @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
     def test_timeout_kills_what_a_worker_that_exited_left_behind(self) -> None:
@@ -846,51 +937,6 @@ class TestRenderAheadBookkeeping(TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(sleeper, signal.SIGKILL)
 
-    def test_wait_for_exit_keeps_its_deadline(self) -> None:
-        # ``join(timeout)`` waits for such a child until it exits.
-        process = mp.get_context("fork").Process(
-            target=_close_descriptors_and_sleep, args=(5,)
-        )
-        process.start()
-        try:
-            # The child has closed its end of the sentinel and runs on.
-            self.assertTrue(connection.wait([process.sentinel], 30))
-            self.assertTrue(process.is_alive())
-            started = time.monotonic()
-            self.assertFalse(render_pool._wait_for_exit(process, 0.5))
-            self.assertLess(time.monotonic() - started, 2.0)
-        finally:
-            process.kill()
-            self.assertTrue(render_pool._wait_for_exit(process, 60))
-
-    def test_wait_for_exit_does_not_wait_for_the_sentinel(self) -> None:
-        ctx = mp.get_context("fork")
-        parent_conn, child_conn = ctx.Pipe()
-        process = ctx.Process(
-            target=_exit_leaving_a_sentinel_holder, args=(child_conn,)
-        )
-        process.start()
-        self.assertTrue(parent_conn.poll(60))
-        holder = parent_conn.recv()
-        try:
-            # The worker exits in a moment; the process it left keeps the
-            # sentinel open, and a wait on that would last the whole timeout.
-            started = time.monotonic()
-            self.assertTrue(render_pool._wait_for_exit(process, 10))
-            self.assertLess(time.monotonic() - started, 3.0)
-            # Nor is a worker that was reaped before waited for.
-            started = time.monotonic()
-            self.assertTrue(render_pool._wait_for_exit(process, 10))
-            self.assertLess(time.monotonic() - started, 1.0)
-        finally:
-            os.kill(holder, signal.SIGKILL)
-            parent_conn.close()
-            child_conn.close()
-
-    @pytest.mark.skipif(
-        not hasattr(os, "waitid"),
-        reason="needs os.waitid (missing on macOS before Python 3.13)",
-    )
     def test_worker_is_seen_to_exit_where_sigchld_is_ignored(self) -> None:
         ctx = mp.get_context("fork")
         parent_conn, child_conn = ctx.Pipe()
@@ -910,6 +956,43 @@ class TestRenderAheadBookkeeping(TestCase):
         # with no worker given up.
         self.assertEqual((status, warnings), ("ok", 0))
         self.assertLess(seconds, 15)
+
+    def test_shape_state_counts_deferred_runtime_asserts(self) -> None:
+        # Such an assert adds axioms that later renders prove with, and no
+        # guard: a worker whose render deferred one is not used.
+        shape_env = ShapeEnv()
+        kernel = SimpleNamespace(
+            env=SimpleNamespace(
+                shape_env=shape_env, keyed_size_equalities=set(), block_sizes=[]
+            ),
+            host_function=SimpleNamespace(global_imports={}),
+            _rolled_fallbacks={},
+        )
+        state = render_pool.shape_env_state(kernel)  # pyrefly: ignore[bad-argument-type]
+        guards = len(shape_env.guards)
+        size = shape_env.create_unbacked_symint()
+        shape_env.guard_or_defer_runtime_assert(
+            sympy.Eq(sympy.Mod(size.node.expr, 2), 0), "even"
+        )
+        self.assertEqual(len(shape_env.guards), guards)
+        self.assertNotEqual(render_pool.shape_env_state(kernel), state)  # pyrefly: ignore[bad-argument-type]
+
+    def test_shape_state_counts_configs_rendered_rolled(self) -> None:
+        # A render the backend refused records the rolled config it rendered
+        # instead, on the binding, and warns: in a worker both are lost, so
+        # its source is not used and the parent renders the config.
+        kernel = SimpleNamespace(
+            env=SimpleNamespace(
+                shape_env=ShapeEnv(), keyed_size_equalities=set(), block_sizes=[]
+            ),
+            host_function=SimpleNamespace(global_imports={}),
+            _rolled_fallbacks={},
+        )
+        state = render_pool.shape_env_state(kernel)  # pyrefly: ignore[bad-argument-type]
+        kernel._rolled_fallbacks[helion.Config(reduction_loops=[None])] = helion.Config(
+            reduction_loops=[64]
+        )
+        self.assertNotEqual(render_pool.shape_env_state(kernel), state)  # pyrefly: ignore[bad-argument-type]
 
     def test_malformed_result_is_a_failed_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -951,9 +1034,18 @@ class TestRenderAheadBookkeeping(TestCase):
             bound, "_normalized_config_copy", side_effect=ZeroDivisionError
         ):
             self.assertFalse(needs_worker(bound, config))
-        # A config that leaves out a user-defined tunable gets a worker too.
+        # A config that leaves out a user-defined tunable gets a worker on a
+        # backend that renders the selected config again (CuTe).
         varying, _args = _make_bound_with_varying_default()
-        self.assertTrue(needs_worker(varying, helion.Config(block_sizes=[16])))  # pyrefly: ignore[bad-argument-type]
+        partial = helion.Config(block_sizes=[16])
+        with patch.object(_VaryingDefault, "default", return_value=7) as default:
+            worker = needs_worker(varying, partial)  # pyrefly: ignore[bad-argument-type]
+        if varying.env.backend.render_registers_specializations():  # pyrefly: ignore[missing-attribute]
+            self.assertTrue(worker)
+        else:
+            # Left to the parent's compile, which renders it (Triton).
+            default.assert_not_called()
+            self.assertFalse(worker)
         # A compiled config needs no worker either.
         bound.compile_config(config)
         self.assertFalse(needs_worker(bound, config))
@@ -979,7 +1071,7 @@ class TestRenderWorkers(TestCase):
             )
             self.assertGreater(future.elapsed, 0.0)
 
-        self.assertFalse(_render_all(bound, configs, timeout=120, each=check))
+        self.assertFalse(render_all(bound, configs, timeout=120, each=check))
 
     @skipIfNotCUDA()
     @skipIfTileIR("TileIR renders in the parent")
@@ -1151,11 +1243,15 @@ class TestRenderPool(TestCase):
         real_render = render_pool._render_in_child
 
         def stalling_render(
-            kernel: object, config: helion.Config, facts: object, result_path: str
+            kernel: object,
+            config: helion.Config,
+            facts: object,
+            result_path: str,
+            shape_state: object = None,
         ) -> None:
             if config == slow:
                 time.sleep(3600)
-            real_render(kernel, config, facts, result_path)  # pyrefly: ignore[bad-argument-type]
+            real_render(kernel, config, facts, result_path, shape_state)  # pyrefly: ignore[bad-argument-type]
 
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
         log = Mock(wraps=provider.log)
@@ -1174,6 +1270,9 @@ class TestRenderPool(TestCase):
         self.assertEqual([r.status for r in results], ["ok", "ok", "ok"])
         self.assertEqual(provider._autotune_metrics.num_compile_failures, 0)
         (pool,) = pools.created
+        # CuTe renders the selected config again after the search: its pool
+        # takes every worker's source, so the parent's state stays put.
+        self.assertIsNone(pool.shape_state)
         self.assertEqual(pool.futures[0].status, "timeout")
         self.assertIn(slow, [call.args[0] for call in parent_renders.call_args_list])
         messages = [str(call.args[0]) for call in log.call_args_list]
@@ -1182,7 +1281,7 @@ class TestRenderPool(TestCase):
             1,
             messages,
         )
-        self.assertFalse([f for f in pool.futures if f.running()])
+        self.assertEqual(pool.group.running(), 0)
         self.assertLess(time.perf_counter() - started, 60)
 
     def test_worker_errors_fall_back_and_disable_the_workers_after_a_streak(
@@ -1234,7 +1333,11 @@ class TestRenderPool(TestCase):
         configs = _configs(bound, 2)
 
         def unreadable_render(
-            kernel: object, config: helion.Config, facts: object, result_path: str
+            kernel: object,
+            config: helion.Config,
+            facts: object,
+            result_path: str,
+            shape_state: object = None,
         ) -> None:
             # A result with a record of the backend that the searching
             # process cannot unpickle: its class is not importable there.
@@ -1394,6 +1497,99 @@ class TestRenderPool(TestCase):
         )
         self.assertFalse(provider._render_pool_enabled())
 
+    def test_worker_that_its_supervisor_cannot_fork_falls_back(self) -> None:
+        # The supervisor starts and its fork of the worker fails, which is
+        # known only when the future is waited for: one warning, the batch
+        # rendered in the parent, and no workers for later batches.
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=4, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 4)
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        log = Mock(wraps=provider.log)
+        pools = _record_pools()
+        with (
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(provider, "log", log),
+            patch.object(
+                process_utils,
+                "_fork_worker",
+                side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ),
+            pools,
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 4)
+        (pool,) = pools.created
+        self.assertEqual([f.status for f in pool.futures], ["unavailable"] * 4)
+        self.assertEqual(parent_renders.call_count, 4)
+        self.assertEqual(provider._autotune_metrics.num_compile_failures, 0)
+        warnings = [str(call.args[0]) for call in log.warning.call_args_list]
+        self.assertEqual(
+            [m for m in warnings if m.startswith("Could not fork a render worker")],
+            [
+                (
+                    "Could not fork a render worker (BlockingIOError: [Errno 11] "
+                    "Resource temporarily unavailable); rendering autotune "
+                    "candidates in-process."
+                )
+            ],
+        )
+        self.assertFalse(provider._render_pool_enabled())
+
+    def test_worker_whose_supervisor_was_killed_is_an_error(self) -> None:
+        # Unless the worker had written its result, which is whole when
+        # it is there: taken then, as the precompile queue takes it.
+        for wrote in (False, True):
+            with self.subTest(wrote=wrote):
+                self._kill_the_supervisor(wrote)
+
+    def _kill_the_supervisor(self, wrote: bool) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            future = render_pool.RenderFuture(
+                config=helion.Config(),
+                result_path=os.path.join(tmp, "result.pkl"),
+                timeout=60,
+            )
+            group = process_utils.WorkerGroup()
+            self.addCleanup(group.close)
+            if wrote:
+                worker = group.start(
+                    "fork", _write_a_render_and_sleep, (future.result_path,)
+                )
+            else:
+                worker = group.start("fork", time.sleep, (600,))
+            future.worker = worker
+            future.start_time = time.time()
+            process = worker._process
+            assert process is not None and process.pid is not None
+            deadline = time.monotonic() + 60
+            while worker.pid is None and time.monotonic() < deadline:
+                self.assertFalse(worker.wait(0.01))
+            assert worker.pid is not None
+            self.addCleanup(_kill_if_still, worker.pid, _start_time(worker.pid))
+            deadline = time.monotonic() + 60
+            while wrote and not os.path.exists(future.result_path):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            os.kill(process.pid, signal.SIGKILL)
+            log = Mock()
+            future.wait(log, group)
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertIn("exited before the worker", log.warning.call_args.args[0])
+        if wrote:
+            self.assertEqual((future.status, future.code), ("ok", "source"))
+        else:
+            self.assertEqual(future.status, "error")
+            self.assertIn("supervisor exited before the worker", future.error or "")
+        self.assertIsNone(future.worker)
+        assert_worker_released(worker)
+
     def test_budget_cut_cancels_workers_in_flight(self) -> None:
         # A worker for every config, whatever the host's CPU count or
         # HELION_AUTOTUNE_PRECOMPILE_JOBS: a config without one stays pending.
@@ -1427,7 +1623,7 @@ class TestRenderPool(TestCase):
         self.assertEqual([r.status for r in results], ["ok"] + ["skipped"] * 7)
         (pool,) = pools.created
         self.assertTrue(pool.closed)
-        self.assertFalse([f for f in pool.futures if f.running()])
+        self.assertEqual(pool.group.running(), 0)
         self.assertEqual(pool.futures[0].status, "ok")
         self.assertTrue(
             all(f.status in ("cancelled", "ok") for f in pool.futures[1:]),
@@ -1451,7 +1647,7 @@ class TestRenderPool(TestCase):
             provider.benchmark(configs)
         (pool,) = pools.created
         self.assertTrue(pool.closed)
-        self.assertFalse([f for f in pool.futures if f.running()])
+        self.assertEqual(pool.group.running(), 0)
         self.assertFalse([f for f in pool.futures if f.status == "pending"])
 
     def test_cached_configs_get_no_worker(self) -> None:
@@ -1476,7 +1672,7 @@ class TestRenderPool(TestCase):
         self.assertEqual([r.status for r in results], ["ok"] * 4)
         (pool,) = pools.created
         self.assertEqual([f.status for f in pool.futures], ["ok", "cached", "ok", "ok"])
-        self.assertIsNone(pool.futures[1].process)
+        self.assertIsNone(pool.futures[1].worker)
         parent_renders.assert_not_called()
 
     def test_render_jobs_follow_affinity_and_local_ranks(self) -> None:
@@ -1494,6 +1690,15 @@ class TestRenderPool(TestCase):
         provider.settings.autotune_precompile_jobs = 5
         with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "8"}):
             self.assertEqual(provider._render_jobs(), 5)
+        # CuTe keeps a single worker: the sources it times must not depend
+        # on the number of workers (the parent's renders would move its
+        # state, which a worker's leave alone).
+        configs = _configs(bound, 3)
+        provider.settings.autotune_precompile_jobs = 1
+        pool = provider._render_ahead(configs)
+        assert pool is not None
+        self.assertEqual(pool.jobs, 1)
+        pool.close()
 
     def test_adaptive_timeout_and_cache_key_ignore_the_workers(self) -> None:
         bound, args = _make_bound(
@@ -1616,20 +1821,292 @@ class TestRenderPool(TestCase):
 @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
 @onlyBackends(["triton"])
 class TestRenderPoolTriton(TestCase):
-    def test_triton_keeps_its_precompile_pool_and_no_render_workers(self) -> None:
+    """Triton renders a batch in forked workers ahead of its precompile pool."""
+
+    def test_triton_keeps_its_precompile_pool_and_cache_policy(self) -> None:
         # The default baseline (the kernel itself) keeps the cache policy
         # defined; a Python baseline callable makes the search uncacheable.
         bound, args = _make_bound(autotune_baseline_fn=None)
         backend = bound.config_spec.backend  # pyrefly: ignore[missing-attribute]
-        self.assertFalse(backend.supports_parallel_render())
+        # onlyBackends(["triton"]) also runs under TileIR, whose code
+        # generation (like Gluon's) was not measured and renders in the parent.
+        workers = backend.name == "triton"
+        self.assertEqual(backend.supports_parallel_render(), workers)
+        # A backend derived from Triton's (helion.backend_api) may keep state
+        # in its code generation hooks: it has to opt in itself.
+        plugin = type("PluginBackend", (TritonBackend,), {})()
+        self.assertFalse(plugin.supports_parallel_render())
         self.assertEqual(autotune_precompile_mode(backend, "spawn"), "spawn")
         search = PatternSearch(bound, args, initial_population=2)
         self.assertEqual(bound.settings.autotune_precompile, "fork")  # pyrefly: ignore[missing-attribute]
         search._prepare()
         provider = search.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
-        self.assertFalse(provider._render_pool_enabled())
+        # Workers for kernels on NVIDIA GPUs only (not ROCm, XPU, CPU).
+        self.assertEqual(provider._render_pool_enabled(), workers and is_cuda())
         self.assertTrue(provider.compiles_ahead)
+        # The workers change no result: the cache key is the pool's, as before.
         policy = search.cache_policy()
         assert policy is not None
         self.assertEqual(policy["settings"]["autotune_precompile"], "fork")  # pyrefly: ignore[index-error]
+
+    def test_spawn_mode_renders_in_the_parent(self) -> None:
+        bound, args = _make_bound(autotune_precompile="spawn")
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        self.assertEqual(bound.settings.autotune_precompile, "spawn")  # pyrefly: ignore[missing-attribute]
+        self.assertFalse(provider._render_pool_enabled())
+        self.assertTrue(provider.compiles_ahead)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_single_worker_renders_in_the_parent(self) -> None:
+        bound, args = _make_bound(autotune_precompile_jobs=1)
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        # One worker renders nothing concurrently, and with the state check
+        # its sources would be the parent's renders in turn anyway.
+        self.assertTrue(provider._render_pool_enabled())
+        self.assertIsNone(provider._render_ahead(_configs(bound, 3)))
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_no_workers_for_a_device_a_child_cannot_answer_for(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        self.assertTrue(provider._render_pool_enabled())
+        for device in ("xpu", "cpu"):
+            with patch.object(bound.env, "device", torch.device(device)):  # pyrefly: ignore[missing-attribute]
+                self.assertFalse(provider._render_pool_enabled())
+        with patch.object(benchmark_provider_module, "is_hip", return_value=True):
+            self.assertFalse(provider._render_pool_enabled())
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_pool_batch_renders_in_workers_and_runs_the_kernels_it_timed(
+        self,
+    ) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=6, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 6)
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        primes = Mock(wraps=bound.prime_rendered_code)  # pyrefly: ignore[missing-attribute]
+        publishes = Mock(wraps=bound._publish_guarded_input_facts)  # pyrefly: ignore[missing-attribute]
+        with (
+            _record_pools() as pools,
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(bound, "prime_rendered_code", primes),
+            patch.object(bound, "_publish_guarded_input_facts", publishes),
+        ):
+            with patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ):
+                results = provider.benchmark(configs)
+            self.assertEqual([r.status for r in results], ["ok"] * 6)
+            # One pool for the batch; every render happened in a worker.
+            self.assertEqual(len(pools.created), 1)
+            # Triton keeps the kernels it loads from the workers' sources, so
+            # the pool takes only the source the parent would render now.
+            self.assertIs(pools.created[0].shape_state, render_pool.shape_env_state)
+            self.assertEqual(
+                [future.status for future in pools.created[0].futures], ["ok"] * 6
+            )
+            parent_renders.assert_not_called()
+            normalized = [_normalized(bound, config) for config in configs]
+            # A worker is handed its config as the batch has it, and its
+            # source is cached under that very config.
+            futures = pools.created[0].futures
+            for future, config in zip(futures, configs, strict=True):
+                self.assertIs(future.config, config)
+            self.assertEqual(primes.call_count, 6)
+            # The kernel holds each source now; the batch's futures do not.
+            self.assertEqual([future.code for future in futures], [None] * 6)
+            for call, future in zip(primes.call_args_list, futures, strict=True):
+                self.assertIs(call.args[0], future.config)
+            # A worker's source is taken only when its render left the
+            # checked state (shape_env_state) as it was; the load publishes
+            # the guard facts, and nothing is left to render again.
+            self.assertEqual(publishes.call_count, 6)
+            timed = {}
+            for config in normalized:
+                timed[config] = bound._compile_cache[config]  # pyrefly: ignore[missing-attribute]
+                self.assertNotIn(config, bound._render_only_configs)  # pyrefly: ignore[missing-attribute]
+            # Outside the search the config that runs is the kernel that was
+            # timed, as it is for a config rendered in this process.
+            self.assertIs(bound.compile_config(configs[0]), timed[normalized[0]])  # pyrefly: ignore[missing-attribute]
+            parent_renders.assert_not_called()
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_config_leaving_out_a_user_tunable_renders_in_the_parent(self) -> None:
+        bound, args = _make_bound_with_varying_default()
+        search = PatternSearch(bound, args, initial_population=4, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        complete = _configs(bound, 4)
+        configs = (
+            [
+                helion.Config(
+                    **{k: v for k, v in config.config.items() if k != "scale"}  # pyrefly: ignore[bad-argument-type]
+                )
+                for config in complete[:2]
+            ]
+            + complete[2:]
+        )
+        # Normalized twice, a config without the tunable is two configs: its
+        # default differs from call to call.
+        self.assertNotEqual(
+            _normalized(bound, configs[0]), _normalized(bound, configs[0])
+        )
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        resolved: list[object] = []
+        default = _VaryingDefault.default
+
+        def counted_default(fragment: _VaryingDefault) -> object:
+            resolved.append(default(fragment))
+            return resolved[-1]
+
+        with (
+            _record_pools() as pools,
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(_VaryingDefault, "default", counted_default),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 4)
+        # No worker for the two configs that leave the tunable out: planning
+        # one would resolve its default ahead of the compile, and for the
+        # configs a budget cut skips. The parent renders them, resolving the
+        # default once each in the compile, as a batch without workers.
+        self.assertEqual(
+            [future.status for future in pools.created[0].futures],
+            ["cached", "cached", "ok", "ok"],
+        )
+        self.assertIs(pools.created[0].futures[0].config, configs[0])
+        self.assertEqual(parent_renders.call_count, 2)
+        self.assertEqual(len(resolved), 2)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_budget_cut_stops_the_workers_before_the_precompiles(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=8, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 8)
+        # The budget runs out once two configs of the batch are compiled.
+        compiled_before = len(bound._compile_cache)  # pyrefly: ignore[missing-attribute]
+        provider.set_budget_exceeded_fn(
+            lambda: len(bound._compile_cache) >= compiled_before + 2  # pyrefly: ignore[missing-attribute]
+        )
+        pools = _record_pools()
+        create_future = provider._create_precompile_future
+        stopped_at_precompile: list[bool] = []
+
+        def record(config: helion.Config, fn: object) -> PrecompileFuture:
+            (pool,) = pools.created
+            stopped_at_precompile.append(pool.closed and not pool.group.running())
+            return create_future(config, fn)  # pyrefly: ignore[bad-argument-type]
+
+        with (
+            pools,
+            patch.object(provider, "_create_precompile_future", side_effect=record),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        # Two configs compiled before the cut; past it, the first one that
+        # times ends the batch.
+        self.assertEqual([r.status for r in results], ["ok"] + ["skipped"] * 7)
+        # The renders the cut left over were stopped before the first
+        # precompile started, not when the batch was done.
+        self.assertEqual(stopped_at_precompile, [True, True])
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_stale_render_ends_a_run_of_worker_failures(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=6, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        # Told apart in the worker, which gets its config as written.
+        configs = [helion.Config(block_sizes=[size]) for size in (8, 16, 32, 64, 128)]
+        failing = [repr(config) for config in configs[::2]]
+        render = render_pool._render_in_child
+
+        def fail_or_go_stale(
+            kernel: object,
+            config: helion.Config,
+            facts: object,
+            result_path: str,
+            shape_state: object = None,
+        ) -> None:
+            """Fork target: every other config fails in the worker; the ones
+            between render there to a state the parent does not have."""
+            if repr(config) in failing:
+                _fail_in_child(kernel, config, facts, result_path)
+            else:
+                render(kernel, config, facts, result_path, lambda kernel: "changed")  # pyrefly: ignore[bad-argument-type]
+
+        pools = _record_pools()
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        with (
+            patch.object(render_pool, "_render_in_child", fail_or_go_stale),
+            patch.object(bound, "to_triton_code", parent_renders),
+            pools,
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 5)
+        (pool,) = pools.created
+        # Three workers failed, but never three in a row: a stale worker did
+        # render, so the workers stay on.
+        self.assertEqual(
+            [f.status for f in pool.futures],
+            ["error", "stale", "error", "stale", "error"],
+        )
+        self.assertTrue(provider._render_pool_enabled())
+        # The parent rendered all five itself: no stale source is loaded.
+        self.assertEqual(parent_renders.call_count, 5)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_worker_failure_falls_back_to_the_parent(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=3, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 3)
+        # Every worker fails where the parent renders fine: the parent renders
+        # each config itself, and gives the workers up after the streak.
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        with (
+            patch.object(render_pool, "_render_in_child", _fail_in_child),
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 3)
+        self.assertEqual(parent_renders.call_count, 3)
+        self.assertTrue(provider._render_pool_unavailable)

@@ -26,6 +26,8 @@ from .. import exc
 from .._dist_utils import all_gather_object
 from .base_search import BaseSearch
 from .base_search import PopulationBasedSearch
+from .benchmark_provider import LocalBenchmarkProvider
+from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .effort_profile import QUICK_LLM_SEARCH_DEFAULTS
@@ -275,6 +277,14 @@ class LLMSeededSearch(BaseSearch):
 
         if llm_search is not None and isinstance(seeded_search, LFBOPatternSearch):
             results = llm_search._all_benchmark_results
+            if self._faulted is not None and self._faulted.configs:
+                results = [
+                    result
+                    for result in results
+                    if not self._faulted.matches(
+                        result.config, result.fn, self.config_spec.backend
+                    )
+                ]
             seeded_search.seed_training_data(results)
             self.log(
                 f"Seeded LFBO surrogate with {len(results)} (config, perf) pairs "
@@ -450,6 +460,7 @@ class LLMSeededSearch(BaseSearch):
             f"with {self.llm_configs_per_round} configs/round"
         )
         llm_search = self._make_llm_search()
+        self._share_stage_faults(llm_search)
         # Its config seeds stage 2, which times it again and simplifies what
         # it selects itself. (A config stage 2 does not time comes back from
         # the hybrid as this stage measured it.)
@@ -468,6 +479,16 @@ class LLMSeededSearch(BaseSearch):
         llm_wall_time = time.perf_counter() - llm_start
         return llm_search, llm_seed_config, llm_wall_time
 
+    def _share_stage_faults(self, stage: BaseSearch) -> None:
+        # The hybrid's own provider may compare the stages' winners.
+        # Keep it and the stage providers on the same fault record.
+        if self._faulted is None:
+            self._faulted = _FaultedKernels()
+        provider = getattr(self, "benchmark_provider", None)
+        if isinstance(provider, LocalBenchmarkProvider):
+            provider._faulted = self._faulted
+        stage._faulted = self._faulted.next_stage()
+
     def _run_second_stage(
         self,
         llm_seed_config: Config | None,
@@ -484,6 +505,7 @@ class LLMSeededSearch(BaseSearch):
             )
         )
         second_stage_search = self._make_second_stage_search(seeded=seeded)
+        self._share_stage_faults(second_stage_search)
         if llm_seed_config is not None:
             self._inject_seed_into_second_stage(
                 second_stage_search, llm_seed_config, llm_search
@@ -529,7 +551,9 @@ class LLMSeededSearch(BaseSearch):
         llm_metrics = llm_search._autotune_metrics if llm_search else None
         second_stage_metrics = second_stage_search._autotune_metrics
         second_stage_tested = second_stage_metrics.num_configs_tested
-        llm_perf = self._finite_perf(llm_search)
+        llm_perf = (
+            self._finite_perf(llm_search) if llm_seed_config is not None else None
+        )
         second_stage_perf = self._finite_perf(second_stage_search)
         performance_unit = self.performance_unit
         second_stage_traced = (
@@ -587,7 +611,7 @@ class LLMSeededSearch(BaseSearch):
         # sets the reading of the config it returns.)
         stages = (
             (second_stage_search,)
-            if second_stage_traced or second_stage_replayed
+            if llm_seed_config is None or second_stage_traced or second_stage_replayed
             else (llm_search, second_stage_search)
         )
         candidate_best = [
@@ -596,6 +620,33 @@ class LLMSeededSearch(BaseSearch):
             if stage is not None and math.isfinite(stage.best_perf_so_far)
         ]
         self.best_perf_so_far = min(candidate_best) if candidate_best else math.inf
+
+    @property
+    def ranks_by_graph_replays(self) -> bool:
+        # (its second stage's timer, which read the seed stage's config again
+        # when stage 2 timed it, ``_finalize_stage_metrics``; where stage 2
+        # left it untimed, the hybrid compares the two stages' configs on
+        # its own provider's events, ``_select_between_stages``)
+        breakdown = self.hybrid_stage_breakdown
+        return breakdown is not None and breakdown["second_stage_replayed"] is True
+
+    def _refresh_seed_readings(self, llm_search: LLMGuidedSearch) -> None:
+        """Retire stage-two aliases and remove their times from the summary."""
+        faults = self._faulted
+        if faults is None or not faults.configs:
+            return
+        # Discover aliases even for earlier configs no longer in the
+        # population. The prompt rows only hold the latest measurement
+        # per config, so compute the objective from the actual histories.
+        retired = False
+        for result in llm_search._all_benchmark_results:
+            if faults.matches(result.config, result.fn, self.config_spec.backend):
+                retired = True
+        for member in llm_search._rebenchmark_candidates(()):
+            if llm_search._retire_if_faulted(member):
+                retired = True
+        if retired:
+            llm_search._recompute_best_perf(())
 
     def _autotune(self) -> Config:
         """Run the optional LLM seed stage, then the configured second stage."""
@@ -614,6 +665,19 @@ class LLMSeededSearch(BaseSearch):
             self._run_second_stage(llm_seed_config, llm_search)
         )
 
+        # A failure in stage 2 can also retire the seed through a
+        # different config that compiled to the same source or callable.
+        if (
+            self._faulted is not None
+            and self._faulted.configs
+            and llm_seed_config is not None
+        ):
+            if llm_search is not None:
+                self._refresh_seed_readings(llm_search)
+            if llm_seed_config in self._faulted.configs:
+                llm_seed_config = None
+                if best_config is None:
+                    raise exc.NoConfigFound
         # A seed stage 2 did not time was timed by the LLM stage alone: the
         # hybrid then selects between the stages itself.
         seed_untimed = self._second_stage_left_seed_untimed(

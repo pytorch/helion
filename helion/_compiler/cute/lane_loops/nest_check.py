@@ -31,6 +31,7 @@ from ...tile_strategy import DeviceLoopState
 from ...tile_strategy import _apply_wrapper_barriers
 from ...tile_strategy import _assign_lane_setup
 from ...tile_strategy import _current_rename_groups
+from ...tile_strategy import _current_uniform_comparison
 from ...tile_strategy import _cute_lane_coordinates
 from ...tile_strategy import _cute_lane_scopes
 from ...tile_strategy import _lane_loop_is_live
@@ -41,10 +42,9 @@ from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from .barriers import add_thread_barriers
 from .markers import _encloses
+from .markers import _lane_loop_runs_backwards
 from .markers import required_lane_reduce_owners
 from .placement import distribute_lane_loops
-from .placement import full_nest_inexactness
-from .placement import inexact_nest_error
 from .statements import LanePlacement
 from .statements import _packets
 
@@ -142,6 +142,7 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
         },
         state.vec_lane_wrappers,
         state.tile_masks,
+        _reversed_lanes(state),
     )
     rename_groups = _current_rename_groups()
     # The repetition checks read a carry as the one variable the phi
@@ -149,18 +150,19 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
     carried_groups = _merge_carried_names(rename_groups, state.carried_names)
     placement: list[ast.AST | LanePlacement] | None = None
     if live_loops:
-        reason = full_nest_inexactness(body, scopes, rename_groups=carried_groups)
-        if reason is not None:
-            # A statement whose values ignore a loop repeats once per
-            # iteration of the nest built around the body (a carry beside
-            # the per-K-lane products of the scalar matmul fallback).
-            # Place each statement inside only the loops it depends on, as
-            # for a grid body (``DeviceGridState.wrap_body``), or reject.
-            placement = distribute_lane_loops(
-                body, scopes, rename_groups=carried_groups
-            )
-            if placement is None:
-                raise inexact_nest_error(reason)
+        # A statement whose values ignore a loop repeats once per iteration
+        # of the nest built around the body (a carry beside the per-K-lane
+        # products of the scalar matmul fallback).  The nest stays while it
+        # is the tile program; otherwise each statement is placed inside
+        # only the loops it depends on, as for a grid body
+        # (``DeviceGridState.wrap_body``), or the body is rejected.
+        placement = distribute_lane_loops(
+            body,
+            scopes,
+            rename_groups=carried_groups,
+            keep_exact=True,
+            uniform_comparison=_current_uniform_comparison(),
+        )
     # The nest as emitted: the body inside every live loop, or the placement.
     items: list[ast.AST | LanePlacement] = list(body)
     loops = [LanePlacement(lane_var, items) for lane_var, _extent in live_loops]
@@ -353,6 +355,30 @@ def _splice_lane_loops(state: DeviceLoopState, lane_vars: set[str]) -> None:
         loop.body[position : position + 1] = inner
         if inner is state.inner_statements:
             state.inner_statements = cast("list[ast.AST]", loop.body)
+
+
+def _reversed_lanes(state: DeviceLoopState) -> frozenset[str]:
+    """The lane loops around the body that run from their last lane down.
+
+    A reverse scan reverses a device loop's lane loops in place when it is
+    lowered (``scan_ops._cute_scan_prepare_lane_direction``), so the nest
+    says which way each loop runs; the first iteration of a reversed one is
+    its last lane (``_cute_lane_scopes``).  The loops are read, not a lane
+    variable's name: a later loop over the same block has the same lane
+    variable and loops of its own, which may run the other way.
+    """
+    lanes: set[str] = set()
+    loop = state.for_node
+    while loop.body is not state.inner_statements:
+        loop = next(
+            child
+            for child in loop.body
+            if isinstance(child, ast.For) and _encloses(child, state.inner_statements)
+        )
+        lane_var = getattr(loop, HELION_LANE_LOOP_VAR_ATTR, None)
+        if lane_var is not None and _lane_loop_runs_backwards(loop):
+            lanes.add(lane_var)
+    return frozenset(lanes)
 
 
 def _thread_barrier_context(

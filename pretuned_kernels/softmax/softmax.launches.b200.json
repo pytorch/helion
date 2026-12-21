@@ -1,0 +1,20 @@
+{
+  "kernel": "softmax",
+  "hardware": "b200",
+  "files": {"pretuned_kernels/_bench.py": "31cf7e3756320ee467859ca271072fa0b4d0219ee34f891aac00b06945e42b73", "pretuned_kernels/softmax/_helion_aot_softmax_cuda_sm100.py": "735bae31a0a8645d5cc2ed44501de5b7de34b24729f809d5eb7925220cd0b357", "pretuned_kernels/softmax/_helion_aot_softmax_cuda_sm90.py": "b9b9abd2f6f7ad935bdedbbf55b4ea5bb2455a36569b9d8e277e7cecabe414af", "pretuned_kernels/softmax/softmax.py": "57b94bde5b43a688090761d8b56ccc1d8fd6d590f1fdf1b6944ee3d0b6b47a1a"},
+  "configs": [
+    {"atomic_indexing": [], "block_sizes": [4], "indexing": ["pointer", "tensor_descriptor", "tensor_descriptor", "tensor_descriptor", "pointer", "tensor_descriptor"], "load_eviction_policies": ["", "", "", "last"], "num_stages": 7, "num_warps": 4, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [null]},
+    {"atomic_indexing": [], "block_sizes": [1], "indexing": ["pointer", "pointer", "tensor_descriptor", "tensor_descriptor", "tensor_descriptor", "tensor_descriptor"], "load_eviction_policies": ["last", "", "", "first"], "num_stages": 1, "num_warps": 4, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [null]},
+    {"atomic_indexing": [], "block_sizes": [1], "indexing": ["pointer", "tensor_descriptor", "tensor_descriptor", "pointer", "tensor_descriptor", "tensor_descriptor"], "load_eviction_policies": ["last", "first", "last", ""], "num_stages": 4, "num_warps": 2, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [null]},
+    {"atomic_indexing": [], "block_sizes": [1], "indexing": ["tensor_descriptor", "tensor_descriptor", "pointer", "pointer", "tensor_descriptor", "tensor_descriptor"], "load_eviction_policies": ["", "", "last", "first"], "num_stages": 8, "num_warps": 8, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [null]},
+    {"atomic_indexing": [], "block_sizes": [1], "indexing": ["pointer", "pointer", "tensor_descriptor", "tensor_descriptor", "pointer", "tensor_descriptor"], "load_eviction_policies": ["", "first", "first", "first"], "num_stages": 6, "num_warps": 32, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [null]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "float16", "shape": [4096, 256]}], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "54e7970a260c9090", "function": ["pretuned_kernels/softmax/softmax.py", "softmax"], "module": "_helion_pretuned_run_softmax"},
+    {"args": [{"dtype": "float16", "shape": [4096, 384]}], "backend": "triton", "config": 1, "cpu_matches_device": true, "device_source": "186349ceba96409b", "function": ["pretuned_kernels/softmax/softmax.py", "softmax"], "module": "_helion_pretuned_run_softmax"},
+    {"args": [{"dtype": "float16", "shape": [4096, 640]}], "backend": "triton", "config": 2, "cpu_matches_device": true, "device_source": "dc637fa1bb38e346", "function": ["pretuned_kernels/softmax/softmax.py", "softmax"], "module": "_helion_pretuned_run_softmax"},
+    {"args": [{"dtype": "float16", "shape": [4096, 4224]}], "backend": "triton", "config": 3, "cpu_matches_device": true, "device_source": "00ee478b310eab84", "function": ["pretuned_kernels/softmax/softmax.py", "softmax"], "module": "_helion_pretuned_run_softmax"},
+    {"args": [{"dtype": "float16", "shape": [2048, 32768]}], "backend": "triton", "config": 4, "cpu_matches_device": true, "device_source": "153f3963c8876de3", "function": ["pretuned_kernels/softmax/softmax.py", "softmax"], "module": "_helion_pretuned_run_softmax"}
+  ],
+  "skipped": []
+}

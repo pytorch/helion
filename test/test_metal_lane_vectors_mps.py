@@ -20,17 +20,21 @@ from torch._inductor.codecache import PyCodeCache
 import helion
 from helion._compiler.metal.mpp_support import mpp_available
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import MPS_PROVES_BUFFERS_APART
 from helion._testing.metal import RUN_QUANT_CONFIG
+from helion._testing.metal import kernel_body
 from helion._testing.metal import lane_add_int_rows
 from helion._testing.metal import lane_copy
 from helion._testing.metal import lane_copy_of_a_helper_name
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
+from helion._testing.metal import lane_scale_rows_dynamic
 from helion._testing.metal import lane_scale_rows_into
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_kept_quads
 from helion._testing.metal import run_quant_groups
 from helion._testing.metal import run_triple_groups
+from helion._testing.metal import run_triple_groups_dynamic
 from helion._testing.metal import run_with_msl
 import helion.language as hl
 from helion.runtime import capture_metal_launches
@@ -66,12 +70,6 @@ def _view(rows: int, cols: int, offset: int, dtype: torch.dtype) -> torch.Tensor
     else:
         base = torch.zeros(rows, stride, device=DEVICE, dtype=dtype)
     return base[:, offset : offset + cols]
-
-
-def _kernel_body(msl: str) -> str:
-    """The kernel of *msl*, without the preamble that defines every run
-    helper once any is used."""
-    return msl[msl.index("kernel void") :]
 
 
 def _offset_view(
@@ -185,6 +183,18 @@ class TestLaneVectorsMPS(unittest.TestCase):
                         msl[msl.index("kernel void") :],
                         r"_helion_vload4_selected\(\w+, \w+,",
                     )
+                torch.testing.assert_close(out, x, rtol=0, atol=0)
+
+    def test_run_with_msl_reads_the_shader_of_its_call(self) -> None:
+        # One module key, three calls: the float32 call after the bfloat one
+        # finds a plan made for it, and reads its own shader all the same.
+        config = helion.Config(block_sizes=[8], num_threads=[2])
+        for dtype in (torch.float32, torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(7, device=DEVICE).to(dtype)
+                out, _, msl = run_with_msl(lane_copy, (x,), config, "one_key")
+                param = "bfloat" if dtype == torch.bfloat16 else "float"
+                self.assertIn(f"device {param}* load_run", msl)
                 torch.testing.assert_close(out, x, rtol=0, atol=0)
 
     def test_bfloat_bits_survive_a_copy(self) -> None:
@@ -327,9 +337,38 @@ class TestLaneVectorsMPS(unittest.TestCase):
                 with self.subTest(dtype=dtype, offset=offset):
                     x4 = _offset_view((8, 26, 32, 8), offset, dtype)
                     out, _, msl = run_with_msl(run_triple_groups, (x4,), config)
-                    if _RUNS_STORE:
-                        self.assertIn("_helion_vrun4_at(x4", _kernel_body(msl))
+                    self.assertEqual(
+                        "_helion_vrun4_at(" in kernel_body(msl),
+                        MPS_PROVES_BUFFERS_APART,
+                    )
                     torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
+
+    def test_dynamic_shape_runs(self) -> None:
+        """run_triple_groups_dynamic, whose steps are baked strides, at two
+        row counts, aligned to a vector and one element off."""
+        config = helion.Config(block_sizes=[8], num_warps=8)
+        for rows in (8, 13):
+            for offset in (0, 1):
+                with self.subTest(rows=rows, offset=offset):
+                    x4 = _offset_view((rows, 26, 32, 8), offset, torch.bfloat16)
+                    out, _, msl = run_with_msl(run_triple_groups_dynamic, (x4,), config)
+                    self.assertEqual(
+                        "_helion_vrun4_at(" in kernel_body(msl),
+                        MPS_PROVES_BUFFERS_APART,
+                    )
+                    torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
+
+    def test_dynamic_shape_rows(self) -> None:
+        """lane_scale_rows_dynamic, whose lanes step by a baked stride, on
+        rows aligned to a vector and one element off."""
+        for offset in (0, 1):
+            with self.subTest(offset=offset):
+                x = _view(8, 1000, offset, torch.float16)
+                w = torch.randn(1000, device=DEVICE, dtype=torch.float16)
+                out, _, msl = run_with_msl(lane_scale_rows_dynamic, (x, w), LANES_4)
+                if _RUNS_STORE:
+                    self.assertIn("_helion_vload4_selected(load_run, x", msl)
+                torch.testing.assert_close(out, x * w, rtol=0, atol=0)
 
     def test_quant_runs(self) -> None:
         """run_quant_groups on rows aligned to a vector and on rows one
@@ -345,8 +384,9 @@ class TestLaneVectorsMPS(unittest.TestCase):
             (xq, sx, xs), _, msl = run_with_msl(
                 run_quant_groups, (x4,), RUN_QUANT_CONFIG
             )
-            if _RUNS_STORE:
-                self.assertIn("_helion_vstore_run4(xq", _kernel_body(msl))
+            self.assertEqual(
+                "_helion_vstore_run4(xq" in kernel_body(msl), MPS_PROVES_BUFFERS_APART
+            )
             outs.append((xq.cpu(), sx.cpu(), xs.cpu()))
         for vector, step in zip(*outs, strict=True):
             torch.testing.assert_close(vector, step, rtol=0, atol=0)
@@ -372,8 +412,13 @@ class TestLaneVectorsMPS(unittest.TestCase):
             with self.subTest(offset=offset):
                 x4 = _offset_view((8, 26, 32, 4), offset, torch.bfloat16)
                 out, _, msl = run_with_msl(run_kept_quads, (x4, keep), config)
-                if _RUNS_STORE:
-                    self.assertIn("_helion_vstore_run4(out", _kernel_body(msl))
+                # x4's four loads come before every store, so they are one run
+                # either way; out's stores only with the buffers proven apart
+                body = kernel_body(msl)
+                self.assertIn("_helion_vrun4(x4", body)
+                self.assertEqual(
+                    "_helion_vstore_run4(out" in body, MPS_PROVES_BUFFERS_APART
+                )
                 expected = torch.where(keep != 0, x4 * 3, torch.zeros_like(x4))
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
@@ -392,7 +437,7 @@ class TestLaneVectorsMPS(unittest.TestCase):
         config = helion.Config(block_sizes=[8], num_warps=8)
         out, _, msl = run_with_msl(_copy_groups, (x4,), config)
         if _RUNS_STORE:
-            body = _kernel_body(msl)
+            body = kernel_body(msl)
             self.assertIn("_helion_vrun4_at(x4", body)
             self.assertIn("_helion_vstore_run4(out", body)
         torch.testing.assert_close(
@@ -403,17 +448,18 @@ class TestLaneVectorsMPS(unittest.TestCase):
         x4 = x4[..., :4].contiguous()
         out, _, msl = run_with_msl(_copy_kept_quads, (x4, keep.to(DEVICE)), config)
         if _RUNS_STORE:
-            body = _kernel_body(msl)
+            body = kernel_body(msl)
             self.assertIn("_helion_vrun4(x4", body)
             self.assertIn("_helion_vstore_run4(out", body)
         expected = torch.where(keep.to(DEVICE) != 0, x4.view(torch.int16), 0)
         torch.testing.assert_close(out.view(torch.int16), expected, rtol=0, atol=0)
 
-    @unittest.skipUnless(_RUNS_STORE, "no run moves without the ownership check")
     def test_runs_key_their_plans(self) -> None:
         """A shader that moves straight-line runs is planned under the
         arguments' overlaps and sizes, its first call's too: the calls after
         it find that one plan."""
+        if not MPS_PROVES_BUFFERS_APART:
+            self.skipTest("this Torch can't prove its MPS buffers apart: no runs")
         # Imported here, as helion._testing.metal does: Linux imports the
         # module only to skip it.
         from helion._compiler.metal.metal_jit import _MetalKernel

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -75,6 +76,10 @@ RETAIN_RHS_KEY = "cute_scaled_retain_rhs"
 RHS_STREAM = "stream"
 # Kernels outside the repository write that value only where this reads 1.
 BLOCK_SCALED_RHS_STREAM_ABI = 1
+# With an integer N, retain weights for products that own at least 1/N
+# of the rows in the batch prefix. Stream the rest. At most N nonempty
+# products can qualify when the offsets are nondecreasing.
+RHS_BATCH_LIMITS = (2, 4, 8, 16)
 GATED_LANE_PAIRS_KEY = "cute_scaled_gated_lane_pairs"
 ROUTE_WARP_KEY = "cute_scaled_warp_route"
 ROW_SCALE_REUSE_KEY = "cute_scaled_reuse_row_scale"
@@ -82,7 +87,7 @@ ROW_SCALE_REUSE_KEY = "cute_scaled_reuse_row_scale"
 # column chunk): the lane loads it, the batch's multiplier and a placement's
 # route once per tile, before it waits for the accumulator. No global load
 # then follows the tile's stores in the chunk loop, where each one waits
-# for them.
+# for them. A placement without multipliers can preload just the shared route.
 ROW_SCALE_PER_TILE = "tile"
 # One and a half 128-row scale chunks: every other tile starts mid-chunk, as
 # every other 64-column tile does. The batched one-CTA direct consumer only.
@@ -162,6 +167,9 @@ BATCH_SHARED_SCHEDULES = ("shared", POOLED_SCHEDULE)
 # its K loop, on four warps of it unless more teams share the chunks.
 EPILOGUE_TEAMS_KEY = "cute_scaled_epilogue_teams"
 EPILOGUE_TEAMS = (1, 2, 3, 4)
+TMA_OUTPUT_KEY = "cute_scaled_tma_output"
+L2_GROUP_M_KEY = "cute_scaled_l2_group_m"
+L2_GROUP_M_CHOICES = (1, 4, 8, 16)
 # The SM120 W4A8 plan's knobs (``w4a8_sm120``, offered where ``ConfigSpec.cute_sm120_w4a8_shape`` is set), first
 # choice the default: every default, the "vec" decode included, is the choice of an RTX 5090 hill-climb.  The plan
 # also reads the generic ``cute_pdl``: with it the GEMM launches as a programmatic dependent of the pre-pass
@@ -186,11 +194,13 @@ BLOCK_SCALED_CONFIG_KEYS = (
         EPILOGUE_TEAMS_KEY,
         GATED_LANE_PAIRS_KEY,
         IDLE_EXIT_KEY,
+        L2_GROUP_M_KEY,
         MIXED_ROWS_KEY,
         RETAIN_RHS_KEY,
         ROW_SCALE_REUSE_KEY,
         ROUTE_WARP_KEY,
         ROWS_FIRST_KEY,
+        TMA_OUTPUT_KEY,
     }
 )
 MXFP8_EPILOGUE_MODES = {
@@ -588,6 +598,9 @@ def block_scaled_choices(
     k_prefix_block: int = 0,
     gate_window: int = 0,
     flat_store: bool = False,
+    direct_2d: bool = False,
+    direct_2d_dot: str | None = None,
+    dual_b: bool = False,
 ) -> dict[str, tuple[object, ...]]:
     """Restrict scheduling and preparation to the operand format and batch grid.
 
@@ -610,7 +623,7 @@ def block_scaled_choices(
         # columns. Dense results only (the placed epilogue keeps its widths).
         choices["cute_scaled_tile_n"] = (*choices["cute_scaled_tile_n"], WIDE_TILE_N)
     if batched and not mxfp8:
-        choices[RETAIN_RHS_KEY] = (False, True, RHS_STREAM)
+        choices[RETAIN_RHS_KEY] = (False, True, RHS_STREAM, *RHS_BATCH_LIMITS)
         choices[ROW_SCALE_REUSE_KEY] = (False, True, ROW_SCALE_PER_TILE)
         choices[IDLE_EXIT_KEY] = (False, True)
         choices[EPILOGUE_TEAMS_KEY] = EPILOGUE_TEAMS
@@ -657,6 +670,21 @@ def block_scaled_choices(
                 for value in choices["cute_scaled_persistent"]
                 if value != POOLED_SCHEDULE
             )
+    if direct_2d and not batched and not mxfp8:
+        choices[ACCUMULATOR_STAGES] = (1, 2)
+        choices[TMA_OUTPUT_KEY] = (False, True)
+        choices[L2_GROUP_M_KEY] = L2_GROUP_M_CHOICES
+        choices["cute_scaled_stages"] = NVFP4_BATCHED_STAGES
+        choices["cute_scaled_epilogue_n"] = (64, 32, 16)
+        if dual_b:
+            choices["cute_scaled_tile_n"] = (128, 64)
+            choices["cute_scaled_prepare"] = ("fused",)
+            choices["cute_scaled_prepare_rows"] = (32,)
+            choices["cute_scaled_tile_k"] = (256, 128)
+        elif direct_2d_dot is not None:
+            choices["cute_scaled_prepare"] = ("fused",)
+            choices["cute_scaled_prepare_rows"] = (32,)
+            choices["cute_scaled_tile_k"] = (256, 128)
     if mxfp8:
         choices["cute_scaled_prepare"] = tuple(
             v for v in choices["cute_scaled_prepare"] if v != "fused_active"
@@ -851,6 +879,37 @@ def _validate_choices(
             config[key] = choices[0]
 
 
+def tma_output_supported(
+    output: torch.Tensor,
+    m: int,
+    n: int,
+    env: CompileEnvironment,
+    *,
+    resolve: Callable[[int | torch.SymInt], int | None],
+    is_fresh: bool,
+) -> bool:
+    """Whether ``output`` satisfies every 2-D TMA output store layout and
+    16-byte alignment invariant required by ``Sm100BlockScaledGemm``."""
+    from .flat_gather_lane import base_aligned_for_seed
+
+    out_strides = tuple(map(resolve, output.stride())) if output.ndim == 2 else ()
+    out_offset = resolve(output.storage_offset())
+    return (
+        output.ndim == 2
+        and output.dtype == torch.bfloat16
+        and m > 1
+        and n > 1
+        and len(out_strides) == 2
+        and out_strides[1] == 1
+        and out_strides[0] is not None
+        and out_strides[0] >= n
+        and out_strides[0] % 8 == 0
+        and out_offset is not None
+        and out_offset % 8 == 0
+        and (is_fresh or base_aligned_for_seed(env, output, 16))
+    )
+
+
 def paired_direct_tiles(m: int, n: int, k: int, bn: int, bk: int) -> bool:
     """Two CTAs split A and B and each load the full tile of B scales: whole
     256-row pairs of 128- or 256-column tiles over whole K tiles of 128 or
@@ -918,28 +977,87 @@ def nvfp4_second_accumulator_fits(bn: object, bk: object) -> bool:
     )
 
 
+def dual_b_second_accumulator_fits(fmt: str, bn: object, bk: object) -> bool:
+    """Two dual-B accumulator slots (each 2*bn columns) fit beside SFA + 2*SFB,
+    sharing at most 64 (NVFP4) or 32 (MXFP4/MXFP8) overlap columns."""
+    if (
+        type(bn) is not int
+        or bn not in (64, 128)
+        or type(bk) is not int
+        or bk
+        not in (
+            128,
+            256,
+        )
+    ):
+        return False
+    scale_vec = 16 if fmt == "nvfp4" else 32
+    sf_cols = (1 + 2 * ((bn + 127) // 128)) * (bk // scale_vec)
+    overlap = max(0, 4 * bn + sf_cols - 512)
+    return overlap <= (64 if fmt == "nvfp4" else 32)
+
+
 def nvfp4_accumulator_schedule_fits(
-    config: dict[str, object], *, mxfp8: bool = False
+    config: dict[str, object],
+    *,
+    mxfp8: bool = False,
+    allow_pdl: bool = False,
+    dual_b: bool = False,
 ) -> bool:
-    """The two accumulator slots require a persistent, fused, non-PDL schedule;
-    ``mxfp8`` is the batched direct consumer at one scale per 32 K elements."""
+    """The two accumulator slots require a persistent, fused schedule.
+    The caller passes allow_pdl for a batched product with one CTA per tile.
+    ``mxfp8`` covers formats with one scale per 32 K elements
+    (MXFP8 and MXFP4)."""
+    fmt = "mxfp8" if mxfp8 else "nvfp4"
+    fits = (
+        dual_b_second_accumulator_fits(
+            fmt, config.get("cute_scaled_tile_n"), config.get("cute_scaled_tile_k")
+        )
+        if dual_b
+        else (
+            mxfp8_second_accumulator_fits if mxfp8 else nvfp4_second_accumulator_fits
+        )(config.get("cute_scaled_tile_n"), config.get("cute_scaled_tile_k"))
+    )
     return (
         config.get("cute_scaled_mma") is True
         and config.get("cute_scaled_prepare") in DIRECT_FOLD_PREPARES
         and config.get("cute_scaled_persistent")
         in (True, *BATCH_SHARED_SCHEDULES, BALANCED_WORKERS)
-        and not config.get("cute_pdl")
-        and (mxfp8_second_accumulator_fits if mxfp8 else nvfp4_second_accumulator_fits)(
-            config.get("cute_scaled_tile_n"), config.get("cute_scaled_tile_k")
-        )
+        and (allow_pdl or not config.get("cute_pdl"))
+        and fits
     )
 
 
 def nvfp4_stage_bytes(bn: int, bk: int, cluster_m: int) -> int:
     """Packed A/B plus replicated native scales per direct input pipeline stage."""
-    # A 192-column tile stages both 128-row scale chunks it touches.
-    scale_rows = 256 if bn == WIDE_TILE_N else bn
+    # CUTLASS stages B scales in whole 128-row chunks, even for 64 columns.
+    scale_rows = (bn + 127) // 128 * 128
     return (128 + bn // cluster_m) * bk // 2 + (128 + scale_rows) * bk // 16
+
+
+def mxfp4_stage_bytes(bn: int, bk: int, cluster_m: int) -> int:
+    """Packed E2M1 A/B plus native E8M0 scale chunks (1 per 32 K elements) per
+    direct input pipeline stage."""
+    scale_rows = (bn + 127) // 128 * 128
+    return (128 + bn // cluster_m) * bk // 2 + (128 + scale_rows) * bk // 32
+
+
+def direct_stage_bytes(
+    fmt: str, bn: int, bk: int, cluster_m: int, *, dual_b: bool = False
+) -> int:
+    """Input pipeline stage bytes for a direct block-scaled format (single- or dual-B)."""
+    if not dual_b:
+        if fmt == "mxfp8":
+            return mxfp8_direct_stage_bytes(bn, bk, cluster_m)
+        if fmt == "mxfp4":
+            return mxfp4_stage_bytes(bn, bk, cluster_m)
+        return nvfp4_stage_bytes(bn, bk, cluster_m)
+    scale_rows = (bn + 127) // 128 * 128
+    elem_div = 1 if fmt == "mxfp8" else 2
+    scale_div = 16 if fmt == "nvfp4" else 32
+    return (128 + 2 * (bn // cluster_m)) * bk // elem_div + (
+        128 + 2 * scale_rows
+    ) * bk // scale_div
 
 
 def nvfp4_pipeline_fits(
@@ -949,10 +1067,14 @@ def nvfp4_pipeline_fits(
     epilogue_n: int,
     itemsize: int,
     teams: int = 1,
+    *,
+    output_stages: int = 1,
+    smem_overhead: int = 8192,
 ) -> bool:
-    """Every epilogue team stages its own column chunk."""
-    epilogue = 128 * min(bn, epilogue_n) * itemsize * teams
-    return stage_bytes * stages + epilogue + 8192 <= 232448
+    """Every epilogue team stages its own column chunk (``tma_output_stage_count``
+    for TMA output, 1 otherwise)."""
+    epilogue = 128 * min(bn, epilogue_n) * itemsize * teams * output_stages
+    return stage_bytes * stages + epilogue + smem_overhead <= 232448
 
 
 def mxfp8_direct_stage_bytes(bn: int, bk: int, cluster_m: int) -> int:
@@ -960,6 +1082,30 @@ def mxfp8_direct_stage_bytes(bn: int, bk: int, cluster_m: int) -> int:
     stage: one byte per K element, one scale per 32 of them, and SFB in whole
     128-row chunks."""
     return (128 + bn // cluster_m) * bk + (128 + (bn + 127) // 128 * 128) * bk // 32
+
+
+def tma_output_stage_count(
+    bn: int,
+    epilogue_n: int,
+    *,
+    direct_unfolded: bool,
+    operand_format: str,
+    dual_b: bool,
+) -> int:
+    """TMA output staging ring depth for a ``(128, min(bn, epilogue_n))`` BF16
+    epilogue tile: for direct-unfolded dual-B FP4 consumers, 4 stages at width
+    32 (32 KiB, buffering all four chunks of a 128-wide tile) and 3 stages at
+    width 16 (12 KiB, leaving room for 6 MXFP4 AB stages inside 227 KiB SMEM);
+    2 stages otherwise (preserving AB ring depth on single-B direct FP4,
+    larger MXFP8 stages, and signed ``fused`` consumers)."""
+    if not (direct_unfolded and dual_b and operand_format in ("nvfp4", "mxfp4")):
+        return 2
+    chunk = min(bn, epilogue_n)
+    if chunk == 32:
+        return 4
+    if chunk == 16:
+        return 3
+    return 2
 
 
 def nvfp4_max_stages(
@@ -971,17 +1117,33 @@ def nvfp4_max_stages(
     teams: int = 1,
     *,
     mxfp8: bool = False,
+    operand_format: str | None = None,
+    output_stages: int = 1,
+    smem_overhead: int = 8192,
+    dual_b: bool = False,
 ) -> int:
     """The deepest direct operand ring shared memory holds (0 when none
-    does); ``mxfp8`` is the batched direct consumer on E4M3 rows."""
-    stage_bytes = (mxfp8_direct_stage_bytes if mxfp8 else nvfp4_stage_bytes)(
-        bn, bk, cluster_m
+    does); ``operand_format`` selects ``"nvfp4"``, ``"mxfp4"``, or ``"mxfp8"``."""
+    fmt = (
+        operand_format
+        if operand_format is not None
+        else ("mxfp8" if mxfp8 else "nvfp4")
     )
+    stage_bytes = direct_stage_bytes(fmt, bn, bk, cluster_m, dual_b=dual_b)
     return max(
         (
             stages
             for stages in range(2, NVFP4_MAX_STAGES + 1)
-            if nvfp4_pipeline_fits(stage_bytes, stages, bn, epilogue_n, itemsize, teams)
+            if nvfp4_pipeline_fits(
+                stage_bytes,
+                stages,
+                bn,
+                epilogue_n,
+                itemsize,
+                teams,
+                output_stages=output_stages,
+                smem_overhead=smem_overhead,
+            )
         ),
         default=0,
     )
@@ -1120,14 +1282,11 @@ def wide_owned_schedule(config: dict[str, object]) -> bool:
 
 
 def _repair_in_place_schedule(config: dict[str, object]) -> None:
-    """Every batched plan reads both operands in place, from a persistent
-    schedule without PDL: a search proposal outside that cannot compile."""
+    """Every batched plan reads both operands in place on a persistent schedule."""
     if config["cute_scaled_prepare"] not in DIRECT_FOLD_PREPARES:
         config["cute_scaled_prepare"] = "fused"
     if config["cute_scaled_persistent"] is False:
         config["cute_scaled_persistent"] = True
-    if config.get("cute_pdl") is True:
-        config["cute_pdl"] = False
 
 
 def _repair_pipeline_depth(
@@ -1180,8 +1339,9 @@ def repair_dense_batch_schedule(config: dict[str, object]) -> None:
 
     These are the conditions of ``_plan_block_scaled`` that no kernel and no
     extent can make up for: in-place reads from a persistent schedule
-    without PDL, and two CTAs only on tiles of 128 or 256 columns and K
-    elements under the full scale team. The caller fits the depth
+    and two CTAs only on tiles of 128 or 256 columns and K elements under
+    the full scale team. The caller clears PDL if two CTAs remain after
+    the shape and worker repairs. It also fits the depth
     (``_repair_pipeline_depth``) once the deep-ring rule has run. A proposal
     that compiles meets all of them and comes back unchanged; a generic
     candidate is never made native. What depends on the extents (complete
@@ -1234,6 +1394,9 @@ def normalize_block_scaled_config(
     k_prefix_block: int = 0,
     gate_window: int = 0,
     flat_store: bool = False,
+    direct_2d: bool = False,
+    direct_2d_dot: str | None = None,
+    dual_b: bool = False,
 ) -> None:
     sm120 = capability is not None and capability[0] == 12
     # Where no proved SM120 W4A8 plan can run (another target or format, a persistent pid) the W4A8 knobs are
@@ -1315,6 +1478,9 @@ def normalize_block_scaled_config(
             k_prefix_block=k_prefix_block,
             gate_window=gate_window,
             flat_store=flat_store,
+            direct_2d=direct_2d,
+            direct_2d_dot=direct_2d_dot,
+            dual_b=dual_b,
         ),
         fix_invalid=fix_invalid,
     )
@@ -1351,12 +1517,30 @@ def normalize_block_scaled_config(
                 "balanced workers run one CTA per tile (cute_scaled_cluster_m=1)"
             )
         config["cute_scaled_cluster_m"] = 1
+    # Decide the batch launch geometry before counting accumulators.
+    # A placed row can keep PDL on one CTA. A dense pair keeps the pair.
+    if repair_batch and config.get("cute_pdl") and config["cute_scaled_cluster_m"] == 2:
+        if owned_rows:
+            config["cute_scaled_cluster_m"] = 1
+        elif not placement:
+            config["cute_pdl"] = False
     if ACCUMULATOR_STAGES in config:
         value = config[ACCUMULATOR_STAGES]
         # A row placement drains each accumulator through the same epilogue
         # as a dense result, one CTA a tile or two (``wide_owned_schedule``).
-        offered = batched and not mxfp8 and (single_output or placement or gate_window)
-        valid = offered and nvfp4_accumulator_schedule_fits(config, mxfp8=batched_mxfp8)
+        # 2-D direct block-scaled plans also support two overlapped/ringed
+        # accumulator stages.
+        direct_2d_acc = direct_2d and not batched and not mxfp8 and single_output
+        offered = (
+            batched and not mxfp8 and (single_output or placement or gate_window)
+        ) or direct_2d_acc
+        scale_vec_32 = batched_mxfp8 or direct_2d_dot in ("mxfp8", "mxfp4")
+        valid = offered and nvfp4_accumulator_schedule_fits(
+            config,
+            mxfp8=scale_vec_32,
+            allow_pdl=direct_2d_acc or config["cute_scaled_cluster_m"] == 1,
+            dual_b=dual_b,
+        )
         if not valid:
             if (type(value) is not int or value != 1) and not fix_invalid:
                 raise InvalidConfig(
@@ -1365,22 +1549,68 @@ def normalize_block_scaled_config(
                     "two accumulator stages require a batched whole-K MXFP8 "
                     "product with one dense destination, a row placement or a "
                     "gate quantized again in windows, cute_scaled_prepare "
-                    "'fused', a persistent schedule, no cute_pdl and a "
+                    "'fused', a persistent schedule, cute_pdl only on one "
+                    "CTA, and a "
                     "cute_scaled_tile_n of 64, 128 or 256 (two accumulators "
                     "of 256 columns share the columns the scales take)"
                     if batched_mxfp8
                     else "two accumulator stages require a batched NVFP4 "
-                    "product with "
-                    "one dense destination or a row placement, "
-                    "cute_scaled_prepare 'fused' or "
-                    "'fused_active', a persistent schedule, no cute_pdl and a "
+                    "product with one dense destination or a row placement, "
+                    "cute_scaled_prepare 'fused' or 'fused_active', a "
+                    "persistent schedule, cute_pdl only on one CTA, and a "
                     "cute_scaled_tile_n of 64, 128 or 256 (two accumulators "
                     "of 256 columns share the columns the scales take)"
+                    if batched
+                    else "two accumulator stages require a 2-D direct "
+                    "block-scaled product with one dense destination, "
+                    "cute_scaled_prepare 'fused' or 'fused_active', a "
+                    "persistent schedule and a cute_scaled_tile_n of 64, 128 "
+                    "or 256 (two accumulators of 256 columns share the "
+                    "columns the scales take)"
                 )
             if offered:
                 config[ACCUMULATOR_STAGES] = 1
             else:
                 config.pop(ACCUMULATOR_STAGES)
+    if TMA_OUTPUT_KEY in config:
+        value = config[TMA_OUTPUT_KEY]
+        if not (
+            value is True
+            and direct_2d
+            and not batched
+            and not mxfp8
+            and single_output
+            and config.get("cute_scaled_mma") is True
+            and config.get("cute_scaled_epilogue_n", 64) in (16, 32, 64)
+            and capability is not None
+            and capability[0] == 10
+        ):
+            if value is not False and not fix_invalid:
+                raise InvalidConfig(
+                    "cute_scaled_tma_output requires a native 2-D direct "
+                    "block-scaled contraction on SM100/SM103"
+                )
+            config.pop(TMA_OUTPUT_KEY)
+    if L2_GROUP_M_KEY in config:
+        value = config[L2_GROUP_M_KEY]
+        if not (
+            type(value) is int
+            and value in L2_GROUP_M_CHOICES
+            and value > 1
+            and direct_2d
+            and not batched
+            and not mxfp8
+            and config.get("cute_scaled_mma") is True
+            and config.get("cute_scaled_persistent") is True
+            and capability is not None
+            and capability[0] == 10
+        ):
+            if value != 1 and not fix_invalid:
+                raise InvalidConfig(
+                    "cute_scaled_l2_group_m > 1 requires a persistent native "
+                    "2-D direct block-scaled contraction on SM100/SM103"
+                )
+            config.pop(L2_GROUP_M_KEY)
     # Two CTAs a tile place rows where the placement's extents hold whole
     # pairs of the tile the config asks for.
     tile_n, tile_k = config["cute_scaled_tile_n"], config["cute_scaled_tile_k"]
@@ -1392,6 +1622,10 @@ def normalize_block_scaled_config(
     )
     if repair_batch and owned_rows:
         repair_owned_row_schedule(config, paired=paired_owned_rows, mxfp8=batched_mxfp8)
+    # For a non-batched product, name the two supported batched formats.
+    batch_format = "NVFP4 or MXFP8"
+    if batched:
+        batch_format = "MXFP8" if batched_mxfp8 else "NVFP4"
     if ROUTE_WARP_KEY in config:
         value = config[ROUTE_WARP_KEY]
         if not (
@@ -1411,7 +1645,7 @@ def normalize_block_scaled_config(
         ):
             if value is not False and not fix_invalid:
                 raise InvalidConfig(
-                    "warp route sharing requires a batched NVFP4 row placement "
+                    f"warp route sharing requires a batched {batch_format} row placement "
                     "with a fused preparation, at cute_scaled_cluster_m=1 or on "
                     "a paired schedule (cute_scaled_cluster_m=2 on complete "
                     "tile pairs of 128 or 256 columns and K elements, M a "
@@ -1433,11 +1667,17 @@ def normalize_block_scaled_config(
     )
     if RETAIN_RHS_KEY in config:
         value = config[RETAIN_RHS_KEY]
-        if not ((value is True or value == RHS_STREAM) and fused_batched_nvfp4):
+        by_rows = (
+            type(value) is int
+            and config.get("cute_scaled_persistent") != POOLED_SCHEDULE
+        )
+        if not (
+            (value is True or value == RHS_STREAM or by_rows) and fused_batched_nvfp4
+        ):
             if not fix_invalid and value is not False:
                 raise InvalidConfig(
                     "RHS TMA retention or streaming requires a native batched "
-                    "fused contraction"
+                    "fused contraction. Row shares require a non-pooled schedule"
                 )
             config.pop(RETAIN_RHS_KEY)
     if MIXED_ROWS_KEY in config:
@@ -1455,7 +1695,7 @@ def normalize_block_scaled_config(
         if not (value is True and fused_batched_nvfp4):
             if not fix_invalid and value is not False:
                 raise InvalidConfig(
-                    "idle workers exit early in a native batched fused NVFP4 "
+                    f"idle workers exit early in a native batched fused {batch_format} "
                     "contraction only"
                 )
             config.pop(IDLE_EXIT_KEY)
@@ -1489,7 +1729,7 @@ def normalize_block_scaled_config(
             if not fix_invalid:
                 raise InvalidConfig(
                     "epilogue teams drain the column chunks of a native batched "
-                    "fused NVFP4 tile: at most cute_scaled_tile_n / "
+                    f"fused {batch_format} tile: at most cute_scaled_tile_n / "
                     "cute_scaled_epilogue_n of them, and no more than leave "
                     "every thread of the CTA the registers that load a chunk "
                     f"(cute_scaled_epilogue_n + {ACCUMULATOR_LOAD_REGISTERS} of "
@@ -1529,7 +1769,7 @@ def normalize_block_scaled_config(
                 )
             config.pop(GATED_LANE_PAIRS_KEY)
     # Leave the old normalized configuration untouched when reuse is off.
-    # The batched pattern must independently prove both FP32 multipliers.
+    # The plan proves the multipliers or the independent warp-shared route.
     if ROW_SCALE_REUSE_KEY in config:
         value = config[ROW_SCALE_REUSE_KEY]
         if not (
@@ -1537,17 +1777,21 @@ def normalize_block_scaled_config(
         ):
             if not fix_invalid and value is not False:
                 raise InvalidConfig(
-                    "row-scale reuse requires a batched NVFP4 contraction"
+                    f"row-scale reuse requires a batched {batch_format} contraction"
                 )
             config.pop(ROW_SCALE_REUSE_KEY)
     stages = config["cute_scaled_stages"]
     direct = config["cute_scaled_prepare"] in DIRECT_FOLD_PREPARES
     # A window program stages nothing: its ring has all of shared memory.
     staged = 0 if gate_window else 2
-    if not mxfp8 and isinstance(stages, int) and stages > 5:
-        # Only the batched choices hold these depths, for the direct consumer:
-        # its ring takes what shared memory holds. This is the bound of a
-        # two-byte result; the planner proves the actual output element.
+    if (
+        config["cute_scaled_mma"] is True
+        and not mxfp8
+        and isinstance(stages, int)
+        and stages > 5
+    ):
+        # Only a native consumer allocates this ring. Bound a two-byte
+        # result here. The planner checks the actual output element size.
         bn, bk = config["cute_scaled_tile_n"], config["cute_scaled_tile_k"]
         cluster, epilogue = (
             config["cute_scaled_cluster_m"],
@@ -1561,11 +1805,36 @@ def normalize_block_scaled_config(
         )
         teams = config.get(EPILOGUE_TEAMS_KEY, 1)
         assert isinstance(teams, int)
+        tma_out = config.get(TMA_OUTPUT_KEY) is True
+        fmt = (
+            "mxfp8"
+            if batched_mxfp8
+            else direct_2d_dot
+            if direct_2d_dot is not None
+            else "nvfp4"
+        )
         deepest = (
             min(
                 stages,
                 nvfp4_max_stages(
-                    bn, bk, cluster, epilogue, staged, teams, mxfp8=batched_mxfp8
+                    bn,
+                    bk,
+                    cluster,
+                    epilogue,
+                    staged,
+                    teams,
+                    operand_format=fmt,
+                    output_stages=tma_output_stage_count(
+                        bn,
+                        epilogue,
+                        direct_unfolded=direct_2d_dot is not None,
+                        operand_format=fmt,
+                        dual_b=dual_b,
+                    )
+                    if tma_out
+                    else 1,
+                    smem_overhead=4096 if direct_2d_dot is not None else 8192,
+                    dual_b=dual_b,
                 ),
             )
             if direct
@@ -1574,7 +1843,7 @@ def normalize_block_scaled_config(
         if deepest != stages:
             if not fix_invalid:
                 raise InvalidConfig(
-                    "NVFP4 rings deeper than five stages require a direct "
+                    f"{fmt.upper()} rings deeper than five stages require a direct "
                     "consumer whose stages fit shared memory"
                 )
             config["cute_scaled_stages"] = deepest if deepest >= 2 else 4
@@ -1607,7 +1876,9 @@ def normalize_block_scaled_config(
         if fix_invalid:
             config["cute_scaled_prepare"] = "tiled"
         else:
-            raise InvalidConfig("the fused preparation applies to NVFP4 only")
+            raise InvalidConfig(
+                "the dedicated MXFP8 consumer does not support fused preparation"
+            )
     if mxfp8 and config["cute_scaled_tile_k"] == 64:
         if fix_invalid:
             config["cute_scaled_tile_k"] = 128

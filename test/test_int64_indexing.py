@@ -14,9 +14,11 @@ The key cases to test:
 
 from __future__ import annotations
 
+import re
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
@@ -29,8 +31,10 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessBlockPtr
 from helion._testing import skipUnlessTensorDescriptor
+from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -39,6 +43,60 @@ def _int64_codegen_type() -> str:
     if _get_backend() == "cute":
         return "cutlass.Int64"
     return "tl.int64"
+
+
+def _gather_slots(pool: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """The rows of ``pool`` that ``slots`` (a table of slots) names."""
+    out = torch.empty(
+        [slots.size(0), pool.size(1)], dtype=pool.dtype, device=pool.device
+    )
+    for tile in hl.tile(slots.size(0)):
+        out[tile, :] = pool[slots[tile], :]
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("checks generated code")
+@pytest.mark.parametrize(
+    ("index_dtype", "slot_dtype", "cast"),
+    [
+        (torch.int64, torch.int32, True),
+        (torch.int64, torch.int16, True),
+        (torch.int64, torch.int64, False),
+        (torch.int32, torch.int32, False),
+    ],
+)
+def test_loaded_slots_scale_in_the_index_dtype(
+    cpu_codegen: None,
+    index_dtype: torch.dtype,
+    slot_dtype: torch.dtype,
+    cast: bool,
+) -> None:
+    """A slot loaded from a narrower table enters the pool's address in the
+    kernel's index dtype, as a tile's indices do: in an int64-indexed kernel
+    an int32 slot times the row stride (512) wraps past slot 2**22."""
+    # The cast looked for is the lowering's. With dtype asserts, which the
+    # dtype-asserts CI job turns on through HELION_DEBUG_DTYPE_ASSERTS, every
+    # load is followed by a cast to its own dtype, slots that need none
+    # included, so they are pinned off.
+    kernel = helion.kernel(
+        _gather_slots,
+        backend="triton",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=index_dtype,
+        debug_dtype_asserts=False,
+    )
+    pool = torch.zeros(1024, 512, dtype=torch.uint8)
+    bound = kernel._bind_isolated((pool, torch.zeros(64, dtype=slot_dtype)))
+    code = bound.to_code(bound.config_spec.default_config())
+    match = re.search(r"tl\.load\(pool \+ \((\w+)\[:, None\] \* 512 ", code)
+    assert match is not None, code
+    slot = match.group(1)
+    assert (f"{slot} = tl.cast(" in code) == cast, code
+    if cast:
+        assert re.search(rf"{slot} = tl\.cast\(\w+, tl\.int64\)", code), code
 
 
 @onlyBackends(["triton", "cute"])
@@ -70,7 +128,6 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         self.assertIn(_int64_codegen_type(), code)
 
     @skipIfRefEager("Test checks generated code")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     def test_int64_block_ptr_falls_back_to_pointer(self):
         """Test that int64 index_dtype causes block_ptr to fall back to pointer indexing.
@@ -134,7 +191,6 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         self.assertIn(_int64_codegen_type(), code)
 
     @skipIfRefEager("Test checks generated code")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     def test_int64_block_ptr_with_tile_index_falls_back(self):
         """Test int64 indexing with tile.index pattern falls back from block_ptr."""
@@ -189,7 +245,6 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         self.assertIn(_int64_codegen_type(), code)
 
     @skipIfRefEager("Test checks generated code")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     def test_int64_block_ptr_with_explicit_cast(self):
         """Test int64 indexing with explicit .to(torch.int64) cast falls back."""
@@ -251,7 +306,6 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         self.assertIn(_int64_codegen_type(), code)
 
     @skipIfRefEager("Test checks generated code")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     def test_int64_block_ptr_with_reduction_falls_back(self):
         """Test int64 indexing with block_ptr and reduction loops falls back to pointer."""
@@ -308,7 +362,6 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         self.assertIn(_int64_codegen_type(), code)
 
     @skipIfRefEager("Test checks generated code")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     def test_int64_block_ptr_matmul_falls_back(self):
         """Test int64 indexing with block_ptr in a matmul pattern falls back to pointer."""
@@ -409,6 +462,85 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
             self.assertNotIn("tl.int64", code)
         else:
             self.assertNotIn("cutlass.Int64", code)
+
+    def test_int64_tile_index_arithmetic(self):
+        """A tile's index is int64 with int64 index_dtype, in reference mode
+        too: its arithmetic does not wrap at 32 bits."""
+
+        @helion.kernel(index_dtype=torch.int64)
+        def scaled_index_int64(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                index = tile.index + hl.tile_index(tile)
+                out[tile] = x[tile] + index * 65536 * 65536
+            return out
+
+        x = torch.arange(64, device=DEVICE, dtype=torch.int64)
+        code, result = code_and_output(scaled_index_int64, (x,), block_size=32)
+
+        expected = x + torch.arange(64, device=DEVICE) * 2**33
+        torch.testing.assert_close(result, expected)
+
+    def test_tile_index_past_int32_holds_its_coordinates(self):
+        """A tile whose coordinates leave int32 has them in its index at the
+        default index dtype, compiled and in reference mode. The index is
+        compared by value: a test of `tile.index & 7` reads its low bits."""
+
+        @helion.kernel(static_shapes=False)
+        def coordinates(out: torch.Tensor, start: int, stop: int) -> torch.Tensor:
+            for tile in hl.tile(start, stop):
+                out[tile.index & 7] = tile.index.to(torch.int64)
+            return out
+
+        start = 2**40 - 3
+        out = torch.full((8,), -1, device=DEVICE, dtype=torch.int64)
+        code, result = code_and_output(
+            coordinates, (out, start, start + 6), block_size=4
+        )
+
+        expected = torch.full((8,), -1, device=DEVICE, dtype=torch.int64)
+        for coordinate in range(start, start + 6):
+            expected[coordinate % 8] = coordinate
+        torch.testing.assert_close(result, expected)
+
+    def test_int32_slots_into_a_pool_past_int32(self):
+        """Slots loaded from an int32 table index a pool of more than 2**31
+        elements, which makes the kernel int64-indexed: each slot scales by
+        the row stride in int64 (a slot from 2**22 on wrapped in int32)."""
+        rows = 2**22 + 128
+        pool = torch.zeros(rows, 512, dtype=torch.uint8, device=DEVICE)
+        slots = torch.tensor(
+            [0, 7, 2**22 - 1, 2**22, 2**22 + 5, rows - 1] * 4,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        rows_read = slots.long()
+        pool[rows_read] = torch.randint(
+            1, 255, (slots.numel(), 512), dtype=torch.uint8, device=DEVICE
+        )
+        code, result = code_and_output(
+            helion.kernel(_gather_slots), (pool, slots), block_size=8
+        )
+        torch.testing.assert_close(result, pool[rows_read])
+        self.assertIn(_int64_codegen_type(), code)
+
+    def test_int16_tile_index_in_reference_mode(self):
+        """With a narrow index_dtype a tile's index still gathers and stores
+        in reference mode, and its arithmetic is right where it stays inside
+        the index dtype (KNOWN_GAPS.md,
+        reference-mode-tile-index-narrow-index-dtype)."""
+
+        @helion.kernel(index_dtype=torch.int16)
+        def gather_int16(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile.index] = x[tile.index] + tile.index * 3
+            return out
+
+        x = torch.arange(64, device=DEVICE, dtype=torch.int64)
+        code, result = code_and_output(gather_int16, (x,), block_size=32)
+
+        torch.testing.assert_close(result, x * 4)
 
 
 if __name__ == "__main__":

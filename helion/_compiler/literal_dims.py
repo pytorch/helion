@@ -42,6 +42,7 @@ from ..language.reduce_ops import _reduce
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import subscript as hl_subscript
 from .compile_environment import CompileEnvironment
+from .indexing_strategy import is_block_size_index
 from .rebound_dims import REBOUND_CHECK_TARGETS
 from .rebound_dims import VIEW_TARGETS
 from .rebound_dims import block_extent
@@ -410,10 +411,12 @@ class LiteralDimAnalysis:
                 holders.append(None)
             elif isinstance(index, slice):
                 holders.append(SIZE)
-            elif (
-                isinstance(index, torch.SymInt)
-                and (block_id := self.env.get_block_id(index)) is not None
-            ):
+            elif isinstance(index, torch.SymInt) and is_block_size_index(index):
+                # A scalar of a block (``tile.begin``, ``tile.id``, a grid
+                # index) has the block as well and keeps no dim: it is the
+                # next case.
+                block_id = self.env.get_block_id(index)
+                assert block_id is not None
                 holders.append(self.tile(block_id))
             elif isinstance(index, (int, torch.SymInt)):
                 continue

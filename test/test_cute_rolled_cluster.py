@@ -18,6 +18,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 import helion.language as hl
 
 cutlass = pytest.importorskip("cutlass")
@@ -58,6 +59,34 @@ def int_rowsum_rolled_kernel(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty([m], dtype=torch.int64, device=x.device)
     for tile_m in hl.tile(m):
         out[tile_m] = torch.sum(x[tile_m, :].to(torch.int64), dim=-1)
+    return out
+
+
+# The same row sum with a 64-bit index type, which inputs past Int32 select.
+int_rowsum_rolled_index64_kernel = helion.kernel(
+    int_rowsum_rolled_kernel.fn, backend="cute", index_dtype=torch.int64
+)
+
+
+@helion.kernel(backend="cute")
+def int_row_extremes_rolled_kernel(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n = x.size()
+    high = torch.empty([m], dtype=torch.int64, device=x.device)
+    low = torch.empty([m], dtype=torch.int64, device=x.device)
+    for tile_m in hl.tile(m):
+        high[tile_m] = torch.amax(x[tile_m, :], dim=-1)
+        low[tile_m] = torch.amin(x[tile_m, :], dim=-1)
+    return high, low
+
+
+@helion.kernel(backend="cute")
+def double_rowsum_rolled_kernel(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float64, device=x.device)
+    for tile_m in hl.tile(m):
+        out[tile_m] = torch.sum(x[tile_m, :].to(torch.float64), dim=-1)
     return out
 
 
@@ -206,25 +235,93 @@ class TestCuteRolledCluster(TestCase):
         self.assertNotIn("_cute_grouped_reduce_cluster(", code)
         self.assertNotIn("_helion_cute_cluster_shape", code)
 
-    def test_rolled_cluster_rejects_non_fp32_acc(self) -> None:
-        """The cluster exchange buffers partials as fp32; a wider
-        accumulator must hard-fail instead of silently losing precision."""
-        x = torch.randint(0, 4, (16, 4096), device=DEVICE, dtype=torch.int32)
+    @skipIfRefEager("checks the generated code")
+    def test_rolled_cluster_exchanges_int64_acc(self) -> None:
+        """The cluster exchange carries an int64 accumulator in its own
+        type, eight bytes a partial: the split sum is exact, with values
+        that need more than 32 bits."""
+        x = torch.randint(
+            -(2**31), 2**31 - 1, (16, 4096), device=DEVICE, dtype=torch.int32
+        )
         cfg = {
             "block_sizes": [1],
             "num_threads": [1, 128],
             "reduction_loops": [1024],
             "cute_vector_widths": [1, 1],
         }
-        # Same config runs (exactly) without the cluster.
+        expected = x.to(torch.int64).sum(dim=-1)
+        for cluster_n in (1, 2, 4):
+            code, out = code_and_output(
+                int_rowsum_rolled_kernel, (x,), **cfg, cute_cluster_n=cluster_n
+            )
+            self.assertTrue(torch.equal(out, expected), cluster_n)
+            self.assertEqual(
+                "_cute_grouped_reduce_cluster(" in code, cluster_n > 1, cluster_n
+            )
+
+    @skipIfRefEager("checks the generated code")
+    def test_rolled_cluster_exchange_takes_int64_lane(self) -> None:
+        """Under a 64-bit index type the exchange is handed a 64-bit lane,
+        which it narrows for the peer rank of its remote stores and for the
+        slots each lane folds (16 slots, more than every thread folds): the
+        split sum is exact."""
+        x = torch.randint(
+            -(2**31), 2**31 - 1, (16, 4096), device=DEVICE, dtype=torch.int32
+        )
         code, out = code_and_output(
-            int_rowsum_rolled_kernel, (x,), **cfg, cute_cluster_n=1
+            int_rowsum_rolled_index64_kernel,
+            (x,),
+            block_sizes=[1],
+            num_threads=[1, 128],
+            reduction_loops=[1024],
+            cute_vector_widths=[1, 1],
+            cute_cluster_n=4,
         )
         self.assertTrue(torch.equal(out, x.to(torch.int64).sum(dim=-1)))
+        self.assertIn("looped_reduce_lane = cutlass.Int64(", code)
+        self.assertIn("= _cute_grouped_reduce_cluster(", code)
+
+    @skipIfRefEager("checks the generated code")
+    def test_rolled_cluster_exchanges_int64_extremes(self) -> None:
+        """An int64 maximum and minimum take the exchange as the sum does:
+        the split extremes are exact, with values that need more than 32
+        bits."""
+        x = torch.randint(-(2**62), 2**62, (16, 4096), device=DEVICE, dtype=torch.int64)
+        code, (high, low) = code_and_output(
+            int_row_extremes_rolled_kernel,
+            (x,),
+            block_sizes=[1],
+            num_threads=[1, 128],
+            reduction_loops=[1024],
+            cute_vector_widths=[1, 1],
+            cute_cluster_n=4,
+        )
+        self.assertTrue(torch.equal(high, x.amax(dim=-1)))
+        self.assertTrue(torch.equal(low, x.amin(dim=-1)))
+        self.assertIn("'max', cutlass.Int64(", code)
+        self.assertIn("'min', cutlass.Int64(", code)
+        self.assertEqual(code.count("= _cute_grouped_reduce_cluster("), 2)
+
+    @skipIfRefEager("checks the generated code")
+    def test_rolled_cluster_rejects_fp64_acc(self) -> None:
+        """The cluster exchange has a remote store for fp32 and int64
+        partials only; any other accumulator must hard-fail."""
+        x = torch.randn(16, 4096, device=DEVICE, dtype=torch.float32)
+        cfg = {
+            "block_sizes": [1],
+            "num_threads": [1, 128],
+            "reduction_loops": [1024],
+            "cute_vector_widths": [1, 1],
+        }
+        # Same config runs without the cluster.
+        code, out = code_and_output(
+            double_rowsum_rolled_kernel, (x,), **cfg, cute_cluster_n=1
+        )
+        torch.testing.assert_close(out, x.to(torch.float64).sum(dim=-1))
         with self.assertRaisesRegex(
-            helion.exc.BackendUnsupported, "fp32 reduction accumulator"
+            helion.exc.BackendUnsupported, "fp32 or int64 reduction accumulator"
         ):
-            code_and_output(int_rowsum_rolled_kernel, (x,), **cfg, cute_cluster_n=2)
+            code_and_output(double_rowsum_rolled_kernel, (x,), **cfg, cute_cluster_n=2)
 
     def test_rolled_cluster_skipped_with_atomics(self) -> None:
         """Statements outside the roll loop run once per cluster CTA, so a

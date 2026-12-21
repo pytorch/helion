@@ -250,11 +250,11 @@ class FragmentKnobHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         knob = cls.knob
-        attention = cute_env_state(env).bf16_kv_attention_match
-        if attention is not None and attention.lq is None:
-            # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``), so no
+        if cute_env_state(env).owner_replaces_fragments:
+            # A proved BF16-KV attention replaces its whole root (``plan_bf16_kv_attention``), so no
             # fragment knob applies, and its runtime-length launch keys only the source's specializations.  (A
-            # static-length match keeps the fact: its plan needs the exact input metadata.)
+            # static-length match keeps the fact: its plan needs the exact input metadata.)  So does the
+            # owner of an MMA dataflow program over a runtime extent, and no root of the knob is recorded.
             return frozenset()
         if knob.precheck is not None and not knob.precheck(env, device_ir):
             return frozenset()

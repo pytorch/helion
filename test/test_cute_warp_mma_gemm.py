@@ -2169,3 +2169,49 @@ def test_bf16xint16_materialized_operand_on_the_family() -> None:
         out = bound(x, w)
         torch.cuda.synchronize()
         torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_simt_gemv_sm100_gpu_parity() -> None:
+    """Verify SM100 numerical parity for cute_matmul_family='simt_gemv' across
+    M in {1, 3, 4}, bf16/fp16, and both range_constexpr (K=4096) and unroll=4
+    (K=8192) loops."""
+    torch.manual_seed(0)
+    kernel = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    for m_val, n_val, k_val, dtype in (
+        (1, 6144, 4096, torch.bfloat16),
+        (3, 2048, 4096, torch.float16),
+        (4, 1024, 8192, torch.bfloat16),
+    ):
+        x = _randn(m_val, k_val, dtype=dtype)
+        w = _randn(n_val, k_val, dtype=dtype).t()
+        bound = kernel._bind_isolated((x, w))
+        assert bound.config_spec.tcgen05.simt_gemv_admitted
+        gv_seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get(FAMILY) == family.MATMUL_FAMILY_SIMT_GEMV
+        )
+        src = bound.to_code(gv_seed)
+        assert "_cute_simt_gemv_ld16_evict_first" in src
+        fn_gv = bound.compile_config(gv_seed)
+        out = fn_gv(x, w)
+        torch.cuda.synchronize()
+        ref = torch.matmul(x.float(), w.float()).to(dtype)
+        torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-2)
+        if m_val == 4 and dtype is torch.bfloat16:
+            # Launch contract enforces compiled dtypes, M/K/N sizes, and 16-byte
+            # operand base alignment on raw compile_config calls.
+            with pytest.raises(BackendUnsupported, match="dtype|type|BFloat16"):
+                fn_gv(x.to(torch.float16), w.to(torch.float16))
+            with pytest.raises(BackendUnsupported, match="size|shape|layout|extent"):
+                fn_gv(x[:1], w)
+            w_misaligned = (
+                torch.randn(n_val * k_val + 1, device=w.device, dtype=w.dtype)[1:]
+                .view(n_val, k_val)
+                .t()
+            )
+            with pytest.raises(BackendUnsupported, match="16-byte aligned"):
+                fn_gv(x, w_misaligned)

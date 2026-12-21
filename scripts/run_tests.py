@@ -39,8 +39,9 @@ shared, the board is skipped and that GPU is used). Discovery uses nvidia-smi
 or the AMD KFD/DRM driver and rocminfo. Failed or empty discovery aborts GPU lanes
 before any CPU or GPU test job starts; use ``--lane cpu`` for checks that do not
 need GPU discovery. GPUs named explicitly are refused when another
-account holds a live claim on them, they are busy, or another account's
-processes sit on them (``--shared`` allows idle ones, ``--force`` any). Test
+account holds a live claim on them, they are busy, or they are idle: another
+account's processes sit on them, or memory that no visible process explains
+(``--shared`` allows idle ones, ``--force`` any). Test
 subprocesses get this tree and its pytest-plugin directory on PYTHONPATH, so a
 worktree tests its own helion and loads the runner's node-identity plugin.
 A ``-m`` among the pytest options is combined with the lane's marker. Logs, junit
@@ -67,6 +68,7 @@ import importlib.util
 import inspect
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import signal
@@ -257,6 +259,21 @@ def lane_env(
     return env
 
 
+def _faulthandler_timeout() -> int:
+    # The watchdog can segfault in dump_frame while another thread changes
+    # its stack. Limit the workaround to the platform where we reproduced it.
+    # pytest-timeout still enforces the deadline, though xdist can hide its
+    # output when there is no earlier dump.
+    if (
+        sys.implementation.name == "cpython"
+        and sys.version_info[:2] == (3, 12)
+        and sys.platform == "linux"
+        and platform.machine().lower() in ("aarch64", "arm64")
+    ):
+        return 0
+    return 120
+
+
 def pytest_argv(
     junit: Path,
     marker: str,
@@ -284,7 +301,7 @@ def pytest_argv(
         "-rf",
         *(timeout_args if not overrides_last else []),
         "-o",
-        "faulthandler_timeout=120",
+        f"faulthandler_timeout={_faulthandler_timeout()}",
         "-o",
         "junit_duration_report=total",
     ]
@@ -601,8 +618,8 @@ def acquire_gpus(
 ) -> list[str]:
     """The GPUs for the GPU lanes, with a claim on the board held until
     ``stack`` closes: the explicit GPUs (refused when another account claims
-    them, they are busy, or another account's processes sit on them without
-    ``--shared``, unless ``--force``), else ``-n`` free GPUs picked and
+    them, they are busy, or they are idle without ``--shared``, unless
+    ``--force``), else ``-n`` free GPUs picked and
     claimed under the board lock."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     cuda_disabled = not args.gpus and visible is not None and not visible.strip()
@@ -1143,7 +1160,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--shared",
         action="store_true",
-        help="let the board pick idle GPUs with other accounts' processes",
+        help="let the board pick idle GPUs: other accounts' processes sit there, "
+        "or memory that no visible process explains",
     )
     parser.add_argument(
         "--force",

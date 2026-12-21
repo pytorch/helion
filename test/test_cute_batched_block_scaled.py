@@ -124,12 +124,13 @@ def test_capability_markers_keep_their_module_name_and_value() -> None:
         (block_scaled_row_prefix, "BLOCK_SCALED_BATCHED_ROW_PREFIX_ABI"),
         (block_scaled_gated_columns, "BLOCK_SCALED_PAIRED_COLUMNS_ABI"),
         (block_scaled_gated_columns, "BLOCK_SCALED_CLAMPED_PAIRED_COLUMNS_ABI"),
+        (block_scaled_gated_columns, "BLOCK_SCALED_DENSE_BF16_LOOKUP_ABI"),
         (block_scaled_row_placement, "BLOCK_SCALED_OWNED_ROW_PLACEMENT_ABI"),
         (block_scaled_config, "BLOCK_SCALED_NVFP4_ACCUMULATOR_OVERLAP_ABI"),
         (block_scaled_config, "BLOCK_SCALED_RHS_STREAM_ABI"),
         (block_scaled_config, "BLOCK_SCALED_MIXED_ROWS_ABI"),
     )
-    assert [vars(module)[name] for module, name in markers] == [1] * 9
+    assert [vars(module)[name] for module, name in markers] == [1] * len(markers)
 
 
 @cache
@@ -265,9 +266,12 @@ def test_batched_consumer_names_the_operands_it_needs() -> None:
                 bound.to_code(batched_config())
 
 
-def _batched_schema(plan, args):
-    schema = [()] * (len(_ROLES) + 1)
-    for role, tensor in zip(_ROLES, args, strict=True):
+def _batched_schema(plan, args, *, gate_table=None):
+    roles = dict(zip(_ROLES, args, strict=True))
+    if gate_table is not None:
+        roles["gate_table"] = gate_table
+    schema = [()] * (len(roles) + 1)
+    for role, tensor in roles.items():
         schema[plan[role + "_idx"]] = (
             "tensor",
             str(tensor.dtype),
@@ -280,6 +284,53 @@ def _batched_schema(plan, args):
     return schema
 
 
+def test_scalar_store_does_not_offer_gated_lane_pairs() -> None:
+    with cpu_target():
+        bound = cpu_bind(
+            batched_contraction, (*batched_operands("cpu"), "scalar_store")
+        )
+    assert not bound.config_spec.tcgen05.gated_lane_pairs_available
+
+
+def test_dense_gate_requires_a_complete_bf16_table() -> None:
+    args = list(batched_operands("cpu"))
+    args[4] = args[4][:, :, :64].contiguous()
+    table = torch.empty(65536)
+    # The indexed product has no floating division.
+    kernel = helion.kernel(
+        batched_contraction.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        fast_math=False,
+        cute_exact_division=False,
+    )
+    with cpu_target():
+        values = kernel.normalize_args(*args, "clamped_glu", gate_table=table)
+        bound = cpu_bind(kernel, values)
+        assert bound.config_spec.tcgen05.gated_lane_pairs_available
+        (plan,) = wrapper_plans(bound.to_code(batched_config()))
+        assert plan["gated_columns"] == 8 and plan["gated_clamp"] == (1.0, 4.75)
+        assert "gated_clamp_propagates_nan" not in plan
+        schema = _batched_schema(plan, args, gate_table=table)
+        emit_block_scaled(
+            HostWrapperContext([], [], plan, None, schema, None, None), plan
+        )
+        for index in (-1, len(schema), plan["out_idx"]):
+            wrong = plan | {"gate_table_idx": index}
+            with pytest.raises(exc.BackendUnsupported, match="table layout"):
+                emit_block_scaled(
+                    HostWrapperContext([], [], wrong, None, schema, None, None), wrong
+                )
+        short = kernel.normalize_args(*args, "clamped_glu", gate_table=table[:-1])
+        with pytest.raises(exc.BackendUnsupported):
+            cpu_bind(kernel, short).to_code(batched_config())
+        values = kernel.normalize_args(*args, "clamp_up", gate_table=table)
+        (plan,) = wrapper_plans(cpu_bind(kernel, values).to_code(batched_config()))
+        assert plan["gated_clamp"] == (1.0, 4.75)
+        assert plan["gated_clamp_propagates_nan"] is True
+
+
 def test_host_rejects_unowned_batch_geometry() -> None:
     plan = _batch_plan()
     schema = _batched_schema(plan, batched_operands("cpu"))
@@ -288,6 +339,7 @@ def test_host_rejects_unowned_batch_geometry() -> None:
         emit_block_scaled(HostWrapperContext([], [], p, None, schema, None, None), p)
 
     validate(plan)
+    validate(plan | {"pdl": True})
     with pytest.raises(
         exc.BackendUnsupported, match="invalid batched block-scaled wrapper geometry"
     ):
@@ -299,7 +351,8 @@ def test_host_rejects_unowned_batch_geometry() -> None:
         {"block_scaled_batch_size": 1},
         {"block_scaled_batch_size": True},
         {"block_scaled_batch_size": 65536},
-        {"pdl": True},
+        {"pdl": 1},
+        {"pdl": True, "companion": {}},
         {"fused": {"lhs": ("direct", 32), "rhs": ("direct", 64)}},
         {"cluster_m": 2},
         {"post_multiplier_idx": None},
@@ -1087,8 +1140,8 @@ _LAYOUT = whole_refusal(
     "multiplier, a (batches,) batch multiplier and a dense output"
 )
 _GATE_ARITHMETIC = whole_refusal(
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and into a BF16 output"
+    "a gated epilogue requires fast_math=False and a BF16 output. "
+    "A computed sigmoid gate also requires cute_exact_division=True"
 )
 
 
@@ -1482,7 +1535,7 @@ def test_matching_launch_guard_rejects_changed_storage() -> None:
 @pytest.mark.parametrize(
     ("opts", "limit"),
     [
-        ({"cute_pdl": True}, "does not launch under cute_pdl"),
+        ({"cute_pdl": True, "cute_scaled_cluster_m": 2}, "one CTA per tile"),
         # 137 rows are not complete 256-row pairs.
         ({"cute_scaled_cluster_m": 2}, "two CTAs per tile"),
     ],
@@ -1507,13 +1560,37 @@ def _decline(bound, changes: dict[str, object]) -> str:
     return message
 
 
+@pytest.mark.parametrize("placed", [False, True])
+def test_batched_pdl_survives_search_and_respects_an_opt_out(placed: bool) -> None:
+    """Dense and placed NVFP4 schedules have separate search repairs."""
+    args = placed_operands("cpu") if placed else (*batched_operands("cpu"), "plain")
+    requested = Config.from_dict(
+        batched_config().config
+        | {"cute_pdl": True, "cute_scaled_accumulator_stages": 2}
+    )
+    with cpu_target():
+        bound = cpu_bind(batched_contraction, args)
+        spec = bound.config_spec
+        active = spec.create_config_generation().transfer_seed(requested)
+        disabled = spec.create_config_generation(
+            overrides={"cute_pdl": False}
+        ).transfer_seed(requested)
+        assert active is not None and disabled is not None
+        source = bound.to_code(active[1])
+        (plan,) = wrapper_plans(source)
+        (plain,) = wrapper_plans(bound.to_code(disabled[1]))
+    assert plan["pdl"] is True and plan["accumulator_stages"] == 2
+    assert plain == plan | {"pdl": False}
+    assert "griddepcontrol" not in source and "_helion_cute_use_pdl" not in source
+
+
 def test_batched_decline_names_what_the_plan_lacks() -> None:
     """A batched plan that declines on a limit of the lowering says which:
     all the config and the extents lack of the batched consumer's own
     conditions, or else the one limit of the pair, the depth or the layout."""
     preparation = "cute_scaled_prepare must be 'fused' or 'fused_active'"
     persistent = "needs a persistent schedule"
-    pdl = "does not launch under cute_pdl"
+    pdl = "one CTA per tile to launch under cute_pdl"
     tiles = "needs complete tiles"
     with cpu_target():
         args = batched_operands("cpu")
@@ -1526,6 +1603,7 @@ def test_batched_decline_names_what_the_plan_lacks() -> None:
                 "cute_scaled_prepare": "linear",
                 "cute_scaled_persistent": False,
                 "cute_pdl": True,
+                "cute_scaled_cluster_m": 2,
             },
         )
         assert preparation in every and persistent in every and pdl in every
@@ -1535,12 +1613,17 @@ def test_batched_decline_names_what_the_plan_lacks() -> None:
         # The rejection of the config states its whole rule too: a config
         # that has the persistent direct product is told about PDL.
         with pytest.raises(
-            exc.InvalidConfig, match="two accumulator stages require .* no cute_pdl"
+            exc.InvalidConfig,
+            match="two accumulator stages require .* cute_pdl only on one CTA",
         ):
             ragged.to_code(
                 Config.from_dict(
                     batched_config().config
-                    | {"cute_scaled_accumulator_stages": 2, "cute_pdl": True}
+                    | {
+                        "cute_scaled_accumulator_stages": 2,
+                        "cute_scaled_cluster_m": 2,
+                        "cute_pdl": True,
+                    }
                 )
             )
         # Complete pairs lack nothing but what the config changes.
@@ -1600,6 +1683,29 @@ def test_batched_decline_names_what_the_plan_lacks() -> None:
         assert "; " not in layout.splitlines()[0]
 
 
+def test_generic_batch_ignores_the_native_ring_depth() -> None:
+    # An older saved config can carry a nine-stage ring. The generic path
+    # allocates no native shared storage, even when those stages would overflow.
+    config = batched_config().config | {
+        "cute_scaled_mma": False,
+        "cute_scaled_cluster_m": 2,
+        "cute_scaled_tile_n": 64,
+        "cute_scaled_tile_k": 256,
+        "cute_scaled_stages": 9,
+        "cute_scaled_epilogue_n": 32,
+    }
+    with cpu_target():
+        args = batched_operands("cpu", m=256, columns=256, groups=16)
+        bound = cpu_bind(batched_contraction, (*args, "plain"))
+        source = bound.to_code(Config.from_dict(config))
+        repaired = dict(config)
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["cute_scaled_stages"] == 9
+        assert source == bound.to_code(
+            Config.from_dict(config | {"cute_scaled_stages": 4})
+        )
+
+
 def test_search_repairs_a_dense_batch_to_what_its_plan_needs() -> None:
     """A search proposal for a dense batch is rewritten to the conditions no
     batched plan does without, and keeps the rest of what it proposed.
@@ -1647,8 +1753,9 @@ def test_search_repairs_a_dense_batch_to_what_its_plan_needs() -> None:
             {"cute_scaled_tile_n": 64},
             {"cute_scaled_prepare": "fused_active"},
         ):
-            fixed = repaired({"cute_scaled_cluster_m": 2} | changes)
+            fixed = repaired({"cute_scaled_cluster_m": 2, "cute_pdl": True} | changes)
             assert fixed["cute_scaled_cluster_m"] == 1
+            assert fixed["cute_pdl"] is True
             assert all(fixed[key] == value for key, value in changes.items())
         # A ring shared memory cannot hold loses depth, on the proposed tile.
         deep = {
@@ -2070,9 +2177,19 @@ def test_gated_column_proof(form: str) -> None:
                 bound.to_code(batched_config())
 
 
+def test_rhs_retention_uses_the_product_and_total_prefix_spans() -> None:
+    retain = block_scaled_runtime._retain_batch_weights
+    # Offset 37, total 300. The second product straddles a quarter.
+    assert not retain(37, 337, 100, 174, 4)
+    assert retain(37, 337, 100, 175, 4)
+    assert retain(37, 337, 100, 176, 4)
+    assert not retain(37, 338, 100, 175, 4)
+    assert not retain(37, 37, 37, 37, 2)
+    assert retain(0, 300, 0, 200, 2)
+
+
 def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> None:
-    """True asks L2 to keep the weights and ``"stream"`` to give them up
-    first: one plan flag each, never both, under the same conditions."""
+    """Each config sets one hint for native batched weight loads, never both."""
     key = "cute_scaled_retain_rhs"
     with cpu_target():
         bound = cpu_bind(batched_contraction, (*batched_operands("cpu"), "plain"))
@@ -2084,6 +2201,7 @@ def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> No
         schema = _batched_schema(base_plan, batched_operands("cpu"))
         for value, flag, reason in (
             (True, "retain_rhs", "RHS TMA retention"),
+            (2, "retain_rhs", "RHS TMA retention"),
             (RHS_STREAM, "stream_rhs", "RHS TMA streaming"),
         ):
             choice = Config.from_dict(base.config | {key: value})
@@ -2093,10 +2211,18 @@ def test_rhs_cache_hint_changes_only_the_native_batched_weight_load_plan() -> No
             restored = generation.unflatten(generation.flatten(choice))[key]
             assert type(restored) is type(value) and restored == value
             (plan,) = wrapper_plans(bound.to_code(choice))
-            assert plan == base_plan | {flag: True}
-            # Either policy is a batched MXFP8 choice too; relabelling these
+            assert plan == base_plan | {flag: True if value == RHS_STREAM else value}
+            invalid_shares = []
+            if type(value) is int:
+                invalid_shares = [
+                    (plan | {"pooled": True}, reason),
+                    (plan | {"retain_rhs": 3}, reason),
+                    ({k: v for k, v in plan.items() if k != "row_prefix_idx"}, reason),
+                ]
+            # These policies are batched MXFP8 choices too. Relabelling these
             # NVFP4 operands fails that format's layout proof instead.
             for altered, error in (
+                *invalid_shares,
                 (plan | {flag: 1}, reason),
                 (plan | {"fused": None}, reason),
                 (plan | {"format": "mxfp8"}, "wrapper geometry"),
@@ -2259,21 +2385,27 @@ def test_gated_store_has_lane_pair_search_coordinate(grain: int) -> None:
                 )
 
 
-@pytest.mark.parametrize("form", ["clamped_glu", "unequal_clamp"])
+@pytest.mark.parametrize("form", ["clamped_glu", "unequal_clamp", "clamp_up"])
 def test_batched_paired_clamp(form: str) -> None:
     args = list(batched_operands("cpu", m=137, columns=256))
     args[4] = torch.empty((3, 137, 128), dtype=torch.bfloat16)
     with cpu_target():
         bound = cpu_bind(gated_batched_contraction, (*args, form))
-        if form == "unequal_clamp":
+        if form != "clamped_glu":
             with pytest.raises(exc.BackendUnsupported, match="proof declined"):
                 bound.to_code(batched_config())
             return
         (plan,) = wrapper_plans(bound.to_code(batched_config()))
         assert (plan["gated_columns"], plan["gated_clamp"]) == (8, (1.625, 4.75))
+        assert "gated_clamp_propagates_nan" not in plan
         schema = _batched_schema(plan, args)
-        for bad in (None, (1.625, -4.75), (float("inf"), 4.75)):
-            altered = plan | {"gated_clamp": bad}
+        for change in (
+            {"gated_clamp": None},
+            {"gated_clamp": (1.625, -4.75)},
+            {"gated_clamp": (float("inf"), 4.75)},
+            {"gated_clamp_propagates_nan": 1},
+        ):
+            altered = plan | change
             with pytest.raises(exc.BackendUnsupported, match="gate clamp"):
                 emit_block_scaled(
                     HostWrapperContext([], [], altered, None, schema, None, None),
@@ -2301,7 +2433,7 @@ def test_a_clamp_limit_is_taken_in_fp32_or_declined(limit: str, tmp_path: Path) 
     assert consumer.count("lo = cutlass.Float32(-limit)") == 1
     assert consumer.count("arg = cutlass.Float32(alpha) * x") == 1
     source = inspect.getsource(cute_batched_block_scaled)
-    assert source.count("4.75") == 6
+    assert source.count("4.75") == 8
     path = tmp_path / f"batched_contraction_clamp_{limit.replace('.', '_')}.py"
     path.write_text(source.replace("4.75", limit))
     args = list(batched_operands("cpu"))
@@ -2942,8 +3074,8 @@ def test_template_lays_out_the_shared_accumulators(
 
 
 # (form, config): the gate's pair on four teams of 32 columns, the
-# placement's on two of 64 (also with the pool's mixed row order), and one
-# team that reads both shared chunks of 32.
+# placement's on two of 64 (also with the pool's mixed row order), a
+# placement with PDL on one CTA, and one team reading both chunks of 32.
 _SHARED_ACCUMULATORS = {
     "gate-pair": (
         "glu8",
@@ -2981,6 +3113,16 @@ _SHARED_ACCUMULATORS = {
         },
     ),
     "one-team": ("plain", {"cute_scaled_stages": 3, "cute_scaled_epilogue_n": 32}),
+    "placed-dependent": (
+        "placed",
+        {
+            "cute_scaled_stages": 3,
+            "cute_scaled_warp_route": True,
+            "cute_scaled_reuse_row_scale": "tile",
+            "cute_scaled_idle_exit": True,
+            "cute_pdl": True,
+        },
+    ),
 }
 
 
@@ -2989,8 +3131,8 @@ _SHARED_ACCUMULATORS = {
 def test_shared_accumulators_trace_for_the_device(case: str, tmp_path: Path) -> None:
     """Trace the batched consumer with two accumulators of 256 columns for
     SM103 without a device: the dense gate and the row placement on two
-    CTAs a tile, and one team that drains two shared chunks before it gives
-    the stage back."""
+    CTAs a tile, a dependent placement on one CTA, and one team that
+    drains two shared chunks before it gives the stage back."""
     cutlass = pytest.importorskip("cutlass")
     cute = pytest.importorskip("cutlass.cute")
     driver = pytest.importorskip("cuda.bindings.driver")
@@ -3063,6 +3205,21 @@ def test_shared_accumulators_trace_for_the_device(case: str, tmp_path: Path) -> 
     assert "tcgen05" in str(compiled.ir_module)
     (ptx_path,) = tmp_path.glob("*.ptx")
     ptx = ptx_path.read_text()
+    if overrides.get("cute_pdl"):
+        # The transform and TMA warps share the entry wait. A successor
+        # must not take TMEM columns this CTA still needs to allocate.
+        wait = "griddepcontrol.wait"
+        release = "griddepcontrol.launch_dependents"
+        assert ptx.count(wait) == ptx.count(release) == 1
+        assert (
+            ptx.index(wait)
+            < ptx.index("ld.global")
+            < ptx.index("tcgen05.alloc")
+            < ptx.index(release)
+            < ptx.index("cp.async.bulk.tensor")
+        )
+    else:
+        assert "griddepcontrol" not in ptx
     if plan["cluster_m"] == 2:
         assert (
             "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;"

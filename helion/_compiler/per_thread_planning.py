@@ -573,16 +573,16 @@ def _graph_used_block_ids(
     fn: DeviceFunction,
     block_ids: list[int],
 ) -> set[int]:
-    from ..language import memory_ops
+    from ..language.tile_ops import tile_index
     from .compile_environment import CompileEnvironment
     from .device_ir import _iter_loop_graphs
     from .device_ir import control_flow_child_graph_ids
     from .host_function import HostFunction
-    from .variable_origin import BlockSizeOrigin
+    from .indexing_strategy import is_block_size_index
+    from .loop_dependency_checker import memory_write_target
 
     env = CompileEnvironment.current()
-    host_function = HostFunction.current()
-    device_ir = host_function.device_ir
+    device_ir = HostFunction.current().device_ir
     candidate_block_ids = set(block_ids)
     used: set[int] = set()
 
@@ -646,22 +646,29 @@ def _graph_used_block_ids(
             pending.extend(
                 graph_by_id[graph_id] for graph_id in control_flow_child_graph_ids(node)
             )
-            if node.target is memory_ops.store:
-                # A store has no value; its index names every tile axis it
+            if memory_write_target(node) is not None:
+                # The index of a store or an atomic names every tile axis it
                 # writes, including axes a broadcast value does not carry.
                 # Like ``SubscriptIndexing.compute_shape``, only a tile itself
                 # spans its block; ``tile.id`` / ``tile.begin`` drop the dim.
+                # The tile is its block-size symbol (``is_block_size_index``),
+                # also once the shape environment has replaced that symbol by
+                # its value (a block size fixed to 64 that meets a ``view`` to
+                # a width of 64): the simplified expression is the literal
+                # then, as the dims of every value along the tile are, and
+                # names no block.
                 for index in node.args[1]:
-                    if not isinstance(index, torch.fx.Node):
-                        continue
-                    index_value = index.meta.get("val")
-                    if not isinstance(index_value, torch.SymInt):
-                        continue
-                    origin = host_function.expr_to_origin.get(index_value._sympy_())
-                    if origin is not None and isinstance(
-                        origin.origin, BlockSizeOrigin
+                    if isinstance(index, torch.fx.Node) and is_block_size_index(
+                        index.meta.get("val")
                     ):
-                        visit_value(index_value)
+                        visit_value(index.meta["val"])
+            if node.target is tile_index and isinstance(node.args[0], torch.fx.Node):
+                # ``tile.index`` is the coordinates of its tile: computing
+                # it observes the tile, whatever index is derived from it
+                # (``tile.index + 1`` in a load, a store or an atomic).  Its
+                # own value says so only while the tile's size is symbolic:
+                # the dim of a tile of literal width is the literal.
+                visit_value(node.args[0].meta.get("val"))
             value = node.meta.get("val")
             if is_tensor_like_value(value):
                 visit_value(value)
@@ -832,14 +839,6 @@ def plan_per_thread_loop_strategy(
     from .tile_strategy import PerThreadFlattenedTileStrategy
     from .tile_strategy import PerThreadNDTileStrategy
 
-    if len(set(block_ids)) != len(block_ids):
-        # ``hl.tile([m, n], block_size=[bs, bs])`` with one registered
-        # block size hands both dimensions the same block: they would
-        # share one index and one mask, walking the diagonal.
-        raise backend.unsupported(
-            "a tile whose dimensions share one block size symbol "
-            f"(block ids {block_ids}); register a block size per dimension"
-        )
     env = CompileEnvironment.current()
     device_ir = HostFunction.current().device_ir
     block_size_infos = [env.block_sizes[i] for i in block_ids]

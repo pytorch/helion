@@ -9,7 +9,6 @@ import functools
 import hashlib
 import inspect
 import logging
-import marshal
 import math
 from math import inf
 import os
@@ -19,6 +18,7 @@ import re
 import statistics
 import sys
 import time
+import types
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import Literal
@@ -63,7 +63,11 @@ from .benchmark_provider import IsolatedBenchmarkFailure
 from .benchmark_provider import IsolatedBenchmarkTiming
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import MultiShapeBenchmarkProvider
+from .benchmark_provider import _baseline_faults
+from .benchmark_provider import _benchmark_status_succeeded
 from .benchmark_provider import _clone_args
+from .benchmark_provider import _failures_before_unavailable
+from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
 from .benchmark_provider import _unset_fn
@@ -294,6 +298,22 @@ _kernel_timer_fallback_warned = False
 _CUTE_FLASH_CONFIG_GENERATION_POLICY_VERSION = 8
 
 
+def _worker_replays_stand_in_for_the_trace() -> bool:
+    """Whether a short kernel's search whose benchmark worker cannot trace
+    reads its candidates from batched graph replays in that worker
+    (``PopulationBasedSearch._settle_on_graph_replays``) instead of keeping
+    the CUDA events: on ROCm. Its build has no trace timer
+    (``kernel_timer_available``), and its timers cannot rank short kernels:
+    on MI350 (ROCm 7.0.2) an event pair around one flushed launch reads a
+    floor of about 6.5 us for every vector_add config of 2-3.7 us (as the
+    benchmark harness's graph timer reads them), and roctracer's kernel
+    durations read 4.9-5.3 us for all of them, so dozens of configs tie
+    and the search picks among them at random. Batched replays rank them
+    as the harness does. On an NVIDIA build a worker without a trace (one
+    that another tool's profiler holds) keeps the events, as before."""
+    return torch.version.hip is not None
+
+
 class _HasDeviceAndProcessGroupName(Protocol):
     device: torch.device
     process_group_name: str | None
@@ -382,7 +402,71 @@ class _AutotunableKernel(Protocol):
         ...
 
 
-_CODE_OBJECT_RE = re.compile(r"<code object .+?, line \d+>")
+# A code object's text in a key: as Python prints it (with its address, its
+# file and its first line), or as a key that outlives the process writes it
+# (``_code_text``).
+_CODE_OBJECT_RE = re.compile(r"<code object .+?(?:, line \d+|, sha256 [0-9a-f]{64})>")
+
+
+def _code_constant(value: object) -> object:
+    """A constant of a code object as ``_code_digest`` reads it: a code object
+    of a nested function by its digest, a tuple and a frozenset by their
+    items (a frozenset's sorted: strings hash anew in each process, and so
+    does the order of a set of them), any other constant by its type and
+    its repr."""
+    kind = type(value)
+    if kind is types.CodeType:
+        return "code", _code_digest(cast("types.CodeType", value))
+    if kind is tuple:
+        items = cast("tuple[object, ...]", value)
+        return "tuple", tuple(_code_constant(item) for item in items)
+    if kind is frozenset:
+        members = cast("frozenset[object]", value)
+        return "frozenset", tuple(
+            sorted((_code_constant(item) for item in members), key=repr)
+        )
+    return kind.__qualname__, repr(value)
+
+
+def _code_digest(code: types.CodeType) -> str:
+    """SHA-256 of a code object as it compares, without its place in a file.
+
+    Code objects compare by their contents and by where they stand (their
+    first line and line table; not their file's name). The digest reads the
+    contents: the code's name, argument counts and flags, bytecode
+    (``co_code``, without the running interpreter's specializations),
+    constants, the global and attribute names it reads, the names of its
+    variables (a keyword argument binds by its parameter's name) and its
+    exception table. So a function has one digest in every process and at
+    every line of every file, and a function that computes something else
+    has another.
+    """
+    exception_table = b""
+    if sys.version_info >= (3, 11):
+        exception_table = code.co_exceptiontable
+    identity = (
+        code.co_name,
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_flags,
+        code.co_code,
+        tuple(_code_constant(value) for value in code.co_consts),
+        code.co_names,
+        code.co_varnames,
+        code.co_cellvars,
+        code.co_freevars,
+        exception_table,
+    )
+    return hashlib.sha256(
+        repr(identity).encode("utf-8", "backslashreplace")
+    ).hexdigest()
+
+
+def _code_text(code: types.CodeType) -> str:
+    """A code object as a key that outlives the process prints it: its name
+    and ``_code_digest``, where its repr has its address."""
+    return f"<code object {code.co_name}, sha256 {_code_digest(code)}>"
 
 
 def normalize_autotune_seed_configs(
@@ -487,7 +571,7 @@ def _python_function_cache_policy_impl(
     seen.add(id(callback))
     try:
         module_sha256 = _file_sha256(source_file)
-        code_sha256 = hashlib.sha256(marshal.dumps(callback.__code__)).hexdigest()
+        code_sha256 = _code_digest(callback.__code__)
         closure = tuple(cell.cell_contents for cell in (callback.__closure__ or ()))
         closure_vars = inspect.getclosurevars(callback)
     except (OSError, TypeError, ValueError):
@@ -526,11 +610,12 @@ def _autotune_search_acf_cache_policy(paths: Sequence[str]) -> tuple[object, ...
 def _normalize_spec_key_str(s: str) -> str:
     """Normalize a specialization_key string for cache comparison.
 
-    Applied to both the ``str()`` that put() stores and the ``str()`` of the
-    live key, so the two sides can only differ where this function differs.
-    Replaces code object repr strings with a stable '<code>' sentinel,
-    allowing FROM_BEST_AVAILABLE to match function arguments based
-    on their closure values only, ignoring code object identity.
+    Applied to both the text that put() stores and the text of the live key
+    (``CacheKeyBase.field_text``), so the two sides can only differ where
+    this function differs. Replaces code objects, as Python prints them and
+    as that text writes them, with a stable '<code>' sentinel, allowing
+    FROM_BEST_AVAILABLE to match function arguments based on their closure
+    values only, ignoring code object identity.
     """
     return _CODE_OBJECT_RE.sub("<code>", s)
 
@@ -561,6 +646,9 @@ class BaseSearch(BaseAutotuner):
     # Set by an actual unversioned AOT cache, including when it wraps an
     # already constructed search. Such a search may only price deployable slots.
     _requires_unversioned_aot_export: bool = False
+    # The global RNG's state before ``_prepare`` seeded it, until the search
+    # puts it back (``_restore_caller_random_state``).
+    _caller_random_state: tuple[object, ...] | None = None
     # Snapshot the timing policy for all queued measurements in this search.
     _input_bank_count: int = 1
     # The prelude this search's candidates are timed behind, read when the
@@ -570,9 +658,21 @@ class BaseSearch(BaseAutotuner):
     _benchmark_prelude: BenchmarkPrelude | None = None
     # Whether another kernel of the sequence runs right behind this search's
     # kernel (``benchmark_prelude.followed_in_sequence``), read when the
-    # search is made: its final selection breaks ties by the backend's
-    # preference down to the trace clock's resolution.
+    # search is made: the final verification (``final_rebenchmark_best``)
+    # times the releasing twin of such a kernel's fastest finalist (where
+    # the twin is another config than the finalist) and
+    # breaks ties by the backend's preference down to the trace clock's
+    # resolution. A search that does not end in that verification
+    # (HeuristicSearch) holds the mark and reads it nowhere, which is why
+    # such a kernel keeps LFBOTreeSearch where its backend's default search
+    # is HeuristicSearch (``CuteBackend.default_autotuner``).
     _followed_in_sequence: bool = False
+    # Whether a search that takes ``finishing_rounds`` runs the rounds it is
+    # given (the searches that end in ``_finalize`` do). One that takes the
+    # argument and runs none (HeuristicSearch) is not a backend's default
+    # search for a kernel that asks for some, which keeps LFBOTreeSearch
+    # (``default_autotuner_fn``).
+    runs_finishing_rounds: bool = True
     # The config the search timed the returned kernel under, where it returns
     # a simpler config of that kernel (``_simplified_selected_config``): the
     # trace's trial rows are keyed by this one.
@@ -582,6 +682,7 @@ class BaseSearch(BaseAutotuner):
     # (the LLM stage of the LLM-seeded hybrid): the renders that find the
     # simpler config would be spent on a config the next stage times again.
     _simplifies_selected_config: bool = True
+    _faulted: _FaultedKernels | None = None
 
     def __init__(
         self,
@@ -828,6 +929,13 @@ class BaseSearch(BaseAutotuner):
         This is called at the start of autotune() so that cache hits skip it.
         """
         if self._prepared:
+            if self._caller_random_state is None:
+                # Prepared before, with the caller's stream put back since
+                # (AOT ``measure`` mode prepares the search to time its
+                # stored configs, and searches when it has none): seeded
+                # again, so a search draws its seed's stream whatever ran
+                # on it before.
+                self._seed_random()
             return
         if active_prelude() is not self._benchmark_prelude or (
             self._benchmark_prelude is not None
@@ -854,9 +962,7 @@ class BaseSearch(BaseAutotuner):
         self._prepared = True
         self._autotune_budget_start = time.perf_counter()
         self._budget_exceeded_logged = ()
-        seed = self.settings.autotune_random_seed
-        random.seed(seed)
-        self.log(f"Autotune random seed: {seed}")
+        self._seed_random()
         budget = self.settings.autotune_budget_seconds
         if budget is not None:
             self.log(f"Autotune budget: {budget}s")
@@ -953,14 +1059,15 @@ class BaseSearch(BaseAutotuner):
             if isinstance(self.args, _MultiShapeAutotuneArgs)
             else self._benchmark_provider_cls
         )
-        self.benchmark_provider = provider_cls(
-            kernel=self.kernel,
-            settings=self.settings,
-            config_spec=self.config_spec,
-            args=self.args,
-            log=self.log,
-            autotune_metrics=self._autotune_metrics,
-        )
+        with _baseline_faults(self.kernel, self._faulted):
+            self.benchmark_provider = provider_cls(
+                kernel=self.kernel,
+                settings=self.settings,
+                config_spec=self.config_spec,
+                args=self.args,
+                log=self.log,
+                autotune_metrics=self._autotune_metrics,
+            )
         if self.config_spec.compiler_seed_timeout_retry_repetitions is not None:
             seed_config_gen = self.config_spec.create_config_generation(
                 overrides=self.settings.autotune_config_overrides or None,
@@ -1153,10 +1260,11 @@ class BaseSearch(BaseAutotuner):
             self.settings.autotune_precompile
             and self.config_spec.backend.supports_precompile()
         ):
-            # The adapted timeout kills precompile subprocesses. Render
-            # workers (CuTe) keep the configured timeout: past a narrower one
-            # fitted on the population's render times they would only fall
-            # back to rendering the slower configs in this process.
+            # The adapted timeout kills precompile subprocesses. Without a
+            # pool, render workers (CuTe) keep the configured timeout: past a
+            # narrower one fitted on the population's render times they would
+            # only fall back to rendering the slower configs in this process.
+            # A pool backend's render workers follow the adapted timeout.
             self.log.debug("No precompile pool; the compile timeout is not adapted")
             return
 
@@ -1197,7 +1305,8 @@ class BaseSearch(BaseAutotuner):
     ) -> tuple[list[Config], list[int]]:
         """Apply backend and user filters, returning configs and source indices.
 
-        A config the filters drop is a search candidate that was not tried,
+        This includes configs an earlier worker error retired. A config
+        the filters drop is a search candidate that was not tried,
         and the trace gets a ``"filtered"`` trial row for it (not without
         ``record_trace``)."""
         config_filter = self.settings.autotune_config_filter
@@ -1212,6 +1321,12 @@ class BaseSearch(BaseAutotuner):
                 except exc.InvalidConfig:
                     candidate = None
             if candidate is not None and not self._backend_config_is_viable(candidate):
+                candidate = None
+            if (
+                candidate is not None
+                and self._faulted is not None
+                and candidate in self._faulted.configs
+            ):
                 candidate = None
             filtered.append(candidate)
         for config, result in zip(configs, filtered, strict=True):
@@ -1328,6 +1443,17 @@ class BaseSearch(BaseAutotuner):
                         )
                     )
 
+        # The local provider checks compiled aliases before timing. Other
+        # providers can supply readings of their own. Do not rank a result
+        # for a kernel that already failed in this search.
+        if self._faulted is not None:
+            for index, result in enumerate(results):
+                # Record aliases even on a missing measurement: best-of-K
+                # can fall back to a trial's earlier reading.
+                if self._faulted.matches(
+                    result.config, result.fn, self.config_spec.backend
+                ) and math.isfinite(result.perf):
+                    results[index] = result._replace(perf=inf, status="source_rejected")
         for r in results:
             if r.perf < self.best_perf_so_far:
                 self.best_perf_so_far = r.perf
@@ -1386,7 +1512,41 @@ class BaseSearch(BaseAutotuner):
         # setting asks (in this process; the benchmark worker's jobs carry
         # the block, ``LocalBenchmarkProvider``).
         with l2_flush_sweep(self.settings.autotune_l2_flush_sweep):
-            return self._autotune_and_log(skip_cache=skip_cache)
+            try:
+                return self._autotune_and_log(skip_cache=skip_cache)
+            finally:
+                self._restore_caller_random_state()
+
+    @property
+    def ranks_by_graph_replays(self) -> bool:
+        """Whether this search ranked the config it returns on batched CUDA
+        graph replays (``PopulationBasedSearch.replays_candidates``): the
+        timer that the round picking among best-of-K trials reads them with
+        on ROCm (``AutotuneCacheBase._run_rebench_round``)."""
+        return False
+
+    def _seed_random(self) -> None:
+        """Seed the global RNG with ``autotune_random_seed`` for the search,
+        which draws its configs from it, so that a seed reproduces the
+        search; the caller's stream is recorded first and put back when the
+        search ends (``_restore_caller_random_state``)."""
+        seed = self.settings.autotune_random_seed
+        self._caller_random_state = random.getstate()
+        random.seed(seed)
+        self.log(f"Autotune random seed: {seed}")
+
+    def _restore_caller_random_state(self) -> None:
+        """Put the global RNG back in the state ``_prepare`` found it in,
+        once: the search seeds it (``autotune_random_seed``) and draws its
+        configs from it, which used to leave every later draw of the caller
+        on the search's stream. A benchmark that draws its inputs from
+        ``random`` (TritonBench's jagged sequence lengths) then measured other
+        inputs after its first autotuned shape than a run whose configs were
+        cached, or given."""
+        state = self._caller_random_state
+        if state is not None:
+            self._caller_random_state = None
+            random.setstate(state)
 
     def _autotune_and_log(self, *, skip_cache: bool) -> Config:
         self._skip_cache = skip_cache
@@ -1645,11 +1805,14 @@ class BaseSearch(BaseAutotuner):
             inner_kernel, "_base_specialization_key"
         ):
             return hardware, None
+        from .base_cache import _field_text
+
         spec_key = inner_kernel._base_specialization_key(self.args)
-        # Compare in the exact form put() stores: str() of the raw key.
-        # Normalizing the key as an object tree is not equivalent: pytree
-        # rebuilds torch.Size as a plain tuple, which reprs differently.
-        specialization_key = _normalize_spec_key_str(str(spec_key))
+        # Compare in the exact form put() stores: the str of the raw key as
+        # it outlives the process (``_field_text``). Normalizing the key as
+        # an object tree is not equivalent: pytree rebuilds torch.Size as a
+        # plain tuple, which reprs differently.
+        specialization_key = _normalize_spec_key_str(_field_text(spec_key))
 
         return hardware, specialization_key
 
@@ -2050,9 +2213,11 @@ class _WorkerFinalSelectionMeasurer:
         self.desc = desc
 
     def __enter__(self) -> Self:
+        self.provider.begin_phase_benchmark_cache(self.fns)
         return self
 
     def __exit__(self, exc_type: object, *exc_info: object) -> None:
+        self.provider.release_phase_benchmark_cache(release_worker=exc_type is None)
         # The worker stays up for later phases; its private argument copies
         # (up to half of the free device memory) must not. A worker that
         # raised on the way out (hung, died) is not asked to release them.
@@ -2275,12 +2440,13 @@ class PopulationBasedSearch(BaseSearch):
     # differential-evolution search counts a move of the best within it as
     # no improvement (``DifferentialEvolutionSearch._stop_tolerance``).
     traces_candidates: bool = False
-    # Whether this search settled on batched CUDA graph replays in this
-    # process (``_settle_on_graph_replays``): the timer of a short kernel's
-    # search whose candidates are not timed in the benchmark worker, where
-    # the trace timer cannot run. Its candidates, re-timings and final
-    # selection are then read from replays, and its steps within their
-    # repeatability are ties as on the trace (``reads_kernel_durations``).
+    # Whether this search settled on batched CUDA graph replays
+    # (``_settle_on_graph_replays``): the timer of a short kernel's search
+    # whose candidates are not timed in the benchmark worker, where the
+    # trace timer cannot run, and on ROCm of one whose worker cannot trace.
+    # Its candidates, re-timings and final selection are then read from
+    # replays, and its steps within their repeatability are ties as on the
+    # trace (``reads_kernel_durations``).
     replays_candidates: bool = False
     _candidate_timer_settled: bool = False
 
@@ -2818,12 +2984,13 @@ class PopulationBasedSearch(BaseSearch):
         until the final selection: those of an initial population, and of
         the differential-evolution and LLM-guided searches.
 
-        Two providers of such a backend report no aliases: the one of a
-        multi-shape search, whose ``benchmark`` results are joint readings
-        of every shape, and a local one once torch.distributed is
-        initialized, where every rank keeps the same benchmark loop.  There
-        every config stays a candidate of its own and is timed as one, and
-        none of the above is switched on.
+        A multi-shape search reports no joint aliases. Each config keeps
+        its own joint result and its own place on the shortlist.
+        During verification a child can share a timing between configs
+        that emit identical code on its input.
+        With torch.distributed initialized, providers also report no
+        aliases. Every rank times every config to keep the benchmark
+        collectives in order.
         """
         return bool(
             self.config_spec.backend.collapses_generated_source_aliases(
@@ -2965,6 +3132,8 @@ class PopulationBasedSearch(BaseSearch):
                     self._defending_source = source
         aliases = []
         for member in members:
+            if self._retire_if_faulted(member):
+                continue
             if self._is_source_alias(member):
                 aliases.append(member)
                 continue
@@ -3826,7 +3995,14 @@ class PopulationBasedSearch(BaseSearch):
         trace read in neither of two passes: a caller that kept its own
         list of the population holds configs that are no longer in it. A
         member whose re-timing there leaves a sticky device error reads
-        infinite afterwards, whichever timer the search goes on with.
+        infinite afterwards, whichever timer the search goes on with, and so
+        does one whose window on graph replays leaves one when a ROCm search
+        settles on them (``_settle_on_graph_replays``). A seed-only
+        population that this leaves without a reading takes the random
+        fallback, as one whose configs all failed to compile or run does,
+        and the fallback is read on the timer the search kept; the seeds
+        that ran are quarantined first (``_apply_rebenchmark_timings``), so
+        that no reading from before keeps one a finalist.
         """
         self._benchmark_initial_batch(
             members,
@@ -3834,11 +4010,26 @@ class PopulationBasedSearch(BaseSearch):
             raise_if_no_viable_config=random_fallback_target is None,
             visited=visited,
         )
-        if random_fallback_target is None or any(
-            math.isfinite(member.perf) for member in members
-        ):
+        ran = [member for member in members if math.isfinite(member.perf)]
+        if random_fallback_target is None or ran:
             self._settle_candidate_timer(members, visited)
-            return members
+            # Settling can fail the seeds that ran: one whose reading on
+            # the new timer left a sticky device error reads infinite from
+            # then on. Without a seed left, the search falls back as when
+            # none ran, on the timer it kept.
+            if random_fallback_target is None or any(
+                math.isfinite(member.perf) for member in members
+            ):
+                return members
+            # Each of them is quarantined (readings [inf], status "error",
+            # with its aliases and history snapshots), so that no reading
+            # from before settling keeps one a finalist beside the fallback.
+            self._apply_rebenchmark_timings(
+                ran,
+                [inf] * len(ran),
+                failure_statuses=["error"] * len(ran),
+                record_trace=False,
+            )
         compile_error = self.benchmark_provider.take_no_viable_config_error()
         seen = (
             ConfigSet(member.config for member in members)
@@ -3863,7 +4054,13 @@ class PopulationBasedSearch(BaseSearch):
             if compile_error is not None:
                 raise compile_error
             return members
-        if members:
+        if ran:
+            self.log.warning(
+                f"None of the {len(members)} seed/default/cache configs has a "
+                "reading left (those that ran failed when the search settled its "
+                f"timer); continuing with {len(fallback)} random configs."
+            )
+        elif members:
             self.log.warning(
                 f"None of the {len(members)} seed/default/cache configs compiled "
                 "or ran (the backend may not support the default config for "
@@ -3939,7 +4136,10 @@ class PopulationBasedSearch(BaseSearch):
         A search whose population was not timed in a benchmark worker
         cannot trace (a profiling session stays out of this process). It
         moves to batched CUDA graph replays in this process instead, below
-        a bound of its own (``_settle_on_graph_replays``).
+        a bound of its own (``_settle_on_graph_replays``). So does a search
+        on ROCm, whose build has no trace timer, in its benchmark worker
+        and below the backend's bound
+        (``_worker_replays_stand_in_for_the_trace``).
 
         Whether the worker can trace is asked last, of a search that would
         move otherwise. The first answer runs a profiling session in the
@@ -4017,6 +4217,8 @@ class PopulationBasedSearch(BaseSearch):
             # the initial population was read before the probe's session,
             # where it ran one
             provider.restart_profiled_benchmark_worker()
+            if _worker_replays_stand_in_for_the_trace():
+                self._settle_on_graph_replays(members, visited, bound, in_worker=True)
             return
         best_us = self.best_perf_so_far * 1000.0
         why = (
@@ -4053,6 +4255,10 @@ class PopulationBasedSearch(BaseSearch):
         )
 
     @property
+    def ranks_by_graph_replays(self) -> bool:
+        return self.replays_candidates
+
+    @property
     def reads_kernel_durations(self) -> bool:
         """Whether this search settled on a timer that reads a kernel's
         duration without its launch latency, in steps far below the event
@@ -4077,6 +4283,8 @@ class PopulationBasedSearch(BaseSearch):
         members: list[PopulationMember],
         visited: MutableSet[Config] | None,
         bound_us: float,
+        *,
+        in_worker: bool = False,
     ) -> None:
         """The timer choice of a search whose candidates are timed in this
         process (``_settle_candidate_timer`` found no benchmark worker:
@@ -4131,6 +4339,29 @@ class PopulationBasedSearch(BaseSearch):
         launches low, so graph replays are single ones there
         (``_build_batched_replays``), each with its graph launch inside,
         and nothing of what the batches resolve is left.
+
+        With ``in_worker`` it is the choice of a search on ROCm whose
+        candidates are timed in the benchmark worker, which cannot trace
+        there (``_worker_replays_stand_in_for_the_trace``), and whose best
+        initial config reads below the backend's bound (``bound_us``). The
+        worker reads the candidates, the re-timings and the final
+        selection's per-call flushed windows from the same batched replays
+        (``LocalBenchmarkProvider.replay_search_candidates``), with the
+        same exceptions, and a wall-clock worker keeps the events. A pass
+        of re-timings there asks the budget before each kernel, as on the
+        trace (``LocalBenchmarkProvider.isolated_timings_within_budget``).
+        Whether the best config's launch can be captured is asked of the
+        worker (``LocalBenchmarkProvider.worker_graph_replay_window``), so
+        settling captures no graph in this process; a best config whose
+        window there leaves a sticky device error is quarantined there and
+        then, with its aliases (readings [inf], status "error"). Replays
+        are read in this process only by the
+        single-pass final verification of a backend that interleaves it
+        here (Triton's, ``final_rebenchmark_isolated``), which compares its
+        finalists' replays pairwise as it would their events, and by the
+        candidates and re-timing passes that the worker cannot take (they
+        fall back to this process, ``replay_timer_kwargs``), all on the
+        device's one capture stream (``benchmarking._capture_stream``).
         """
         provider = self.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
@@ -4150,18 +4381,47 @@ class PopulationBasedSearch(BaseSearch):
             or self._steady_bench() is not do_bench
             or self.config_spec.backend.get_interleaved_bench() is not None
             or self._input_bank_count > 1
-            # (a provider that times in the worker but started none: its
-            # re-timings would run there, with CUDA events)
-            or provider.steady_window_benchmark_available()
-            or not graph_replay_reads(
-                functools.partial(best.fn, *self._shared_benchmark_args())
-            )
+            # In this process: not a provider that times in the worker but
+            # started none (its re-timings would run there, with CUDA
+            # events). In the worker: one whose timer knows the regimes.
+            or provider.steady_window_benchmark_available() != in_worker
+            or (in_worker and provider._subprocess_benchmark_uses_wall_clock())
+        ):
+            return
+        if in_worker:
+            # (asked of the worker that would read the replays: settling
+            # captures no graph in this process, ``_capture_stream``)
+            window = provider.worker_graph_replay_window(best.fn)
+            if (
+                isinstance(window, IsolatedBenchmarkFailure)
+                and window.status == "error"
+            ):
+                # A sticky device error is a failure of the kernel: the
+                # config, and its aliases, are quarantined there and then
+                # (readings [inf], status "error"), so no low-water reading
+                # from before keeps it a finalist that the final
+                # verification would launch in this process.
+                self._apply_rebenchmark_timings(
+                    [best], [inf], failure_statuses=["error"], trace_results=[window]
+                )
+            if not isinstance(window, float):
+                return
+        elif not graph_replay_reads(
+            functools.partial(best.fn, *self._shared_benchmark_args())
         ):
             return
         best_us = self.best_perf_so_far * 1000.0
         provider.replay_search_candidates = True
         self.replays_candidates = True
-        if not self._read_on_settled_timer(members, visited):
+        with (
+            # reading the population again in the worker stops when the
+            # budget runs out
+            provider.isolated_timings_within_budget()
+            if in_worker
+            else contextlib.nullcontext()
+        ):
+            moved = self._read_on_settled_timer(members, visited)
+        if not moved:
             provider.replay_search_candidates = False
             self.replays_candidates = False
             reason = (
@@ -4176,11 +4436,15 @@ class PopulationBasedSearch(BaseSearch):
                 "candidates with CUDA events"
             )
             return
+        where = (
+            "its benchmark worker cannot trace on ROCm"
+            if in_worker
+            else "this search times its candidates in this process"
+        )
         self.log(
             f"The best initial config reads {best_us:.1f} us (under "
-            f"{bound_us:g} us) and this search times its candidates in this "
-            "process: timing them by batched CUDA graph replays (best there: "
-            f"{self.best_perf_so_far * 1000.0:.1f} us)"
+            f"{bound_us:g} us) and {where}: timing them by batched CUDA graph "
+            f"replays (best there: {self.best_perf_so_far * 1000.0:.1f} us)"
         )
 
     def _read_on_settled_timer(
@@ -4327,7 +4591,8 @@ class PopulationBasedSearch(BaseSearch):
             return [
                 member
                 for member in read
-                if len(kernels[id(member)].perfs) == events[id(kernels[id(member)])]
+                if math.isfinite(kernels[id(member)].perf)
+                and len(kernels[id(member)].perfs) == events[id(kernels[id(member)])]
             ]
 
         def traced_best() -> float:
@@ -4345,7 +4610,11 @@ class PopulationBasedSearch(BaseSearch):
 
         def waiting() -> list[PopulationMember]:
             handed = {id(member) for member in read}
-            return [member for member in timed if id(member) not in handed]
+            return [
+                member
+                for member in timed
+                if id(member) not in handed and math.isfinite(member.perf)
+            ]
 
         def within_reach() -> list[PopulationMember]:
             # The members not handed to a pass yet that are within the
@@ -4486,17 +4755,14 @@ class PopulationBasedSearch(BaseSearch):
         snapshot that a re-timing replaces and never edits, so the items of
         the mappings are all there is to keep).
 
-        A failure is not taken back. A member that one of those re-timings
-        left at an infinite reading (its kernel left a sticky device error
-        in the worker: ``_resolve_isolated_rebenchmark_results``) holds that
-        reading again after the ones it had, and the mappings are refreshed
-        for it as the re-timing refreshed them: what a failed re-timing
-        leaves in a search that never changed timers. With its earlier
-        readings alone the config would rank, and could be returned, as if
-        it had not failed."""
+        An isolated failure survives a rollback. Quarantine replaces the
+        entire sample list with [inf], including on previously successful
+        snapshots. Restore only the successful members' earlier samples,
+        then apply the failures to any snapshots restored from the save."""
         counts = [
             (member, len(member.perfs))
             for member in {id(member): member for member in members}.values()
+            if member.perfs and math.isfinite(member.perf)
         ]
         best = self.best_perf_so_far
         entries = [
@@ -4504,20 +4770,25 @@ class PopulationBasedSearch(BaseSearch):
         ]
 
         def undo() -> None:
-            failed = [
-                member
-                for member, count in counts
-                if len(member.perfs) > count and not math.isfinite(member.perf)
-            ]
+            failed: list[PopulationMember] = []
+            statuses: list[Literal["error", "timeout"] | None] = []
             for member, count in counts:
-                del member.perfs[count:]
+                if not math.isfinite(member.perf) and member.status in (
+                    "error",
+                    "timeout",
+                ):
+                    failed.append(member)
+                    statuses.append(member.status)
+                else:
+                    del member.perfs[count:]
             self.best_perf_so_far = best
             for registry, items in entries:
                 registry.clear()
                 registry.update(items)
-            for member in failed:
-                member.perfs.append(inf)
-            self._refresh_benchmarked_members_after_rebenchmark(failed)
+            if failed:
+                targets = self._invalidate_rebenchmark_failures(failed, statuses)
+                self._refresh_benchmarked_members_after_rebenchmark(targets)
+                self._recompute_best_perf([member for member, _ in counts])
 
         return undo
 
@@ -4595,7 +4866,9 @@ class PopulationBasedSearch(BaseSearch):
         for member in traced:
             kernel = kernels[id(member)]
             if kernel is member:
-                del member.perfs[: events[id(member)]]
+                # A quarantined member already holds only its failure.
+                if math.isfinite(member.perf):
+                    del member.perfs[: events[id(member)]]
                 member.timer_readings_from = 0
             else:
                 # a copy of its kernel's trace reading, none of its own
@@ -5328,6 +5601,8 @@ class PopulationBasedSearch(BaseSearch):
             *getattr(self, "population", ()),
             best,
         ]
+        if self._faulted is not None:
+            candidates = [m for m in candidates if not self._retire_if_faulted(m)]
         # One entry per kernel. A source alias that is still a member (an
         # initial population keeps its own, as do the populations of the
         # differential-evolution and LLM-guided searches) is a kernel that
@@ -5994,8 +6269,8 @@ class PopulationBasedSearch(BaseSearch):
         warmup_status: Literal["not_run", "ok", "incomplete", "error", "timeout"] = (
             "not_run"
         )
-        # The second regime's column keeps its own readings and failures: a
-        # finalist that fails only there keeps its ranking-regime median.
+        # A missing reading or timeout in the second regime leaves the
+        # ranking median usable. A runtime error rules out both regimes.
         second: list[list[float]] = [[] for _ in range(count)]
         second_failures: list[Literal["error", "timeout"] | None] = [None] * count
         second_regime: str | None = None
@@ -6205,8 +6480,8 @@ class PopulationBasedSearch(BaseSearch):
                     )
                 ]
                 broadcast_failures = preselection_failures
-                # Direct failures cannot compete on any backend. Only the
-                # existing flash policy also excludes config/source aliases.
+                # An error also excludes config and source aliases. Flash
+                # extends this to timeouts.
                 preselection_quarantined = quarantine_targets(preselection_failures)
                 alive = [
                     index
@@ -6362,32 +6637,33 @@ class PopulationBasedSearch(BaseSearch):
             # failures on a terminal abort, without committing retry attempts.
             # Failed warmups skip screening; failed screens skip the rounds,
             # so these three failure lists are disjoint at every index.
-            # Keep second-column failures under their existing separate policy.
+            # An error in the second column also makes the kernel unsafe.
             # For a synthetic distributed abort, only already-broadcast
             # evidence is safe here; never synchronize from this handler or
             # promote partial rank-local screen/round observations.
             distributed = dist.is_initialized()
-            abort_failures = (
-                list(broadcast_failures)
-                if distributed
-                else [
-                    warmup or screen or primary
-                    for warmup, screen, primary in zip(
-                        warmup_failures, screen_failures, failures, strict=True
+            abort_failures = list(broadcast_failures)
+            if not distributed:
+                for index in range(count):
+                    abort_failures[index] = (
+                        warmup_failures[index]
+                        or screen_failures[index]
+                        or failures[index]
                     )
-                ]
-            )
+                    if second_failures[index] == "error":
+                        abort_failures[index] = "error"
             if (
                 not distributed
                 and error.fn_index is not None
                 and 0 <= error.fn_index < count
+                and abort_failures[error.fn_index] is None
             ):
                 # The fatal local candidate needs the same flash alias policy
                 # as ordinary timeouts. Synthetic distributed aborts add no
                 # unbroadcast evidence beyond the existing direct exclusion.
                 abort_failures[error.fn_index] = "timeout"
-            # Non-flash history stays intact; direct failures cannot win this
-            # fallback. Flash also invalidates their config/source aliases.
+            # No direct failure can win the fallback, even a timeout
+            # outside flash that leaves the earlier readings intact.
             self._exclude_failed_members(finalists, abort_failures)
             raise
 
@@ -6421,7 +6697,13 @@ class PopulationBasedSearch(BaseSearch):
         # Warmup and screen failures are absent from the survivors, but must
         # quarantine their source just like failures in the rounds. Commit
         # all stages only after completing without a private-copy retry.
-        invalidated = commit_results(members, results, preselection_failures)
+        committed = [
+            other
+            if isinstance(other, IsolatedBenchmarkFailure) and other.status == "error"
+            else result
+            for result, other in zip(results, second_results, strict=True)
+        ]
+        invalidated = commit_results(members, committed, preselection_failures)
         quarantined = {id(member): member.status for member in invalidated}
         selected_by = regime_label
 
@@ -6528,22 +6810,19 @@ class PopulationBasedSearch(BaseSearch):
             live, pinned_configs, round_mean(reported_readings)
         )
 
-        # Group eligibility was proved before timing. Keep that invariant
-        # explicit when consuming its authoritative second-regime results.
+        # An error in the second regime can quarantine an alias that
+        # completed all its windows. Never restore its median.
         second_by_position = {
             position: result
             for position, result in enumerate(second_results)
-            if isinstance(result, float)
+            if isinstance(result, float) and id(members[position]) not in quarantined
         }
-        assert all(
-            id(members[position]) not in quarantined for position in second_by_position
-        )
         # the regime whose column selected ``after``
         if select_by_second:
             if second_by_position:
                 # The target regime is the one the kernel is scored in, so
                 # its medians are the finalists' perf from here on. A
-                # finalist that failed or missed a round in that column
+                # finalist that timed out or missed a round in that column
                 # keeps the ranking regime's median as its perf (the table
                 # names the regime of each column and its
                 # ``second_disqualified`` verdict) and cannot be selected,
@@ -6721,6 +7000,7 @@ class PopulationBasedSearch(BaseSearch):
             index
             for index in second_timed
             if isinstance(second_by_index.get(index), float)
+            and id(finalists[index]) not in quarantined
         }
         # the table is ordered by the column that selected
         sort_by_second = second_regime is not None and selected_by == second_regime
@@ -6933,6 +7213,10 @@ class PopulationBasedSearch(BaseSearch):
         Returns:
             -1 if a is better than b, 1 if b is better than a, 0 if they are equal.
         """
+        # Either child of a batched generation can still be waiting in
+        # the iterator when an earlier comparison retires its kernel.
+        self._retire_if_faulted(a)
+        self._retire_if_faulted(b)
         if self._kernel_holder(a, (a, b)) is self._kernel_holder(b, (a, b)):
             # Two configs of one kernel are equal, whatever each has read:
             # there is nothing to time, and a child that repeats its
@@ -6991,6 +7275,9 @@ class PopulationBasedSearch(BaseSearch):
                 pass that moves the readings to another timer
                 (``_read_on_settled_timer``) reads every member it names.
         """
+        if self._faulted is not None:
+            # Some searches reuse a shortlist across confirmation rounds.
+            members = [m for m in members if not self._retire_if_faulted(m)]
         if len(members) < (1 if allow_single else 2):
             return
         # A search that reads its candidates from the trace re-times in the
@@ -7237,35 +7524,33 @@ class PopulationBasedSearch(BaseSearch):
                 new_timings,
                 desc=desc,
             )
-        if self.replays_candidates:
-            # Both timers return ``inf`` for a call that a batched graph
-            # replay did not read (``interleaved_bench`` under
-            # ``replay_batch_us``, ``do_bench`` under ``replay_batch_only``:
-            # ``_replay_timer_kwargs``): a launch that cannot be captured, a
-            # batch that cannot, samples of which the flushes left nothing.
-            # That is no reading (``None``, as a window the trace cannot
-            # read is in the worker): the member keeps the reading it has,
-            # and a population that moves to the replays reads it again or
-            # leaves it behind (``_read_on_settled_timer``). A kernel that
-            # fails raises.
-            new_timings = [
-                None
-                if isinstance(timing, float) and not math.isfinite(timing)
-                else timing
-                for timing in new_timings
-            ]
-        resolved_timings, failure_statuses = self._resolve_isolated_rebenchmark_results(
-            members, new_timings
-        )
-        resolved_timings, failure_statuses = sync_object(
-            (resolved_timings, failure_statuses),
+
+        def reading(timing: IsolatedBenchmarkTiming) -> IsolatedBenchmarkTiming:
+            if timing is None or isinstance(timing, IsolatedBenchmarkFailure):
+                return timing
+            if timing <= 0 or math.isnan(timing):
+                return None
+            # Only the replay timers use infinity for a missing window
+            # (e.g. failed capture or no samples left after the flush).
+            # For other timers infinity takes the candidate out of contention.
+            if self.replays_candidates and timing == inf:
+                return None
+            return timing
+
+        # The trace also decides whether to append a reading. Broadcast
+        # the actual observations so every rank skips the same members.
+        observations = sync_object(
+            [reading(t) for t in new_timings],
             process_group_name=self.kernel.env.process_group_name,
+        )
+        resolved_timings, failure_statuses = self._resolve_isolated_rebenchmark_results(
+            members, observations
         )
         self._apply_rebenchmark_timings(
             members,
             resolved_timings,
             failure_statuses=failure_statuses,
-            trace_results=new_timings,
+            trace_results=observations,
         )
 
     @_retry_without_private_copies
@@ -7278,8 +7563,9 @@ class PopulationBasedSearch(BaseSearch):
         candidate_private_args: bool,
     ) -> list[IsolatedBenchmarkTiming] | None:
         """One isolated steady window per member in the killable worker;
-        ``None`` when the worker cannot time them (the caller falls back to
-        the in-process timers). A search that times bank cycles re-times its
+        ``None`` when the worker cannot time the batch and it can fall back
+        to in-process timers. After an error, keep only the failures so the
+        caller cannot relaunch the faulted kernel. A bank-cycle search re-times its
         members in rounds of the candidates' window instead
         (``_bank_cycle_retimings``), except for its final verification.
 
@@ -7329,9 +7615,9 @@ class PopulationBasedSearch(BaseSearch):
                         results.append(measurer.measure(index, 1, rep))
                         if not provider.steady_window_benchmark_available():
                             # A wrapper the worker cannot load disables it for
-                            # the rest of the batch; time every finalist
-                            # in-process rather than mixing regimes.
-                            return None
+                            # the rest of the batch. Do not retry a known
+                            # failure in-process.
+                            return _failures_before_unavailable(results, len(fns))
             except BenchmarkWorkerUnkillable as error:
                 # The measurer's batches hold one member each. The batch this
                 # ends is the members so far, also when the worker survives
@@ -7394,8 +7680,9 @@ class PopulationBasedSearch(BaseSearch):
         A member that fails in a window has that failure for its result and
         is not timed again; one that the worker gave no reading in a window
         (``None``) keeps the reading it has, as it does when a single window
-        gives none. ``None`` for the whole batch when the worker cannot time
-        it.
+        gives none. If the worker becomes unavailable, return ``None`` for
+        the batch unless an earlier window reported a runtime error. In
+        that case return the failures alone.
 
         A worker that survives its kill ends the re-timing without results
         (``BenchmarkWorkerUnkillable``). The error leaves here in the
@@ -7404,8 +7691,8 @@ class PopulationBasedSearch(BaseSearch):
         it ends included. ``rebenchmark`` applies them as it does for the
         one batch of a one-bank search (``_record_abandoned_batch``): none
         of those members wins the fallback of ``_finalize`` on the reading
-        it had, and a CuTe flash search quarantines them with their config
-        and source aliases.
+        it had. Runtime errors also quarantine config and source
+        aliases, as do timeouts in a CuTe flash search.
         """
         provider = self.benchmark_provider
         window = min(rep, CANDIDATE_WINDOW_MS)
@@ -7438,7 +7725,7 @@ class PopulationBasedSearch(BaseSearch):
                 error.batch_results = tuple(results)
                 raise
             if readings is None:
-                return None
+                return _failures_before_unavailable(results, len(members))
             for index, reading in zip(order, readings, strict=True):
                 if reading is None or isinstance(reading, IsolatedBenchmarkFailure):
                     results[index] = reading
@@ -7682,26 +7969,18 @@ class PopulationBasedSearch(BaseSearch):
         members: Sequence[PopulationMember],
         results: Sequence[IsolatedBenchmarkTiming],
     ) -> tuple[list[float], list[Literal["error", "timeout"] | None]]:
-        invalidate_failures = bool(
-            getattr(
-                getattr(self, "config_spec", None),
-                "cute_flash_search_enabled",
-                False,
-            )
-        )
+        # An isolated runtime error (e.g. illegal memory access) must
+        # invalidate even earlier successful readings. Otherwise a search
+        # ranking by its fastest sample can launch the kernel in-process
+        # during final verification. Only flash also invalidates timeouts.
+        invalidate_timeouts = self._uses_verified_finalist_history()
         timings: list[float] = []
         failure_statuses: list[Literal["error", "timeout"] | None] = []
         for member, result in zip(members, results, strict=True):
             if isinstance(result, IsolatedBenchmarkFailure):
-                if invalidate_failures:
+                if result.status == "error" or invalidate_timeouts:
                     timings.append(inf)
                     failure_statuses.append(result.status)
-                elif result.status == "error":
-                    # Preserve the pre-existing behavior for a sticky runtime
-                    # error outside CuTe flash: remove it from the current
-                    # ranking without changing its benchmark status.
-                    timings.append(inf)
-                    failure_statuses.append(None)
                 else:
                     timings.append(member.perf)
                     failure_statuses.append(None)
@@ -7773,16 +8052,39 @@ class PopulationBasedSearch(BaseSearch):
             member.perfs.append(timing)
             if timing < self.best_perf_so_far:
                 self.best_perf_so_far = timing
-        invalidated = self._invalidate_cute_flash_rebenchmark_failures(
-            members, failure_statuses
-        )
+        invalidated = self._invalidate_rebenchmark_failures(members, failure_statuses)
         refreshed = list(members)
         refreshed.extend(invalidated)
         self._refresh_benchmarked_members_after_rebenchmark(refreshed)
         if invalidated:
-            self._recompute_cute_flash_best_perf(refreshed)
-        _refresh_handoff(refreshed)
+            self._recompute_best_perf(refreshed)
+        _refresh_handoff(refreshed, invalidated)
         return invalidated
+
+    def _retire_if_faulted(self, member: PopulationMember) -> bool:
+        """Apply an earlier error to a candidate outside the population."""
+        faulted = self._faulted
+        if faulted is None or not faulted.matches(
+            member.config, member.fn, self.config_spec.backend
+        ):
+            return False
+        member.status = "error"
+        member.perfs[:] = [inf]
+        return True
+
+    def _rebenchmark_candidates(
+        self, members: Sequence[PopulationMember]
+    ) -> list[PopulationMember]:
+        return [
+            *members,
+            *getattr(self, "population", ()),
+            *getattr(self, "_compiler_seed_members", ()),
+            *getattr(self, "_benchmarked_members", {}).values(),
+            *getattr(self, "_pinned_finalist_members", {}).values(),
+            *(getattr(self, "_terminal_refinement_members", None) or {}).values(),
+            *getattr(self, "_kernels", {}).values(),
+            *self._members_kept_by_algorithm(),
+        ]
 
     def _rebenchmark_failure_targets(
         self,
@@ -7804,6 +8106,11 @@ class PopulationBasedSearch(BaseSearch):
             for member, status in zip(members, failure_statuses, strict=True)
             if status is not None
         )
+        failed_functions = {
+            id(member.fn): status
+            for member, status in zip(members, failure_statuses, strict=True)
+            if status is not None and member.fn is not _unset_fn
+        }
         failed_source_statuses: dict[str, Literal["error", "timeout"]] = {}
         for member, status in zip(members, failure_statuses, strict=True):
             if status is None:
@@ -7814,23 +8121,17 @@ class PopulationBasedSearch(BaseSearch):
                 if existing != "timeout":
                     failed_source_statuses[source_hash] = status
 
-        candidates = [
-            *members,
-            *getattr(self, "population", ()),
-            *getattr(self, "_compiler_seed_members", ()),
-            *getattr(self, "_benchmarked_members", {}).values(),
-            *getattr(self, "_pinned_finalist_members", {}).values(),
-            *(getattr(self, "_terminal_refinement_members", None) or {}).values(),
-        ]
         targets: list[tuple[PopulationMember, Literal["error", "timeout"]]] = []
         seen: set[int] = set()
-        for member in candidates:
+        for member in self._rebenchmark_candidates(members):
             if id(member) in seen:
                 continue
             seen.add(id(member))
             status = failed_member_statuses.get(id(member))
             if status is None:
                 status = failed_config_statuses.get(member.config)
+            if status is None:
+                status = failed_functions.get(id(member.fn))
             if status is None and failed_source_statuses:
                 source_hash = backend.generated_source_hash(member.fn)
                 if source_hash is not None:
@@ -7840,7 +8141,7 @@ class PopulationBasedSearch(BaseSearch):
             targets.append((member, status))
         return targets, set(failed_source_statuses)
 
-    def _invalidate_cute_flash_rebenchmark_failures(
+    def _invalidate_rebenchmark_failures(
         self,
         members: Sequence[PopulationMember],
         failure_statuses: Sequence[Literal["error", "timeout"] | None],
@@ -7855,10 +8156,18 @@ class PopulationBasedSearch(BaseSearch):
         invalidated = []
         invalidated_configs = ConfigSet()
         for member, status in targets:
+            if status == "error":
+                if self._faulted is None:
+                    self._faulted = _FaultedKernels()
+                self._faulted.configs.add(member.config)
+                if member.fn is not _unset_fn:
+                    self._faulted.remember(member.fn, self.config_spec.backend)
             member.perfs[:] = [inf]
             member.status = status
             invalidated.append(member)
             invalidated_configs.add(member.config)
+        if isinstance(self.benchmark_provider, LocalBenchmarkProvider):
+            self.benchmark_provider._faulted = self._faulted
         self._invalidate_rebenchmark_training_targets(
             invalidated_configs,
             source_hashes,
@@ -7870,25 +8179,14 @@ class PopulationBasedSearch(BaseSearch):
         failed_configs: MutableSet[Config],
         failed_source_hashes: set[str],
     ) -> None:
-        """Let surrogate searches discard targets for quarantined CuTe sources."""
+        """Let surrogate searches discard targets for quarantined sources."""
         return None
 
-    def _recompute_cute_flash_best_perf(
-        self, members: Sequence[PopulationMember]
-    ) -> None:
-        candidates = [
-            *members,
-            *getattr(self, "population", ()),
-            *getattr(self, "_compiler_seed_members", ()),
-            *getattr(self, "_benchmarked_members", {}).values(),
-            *getattr(self, "_pinned_finalist_members", {}).values(),
-            *(getattr(self, "_terminal_refinement_members", None) or {}).values(),
-        ]
+    def _recompute_best_perf(self, members: Sequence[PopulationMember]) -> None:
         self.best_perf_so_far = min(
             (
-                member.perf
-                for member in candidates
-                if member.perfs and math.isfinite(member.perf)
+                self._finalist_history_perf(member)
+                for member in self._rebenchmark_candidates(members)
             ),
             default=inf,
         )
@@ -7979,8 +8277,8 @@ class PopulationBasedSearch(BaseSearch):
         kernel, in ``members`` and in the population, has the reading its
         holder has: an alias that a re-timing leaves out (a polish round
         verifies its candidates, ``compare`` a pair) does not keep a reading
-        its kernel no longer has.  In a search that keeps its aliases every
-        member is timed, as before.
+        its kernel no longer has. For multi-shape searches we pass all
+        members to the provider, which checks for repeats per input.
         """
         if not self._collapses_source_aliases():
             self.rebenchmark([*members], desc=desc, allow_single=allow_single)
@@ -8038,7 +8336,16 @@ class PopulationBasedSearch(BaseSearch):
         default_flat = self.config_gen.default_flat()
         current = best
 
+        def measured(reset: PopulationMember) -> bool:
+            return (
+                _benchmark_status_succeeded(reset.status)
+                and bool(reset.perfs)
+                and math.isfinite(reset.perf)
+            )
+
         for round_num in self._budgeted_range(1, rounds + 1):
+            if not measured(current):
+                break
             simplified = False
             candidates: list[PopulationMember] = [current]
 
@@ -8068,6 +8375,12 @@ class PopulationBasedSearch(BaseSearch):
                 self.benchmark_population(
                     unbenchmarked, desc=f"Finishing round {round_num}"
                 )
+
+            # Rejected resets can carry no-op placeholder functions and
+            # skipped members can have no reading. Neither can be timed.
+            candidates[1:] = [m for m in candidates[1:] if measured(m)]
+            if len(candidates) == 1:
+                break
 
             # Rebenchmark all candidates (including current) for fair
             # comparison. A reset the generated code does not depend on is
@@ -8115,13 +8428,17 @@ class PopulationBasedSearch(BaseSearch):
                         [combined],
                         desc=f"Finishing round {round_num}: combined",
                     )
-                    self._rebenchmark_kernels(
-                        [current, combined],
-                        desc=f"Finishing round {round_num}: verifying combined",
-                    )
-                    if math.isfinite(combined.perf) and combined.perf <= current.perf:
-                        current = combined
-                        simplified = True
+                    if measured(combined):
+                        self._rebenchmark_kernels(
+                            [current, combined],
+                            desc=f"Finishing round {round_num}: verifying combined",
+                        )
+                        if (
+                            math.isfinite(combined.perf)
+                            and combined.perf <= current.perf
+                        ):
+                            current = combined
+                            simplified = True
 
             if not simplified and good_candidates:
                 current = good_candidates[0]
@@ -8245,9 +8562,9 @@ class PopulationBasedSearch(BaseSearch):
         timeout, beside every member that ``error.batch_results`` holds a
         failure for. None of them can win the fallback of ``_finalize``, an
         error and a timeout alike, nor can another config of their kernels
-        where the search drops source aliases, and a CuTe flash search
-        quarantines them with their config and source aliases, as it does
-        when the batch completes (``_exclude_failed_members``). An abandoned
+        where the search drops source aliases. As for a completed batch,
+        quarantine applies to errors and, for CuTe flash, timeouts
+        (``_exclude_failed_members``). An abandoned
         final selection treats its failed finalists the same way. The joint
         re-timing of a multi-shape search passes ``quarantine=False``: it
         applies no alias policy when it completes, so its failed members
@@ -8266,7 +8583,11 @@ class PopulationBasedSearch(BaseSearch):
         for index, result in enumerate(error.batch_results):
             if isinstance(result, IsolatedBenchmarkFailure):
                 failed[index] = result.status
-        if error.fn_index is not None and 0 <= error.fn_index < len(members):
+        if (
+            error.fn_index is not None
+            and 0 <= error.fn_index < len(members)
+            and failed[error.fn_index] is None
+        ):
             failed[error.fn_index] = "timeout"
         self._exclude_failed_members(members, failed, quarantine=quarantine)
 
@@ -8285,9 +8606,9 @@ class PopulationBasedSearch(BaseSearch):
         search drops source aliases (``_collapses_source_aliases``) neither
         can another config of its kernel: a member of the population with
         the same compiled function is the kernel that failed, and has only
-        that kernel's reading. Non-flash readings stay as they are; with
-        ``quarantine`` a CuTe flash search sets every config and source
-        alias of a failed member to inf, with the failure for its status.
+        that kernel's reading. With ``quarantine`` an error sets every
+        config and source alias to inf with the failure for its status.
+        A CuTe flash search does the same for a timeout.
         """
         excluded = [
             member
@@ -8332,7 +8653,30 @@ class PopulationBasedSearch(BaseSearch):
         Shared tail of every search's ``_autotune``; the final-pick re-rank
         runs only on TPU/Pallas (see ``_final_pick_supported``).
         """
-        best = self.best
+        # Never time a placeholder when the initial search had no usable
+        # member, even if logging skipped the population statistics check.
+        if any(m.perfs and math.isfinite(m.perf) for m in self.population):
+            best = self.best
+        else:
+            # Evolution may have trimmed every surviving finalist out of
+            # the population. Verification can still use a live snapshot.
+            history = [
+                member
+                for member in (
+                    *getattr(self, "_pinned_finalist_members", {}).values(),
+                    *getattr(self, "_benchmarked_members", {}).values(),
+                )
+                if member.perfs
+                and math.isfinite(member.perf)
+                and not self._retire_if_faulted(member)
+                and member.config not in self._fallback_excluded_configs
+            ]
+            if not history:
+                raise exc.NoConfigFound
+            best = min(history, key=performance)
+            if not self.population:
+                # Both the fallback and the best setter need an incumbent.
+                self.population.append(best)
         try:
             if self._final_selection_enabled():
                 # The finishing phase and the terminal refinement generate
@@ -8374,6 +8718,20 @@ class PopulationBasedSearch(BaseSearch):
                 f"Final verification abandoned; keeping {best.config} "
                 f"({self.format_performance(best.perf)}): {error}"
             )
+        # In single-pass searches the finishing phase runs after final
+        # verification. The incumbent and every reset can fail there.
+        if self._retire_if_faulted(best) or not math.isfinite(best.perf):
+            live = [
+                member
+                for member in self.population
+                if not self._retire_if_faulted(member)
+                and math.isfinite(member.perf)
+                and member.config not in self._fallback_excluded_configs
+            ]
+            if not live:
+                raise exc.NoConfigFound
+            best = min(live, key=performance)
+            self._selected_member = best
         self.best = best
         return best.config
 

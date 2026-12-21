@@ -1,6 +1,6 @@
 """Helpers shared by the SM120 native plan tests (``test_cute_mxfp8_sm120``, ``test_cute_nvfp4_sm120``,
 ``test_cute_w4a8_sm120``, ``test_cute_sm120_prepared``, ``test_cute_nvfp4_attention_sm120``,
-``test_cute_bf16_kv_attention_sm120``)."""
+``test_cute_bf16_kv_attention``)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .._compiler.cute.target_facts import RTX5090
 from .._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from . import cpu_render_target
 from . import is_cuda
+from .cute_codegen import offline_dsl_arch
 from .cute_dense_tcgen05 import wrapper_plans
 import helion
 
@@ -30,10 +31,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SM120_NUM_SM",
+    "not_sm89_sm100_or_sm120",
     "not_sm100",
     "not_sm100_or_sm120",
     "not_sm120",
     "run_preparation",
+    "sm89_render_target",
     "sm100_as_sm120",
     "sm120_plan",
     "sm120_render_target",
@@ -60,13 +63,20 @@ def sm120_render_target(*, forbid_native: bool = True) -> Iterator[None]:
             )
         )
         if not forbid_native:
-            from cutlass.cutlass_dsl import CuTeDSL
+            stack.enter_context(offline_dsl_arch("sm_120a"))
+        yield
 
-            # The SDK caches its environment at import, and its lazy architecture getter can probe CUDA: set the
-            # plain backing field its module cache key reads, restored on every exit (as ``cpu_target`` does).
-            stack.enter_context(
-                patch.object(CuTeDSL._get_dsl().envar, "_arch", "sm_120a")
-            )
+
+@contextmanager
+def sm89_render_target() -> Iterator[None]:
+    """CPU CuTe source generation for a modelled RTX 4090: capability 8.9, 128 SMs, the same 99 KiB of opt-in SMEM
+    per CTA as the RTX 5090 model (``sm120_render_target``)."""
+    with cpu_render_target(
+        RTX5090,
+        capability=(8, 9),
+        num_sm=128,
+        smem_budget_bytes=SM12X_MAX_SMEM_PER_BLOCK,
+    ):
         yield
 
 
@@ -91,6 +101,15 @@ def not_sm120() -> bool:
 def not_sm100_or_sm120() -> bool:
     """The skip condition of the GPU tests of an SM120 plan whose runtime also runs on SM100 (``sm100_as_sm120``)."""
     return not is_cuda() or torch.cuda.get_device_capability()[0] not in (10, 12)
+
+
+def not_sm89_sm100_or_sm120() -> bool:
+    """The skip condition of the GPU tests of an SM120 plan that also matches on SM89 and whose runtime also runs on
+    SM100 (``sm100_as_sm120``)."""
+    if not is_cuda():
+        return True
+    capability = torch.cuda.get_device_capability()
+    return capability != (8, 9) and capability[0] not in (10, 12)
 
 
 @contextmanager

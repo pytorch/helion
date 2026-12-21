@@ -282,9 +282,9 @@ NVFP4_ATTENTION_ROOT = PlannedRootEmitter(
     clears_slot=False,
 )
 BF16_KV_ATTENTION_ROOT = PlannedRootEmitter(
-    "bf16_kv_attention_sm120",
+    "bf16_kv_attention",
     slot="bf16_kv_attention_plan",
-    module="bf16_kv_attention_sm120",
+    module="bf16_kv_attention",
     entry="codegen_bf16_kv_attention",
     failure=_late_validation("BF16-KV attention"),
     clears_slot=False,
@@ -364,6 +364,13 @@ WARP_MMA_GEMM_ROOT = PlannedRootEmitter(
     entry="codegen_warp_mma_gemm",
     failure=_late_validation("warp_mma GEMM family"),
 )
+SIMT_GEMV_ROOT = PlannedRootEmitter(
+    "simt_gemv",
+    slot="simt_gemv_plan",
+    module="cute_simt_gemv",
+    entry="codegen_simt_gemv",
+    failure=_late_validation("simt_gemv GEMM family"),
+)
 ATTENTION_FLASH_ROOT = AttentionFlashRootEmitter()
 
 ROOT_EMITTERS: tuple[RootEmitter, ...] = (
@@ -386,6 +393,7 @@ ROOT_EMITTERS: tuple[RootEmitter, ...] = (
     SPLIT_SINGLE_TOKEN_RANK1_ROOT,
     FIXED_TOKEN_RANK1_ROOT,
     WARP_MMA_GEMM_ROOT,
+    SIMT_GEMV_ROOT,
     ATTENTION_FLASH_ROOT,
     COMPUTED_FRAGMENT_ROOT,
 )

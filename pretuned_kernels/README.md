@@ -6,9 +6,10 @@ points for common kernel patterns while also being runnable examples for people
 who want to quickly try Helion.
 
 The checked-in heuristics let these kernels run immediately without online
-autotuning. Each entry below lists its supported NVIDIA architectures. The
-tables cover H100, B200 and GB300, and seven SM120 entries target RTX 50xx
-and RTX PRO Blackwell GPUs. Helion picks the matching file at runtime.
+autotuning. Each entry below lists its supported hardware. The
+tables cover H100, B200 and GB300, seven SM120 entries target RTX 50xx
+and RTX PRO Blackwell GPUs, and one (mxfp4_gemm) targets AMD MI350X. Helion
+picks the matching file at runtime.
 To use an entry in your own code, copy its local
 `_helion_aot_*` heuristic along with the kernel. Example-based wrappers
 also import `pretuned_kernels/_example_kernel.py` and load their kernel
@@ -36,7 +37,8 @@ pretuned_kernels/
 ├── vector_add/
 │   ├── vector_add.py                          # the kernel + main()
 │   ├── _helion_aot_vector_add_cuda_sm100.py   # B200 heuristic
-│   └── _helion_aot_vector_add_cuda_sm90.py    # H100 heuristic
+│   ├── _helion_aot_vector_add_cuda_sm90.py    # H100 heuristic
+│   └── vector_add.launches.b200.json          # what main() compiles on a B200
 ├── softmax/
 ├── layer_norm/
 ├── rms_norm/
@@ -48,6 +50,7 @@ pretuned_kernels/
 ├── grouped_gemm_deepgemm/            # B200 grouped BF16 vs DeepGEMM + cuBLAS
 ├── nvfp4_gemv/                       # B200 Triton NVFP4 (W4A4 / W4A16) decode GEMV
 ├── nvfp4_gemv_cute/                  # B200 Helion CuTe NVFP4 decode GEMV
+├── mxfp4_gemm/                       # MI350X Triton packed MXFP4 dense GEMM
 ├── mxfp8_gemm/                       # B200 Triton packed MXFP8 dense GEMM
 ├── mxfp8_gemm_cute/                  # B200 Helion CuTe packed MXFP8 dense GEMM
 ├── mxfp8_gemm_sm120/                 # SM120 CuTe MXFP8 GEMM (warp block-scaled MMA)
@@ -58,9 +61,12 @@ pretuned_kernels/
 ├── int4_int8_gate_up_cute/           # RTX 50-series (sm120) CuTe int4 x int8 gate/up + SiLU-and-mul
 ├── bf16_kv_prefill_attention_cute/   # RTX 50-series (sm120) CuTe prefill attention over a BF16 KV pool
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
+├── rms_norm_fwd_cute/                # GB300 BF16 RMSNorm forward from examples/rms_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
+├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
-├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels
+├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
+├── bmm_cute/                         # GB300 BF16 batch matrix multiplication from examples/bmm.py
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -106,6 +112,8 @@ discovery files.
 | Kernel | Shape sweep | Reference baseline |
 |---|---|---|
 | `vector_add` | `2**i for i in range(19, 29)` | `x + y` |
+| `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
+| `rms_norm_fwd_cute` | GB300 BF16 RMSNorm with saved inverse RMS, using the same four input shapes as `sum_cute` | PyTorch, Inductor, Helion Triton and Quack when installed (`quack-kernels==0.6.5` for the measured configs) |
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
 | `rms_norm` | TritonBench `(M=2048, H)` default + NPOT shapes + realistic LLM hidden-size and production-style shapes | `F.rms_norm` |
@@ -118,18 +126,20 @@ discovery files.
 | `scale_mm_cute` | Skinny-M FP8 decode + decoder-layer FP8 W8A8 serving `(M, K, N)` shapes (B200 CuTe backend only) | `torch._scaled_mm` (rowwise) + vLLM CUTLASS |
 | `grouped_gemm` | Seven CUTLASS-example-derived heterogeneous FP16 grouped-NT cases (3--4 GEMMs, including M/N tails; B200 CuTe only) | pinned NVIDIA CUTLASS CuTeDSL kernel |
 | `grouped_gemm_deepgemm` | Eight official DeepGEMM BF16 grouped-NT shapes with deterministic heterogeneous per-group M (B200 CuTe only) | pinned DeepGEMM `m_grouped_bf16_gemm_nt_contiguous` + CUDA's `cublasGemmGroupedBatchedEx` |
-| `dist_moe` | The 362 bindings of Dist-MoE's 59 Helion kernels captured on a GB300 in two-rank BF16, MXFP8 and NVFP4 inference and training. Searches selected the configs for 282 bindings. The other 80 bindings used declared or default configs. The current presets include a later BF16 decode W2 pipeline retune. `main()` checks and times the 100 bindings of the 8 BF16 grouped projection and SwiGLU gate kernels with an eager reference (CuTe only). | eager PyTorch programs of those 8 kernels (`_dist_moe_ref_*.py`) |
+| `dist_moe` | Two-rank BF16 and MXFP8 training and inference, plus NVFP4 inference, with [GB300 presets](dist_moe/_helion_aot_dist_moe_cuda_sm103.py) for CuTe. `main()` reports how many bindings have eager references. | eager PyTorch programs (`_dist_moe_ref_*.py`) |
 | `nvfp4_gemv` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes (Llama-3 / Qwen projections), W4A4 + W4A16 (B200 Triton backend) | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `nvfp4_gemv_cute` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes, W4A4 + W4A16, using Helion kernels compiled with the CuTe backend on B200 | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `mxfp8_gemm` | Six decode-to-prefill MXFP8 dense GEMM `(M, N, K)` shapes, M from 1 to 1024, E8M0 scales packed four per int32 word in DeepGEMM's MN-major layout (B200 Triton backend) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
 | `mxfp8_gemm_cute` | The same shapes and packed scales, using the same kernel compiled with the CuTe backend on B200 | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
 | `mxfp8_gemm_sm120` | An ExecuTorch NVFP4 LLM's attention projections, `(N, K)` = (8704, 6656) and (6656, 4096), at `M` = 16, 512 and 4096 (SM120 CuTe only) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) |
 | `nvfp4_gemm_sm120` | The same model's MLP projections, `(N, K)` = (19968, 6656) and (6656, 19968), at `M` = 16, 512 and 4096 (SM120 CuTe only) | `torch._scaled_mm` (cuBLASLt NVFP4) and an in-place multiply by the row and tensor scales |
+| `mxfp4_gemm` | The same MLP projection shapes as `nvfp4_gemm_sm120`, in MXFP4: E2M1 packed two codes per byte with plain row-major E8M0 bytes per 32 codes (MI350X Triton backend, native `v_mfma_scale`) | BF16 `torch.matmul` over the dequantized operands |
 | `w4a8_gemm_sm120` | The attention projections of `mxfp8_gemm_sm120`, with the weight in NVFP4 (SM120 CuTe only) | `torch._scaled_mm` (cuBLASLt MXFP8) on the weight decoded to MXFP8 beforehand, and an in-place multiply by the per-column scale |
 | `nvfp4_kv_attention_sm120` | The same model's prefill attention, 32 q / 2 kv heads of 128, 4096 queries: sliding (2048-key window, 6143-slot ring) and global (8192-position cache) layers at kv_len 4096 and 8192 (SM120 CuTe only) | `scaled_dot_product_attention` with a boolean mask and compiled `flex_attention` with a block mask, over a BF16 copy of the decoded cache |
 | `int4_int8_gemm_cute` | Prefill linears `(M, N, K)` at M 4096 / 1024, 4-bit weights with a scale and an FP16 offset per 256 K values, per-token INT8 activations (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` of the dequantized operands |
 | `int4_int8_gate_up_cute` | The fused gate/up projection `(M, F, K)` of the same formats, with the SiLU-and-mul epilogue (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` then `F.silu(gate) * up` |
 | `bf16_kv_prefill_attention_cute` | Prefill chunks of 4096 rows of one sequence over a BF16 KV pool in the batched-sequence layout (32 q / 2 kv heads, D 128): a sliding layer (window 2048 over a 6143-row ring) at kv_end 4096 and 8192, a global layer (a 16384-row history) at kv_end 4096, 8192 and 16384 (RTX 50-series CuTe only) | PyTorch SDPA (flash or memory-efficient with the bottom-right causal mask where the mask is causal only, memory-efficient with a boolean mask built once where the window cuts keys) + compiled flex attention, over the visible keys gathered once outside the timed region, each checked against the fp32 reference |
+| `bmm_cute` | GB300 BF16 batch of 16 matrix products, M=512, N=768, K=1024, with contiguous or transposed right operands | PyTorch and Inductor |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |
@@ -163,7 +173,7 @@ discovery files.
 | `gemma4_a4b_moe` | Gemma 4 26B-A4B BF16 batch-1 MoE | vLLM Gemma 4 router + fused MoE with default backend selection |
 | `gemma4_a4b_moe_cute` | Gemma 4 26B-A4B, batch one, three routes on a 148-SM B200 | Shipped Helion Triton preset, using the same inputs and cold-L2 CUDA graph timer |
 
-The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200` (or `gb300` on a GB300; no GB300 benchmark job runs it yet). The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
+The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200` (use `--hardware gb300` on a GB300 runner). The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
 
 Importing the Triton or B200 entry leaves the GB300 structural policy unselected.
 An explicit lookup of `flash_mla_cute_gb300` constructs its fixed kernel and
@@ -439,3 +449,57 @@ See the [Ahead-of-Time (AOT) Heuristic Tuning](../docs/deployment_autotuning.md#
 section of `docs/deployment_autotuning.md` for the end-to-end workflow,
 runner CLI, generated artifacts, and runtime fallback rules — including
 a worked "Pretuning a kernel for new hardware" walkthrough.
+
+## Launch records
+
+Register a benchmark in `KERNELS` in [run.py](run.py) to include it in the
+nightly and manual sweeps. Those sweeps time the checked-in configs against
+the named baselines on GPUs with a matching heuristic. The Pretuned dashboard
+tracks results over time. Registration adds no performance job to pull requests.
+
+To check a compiler change locally, run the following from the repository root.
+
+```bash
+python scripts/pretuned_codegen.py compare --kernels softmax
+python scripts/pretuned_codegen.py compare
+```
+
+The CPU comparison replays recorded launches against the merge base with
+`origin/main`. A record file has one entry per distinct compilation. Each
+entry stores the kernel function, argument shapes, layouts, aliasing, small
+integer tables, inference mode and config. Repeated launches can share an entry.
+
+`IDENTICAL` means the comparable launches had the same generated source
+and Helion dependencies. `DIFFERENT` identifies changes in source, dependencies
+or rendering. Inspect those kernels and time them on their target GPU.
+`INCOMPLETE` means the comparison could not finish or no launch rendered.
+Read the coverage notes for missing, partial or stale records. The CPU check
+cannot verify results, speed or a fresh autotuner choice.
+
+Record on the actual target GPU when adding a kernel or changing its module,
+benchmark or heuristic. The comparison defaults to B200 records. Use
+`--hardware gb300` to compare GB300 records separately.
+
+```bash
+scripts/gpu_board.py run -n 1 --purpose "record softmax" -- \
+    env -u HELION_BACKEND python scripts/pretuned_codegen.py record --kernels softmax
+```
+
+`record` runs the benchmark and needs the same dependencies. It passes
+`HELION_CUTLASS_GROUPED_GEMM_SOURCE` and `HELION_DEEPGEMM_ROOT` to the
+worker for the external baselines. It rejects `HELION_BACKEND` and
+`HELION_HEURISTIC_DIR` overrides and clears other `HELION_*` settings
+from the shell to reproduce the nightly defaults. If a benchmark stops,
+inspect the record for partial results before checking it in.
+
+Only B200 and GB300 have CPU models. On those GPUs, `record` also checks
+each launch on CPU. `cpu_matches_device` tells you whether the rendered
+source matches what the GPU compiled. If rendering fails, `cpu_renders`
+is false. Other GPUs can produce records, but `compare` cannot replay them yet.
+
+The record tracks kernel definitions, matching heuristics, JSON binding
+tables and benchmark imports from the checkout outside `helion/`. Changes
+to a preset factory under `helion/` can go unnoticed because replay uses
+the saved settings. Refresh the record when changing how a factory builds
+its presets. The staleness check excludes the runner and recorder themselves.
+`compare` also reports new heuristic files and missing records.

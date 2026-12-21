@@ -17,17 +17,25 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.metal import mpp_support
+from helion._compiler.metal.fragment_matmul_heuristic import (
+    MetalFragmentMatmulHeuristic,
+)
+from helion._compiler.metal.fragment_mma import TILE_PREFIX
 from helion._compiler.metal.fragment_mma import _max_offset
+from helion._compiler.metal.nax_matmul_heuristic import MetalNaxMatmulHeuristic
 from helion._compiler.metal.search_surface import kernel_facts
 from helion._compiler.metal.search_surface import matmul_choices
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import addmm_k_loop
+from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
 from helion._testing.metal_fragment import fp8_rows
+from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
+from helion._testing.metal_fragment import fragment_transposed
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import nvfp4_cpu_args
 from helion._testing.metal_fragment import nvfp4_rows
@@ -237,13 +245,14 @@ class TestFragmentConfig(unittest.TestCase):
     def test_search(self) -> None:
         """The search tries ``metal_matmul`` over every lowering that applies,
         from fragment seeds beside the MPP default, which leaves the key out,
-        and ``metal_tabulate_max_entries`` at the caps that admit the kernel's
-        tables, on one SIMD group and on four splitting the K loop
-        (``num_warps``, which the search keeps), and on four splitting its
-        rows (``metal_fragment_row_split``; eight don't take whole fragments
-        of its 48); a matmul the fragment run
-        can't lower searches MPP and the scalar contraction, without tables,
-        and a kernel with no matmul has neither field."""
+        ``metal_tabulate_max_entries`` at the caps that admit the kernel's
+        tables, ``metal_fragment_native_dtype`` on non-NAX kernels with
+        matching 16-bit operands, on one SIMD group and on four splitting the
+        K loop (``num_warps``, which the search keeps), and on four splitting
+        its rows (``metal_fragment_row_split``; eight don't take whole
+        fragments of its 48); a matmul the fragment run can't lower searches
+        MPP and the scalar contraction, without tables, and a kernel with no
+        matmul has neither field."""
         spec = nvfp4_rows.bind(nvfp4_cpu_args()).config_spec
         field = spec._flat_fields()["metal_matmul"]
         assert isinstance(field, EnumFragment)
@@ -263,6 +272,7 @@ class TestFragmentConfig(unittest.TestCase):
                     c.config.get("range_num_stages"),
                     c.config.get("num_warps"),
                     c.config.get("metal_fragment_row_split"),
+                    c.config.get("metal_fragment_native_dtype"),
                 )
                 for c in spec.autotune_seed_configs()
             ],
@@ -272,10 +282,10 @@ class TestFragmentConfig(unittest.TestCase):
                 # N's 48 rows (the group is transposed, so its rows are N's),
                 # its activation staged and loaded a tile ahead, MPP's
                 # default, then the other seeds.
-                ("fragment", None, [2], 1, 4),
-                (None, None, None, 4, None),
+                ("fragment", None, [2], 1, 4, None),
+                (None, None, None, 4, None, None),
                 *(
-                    (*knobs, num_warps, None)
+                    (*knobs, num_warps, None, None)
                     for num_warps in (1, 4)
                     for knobs in (
                         ("fragment", None, None),
@@ -284,6 +294,8 @@ class TestFragmentConfig(unittest.TestCase):
                         ("fragment", 16, [2]),
                     )
                 ),
+                ("fragment", None, None, 1, None, True),
+                ("fragment", None, None, 4, None, True),
             ],
         )
         # The search keeps a fragment config's SIMD groups, which split its
@@ -812,7 +824,13 @@ class TestFragmentConfig(unittest.TestCase):
                 kernel.bind(args).to_code(config)
 
     def test_factored_k(self) -> None:
-        """int4_gemm's K held as per-thread parts raises."""
+        """int4_gemm's K held as per-thread parts (two codes to a byte) runs
+        on fragments, the accumulator not transposed; on the 16x16 atom a
+        lane's B rows are the two codes of one byte
+        (``FragmentAtom.side_decls``' ``kperm``), and the activation's
+        widened view takes the same K order, unmasked over whole K tiles.
+        ``metal_fragment_stage`` copies no tile of it (a tile's loads take K
+        in natural order)."""
         matmul_bf16_int4 = helion.kernel(
             import_example("int4_gemm").matmul_bf16_int4.fn,
             backend="metal",
@@ -820,9 +838,233 @@ class TestFragmentConfig(unittest.TestCase):
         )
         a = torch.randn(16, 128, dtype=torch.bfloat16)
         b = torch.randint(-128, 127, (64, 64), dtype=torch.int8)
-        message = f"{REFUSED} a matmul over a K held as per-thread parts"
-        with self.assertRaisesRegex(exc.BackendUnsupported, re.escape(message)):
-            matmul_bf16_int4.bind((a, b)).to_code(fragment_config([16, 16, 16]))
+        for nax in (False, True):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                msl = render_msl(
+                    matmul_bf16_int4, (a, b), fragment_config([32, 16, 32])
+                )
+                self.assertFalse(fragment_transposed(msl))
+                self.assertEqual("2 * _fm + ((_fi >> 2) & 1)" in msl, nax)
+                self.assertEqual(
+                    "4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)" in msl, nax
+                )
+                # Each element picks its byte's code by the parity of its K
+                # position.
+                self.assertIn("(_e_k % 2) == 0", msl)
+                self.assertNotIn("_helion_masked(A[", msl)
+                staged = render_msl(
+                    matmul_bf16_int4,
+                    (a, b),
+                    fragment_config([32, 16, 32], metal_fragment_stage=True),
+                )
+                self.assertNotIn(TILE_PREFIX, staged)
+                # The fragment seeds' K tiles fit the 8x8 atom's 16 steps in
+                # the op's K, two positions per index of the packed K block
+                # (at K = 512 a 128-wide packed tile would take 32), and
+                # half of that.
+                wide = (a.repeat(1, 4), b.repeat(4, 1))
+                bound = matmul_bf16_int4.bind(wide)
+                seeds = heuristic_seeds(MetalFragmentMatmulHeuristic, bound)
+                tiles = {s.config["block_sizes"][0]: s for s in seeds}
+                self.assertEqual(set(tiles), {64, 32})
+                for seed in tiles.values():
+                    render_msl(matmul_bf16_int4, wide, seed)
+                self.assertTrue(
+                    any(
+                        s.config.get("metal_matmul") == "fragment"
+                        for s in bound.config_spec.autotune_seed_configs()
+                    )
+                )
+                # At one row and past 32 neither the heuristic nor the search
+                # surface seeds fragments: the scalar lowering's seeds serve
+                # the mat-vec, MPP's the larger products.
+                for rows in (1, 64):
+                    x = wide[0][:1].expand(rows, -1).contiguous()
+                    other = matmul_bf16_int4.bind((x, wide[1]))
+                    self.assertEqual(
+                        heuristic_seeds(MetalFragmentMatmulHeuristic, other), []
+                    )
+                    self.assertFalse(
+                        any(
+                            s.config.get("metal_matmul") == "fragment"
+                            for s in other.config_spec.autotune_seed_configs()
+                        )
+                    )
+        # Nor does the 16x16 atom's large-matmul heuristic, which seeds a
+        # row-split fragment config at 256 x 512 x 256 when K is held whole
+        # (a fresh kernel: a bound kernel keeps the atom it was bound under).
+        with fragment_atom(True):
+            large = helion.kernel(
+                import_example("int4_gemm").matmul_bf16_int4.fn,
+                backend="metal",
+                static_shapes=True,
+            ).bind(
+                (
+                    torch.randn(256, 512, dtype=torch.bfloat16),
+                    torch.randint(-128, 127, (256, 256), dtype=torch.int8),
+                )
+            )
+            self.assertTrue(kernel_facts(large.config_spec).fragment_nax)
+            self.assertEqual(heuristic_seeds(MetalNaxMatmulHeuristic, large), [])
+
+    def test_native_dtype(self) -> None:
+        """``metal_fragment_native_dtype`` keeps matching 16-bit operand dtypes
+        in 8x8 fragments (``simdgroup_matrix<half/bfloat, 8, 8>``) and enables
+        fragment-by-fragment order on native 16-bit few-row transposed views;
+        default False keeps ``simdgroup_float8x8``."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def q_mm(x: torch.Tensor, w: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    deq = w[tile_n, tile_k].to(x.dtype) * sc[tile_n, None]
+                    acc = torch.addmm(acc, x[tile_m, tile_k], deq.T)
+                out[tile_m, tile_n] = acc
+            return out
+
+        for dtype, msl_t in ((torch.float16, "half"), (torch.bfloat16, "bfloat")):
+            with self.subTest(dtype=dtype), fragment_atom(False):
+                args = (
+                    torch.zeros(8, 128, dtype=dtype),
+                    torch.zeros(64, 128, dtype=torch.int8),
+                    torch.ones(64, dtype=dtype),
+                )
+                bound = q_mm.bind(args)
+                spec = bound.config_spec
+                field = spec._flat_fields()["metal_fragment_native_dtype"]
+                assert isinstance(field, EnumFragment)
+                self.assertEqual(field.choices, (False, True))
+                self.assertNotIn(
+                    "metal_fragment_native_dtype", spec.default_config().config
+                )
+                with self.assertRaisesRegex(
+                    exc.InvalidConfig, "metal_fragment_native_dtype must be a bool"
+                ):
+                    spec.normalize(
+                        fragment_config([8, 32, 64], metal_fragment_native_dtype=1)
+                    )
+                mpp_cfg = helion.Config(
+                    block_sizes=[8, 32, 64],
+                    metal_matmul="mpp",
+                    metal_fragment_native_dtype=True,
+                )
+                spec.normalize(mpp_cfg)
+                self.assertNotIn("metal_fragment_native_dtype", mpp_cfg.config)
+                default_msl = render_msl(q_mm, args, fragment_config([8, 32, 64]))
+                self.assertIn("simdgroup_float8x8 _frag_a[", default_msl)
+                native_msl = render_msl(
+                    q_mm,
+                    args,
+                    fragment_config([8, 32, 64], metal_fragment_native_dtype=True),
+                )
+                self.assertIn(f"simdgroup_matrix<{msl_t}, 8, 8> _frag_a[", native_msl)
+                self.assertIn(f"simdgroup_matrix<{msl_t}, 8, 8> _frag_b0[", native_msl)
+                self.assertEqual(
+                    "simdgroup_barrier(mem_flags::mem_none);" in native_msl,
+                    dtype == torch.bfloat16,
+                )
+
+    def test_additive_fold_split(self) -> None:
+        """An additive folded per-K-tile product splits its K loop over
+        ``num_warps`` SIMD groups and combines the fold accumulator; a
+        non-additive fold (scaling the carry) stays refused."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def additive_fold(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            sc: torch.Tensor,
+            bias: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    q = w[tile_n, tile_k].to(torch.float16)
+                    d = hl.dot(x[tile_m, tile_k], q.T, out_dtype=torch.float32)
+                    g = tile_k.begin // 64
+                    acc = acc + d * sc[g, tile_n][None, :] + bias[g, tile_n][None, :]
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def scaling_fold(
+            x: torch.Tensor, w: torch.Tensor, alpha: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    q = w[tile_n, tile_k].to(torch.float16)
+                    d = hl.dot(x[tile_m, tile_k], q.T, out_dtype=torch.float32)
+                    g = tile_k.begin // 64
+                    acc = acc * alpha[g, tile_n][None, :] + d
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def alpha_fold(
+            x: torch.Tensor, w: torch.Tensor, sc: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    q = w[tile_n, tile_k].to(torch.float16)
+                    d = hl.dot(x[tile_m, tile_k], q.T, out_dtype=torch.float32)
+                    g = tile_k.begin // 64
+                    acc = torch.add(d * sc[g, tile_n][None, :], acc, alpha=2.0)
+                out[tile_m, tile_n] = acc
+            return out
+
+        with fragment_atom(False):
+            args = (
+                torch.zeros(8, 256, dtype=torch.float16),
+                torch.zeros(64, 256, dtype=torch.int8),
+                torch.ones(4, 64, dtype=torch.float32),
+                torch.zeros(4, 64, dtype=torch.float32),
+            )
+            bound = additive_fold.bind(args)
+            facts = kernel_facts(bound.config_spec)
+            self.assertTrue(facts.fragment_splits)
+            self.assertEqual(len(facts.fragment_blocks), 1)
+            msl = render_msl(
+                additive_fold,
+                args,
+                fragment_config(
+                    [8, 32, 64],
+                    num_warps=4,
+                    metal_fragment_native_dtype=True,
+                ),
+            )
+            self.assertIn("simdgroup_matrix<half, 8, 8> _frag_a[", msl)
+            self.assertIn("_frag_split[", msl)
+            self.assertIn("acc[0].thread_elements()[0] +=", msl)
+            s_args = args[:3]
+            for non_additive in (scaling_fold, alpha_fold):
+                with self.subTest(kernel=non_additive.fn.__name__):
+                    s_bound = non_additive.bind(s_args)
+                    s_facts = kernel_facts(s_bound.config_spec)
+                    self.assertFalse(s_facts.fragment_splits)
+                    self.assertEqual(s_facts.fragment_blocks, ())
+                    with self.assertRaisesRegex(
+                        exc.BackendUnsupported, "a fragment K loop split"
+                    ):
+                        render_msl(
+                            non_additive,
+                            s_args,
+                            fragment_config([8, 32, 64], num_warps=4),
+                        )
 
 
 if __name__ == "__main__":

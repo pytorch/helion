@@ -370,7 +370,7 @@ def _check_indexers(free: set[int], subscript: list[object], what: str) -> None:
     if not env.should_broadcast_tensor_indexers(subscript):
         return
     tensors = [k for k in subscript if isinstance(k, torch.Tensor)]
-    if len(tensors) > 1 and all(t.ndim == 1 for t in tensors):
+    if env.tensor_indexers_are_cartesian(tensors):
         return
     joint = env.tensor_indexer_broadcast_shape(tensors)
     for tensor in tensors:

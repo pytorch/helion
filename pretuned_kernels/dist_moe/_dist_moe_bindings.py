@@ -1,43 +1,10 @@
-"""The stored bindings of Dist-MoE's Helion kernels, and what an entry does
-with them.
-
-A binding is one autotune problem of a kernel of
-``benchmarks/cute/dist_moe/kernels``: the kernel, the settings it was compiled
-with, and the layout of every argument (``signature``).  ``bindings/<module>.json``
-holds the layouts captured from Dist-MoE's benchmark cells on a GB300 and
-the current preset for each binding. A table records the following fields.
-
-- ``kernel`` names an entry in the table's ``kernels`` object. ``settings``
-  and ``config`` are indices into the corresponding lists.
-- ``storages``: the bytes of every argument storage and its address modulo a
-  page; ``tensors``: dtype, shape, strides, storage offset and storage of every
-  tensor argument, and the values of the small integer tensors a kernel reads
-  its layout from (``values``; a slot that held a device address is zero and
-  listed under ``pointers``);
-- ``args``: the arguments in order: a tensor by index, a scalar by value, a
-  device address by the bytes of the allocation behind it;
-- ``cell`` and ``regime`` identify the original benchmark cell and its cache
-  regime. A later preset update retains both.
-
-``signature`` reads the same facts from the arguments of a call, so a lookup
-finds the binding of a call without its contents (``Table.find``);
-``Arguments`` makes arguments with a binding's layout on a device, zero but
-for the stored integers.
-"""
+"""Rebuild captured Dist-MoE arguments and run their eager references."""
 
 from __future__ import annotations
 
-import copy
-import dataclasses
-import functools
-import hashlib
-import importlib
 import inspect
 from itertools import starmap
-import json
 import mmap
-from pathlib import Path
-import textwrap
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import ClassVar
@@ -45,257 +12,16 @@ from typing import ClassVar
 import numpy
 import torch
 
-import helion
+from helion.dist_moe._bindings import _RESIDUE
+from helion.dist_moe._bindings import Binding as Binding
+from helion.dist_moe._bindings import function
+from helion.dist_moe._bindings import signature
 from helion.language.constexpr import ConstExpr
-from helion.runtime.kernel import Kernel
-from helion.runtime.ref_mode import RefMode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from collections.abc import Iterator
-    from collections.abc import Sequence
 
-PACKAGE = "benchmarks.cute.dist_moe.kernels"
-TABLES = Path(__file__).with_name("bindings")
-MODULES = tuple(sorted(path.stem for path in TABLES.glob("helion_*.json")))
 PAGE = 4096
-# An integer argument at or beyond this is a device address: a binding keeps
-# its residue, not its value.
-_WIDE_INT = 1 << 32
-# The residue of an address that a binding depends on.
-_RESIDUE = 256
-
-
-@dataclasses.dataclass(frozen=True, eq=False)
-class Binding:
-    """One stored binding (a row of ``bindings/<module>.json``)."""
-
-    module: str
-    kernel: str
-    binding: str
-    cell: str
-    regime: str
-    settings: dict[str, Any]
-    config: dict[str, Any]
-    source_sha256: str
-    storages: tuple[dict[str, int], ...]
-    tensors: tuple[dict[str, Any] | None, ...]
-    args: tuple[dict[str, Any], ...]
-
-    @property
-    def name(self) -> str:
-        """``<module>.<kernel>``, the name references are registered under."""
-        return f"{self.module}.{self.kernel}"
-
-    @property
-    def nbytes(self) -> int:
-        """The bytes ``Arguments`` allocates for the arguments."""
-        return sum(row["nbytes"] for row in self.storages) + sum(
-            node["nbytes"] for node in self.args if node["t"] == "address"
-        )
-
-    @property
-    def has_pointers(self) -> bool:
-        """Whether an integer tensor of the binding held device addresses:
-        ``Arguments`` leaves those slots zero, and a kernel must not be launched
-        before they point at memory."""
-        return any(row is not None and "pointers" in row for row in self.tensors)
-
-    @functools.cached_property
-    def signature(self) -> tuple[object, ...]:
-        """``signature`` of what ``Arguments`` makes, from the table."""
-        seen: list[tuple[object, int, int]] = []
-        return tuple(self._row(node, seen) for node in self.args)
-
-    def _row(
-        self, node: dict[str, Any], seen: list[tuple[object, int, int]]
-    ) -> tuple[object, ...]:
-        kind = node["t"]
-        if kind == "constexpr":
-            return self._row(node["v"], seen)
-        if kind == "tensor":
-            row = self.tensors[node["id"]]
-            assert row is not None
-            dtype = getattr(torch, row["dtype"])
-            start = self.storages[row["storage"]]["residue"] + (
-                row["offset"] * dtype.itemsize
-            )
-            return _tensor_row(
-                seen,
-                dtype,
-                tuple(row["shape"]),
-                tuple(row["strides"]),
-                start,
-                row["storage"],
-                row["offset"] == 0,
-            )
-        if kind == "address":
-            return ("address", (node["residue"] + node["offset"]) % _RESIDUE)
-        if kind == "none":
-            return ("none",)
-        if kind == "float":
-            return ("float", node["v"])
-        assert kind in ("bool", "int"), kind
-        return (kind, node["v"])
-
-
-def _tensor_row(
-    seen: list[tuple[object, int, int]],
-    dtype: torch.dtype,
-    shape: tuple[int, ...],
-    strides: tuple[int, ...],
-    start: int,
-    storage: object,
-    starts_storage: bool,
-) -> tuple[object, ...]:
-    """A tensor argument's row of a signature.  ``seen`` holds the storage and
-    the byte window of every earlier tensor of the call."""
-    extent = 0
-    if all(shape):
-        reach = sum((n - 1) * s for n, s in zip(shape, strides, strict=True))
-        extent = dtype.itemsize * (1 + reach)
-    if not extent:
-        storage = None
-    shared = [
-        i for i, row in enumerate(seen) if storage is not None and row[0] == storage
-    ]
-    overlaps = tuple(
-        i for i in shared if seen[i][1] < start + extent and start < seen[i][2]
-    )
-    seen.append((storage, start, start + extent))
-    return (
-        "tensor",
-        str(dtype),
-        shape,
-        strides,
-        start % _RESIDUE,
-        starts_storage,
-        shared[0] if shared else None,
-        overlaps,
-    )
-
-
-def signature(args: Sequence[object]) -> tuple[object, ...]:
-    """What a binding depends on in the arguments of a call: per tensor its
-    dtype, shape, strides, address modulo 256, whether it starts its storage,
-    and the earlier tensors that share its storage or overlap it; a scalar by
-    value; an integer of 2**32 or more (a device address) by its residue
-    modulo 256.  Not the contents of a tensor, nor the device."""
-    seen: list[tuple[object, int, int]] = []
-    rows: list[tuple[object, ...]] = []
-    for value in args:
-        if isinstance(value, ConstExpr):
-            value = value.value
-        if isinstance(value, torch.Tensor):
-            rows.append(
-                _tensor_row(
-                    seen,
-                    value.dtype,
-                    tuple(value.shape),
-                    tuple(value.stride()),
-                    value.data_ptr(),
-                    value.untyped_storage().data_ptr() if value.numel() else None,
-                    value.storage_offset() == 0,
-                )
-            )
-        elif value is None:
-            rows.append(("none",))
-        elif type(value) is bool:
-            rows.append(("bool", value))
-        elif type(value) is int:
-            if -_WIDE_INT < value < _WIDE_INT:
-                rows.append(("int", value))
-            else:
-                rows.append(("address", value % _RESIDUE))
-        elif type(value) is float:
-            rows.append(("float", value.hex()))
-        else:
-            raise TypeError(
-                f"no binding for an argument of type {type(value).__name__}"
-            )
-    return tuple(rows)
-
-
-@functools.cache
-def load(module: str) -> tuple[Binding, ...]:
-    """The stored bindings of one kernel module."""
-    table = json.loads((TABLES / f"{module}.json").read_text())
-    return tuple(
-        Binding(
-            module=module,
-            kernel=row["kernel"],
-            binding=row["binding"],
-            cell=row["cell"],
-            regime=row["regime"],
-            settings=table["settings"][row["settings"]],
-            config=table["configs"][row["config"]],
-            source_sha256=table["kernels"][row["kernel"]],
-            storages=tuple(row["storages"]),
-            tensors=tuple(row["tensors"]),
-            args=tuple(row["args"]),
-        )
-        for row in table["bindings"]
-    )
-
-
-def bindings() -> Iterator[Binding]:
-    """Every stored binding, by module and kernel."""
-    for module in MODULES:
-        yield from load(module)
-
-
-class Table:
-    """The stored bindings behind one heuristic file."""
-
-    def __init__(self) -> None:
-        self.rows = tuple(bindings())
-        self._by_call = {(row.name, row.signature): row for row in self.rows}
-        assert len(self._by_call) == len(self.rows)
-
-    def find(self, kernel: str, *args: object) -> Binding | None:
-        """The stored binding of a call of ``kernel`` (``<module>.<kernel>``)
-        with the complete positional arguments ``args``, or None."""
-        return self._by_call.get((kernel, signature(args)))
-
-    def config(self, kernel: str, *args: object) -> dict[str, object] | None:
-        """The stored config of a call of ``kernel``, or None."""
-        binding = self.find(kernel, *args)
-        return None if binding is None else copy.deepcopy(binding.config)
-
-
-def function(module: str, kernel: str) -> Callable[..., object]:
-    """The kernel's function in ``benchmarks/cute/dist_moe/kernels``."""
-    attr = getattr(importlib.import_module(f"{PACKAGE}.{module}"), kernel)
-    return attr.fn if isinstance(attr, Kernel) else attr
-
-
-@functools.cache
-def _kernel(module: str, kernel: str, settings: str, config: str) -> Kernel:
-    fn = function(module, kernel)
-    values = json.loads(settings)
-    values["ref_mode"] = RefMode(values["ref_mode"])
-    return helion.kernel(fn, config=helion.Config(**json.loads(config)), **values)
-
-
-def kernel_of(binding: Binding) -> Kernel:
-    """The binding's kernel: its function compiled with the binding's settings
-    and stored config.  The function's text is part of the binding: a config
-    was selected for one program, and an edited function is another."""
-    source = textwrap.dedent(
-        inspect.getsource(function(binding.module, binding.kernel))
-    )
-    if hashlib.sha256(source.encode()).hexdigest() != binding.source_sha256:
-        raise RuntimeError(
-            f"{binding.name} is not the function its stored configs were selected "
-            "for; the tables under pretuned_kernels/dist_moe/bindings need new "
-            "searches"
-        )
-    return _kernel(
-        binding.module,
-        binding.kernel,
-        json.dumps(binding.settings, sort_keys=True),
-        json.dumps(binding.config, sort_keys=True),
-    )
 
 
 class _Bytes:
@@ -402,6 +128,9 @@ class Arguments:
     def holds_pointers(self, name: str) -> bool:
         """Whether the argument ``name`` is a tensor of device addresses (it
         differs between two builds of one binding)."""
+        reference = REFERENCES.get(self.binding.name)
+        if reference is not None and name in reference.pointer_fields:
+            return True
         node = self.binding.args[self.names.index(name)]
         while node["t"] == "constexpr":
             node = node["v"]
@@ -439,6 +168,8 @@ class Reference:
     tolerance: ClassVar[dict[str, tuple[float, float]]] = {}
     #: Whether ``fill`` writes the binding's pointer slots.
     writes_pointers = False
+    #: Large pointer tables absent from the capture and their expert offsets.
+    pointer_fields: ClassVar[dict[str, str]] = {}
     #: Regions and ``extra`` tensors compared through ``views`` only.
     viewed: ClassVar[tuple[str, ...]] = ()
 
@@ -455,6 +186,16 @@ class Reference:
 
     def views(self, arguments: Arguments) -> dict[str, torch.Tensor]:
         """Typed fields of the memory named in ``viewed``, by name."""
+        return {}
+
+    def timing_binding(self, binding: Binding) -> Binding | None:
+        """The captured workload to time, or None to check the original binding only."""
+        return binding
+
+    def written_rows(self, arguments: Arguments) -> dict[str, torch.Tensor]:
+        """Boolean row masks for partially written tensors. Keys are argument
+        names or result components such as ``result0``. Rows outside a mask
+        keep their original bits."""
         return {}
 
     def written(self, arguments: Arguments, result: object) -> object:

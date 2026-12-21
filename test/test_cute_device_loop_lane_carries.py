@@ -9,18 +9,19 @@ per-lane copy) must be updated once per tile, not once per lane:
 updates the carry through a copy that the phi after the loop merges with it,
 so the nest check reads the carries through both names.  An inexact nest is
 placed like a grid body (each statement inside only the lane loops it depends
-on) or rejected when a statement cannot leave a loop that repeats it.
+on) or rejected when a statement cannot leave a loop that repeats it.  An
+update that cannot leave the lane loop but starts, in every lane, from the
+carry as it was before the tile (that copy stands ahead of the loop) repeats
+without effect and stays.
 """
 
 from __future__ import annotations
 
 import ast
 
-import pytest
 import torch
 
 import helion
-from helion import exc
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -339,17 +340,26 @@ class TestCuteDeviceLoopLaneCarries(TestCase):
         torch.testing.assert_close(count, torch.full_like(count, (128 // 16) * 4))
         torch.testing.assert_close(out, a.float() @ b.float(), rtol=1e-2, atol=5e-2)
 
-    def test_counter_in_a_per_lane_inner_loop_is_rejected(self) -> None:
+    def test_counter_in_a_per_lane_inner_loop_counts_its_trips(self) -> None:
         # The inner loop stores per lane, so it runs whole once per lane and
-        # its counter update cannot leave the lane loop.
+        # its counter update cannot leave the lane loop.  The copy holding
+        # the counter as it was before the K tile stands ahead of the lane
+        # loop, and every lane counts the inner loop's trips from it: the
+        # same value in each lane.
+        torch.manual_seed(0)
         x = torch.randn(64, 256, device=DEVICE)
-        with pytest.raises(exc.BackendUnsupported, match="loop-carried"):
-            code_and_output(
-                _per_lane_inner_loop_with_counter,
-                (x,),
-                block_sizes=[16, 32],
-                num_threads=[16, 8],
-            )
+        for num_threads in ([16, 8], [16, 4]):
+            with self.subTest(num_threads=num_threads):
+                _, (y, count) = code_and_output(
+                    _per_lane_inner_loop_with_counter,
+                    (x,),
+                    block_sizes=[16, 32],
+                    num_threads=num_threads,
+                )
+                torch.testing.assert_close(y, x * 2.0, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    count, torch.full_like(count, (256 // 32) * (64 // 16))
+                )
 
     def test_carry_assigned_in_both_branches_of_a_runtime_if(self) -> None:
         # The if-join assigns the carry a default before the ``if``; both

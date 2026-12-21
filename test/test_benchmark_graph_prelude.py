@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import sys
+from unittest import mock
 import weakref
 
+from benchmarks.cute import example_baselines as baselines
 import pytest
 import torch
 
@@ -38,6 +41,9 @@ def mock_graph_timer(monkeypatch):
                 return 3.0
 
         monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+        # (an NVIDIA build, whatever the host's: the GPU-only graph timer
+        # refuses HIP)
+        monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(benchmarking, "steady_graph_dispatch", lambda: None)
         monkeypatch.setattr(torch.cuda, "Stream", Stream)
         monkeypatch.setattr(
@@ -49,6 +55,18 @@ def mock_graph_timer(monkeypatch):
         monkeypatch.setattr(runtime, "cute_cuda_graph", capture)
 
     return install
+
+
+def test_the_gpu_only_graph_timer_refuses_hip(monkeypatch):
+    """Graph captures time on ROCm, but not the GPU-only graph timer: the
+    flush of its ``replay`` regime does nothing on HIP and its events inside
+    the graph need ROCm 7.0, so its callers (rotating input banks, the
+    handoff evaluation) keep the refusal they had."""
+    pytest.importorskip("triton")
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    with pytest.raises(RuntimeError, match="graph timer is NVIDIA-only"):
+        benchmarking.do_bench_cuda_graph(lambda: None)
 
 
 @pytest.mark.parametrize("mode", [None, "replay", "off"])
@@ -137,9 +155,180 @@ def test_graph_prelude_order_reset_and_output_lifetime(
     )
 
 
+@pytest.mark.parametrize(
+    "helper",
+    [
+        "single",
+        "batched",
+        "dispatch warm-up",
+        "a call that raises",
+        "catalogue",
+        "the graph timer's callback raises",
+        "the ROCm timer's callback raises",
+    ],
+)
+def test_a_captures_warm_up_call_waits_for_the_callers_stream(monkeypatch, helper):
+    """A capture first runs its function once on a side stream. The caller
+    may still be writing the function's inputs on the current stream, and a
+    side stream does not wait for it by itself: the side stream waits for
+    the current one, the call runs on the side stream, and the current
+    stream waits for the side one. The two timers that set up on a side
+    stream of their own (``do_bench_cuda_graph``, the ROCm cold-cache timer)
+    leave no work of a callback that raises behind either."""
+    order = []
+    entered = []
+
+    class Stream:
+        def wait_stream(self, other):
+            order.append((names[self], "waits for", names[other]))
+
+        def synchronize(self):
+            order.append((names[self], "synchronized"))
+
+    class Event:
+        def __init__(self, **kwargs):
+            pass
+
+        def record(self):
+            pass
+
+    @contextlib.contextmanager
+    def on_stream(stream):
+        entered.append(stream)
+        try:
+            yield
+        finally:
+            entered.pop()
+
+    class Graph:
+        def replay(self):
+            order.append("replay")
+
+    current = Stream()
+    names = {current: "current"}
+
+    def side_stream(device=None):
+        stream = Stream()
+        names[stream] = "side"
+        return stream
+
+    monkeypatch.setattr(benchmarking, "steady_graph_dispatch", lambda: "steady")
+    # (an NVIDIA build, whatever the host's: every capture takes a new stream
+    # where ROCm keeps one a device, and the GPU-only graph timer refuses HIP)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "Stream", side_stream)
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: current)
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda device=None: order.append("sync")
+    )
+    monkeypatch.setattr(
+        runtime, "cute_cuda_graph", lambda **kwargs: contextlib.nullcontext(Graph())
+    )
+
+    def call():
+        # where a call runs: the stream entered, else the current one
+        return ("call on", names[entered[-1]] if entered else "current")
+
+    def fn():
+        order.append(call())
+        return torch.zeros(2)
+
+    def failing():
+        fn()
+        raise RuntimeError("the warm-up call failed")
+
+    warm_up = [
+        ("side", "waits for", "current"),
+        ("call on", "side"),
+        ("current", "waits for", "side"),
+        "sync",
+    ]
+    if helper == "single":
+        replay = benchmarking._make_cudagraph_replay(fn)
+        assert order == [*warm_up, ("call on", "current"), "sync"]
+        replay()
+        assert order[-1] == "replay"
+    elif helper == "batched":
+        replay = benchmarking._make_batched_cudagraph_replay(fn, lambda: None, 2)
+        assert order == [*warm_up, *[("call on", "current")] * 2, "sync"]
+        replay()
+        assert order[-1] == "replay"
+        # the flush-only graph of a batch runs no function, and warms none up
+        # (its capture stream waits for the current one all the same)
+        order.clear()
+        benchmarking._make_batched_cudagraph_replay(None, lambda: None, 2)
+        assert order == [("side", "waits for", "current"), "sync", "sync"]
+    elif helper == "dispatch warm-up":
+        # the eager launches before the first timed graph go the same way;
+        # the launch is ``x * 2``, recorded where the multiply runs
+        multiply = torch.Tensor.__mul__
+
+        def recorded_multiply(self, other):
+            order.append(call())
+            return multiply(self, other)
+
+        monkeypatch.setattr(torch.Tensor, "__mul__", recorded_multiply)
+        kept = benchmarking._graph_warmup_launch(torch.ones(4))
+        assert torch.equal(kept, torch.full((4,), 2.0))
+        assert order == warm_up
+    elif helper == "a call that raises":
+        # what the call queued on the side stream before it raised must end
+        # before the caller's next work: the current stream waits for it all
+        # the same, and the capture is not made
+        with pytest.raises(RuntimeError, match="the warm-up call failed"):
+            benchmarking._make_cudagraph_replay(failing)
+        assert order == warm_up[:3]
+    elif helper == "catalogue":
+        # the catalogue harness's own capture warms its function up the same
+        # way (benchmarks/cute/example_baselines.py)
+        monkeypatch.setattr(baselines, "_graph_state_note", None)
+        monkeypatch.setattr(
+            torch.autograd.graph, "set_override_stale_capture_stream", lambda on: None
+        )
+        monkeypatch.setattr(baselines, "assert_correct", lambda *args, **kwargs: None)
+        monkeypatch.setattr(baselines, "_event_ms", lambda replay: 1.0)
+        result = baselines.measure_batched(fn, 1, 2, None, None, sustain_ms=0.0)
+        assert "graph_calls_error" not in result
+        assert order[: len(warm_up) + 3] == [
+            *warm_up,
+            *[("call on", "current")] * 2,
+            "sync",
+        ]
+    elif helper == "the graph timer's callback raises":
+        # the timer warms its callbacks up on a side stream that it waits for
+        # itself, also when one of them raises behind work that it queued
+        pytest.importorskip("triton")
+        monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+        monkeypatch.setattr(torch.cuda, "Event", Event)
+        with pytest.raises(RuntimeError, match="the warm-up call failed"):
+            benchmarking.do_bench_cuda_graph(failing, l2_flush_mode="off")
+        assert order == [*warm_up[:2], ("side", "synchronized")]
+    else:
+        # the ROCm cold-cache timer runs on a side stream throughout
+        # (benchmarks/rocm_utils.py). TritonBench is an optional dependency
+        # that the timer imports two names of before it starts
+        rocm_utils = pytest.importorskip("benchmarks.rocm_utils")
+        do_bench = "tritonbench.components.do_bench"
+        for name in (
+            "tritonbench",
+            "tritonbench.components",
+            do_bench,
+            f"{do_bench}.common",
+            f"{do_bench}.utils",
+        ):
+            monkeypatch.setitem(sys.modules, name, mock.MagicMock())
+        with pytest.raises(RuntimeError, match="the warm-up call failed"):
+            rocm_utils.do_bench_cudagraph_with_cache_clear(
+                failing, skip_cache_clearing=True
+            )
+        assert order == warm_up[:3]
+
+
 def test_graph_timer_rejects_per_call_bank_flush_before_capture(monkeypatch):
     pytest.importorskip("triton")
     monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(benchmarking, "steady_graph_dispatch", lambda: None)
     with pytest.raises(ValueError, match="replay or off"):
         benchmarking.do_bench_cuda_graph(lambda: None, l2_flush_mode="call")

@@ -726,7 +726,7 @@ FRAGMENT_REFUSALS: list[tuple[str, dict[str, Any], str]] = [
     (
         "subtile",
         {SUBTILE: 48},
-        r"epi_subtile_n must be one of \(None, 32, 64\), got 48",
+        r"epi_subtile_n must be one of \(None, 16, 32, 64\), got 48",
     ),
     ("groups", {GROUPS: 5}, r"epi_warp_groups must be one of \(1, 2, 3, 4\), got 5"),
     ("prefetch", {PREFETCH: -1}, r"aux_prefetch_subtiles must be in \[0, 4\], got -1"),

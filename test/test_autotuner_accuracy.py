@@ -21,9 +21,11 @@ from types import SimpleNamespace
 from typing import Callable
 from typing import Iterator
 from typing import Sequence
+from typing import cast
 import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
+import weakref
 
 import numpy as np
 import pytest
@@ -57,15 +59,29 @@ from helion.autotuner.accuracy import relative_l2_disagreement
 from helion.autotuner.accuracy import unlisted_allocator_backend
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.benchmark_job import AccuracyCheckJob
+from helion.autotuner.benchmark_job import ShapeMatchedBaselineJob
+from helion.autotuner.benchmark_job import ShapeMatchedBaselineResult
+from helion.autotuner.benchmark_job import _load_trusted_baseline_output
+from helion.autotuner.benchmark_job import _load_uncached_baseline_output
+from helion.autotuner.benchmark_job import _PrimaryBaselineLeafRef
+from helion.autotuner.benchmark_job import merge_shape_matched_baseline
+from helion.autotuner.benchmark_provider import _MAX_CACHED_SHAPE_MATCHED_BASELINES
 from helion.autotuner.benchmark_provider import _MAX_REFERENCE_BASELINE_ATTEMPTS
 from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_ATTEMPTS
+from helion.autotuner.benchmark_provider import _MAX_SHAPE_MATCHED_OOM_RETRIES
 from helion.autotuner.benchmark_provider import BASELINE_CONSISTENCY_MAX_RELATIVE_L2
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_worker import PHASE_COMPILED
+from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.finite_search import FiniteSearch
 from helion.autotuner.local_cache import _search_policy_hash
 from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.logger import AutotuningLogger
+from helion.autotuner.metrics import AutotuneMetrics
+from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.random_search import RandomSearch
+from helion.autotuner.tensor_serialization import save_tensor_tree
 import helion.language as hl
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
@@ -995,6 +1011,35 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             "Custom baseline function failed while computing baseline",
         ):
             add(*args)
+
+    def test_a_host_assert_on_an_argument_raises_from_the_autotuning_call(
+        self,
+    ) -> None:
+        """The kernel's own error for the call's arguments is raised as it is.
+
+        The baseline runs the kernel before a config is chosen.  A failed
+        ``assert`` of the host code is the caller's error, which a call that
+        does not autotune raises, and not ``InvalidConfig`` for a config
+        that failed.  A call that raises chooses no config, so the next one
+        autotunes too.
+        """
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[32]), helion.Config(block_sizes=[64])],
+            autotune_log_level=0,
+            autotune_benchmark_subprocess=False,
+        )
+        def scaled(x: torch.Tensor, n: int) -> torch.Tensor:
+            assert n >= 0, "n must not be negative"
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * n
+            return out
+
+        x = torch.randn([128], device=DEVICE)
+        for _ in range(2):
+            with self.assertRaisesRegex(AssertionError, "n must not be negative"):
+                scaled(x, -1)
 
     def test_reference_baseline_shrinks_after_hardware_rejection(self) -> None:
         """A reference config the device rejects backs off instead of aborting.
@@ -3680,6 +3725,848 @@ class TestAccuracyCheck(unittest.TestCase):
         ]
         policies = [base.cache_policy()] + [v.cache_policy() for v in variants]
         self.assertEqual(len({json.dumps(p, sort_keys=True) for p in policies}), 6)
+
+
+@pytest.mark.cpu_only
+@skipIfRefEager("Autotuning not supported in ref eager mode")
+class TestShapeMatchedBaseline(TestCase):
+    """Shape-matched accuracy baselines for kernels returning tensors sized by
+    a tuned ``hl.register_block_size``."""
+
+    @staticmethod
+    def _make_tile_partial_kernel() -> helion.Kernel:
+        @helion.kernel(static_shapes=True)
+        def _tile_partial_kernel(
+            x: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m, n = x.size()
+            bn = hl.register_block_size(n)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            part = torch.empty(
+                [m, helion.cdiv(n, bn)], dtype=torch.float32, device=x.device
+            )
+            for tm, tn in hl.tile([m, n], block_size=[None, bn]):
+                v = x[tm, tn].to(torch.float32)
+                out[tm, tn] = v.to(x.dtype)
+                part[tm, tn.id] = torch.sum(v * v, dim=-1)
+            return out, part
+
+        return _tile_partial_kernel
+
+    @staticmethod
+    def _fake_eval(
+        x: torch.Tensor, cfg: helion.Config, *, scale: float = 1.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, n = x.size()
+        bn = int(cfg.block_sizes[0])
+        part = x.reshape(m, n // bn, bn).pow(2).sum(dim=-1)
+        return (x * scale).clone(), (part * scale).clone()
+
+    @contextmanager
+    def _mock_provider(
+        self,
+        x: torch.Tensor,
+        *,
+        exec_cfg: helion.Config,
+        ref_cfg: helion.Config,
+        run_baseline: Callable[..., tuple[object, Sequence[object]]],
+    ) -> Iterator[LocalBenchmarkProvider]:
+        bk = self._make_tile_partial_kernel()._bind_isolated((x,))
+        with (
+            patch.object(
+                bk.config_spec, "autotune_reference_config", return_value=ref_cfg
+            ),
+            patch.object(bk.config_spec, "default_config", return_value=exec_cfg),
+            patch.object(LocalBenchmarkProvider, "_run_baseline_config", run_baseline),
+        ):
+            provider = LocalBenchmarkProvider(
+                bk,
+                bk.settings,
+                bk.config_spec,
+                (x,),
+                AutotuningLogger(bk.settings),
+                AutotuneMetrics(),
+            )
+            try:
+                yield provider
+            finally:
+                provider.cleanup()
+
+    def test_output_shape_block_indices_provenance(self) -> None:
+        @helion.kernel(static_shapes=True)
+        def _item_sized_output_kernel(
+            x: torch.Tensor, k_buf: torch.Tensor
+        ) -> torch.Tensor:
+            m, n = x.size()
+            out_n = int(k_buf.item())
+            out = torch.empty([m, out_n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                if tn.begin < out_n:
+                    out[tm, tn] = x[tm, tn]
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def _reassigned_item_output_kernel(
+            x: torch.Tensor, k_buf: torch.Tensor
+        ) -> torch.Tensor:
+            m, n = x.size()
+            bn = hl.register_block_size(n)
+            out_n = bn
+            out_n = int(k_buf.item())
+            out = torch.empty([m, out_n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n], block_size=[None, bn]):
+                if tn.begin < out_n:
+                    out[tm, tn] = x[tm, tn]
+            return out
+
+        x = torch.arange(16 * 512, dtype=torch.float32).reshape(16, 512) / 512.0
+        k_buf = torch.tensor(256, dtype=torch.int64)
+        bk = self._make_tile_partial_kernel()._bind_isolated((x,))
+        bk_item = _item_sized_output_kernel._bind_isolated((x, k_buf))
+        bk_reassigned = _reassigned_item_output_kernel._bind_isolated((x, k_buf))
+
+        self.assertEqual(
+            LocalBenchmarkProvider._compute_output_shape_block_indices(
+                cast("LocalBenchmarkProvider", SimpleNamespace(kernel=bk))
+            ),
+            (0,),
+        )
+        self.assertEqual(
+            LocalBenchmarkProvider._compute_output_shape_block_indices(
+                cast("LocalBenchmarkProvider", SimpleNamespace(kernel=bk_item))
+            ),
+            (),
+        )
+        # Reassignment replaces taint rather than keeping stale block-size taint.
+        self.assertEqual(
+            LocalBenchmarkProvider._compute_output_shape_block_indices(
+                cast("LocalBenchmarkProvider", SimpleNamespace(kernel=bk_reassigned))
+            ),
+            (),
+        )
+
+    def test_consistency_matching_and_fallbacks(self) -> None:
+        x = torch.arange(16 * 512, dtype=torch.float32).reshape(16, 512) / 512.0
+        ref_cfg = helion.Config(block_sizes=[128, 16])
+        exec_cfg = helion.Config(block_sizes=[256, 16])
+
+        # 1. Execution default (bn=256) vs reference (bn=128) matches reference to 256.
+        baseline_runs: list[int] = []
+
+        def _run_ok(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            baseline_runs.append(int(config.block_sizes[0]))
+            prov._last_baseline_config = config
+            return self._fake_eval(x, config), (x.clone(),)
+
+        with self._mock_provider(
+            x, exec_cfg=exec_cfg, ref_cfg=ref_cfg, run_baseline=_run_ok
+        ) as provider:
+            self.assertEqual(provider._output_shape_block_indices, (0,))
+            self.assertEqual(baseline_runs, [256, 256])
+            self.assertEqual(provider._primary_baseline_shape_key, (256,))
+
+        # 2. Matched reference raises BackendUnsupported -> logs & keeps exec baseline.
+        def _ref_backend_unsupported(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            if role == "Autotuning reference config":
+                raise exc.BackendUnsupported("triton", "refused at bn=256")
+            prov._last_baseline_config = config
+            return self._fake_eval(x, config), (x.clone(),)
+
+        with self._mock_provider(
+            x, exec_cfg=exec_cfg, ref_cfg=ref_cfg, run_baseline=_ref_backend_unsupported
+        ) as prov_bu:
+            self.assertEqual(prov_bu._primary_baseline_shape_key, (256,))
+
+        # 3. Same bn=256 with distinct loop_orders: reference must run with
+        #    shrink=False so it cannot shrink bn to 128 and cause false mismatch.
+        same_bn_ref = helion.Config(block_sizes=[256, 16], loop_orders=[[0, 1]])
+        same_bn_exec = helion.Config(block_sizes=[256, 16], loop_orders=[[1, 0]])
+        seen_ref_shrink: list[bool] = []
+
+        def _ref_fails_at_256(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            if role == "Autotuning reference config":
+                seen_ref_shrink.append(shrink)
+                if shrink:
+                    shrunk = helion.Config(block_sizes=[128, 16], loop_orders=[[0, 1]])
+                    prov._last_baseline_config = shrunk
+                    return self._fake_eval(x, shrunk), (x.clone(),)
+                raise exc.InvalidConfig("out of resources at bn=256")
+            prov._last_baseline_config = config
+            return self._fake_eval(x, config), (x.clone(),)
+
+        with self._mock_provider(
+            x,
+            exec_cfg=same_bn_exec,
+            ref_cfg=same_bn_ref,
+            run_baseline=_ref_fails_at_256,
+        ) as prov_ns:
+            self.assertEqual(seen_ref_shrink, [False])
+            self.assertEqual(prov_ns._primary_baseline_shape_key, (256,))
+
+    def test_template_priority_fallback_and_fixed_shape_sibling_preservation(
+        self,
+    ) -> None:
+        """New shape keys prefer the promoted execution-default template first,
+        fall back to the reference template when the execution template refuses
+        or disagrees on fixed-shape siblings, and always judge fixed-shape
+        siblings against the primary baseline's exact arithmetic."""
+        # Use n=1024 with bn in {128, 256, 512, 1024} so every block size stays
+        # at or above Pallas's 128-lane VREG minimum without clamping.
+        x = torch.arange(16 * 1024, dtype=torch.float32).reshape(16, 1024) / 1024.0
+        # Execution default returns 1.03*x (within 5% consistency L2 of SIMT
+        # reference returning 1.00*x, outside 1e-2 candidate rtol).
+        ref_cfg = helion.Config(block_sizes=[128, 16], loop_orders=[[0, 1]])
+        exec_cfg = helion.Config(block_sizes=[256, 16], loop_orders=[[1, 0]])
+        cand_512 = helion.Config(block_sizes=[512, 16])
+        cand_1024 = helion.Config(block_sizes=[1024, 16])
+        cand_128 = helion.Config(block_sizes=[128, 16])
+
+        calls: list[tuple[int, object]] = []
+
+        def _run_promoted_and_ref(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            bn = int(config.block_sizes[0])
+            lo = config.config.get("loop_orders")
+            calls.append((bn, lo))
+            prov._last_baseline_config = config
+            is_exec_tmpl = lo == [[1, 0]]
+            # At bn=1024: execution template refuses -> must fall back to reference.
+            if bn == 1024 and is_exec_tmpl:
+                raise exc.BackendUnsupported("cute", "promoted refused at bn=1024")
+            # At bn=128 (shape-matched call): execution template returns a
+            # corrupt fixed-shape sibling (2.0*x, >5% L2 from primary 1.03*x)
+            # -> must be rejected and fall back to the reference template.
+            if role.startswith("Shape-matched") and bn == 128 and is_exec_tmpl:
+                return self._fake_eval(x, config, scale=2.0), (x.clone(),)
+            scale = 1.03 if is_exec_tmpl else 1.0
+            return self._fake_eval(x, config, scale=scale), (x.clone(),)
+
+        with self._mock_provider(
+            x,
+            exec_cfg=exec_cfg,
+            ref_cfg=ref_cfg,
+            run_baseline=_run_promoted_and_ref,
+        ) as provider:
+            # 1. bn=512 tries execution template FIRST (preserves 1.03 promoted arithmetic).
+            good_out_512, good_part_512 = self._fake_eval(x, cand_512, scale=1.03)
+            self.assertTrue(
+                provider._validate_against_baseline(
+                    cand_512, (good_out_512, good_part_512), (x,)
+                )
+            )
+            self.assertEqual(calls[-1], (512, [[1, 0]]))
+            # Cached: second call does not re-run.
+            n_calls = len(calls)
+            self.assertTrue(
+                provider._validate_against_baseline(
+                    cand_512, (good_out_512, good_part_512), (x,)
+                )
+            )
+            self.assertEqual(len(calls), n_calls)
+            # Wrong-but-finite partial and wrong fixed-shape sibling are rejected.
+            self.assertFalse(
+                provider._validate_against_baseline(
+                    cand_512, (good_out_512, torch.zeros_like(good_part_512)), (x,)
+                )
+            )
+            self.assertFalse(
+                provider._validate_against_baseline(
+                    cand_512, (good_out_512 + 1.0, good_part_512), (x,)
+                )
+            )
+
+            # 2. bn=1024: exec template fails -> falls back to reference template,
+            #    while fixed-shape sibling `out` is STILL judged against primary 1.03*x!
+            calls_before_1024 = len(calls)
+            promo_out_1024, _ = self._fake_eval(x, cand_1024, scale=1.03)
+            _, ref_part_1024 = self._fake_eval(x, cand_1024, scale=1.0)
+            self.assertTrue(
+                provider._validate_against_baseline(
+                    cand_1024, (promo_out_1024, ref_part_1024), (x,)
+                )
+            )
+            self.assertEqual(
+                calls[calls_before_1024:], [(1024, [[1, 0]]), (1024, [[0, 1]])]
+            )
+            # A candidate returning unpromoted 1.0*x on fixed-shape `out` must fail
+            # against primary 1.03*x (3% > default 1e-2 rtol).
+            ref_out_1024, _ = self._fake_eval(x, cand_1024, scale=1.0)
+            self.assertFalse(
+                provider._validate_against_baseline(
+                    cand_1024, (ref_out_1024, ref_part_1024), (x,)
+                )
+            )
+
+            # 3. bn=128: corrupt exec template (2.0*x) is rejected by cross-check
+            #    and falls back to reference template.
+            calls_before_128 = len(calls)
+            promo_out_128, _ = self._fake_eval(x, cand_128, scale=1.03)
+            _, ref_part_128 = self._fake_eval(x, cand_128, scale=1.0)
+            self.assertTrue(
+                provider._validate_against_baseline(
+                    cand_128, (promo_out_128, ref_part_128), (x,)
+                )
+            )
+            self.assertEqual(
+                calls[calls_before_128:], [(128, [[1, 0]]), (128, [[0, 1]])]
+            )
+
+            # 4. Deep copy: _config_with_output_block_sizes never mutates base lists.
+            assert provider._last_baseline_config is not None
+            base_lo = cast(
+                "list[list[int]]",
+                provider._last_baseline_config.config["loop_orders"],
+            )
+            orig_loop_orders = [list(row) for row in base_lo]
+            cloned = provider._config_with_output_block_sizes(
+                provider._last_baseline_config, cand_512
+            )
+            self.assertIsNotNone(cloned)
+            assert cloned is not None
+            cast("list[list[int]]", cloned.config["loop_orders"])[0][0] = 99
+            self.assertEqual(
+                provider._last_baseline_config.config["loop_orders"], orig_loop_orders
+            )
+
+            # 5. Normalized key: unnormalized/nested forms do not raise TypeError.
+            self.assertEqual(provider._output_shape_key(cand_512), (512,))
+            self.assertIsNone(
+                provider._output_shape_key(
+                    cast("helion.Config", SimpleNamespace(block_sizes=[[512], 16]))
+                )
+            )
+
+    def test_unrecoverable_baseline_error_propagates(self) -> None:
+        """An unrecoverable CUDA error in ``_baseline_for_config`` raises
+        ``TritonUnrecoverableRuntimeError`` and propagates out of both
+        in-process and subprocess accuracy-check paths rather than skipping
+        the candidate on a poisoned parent CUDA context."""
+        x = torch.arange(16 * 512, dtype=torch.float32).reshape(16, 512) / 512.0
+        ref_cfg = helion.Config(block_sizes=[128, 16])
+        exec_cfg = helion.Config(block_sizes=[256, 16])
+        cand_512 = helion.Config(block_sizes=[512, 16])
+
+        def _run_with_ima(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            if int(config.block_sizes[0]) == 512:
+                cause = RuntimeError(
+                    "CUDA error: an illegal memory access was encountered"
+                )
+                raise exc.InvalidConfig(
+                    "Shape-matched accuracy baseline (512,) failed"
+                ) from cause
+            prov._last_baseline_config = config
+            return self._fake_eval(x, config), (x.clone(),)
+
+        with self._mock_provider(
+            x, exec_cfg=exec_cfg, ref_cfg=ref_cfg, run_baseline=_run_with_ima
+        ) as provider:
+            good_out, good_part = self._fake_eval(x, cand_512)
+            # Even if torch.cuda.empty_cache() would raise a sticky CUDA error
+            # on the poisoned context, cleanup must skip empty_cache() so the
+            # fatal TritonUnrecoverableRuntimeError is never masked.
+            empty_cache_mock = Mock(
+                side_effect=RuntimeError("CUDA error: sticky illegal memory access")
+            )
+            with (
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "empty_cache", empty_cache_mock),
+                self.assertRaises(exc.TritonUnrecoverableRuntimeError) as cm,
+            ):
+                provider._validate_against_baseline(
+                    cand_512, (good_out, good_part), (x,)
+                )
+            empty_cache_mock.assert_not_called()
+            self.assertIn("illegal memory access", str(cm.exception))
+            self.assertIn("512", str(cm.exception))
+            self.assertIn(
+                "shape-matched accuracy baseline ran in the parent process",
+                str(cm.exception),
+            )
+
+            with self.assertRaises(exc.TritonUnrecoverableRuntimeError):
+                provider._subprocess_baseline_paths_for_config(cand_512)
+
+            # Subprocess benchmark path must re-raise rather than calling
+            # _skip_subprocess_candidate.
+            with (
+                patch.object(
+                    provider,
+                    "_run_candidate_benchmark_job",
+                    return_value=1.0,
+                ),
+                patch.object(
+                    provider, "_subprocess_accuracy_check_enabled", return_value=True
+                ),
+                self.assertRaises(exc.TritonUnrecoverableRuntimeError),
+            ):
+                provider._benchmark_function_subprocess(
+                    cand_512, cast("Callable[..., object]", lambda *a: None)
+                )
+
+    def test_merge_checks_flattened_mutated_args_and_dtype(self) -> None:
+        """``merge_shape_matched_baseline`` indexes flattened pytree mutated
+        arguments (catching nested writes) and rejects same-shaped sibling
+        dtype mismatches."""
+        x = torch.arange(16, dtype=torch.float32)
+        scratch = torch.zeros(16, dtype=torch.float32)
+        out_prim = torch.ones(16, dtype=torch.float32)
+        out_bad = torch.full((16,), 5.0, dtype=torch.float32)
+        part_prim = torch.ones(4, dtype=torch.float32)
+        part_new = torch.ones(2, dtype=torch.float32)
+
+        # Nested mutated arg: tree_flatten((x, {"scratch": scratch, "out": out}))
+        # puts `out` at flattened index 2 (len(top-level) == 2).
+        merged, err = merge_shape_matched_baseline(
+            (x, part_prim),
+            (x.clone(), part_new),
+            (x, {"scratch": scratch, "out": out_prim}),
+            (x, {"scratch": scratch, "out": out_bad}),
+            mutated_arg_indices=(2,),
+            max_relative_l2=BASELINE_CONSISTENCY_MAX_RELATIVE_L2,
+        )
+        self.assertIsNone(merged)
+        self.assertIsNotNone(err)
+        assert err is not None
+        self.assertIn("mutated arg 2", err)
+
+        # Same-shaped sibling with different dtype is rejected.
+        merged_dt, err_dt = merge_shape_matched_baseline(
+            (x, part_prim),
+            (x.to(torch.float64), part_new),
+            None,
+            (),
+            mutated_arg_indices=(),
+            max_relative_l2=BASELINE_CONSISTENCY_MAX_RELATIVE_L2,
+        )
+        self.assertIsNone(merged_dt)
+        self.assertIsNotNone(err_dt)
+        assert err_dt is not None
+        self.assertIn("dtype differed", err_dt)
+
+    def test_distributed_lockstep_and_oom_retry_cap(self) -> None:
+        """In a distributed search, ranks decide each template in lockstep via
+        ``all_gather_object``, and transient OOM retries stop after
+        ``_MAX_SHAPE_MATCHED_OOM_RETRIES``."""
+        x = torch.arange(16 * 1024, dtype=torch.float32).reshape(16, 1024) / 1024.0
+        ref_cfg = helion.Config(block_sizes=[128, 16], loop_orders=[[0, 1]])
+        exec_cfg = helion.Config(block_sizes=[256, 16], loop_orders=[[1, 0]])
+        cand_512 = helion.Config(block_sizes=[512, 16])
+        cand_1024 = helion.Config(block_sizes=[1024, 16])
+
+        calls: list[tuple[int, object]] = []
+
+        def _run(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            bn = int(config.block_sizes[0])
+            lo = config.config.get("loop_orders")
+            calls.append((bn, lo))
+            if role.startswith("Shape-matched") and bn == 1024:
+                raise exc.InvalidConfig("OOM") from RuntimeError("CUDA out of memory")
+            prov._last_baseline_config = config
+            return self._fake_eval(x, config), (x.clone(),)
+
+        with self._mock_provider(
+            x, exec_cfg=exec_cfg, ref_cfg=ref_cfg, run_baseline=_run
+        ) as provider:
+            # Simulate 2 ranks: on template 1 for bn=512, rank 0 succeeds while
+            # peer rank 1 fails -> rank 0 must advance to template 2 in lockstep.
+            gather_responses = iter(
+                [
+                    [(True, False), (False, False)],  # template 1: rank 1 failed
+                    [(True, False), (True, False)],  # template 2: both succeeded
+                ]
+            )
+            calls_before = len(calls)
+            out_512, part_512 = self._fake_eval(x, cand_512)
+            with patch.object(
+                benchmark_provider,
+                "all_gather_object",
+                side_effect=lambda obj, **_kw: next(gather_responses),
+            ):
+                self.assertTrue(
+                    provider._validate_against_baseline(
+                        cand_512, (out_512, part_512), (x,)
+                    )
+                )
+            self.assertEqual(calls[calls_before:], [(512, [[1, 0]]), (512, [[0, 1]])])
+
+            # An OOM inside merge_shape_matched_baseline must still participate
+            # in all_gather_object and fall back to template 2 in lockstep.
+            cand_128 = helion.Config(block_sizes=[128, 16])
+            out_128, part_128 = self._fake_eval(x, cand_128)
+            merge_calls = [0]
+            real_merge = benchmark_provider.merge_shape_matched_baseline
+
+            def _oom_first_merge(*args: object, **kwargs: object) -> object:
+                merge_calls[0] += 1
+                if merge_calls[0] == 1:
+                    raise RuntimeError("CUDA out of memory")
+                return real_merge(*args, **kwargs)  # type: ignore[arg-type]
+
+            gather_seen: list[object] = []
+
+            def _track_gather(obj: object, **_kw: object) -> list[object]:
+                gather_seen.append(obj)
+                return [obj, obj]
+
+            with (
+                patch.object(
+                    benchmark_provider,
+                    "merge_shape_matched_baseline",
+                    side_effect=_oom_first_merge,
+                ),
+                patch.object(
+                    benchmark_provider,
+                    "all_gather_object",
+                    side_effect=_track_gather,
+                ),
+            ):
+                self.assertTrue(
+                    provider._validate_against_baseline(
+                        cand_128, (out_128, part_128), (x,)
+                    )
+                )
+            self.assertEqual(gather_seen, [(False, True), (True, False)])
+
+            # Persistent OOM is retried up to _MAX_SHAPE_MATCHED_OOM_RETRIES
+            # times, then permanently blacklisted to avoid unbounded recompiles.
+            out_1024, part_1024 = self._fake_eval(x, cand_1024)
+            for _ in range(_MAX_SHAPE_MATCHED_OOM_RETRIES):
+                self.assertFalse(
+                    provider._validate_against_baseline(
+                        cand_1024, (out_1024, part_1024), (x,)
+                    )
+                )
+                self.assertNotIn((1024,), provider._shape_matched_baseline_failures)
+            self.assertFalse(
+                provider._validate_against_baseline(
+                    cand_1024, (out_1024, part_1024), (x,)
+                )
+            )
+            self.assertIn((1024,), provider._shape_matched_baseline_failures)
+
+    def test_subprocess_baseline_runs_in_worker_with_timeout_and_fallback(
+        self,
+    ) -> None:
+        """When subprocess isolation is active, shape-matched baselines run
+        inside the killable ``BenchmarkWorker`` under
+        ``autotune_benchmark_timeout`` (falling back to the second template on
+        timeout) with zero parent kernel launches."""
+        x = torch.arange(16 * 1024, dtype=torch.float32).reshape(16, 1024) / 1024.0
+        ref_cfg = helion.Config(block_sizes=[128, 16], loop_orders=[[0, 1]])
+        exec_cfg = helion.Config(block_sizes=[256, 16], loop_orders=[[1, 0]])
+        cand_512 = helion.Config(block_sizes=[512, 16])
+
+        parent_runs: list[str] = []
+
+        def _run_primary_only(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            parent_runs.append(role)
+            prov._last_baseline_config = config
+            return self._fake_eval(x, config, scale=1.03), (x.clone(),)
+
+        with self._mock_provider(
+            x, exec_cfg=exec_cfg, ref_cfg=ref_cfg, run_baseline=_run_primary_only
+        ) as provider:
+            tmpdir = provider._precompile_dir()
+            args_path = os.path.join(tmpdir, "args.pt")
+            prim_path = os.path.join(tmpdir, "baseline.pt")
+            assert provider._save_kernel_args((x,), args_path) is None
+            save_tensor_tree(provider._baseline_output, prim_path)
+            provider._precompile_args_path = args_path
+            provider._precompile_baseline_path = prim_path
+
+            # Exercise ShapeMatchedBaselineJob.__call__() directly on real files:
+            # reports PHASE_COMPILED, saves an overlay referencing primary for
+            # fixed-shape siblings, and AccuracyCheckJob resolves it without
+            # caching the per-shape file in _load_trusted_baseline_output.
+            direct_out = os.path.join(tmpdir, "direct_shape_512.pt")
+            fake_spec = SerializedCompiledFunction(
+                function_name="_fake_fn",
+                source_code="",
+                filename=None,
+                module_name="_fake_mod",
+            )
+            direct_job = ShapeMatchedBaselineJob(
+                fn_spec=fake_spec,
+                args_path=args_path,
+                primary_baseline_path=prim_path,
+                out_path=direct_out,
+                max_relative_l2=BASELINE_CONSISTENCY_MAX_RELATIVE_L2,
+            )
+            reported_phases: list[str] = []
+            with (
+                patch(
+                    "helion.autotuner.benchmark_job._load_compiled_fn_for_worker",
+                    return_value=lambda inp: self._fake_eval(inp, cand_512, scale=1.0),
+                ),
+                patch("helion.autotuner.benchmark_job._unload_compiled_fn"),
+            ):
+                job_res = direct_job(report_phase=reported_phases.append)
+            self.assertTrue(job_res.ok)
+            self.assertEqual(reported_phases, [PHASE_COMPILED])
+            raw_overlay = _load_uncached_baseline_output(direct_out)
+            assert isinstance(raw_overlay, tuple)
+            self.assertIsInstance(raw_overlay[0], _PrimaryBaselineLeafRef)
+            self.assertEqual(raw_overlay[1].shape, (16, 2))
+
+            # AccuracyCheckJob resolves the overlay against primary_baseline_path
+            # without growing _load_trusted_baseline_output's cache for direct_out.
+            _load_trusted_baseline_output.cache_clear()
+            acc_job = AccuracyCheckJob(
+                fn_spec=fake_spec,
+                args_path=args_path,
+                baseline_path=direct_out,
+                atol=1e-2,
+                rtol=1e-2,
+                primary_baseline_path=prim_path,
+            )
+            with (
+                patch(
+                    "helion.autotuner.benchmark_job._load_compiled_fn_for_worker",
+                    return_value=lambda inp: (
+                        self._fake_eval(inp, cand_512, scale=1.03)[0],
+                        self._fake_eval(inp, cand_512, scale=1.0)[1],
+                    ),
+                ),
+                patch("helion.autotuner.benchmark_job._unload_compiled_fn"),
+            ):
+                acc_res = acc_job()
+            self.assertTrue(acc_res.ok)
+            # Only prim_path was cached, never the per-shape overlay direct_out.
+            self.assertEqual(_load_trusted_baseline_output.cache_info().currsize, 1)
+
+            # Exercise _subprocess_baseline_paths_for_config worker dispatch:
+            # passes compile_timeout alongside timeout, template 1 times out ->
+            # worker falls back to template 2 and writes baseline_shape_512.pt
+            # with zero parent _run_baseline_config calls.
+            seen_timeouts: list[tuple[float, float]] = []
+            worker_calls = [0]
+
+            def _fake_worker_run(
+                job: ShapeMatchedBaselineJob,
+                *,
+                timeout: float,
+                compile_timeout: float,
+            ) -> ShapeMatchedBaselineResult:
+                seen_timeouts.append((timeout, compile_timeout))
+                worker_calls[0] += 1
+                if worker_calls[0] == 1:
+                    raise BenchmarkTimeout("timed out on template 1")
+                save_tensor_tree(self._fake_eval(x, cand_512), job.out_path)
+                return ShapeMatchedBaselineResult(ok=True)
+
+            parent_runs_before = len(parent_runs)
+            fake_worker = SimpleNamespace(run=_fake_worker_run)
+            with (
+                patch.object(
+                    provider, "_subprocess_benchmark_enabled", return_value=True
+                ),
+                patch.object(
+                    provider,
+                    "_compile_baseline_config",
+                    return_value=lambda *a: None,
+                ),
+                patch.object(
+                    benchmark_provider,
+                    "_serialize_compiled_fn",
+                    return_value=fake_spec,
+                ),
+                patch.object(
+                    provider, "_get_benchmark_worker", return_value=fake_worker
+                ),
+            ):
+                p1, _ = provider._subprocess_baseline_paths_for_config(cand_512)
+                p2, _ = provider._subprocess_baseline_paths_for_config(cand_512)
+            self.assertEqual(len(parent_runs), parent_runs_before)
+            self.assertEqual(worker_calls[0], 2)
+            self.assertEqual(
+                seen_timeouts,
+                [
+                    (
+                        float(provider.settings.autotune_benchmark_timeout),
+                        provider._worker_compile_timeout(),
+                    )
+                ]
+                * 2,
+            )
+            self.assertIsNotNone(p1)
+            self.assertEqual(p1, p2)
+            assert p1 is not None
+            self.assertTrue(os.path.exists(p1))
+            self.assertNotIn((512,), provider._shape_matched_baselines)
+
+            # Unrecoverable error returned by _compile_baseline_config on the
+            # worker path must raise TritonUnrecoverableRuntimeError immediately.
+            cand_1024 = helion.Config(block_sizes=[1024, 16])
+            fatal_compile_err = RuntimeError(
+                "CUDA error: an illegal memory access was encountered"
+            )
+            with (
+                patch.object(
+                    provider, "_subprocess_benchmark_enabled", return_value=True
+                ),
+                patch.object(
+                    provider,
+                    "_compile_baseline_config",
+                    return_value=fatal_compile_err,
+                ),
+                self.assertRaises(exc.TritonUnrecoverableRuntimeError),
+            ):
+                provider._subprocess_baseline_paths_for_config(cand_1024)
+
+    def test_bounded_memory_subprocess_release_and_oom_retry(self) -> None:
+        """Subprocess baseline serialization releases in-memory GPU tensors
+        immediately, in-process cache stays bounded (keeping primary), and
+        transient OOM is never permanently blacklisted."""
+        x = torch.arange(16 * 512, dtype=torch.float32).reshape(16, 512) / 512.0
+        ref_cfg = helion.Config(block_sizes=[128, 16])
+        exec_cfg = helion.Config(block_sizes=[256, 16])
+        cand_512 = helion.Config(block_sizes=[512, 16])
+        cand_128 = helion.Config(block_sizes=[128, 16])
+
+        oom_remaining = [1]  # first attempt for bn=128 hits transient CUDA OOM
+        part_refs: list[weakref.ref[torch.Tensor]] = []
+
+        def _run_with_transient_oom(
+            prov: LocalBenchmarkProvider,
+            config: helion.Config,
+            role: str,
+            *,
+            shrink: bool = True,
+            failures: object = None,
+            refused: object = None,
+            attempted: object = None,
+        ) -> tuple[object, Sequence[object]]:
+            bn = int(config.block_sizes[0])
+            if role.startswith("Shape-matched") and bn == 128 and oom_remaining[0] > 0:
+                oom_remaining[0] -= 1
+                raise exc.InvalidConfig("baseline OOM") from RuntimeError(
+                    "CUDA out of memory"
+                )
+            prov._last_baseline_config = config
+            out_t, part_t = self._fake_eval(x, config)
+            if role.startswith("Shape-matched") and bn == 512:
+                part_refs.append(weakref.ref(part_t))
+            return (out_t, part_t), (x.clone(),)
+
+        with self._mock_provider(
+            x,
+            exec_cfg=exec_cfg,
+            ref_cfg=ref_cfg,
+            run_baseline=_run_with_transient_oom,
+        ) as provider:
+            # 1. Subprocess fallback path serializes to disk, caches path, and
+            #    drops BOTH `out` and `overlay` BEFORE torch.cuda.empty_cache().
+            leaf_alive_at_empty_cache: list[bool] = []
+
+            def _record_empty_cache() -> None:
+                if part_refs:
+                    leaf_alive_at_empty_cache.append(part_refs[-1]() is not None)
+
+            with (
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(
+                    torch.cuda, "empty_cache", side_effect=_record_empty_cache
+                ),
+            ):
+                p1, _ = provider._subprocess_baseline_paths_for_config(cand_512)
+                p2, _ = provider._subprocess_baseline_paths_for_config(cand_512)
+            self.assertIsNotNone(p1)
+            self.assertEqual(p1, p2)
+            assert p1 is not None
+            self.assertTrue(os.path.exists(p1))
+            self.assertNotIn((512,), provider._shape_matched_baselines)
+            self.assertTrue(leaf_alive_at_empty_cache)
+            # Final empty_cache() after save_tensor_tree must see the leaf freed.
+            self.assertFalse(leaf_alive_at_empty_cache[-1])
+
+            # 2. Transient OOM on bn=128 fails the first check (falls back to
+            #    primary -> shape mismatch) without permanently blacklisting it;
+            #    subsequent retry succeeds once memory frees up.
+            out_128, part_128 = self._fake_eval(x, cand_128)
+            self.assertFalse(
+                provider._validate_against_baseline(cand_128, (out_128, part_128), (x,))
+            )
+            self.assertNotIn((128,), provider._shape_matched_baseline_failures)
+            self.assertTrue(
+                provider._validate_against_baseline(cand_128, (out_128, part_128), (x,))
+            )
+
+            # 3. In-process LRU cache bounds entries and never evicts primary.
+            for k in range(1, _MAX_CACHED_SHAPE_MATCHED_BASELINES + 4):
+                provider._shape_matched_baselines[(1000 + k,)] = (out_128, None)
+            # Trigger one real eviction via _baseline_for_config on bn=512.
+            out_512, part_512 = self._fake_eval(x, cand_512)
+            self.assertTrue(
+                provider._validate_against_baseline(cand_512, (out_512, part_512), (x,))
+            )
+            self.assertLessEqual(
+                len(provider._shape_matched_baselines),
+                _MAX_CACHED_SHAPE_MATCHED_BASELINES,
+            )
+            self.assertIn((256,), provider._shape_matched_baselines)
+            self.assertIn((512,), provider._shape_matched_baselines)
 
 
 if __name__ == "__main__":

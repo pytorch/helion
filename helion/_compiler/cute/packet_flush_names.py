@@ -12,8 +12,8 @@ Helion imports.  ``test_cute_packet_access.py`` pins this table to the
 dtype table of ``persistent_branch_vec`` and to the backend's
 ``library_imports``.
 
-``streaming_store_rendered`` reads a streaming store off a generated module:
-one of these flushes, or the paired attention body's own output stores.
+``streaming_store_rendered`` recognizes these flushes, the paired attention
+body's output stores and the ragged-K TMA epilogue.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import ast
 PACKET_FLUSH_L2_EVICT_LAST = {
     "_cute_store_u16_vec": "_cute_store_u16x8_l2_evict_last",
     "_cute_store_u32_vec": "_cute_store_u32x4_l2_evict_last",
+    "_cute_store_u64_vec": "_cute_store_u64_vec_l2_evict_last",
     "_cute_store_fp8e4m3fn_vec": "_cute_store_fp8e4m3fn_vec_l2_evict_last",
     "_cute_store_fp8e5m2_vec": "_cute_store_fp8e5m2_vec_l2_evict_last",
     "_cute_store_u8_vec": "_cute_store_u8_vec_l2_evict_last",
@@ -32,6 +33,7 @@ PACKET_FLUSH_L2_EVICT_LAST = {
 PACKET_FLUSH_STREAMING = {
     "_cute_store_u16_vec": "_cute_store_u16x8_streaming",
     "_cute_store_u32_vec": "_cute_store_u32x4_streaming",
+    "_cute_store_u64_vec": "_cute_store_u64_vec_streaming",
     "_cute_store_fp8e4m3fn_vec": "_cute_store_fp8e4m3fn_vec_streaming",
     "_cute_store_fp8e5m2_vec": "_cute_store_fp8e5m2_vec_streaming",
     "_cute_store_u8_vec": "_cute_store_u8_vec_streaming",
@@ -57,6 +59,22 @@ PACKET_FLUSH_HELPER_NAMES = (
 PAIRED_BODY_NAME = "paged_attention_paired_body"
 PAIRED_BODY_STORE_POLICY = "store_policy"
 
+# The grouped output descriptor uniquely identifies the TMA store in the
+# packed template. The operand copies can have their own L2 priorities.
+RAGGED_K_STORE_DESCRIPTOR = "tma_desc_ptr=tcgen05_grouped_d_tensormap_desc_ptr"
+
+
+def _ragged_k_store_streams(call: ast.Call) -> bool:
+    """Recognize the output copy in the embedded device module."""
+    module = call.args[0] if len(call.args) == 1 else None
+    return (
+        isinstance(module, ast.Constant)
+        and isinstance(module.value, str)
+        and f"{RAGGED_K_STORE_DESCRIPTOR}, cache_policy=_cute_tma_l2_evict_first()"
+        in module.value
+        and ast.unparse(call.func) == "PyCodeCache.load"
+    )
+
 
 def _paired_body_streams(call: ast.Call) -> bool:
     """Whether ``call`` is the paired attention body's with the streaming
@@ -74,16 +92,14 @@ def _paired_body_streams(call: ast.Call) -> bool:
 
 
 def streaming_store_rendered(source: str) -> bool:
-    """Whether the generated module ``source`` stores with the streaming
-    policy (``st.global.cs``, evict-first at L1 and L2).  That is a call of
-    one of the ``PACKET_FLUSH_STREAMING`` helpers, the names
-    ``packet_store_policy.lower_packet_store_policy`` gives the flushes that
-    ``cute_store_policy='streaming'`` applies to, or the paired attention
-    body's call with ``store_policy='streaming'``: that body flushes no
-    packet and stores every element of its O output with the streaming
-    operator of its own template.  A config with that policy whose stores
-    are scalars, narrower packets or staged renders neither, and its kernel
-    is the default policy's.  The autotuner's final selection asks this of a
+    """Whether the generated module ``source`` emits streaming stores.
+
+    The packet helpers and the paired attention body use ``st.global.cs``,
+    evict-first at L1 and L2. Ragged-K grouped GEMM sets an L2 evict-first
+    priority on its TMA output copy inside ``PyCodeCache.load``. Scalar,
+    narrower packet and staged stores keep their default policy.
+
+    The autotuner's final selection asks this of a
     finalist's rendered source (``CuteBackend.finalist_preference``):
     ``source`` is the text ``BoundKernel.to_code`` rendered in this process,
     or the empty string for a kernel without generated code, so it parses.
@@ -95,6 +111,7 @@ def streaming_store_rendered(source: str) -> bool:
         and (
             (isinstance(node.func, ast.Name) and node.func.id in streaming)
             or _paired_body_streams(node)
+            or _ragged_k_store_streams(node)
         )
         for node in ast.walk(module)
     )

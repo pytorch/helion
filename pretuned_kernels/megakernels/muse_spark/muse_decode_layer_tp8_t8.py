@@ -624,9 +624,9 @@ def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache:
     for fin_tile_s, fin_tile_c in hl.tile([slots, local], block_size=[topk_g, 512 // world]):
         if not entry:
             if not expert_bf16:
-                if fin_tile_c.begin == 0:  # history for the layer's next launch: the last token's 8 experts (its own tile)
-                    if fin_tile_s.begin == slots - 8:
-                        pf_list[hl.arange(8)] = routes[fin_tile_s] >> 16
+                if fin_tile_c.begin == 0:  # history for the layer's next launch: the last token's 8 experts, then the one before's (K14)
+                    if fin_tile_s.begin >= slots - 16:
+                        pf_list[slots - 8 - fin_tile_s.begin + hl.arange(8)] = routes[fin_tile_s] >> 16
             bits_g = (routes[fin_tile_s] & 65535).to(torch.int16)
             weight_g = bits_g.view(torch.bfloat16).to(torch.float32)
             nws = [norm_weight[r * local + fin_tile_c.index] for r in hl.static_range(world)]

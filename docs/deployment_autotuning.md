@@ -88,7 +88,9 @@ for tag, args in datasets.items():
 
 When you need more control, construct autotuners
 manually. {py:class}`~helion.autotuner.surrogate_pattern_search.LFBOTreeSearch` is the default
-autotuner:
+autotuner (on the CuTe backend at `quick` effort the default is
+{py:class}`~helion.autotuner.heuristic_search.HeuristicSearch`, see
+[Autotuning Effort](#autotuning-effort)):
 
 ```python
 from helion.autotuner import LFBOTreeSearch
@@ -128,7 +130,7 @@ starting configs are generated:
 | Effort | Initial Population Strategy | Use Case |
 |--------|---------------------------|----------|
 | `"none"` | N/A (no autotuning) | Development iteration — uses the default config only |
-| `"quick"` | `from_best_available` (no random padding) | Fast development tuning — reuses cached configs and default, no random exploration |
+| `"quick"` | `from_best_available` (no random padding); none on CuTe, whose default search there has no initial population | Fast development tuning — reuses cached configs and default, no random exploration |
 | `"full"` | `from_random` | Production tuning — explores the full search space randomly |
 
 Set the effort via the decorator or an environment variable:
@@ -149,6 +151,65 @@ from prior runs, without adding random exploration.  A typical `quick` run
 finishes in seconds (e.g. ~3s / ~32 configs for a simple kernel),
 compared to `"full"` which generates a large random initial population
 and runs many more generations (often ~10 minutes).
+
+**CuTe at quick effort.** On the CuTe backend the default search at `"quick"` effort is
+{py:class}`~helion.autotuner.heuristic_search.HeuristicSearch` with a budget
+of 100 timed configs, not `LFBOTreeSearch`. It has no initial population: it
+starts from the kernel's seed configs (`autotune_seed_configs`, then the
+compiler's) and does not read the cached configs of other shapes. Like every
+CuTe search below `"full"` effort it runs under a time budget of 600 seconds
+unless `autotune_budget_seconds` is set. `helion.inductor`'s kernels are
+tuned at `"quick"` effort: on CuTe a kernel that another kernel of its
+graph runs right behind, or that the graph calls back to back, keeps
+`LFBOTreeSearch`, and this is the search of
+the graph's other kernels: the last or only one, and a kernel whose
+successor's first call the graph's code does not time behind it (another
+launch runs between the two, for example). The measurement
+behind the default, on B200s, ran this search and budget by name at
+`"full"` effort under a budget of 600 seconds; the default as it ships,
+which differs in the effort's re-timing threshold (one term of a cutoff
+that the search applies when it changes timers; {doc}`api/autotuner` says
+from which readings the term decides), was then run on 117 of
+the targets and chose configs as fast (0.997 of the named search's). Over
+the 554 kernels whose two choices were timed side by side, the named
+search's choices ran as fast as those of `LFBOTreeSearch` at `"quick"` effort (0.999
+of their time at the geometric mean), and over the 572 that both searches
+tuned it took 31% of the search time (116 s a kernel against 379 s; 42% over
+the 357 that are not kernels of the example modules, which both searches
+timed as bursts of CUDA graph replays, not in the default regime).
+
+A kernel keeps `LFBOTreeSearch` when it asks for something only that search
+takes: an initial population strategy
+(`autotune_initial_population_strategy`,
+`HELION_AUTOTUNER_INITIAL_POPULATION`, so a kernel that asks for
+`from_best_available` by name still warm-starts from the cache),
+`HELION_CAP_AUTOTUNE_NUM_NEIGHBORS`, a keyword argument of
+`kernel.autotune(...)` that `HeuristicSearch` does not have, or finishing
+rounds (a positive `finishing_rounds` keyword or
+`HELION_AUTOTUNE_FINISHING_ROUNDS`), which `HeuristicSearch` does not run.
+So do the kernel of a `torch.distributed` process group and a kernel that another
+kernel of its sequence runs right behind, which `helion.inductor` marks in
+a compiled graph: the final verification of `LFBOTreeSearch` times the
+releasing twin of such a kernel's fastest finalist (where a search keeps one:
+{doc}`api/autotuner`) and prefers a releasing
+config within a wider band, `HeuristicSearch` has no such step, and no
+kernel of the measurement carried the mark.
+
+A kernel with the CuTe flash search surface is no longer sure to have
+every pipeline family measured at `"quick"` effort: the population of
+`LFBOTreeSearch` starts with the surface's structural coverage rows, and
+`HeuristicSearch` starts from the seed configs and does not time those
+rows, so a family that no seed holds can go unmeasured. The 23 kernels
+of the comparison that have that surface (6 of the attention-gym kernels
+and 17 kernels of the attention example modules) chose configs with
+`HeuristicSearch` that read 0.990 of the choice of `LFBOTreeSearch` at the
+geometric mean.
+`HELION_AUTOTUNER=LFBOTreeSearch` selects the search that ran at `"quick"`
+effort before, for every kernel. {doc}`api/autotuner` has the details,
+among them what `autotune_max_generations` does there, which cached
+results are reused (an ordinary kernel's cached result is used whichever
+search stored it, also for a kernel that keeps `LFBOTreeSearch`) and what
+a time budget that is already spent leaves of the search.
 
 `"full"` also ends with a **final selection**: after the search (and after
 the finishing phase and any backend-specific refinement) the retained
@@ -230,19 +291,29 @@ against 5.25 us), and about the same once every flush is followed by the
 sweep. The option is off by default,
 and searches with it keep their winners apart in the autotune cache.
 
-On the CuTe backend many configs generate the same code: they differ only
-in settings the code does not depend on.  A CuTe search does not time a
-candidate whose generated code an earlier candidate of the search already
-produced: the repeat takes the earlier candidate's reading.  Outside the
-flash search, which keeps its own policy for such repeats, a repeat is
-also not recorded for the shortlist, in the initial population as in every
-later batch, and a seed or default config that is one passes its place
-among the finalists to the config that holds its kernel, so the finalists
-are distinct kernels.  Two kinds of search keep every config a candidate of
-its own, re-timed and shortlisted as one: a search over several argument
-sets (a repeat there only saves the first timing of a shape whose code it
-repeats), and a search in a process where `torch.distributed` is
-initialized, which times every config.
+Several CuTe configs can generate the same program. When
+`torch.distributed` is initialized, every rank times every config.
+Each config remains a separate candidate for the shortlist, even when
+two configs happen to generate identical code on one rank.
+
+Without distributed execution, the search can reuse a program's first
+successful timing. The flash search has its own policy for repeats.
+For other single-input searches, the shortlist keeps one config per
+program. If a seed or default repeats a program, the config representing
+that program inherits its place among the finalists.
+
+A multi-input search keeps a separate result and shortlist entry for
+each config. Two configs may generate identical code on one input and
+different code on another. Outside the flash search, each verification
+round takes a fresh timing of each distinct CuTe program on each input.
+Configs that produce the same program on that input share its successful
+timing for that round.
+
+If you supply `autotune_benchmark_fn`, return one time in milliseconds for
+each callable. A nonpositive value or NaN leaves the previous reading in
+place. Positive infinity marks a failure. For example, `[0.0, 1.5, math.inf]`
+keeps the first candidate's previous reading, records 1.5 ms for the second
+and drops the third from contention.
 
 An explicit benchmark error or timeout during the primary thermal warmup,
 screen or steady rounds makes that finalist ineligible for fallback, even if
@@ -250,12 +321,20 @@ it had a finite search measurement. If no eligible configuration remains,
 autotuning raises `NoConfigFound` instead of returning a configuration that
 failed final selection. This applies to every backend. An unavailable reading
 without an explicit failure still permits the search-best fallback when no
-finalist has complete steady readings. Failure in a secondary timing regime
-does not by itself discard an eligible primary-regime result.
-For benchmark providers, `None` denotes an unavailable reading;
-`IsolatedBenchmarkFailure("error")` and `IsolatedBenchmarkFailure("timeout")`
-denote explicit failures. Retaining their earlier samples for diagnostics does
-not make those failed candidates eligible for selection.
+finalist has complete steady readings.
+
+During isolated remeasurement, an explicit runtime error in either timing
+regime retires the configuration and known aliases of its compiled kernel
+for the rest of that search. Earlier timings can no longer put them on its
+shortlist. Stages of a hybrid search and trials in one best-of-K run
+share failed configurations, generated source hashes and weak references
+to compiled functions. A timeout or a
+missing reading in a secondary regime leaves the primary median eligible.
+A temporary input-bank memory shortage counts as an unavailable timing.
+
+Benchmark providers return `None` for an unavailable reading,
+`IsolatedBenchmarkFailure("error")` for a runtime error and
+`IsolatedBenchmarkFailure("timeout")` for a timeout.
 
 ### Rotating benchmark inputs
 
@@ -367,6 +446,19 @@ logs the reason and restarts the entire selection phase once without those
 copies. Readings from the abandoned phase are discarded. An unsupported timing
 context remains an error; a memory-budget failure is reported as resource
 exhaustion rather than API misuse.
+
+### Dependent launches for batched block-scaled GEMMs
+
+On SM100 and SM103, a CuTe batched MXFP8 or NVFP4 product can use
+`cute_pdl=True` to overlap its launch with the preceding kernel. Choose
+a persistent direct schedule with one CTA per tile. Each warp waits before
+reading the batch metadata. The kernel releases dependents after reserving
+tensor memory, so `cute_pdl_release` and `cute_pdl_spread` have no effect
+on this native launch. Set `cute_pdl=False` to opt out.
+
+Two-CTA tiles and block-scaled companion pipelines require `cute_pdl=False`.
+Measure the complete sequence when tuning this option. A timing of the
+product alone can miss the cost or benefit of overlapping launches.
 
 ### Capture overlap of paired attention kernels
 
@@ -540,7 +632,10 @@ its starting set of configurations before beginning the search:
 - **`from_random`** (default for `"full"`): Generates a fully random
   initial population, maximizing diversity in the search space.
 
-- **`from_best_available`** (default for `"quick"`): Seeds the initial
+- **`from_best_available`** (default for `"quick"`; on the CuTe backend
+  where the kernel keeps `LFBOTreeSearch` or names another search that
+  has an initial population, see
+  [Autotuning Effort](#autotuning-effort)): Seeds the initial
   population with the default configuration plus the best configs from
   previous autotuning runs found in the local cache.  When used with the
   `"full"` effort, the remainder of the population budget is filled with
@@ -618,9 +713,17 @@ compile (with a precompile pool also before each config's timing;
 without one a config is timed right after its compile). Once it is out
 nothing further is compiled or timed, except that while no config has
 been measured successfully the search still attempts up to three more
-candidates, so a budget that runs out early returns a config when one
-of those works; the overrun is bounded by those attempts (and, with a
-pool, by the precompile wait of the batch in flight). Backends without
+candidates of a batch, so a budget that runs out early returns a config
+when one of those works; the overrun is bounded by those attempts (and,
+with a pool, by the precompile wait of the batch in flight). A search
+that hands over another batch while none of them worked has three more
+for it: `LFBOTreeSearch` goes on from a `from_best_available` population
+without random padding, the one it starts from at `"quick"` effort, to
+one batch of random configs (not for a kernel with the CuTe flash search
+surface), and `HeuristicSearch` from its seeds to the config the kernel
+runs with untuned and to one batch of random configs. A multi-shape
+search (`Kernel.autotune_multi`) has three for all its batches, a
+further batch included, and times each of them. Backends without
 a precompile pool (CuTe) compile and time one config at a time (CuTe
 generates each candidate's code in forked workers ahead of its turn, so
 only the module load, the JIT at first call and the timing are serial),
@@ -628,11 +731,17 @@ and their initial population may take at most half of the search phase
 (the budget minus the time kept for the final selection), counted from
 the start of each of its batches: once a few configs have been timed
 and one has succeeded, the measured cost per config decides how many
-more are attempted and the rest are skipped, never below a CuTe flash
-surface's structural coverage rows, which keeps time for the search
-generations on kernels whose code generation is slow. A population that
-fits its share is evaluated in full. The default is ``None`` (no
-budget).
+more are attempted and the rest are skipped, which keeps time for the
+search generations on kernels whose code generation is slow. Where
+`LFBOTreeSearch` runs, the cut is never below a CuTe flash surface's
+structural coverage rows, with which its population starts; the first
+batch of `HeuristicSearch`, the default search on CuTe at `"quick"`
+effort, holds seed configs and none of those rows
+([Autotuning Effort](#autotuning-effort)). A population that fits its
+share is evaluated in full. The default is ``None`` (no
+budget). While the setting is unset, the CuTe backend (600 seconds) and
+the Metal backend (300 seconds) search under a default budget at an
+effort below ``"full"``.
 
 ## Search Space Analysis
 
@@ -1276,10 +1385,11 @@ def autotune_foo(*args) -> dict:
     return _C[key_foo(*args)]
 ```
 
-`key_foo` doubles as the runtime *cache key*: the
-`AOTAutotuneCache` stores compiled artifacts keyed on its return value,
-so once a config has been compiled for a given key the kernel call is
-just `dict-lookup → cached compiled function`.
+In evaluate mode, `key_foo` contributes to the kernel's specialization
+key. Calls with the same specialization can reuse a bound kernel and its
+compiled code. When `AOTAutotuneCache` needs a config, it runs the
+selector from the cached Python module. Equal shapes can select different
+configs, for example when the model uses tensor strides.
 
 Because the file is plain Python, it is easy to inspect, hand-edit, or
 regenerate.  Helion ignores `_helion_aot_*.py` for ruff and pyrefly so

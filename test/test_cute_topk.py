@@ -9045,3 +9045,276 @@ def test_fragment_network_full_population_keeps_later_coverage(seed):
         assert any(
             config.get("cute_fragment_packet_loads", False) for config in configs
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_index_key_sort(
+    values: torch.Tensor, indices: torch.Tensor, descending: hl.constexpr
+):
+    # Keys computed from the tile's index and a range, with ties: no load.
+    for row in hl.tile(values.size(0)):
+        keys = (row.index[:, None] * 7 + hl.arange(values.size(1))[None, :] * 5) % 4
+        value, index = torch.sort(keys, dim=-1, descending=descending)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _special_key_sort(
+    values: torch.Tensor, indices: torch.Tensor, descending: hl.constexpr
+):
+    # Such keys in fp32, with NaNs, both zeros and an infinity among them.
+    for row in hl.tile(values.size(0)):
+        pattern = (
+            (row.index[:, None] * 7 + hl.arange(values.size(1))[None, :] * 5) % 7
+        ).to(torch.float32)
+        keys = torch.where(pattern == 2, float("nan"), pattern)
+        keys = torch.where(pattern == 3, -0.0, keys)
+        keys = torch.where(pattern == 5, float("inf"), keys)
+        value, index = torch.sort(keys, dim=-1, descending=descending)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _squeezed_key_sort(x: torch.Tensor, values: torch.Tensor, indices: torch.Tensor):
+    for row in hl.tile(x.size(0)):
+        value, index = torch.sort((x[row, :, :] * 2).squeeze(1), dim=-1)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+def _pattern(rows: int, width: int, modulus: int) -> torch.Tensor:
+    return (torch.arange(rows)[:, None] * 7 + torch.arange(width)[None, :] * 5) % (
+        modulus
+    )
+
+
+def _fragment_sorted(kernel, inputs, values, indices, *extra, network=False):
+    """Render ``kernel`` on the CPU and run its fragment program there."""
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(kernel, (*inputs.values(), values, indices, *extra))
+        config = bound.config_spec.default_config()
+        config.config.update(
+            cute_fragment_topk_network=network, cute_fragment_threads=32
+        )
+        source = bound.to_code(config)
+    blocks = -(-values.size(0) // config.block_sizes[0])
+    _simulate_network_topk_fragment(
+        source, inputs, {"values": values, "indices": indices}, blocks, 32
+    )
+    return source
+
+
+@pytest.mark.cpu_only
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize("special", [False, True])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("network", [False, True])
+def test_sort_of_tile_index_keys(special: bool, descending: bool, network: bool):
+    """Keys no load produced sort through the fragment owner, in eager's
+    stable order: ties by position, NaNs above the infinity, the two zeros
+    equal, and the values the selected elements' bits."""
+    rows, width = 5, 8
+    if special:
+        pattern = _pattern(rows, width, 7).float()
+        keys = torch.where(pattern == 2, float("nan"), pattern)
+        keys = torch.where(pattern == 3, -0.0, keys)
+        keys = torch.where(pattern == 5, float("inf"), keys)
+        bits = torch.int32
+    else:
+        keys = _pattern(rows, width, 4)
+        bits = torch.int64
+    values = torch.zeros_like(keys)
+    indices = torch.full((rows, width), -99, dtype=torch.int64)
+    source = _fragment_sorted(
+        _special_key_sort if special else _tile_index_key_sort,
+        {},
+        values,
+        indices,
+        descending,
+        network=network,
+    )
+    expected = torch.sort(keys, dim=-1, descending=descending, stable=True)
+    assert torch.equal(indices, expected.indices)
+    assert torch.equal(values.view(bits), expected.values.view(bits))
+    assert ("fragment_topk_previous_rank" not in source) == network
+    assert "sort_rank" not in source
+
+
+@pytest.mark.cpu_only
+@skipUnlessCuteAvailable("requires CuTe DSL")
+def test_sort_of_squeezed_keys():
+    """A squeeze between the loads and the sort leaves the row's static
+    length provable."""
+    rows, width = 5, 8
+    x = (torch.arange(rows * width).reshape(rows, width) * 7 % 5 - 2).to(torch.int32)
+    values = torch.zeros_like(x)
+    indices = torch.full((rows, width), -99, dtype=torch.int64)
+    _fragment_sorted(
+        _squeezed_key_sort, {"x": x.reshape(rows, 1, width)}, values, indices
+    )
+    expected = torch.sort(x * 2, dim=-1, stable=True)
+    assert torch.equal(indices, expected.indices)
+    assert torch.equal(values, expected.values)
+
+
+_MIXED_KEY_FORMS = (
+    "index_and_scalar_row",
+    "index_and_gathered_rows",
+    "squeezed_gathered_rows",
+    "assembly_of_gathered_rows",
+)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mixed_key_selection(
+    x: torch.Tensor,
+    x3: torch.Tensor,
+    ids: torch.Tensor,
+    values: torch.Tensor,
+    indices: torch.Tensor,
+    other: torch.Tensor,
+    form: hl.constexpr,
+    k: hl.constexpr,
+    extremum: hl.constexpr,
+):
+    """Sorts (``k`` of 0) or takes the top ``k`` of keys that mix a load
+    whose row is a scalar (``row.begin``) or an index tensor (``ids[row]``)
+    with the tile's index, a squeeze or inline assembly: ``form`` says which.
+    With ``extremum`` the kernel also takes a signed-integer extremum."""
+    for row in hl.tile(x.size(0)):
+        if extremum:
+            v = x[row, :]
+            other[row, :] = torch.fmax(-v, -(v * 2))
+        if form == "index_and_scalar_row":
+            scaled = (row.index[:, None] * 7).to(torch.int32)
+            keys = (scaled + x[row.begin, :][None, :]) % 4
+        elif form == "index_and_gathered_rows":
+            keys = x[ids[row], :] + (row.index[:, None] * 3).to(torch.int32)
+        elif form == "squeezed_gathered_rows":
+            keys = (x3[ids[row], :, :] * 2).squeeze(1)
+        else:
+            gathered = x[ids[row], :]
+            keys = hl.inline_asm_elementwise(
+                "add.s32 $0, $1, $2;",
+                "=r,r,r",
+                [gathered, gathered],
+                dtype=torch.int32,
+                is_pure=True,
+                pack=1,
+            )
+        if k:
+            value, index = torch.topk(keys, k, dim=-1)
+        else:
+            value, index = torch.sort(keys, dim=-1)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+def _mixed_keys(
+    form: str, x: torch.Tensor, ids: torch.Tensor, block: int
+) -> torch.Tensor:
+    """The keys of ``_mixed_key_selection`` in eager, for tiles of ``block``."""
+    row = torch.arange(x.size(0))
+    if form == "index_and_scalar_row":
+        begin = row // block * block
+        return ((row[:, None] * 7).to(torch.int32) + x[begin]) % 4
+    if form == "index_and_gathered_rows":
+        return x[ids] + (row[:, None] * 3).to(torch.int32)
+    if form == "squeezed_gathered_rows":
+        return x[ids] * 2
+    return x[ids] + x[ids]
+
+
+def _add_operands(operands, *args, **kwargs):
+    """What ``add.s32`` computes, for the CPU model of a fragment."""
+    return operands[0] + operands[1]
+
+
+@pytest.mark.cpu_only
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize("form", _MIXED_KEY_FORMS)
+def test_selection_of_keys_that_mix_loads_with_computed_values(form: str) -> None:
+    """A row that mixes a scalar-indexed or tensor-indexed load with a tile's
+    index, a squeeze or inline assembly has a provable length: each of the
+    two proofs admits one half of it.  The sort and the top-k of such a row
+    return eager's stable order at the default config, with a block size that
+    does not divide the rows (a full tile and a partial one), with proven
+    bounds and through the selection network, and every load and store stays
+    inside its tensor: the gathered index has one element per row, so a read
+    for a padding lane would leave it.  The model of the network has no
+    inline assembly, so that form runs there as a rank sort only.  In a
+    kernel that takes a signed-integer extremum the row adds no sort and no
+    top-k, as the rows of ``test_sort_of_tile_index_keys`` and its
+    neighbours add none (KNOWN_GAPS.md, ptxas-signed-extrema-chains)."""
+    rows, width = 5, 7
+    x = (torch.arange(rows * width).reshape(rows, width) * 7 % 5 - 2).to(torch.int32)
+    ids = torch.arange(rows).flip(0)
+    inputs = {"x": x, "x3": x.reshape(rows, 1, width), "ids": ids}
+    other = torch.zeros_like(x)
+    configs = {
+        "default": {},
+        "partial tile": {"block_sizes": [4]},
+        "proven bounds": {"cute_proven_bounds": True, "block_sizes": [4]},
+    }
+    if form != "assembly_of_gathered_rows":
+        configs["network"] = {"cute_fragment_topk_network": True, "block_sizes": [4]}
+    for k in (0, 3):
+        shape = (rows, k or width)
+        arguments = (
+            *inputs.values(),
+            torch.empty(shape, dtype=torch.int32),
+            torch.empty(shape, dtype=torch.int64),
+            other,
+            form,
+            k,
+        )
+        rendered = {}
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
+            bound = cpu_bind(_mixed_key_selection, (*arguments, False))
+            for name, knobs in configs.items():
+                config = bound.config_spec.default_config()
+                config.config.update(knobs)
+                rendered[name] = (bound.to_code(config), config.block_sizes[0])
+            gated = cpu_bind(_mixed_key_selection, (*arguments, True))
+            with pytest.raises(
+                exc.BackendUnsupported,
+                match="torch.topk input" if k else "torch.sort input",
+            ):
+                gated.to_code(gated.config_spec.default_config())
+        for name, (source, block) in rendered.items():
+            assert ("fragment_topk_previous_rank" not in source) == (name == "network")
+            outputs = {
+                "values": torch.full(shape, -77, dtype=torch.int32),
+                "indices": torch.full(shape, -99, dtype=torch.int64),
+            }
+            blocks = -(-rows // block)
+            if name == "network":
+                _simulate_network_topk_fragment(source, inputs, outputs, blocks)
+            else:
+                simulate_independent_fragment(
+                    source,
+                    inputs,
+                    outputs,
+                    blocks,
+                    int32=np.int32,
+                    int64=np.int64,
+                    inline_asm=_add_operands,
+                )
+            # Among equal keys the owner takes the lowest index first, in a
+            # top-k as in a sort.
+            expected = torch.sort(
+                _mixed_keys(form, x, ids, block),
+                dim=-1,
+                descending=bool(k),
+                stable=True,
+            )
+            assert torch.equal(outputs["indices"], expected.indices[:, : shape[1]]), (
+                name
+            )
+            assert torch.equal(outputs["values"], expected.values[:, : shape[1]]), name

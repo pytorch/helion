@@ -457,7 +457,7 @@ def test_rebenchmark_trace_does_not_report_retained_timing_as_measured(
         performance_unit="ms",
         best_perf_so_far=1.5,
         _autotune_metrics=AutotuneMetrics(),
-        _invalidate_cute_flash_rebenchmark_failures=Mock(return_value=[]),
+        _invalidate_rebenchmark_failures=Mock(return_value=[]),
         _refresh_benchmarked_members_after_rebenchmark=Mock(),
     )
     with log.autotune_tracing("LFBOTreeSearch"):
@@ -519,8 +519,9 @@ def test_multi_shape_rebenchmark_traces_only_fresh_results(
         benchmark_provider=provider,
         performance_unit="ratio" if relative_to else "ms",
         best_perf_so_far=20.0,
+        _faulted=None,
         _autotune_metrics=metrics,
-        _invalidate_cute_flash_rebenchmark_failures=Mock(return_value=[]),
+        _invalidate_rebenchmark_failures=Mock(return_value=[]),
         _refresh_benchmarked_members_after_rebenchmark=Mock(),
     )
     search._apply_rebenchmark_timings = MethodType(

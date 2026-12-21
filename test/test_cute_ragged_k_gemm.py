@@ -30,6 +30,7 @@ from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute import ragged_k_gemm_codegen
 from helion._compiler.cute import target_facts
 from helion._compiler.cute import thread_budget
+from helion._compiler.cute.packet_flush_names import streaming_store_rendered
 from helion._compiler.cute.ragged_k_gemm import RaggedKGemmSchedule
 from helion._compiler.cute.ragged_k_gemm import analyze_ragged_k_gemm
 from helion._compiler.cute.ragged_k_gemm import max_ragged_k_stages
@@ -59,6 +60,7 @@ from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.autotuner.aot_cache import TunedConfig
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.pattern_search import PatternSearch
@@ -2057,7 +2059,11 @@ def test_rowless_tiles_compile_to_16_byte_stores_of_zero(tmp_path: Path) -> None
         pytest.skip("nvdisasm is not installed")
     args = _args()
     with cute_epilogue.gb300_render_target():
-        code = _bind(_row_contraction, args).to_code(_config())
+        # Compile a hinted TMA store and check the spare warp still zeros
+        # empty groups with its ordinary 16-byte global stores.
+        code = _bind(_row_contraction, args).to_code(
+            _config(cute_store_policy="streaming")
+        )
     source = tmp_path / "row_contraction.py"
     source.write_text(code)
     workspace = torch.empty((152, 3, 128), dtype=torch.uint8).as_subclass(HostStorage)
@@ -2247,6 +2253,44 @@ def test_epilogue_follows_the_knobs(rows: int, ring: int) -> None:
     assert store["c_stage_count"] == ring
     assert wrapper_plans(plain)[2]["c_stage_count"] == 2
     assert wrapper_plans(plain)[2]["epi_tile_n"] == 32
+
+
+@cpu_render
+def test_tma_store_priority() -> None:
+    # GB300 offers all three policies. On B200 l2_evict_last normalizes to default.
+    with _gb300():
+        bound = _bind(_window_row_contraction, _window_args())
+        search = ConfigGeneration(bound.config_spec)
+        for policy, priority in (
+            ("default", None),
+            ("streaming", "evict_first"),
+            ("l2_evict_last", "evict_last"),
+        ):
+            request = _config(cute_store_policy=policy, cute_pdl=False)
+            config = search.unflatten(search.flatten(request))
+            source = bound.to_code(config)
+            (native,) = _embedded_sources(source)
+            streaming = policy == "streaming"
+            assert streaming_store_rendered(source) is streaming
+            if streaming:
+                # A priority on an operand descriptor does not penalize the store.
+                assert not streaming_store_rendered(
+                    source.replace("grouped_d_tensormap", "grouped_a_tensormap")
+                )
+            rank = bound.env.backend.finalist_preference(
+                config, lambda source=source: source
+            )
+            assert rank == (5 if streaming else 2)
+            # The regular and cut-row loops write the same output plane.
+            copies = [line for line in native.splitlines() if "cache_policy=" in line]
+            if priority is None:
+                assert not copies
+                continue
+            assert len(copies) == 2
+            assert all("cute.copy(tcgen05_tma_store_atom," in line for line in copies)
+            assert all(
+                f"cache_policy=_cute_tma_l2_{priority}()" in line for line in copies
+            )
 
 
 @cpu_render
@@ -5705,3 +5749,321 @@ def test_the_in_place_kernel_keeps_the_templates_launch_guard() -> None:
     with pytest.raises(BackendUnsupported, match="grouped worklist"):
         checked.check((offsets, lhs, weights, inside))
     checked.check((offsets, lhs, weights, shared[rhs.numel() :].view(out.shape)))
+
+
+@helion.kernel(static_shapes=True)
+def _sm100_gather_wgrad_direct(
+    x: torch.Tensor, idx: torch.Tensor, dy: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    groups = offsets.size(0) - 1
+    hidden = x.size(1)
+    columns = dy.size(1)
+    out = torch.empty([groups, hidden, columns], dtype=x.dtype, device=x.device)
+    block_m = hl.register_block_size(128)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, m_tile, n_tile in hl.tile(
+        [groups, hidden, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        end = offsets[group + 1]
+        acc = hl.zeros([m_tile, n_tile], dtype=torch.float32)
+        for slot_tile in hl.tile(start, end, block_size=block_k):
+            token = idx[slot_tile]
+            left = x[token, m_tile]
+            acc = torch.addmm(acc, left.T, dy[slot_tile, n_tile])
+        out[group, m_tile, n_tile] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _sm100_grouped_wgrad_nozero(
+    x: torch.Tensor, dy: torch.Tensor, offsets: torch.Tensor
+) -> torch.Tensor:
+    groups = offsets.size(0)
+    hidden = x.size(1)
+    columns = dy.size(1)
+    out = torch.empty([groups, hidden, columns], dtype=x.dtype, device=x.device)
+    for group_tile, m_tile, n_tile in hl.tile(
+        [groups, hidden, columns], block_size=[1, 128, 128]
+    ):
+        group = group_tile.index.sum()
+        start = torch.where(group > 0, offsets[group - 1], 0)
+        end = offsets[group]
+        acc = hl.zeros([m_tile, n_tile], dtype=torch.float32)
+        for slot_tile in hl.tile(start, end, block_size=64):
+            acc = torch.addmm(acc, x[slot_tile, m_tile].T, dy[slot_tile, n_tile])
+        out[group, m_tile, n_tile] = acc.to(x.dtype)
+    return out
+
+
+@pytest.mark.cuda
+def test_ragged_k_sm100_direct_range_and_gathered_a_cuda() -> None:
+    """PR-lane SM100 execution of K-gathered ``cpasync`` (int64 and int32
+    indices) and ``tma_gather4`` (int32 indices) at 256x256 CLC (swizzle=2,
+    leading-zero offsets), plus legacy ``hl.tile(count)`` dense TMA (256x256
+    CLC), verifying:
+    - partial M/N edge tiles, empty groups, ragged K tails, and NaN in row 0;
+    - out-of-range tokens (< 0, >= a_rows, and int64 2**32 truncation trap) and
+      offsets extending past idx/rhs rows;
+    - unequal operand rows (lhs_rows < rhs_rows with end > lhs_rows);
+    - caller-provided aliased output rejected at launch.
+
+    Additional tile shapes (256x512 ``tma_gather4``, 128x256, 128x128), offsets
+    without leading zero, static scheduling, and the UVM past-end page-touch
+    check live in ``test_ragged_k_sm100_gather4_fp16_uvm_slow_cuda``."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    generator = torch.Generator(device=DEVICE).manual_seed(77)
+    # 256 * 304 * 2 = 155,648 B >= 128 KiB large-allocation fetch window.
+    groups, hidden, columns, src_rows, total_slots = 4, 320, 304, 192, 256
+    # Group lengths: [80, 0, 96, 80] -> tail % 64 != 0, empty=0, >64.
+    # Also test an offset past total_slots (272 > 256) and out-of-range int64 tokens.
+    offsets_oob = torch.tensor([0, 80, 80, 176, 272], dtype=torch.int64, device=DEVICE)
+    x = (torch.randn((src_rows, hidden), generator=generator, device=DEVICE) / 4).to(
+        torch.bfloat16
+    )
+    x[0].fill_(float("nan"))
+    idx_i32 = torch.randint(
+        1,
+        src_rows,
+        (total_slots,),
+        generator=generator,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    idx_i64 = idx_i32.to(torch.int64).clone()
+    # Inject negative, >= src_rows, and 2**32 (which would truncate to NaN row 0).
+    idx_i64[5] = -3
+    idx_i64[17] = src_rows + 7
+    idx_i64[70] = 1 << 32
+    dy = (
+        torch.randn((total_slots, columns), generator=generator, device=DEVICE) / 4
+    ).to(torch.bfloat16)
+
+    def _ref_gathered(idx_t: torch.Tensor, offs_t: torch.Tensor) -> torch.Tensor:
+        ref = torch.zeros(
+            (groups, hidden, columns), dtype=torch.bfloat16, device=DEVICE
+        )
+        for g in range(groups):
+            s0 = max(0, min(int(offs_t[g]), total_slots))
+            s1 = max(0, min(int(offs_t[g + 1]), total_slots))
+            if s1 > s0:
+                tok = idx_t[s0:s1]
+                valid = (tok >= 0) & (tok < src_rows)
+                safe_tok = torch.where(valid, tok, torch.zeros_like(tok))
+                rows_x = torch.where(
+                    valid[:, None], x[safe_tok].float(), torch.zeros(1, device=DEVICE)
+                )
+                ref[g] = (rows_x.T @ dy[s0:s1].float()).to(torch.bfloat16)
+        return ref
+
+    expected_i64 = _ref_gathered(idx_i64, offsets_oob)
+    bk_g64 = _sm100_gather_wgrad_direct.bind((x, idx_i64, dy, offsets_oob))
+    base_g64 = bk_g64.config_spec.default_config().config
+    cfg_cpa = bk_g64.config_spec.normalized_config(
+        helion.Config.from_dict(
+            base_g64
+            | {
+                "cute_ragged_k_sm100_mode": "cpasync",
+                "cute_ragged_k_sm100_tile": "256x256",
+                "cute_ragged_k_sm100_scheduler": "clc",
+                "cute_ragged_k_sm100_swizzle": 2,
+                "cute_ragged_k_sm100_raster_m": False,
+            }
+        )
+    )
+    out = bk_g64.compile_config(cfg_cpa)(x, idx_i64, dy, offsets_oob)
+    torch.cuda.synchronize()
+    assert not torch.isnan(out).any().item()
+    assert out[1].abs().max().item() == 0.0
+    torch.testing.assert_close(out, expected_i64, rtol=2e-2, atol=2e-2)
+
+    # Exercise the Int32 async cp.async token-index prefetch path
+    # (idx_async_prefetch) for both cpasync and tma_gather4 with negative,
+    # >= src_rows, and partial non-64-multiple K tiles (offsets_oob).
+    idx_i32_oob = idx_i32.clone()
+    idx_i32_oob[5] = -3
+    idx_i32_oob[17] = src_rows + 7
+    expected_i32 = _ref_gathered(idx_i32_oob, offsets_oob)
+    bk_g32 = _sm100_gather_wgrad_direct.bind((x, idx_i32_oob, dy, offsets_oob))
+    base_g32 = bk_g32.config_spec.default_config().config
+    for a_mode in ("cpasync", "tma_gather4"):
+        cfg_i32 = bk_g32.config_spec.normalized_config(
+            helion.Config.from_dict(
+                base_g32
+                | {
+                    "cute_ragged_k_sm100_mode": a_mode,
+                    "cute_ragged_k_sm100_tile": "256x256",
+                    "cute_ragged_k_sm100_scheduler": "clc",
+                    "cute_ragged_k_sm100_swizzle": 2,
+                    "cute_ragged_k_sm100_raster_m": False,
+                }
+            )
+        )
+        out_i32 = bk_g32.compile_config(cfg_i32)(x, idx_i32_oob, dy, offsets_oob)
+        torch.cuda.synchronize()
+        assert not torch.isnan(out_i32).any().item()
+        assert out_i32[1].abs().max().item() == 0.0
+        torch.testing.assert_close(out_i32, expected_i32, rtol=2e-2, atol=2e-2)
+
+    # Unequal operand rows (lhs_rows=128 < rhs_rows=256) with end=256 > lhs_rows:
+    # legacy hl.tile(count) _row_contraction under SM100 mode must keep rows
+    # 0..127 (exact 128.0 on finite cols), propagate NaN from b_long[128, 0]
+    # via zero-filled A (matching ordinary and legacy lowerings), and still
+    # enforce the caller-provided output alias and launch-arg guards.
+    a_short = torch.ones((128, 512), dtype=torch.bfloat16, device=DEVICE)
+    b_long = torch.ones((256, 512), dtype=torch.bfloat16, device=DEVICE)
+    b_long[128, 0] = float("nan")
+    offs_unequal = torch.tensor([0, 256, 256], dtype=torch.int32, device=DEVICE)
+    out_unequal = torch.empty((2, 512, 512), dtype=torch.bfloat16, device=DEVICE)
+    bk_leg = _row_contraction.bind((a_short, b_long, offs_unequal, out_unequal))
+    cfg_leg = bk_leg.config_spec.normalized_config(
+        helion.Config.from_dict(
+            bk_leg.config_spec.default_config().config
+            | {
+                "cute_ragged_k_sm100_mode": "tma",
+                "cute_ragged_k_sm100_tile": "256x256",
+            }
+        )
+    )
+    fn_leg = bk_leg.compile_config(cfg_leg)
+    fn_leg(a_short, b_long, offs_unequal, out_unequal)
+    torch.cuda.synchronize()
+    assert torch.isnan(out_unequal[0, :, 0]).all().item()
+    assert torch.equal(
+        out_unequal[0, :, 1:],
+        torch.full((512, 511), 128.0, dtype=torch.bfloat16, device=DEVICE),
+    )
+    assert out_unequal[1].abs().max().item() == 0.0
+    with pytest.raises(BackendUnsupported, match="alias"):
+        fn_leg(out_unequal[0, :128], b_long, offs_unequal, out_unequal)
+    # Reusing the compiled kernel with a wrapped operand under 128 KiB or a
+    # changed (groups, m, n) shape is refused at launch time before building
+    # descriptors.
+    a_too_short = torch.ones((32, 512), dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(BackendUnsupported, match="128 KiB"):
+        fn_leg(a_too_short, b_long, offs_unequal, out_unequal)
+    a_m384 = torch.ones((256, 384), dtype=torch.bfloat16, device=DEVICE)
+    out_m384 = torch.empty((2, 384, 512), dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(BackendUnsupported, match="compiled width 512"):
+        fn_leg(a_m384, b_long, offs_unequal, out_m384)
+
+
+@pytest.mark.cuda
+@pytest.mark.slow
+def test_ragged_k_sm100_gather4_fp16_uvm_slow_cuda() -> None:
+    """Extended SM100 ragged-K GPU matrix: 2-CTA ``tma_gather4`` (256x512),
+    1-CTA ``cpasync`` (128x256), and fp16 unpadded-offsets 128x128 static + UVM
+    past-end page-touch check."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    torch.manual_seed(17)
+    groups, hidden, columns, src_rows = 4, 384, 512, 512
+    counts = [260, 0, 130, 64]
+    total_slots = sum(counts)
+    offsets_list = [0]
+    for count in counts:
+        offsets_list.append(offsets_list[-1] + count)
+    offsets = torch.tensor(offsets_list, dtype=torch.int32, device=DEVICE)
+    offsets_nozero = offsets[1:].contiguous()
+    offsets_oob = torch.tensor(
+        [0, 260, 260, 390, total_slots + 64], dtype=torch.int64, device=DEVICE
+    )
+    x = (torch.randn((src_rows, hidden), dtype=torch.float32, device=DEVICE) * 0.25).to(
+        torch.bfloat16
+    )
+    x[0].fill_(float("nan"))
+    idx_i32 = torch.randint(
+        1, src_rows, (total_slots,), dtype=torch.int32, device=DEVICE
+    )
+    idx_i64 = idx_i32.to(torch.int64)
+    idx_i64[5] = -7
+    idx_i64[70] = 1 << 32
+    idx_i64[260] = src_rows + 3
+    dy = (
+        torch.randn((total_slots, columns), dtype=torch.float32, device=DEVICE) * 0.25
+    ).to(torch.bfloat16)
+
+    def _ref_gathered(idx_t: torch.Tensor, offs_t: torch.Tensor) -> torch.Tensor:
+        ref = torch.zeros(
+            (groups, hidden, columns), dtype=torch.bfloat16, device=DEVICE
+        )
+        for g in range(groups):
+            s0 = max(0, min(int(offs_t[g]), total_slots))
+            s1 = max(0, min(int(offs_t[g + 1]), total_slots))
+            if s1 > s0:
+                tok = idx_t[s0:s1]
+                valid = (tok >= 0) & (tok < src_rows)
+                safe_tok = torch.where(valid, tok, torch.zeros_like(tok))
+                rows_x = torch.where(
+                    valid[:, None], x[safe_tok].float(), torch.zeros(1, device=DEVICE)
+                )
+                ref[g] = (rows_x.T @ dy[s0:s1].float()).to(torch.bfloat16)
+        return ref
+
+    expected_i64 = _ref_gathered(idx_i64, offsets_oob)
+    bk_g64 = _sm100_gather_wgrad_direct.bind((x, idx_i64, dy, offsets_oob))
+    base_g64 = bk_g64.config_spec.default_config().config
+    for mode, tile, sched, swz, rm in (
+        ("tma_gather4", "256x512", "clc", 1, True),
+        ("cpasync", "128x256", "clc", 2, False),
+    ):
+        cfg = bk_g64.config_spec.normalized_config(
+            helion.Config.from_dict(
+                base_g64
+                | {
+                    "cute_ragged_k_sm100_mode": mode,
+                    "cute_ragged_k_sm100_tile": tile,
+                    "cute_ragged_k_sm100_scheduler": sched,
+                    "cute_ragged_k_sm100_swizzle": swz,
+                    "cute_ragged_k_sm100_raster_m": rm,
+                }
+            )
+        )
+        out = bk_g64.compile_config(cfg)(x, idx_i64, dy, offsets_oob)
+        torch.cuda.synchronize()
+        assert not torch.isnan(out).any().item()
+        assert out[1].abs().max().item() == 0.0
+        torch.testing.assert_close(out, expected_i64, rtol=2e-2, atol=2e-2)
+
+    # fp16 + offsets without leading zero + 1-CTA 128x128 static + UVM page-touch
+    # check on a wrapped operand ending right at a UVM block boundary.
+    xg_f16 = x[idx_i32].to(torch.float16)
+    dy_f16 = dy.to(torch.float16)
+    expected_f16 = _ref_gathered(idx_i32, offsets).to(torch.float16)
+    with tensor_at_block_end(
+        (total_slots, columns), torch.float16, margin_blocks=_SCENE_MARGIN_BLOCKS
+    ) as operand:
+        operand.write(dy_f16.cpu())
+        dy_edge = operand.tensor
+        bk_nz = _sm100_grouped_wgrad_nozero.bind((xg_f16, dy_edge, offsets_nozero))
+        cfg_nz = bk_nz.config_spec.normalized_config(
+            helion.Config.from_dict(
+                bk_nz.config_spec.default_config().config
+                | {
+                    "cute_ragged_k_sm100_mode": "tma",
+                    "cute_ragged_k_sm100_tile": "128x128",
+                    "cute_ragged_k_sm100_scheduler": "static",
+                }
+            )
+        )
+        fn_nz = bk_nz.compile_config(cfg_nz)
+        # Warm once before resetting page touches, then check zero past-end reads.
+        fn_nz(xg_f16, dy_edge, offsets_nozero)
+        torch.cuda.synchronize()
+        operand.reset()
+        out_nz = fn_nz(xg_f16, dy_edge, offsets_nozero)
+        torch.cuda.synchronize()
+        touches = operand.touches()
+    assert not torch.isnan(out_nz).any().item()
+    assert out_nz[1].abs().max().item() == 0.0
+    torch.testing.assert_close(out_nz, expected_f16, rtol=1e-2, atol=1e-2)
+    touches.require_inside("dy")

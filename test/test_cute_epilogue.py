@@ -456,7 +456,7 @@ class TestCuteEpilogue(unittest.TestCase):
         product_pos = code.index(
             "tcgen05_aux_loaded_0 * tcgen05_aux_loaded_1", loop_pos
         )
-        unary_pos = code.index("cute.math.exp(tcgen05_aux_product", product_pos)
+        unary_pos = code.index("_cute_exp_exact_f32x2(tcgen05_aux_product", product_pos)
         acc_pos = code.index("tcgen05_acc_loaded", loop_pos)
         carrier_line = next(
             line

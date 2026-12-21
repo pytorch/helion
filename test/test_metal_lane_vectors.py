@@ -32,11 +32,13 @@ from helion._testing.metal import lane_copy
 from helion._testing.metal import lane_copy_of_a_helper_name
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
+from helion._testing.metal import lane_scale_rows_dynamic
 from helion._testing.metal import lane_scale_rows_into
 from helion._testing.metal import render_msl
 from helion._testing.metal import run_kept_quads
 from helion._testing.metal import run_quant_groups
 from helion._testing.metal import run_triple_groups
+from helion._testing.metal import run_triple_groups_dynamic
 import helion.language as hl
 from helion.runtime import capture_metal_launches
 
@@ -438,6 +440,30 @@ class TestLaneVectors(unittest.TestCase):
                 self.assertIn("auto load = load_run[0];", body)
                 self.assertNotRegex(body, r"\w+ \w+_run\[4\];")
                 self.assertEqual(len(re.findall(r"_helion_masked\(x4\[", body)), 8)
+
+    def test_dynamic_shape_runs(self) -> None:
+        """At run-time sizes a step is a baked stride (``x4_stride_3``, 1),
+        and so are the base's multiples: the steps move as the static-shape
+        kernel's do (test_straight_runs), their offsets keeping the names."""
+        x4 = torch.randn(8, 26, 32, 8).bfloat16()
+        msl = render_msl(run_triple_groups_dynamic, (x4,), RUNS_8)
+        self.assertIn("constexpr int x4_stride_3 = 1;", msl)
+        body = _body(msl)
+        self.assertEqual(_calls(body, "_helion_vrun4_at"), 2)
+        self.assertEqual(_calls(body, "_helion_vstore_run4"), 2)
+        self.assertIn(
+            "if ((_helion_valigned4(out, 0) && _helion_valigned4(x4, 0))) {", body
+        )
+        self.assertRegex(body, r"_helion_vrun4_at\(x4, \(+indices_\d+ \* x4_stride_0\)")
+
+    def test_dynamic_shape_rows(self) -> None:
+        """A lane loop whose lanes step by a baked stride of 1 moves four
+        lanes at a time, as test_rows's static-shape loop does."""
+        x, w = torch.randn(8, 1000).half(), torch.randn(1000).half()
+        msl = render_msl(lane_scale_rows_dynamic, (x, w), LANES_4)
+        self.assertIn("constexpr int x_stride_1 = 1;", msl)
+        self.assertEqual(_calls(msl, "_helion_vload4_selected"), 2)
+        self.assertEqual(_calls(msl, "_helion_vstore4"), 1)
 
     def test_quant_runs(self) -> None:
         """Both group passes versioned, each pass's two load runs ahead of

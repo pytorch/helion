@@ -31,6 +31,9 @@ from ..state import cute_codegen_state
 from ..tile_ops import cute_tile_begin_expr
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from ...device_function import DeviceFunction
     from ...inductor_lowering import CodegenState
     from ..cute_epilogue import Tcgen05UnaryEpilogueChain
     from ..cute_epilogue import _AuxiliaryTensorLoadExpr
@@ -71,13 +74,13 @@ def _dual_b_epi_tile_shape(
 def _collect_aux_loads(
     chains: tuple[Tcgen05UnaryEpilogueChain, ...],
 ) -> tuple[
-    list[tuple[torch.Tensor, str]],
+    list[tuple[torch.Tensor, int | None, str]],
     dict[_AuxiliaryTensorLoadExpr, str],
 ]:
-    """Deduplicate validated 2-D ``[M, J]`` aux loads across chains by host
-    tensor identity. Returns ``[(tensor, key), ...]`` and a map from each
+    """Deduplicate validated aux loads across chains by ``(tensor id, broadcast_axis)``.
+    Returns ``[(tensor, broadcast_axis, key), ...]`` and a map from each
     ``_AuxiliaryTensorLoadExpr`` leaf to its shared key."""
-    seen: dict[int, tuple[torch.Tensor, str]] = {}
+    seen: dict[tuple[int, int | None], tuple[torch.Tensor, int | None, str]] = {}
     leaf_to_key: dict[_AuxiliaryTensorLoadExpr, str] = {}
     for chain in chains:
         for aux in chain.auxiliary_tensor_loads:
@@ -85,10 +88,10 @@ def _collect_aux_loads(
             assert isinstance(target, torch.fx.Node)
             aux_tensor = target.meta.get("val")
             assert isinstance(aux_tensor, torch.Tensor)
-            tid = id(aux_tensor)
-            if tid not in seen:
-                seen[tid] = (aux_tensor, f"aux_{len(seen)}")
-            leaf_to_key[aux] = seen[tid][1]
+            dedup_key = (id(aux_tensor), aux.broadcast_axis)
+            if dedup_key not in seen:
+                seen[dedup_key] = (aux_tensor, aux.broadcast_axis, f"aux_{len(seen)}")
+            leaf_to_key[aux] = seen[dedup_key][2]
     return list(seen.values()), leaf_to_key
 
 
@@ -106,9 +109,11 @@ def _emit_chain_value(
     if not chain.steps:
         return "", f"({acc0_var}).to({target_dtype})"
     chain_bindings: _LeafBindings | None = None
-    if aux_locals_by_expr and chain.auxiliary_tensor_loads:
+    if aux_locals_by_expr:
         chain_bindings = {
-            leaf: aux_locals_by_expr[leaf] for leaf in chain.auxiliary_tensor_loads
+            leaf: aux_locals_by_expr[leaf]
+            for leaf in (*chain.auxiliary_tensor_loads, *chain.runtime_scalars)
+            if leaf in aux_locals_by_expr
         }
     prelude, expr = chain.render_prelude_and_expr(
         acc0_var,
@@ -118,6 +123,286 @@ def _emit_chain_value(
         second_carrier_name=acc1_var,
     )
     return prelude, f"({expr}).to({target_dtype})"
+
+
+def _bind_runtime_scalars(
+    df: DeviceFunction,
+    chains: Sequence[Tcgen05UnaryEpilogueChain],
+    tile_body_lines: list[str],
+) -> _LeafBindings:
+    """Bind rank-0 device tensor scalars (e.g. ``scale[()]``) once per tile."""
+    runtime_scalar_locals: _LeafBindings = {}
+    for chain in chains:
+        if not chain.steps:
+            continue
+        rs_prelude, rs_locals = chain.render_runtime_scalar_bindings(df.new_var, "")
+        if rs_prelude:
+            tile_body_lines.extend(ln for ln in rs_prelude.splitlines() if ln.strip())
+        runtime_scalar_locals.update(rs_locals)
+    return runtime_scalar_locals
+
+
+def _emit_predicated_1d_aux_rmem_lines(
+    r_aux: str,
+    aux_1d: str,
+    aux_dtype: str,
+    extent: int,
+    idx_expr: str,
+    loaded_var: str,
+    *,
+    loop_count: str,
+    load_expr: str | None = None,
+    indent: str = "",
+) -> list[str]:
+    """Emit a predicated per-lane load of a 1-D broadcast aux tensor into ``r_aux``."""
+    return [
+        f"{indent}for _aux_k in cutlass.range_constexpr({loop_count}):",
+        f"{indent}    _aux_idx = {idx_expr}",
+        f"{indent}    if _aux_idx < cutlass.Int32({extent}):",
+        f"{indent}        {r_aux}[_aux_k] = {aux_1d}[_aux_idx]",
+        f"{indent}    else:",
+        f"{indent}        {r_aux}[_aux_k] = {aux_dtype}(0)",
+        f"{indent}{loaded_var} = {load_expr if load_expr is not None else f'{r_aux}.load()'}",
+    ]
+
+
+def _emit_tcgen05_dual_b_swapped_epilogue(
+    state: CodegenState,
+    *,
+    m_index: str,
+    n_index: str,
+    tcgen05_value: CuteTcgen05StoreValue,
+    dual_match: DualBMatch,
+) -> list[ast.AST]:
+    """Emit the 1-CTA swapped dual-B epilogue (``C^T = [Wg; Wu] @ X^T``).
+
+    ``acc_frag_base`` holds ``2 * acc_stages`` TMEM slots of shape
+    ``(mma_bm, mma_bn) = (bn_user, bm_user)`` where slot ``2*s`` is ``acc_0^T``
+    and slot ``2*s + 1`` is ``acc_1^T``. In swapped view ``m_index`` is the
+    user N tile offset (MMA row) and ``n_index`` is the user M tile offset
+    (MMA col). Loads both accumulators in registers, evaluates the combined
+    epilogue chain (with optional runtime scalars and broadcast aux loads), and
+    writes directly via coalesced transposed SIMT stores (zero epilogue SMEM).
+    """
+    df = state.device_function
+    backend = CompileEnvironment.current().backend
+    assert dual_match.combined_tensor is not None
+    assert dual_match.combined_chain is not None
+    out_tensor = dual_match.combined_tensor
+    out_m, out_n = int(out_tensor.shape[0]), int(out_tensor.shape[1])
+    out_arg_name = df.tensor_arg(out_tensor).name
+    target_dtype = backend.dtype_str(out_tensor.dtype)
+
+    mma_bm = tcgen05_value.bm
+    mma_bn = tcgen05_value.bn
+    bk = tcgen05_value.bk
+    lifecycle = tcgen05_value.lifecycle_context
+    epi_tidx = tcgen05_value.epi_tidx
+    epi_active = lifecycle.epi_active
+    acc_base = tcgen05_value.epi_acc_frag_base
+    acc_pipe = lifecycle.acc_pipeline
+    acc_cstate = lifecycle.acc_consumer_state
+    assert acc_pipe and acc_cstate and epi_tidx and epi_active and acc_base
+
+    tacc_x = df.new_var("tcgen05_dual_sw_tAcc_x")
+    tacc_0_init = df.new_var("tcgen05_dual_sw_tAcc0_init")
+    tacc_cur0 = df.new_var("tcgen05_dual_sw_tAcc0")
+    tacc_cur1 = df.new_var("tcgen05_dual_sw_tAcc1")
+    t2r = df.new_var("tcgen05_dual_sw_t2r")
+    thr_t2r = df.new_var("tcgen05_dual_sw_thr_t2r")
+    ttr_tacc0 = df.new_var("tcgen05_dual_sw_tTR_tAcc0")
+    ttr_tacc1 = df.new_var("tcgen05_dual_sw_tTR_tAcc1")
+    ttr_r0 = df.new_var("tcgen05_dual_sw_r0")
+    ttr_r1 = df.new_var("tcgen05_dual_sw_r1")
+    ttr_rout = df.new_var("tcgen05_dual_sw_rOut")
+    ttr_c_id = df.new_var("tcgen05_dual_sw_cId")
+    copy_op = df.new_var("tcgen05_dual_sw_copy_op")
+    acc0_vec = df.new_var("tcgen05_dual_sw_acc0")
+    acc1_vec = df.new_var("tcgen05_dual_sw_acc1")
+
+    prelude_lines: list[str] = [
+        f"{tacc_x} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({acc_base})",
+        f"{tacc_0_init} = {tacc_x}[(None, cutlass.Int32(0)), (None, cutlass.Int32(0)), cutlass.Int32(0)]",
+        (
+            f"{copy_op} = cutlass.utils.blackwell_helpers.get_tmem_load_op("
+            f"({mma_bm}, {mma_bn}, {bk}), cutlass.utils.layout.LayoutEnum.ROW_MAJOR, "
+            f"{target_dtype}, cutlass.Float32, ({mma_bm}, {mma_bn}), False)"
+        ),
+        f"{t2r} = cute.nvgpu.tcgen05.make_tmem_copy({copy_op}, {tacc_0_init})",
+        f"{thr_t2r} = {t2r}.get_slice({epi_tidx})",
+        f"{ttr_c_id} = {thr_t2r}.partition_D(cute.make_identity_tensor(({mma_bm}, {mma_bn})))",
+        f"{ttr_r0} = cute.make_rmem_tensor({ttr_c_id}.shape, cutlass.Float32)",
+        f"{ttr_r1} = cute.make_rmem_tensor({ttr_c_id}.shape, cutlass.Float32)",
+        f"{ttr_rout} = cute.make_rmem_tensor({ttr_c_id}.shape, {target_dtype})",
+    ]
+
+    chain = dual_match.combined_chain
+    aux_entries, aux_leaf_to_key = _collect_aux_loads((chain,))
+    aux_rmem_vars: dict[str, str] = {}
+    aux_tensor_args: dict[str, tuple[str, torch.Tensor, int | None]] = {}
+    for aux_tensor, bcast_axis, key in aux_entries:
+        aux_arg_name = df.tensor_arg(aux_tensor).name
+        aux_tensor_args[key] = (aux_arg_name, aux_tensor, bcast_axis)
+        if not (bcast_axis in (0, 1) and mma_bm == 128):
+            r_aux = df.new_var(f"tcgen05_dual_sw_rAux_{key}")
+            aux_rmem_vars[key] = r_aux
+            prelude_lines.append(
+                f"{r_aux} = cute.make_rmem_tensor({ttr_c_id}.shape, {backend.dtype_str(aux_tensor.dtype)})"
+            )
+
+    tile_body_lines: list[str] = [
+        f"{tacc_cur0} = {tacc_x}[(None, cutlass.Int32(0)), (None, cutlass.Int32(0)), {acc_cstate}.index * cutlass.Int32(2)]",
+        f"{tacc_cur1} = {tacc_x}[(None, cutlass.Int32(0)), (None, cutlass.Int32(0)), {acc_cstate}.index * cutlass.Int32(2) + cutlass.Int32(1)]",
+        f"{ttr_tacc0} = {thr_t2r}.partition_S({tacc_cur0})",
+        f"{ttr_tacc1} = {thr_t2r}.partition_S({tacc_cur1})",
+    ]
+
+    runtime_scalar_locals = _bind_runtime_scalars(df, (chain,), tile_body_lines)
+
+    aux_loaded_by_key: dict[str, str] = {}
+    aux_post_wait_lines: list[str] = []
+    for key, (aux_arg_name, aux_tensor, bcast_axis) in aux_tensor_args.items():
+        aux_dtype = backend.dtype_str(aux_tensor.dtype)
+        loaded_var = df.new_var(f"tcgen05_dual_sw_aux_{key}")
+        aux_loaded_by_key[key] = loaded_var
+        if bcast_axis in (0, 1):
+            # User rowvec (indexed by user N = MMA row = m_index + rc[0]).
+            aux_n = int(aux_tensor.shape[-1])
+            aux_1d = df.new_var(f"tcgen05_dual_sw_aux1d_{key}")
+            tile_body_lines.append(
+                f"{aux_1d} = cute.make_tensor({aux_arg_name}.iterator, "
+                f"cute.make_layout(({aux_n},), stride=(1,)))"
+            )
+            if mma_bm == 128:
+                row_s = df.new_var(f"tcgen05_dual_sw_rowS_{key}")
+                if aux_n % mma_bm == 0:
+                    tile_body_lines.append(
+                        f"{row_s} = {aux_1d}[cutlass.Int32({m_index}) + {epi_tidx}]"
+                    )
+                else:
+                    row_c = df.new_var(f"tcgen05_dual_sw_rowC_{key}")
+                    tile_body_lines.extend(
+                        [
+                            f"{row_c} = cutlass.Int32({m_index}) + {epi_tidx}",
+                            f"{row_s} = {aux_dtype}(0)",
+                            f"if {row_c} < cutlass.Int32({aux_n}):",
+                            f"    {row_s} = {aux_1d}[{row_c}]",
+                        ]
+                    )
+                aux_post_wait_lines.append(
+                    f"{loaded_var} = cute.full({ttr_r0}.shape, {row_s}, {aux_dtype})"
+                )
+            else:
+                r_aux = aux_rmem_vars[key]
+                aux_post_wait_lines.extend(
+                    _emit_predicated_1d_aux_rmem_lines(
+                        r_aux,
+                        aux_1d,
+                        aux_dtype,
+                        aux_n,
+                        f"cutlass.Int32({m_index}) + cutlass.Int32({ttr_c_id}[_aux_k][0])",
+                        loaded_var,
+                        loop_count=f"cute.size({r_aux})",
+                    )
+                )
+        else:
+            # User colvec (indexed by user M = MMA col = n_index + rc[1]).
+            assert bcast_axis == 2
+            aux_m = int(aux_tensor.shape[0])
+            aux_1d = df.new_var(f"tcgen05_dual_sw_aux1d_{key}")
+            r_aux = aux_rmem_vars[key]
+            tile_body_lines.append(
+                f"{aux_1d} = cute.make_tensor({aux_arg_name}.iterator, "
+                f"cute.make_layout(({aux_m},), stride=(1,)))"
+            )
+            aux_post_wait_lines.extend(
+                _emit_predicated_1d_aux_rmem_lines(
+                    r_aux,
+                    aux_1d,
+                    aux_dtype,
+                    aux_m,
+                    f"cutlass.Int32({n_index}) + cutlass.Int32({ttr_c_id}[_aux_k][1])",
+                    loaded_var,
+                    loop_count=f"cute.size({r_aux})",
+                )
+            )
+
+    aux_bindings: _LeafBindings | None = (
+        {
+            **runtime_scalar_locals,
+            **{leaf: aux_loaded_by_key[key] for leaf, key in aux_leaf_to_key.items()},
+        }
+        if (aux_leaf_to_key or runtime_scalar_locals)
+        else None
+    )
+    comb_prelude, comb_expr = _emit_chain_value(
+        chain,
+        acc0_var=acc0_vec,
+        acc1_var=acc1_vec,
+        target_dtype=target_dtype,
+        new_var=df.new_var,
+        indent="",
+        aux_locals_by_expr=aux_bindings,
+    )
+    comb_lines = [ln for ln in comb_prelude.splitlines() if ln.strip()]
+
+    full_bounds = out_m % mma_bn == 0 and out_n % mma_bm == 0
+    if full_bounds:
+        store_lines = [
+            f"for _sw_k in cutlass.range_constexpr(cute.size({ttr_rout})):",
+            f"    _sw_rc = {ttr_c_id}[_sw_k]",
+            f"    {out_arg_name}[cutlass.Int32({n_index}) + cutlass.Int32(_sw_rc[1]), cutlass.Int32({m_index}) + cutlass.Int32(_sw_rc[0])] = {ttr_rout}[_sw_k]",
+        ]
+    else:
+        store_lines = [
+            f"for _sw_k in cutlass.range_constexpr(cute.size({ttr_rout})):",
+            f"    _sw_rc = {ttr_c_id}[_sw_k]",
+            f"    _sw_m = cutlass.Int32({n_index}) + cutlass.Int32(_sw_rc[1])",
+            f"    _sw_n = cutlass.Int32({m_index}) + cutlass.Int32(_sw_rc[0])",
+            f"    if _sw_m < cutlass.Int32({out_m}) and _sw_n < cutlass.Int32({out_n}):",
+            f"        {out_arg_name}[_sw_m, _sw_n] = {ttr_rout}[_sw_k]",
+        ]
+
+    tile_body_lines.extend(
+        [
+            f"{acc_pipe}.consumer_wait({acc_cstate})",
+            f"cute.copy({t2r}, {ttr_tacc0}, {ttr_r0})",
+            f"cute.copy({t2r}, {ttr_tacc1}, {ttr_r1})",
+            "cute.arch.fence_view_async_tmem_load()",
+            "with cute.arch.elect_one():",
+            f"    {acc_pipe}.consumer_release({acc_cstate})",
+            f"{acc_cstate}.advance()",
+            *aux_post_wait_lines,
+            f"{acc0_vec} = {ttr_r0}.load()",
+            f"{acc1_vec} = {ttr_r1}.load()",
+            *comb_lines,
+            f"{ttr_rout}.store({comb_expr})",
+            *store_lines,
+        ]
+    )
+
+    prelude_stmts: list[ast.AST] = [
+        statement_from_string(line) for line in prelude_lines
+    ]
+    tile_body_stmt: ast.AST = statement_from_string(
+        f"if {epi_active}:\n" + "\n".join(f"    {ln}" for ln in tile_body_lines)
+    )
+    main_stmts: list[ast.AST] = [tile_body_stmt]
+    if tcgen05_value.use_role_local_epi:
+        df.cute_state.register_tcgen05_epi_role_prelude_stmts(prelude_stmts)
+        df.cute_state.register_tcgen05_epi_role_stmts(main_stmts)
+    else:
+        df.cute_state.register_tcgen05_per_tile_stmts([*prelude_stmts, *main_stmts])
+    post_loop_lines = lifecycle.render_store_post_loop_lines(tma_store_pipeline_tail="")
+    post_loop_stmts: list[ast.AST] = [
+        statement_from_string(line) for line in post_loop_lines
+    ]
+    df.cute_state.register_tcgen05_post_loop_stmts(post_loop_stmts)
+    return [
+        *(prelude_stmts if tcgen05_value.use_role_local_epi else []),
+        *main_stmts,
+        *post_loop_stmts,
+    ]
 
 
 def emit_tcgen05_dual_b_epilogue(
@@ -131,7 +416,16 @@ def emit_tcgen05_dual_b_epilogue(
     dual_match: DualBMatch,
 ) -> list[ast.AST]:
     """Emit the split-half T2R + fused elementwise + TMA-store epilogue for a
-    dual-accumulator stacked-B tcgen05 matmul."""
+    dual-accumulator stacked-B tcgen05 matmul (or direct transposed SIMT store
+    for swapped 1-CTA dual-B decode)."""
+    if tcgen05_value.dual_b_swapped:
+        return _emit_tcgen05_dual_b_swapped_epilogue(
+            state,
+            m_index=m_index,
+            n_index=n_index,
+            tcgen05_value=tcgen05_value,
+            dual_match=dual_match,
+        )
     df = state.device_function
     lifecycle = tcgen05_value.lifecycle_context
     is_two_cta = lifecycle.is_two_cta
@@ -144,13 +438,27 @@ def emit_tcgen05_dual_b_epilogue(
 
     c_stages = max(1, tcgen05_value.c_stage_count)
     ab_stages = matmul_plan.ab_stage_count if matmul_plan is not None else 4
+    input_dtype_bytes = matmul_plan.input_dtype_bytes if matmul_plan is not None else 2
     two_cta_m128 = is_two_cta and tcgen05_value.bm == 128
     cta_a_rows = tcgen05_value.bm // 2 if is_two_cta else tcgen05_value.bm
     cta_b_rows = source_bn if is_two_cta else 2 * source_bn
-    ab_ring_bytes = (cta_a_rows + cta_b_rows) * tcgen05_value.bk * 2 * ab_stages
+    ab_ring_bytes = (
+        (cta_a_rows + cta_b_rows) * tcgen05_value.bk * input_dtype_bytes * ab_stages
+    )
     sd64_bytes = cta_a_rows * 64 * c_stages * tensor.element_size()
     # Keep >= 8 KiB headroom for barriers/alignment under Blackwell's 227 KiB cap.
-    allow_epi_n64 = has_combined and ab_ring_bytes + sd64_bytes <= 218 * 1024
+    # For transcendental dual-B combines (e.g. SwiGLU/GeGLU), epi_n=64 holds
+    # 64 fp32 r0 + 64 fp32 r1 + 32 bf16 rOut + transcendental temps (>255 regs),
+    # causing 120-136 B local spills; cap those at epi_n=32 (STACK:0).
+    has_transcendentals = (
+        dual_match.combined_chain is not None
+        and dual_match.combined_chain.transcendental_op_count > 0
+    )
+    allow_epi_n64 = (
+        has_combined
+        and not has_transcendentals
+        and ab_ring_bytes + sd64_bytes <= 218 * 1024
+    )
     epi_m, epi_n = _dual_b_epi_tile_shape(
         is_two_cta=is_two_cta,
         bm=tcgen05_value.bm,
@@ -273,17 +581,17 @@ def emit_tcgen05_dual_b_epilogue(
                 pre_plan["d_leading_passthrough"] = True
             wrapper_plans.append(pre_plan)
 
-    # Collect validated 2-D auxiliary loads (e.g. cos/sin for RoPE).
+    # Collect validated auxiliary loads (2-D exact, 1-D/2-D rowvec, 1-D/2-D colvec).
     all_chains: list[Tcgen05UnaryEpilogueChain] = []
     if dual_match.combined_chain is not None:
         all_chains.append(dual_match.combined_chain)
     if inter is not None:
         all_chains.extend([inter.chain0, inter.chain1])
     aux_entries, aux_leaf_to_key = _collect_aux_loads(tuple(all_chains))
-    aux_tensor_args: dict[str, tuple[str, torch.Tensor]] = {}
-    for aux_tensor, key in aux_entries:
+    aux_tensor_args: dict[str, tuple[str, torch.Tensor, int | None]] = {}
+    for aux_tensor, bcast_axis, key in aux_entries:
         aux_arg_name = df.tensor_arg(aux_tensor).name
-        aux_tensor_args[key] = (aux_arg_name, aux_tensor)
+        aux_tensor_args[key] = (aux_arg_name, aux_tensor, bcast_axis)
 
     # Allocate SMEM staging buffers + TMA store pipeline + epilogue sync barrier.
     smem_d_layout = df.new_var("tcgen05_dual_sD_layout") if has_combined else ""
@@ -514,13 +822,24 @@ def emit_tcgen05_dual_b_epilogue(
                 f"{ttr_r1} = cute.make_rmem_tensor({ttr_r0}.shape, cutlass.Float32)",
             ]
         )
+    ttr_rout_flat = (
+        df.new_var("tcgen05_dual_rOut_flat")
+        if (has_combined and two_cta_m128 and not use_4warp_m128)
+        else ""
+    )
     if has_combined:
         if use_4warp_m128:
             prelude_lines.append(
                 f"{ttr_rout} = cute.make_rmem_tensor(({half_n},), {target_dtype})"
             )
+        elif two_cta_m128:
+            prelude_lines.extend(
+                [
+                    f"{ttr_rout} = cute.make_rmem_tensor({ttr_r0}.shape, {target_dtype})",
+                    f"{ttr_rout_flat} = cute.make_tensor({ttr_rout}.iterator, cute.make_layout(({epi_n},), stride=(1,)))",
+                ]
+            )
         else:
-            assert not two_cta_m128
             prelude_lines.extend(
                 [
                     f"{ttr_rout} = cute.make_rmem_tensor({ttr_r0}.shape, {target_dtype})",
@@ -551,12 +870,23 @@ def emit_tcgen05_dual_b_epilogue(
     cluster_n = matmul_plan.cluster_n if matmul_plan is not None else 1
     aux_n_mult = source_bn * max(1, cluster_n)
     use_vec_pre_r2s = epi_m == 128 or two_cta_m128
+
+    def _aux_needs_c_id(aux_t: torch.Tensor, bcast_axis: int | None) -> bool:
+        if bcast_axis is None:
+            return (
+                int(aux_t.shape[0]) % tcgen05_value.bm != 0
+                or int(aux_t.shape[1]) % aux_n_mult != 0
+            )
+        if bcast_axis in (0, 1):
+            return int(aux_t.shape[-1]) % aux_n_mult != 0
+        # Colvec on DP=16 (epi_m == 64, 1-CTA bm=64) needs per-lane row coords.
+        return epi_m != 128
+
     need_c_id = not two_cta_m128 and (
         (inter is not None and not is_chunk_pre and not use_vec_pre_r2s)
         or any(
-            int(aux_t.shape[0]) % tcgen05_value.bm != 0
-            or int(aux_t.shape[1]) % aux_n_mult != 0
-            for _arg, aux_t in aux_tensor_args.values()
+            _aux_needs_c_id(aux_t, bcast_axis)
+            for _arg, aux_t, bcast_axis in aux_tensor_args.values()
         )
     )
     if inter is not None:
@@ -661,13 +991,26 @@ def emit_tcgen05_dual_b_epilogue(
     # GMEM/L2 latency hides behind the MMA mainloop. On two_cta_m128 (dp=32),
     # each active thread owns one row so partial-M shapes (e.g. M=16 RoPE) also
     # hoist with a single row predicate + 128-bit autovec_copy when N aligns.
+
+    def _aux_can_hoist_pre_wait(aux_t: torch.Tensor, bcast_axis: int | None) -> bool:
+        if bcast_axis == 2:
+            # DP=32 colvec hoists a single scalar load per thread; DP=16 loads per tile.
+            return True
+        if bcast_axis in (0, 1):
+            return int(aux_t.shape[-1]) % aux_n_mult == 0
+        return (two_cta_m128 or int(aux_t.shape[0]) % tcgen05_value.bm == 0) and int(
+            aux_t.shape[1]
+        ) % aux_n_mult == 0
+
     hoist_aux_pre_wait = n_sub <= 2 and all(
-        (two_cta_m128 or int(aux_t.shape[0]) % tcgen05_value.bm == 0)
-        and int(aux_t.shape[1]) % aux_n_mult == 0
-        for _arg, aux_t in aux_tensor_args.values()
+        _aux_can_hoist_pre_wait(aux_t, bcast_axis)
+        for _arg, aux_t, bcast_axis in aux_tensor_args.values()
     )
     aux_rmem_vars: dict[str, str] = {}
-    for key, (_aux_arg, aux_tensor) in aux_tensor_args.items():
+    for key, (_aux_arg, aux_tensor, bcast_axis) in aux_tensor_args.items():
+        if bcast_axis == 2 and (two_cta_m128 or epi_m == 128):
+            # DP=32 colvec binds one scalar per thread directly; no rmem buffer needed.
+            continue
         r_aux = df.new_var(f"tcgen05_dual_rAux_{key}")
         aux_rmem_vars[key] = r_aux
         if two_cta_m128:
@@ -679,7 +1022,7 @@ def emit_tcgen05_dual_b_epilogue(
                 prelude_lines.append(
                     f"{r_aux} = cute.make_rmem_tensor(({epi_n},), {backend.dtype_str(aux_tensor.dtype)})"
                 )
-        elif hoist_aux_pre_wait:
+        elif hoist_aux_pre_wait and bcast_axis != 2:
             prelude_lines.append(
                 f"{r_aux} = cute.make_rmem_tensor("
                 f"{thr_t2r}.partition_D(cute.flat_divide("
@@ -829,12 +1172,159 @@ def emit_tcgen05_dual_b_epilogue(
     aux_subtile_load_src = ""
     aux_loaded_by_key: dict[str, str] = {}
     hoisted_aux_copy_lines: list[str] = []
-    for key, (aux_arg_name, aux_tensor) in aux_tensor_args.items():
-        r_aux = aux_rmem_vars[key]
-        aux_m, aux_n = int(aux_tensor.shape[0]), int(aux_tensor.shape[1])
+    # Bind rank-0 device tensor scalars (e.g. ``scale[()]``) once per tile
+    # before the accumulator wait.
+    runtime_scalar_locals = _bind_runtime_scalars(df, all_chains, tile_body_lines)
+
+    for key, (aux_arg_name, aux_tensor, bcast_axis) in aux_tensor_args.items():
         aux_dtype = backend.dtype_str(aux_tensor.dtype)
         loaded_var = df.new_var(f"tcgen05_dual_aux_{key}")
         aux_loaded_by_key[key] = loaded_var
+        if bcast_axis == 2:
+            # Column-vector (per-row) broadcast: contiguous 1-D view over M.
+            aux_m = int(aux_tensor.shape[0])
+            aux_1d = df.new_var(f"tcgen05_dual_aux1d_{key}")
+            tile_body_lines.append(
+                f"{aux_1d} = cute.make_tensor({aux_arg_name}.iterator, "
+                f"cute.make_layout(({aux_m},), stride=(1,)))"
+            )
+            if two_cta_m128 or epi_m == 128:
+                col_s = df.new_var(f"tcgen05_dual_col_{key}")
+                full_m = aux_m % tcgen05_value.bm == 0
+                if two_cta_m128:
+                    # Define col_s outside ``if epi_tidx < 64:`` for MLIR SSA dominance.
+                    tile_body_lines.append(f"{col_s} = {aux_dtype}(0)")
+                if full_m:
+                    hoisted_aux_copy_lines.append(
+                        f"{col_s} = {aux_1d}[cutlass.Int32({m_row_base_expr}) + {epi_tidx}]"
+                    )
+                else:
+                    col_r = df.new_var(f"tcgen05_dual_colR_{key}")
+                    if not two_cta_m128:
+                        hoisted_aux_copy_lines.append(f"{col_s} = {aux_dtype}(0)")
+                    hoisted_aux_copy_lines.extend(
+                        [
+                            f"{col_r} = cutlass.Int32({m_row_base_expr}) + {epi_tidx}",
+                            f"if {col_r} < cutlass.Int32({aux_m}):",
+                            f"    {col_s} = {aux_1d}[{col_r}]",
+                        ]
+                    )
+                aux_subtile_load_src += f"{ci}{loaded_var} = cute.full({ttr_r0}.shape, {col_s}, {aux_dtype})\n"
+            else:
+                r_aux = aux_rmem_vars[key]
+                aux_subtile_load_src += (
+                    "\n".join(
+                        _emit_predicated_1d_aux_rmem_lines(
+                            r_aux,
+                            aux_1d,
+                            aux_dtype,
+                            aux_m,
+                            f"cutlass.Int32({m_row_base_expr}) + cutlass.Int32({ttr_c_id}[_aux_k][0])",
+                            loaded_var,
+                            loop_count=f"cute.size({r_aux})",
+                            indent=ci,
+                        )
+                    )
+                    + "\n"
+                )
+            continue
+        if bcast_axis in (0, 1):
+            # Row-vector (per-column) broadcast: contiguous 1-D view over N.
+            r_aux = aux_rmem_vars[key]
+            aux_n = int(aux_tensor.shape[-1])
+            aux_1d = df.new_var(f"tcgen05_dual_aux1d_{key}")
+            tile_body_lines.append(
+                f"{aux_1d} = cute.make_tensor({aux_arg_name}.iterator, "
+                f"cute.make_layout(({aux_n},), stride=(1,)))"
+            )
+            if two_cta_m128 and aux_n % aux_n_mult == 0:
+                g_aux_row_epi = df.new_var(f"tcgen05_dual_gAuxRowEpi_{key}")
+                tile_body_lines.append(
+                    f"{g_aux_row_epi} = cute.flat_divide("
+                    f"cute.local_tile({aux_1d}, ({source_bn},), ({n_tile_expr},)), ({epi_n},))"
+                )
+                if hoist_aux_pre_wait:
+                    for sub_i in range(n_sub):
+                        hoisted_aux_copy_lines.append(
+                            f"cute.autovec_copy({g_aux_row_epi}[None, cutlass.Int32({sub_i})], "
+                            f"{r_aux}[None, cutlass.Int32({sub_i})])"
+                        )
+                    aux_subtile_load_src += (
+                        f"{ci}{loaded_var} = cute.make_tensor("
+                        f"{r_aux}[None, cutlass.Int32(_dual_s)].iterator, {ttr_r0}.layout).load()\n"
+                    )
+                else:
+                    aux_subtile_load_src += (
+                        f"{ci}cute.autovec_copy({g_aux_row_epi}[None, cutlass.Int32(_dual_s)], {r_aux})\n"
+                        f"{ci}{loaded_var} = cute.make_tensor({r_aux}.iterator, {ttr_r0}.layout).load()\n"
+                    )
+            elif two_cta_m128:
+                aux_subtile_load_src += (
+                    "\n".join(
+                        _emit_predicated_1d_aux_rmem_lines(
+                            r_aux,
+                            aux_1d,
+                            aux_dtype,
+                            aux_n,
+                            f"cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32(_aux_k)",
+                            loaded_var,
+                            loop_count=str(epi_n),
+                            load_expr=f"cute.make_tensor({r_aux}.iterator, {ttr_r0}.layout).load()",
+                            indent=ci,
+                        )
+                    )
+                    + "\n"
+                )
+            elif aux_n % aux_n_mult == 0:
+                aux_view = df.new_var(f"tcgen05_dual_auxView_{key}")
+                g_aux_tile = df.new_var(f"tcgen05_dual_gAux_{key}")
+                g_aux_epi = df.new_var(f"tcgen05_dual_gAuxEpi_{key}")
+                ttr_gaux = df.new_var(f"tcgen05_dual_tTR_gAux_{key}")
+                tile_body_lines.extend(
+                    [
+                        (
+                            f"{aux_view} = cute.make_tensor({aux_arg_name}.iterator, "
+                            f"cute.make_layout(({epi_m}, {aux_n}), stride=(0, 1)))"
+                        ),
+                        f"{g_aux_tile} = cute.local_tile({aux_view}, ({epi_m}, {source_bn}), (cutlass.Int32(0), {n_tile_expr}))",
+                        f"{g_aux_epi} = cute.flat_divide({g_aux_tile}, ({epi_m}, {epi_n}))",
+                        f"{ttr_gaux} = {thr_t2r}.partition_D({g_aux_epi})",
+                    ]
+                )
+                if hoist_aux_pre_wait:
+                    for sub_i in range(n_sub):
+                        hoisted_aux_copy_lines.append(
+                            f"cute.autovec_copy("
+                            f"{ttr_gaux}[(None, None, None, cutlass.Int32(0), cutlass.Int32({sub_i}))], "
+                            f"{r_aux}[(None, None, None, cutlass.Int32(0), cutlass.Int32({sub_i}))])"
+                        )
+                    aux_subtile_load_src += f"{ci}{loaded_var} = {r_aux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))].load()\n"
+                else:
+                    aux_subtile_load_src += (
+                        f"{ci}cute.autovec_copy({ttr_gaux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))], {r_aux})\n"
+                        f"{ci}{loaded_var} = {r_aux}.load()\n"
+                    )
+            else:
+                aux_subtile_load_src += (
+                    "\n".join(
+                        _emit_predicated_1d_aux_rmem_lines(
+                            r_aux,
+                            aux_1d,
+                            aux_dtype,
+                            aux_n,
+                            f"cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32({ttr_c_id}[_aux_k][1])",
+                            loaded_var,
+                            loop_count=f"cute.size({r_aux})",
+                            indent=ci,
+                        )
+                    )
+                    + "\n"
+                )
+            continue
+
+        # Exact 2-D [M, J] auxiliary load.
+        r_aux = aux_rmem_vars[key]
+        aux_m, aux_n = int(aux_tensor.shape[0]), int(aux_tensor.shape[1])
         if two_cta_m128 and aux_n % aux_n_mult == 0:
             g_aux_tile = df.new_var(f"tcgen05_dual_gAux_{key}")
             g_aux_row_epi = df.new_var(f"tcgen05_dual_gAuxRowEpi_{key}")
@@ -935,6 +1425,8 @@ def emit_tcgen05_dual_b_epilogue(
             )
     if hoisted_aux_copy_lines:
         if two_cta_m128:
+            # Initialize colvec scalar locals before conditional warp guard so
+            # MLIR SSA dominance holds across the ``if epi_tidx < 64`` block.
             tile_body_lines.append(
                 f"if {epi_tidx} < cutlass.Int32(64):\n"
                 + "\n".join(f"    {ln}" for ln in hoisted_aux_copy_lines)
@@ -943,8 +1435,11 @@ def emit_tcgen05_dual_b_epilogue(
             tile_body_lines.extend(hoisted_aux_copy_lines)
 
     aux_bindings: _LeafBindings | None = (
-        {leaf: aux_loaded_by_key[key] for leaf, key in aux_leaf_to_key.items()}
-        if aux_leaf_to_key
+        {
+            **runtime_scalar_locals,
+            **{leaf: aux_loaded_by_key[key] for leaf, key in aux_leaf_to_key.items()},
+        }
+        if (aux_leaf_to_key or runtime_scalar_locals)
         else None
     )
 
@@ -974,6 +1469,12 @@ def emit_tcgen05_dual_b_epilogue(
                 f"{comp_ci}cute.autovec_copy({ttr_rout}, "
                 f"cute.flat_divide({smem_d}[(None, None, {c_buf})], (64, {half_n}))"
                 f"[({row4_var}, None, 0, {half4_var})])\n"
+            )
+        elif two_cta_m128:
+            comb_r2s_src = (
+                f"{ci}cute.autovec_copy({ttr_rout_flat}, "
+                f"cute.flat_divide({smem_d}[(None, None, {c_buf})], (64, {epi_n}))"
+                f"[({epi_tidx}, None, 0, 0)])\n"
             )
         else:
             comb_r2s_src = f"{ci}cute.copy({r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buf})])\n"
@@ -1193,10 +1694,18 @@ def emit_tcgen05_dual_b_epilogue(
             if row_pred_compute
             else (pre_compute_src + comb_src)
         )
+        # Keep the subtile loop rolled when there are no compile-time-indexed
+        # auxiliary buffers: cuts code size / MUFU instruction duplication 4x
+        # and lowers register pressure under setmaxregister. Pipeline
+        # ``c_pipe.producer_acquire()`` after TMEM loads and epilogue compute so
+        # warps 0-3 run compute in parallel while prior TMA stores drain.
+        subtile_range_expr = (
+            f"cutlass.range({n_sub}, unroll_full=True)"
+            if aux_entries
+            else f"cutlass.range({n_sub})"
+        )
         subtile_loop_src = (
-            f"{li}for _dual_s in cutlass.range({n_sub}, unroll_full=True):\n"
-            f"{bi}if {epi_leader}:\n"
-            f"{bi}    {c_pipe}.producer_acquire()\n"
+            f"{li}for _dual_s in {subtile_range_expr}:\n"
             f"{bi}cute.copy({t2r}, {ttr_tacc}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))], {ttr_r0})\n"
             f"{bi}cute.copy({t2r}, {ttr_tacc}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s + {n_sub}))], {ttr_r1})\n"
             f"{bi}if _dual_s == {n_sub - 1}:\n"
@@ -1209,6 +1718,8 @@ def emit_tcgen05_dual_b_epilogue(
             f"{aux_subtile_load_src}"
             f"{compute_block_src}"
             f"{bi}{c_buf} = {c_stage_idx} % cutlass.Int32({c_stages})\n"
+            f"{bi}if {epi_leader}:\n"
+            f"{bi}    {c_pipe}.producer_acquire()\n"
             f"{bi}{epi_bar}.arrive_and_wait()\n"
             f"{comb_r2s_src}"
             f"{pre_r2s_src}"

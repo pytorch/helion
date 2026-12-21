@@ -298,6 +298,7 @@ def _physical(monkeypatch):
         "packet",
         definition,
         "lane_ok",
+        lane_pos=1,
     )
     assert len(cute_state.signed_byte_packets) == 1
     state.fx_node = case.store
@@ -313,6 +314,7 @@ def test_actual_store_protocol_preserves_order_and_scalar_fanout(monkeypatch):
         case.output.meta["val"],
         ["different_row", "column"],
         "row_ok and lane_ok",
+        lane_pos=1,
     )
     assert value is not None and value.carrier == "packet"
     assert (
@@ -382,6 +384,7 @@ def test_physical_proof_declines_before_store_change(monkeypatch, fault):
         "tensor": case.output.meta["val"],
         "index_exprs": ["row", "column"],
         "mask": "lane_ok",
+        "lane_pos": 1,
     }
     if fault == "off":
         state.config.config[sb.KEY] = False
@@ -519,5 +522,6 @@ def test_bad_definition_never_becomes_a_packet(monkeypatch):
         "packet",
         ast.parse("unknown_effect()").body[0],
         "lane_ok",
+        lane_pos=1,
     )
     assert not state.device_function.cute_state.signed_byte_packets

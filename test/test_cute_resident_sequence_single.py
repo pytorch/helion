@@ -25,17 +25,15 @@ from helion._compiler.cute.resident_reductions import ResidentPassContext
 from helion._compiler.cute.resident_sequence import _MARKER
 from helion._compiler.cute.resident_sequence import SequenceRegion
 from helion._compiler.cute.resident_sequence import materialize_resident_sequences
-from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_resident_sequence import _indent
 from helion._testing.cute_resident_sequence import _Tensor
 from helion._testing.cute_resident_sequence import _YieldCollectives
+from helion._testing.softmax_bwd_kernels import softmax_bwd_rounded_tile_sums
 from helion.autotuner.config_generation import ConfigGeneration
 
 pytestmark = pytest.mark.cpu_only
-
-softmax_bwd = import_example("softmax").softmax_bwd
 
 
 def _source(threads: int, slots: int, vector: int) -> str:
@@ -355,7 +353,10 @@ def test_original_backward_single_reduction_seeds_roundtrip(
     static: bool, columns: int
 ) -> None:
     kernel = helion.kernel(
-        softmax_bwd.fn, backend="cute", static_shapes=static, autotune_effort="none"
+        softmax_bwd_rounded_tile_sums,
+        backend="cute",
+        static_shapes=static,
+        autotune_effort="none",
     )
     inputs = tuple(torch.empty((4, columns), dtype=torch.float16) for _ in range(2))
     with (

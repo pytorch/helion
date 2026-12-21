@@ -282,6 +282,20 @@ def scale_unless_one(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _two_unless_one_in(tile: hl.Tile, value: int) -> int:
+    return 2 if value == 1 else 3
+
+
+@helion.kernel(autotune_effort="none")
+def scale_unless_one_given_a_tile(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty_like(x)
+    foo = hl.register_tunable("foo", IntegerFragment(1, 8))
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * _two_unless_one_in(tile_m, foo)
+    return out
+
+
 @helion.kernel(autotune_effort="none")
 def scale_unless_17(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
@@ -724,11 +738,12 @@ def test_seed_heuristics_read_a_tunable_block_size(
 ) -> None:
     # The seed heuristics read fixed block sizes outside code generation,
     # with no current host function: a block size a host variable names
-    # stays symbolic for them to resolve.
-    with cpu_render_target():
+    # stays symbolic for them to resolve.  (On the modelled device, which
+    # the seeds read where they are ranked.)
+    with cpu_render_target(capability=(10, 0), num_sm=148):
         spec = cpu_bind(kernel, args).config_spec
-    assert heuristic in spec.autotuner_heuristics
-    assert spec.compiler_seed_configs
+        assert heuristic in spec.autotuner_heuristics
+        assert spec.compiler_seed_configs
 
 
 @helion.kernel(
@@ -940,6 +955,20 @@ def test_comparison_one_value_fails_is_refused(
         match=rf"by the test {re.escape(test)} \(.*in _two_unless",
     ):
         _render(kernel, torch.empty(64, 1000), foo=4)
+
+
+# A helper that is given a tile runs while torch's conversions of a loop
+# symbol are refused (type_info._loop_symbol_bool_conversions_refused).  The
+# checks that stand ahead of torch's methods there leave no frame in a guard:
+# the helper's test of the tunable is still the kernel's own and names the
+# helper.  (With a frame of the compiler it read as a size check, and every
+# config multiplied by 3.)
+def test_comparison_in_a_helper_given_a_tile_is_refused() -> None:
+    with pytest.raises(
+        helion.exc.TunableSpecialized,
+        match=r"by the test Ne\(foo, 1\) \(.*in _two_unless_one_in",
+    ):
+        _render(scale_unless_one_given_a_tile, torch.empty(64, 1000), foo=4)
 
 
 # A choice the search leaves out is still a config: 17 takes the helper's other
@@ -1590,7 +1619,6 @@ def _rows_over_a_helper_block(x: torch.Tensor) -> torch.Tensor:
 # block (4096 / 512 = 8 at split 8), not the 8192 fallback hint, which made
 # every config one stage and pinned the tunable.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 @pytest.mark.parametrize(
     ("split", "unroll", "num_warps", "stages"),
     [(8, 2, 1, 3), (8, 4, 1, 2), (2, 2, 1, 1), (8, 2, 4, 1)],
@@ -1626,7 +1654,6 @@ def _rows_over_a_scalar_block(x: torch.Tensor, bs: int) -> torch.Tensor:
 # A block over a scalar argument has no size the clamp may count by: one
 # warp has no hazard and keeps the stages asked for, and more warps keep one.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 @pytest.mark.parametrize(("num_warps", "stages"), [(1, 3), (4, 1)])
 def test_range_clamp_without_a_blocks_size(num_warps: int, stages: int) -> None:
     with cpu_render_target():
@@ -1654,7 +1681,6 @@ def _rows_over_a_derived_size_block(x: torch.Tensor, y: torch.Tensor) -> torch.T
 # With more than one warp the clamp keeps one stage whatever the block, so it
 # reads no block size and keys no input size it would read.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 def test_multi_warp_range_clamp_keys_no_size() -> None:
     kernel = helion.kernel(_rows_over_a_derived_size_block, static_shapes=False)
     config = helion.Config(
@@ -1674,7 +1700,6 @@ def test_multi_warp_range_clamp_keys_no_size() -> None:
 # On one warp the clamp counts by the bound size's block, a heuristic, so it
 # keys no size: another size shares the bound kernel.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 def test_one_warp_range_clamp_keys_no_size() -> None:
     kernel = helion.kernel(_rows_over_a_derived_size_block, static_shapes=False)
     config = helion.Config(
@@ -1707,7 +1732,6 @@ def _swizzle_gather_over_a_helper_block(
 # block; reading it with int() pinned the tunable to 8192, and later configs
 # passed that block.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
 def test_contiguity_proof_reads_a_helper_block_unpinned() -> None:
     with cpu_render_target():
         bound = cpu_bind(

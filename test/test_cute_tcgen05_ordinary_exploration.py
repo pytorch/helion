@@ -16,7 +16,6 @@ from helion._compiler.cute import target_facts
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._testing import cpu_render_target
-from helion._testing.cute_codegen import cuda_fake
 from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
@@ -191,32 +190,50 @@ def test_reshape_view_lhs_keeps_ffi_seed() -> None:
 @pytest.mark.parametrize("misalignment", ["stride", "base"])
 def test_unaligned_input_declines_ffi_seed(misalignment: str) -> None:
     # A 772-element bf16 row stride is 1544 bytes and a 4-element storage
-    # offset is 8 bytes: neither is 16-byte aligned, so the live TensorMap
-    # alignment classifier declines exactly as codegen would, and the plain
-    # cluster_m=1 default is projected instead of the TMA-only FFI seed.
+    # offset is 8 bytes: neither satisfies plain TensorMap alignment, so with
+    # staging disabled the ordinary direct-entry FFI seed is declined. A
+    # misaligned-base K-major A beside N-major B enters the boundary-masked
+    # ``tma_shifted`` prologue (still declining the ordinary FFI seed), while a
+    # misaligned-base B or an unaligned non-contiguous stride declines
+    # ``matmul_operands_tma_provable`` completely and projects the cluster_m=1
+    # default.
     if misalignment == "stride":
         lhs = torch.empty((8192, 772), dtype=torch.bfloat16, device=CPU_DEVICE)[:, :768]
+        rhs = torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
     else:
-        lhs = torch.empty(8192 * 768 + 4, dtype=torch.bfloat16, device=CPU_DEVICE)[
+        # Misaligned-base A uses tma_shifted and still declines the FFI seed.
+        lhs_mis = torch.empty(8192 * 768 + 4, dtype=torch.bfloat16, device=CPU_DEVICE)[
             4:
         ].view(8192, 768)
-    args = (lhs, torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE))
+        rhs_aligned = torch.empty((768, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+        shifted = helion.kernel(
+            _ordinary_gemm, backend="cute", static_shapes=True
+        ).bind((lhs_mis, rhs_aligned))
+        with shifted.env:
+            stc = shifted.config_spec._cute_tcgen05_config
+            assert stc.prologue_raw_mode == "tma_shifted"
+            assert not seeds.full_tile_direct_entry_seed_eligible(stc)
+        # Misaligned-base B has no shifted-TMA path and declines TMA completely.
+        lhs = torch.empty((8192, 768), dtype=torch.bfloat16, device=CPU_DEVICE)
+        rhs = torch.empty(768 * 1024 + 4, dtype=torch.bfloat16, device=CPU_DEVICE)[
+            4:
+        ].view(768, 1024)
+    args = (lhs, rhs)
     kernel = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
-    if misalignment == "stride":
-        # A statically under-aligned stride is relaid out by the staging pass
-        # (``stage_aligned_operands.py``: the host pads the operand into a
-        # 128-byte-stride copy), so the TMA proof and the FFI seed hold; the
-        # classifier declines only with the pass disabled.
-        staged = kernel.bind(args)
-        with staged.env:
-            assert staged.config_spec._cute_tcgen05_config.matmul_operands_tma_provable
-        assert staged.host_function.backend_rewrote_ast
-        kernel = helion.kernel(
-            _ordinary_gemm,
-            backend="cute",
-            static_shapes=True,
-            cute_stage_unaligned_operands=False,
-        )
+    # Both an under-aligned stride and a misaligned bound base are relaid out by
+    # the staging pass (``stage_aligned_operands.py``: the host pads the operand
+    # into a 128-byte-stride copy), so the TMA proof and the FFI seed hold; the
+    # classifier declines only with the pass disabled.
+    staged = kernel.bind(args)
+    with staged.env:
+        assert staged.config_spec._cute_tcgen05_config.matmul_operands_tma_provable
+    assert staged.host_function.backend_rewrote_ast
+    kernel = helion.kernel(
+        _ordinary_gemm,
+        backend="cute",
+        static_shapes=True,
+        cute_stage_unaligned_operands=False,
+    )
     _assert_ffi_seed_declined(kernel.bind(args))
     # The identical GEMM over aligned inputs keeps the validated FFI default.
     bound = _bind(torch.bfloat16, (8192, 1024, 768))
@@ -310,10 +327,6 @@ def test_ffi_validation_rejects_existing_illegal_combinations(
         values.update(invalid)
         with pytest.raises(InvalidConfig):
             bound.config_spec.normalized_config(values)
-
-
-# The ``cuda:0`` fake-input stand-in the fixture files share.
-_cuda_fake = cuda_fake
 
 
 _PREFETCH = "cute.nvgpu.cpasync.prefetch_descriptor("

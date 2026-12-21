@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import errno
 import functools
 import itertools
 import json
@@ -19,15 +20,19 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
 from helion import _compat
 from helion import _hardware
+from helion._compiler.compile_environment import shape_env_var_hints
 from helion._compiler.cute.autotune.search_surface import CuteSearchSurface
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.target_facts import B200
 from helion._testing import cpu_render_target
 from helion._testing import cuda_page_touch
+from helion._testing import default_cute_mma_support
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import pairwise
@@ -284,6 +289,115 @@ def test_cpu_render_target_constructs_cache_without_host_cuda_runtime(monkeypatc
         assert cache.key.runtime_name == B200.runtime_version
         assert cache.key.hardware == B200.hardware_name
     assert torch.version.cuda is None and torch.version.hip is None
+
+
+@pytest.mark.parametrize("mock_cuda", [True, False])
+@pytest.mark.parametrize("host_cached", [False, True])
+def test_cpu_render_target_leaves_the_launch_option_cache_alone(
+    mock_cuda: bool, host_cached: bool
+) -> None:
+    # Under the B200 model the probe answers for CUDA, whether or not the
+    # host's options are cached already; a later kernel on the host (a ROCm
+    # one, say) must still get the host's options.
+    probe = _compat._supported_launch_options
+    host = probe.__wrapped__()
+    probe.cache_clear()
+    try:
+        if host_cached:
+            _compat.supported_launch_options()
+        with cpu_render_target(mock_cuda=mock_cuda):
+            assert torch.version.hip is None
+            assert _compat.supported_launch_options() == probe.__wrapped__()
+        assert probe.cache_info().currsize == int(host_cached)
+        assert _compat.supported_launch_options() == host
+    finally:
+        probe.cache_clear()
+
+
+@onlyBackends(["cute"])
+def test_a_fake_device_traces_the_inputs_that_a_bind_on_the_device_makes() -> None:
+    """``fake_device_sm_count`` traces the CPU arguments as tensors of
+    ``cuda:0`` (``device_inputs``), each the tensor that a bind on the device
+    makes. A copy of the compiler's tensor was another input to it: one
+    tensor passed as two arguments rendered as two inputs."""
+
+    def doubled(result: torch.Tensor, x: torch.Tensor) -> None:
+        num_tokens, hidden = x.shape
+        for tile_m in hl.tile(num_tokens, block_size=1):
+            for tile_n in hl.tile(hidden):
+                result[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+
+    dynamic = helion.kernel(doubled, backend="cute", static_shapes=False)
+    static = helion.kernel(doubled, backend="cute", static_shapes=True)
+    x = torch.zeros(8, 64)
+    with cpu_render_target(
+        mma_support=default_cute_mma_support(), fake_device_sm_count=B200.num_sm
+    ):
+        bound = dynamic.bind((x, x))
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config, output_origin_lines=False)
+        (fake,) = bound.env.input_sources
+        # Views of one storage still share it.
+        first, second = dynamic.bind((x[:4], x[4:])).env.input_sources
+        # A static-shape kernel gets a tensor for every argument.
+        made = list(static.bind((x, x)).env.input_sources)
+    assert "def _helion_doubled(result, hidden):" in code
+    assert "_launcher(_helion_doubled, (num_tokens,), result, hidden," in code
+    assert first.untyped_storage()._cdata == second.untyped_storage()._cdata
+    assert len(made) == 2
+    for tensor in (fake, first, second, *made):
+        assert tensor.device == torch.device("cuda:0")
+        # The device's dispatch keys, not only its name: autocast and the
+        # like route by them.
+        assert "AutocastCUDA" in str(torch._C._dispatch_keys(tensor))
+
+
+@onlyBackends(["cute"])
+def test_moving_a_proof_view_to_the_fake_device_keeps_its_offset() -> None:
+    with cpu_render_target(fake_device_sm_count=B200.num_sm), FakeTensorMode():
+        sliced = torch.empty(20)[4:].view(4, 4)
+        resident = CuteBackend.normalize_input_fake_tensor(CuteBackend(), sliced)
+        assert resident.device == torch.device("cuda:0")
+        assert resident.storage_offset() == 4
+        assert resident.stride() == sliced.stride()
+
+
+@onlyBackends(["cute"])
+def test_a_fake_device_gives_a_scalar_input_no_value() -> None:
+    """torch's converter gives a 0-D integer argument on the CPU a symbol for
+    its value, which the tensor answers ``item()`` with. It asks the argument
+    itself where it is, and an argument on the device gets neither: so the
+    input of a render gets neither."""
+
+    def scaled(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] * 2.0
+        return out
+
+    def scalar_input(dtype: torch.dtype) -> tuple[object, set[str]]:
+        # A kernel of its own: no bind is answered with an earlier one.
+        kernel = helion.kernel(scaled, backend="cute", static_shapes=False)
+        bound = kernel.bind((torch.zeros(64), torch.tensor(7, dtype=dtype)))
+        fake = bound.fake_args[1]
+        assert isinstance(fake, FakeTensor)
+        return fake.item_memo, set(map(str, shape_env_var_hints(bound.env.shape_env)))
+
+    with cpu_render_target():
+        memo, with_value = scalar_input(torch.int64)
+    # What the converter makes of the CPU argument, without a fake device.
+    assert memo is not None and str(memo) in with_value
+    with cpu_render_target(fake_device_sm_count=B200.num_sm):
+        memos, symbols = zip(
+            *map(
+                scalar_input, (torch.int64, torch.int32, torch.float64, torch.float32)
+            ),
+            strict=True,
+        )
+    assert memos == (None, None, None, None)
+    # A float32 argument has no such symbol on any device: nor have the others.
+    assert symbols[0] == symbols[1] == symbols[2] == symbols[3]
+    assert symbols[0] == with_value - {str(memo)}
 
 
 def test_patch_target_runtime_versions_restore_nested_models(monkeypatch):
@@ -838,6 +952,70 @@ def test_page_touch_probe_is_not_observable_where_a_margin_hides_a_read(
             assert not touches.observable
             with pytest.raises(AssertionError, match="pages left the CPU"):
                 touches.require_inside("the tensor")
+    except SkipTest as skip:  # the pagemap opens: the probe has to read it
+        pytest.fail(f"the probe does not see this host's pages: {skip}")
+    finally:
+        driver.mapping.close()
+
+
+# Linux's MADV_PAGEOUT (asm-generic/mman-common.h; glibc's bits/mman-linux.h
+# defines it too). Python's mmap here does not name it.
+_MADV_PAGEOUT = 21
+
+
+def _pagemap_entry(address: int) -> int:
+    with open("/proc/self/pagemap", "rb") as pagemap:
+        pagemap.seek(address // mmap.PAGESIZE * 8)
+        return int.from_bytes(pagemap.read(8), "little")
+
+
+@pytest.mark.skipif(not _pagemap_opens(), reason="needs /proc/self/pagemap")
+def test_page_touch_probe_keeps_a_page_the_kernel_paged_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page that the kernel reclaims under memory pressure is not present
+    either, but its entry says swapped: it went to no device, and the probe
+    counts it as the CPU's, in the tensor and in either margin. Counted as
+    gone, reclaim on a loaded host between ``reset`` and ``touches`` read as
+    pages that a kernel had touched. ``MADV_PAGEOUT`` reclaims them here."""
+    driver = _HostDriver(0)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
+    monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+
+    def read_on_device(address: int, device: torch.device) -> None:
+        driver.take(address - address % mmap.PAGESIZE, 1)  # the byte's page
+
+    monkeypatch.setattr(cuda_page_touch, "_read_on_device", read_on_device)
+    page = mmap.PAGESIZE
+    block = cuda_page_touch.UVM_BLOCK_BYTES
+    try:
+        with cuda_page_touch.tensor_at_block_end((4, 128)) as probe:
+            # Behind the end, in front of the tensor's block, and the tensor's.
+            for address in (
+                probe.end + page,
+                probe.end - block - page,
+                probe.end - page,
+            ):
+                try:
+                    driver.mapping.madvise(_MADV_PAGEOUT, address - driver.start, page)
+                except OSError as error:
+                    if error.errno != errno.EINVAL:
+                        raise
+                    # A kernel without the advice, or a locked mapping.
+                    pytest.skip(f"madvise refuses MADV_PAGEOUT here: {error}")
+                entry = _pagemap_entry(address)
+                if entry >> 63 & 1:
+                    pytest.skip("MADV_PAGEOUT left the page in memory (no swap?)")
+                assert entry >> 62 & 1  # a swap entry
+            assert probe.touches() == cuda_page_touch.PageTouches(
+                tensor_pages=0,
+                past_end_pages=0,
+                past_end_reach=0,
+                front_pages=0,
+                front_reach=0,
+                front_seen=True,
+                behind_seen=True,
+            )
     except SkipTest as skip:  # the pagemap opens: the probe has to read it
         pytest.fail(f"the probe does not see this host's pages: {skip}")
     finally:

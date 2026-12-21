@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import inspect
@@ -49,6 +51,7 @@ from typing import cast
 import torch
 
 from ... import exc
+from ..runtime_tensor_guards import mps_allocator_owns
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
 from ._constants import FLAT_TID
@@ -57,6 +60,7 @@ from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import NO_FP_CONTRACTION_GLOBAL
 from ._constants import SIMD_WIDTH
+from .buffer_overlap import _byte_bounds
 from .buffer_overlap import lane_arg_relations
 from .c10_helpers import c10_source
 from .deferred_reduction import _assigned
@@ -64,12 +68,16 @@ from .deferred_reduction import _exposed
 from .deferred_reduction import _reads
 from .deferred_reduction import compensate_private_sums
 from .deferred_reduction import defer_group_reductions
+from .exact_bf16 import convert_exact_bf16_casts
+from .exact_int_bf16 import integer_buffer_ranges
+from .exact_int_bf16 import widen_exact_int_bf16
 from .export import MetalArgument
 from .export import MetalLaunch
 from .fma_fusion import fuse_multiply_adds
 from .fragment_mma import FRAGMENT_LOWERING
 from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
+from .fragment_mma import PACKED_READ_PREAMBLE
 from .fragment_mma import SHARE_PHASE
 from .fragment_mma import SHARE_PREFIX
 from .fragment_mma import TILE_COPY
@@ -77,6 +85,7 @@ from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
 from .lane_fold import BF16_TRUNC
 from .lane_fold import BF16_TRUNC_PREAMBLE
+from .lane_fold import INSIDE_SLICE_GLOBAL
 from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import is_lane_loop
@@ -87,6 +96,7 @@ from .lane_fold import tl_load
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
+from .lane_index_fold import fold_lane_loops
 from .lane_reduction import ALIAS_CHECKS_PREFIX
 from .lane_vectors import RUN_LOAD_AT
 from .lane_vectors import RUN_LOADS
@@ -122,6 +132,7 @@ from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
 from .mpp_registers import grid_tiles
 from .mpp_support import mpp_preamble
+from .msl_ast_walker import BF16_MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
@@ -150,6 +161,7 @@ from .msl_reduction import UNIFORM_PREAMBLE
 from .msl_reduction import compensated_reduction_preamble
 from .multi_root import is_marker_call
 from .online_softmax import ONLINE_SOFTMAX_GLOBAL
+from .online_softmax import defer_online_softmax
 from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
 from .operand_elements import SPLIT_BUFFER
@@ -161,12 +173,19 @@ from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
 from .slice_epilogue import distribute_slice_epilogue
+from .staged_stores import STAGE_FLUSH
+from .staged_stores import STAGE_HELPERS
+from .staged_stores import STAGE_PREAMBLE
+from .staged_stores import stage_lane_stores
 from .strict_row_scan import CountedPair
 from .strict_row_scan import canonical_tail_max_load
 from .strict_row_scan import match_counted_pair
 from .ticketed_phases import serialize_tiles
 from .tile_completion import TILE_COMPLETION_GLOBAL
 from .tile_sharing import share_tiles
+from .tile_stash import TILE_STASH_GLOBAL
+from .tile_stash import element_bytes as stash_element_bytes
+from .tile_stash import stash_tile_loads
 from .topk import TOPK_PREAMBLE
 from .topk import TOPK_SITE_GLOBAL_PREFIX
 from .topk import Layout as TopkLayout
@@ -180,14 +199,39 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from typing import TypeAlias
+
+    #: A launch plan: the kernel function, the positions of the arguments it
+    #: binds and the MSL it was compiled from.
+    LaunchPlan: TypeAlias = tuple[Callable[..., object], tuple[int, ...], str]
 
 #: The MSL type each runtime scalar's Python type binds as.  torch binds a
 #: Python int as 8 bytes and a float as 4.
 _RUNTIME_SCALAR_TYPES: dict[type, str] = {int: "long", float: "float"}
 _NO_SCALARS: Mapping[str, str] = types.MappingProxyType({})
 _NOTHING_APART: Mapping[str, frozenset[str]] = types.MappingProxyType({})
+
+#: The arguments each shader dispatch binds, one list per launch, while
+#: :func:`recording_dispatches` is active.
+_DISPATCHES: contextvars.ContextVar[list[list[object]] | None] = contextvars.ContextVar(
+    "helion_metal_dispatches", default=None
+)
+
+
+@contextlib.contextmanager
+def recording_dispatches() -> Iterator[list[list[object]]]:
+    """Record the arguments every ``@metal_jit`` launch binds while active: the
+    autotuner's timer proves from them which kernel queued before a call the
+    call's shaders run after (``autotune._Session``)."""
+    seen: list[list[object]] = []
+    token = _DISPATCHES.set(seen)
+    try:
+        yield seen
+    finally:
+        _DISPATCHES.reset(token)
 
 
 def metal_jit(fn: Callable[..., object]) -> _MetalKernel:
@@ -202,9 +246,8 @@ class _MetalKernel:
         self._fn = fn
         self._name = fn.__name__
         self.msl_source: str | None = None
-        self._plans: dict[
-            tuple[object, ...], tuple[Callable[..., object], tuple[int, ...]]
-        ] = {}
+        #: The plan of each launch signature, by its key.
+        self._plans: dict[tuple[object, ...], LaunchPlan] = {}
         self._keys_overlaps: bool | None = None
         #: Whether a shader of the kernel has moved straight-line runs
         #: (``MSLKernel.straight_runs``): its plans key on the facts the runs
@@ -217,6 +260,11 @@ class _MetalKernel:
         #: The persistent counters of a per-tile phased launch, by device
         #: and MPS stream (``metal_launcher.tile_counters``).
         self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
+        #: The last launch's grid, threadgroup and threads: a repeat launch
+        #: of one grid skips its check and arithmetic.
+        self._dims: (
+            tuple[tuple[int, ...], tuple[int, int, int], tuple[int, int, int]] | None
+        ) = None
 
     @property
     def fn_globals(self) -> dict[str, object]:
@@ -298,14 +346,74 @@ class _MetalKernel:
 
         ``by_value`` holds the positions of the runtime scalars.
         """
-        gx, gy, gz = _grid_dims(grid)
-        key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
-        if self._plan_keys_relations:
-            key = (*key, lane_arg_relations(args))
-        if self._has_atomic_add:
+        dims = self._dims
+        if dims is not None and dims[0] == grid and dims[1] == block_dims:
+            threads = dims[2]
+        else:
+            gx, gy, gz = _grid_dims(grid)
+            bx, by, bz = block_dims
+            threads = (gx * bx, gy * by, gz * bz)
+            # One tuple, so that a concurrent launch reads a whole entry.
+            self._dims = (grid, block_dims, threads)
+        keys_runs = self._keys_runs
+        key = self._launch_key(block_dims, args, by_value, keys_runs=keys_runs)
+        plan = self._plans.get(key)
+        if plan is None:
+            plan = self._plan(block_dims, args, by_value)
+            if self._keys_runs and not keys_runs:
+                # The first shader with runs: stored under the facts it rests
+                # on, never under the key that lacks them.
+                key = self._launch_key(block_dims, args, by_value, keys_runs=True)
+            self._plans[key] = plan
+        fn, dispatched, _ = plan
+        # The dispatched positions ascend, so as many as there are arguments
+        # are all of them.
+        bound = args if len(dispatched) == len(args) else [args[i] for i in dispatched]
+        if (seen := _DISPATCHES.get()) is not None:
+            seen.append(list(bound))
+        fn(*bound, threads=threads, group_size=block_dims)
+
+    def _launch_key(
+        self,
+        block_dims: tuple[int, int, int],
+        args: tuple[object, ...],
+        by_value: tuple[int, ...],
+        *,
+        keys_runs: bool,
+    ) -> tuple[object, ...]:
+        """The key of a launch's plan: :meth:`_plan_key`, then the facts of
+        the arguments that this kernel's shader also depends on, from
+        :func:`_launch_facts` where it covers the call and from the walks of
+        the arguments otherwise; ``keys_runs`` adds the facts of shaders
+        with straight-line runs (:meth:`_run_facts`)."""
+        relations = self._plan_keys_relations
+        atomic = self._has_atomic_add
+        owned = relations or atomic or keys_runs
+        overlaps = self._overlaps_matter()
+        facts = _launch_facts(args, by_value, owned=owned)
+        if facts is None:
+            key = self._plan_key(block_dims, args, by_value, overlaps)
+            overlapping = None
+        else:
+            entries, shared = facts
+            # Byte ranges only for a key that reads them.
+            overlapping = (
+                _overlapping(args, shared) if shared and (overlaps or owned) else ()
+            )
+            key = (block_dims, *entries, shared, overlapping if overlaps else ())
+        if relations:
+            # On buffers PyTorch's allocator owns, the pairs that may overlap
+            # are the intersecting views of one buffer, each proven.
+            key = (
+                *key,
+                lane_arg_relations(args)
+                if overlapping is None
+                else tuple((i, j, True) for i, j in overlapping),
+            )
+        if atomic:
             # The atomic alias check runs when a plan is made: a plan cached
             # for disjoint arguments must not serve overlapping ones.
-            key = (*key, _atomic_overlaps(args))
+            key = (*key, _atomic_overlaps(args) if overlapping is None else overlapping)
         if self._may_replay_visible_max:
             # Binding a constant address-space pointer at a nonzero buffer
             # offset imposes extra API alignment constraints. Only specialize
@@ -317,24 +425,17 @@ class _MetalKernel:
             key = (*key, _spans_fit(args))
         # Straight-line runs move accesses only between buffers apart and read
         # vectors only of buffers wide enough (``_generate_msl_kernel``).
-        keys_runs = self._keys_runs
         if keys_runs:
-            key = (*key, *self._run_facts(args))
-        plan = self._plans.get(key)
-        if plan is None:
-            plan = self._plan(block_dims, args, by_value)
-            if self._keys_runs and not keys_runs:
-                # The first shader with runs: stored under the facts it rests
-                # on, never under the key that lacks them.
+            if overlapping is None:
                 key = (*key, *self._run_facts(args))
-            self._plans[key] = plan
-        fn, dispatched = plan
-        bx, by, bz = block_dims
-        fn(
-            *[args[i] for i in dispatched],
-            threads=(gx * bx, gy * by, gz * bz),
-            group_size=block_dims,
-        )
+            else:
+                names = self._param_names
+                key = (
+                    *key,
+                    frozenset(names[i] for pair in overlapping for i in pair),
+                    _wide(names, args),
+                )
+        return key
 
     @functools.cached_property
     def _lane_alias_checks(self) -> tuple[tuple[str, str, bool], ...]:
@@ -379,11 +480,20 @@ class _MetalKernel:
         """Whether a launch plan keys on which buffers the call proves apart
         (``buffer_overlap.lane_arg_relations``), so the shader may depend on
         them: its scalar masked loads, too, then select only buffers apart
-        from every written one (``_generate_msl_kernel``)."""
+        from every written one (``_generate_msl_kernel``). A kernel that
+        keeps a masked load's slice positions (``INSIDE_SLICE_GLOBAL``)
+        keys on them too: a masked-off lane reads along its slice, not
+        only at element 0."""
         return (
             self._keys_lane_relations
             or self._may_replay_visible_max
             or self._has_lane_loops
+            or bool(_read_inside_slices(self._fn.__globals__))
+            # The tile stash keeps a tensor's loads only where the call
+            # proves it apart (``tile_stash``); keyed, the masked loads of a
+            # buffer that may overlap a written one stay under their masks
+            # too (KNOWN_GAPS.md, metal-selected-loads-unproven-storage).
+            or self._fn.__globals__.get(TILE_STASH_GLOBAL) is True
         )
 
     @functools.cached_property
@@ -475,12 +585,13 @@ class _MetalKernel:
         block_dims: tuple[int, int, int],
         args: tuple[object, ...],
         by_value: tuple[int, ...],
-    ) -> tuple[Callable[..., object], tuple[int, ...]]:
+    ) -> LaunchPlan:
         """Compile the kernel for a new launch signature.
 
-        Returns the kernel function and the positions of the arguments it
-        binds: tensors as buffers and runtime scalars by value, in launch
-        order, which is the order ``_generate_msl_kernel`` numbers their slots in.
+        Returns the kernel function, the positions of the arguments it
+        binds (tensors as buffers and runtime scalars by value, in launch
+        order, which is the order ``_generate_msl_kernel`` numbers their
+        slots in) and the MSL it was compiled from.
         """
         _check_runtime_scalars(args, by_value)
         lib, source = self._compile(args, by_value, block_dims)
@@ -495,14 +606,16 @@ class _MetalKernel:
             # build (``_compile``) is an error in the MSL itself.
             if f"{REDUCTION_NAMESPACE}::{COMPENSATED_SUM}" not in source:
                 raise
-            lib, _ = self._compile(args, by_value, block_dims, compensate_sums=False)
+            lib, source = self._compile(
+                args, by_value, block_dims, compensate_sums=False
+            )
             fn = getattr(lib, self._name)
         dispatched = tuple(
             i
             for i, arg in enumerate(args)
             if i in by_value or isinstance(arg, torch.Tensor)
         )
-        return fn, dispatched
+        return fn, dispatched, source
 
     def _compile(
         self,
@@ -659,8 +772,9 @@ def _buffer_access(
     body_stmts: list[ast.stmt], param_names: list[str]
 ) -> tuple[set[str], set[str]]:
     """The parameters the body writes and the ones it reads.  A buffer is
-    written through the base pointer of a ``tl.store(buf + offset, ...)``
-    or of a run's vector store (``lane_vectors``), the ways the generated
+    written through the base pointer of a ``tl.store(buf + offset, ...)``,
+    of a run's vector store (``lane_vectors``) or of a staged flush
+    (``staged_stores``), the ways the generated
     code writes one (``msl_ast_walker``) but for a phased launch's ticket
     counters, which its atomics update (:meth:`_MetalKernel.capture` marks
     those); a run's alignment check names it without an access, and any
@@ -681,7 +795,7 @@ def _buffer_access(
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id in (VECTOR_STORE, RUN_STORE, VECTOR_ALIGNED)
+            and node.func.id in (VECTOR_STORE, RUN_STORE, STAGE_FLUSH, VECTOR_ALIGNED)
             and isinstance(base := run_buffer(node.args[0]), ast.Name)
             and base.id in params
         ):
@@ -750,15 +864,22 @@ class MSLKernel:
     #: in ``constant`` memory, as MLX does, cannot run.
     device_views: frozenset[str]
     #: The threadgroup arrays the body stores four elements at a time
-    #: (``EmitState.vector_tiles``), declared aligned to 16 bytes.
+    #: (``EmitState.vector_tiles``) or reads 8 bytes at a time (a staged
+    #: store's tile, ``staged_stores``), declared aligned to 16 bytes.
     aligned: frozenset[str] = frozenset()
     #: The buffers a straight-line run reads a vector of at element 0 where
     #: its mask doesn't hold (``lane_vectors.RUN_LOAD_AT``): each holds that
     #: many elements at every size the kernel runs at.
     vector_reads: frozenset[str] = frozenset()
-    #: Whether the body moves straight-line runs, which rest on the
-    #: arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
+    #: Whether the body moves straight-line runs or stages byte stores, which
+    #: rest on the arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
     straight_runs: bool = False
+    #: The baked integer arguments the vector passes read the values of,
+    #: each with the modulus its value keeps at every size the kernel runs
+    #: at: 0 where a step of a moved access, or of another access of a moved
+    #: run's base, is the value; four where a moved run's alignment reads it
+    #: (``lane_vectors``). An export guards them.
+    baked_reads: tuple[tuple[str, int], ...] = ()
 
     def scratch_decl(self, t: str, n: str, slots: int) -> str:
         """The declaration of the threadgroup array ``n``."""
@@ -806,6 +927,65 @@ def _shared_storage(args: tuple[object, ...]) -> tuple[tuple[int, ...], ...]:
     return tuple(sorted(tuple(group) for group in seen.values() if len(group) > 1))
 
 
+# The classes and layout ``_launch_facts`` compares on every launch.
+_TENSOR = torch.Tensor
+_PARAMETER = torch.nn.Parameter
+_STRIDED = torch.strided
+
+
+def _launch_facts(
+    args: tuple[object, ...], by_value: tuple[int, ...], *, owned: bool
+) -> tuple[list[object], tuple[tuple[int, ...], ...]] | None:
+    """One pass over a launch's arguments: the arguments' entries of
+    :meth:`_MetalKernel._plan_key` and the groups of positions that share a
+    storage (:func:`_shared_storage`); None for a call it does not cover,
+    which the walks then key.  A launch runs this on every call, so it reads
+    each tensor's metadata and storage once and a buffer's owner once.
+
+    It covers calls whose tensor arguments are plain tensors or parameters,
+    each nonempty one on a storage at a nonzero address; with ``owned`` (a
+    key that also holds :func:`~.buffer_overlap.lane_arg_relations` or what
+    it derives from them), strided MPS tensors on buffers PyTorch's
+    allocator owns (:func:`mps_allocator_owns`).  Two such buffers are
+    apart, so the pairs that may overlap are the intersecting views of one
+    buffer (:func:`_overlapping`), each proven
+    (``buffer_overlap._owned_buffer_groups``)."""
+    entries: list[object] = []
+    # The position of the first tensor on each storage, and the positions
+    # of the tensors on a storage an earlier one is on, by that first one.
+    first: dict[int, int] = {}
+    shared: dict[int, list[int]] | None = None
+    for i, arg in enumerate(args):
+        if isinstance(arg, _TENSOR):
+            cls = type(arg)
+            if cls is not _TENSOR and cls is not _PARAMETER:
+                return None
+            nonempty = arg.numel() > 0
+            entries.append((arg.dtype, arg.ndim, nonempty))
+            if not nonempty:
+                continue
+            if owned and not (arg.is_mps and arg.layout == _STRIDED):
+                return None
+            storage = arg.untyped_storage()
+            ptr = storage.data_ptr()
+            j = first.get(ptr)
+            if j is not None:
+                if shared is None:
+                    shared = {}
+                shared.setdefault(j, [j]).append(i)
+                continue
+            if not ptr or (owned and not mps_allocator_owns(storage)):
+                return None
+            first[ptr] = i
+        elif i in by_value:
+            entries.append(type(arg))
+        else:
+            entries.append((type(arg), arg))
+    if shared is None:
+        return entries, ()
+    return entries, tuple(sorted(tuple(group) for group in shared.values()))
+
+
 def _overlapping(
     args: tuple[object, ...], shared: tuple[tuple[int, ...], ...] | None = None
 ) -> tuple[tuple[int, int], ...]:
@@ -833,10 +1013,15 @@ def _possible_overlaps(
     param_names: Sequence[str], args: tuple[object, ...]
 ) -> frozenset[str]:
     """The tensor parameters that may share memory with another argument
-    without sharing its storage, as :func:`_atomic_overlaps` tells them: a
-    straight-line run moves no access across theirs
-    (``lane_vectors.vector_straight_runs``)."""
-    return frozenset(param_names[i] for pair in _atomic_overlaps(args) for i in pair)
+    without sharing its storage: the pairs :func:`_atomic_overlaps` takes,
+    and also the pairs :func:`lane_arg_relations` cannot prove apart where
+    torch can't check which MPS buffers its allocator owns, which that
+    function counts as disjoint.  A straight-line run moves no access across
+    theirs (``lane_vectors.vector_straight_runs``), nor does a staged store
+    (``staged_stores``): on such a Torch, neither applies across two MPS
+    buffers."""
+    pairs = {(i, j) for i, j, _ in lane_arg_relations(args)} | set(_overlapping(args))
+    return frozenset(param_names[i] for pair in pairs for i in pair)
 
 
 def _wide(param_names: Sequence[str], args: tuple[object, ...]) -> frozenset[str]:
@@ -1002,8 +1187,13 @@ def _generate_msl_kernel(
             )
     hints = _DropTritonHints()
     body_stmts = [hints.visit(s) for s in body_stmts]
+    # Codegen's names, before any pass copies a statement (elementize's
+    # element jam among them): a name the kernel itself gave that ends like
+    # a lane copy's is never taken for one by select_masked_loads.
+    codegen_names = names_in(body_stmts)
     # The non-tensor arguments are baked in (``scalar_preamble``): a
-    # reduction loop's step among them.
+    # reduction loop's step among them, and a dynamic-shape kernel's strides,
+    # whose values the vector passes read too.
     baked = {
         name: arg
         for name, arg in zip(param_names, args, strict=True)
@@ -1105,6 +1295,20 @@ def _generate_msl_kernel(
             and collective is counted_pair.denominator_collective
         )
 
+    # The loops' bounds the tile passes may count on: literals and the block
+    # sizes, which the module's globals carry; never a baked size, which an
+    # export may set at run time (``MetalLaunch.to_mlx``).
+    bound_constants = {
+        name: value
+        for name, value in fn_globals.items()
+        if name.startswith("_BLOCK_SIZE_") and type(value) is int
+    }
+    body_stmts = defer_online_softmax(
+        body_stmts,
+        param_names,
+        {name: DTYPE_TO_METAL[dtype] for name, dtype in tensor_dtypes.items()},
+        bound_constants,
+    )
     body_stmts = defer_group_reductions(
         body_stmts,
         param_names,
@@ -1144,6 +1348,30 @@ def _generate_msl_kernel(
     # input's direct-load/disjoint proof was checked on the nominated pair.
     if readonly_sibling and counted_pair is not None:
         counted_pair.lower(body_stmts, compensated_loops)
+    # A later loop over a tile loop's tiles reads that loop's loads from
+    # registers where the config asks (``tile_stash``): of a tensor that
+    # shares no storage and that the call proves apart from every other
+    # argument, both of which the plan keys on (``_plan_key``,
+    # ``_plan_keys_relations``).
+    if fn_globals.get(TILE_STASH_GLOBAL) is True:
+        stash_shared = {i for group in _shared_storage(args) for i in group}
+        stash_overlaps = _possible_overlaps(param_names, args)
+        body_stmts, _ = stash_tile_loads(
+            body_stmts,
+            constants=bound_constants,
+            stashable=frozenset(
+                name
+                for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
+                if isinstance(arg, torch.Tensor)
+                and i not in stash_shared
+                and name not in stash_overlaps
+            ),
+            element_types={
+                name: (DTYPE_TO_METAL[dtype], stash_element_bytes(dtype))
+                for name, dtype in tensor_dtypes.items()
+            },
+            taken={*param_names, *fn_globals, *LAUNCH_DIM_VARS},
+        )
     # The threads each SIMD group lays the tiles out over when SIMD groups
     # split the fragment or register runs' K loops (``fragment_mma``,
     # ``mpp_registers``) or the fragment grids' rows: the launch stacks one
@@ -1162,6 +1390,9 @@ def _generate_msl_kernel(
         tx, ty, tz = layout
         assert tz % simdgroups == 0, (layout, simdgroups)
         layout = (tx, ty, tz // simdgroups)
+    # The kernel's names, which the lane passes' copies keep apart from: a
+    # copy ``n__lane<l>`` would otherwise overwrite a local spelled so.
+    taken = {*names_in(body_stmts), *param_names, *fn_globals, *LAUNCH_DIM_VARS}
     body_stmts = elementize(
         body_stmts,
         tensor_dtypes,
@@ -1174,6 +1405,7 @@ def _generate_msl_kernel(
         FRAGMENT_LOWERING,
         REGISTER_LOWERING,
         _runtime_strides(fn_globals),
+        taken,
     )
     topk_inits = frozenset(
         f"{fn_globals[name][0]}_init"  # type: ignore[index]
@@ -1182,9 +1414,27 @@ def _generate_msl_kernel(
     )
     body_stmts = widen_bfloat_lane_arrays(
         jam_lanes_into_loops(
-            unroll_lane_folds(body_stmts, names_read), selections=topk_inits
+            unroll_lane_folds(body_stmts, names_read, taken),
+            selections=topk_inits,
+            taken=taken,
         )
     )
+    # The lane loops' index arithmetic, over what their positions are known
+    # to be (``lane_index_fold``), with the literals and block sizes as
+    # constants: never a baked size, which an export may set at run time.
+    body_stmts = fold_lane_loops(
+        body_stmts,
+        {
+            **{
+                name: value
+                for name, value in kernel_constants(body_stmts).items()
+                if type(value) is int
+            },
+            **bound_constants,
+        },
+        required_threads_per_threadgroup,
+    )
+    lane_copies = frozenset(names_in(body_stmts) - codegen_names)
     body_stmts = round_bf16_scalar_casts(
         body_stmts,
         frozenset(by_value),
@@ -1282,16 +1532,25 @@ def _generate_msl_kernel(
         body_stmts, loadable - {param_names[k] for k in may_overlap}
     )
     reserved = {*param_names, *fn_globals, *LAUNCH_DIM_VARS}
+    overlaps = _possible_overlaps(param_names, args)
+    # The baked integers the vector passes' moved accesses rest on, with the
+    # modulus each must keep (``MSLKernel.baked_reads``).
+    baked_reads: dict[str, int] = {}
     if vectors:
         body_stmts = vector_lane_accesses(
-            body_stmts, tensor_types, unshared, read_only, reserved=reserved
+            body_stmts,
+            tensor_types,
+            unshared,
+            read_only,
+            reserved=reserved,
+            constants=baked,
+            reads=baked_reads,
         )
     body_stmts = branch_masked_steps(body_stmts)
     if vectors:
         # After the masked steps' branches, which a version would hide from
         # each other (``vector_straight_runs``), and before the masked loads'
         # selects, which take the runs' loads apart.
-        overlaps = _possible_overlaps(param_names, args)
         body_stmts = vector_straight_runs(
             body_stmts,
             tensor_types,
@@ -1301,6 +1560,8 @@ def _generate_msl_kernel(
             read_only - overlaps,
             _wide(param_names, args),
             reserved=reserved,
+            constants=baked,
+            reads=baked_reads,
         )
     # A masked-off lane of a selected load reads element 0
     # (``select_masked_loads``), which another thread may meanwhile write
@@ -1317,7 +1578,40 @@ def _generate_msl_kernel(
             if param_names[i] in written or param_names[j] in written
             for k in (i, j)
         }
-    body_stmts = select_masked_loads(body_stmts, selectable)
+    body_stmts = select_masked_loads(
+        body_stmts,
+        selectable,
+        uniform=frozenset({*param_names, *fn_globals, *LAUNCH_DIM_VARS}),
+        inside_slices=_read_inside_slices(fn_globals),
+        lane_copies=lane_copies,
+    )
+    planned_bytes = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
+    stage_tile = None
+    if vectors and layout is not None and not any(_matmul_kinds(body_stmts)):
+        # Byte stores a SIMD group makes a row at a time (``staged_stores``),
+        # in the threadgroup memory the planned buffers leave.
+        body_stmts, stage_tile = stage_lane_stores(
+            body_stmts,
+            tensor_types,
+            unshared - overlaps,
+            layout,
+            MAX_THREADGROUP_MEMORY_BYTES
+            - planned_bytes
+            - cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
+            reserved=reserved,
+        )
+    # A float widening of a bfloat conversion of an integer bfloat holds
+    # reads the integer's float (int4_gemm's codes).
+    body_stmts = widen_exact_int_bf16(body_stmts, integer_buffer_ranges(tensor_dtypes))
+    # A conversion that would round a bfloat value to itself takes the value:
+    # after the masked loads' selects, which keep a bfloat element's bits.
+    body_stmts = convert_exact_bf16_casts(
+        body_stmts,
+        frozenset(
+            name for name, dtype in tensor_dtypes.items() if dtype == torch.bfloat16
+        ),
+        frozenset(name for name, dtype in tensor_dtypes.items() if dtype == torch.bool),
+    )
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
     # code too, as the only one would, so codegen refuses kernels with
@@ -1361,6 +1655,7 @@ def _generate_msl_kernel(
         _raise_if_mpp_unsupported_device()
         msl_parts.extend(mpp_preamble())
     phase_aliases: list[str] = []
+    coherent: set[str] = set()
     if REPEATED_READS_GLOBAL in fn_globals:
         _reject_aliased_updates(
             fn_globals[REPEATED_READS_GLOBAL],  # type: ignore[arg-type]
@@ -1410,7 +1705,7 @@ def _generate_msl_kernel(
             body_stmts, coherent, metal_dtypes, param_names
         )
         body_stmts = vector_coherent_loads(
-            body_stmts, coherent_alias_types(phase_aliases), fn_globals
+            body_stmts, coherent_alias_types(phase_aliases), fn_globals, param_names
         )
     # A register run writes its bfloat operands' elements through BF16_CAST
     # (``msl_ast_walker``'s put).
@@ -1426,19 +1721,24 @@ def _generate_msl_kernel(
         for node in ast.walk(stmt)
     ):
         msl_parts.append(MASKED_LOAD_PREAMBLE)
+        if torch.bfloat16 in tensor_dtypes.values():
+            msl_parts.append(BF16_MASKED_LOAD_PREAMBLE)
     helpers = {
         node.id
         for stmt in body_stmts
         for node in ast.walk(stmt)
         if isinstance(node, ast.Name)
-        and node.id in (*VECTOR_LOADS, VECTOR_STORE, *RUN_LOADS, RUN_STORE)
+        and node.id
+        in (*VECTOR_LOADS, VECTOR_STORE, *RUN_LOADS, RUN_STORE, *STAGE_HELPERS)
     }
-    if helpers:
+    if helpers - STAGE_HELPERS:
         # A straight-line run's version tests alignment with the lane runs'
         # helper.
         msl_parts.append(VECTOR_PREAMBLE)
     if helpers & {*RUN_LOADS, RUN_STORE}:
         msl_parts.append(RUN_PREAMBLE)
+    if helpers & STAGE_HELPERS:
+        msl_parts.append(STAGE_PREAMBLE)
     msl_parts.append("")
 
     params: list[MSLParam] = []
@@ -1525,6 +1825,8 @@ def _generate_msl_kernel(
     # to the kernel's scratch from the generated ``_METAL_TG_BUF_*`` module
     # globals.
     scratch = [(dtype, name, slots) for name, dtype, slots in threadgroup_buffers]
+    if stage_tile is not None:
+        scratch.append(stage_tile)
 
     # The stepped form's kernels only: over the 4-bit view form's W4A8 GEMMs
     # the 32-bit quotient ran 0.99-1.05x as fast on the M5 Max, but 0.92x on
@@ -1555,6 +1857,7 @@ def _generate_msl_kernel(
             isinstance(arg, torch.Tensor) and arg.device.type == "mps" for arg in args
         ),
         tensor_types=tensor_types,
+        coherent=frozenset(coherent),
         threads=(
             None
             if required_threads_per_threadgroup is None
@@ -1580,8 +1883,9 @@ def _generate_msl_kernel(
     # threadgroup memory with the planned buffers; the tiles' leading
     # dimensions and the lane bases of the register operands' layouts open
     # the body.
-    planned = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
-    planned += MSL_SCALAR_BYTES["float"] * state.line_exchange
+    planned = planned_bytes + MSL_SCALAR_BYTES["float"] * state.line_exchange
+    if stage_tile is not None:
+        planned += stage_tile[2]
     tiles, lds, used = grid_tiles(state.grid_runs, planned)
     if (tiles or state.line_exchange) and used > MAX_THREADGROUP_MEMORY_BYTES:
         users = "MPP staging and grid runs' tiles"
@@ -1613,6 +1917,10 @@ def _generate_msl_kernel(
     # A vector store's alignment comes from its tile's declaration.
     assert state.vector_tiles <= {n for _, n, _ in scratch}, state.vector_tiles
     slots = (c10_at, reduction_at, preamble_at)
+    if state.packed_reads:
+        # Before the blank line that ends the preamble.
+        assert preamble[-1] == "", preamble[-1]
+        preamble.insert(len(preamble) - 1, PACKED_READ_PREAMBLE)
     kernel = MSLKernel(
         name=kernel_name,
         preamble=tuple(p for i, p in enumerate(preamble) if i not in slots),
@@ -1628,8 +1936,10 @@ def _generate_msl_kernel(
         scratch=tuple(scratch),
         body=tuple(body),
         device_views=frozenset(state.device_views),
-        aligned=frozenset(state.vector_tiles),
-        straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE}),
+        aligned=frozenset(state.vector_tiles)
+        | (frozenset() if stage_tile is None else frozenset({stage_tile[1]})),
+        straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE, *STAGE_HELPERS}),
+        baked_reads=tuple(sorted(baked_reads.items())),
         vector_reads=frozenset(
             node.args[0].id
             for stmt in body_stmts
@@ -2064,14 +2374,10 @@ def _can_replay_visible_max(
 
 def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
     """The storage of a non-empty ``t`` and the byte range in it its
-    elements lie in, first byte to one past the last."""
-    size = t.element_size()
-    first = int(t.storage_offset()) * size
-    last = sum(
-        (int(n) - 1) * int(stride)
-        for n, stride in zip(t.shape, t.stride(), strict=True)
-    )
-    return t.untyped_storage().data_ptr(), first, first + (last + 1) * size
+    elements lie in, first byte to one past the last: the range
+    ``buffer_overlap`` compares views of one buffer by."""
+    first, end = _byte_bounds(t)
+    return t.untyped_storage().data_ptr(), first, end
 
 
 def _reject_aliased_invariant_views(
@@ -2237,6 +2543,21 @@ def _fragment_row_split(body_stmts: list[ast.stmt]) -> tuple[int, str, bool]:
     # block, in one grid.
     (rows,) = {grid[0] for grid in grids}
     return split, f" + {SIMDGROUP} * {8 * rows}", nax
+
+
+def _read_inside_slices(
+    fn_globals: dict[str, object],
+) -> dict[str, frozenset[str]]:
+    """Each buffer's full ``:`` slices that no mask bounds, from the module
+    globals ``memory_ops`` records (``INSIDE_SLICE_GLOBAL``)."""
+    inside: dict[str, set[str]] = {}
+    for name, value in fn_globals.items():
+        # The host function of a kernel named with the prefix is a global
+        # too; only the recorded ``(buffer, index)`` pairs are slices.
+        if name.startswith(INSIDE_SLICE_GLOBAL) and isinstance(value, tuple):
+            buffer, index = cast("tuple[str, str]", value)
+            inside.setdefault(buffer, set()).add(index)
+    return {buffer: frozenset(indices) for buffer, indices in inside.items()}
 
 
 def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:
@@ -2699,6 +3020,27 @@ def assembled_buffers_fit(
     except exc.BackendUnsupported:
         return False
     return True
+
+
+def fragment_tile_bytes(
+    body_stmts: list[ast.stmt], module_statements: list[ast.stmt]
+) -> int:
+    """The bytes of the fragment runs' tiles (``fragment_mma.tile_buffer``)
+    a generated kernel declares, read at codegen: a tile's name reaches the
+    body only inside its run's marker, which MSL assembly expands, so
+    :func:`least_threadgroup_buffers` leaves the tiles out."""
+    source = ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    tiles = {
+        name: MSL_SCALAR_BYTES[dtype] * slots
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX + TILE_PREFIX)
+        for name, dtype, slots in [ast.literal_eval(stmt.value)]
+        if repr(name) in source
+    }
+    return sum(tiles.values())
 
 
 def least_threadgroup_bytes(

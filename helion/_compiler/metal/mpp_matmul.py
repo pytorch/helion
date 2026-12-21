@@ -52,7 +52,8 @@ its batch tile's one index:
   (``_mpp_vec``);
 - a staged operand its outermost loop doesn't change is staged once, before
   that loop (``_mpp_hoist``), unless that tile leaves too little
-  threadgroup memory: then a load before the loop is read as its device
+  threadgroup memory, or the loop runs at most one trip
+  (:func:`_once_views`): then a load before the loop is read as its device
   view at the op (:func:`_invariant_view`); a bfloat operand staged inside
   a loop from values the loop doesn't reload goes into a float32 tile, each
   float -> bfloat conversion on its way rounded in integer arithmetic
@@ -71,6 +72,7 @@ its operands' dims by block (``positional_rebind``).
 from __future__ import annotations
 
 import ast
+import collections
 import contextvars
 import copy
 import dataclasses
@@ -150,6 +152,7 @@ from .search_surface import STEP_HALF
 from .search_surface import STEP_K
 from .search_surface import STEP_ROWS
 from .search_surface import op_dim
+from .search_surface import step_grid
 
 _T = TypeVar("_T")
 
@@ -227,9 +230,11 @@ HOLD_LOOP = f"{MARKER_PREFIX}hold_loop"
 SLOT_TYPE_GLOBAL_PREFIX = "_METAL_SLOT_TYPE_"
 
 #: The generated module global naming the tensors whose loads before their
-#: loops MPP ops read as device views (``MppPlan.invariant_views``), for
-#: ``metal_jit``'s refusal of a call where one shares its storage with a
-#: tensor the kernel writes.
+#: loops MPP ops read as device views under the over-budget retry
+#: (``MppPlan.invariant_views``), for ``metal_jit``'s refusal of a call
+#: where one shares its storage with a tensor the kernel writes.  A view of
+#: a once-run loop needs none: its kernel writes only fresh allocations
+#: (:func:`_once_views`).
 INVARIANT_VIEWS_GLOBAL = "_METAL_INVARIANT_VIEWS"
 #: The generated module global naming the tensors the plan staged because
 #: their matrix dims' strides are run-time values, each to those dims
@@ -333,13 +338,13 @@ WRITES = (
 
 #: One ``matmul2d`` op's hardware-validated tile range (M, N, K).
 MAX_OP_TILE = (128, 128, 256)
-#: M or N up to this when the op's scope has ``_WIDE_MIN_SIMDGROUPS`` or more.
+#: M or N up to this when the op's scope has ``WIDE_MIN_SIMDGROUPS`` or more.
 #: Measured on an M4 Pro: a wide M or N miscomputes on one SIMD group and a
 #: wide N on two, while device views, staged and transposed operands, loaded
 #: seeds, f16, bf16 and f32, M, N and K tails and K 16 to 256 are exact on
 #: four and eight.
-_WIDE_TILE = 256
-_WIDE_MIN_SIMDGROUPS = 4
+WIDE_TILE = 256
+WIDE_MIN_SIMDGROUPS = 4
 
 _REBIND = (
     "an MPP epilogue re-run at each cooperative element would read another element"
@@ -509,6 +514,11 @@ class View:
     #: count elements (a byte stride of ``s`` across the bytes is ``2 s``),
     #: as the outer dims' strides do at codegen (``view_args``).
     nibbles: str | None = None
+    #: True when :func:`_nibble_view` matched unsigned 4-bit codes centered by
+    #: subtracting 8 (``(nib - 8).to(torch.int8)``) rather than two's-complement
+    #: codes (``((nib ^ 8) - 8)``).  Lowered only through int8-expanded staging
+    #: (``metal_mpp_stage_nibbles`` 1 or 3), never raw ``int4b_format``.
+    centered: bool = False
 
 
 def view_size(view: View, position: int) -> int | torch.SymInt:
@@ -557,6 +567,15 @@ class _Operand:
     #: threadgroup tile whose fragment loads widen them
     #: (``fragment_mma.can_stage``).
     widened: View | None = None
+    #: The float32 device view a 16-bit operand rounds (``x.to(float16)``,
+    #: each element to nearest even, :func:`_narrowed_view`).  The fragment
+    #: lowering holds the operand as that view (``view``), rounding each
+    #: element as a lane reads it or as the threads copy it into a tile
+    #: (``fragment_mma``); MPP stages the operand, and a grid run reads the
+    #: view instead, rounding each element as a lane reads it
+    #: (``mpp_registers``).  On a staged operand (MPP's, or a view
+    #: :func:`_order_memory` stages again) it is that record alone.
+    narrowed: View | None = None
     #: A load before its loop: the view a pass that reads invariant loads at
     #: the op takes instead (:func:`_invariant_view`), on a staged operand,
     #: or, on a view, the view such a pass takes.
@@ -594,6 +613,13 @@ class MppGroup:
     #: Values the op updates in place: a reader other than the update needs a
     #: snapshot taken where the value is defined.
     old: set[Node] = dataclasses.field(default_factory=set)
+    #: The computed lhs a fragment group falls back to from the float32 view
+    #: its lhs rounds (``_Operand.narrowed``), where that view transposes the
+    #: group (:func:`_keep_rows`); None where it doesn't, or can't be.
+    computed_lhs: _Operand | None = None
+    #: Whether something besides the group's element loops reads its result
+    #: (:func:`_reads_result`).
+    reads_result: bool = False
     #: The current values: the op's result and each level's exit.
     cur: set[Node] = dataclasses.field(default_factory=set)
     #: ``(value, user)`` pairs that pass the storage along.
@@ -783,6 +809,10 @@ class MppPlan:
     #: threadgroup tiles (``metal_fragment_stage``,
     #: ``fragment_mma.tile_side``).
     stage: bool = False
+    #: Whether non-natural 8x8 fragment runs keep matching 16-bit operand
+    #: dtypes (``half`` or ``bfloat``) in their operand fragments instead of
+    #: widening to ``simdgroup_float8x8`` (``metal_fragment_native_dtype``).
+    native_fragment_dtype: bool = False
     #: How an MPP op stages a 4-bit view (``metal_mpp_stage_nibbles``,
     #: :func:`stages_nibbles`): 0 reads the view in place, 1 stages its codes
     #: as int8, 2 its bytes as they are, 3 its codes as int8 in an even-odd K
@@ -827,7 +857,8 @@ class MppPlan:
 
     def invariant_views(self) -> list[View]:
         """The views of loads before their loops that ops read at the op
-        (:func:`_invariant_view`): a pass under ``invariant_views``."""
+        (:func:`_invariant_view`): a pass under ``invariant_views``, and the
+        ops of loops that run at most one trip (:func:`_once_views`)."""
         return [
             operand.view
             for group in self.groups()
@@ -1296,6 +1327,8 @@ def _operand(
     invariant_views: bool = False,
     nibbles: bool = False,
     left: _Operand | None = None,
+    narrow: bool = False,
+    centered_nibbles: bool = False,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
@@ -1312,7 +1345,9 @@ def _operand(
     (:func:`_invariant_view`).  With ``nibbles`` (a right operand, on MPP's
     cooperative ops, beside the left operand ``left``), 4-bit codes
     unpacked from bytes along K are the 4-bit view of the bytes
-    (:func:`_nibble_view`)."""
+    (:func:`_nibble_view`).  A staged 16-bit operand that rounds a float32
+    view (:func:`_narrowed_view`) records the view (``narrowed``), and is
+    that view with ``narrow`` (the fragment lowering)."""
     try:
         view = _view(node, dims, batch, graphs)
     except _NotAView as not_a_view:
@@ -1320,13 +1355,20 @@ def _operand(
         assert isinstance(val, torch.Tensor)
         odd_codes = None
         if nibbles and batch is None and left is not None:
-            nibble_view = _nibble_view(node, dims, graphs, left)
+            nibble_view = _nibble_view(
+                node, dims, graphs, left, centered=centered_nibbles
+            )
             if nibble_view is not None:
                 return _Operand(val.dtype, nibble_view)
-            odd_codes = _nibble_view(node, dims, graphs, left, odd_k=True)
+            odd_codes = _nibble_view(
+                node, dims, graphs, left, odd_k=True, centered=centered_nibbles
+            )
         widened = _widened_view(node, dims, batch, graphs)
         if widened is not None and widen and _few_rows(widened):
             return _Operand(val.dtype, widened, few_rows=True)
+        narrowed = _narrowed_view(node, dims, batch, graphs)
+        if narrowed is not None and narrow:
+            return _Operand(val.dtype, narrowed, narrowed=narrowed)
         if val.dtype not in _OPERAND_DTYPES:
             raise metal_unsupported(f"an MPP operand of dtype {val.dtype}") from None
         invariant = _invariant_view(node, dims, batch, graphs)
@@ -1340,7 +1382,11 @@ def _operand(
             name, strided = not_a_view.strides
             seen[name] = tuple(sorted({*seen.get(name, ()), *strided}))
         return _Operand(
-            val.dtype, widened=widened, invariant=invariant, odd_codes=odd_codes
+            val.dtype,
+            widened=widened,
+            narrowed=narrowed,
+            invariant=invariant,
+            odd_codes=odd_codes,
         )
     return _Operand(view.tensor.dtype, view)
 
@@ -1356,8 +1402,10 @@ def _invariant_view(
     the load read: every index is a tile's offset or a literal, the same in
     every iteration.  A pass reads it so (:func:`_operand`'s
     ``invariant_views``) when staging it before the loop would leave too
-    little threadgroup memory (``MetalBackend.finalize_kernel_def``); a view
-    of a tensor the kernel writes is staged again (:func:`_order_memory`)."""
+    little threadgroup memory (``MetalBackend.finalize_kernel_def``), and an
+    MPP op in a loop that runs at most one trip (:func:`_once_views`); a
+    view of a tensor the kernel writes is staged again
+    (:func:`_order_memory`)."""
     origin = graphs.origin(node)
     loop = _enclosing_loop(node.graph, graphs)
     if loop is None or not graphs.within(loop.graph, origin.graph):
@@ -1425,17 +1473,51 @@ def _widened_view(
 ) -> View | None:
     """The 16-bit device view a float32 operand widens (``x.to(float32)``),
     exactly, or None."""
+    return _converted_view(
+        node, (torch.float32,), (torch.float16, torch.bfloat16), dims, batch, graphs
+    )
+
+
+def _narrowed_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The float32 device view a 16-bit operand rounds (``x.to(float16)``),
+    or None.  Only a view over tiles (or ``:`` slices): a view's element
+    past its extent reads 0, which along a ``base + hl.arange`` dim is the
+    tensor's end or the load's bound, where the computed operand is 0 past
+    its K loop's end (the run's ``k_live``)."""
+    view = _converted_view(
+        node, (torch.float16, torch.bfloat16), (torch.float32,), dims, batch, graphs
+    )
+    if view is None or any(
+        d.iota is not None or d.base is not None or d.bound is not None or d.factor != 1
+        for d in view.dims
+    ):
+        return None
+    return view
+
+
+def _converted_view(
+    node: Node,
+    to: tuple[torch.dtype, ...],
+    of: tuple[torch.dtype, ...],
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The device view of a dtype in ``of`` that ``node`` converts to a dtype
+    in ``to``, or None."""
     val = node.meta["val"]
-    if node.target not in WIDENING or val.dtype != torch.float32:
+    if node.target not in CONVERSIONS or val.dtype not in to:
         return None
     source = node.args[0]
     if not isinstance(source, Node):
         return None
     source_val = source.meta.get("val")
-    if not isinstance(source_val, torch.Tensor) or source_val.dtype not in (
-        torch.float16,
-        torch.bfloat16,
-    ):
+    if not isinstance(source_val, torch.Tensor) or source_val.dtype not in of:
         return None
     try:
         return _view(source, dims, batch, graphs)
@@ -1443,8 +1525,8 @@ def _widened_view(
         return None
 
 
-#: Conversions whose result holds its input's values exactly.
-WIDENING = (
+#: The ops of a dtype conversion (``x.to(dtype)``).
+CONVERSIONS = (
     torch.ops.prims.convert_element_type.default,
     torch.ops.aten._to_copy.default,
 )
@@ -1500,6 +1582,7 @@ def _nibble_view(
     graphs: Graphs,
     left: _Operand,
     odd_k: bool = False,
+    centered: bool = False,
 ) -> View | None:
     """The 4-bit view (``View.nibbles``) of a right operand that unpacks
     4-bit codes from bytes packed two to a byte along K, or None.
@@ -1551,6 +1634,7 @@ def _nibble_view(
     out_dtype = value.meta["val"].dtype
     codes = graphs.origin(value.args[0])
     signed = False
+    is_centered = False
     if (
         codes.target is torch.ops.aten.sub.Tensor
         and codes.args[1] == 8
@@ -1558,14 +1642,19 @@ def _nibble_view(
         and isinstance(codes.args[0], Node)
     ):
         flipped = graphs.origin(codes.args[0])
-        if not (
+        if (
             flipped.target is torch.ops.aten.bitwise_xor.Scalar
             and flipped.args[1] == 8
             and isinstance(flipped.args[0], Node)
         ):
+            codes = graphs.origin(flipped.args[0])
+            signed = True
+        elif centered and out_dtype == torch.int8 and left.dtype == torch.int8:
+            codes = flipped
+            signed = True
+            is_centered = True
+        else:
             return None
-        codes = graphs.origin(flipped.args[0])
-        signed = True
     fmt, lefts = _NIBBLE_LEFTS[signed]
     if out_dtype not in lefts or left.dtype not in lefts:
         return None
@@ -1649,8 +1738,7 @@ def _nibble_view(
         # tensor's extents (``view_span``, which codegen checks): an MPP
         # handle indexes in int32, while the bytes' loads compute 64-bit
         # offsets.
-        or max(2 * k_size, MAX_OP_TILE[2])
-        + (max(n_size, _WIDE_TILE) - 1) * 2 * n_stride
+        or max(2 * k_size, MAX_OP_TILE[2]) + (max(n_size, WIDE_TILE) - 1) * 2 * n_stride
         > 2**31 - 1
         or env.known_equal(tensor.size(k_pos), 1)
         or env.known_equal(tensor.size(n_pos), 1)
@@ -1676,14 +1764,16 @@ def _nibble_view(
         (1, 2 * n_stride),
         outer,
         nibbles=fmt,
+        centered=is_centered,
     )
 
 
 def nibble_stageable(group: MppGroup) -> bool:
-    """Whether ``metal_mpp_stage_nibbles`` can stage the group's rhs: the
-    4-bit view of signed codes (:func:`_nibble_view`) beside an int8 lhs,
-    which the staged tile holds as int8 codes, in an op of its own (no
-    chained ops share its accumulator)."""
+    """Whether ``metal_mpp_stage_nibbles`` can stage the group's rhs: a 4-bit
+    view of signed codes (:func:`_nibble_view`, either two's-complement
+    ``((nib ^ 8) - 8)`` or centered unsigned ``(nib - 8)``) beside an int8 lhs,
+    which the staged tile holds as int8 codes, in an op of its own (no chained
+    ops share its accumulator)."""
     rhs = group.rhs
     return (
         rhs.view is not None
@@ -1813,7 +1903,7 @@ def _parity_shift(node: Node, k_block: int, k_axis: int, graphs: Graphs) -> bool
 def _few_rows(view: View) -> bool:
     """Whether an lhs ``view``'s rows number at most :data:`_WIDENED_ROWS`. A
     fragment group that reads such an activation as its view, beside a
-    computed weight, takes the transposed form
+    computed weight over a K not held as parts, takes the transposed form
     (``fragment_mma.transposed``): the weight is the MMA's A, each lane's
     elements one run of K positions of one row."""
     from .backend import static_extent
@@ -1867,6 +1957,8 @@ def plan_mpp_matmuls(
     invariant_views: bool = False,
     nibble_k: Callable[[int], bool] | None = None,
     lines: MppLines | None = None,
+    once_k: Callable[[int], bool] | None = None,
+    centered_nibbles: bool = False,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -1889,7 +1981,10 @@ def plan_mpp_matmuls(
     staging it there (:func:`_invariant_view`); ``nibble_k`` says of a K
     block whether the config's tile of it is one a cooperative op over 4-bit
     codes runs, where a right operand of codes unpacked along K is their
-    4-bit view (:func:`_nibble_view`; None: no such view).
+    4-bit view (:func:`_nibble_view`; None: no such view); ``once_k`` says
+    of a loop's block whether the loop runs at most one trip each time it is
+    entered, where an MPP op in it reads an operand loaded before the loop
+    as its device view (:func:`_once_views`).
 
     Each use of a group's cooperative value is decided from the FX graph: an
     element-wise use or a store that an element loop can evaluate at any
@@ -1918,7 +2013,7 @@ def plan_mpp_matmuls(
     take_dots = (
         bool(dots)
         and all(_dot_admissible(m, dot_ks) for m in dots)
-        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k)
+        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k, centered_nibbles)
     )
     # Only the kept plan's operands: _takes_dots's trial plans record none.
     runtime_strides: dict[str, tuple[int, ...]] = {}
@@ -1933,11 +2028,43 @@ def plan_mpp_matmuls(
             invariant_views,
             nibble_k,
             lines,
+            once_k,
+            centered_nibbles,
         )
     finally:
         _RUNTIME_STRIDE_OPERANDS.reset(token)
     plan.runtime_strides = runtime_strides
     return plan
+
+
+def _once_views(live: list[GraphInfo], written: set[StorageWeakRef]) -> bool:
+    """Whether an MPP op in a loop that runs at most one trip each time it
+    is entered reads each operand loaded before the loop as its device view
+    (:func:`_invariant_view`) instead of staging it: the op reads the
+    operand once either way, so the view skips the staging and its barrier.
+    Only where every tensor the kernel writes is its own fresh allocation,
+    and every tensor it loads has a known storage that none of those writes
+    (``CompileEnvironment.tensor_storage_provenance``, as
+    ``tensors_have_proven_disjoint_storage``): a write to a tensor that
+    could share an operand's storage at the call (an argument, a field or
+    global, either side of a host join) could change what the op reads,
+    which ``metal_jit`` refuses only for the retry's views."""
+    env = CompileEnvironment.current()
+    for gi in live:
+        for n in gi.graph.nodes:
+            if n.target in WRITES:
+                tensor = _accessed(n)
+                if env.tensor_storage_provenance(tensor) != (
+                    (tensor.untyped_storage(), True),
+                ):
+                    return False
+            elif n.target is load:
+                origins = env.tensor_storage_provenance(_accessed(n))
+                if origins is None or any(
+                    StorageWeakRef(origin) in written for origin, _ in origins
+                ):
+                    return False
+    return True
 
 
 def has_matmuls(graphs: list[GraphInfo]) -> bool:
@@ -1961,6 +2088,8 @@ def _plan_matmuls(
     invariant_views: bool = False,
     nibble_k: Callable[[int], bool] | None = None,
     lines: MppLines | None = None,
+    once_k: Callable[[int], bool] | None = None,
+    centered_nibbles: bool = False,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
@@ -1975,6 +2104,9 @@ def _plan_matmuls(
     plan.written = {
         storage_key(n) for gi in live for n in gi.graph.nodes if n.target in WRITES
     }
+    once_views = (
+        fragment is None and once_k is not None and _once_views(live, plan.written)
+    )
     # Collected first: planning inserts conversion nodes into these graphs.
     matmuls = [
         (g, n)
@@ -2044,6 +2176,17 @@ def _plan_matmuls(
         # 4-bit views are for MPP's cooperative ops at a K tile they run
         # (``nibble_k``); fragment MMAs read elements of 8 bits or more.
         nibbles = fragment is None and nibble_k is not None and nibble_k(k_block)
+        # The loop the matmul runs in (its K loop, or the loop around a
+        # matmul over a ``:`` K): at most one trip each time it is entered,
+        # the op reads an operand loaded before it once either way
+        # (:func:`_once_views`).
+        views = invariant_views or (
+            once_k is not None
+            and once_views
+            and isinstance(g, ForLoopGraphInfo)
+            and len(g.block_ids) == 1
+            and once_k(g.block_ids[0])
+        )
         if loop_k:
             group = _plan_group(
                 len(plan.by_matmul),
@@ -2052,9 +2195,11 @@ def _plan_matmuls(
                 known,
                 widen,
                 defer_vecs=fragment is not None or lines is not None,
-                invariant_views=invariant_views,
+                invariant_views=views,
                 nibbles=nibbles,
                 take_links=fragment is None and matmul.target in ATEN_MATMULS,
+                narrow=fragment is not None and fragment.narrow,
+                centered_nibbles=centered_nibbles,
             )
         else:
             group = _plan_full_k(
@@ -2063,8 +2208,10 @@ def _plan_matmuls(
                 k_block,
                 known,
                 widen,
-                invariant_views,
+                views,
                 nibbles,
+                narrow=fragment is not None and fragment.narrow,
+                centered_nibbles=centered_nibbles,
             )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
@@ -2113,6 +2260,10 @@ def _plan_matmuls(
             _classify_partner_uses(plan, known)
         else:
             fragment.plan_lines(plan, known)
+            # Before any planning reads a group's orientation: the line
+            # planner reads none (``fragment_lines.line_rows`` checks it at
+            # codegen), and narrowing is off under sharing.
+            _keep_rows(plan)
             # A fragment group's accumulator elements sit at fixed lane slots
             # of its grid, so an element-wise op over two groups of one
             # layout reads both at one slot, as a fold's update reads its
@@ -2320,6 +2471,7 @@ def _takes_dots(
     fragment: FragmentLowering | None = None,
     widen_k: Callable[[int], bool] | None = None,
     nibble_k: Callable[[int], bool] | None = None,
+    centered_nibbles: bool = False,
 ) -> bool:
     """Whether the planner takes the kernel's ``hl.dot`` calls: it
     plans a copy of the graphs with them, with ``fragment``'s lowering when
@@ -2346,6 +2498,7 @@ def _takes_dots(
             fragment=fragment,
             widen_k=widen_k,
             nibble_k=nibble_k,
+            centered_nibbles=centered_nibbles,
         )
     except exc.BackendUnsupported:
         return False
@@ -2399,8 +2552,8 @@ def _dot_admissible(matmul: Node, dot_ks: set[int]) -> bool:
     lval, rval = _node(lhs).meta["val"], _node(rhs).meta["val"]
     env = CompileEnvironment.current()
     for size, low, high, is_k in (
-        (lval.size(-2), 8, _WIDE_TILE, False),
-        (rval.size(-1), 8, _WIDE_TILE, False),
+        (lval.size(-2), 8, WIDE_TILE, False),
+        (rval.size(-1), 8, WIDE_TILE, False),
         (lval.size(-1), 16, MAX_OP_TILE[2], True),
     ):
         block = block_id_of(size)
@@ -2498,12 +2651,16 @@ def _plan_group(
     invariant_views: bool = False,
     nibbles: bool = False,
     take_links: bool = False,
+    narrow: bool = False,
+    centered_nibbles: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``take_links``: whether the matmuls chained ahead of it on
     its accumulator (:func:`_chain_links`) join it as links, whose first
     acc then is the group's; ``widen``: whether a fragment group may read a few-row
-    activation as the 16-bit view it widens (:func:`_widen`).  ``defer_vecs``
+    activation as the 16-bit view it widens (:func:`_widen`); ``narrow``:
+    whether its operands may be the float32 views they round
+    (:func:`_operand`).  ``defer_vecs``
     (a fragment plan, or an MPP plan with lines) leaves the update's
     operands that no element recomputes unstaged, in ``pending_vecs``: they
     may be row values ``fragment_lines`` keeps in registers.  ``invariant_views``: see
@@ -2548,7 +2705,13 @@ def _plan_group(
     if not (isinstance(fill, (int, float)) and math.isfinite(fill)):
         seed = _scalar_seed(outer, m, n, batch, graphs)
     lhs_operand = _operand(
-        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+        lhs,
+        ((m, 1), kdim),
+        batch,
+        graphs,
+        _widen(widen, rhs, graphs),
+        invariant_views,
+        narrow=narrow,
     )
     group = MppGroup(
         gid,
@@ -2569,6 +2732,8 @@ def _plan_group(
                 invariant_views=invariant_views,
                 nibbles=nibbles,
                 left=lhs_operand,
+                narrow=narrow,
+                centered_nibbles=centered_nibbles,
             ),
         ),
         k_factor=kdim[1],
@@ -2602,6 +2767,19 @@ def _plan_group(
     group.plumbing.add((group.upd or acc, ops[0]))
     group.plumbing |= set(itertools.pairwise(ops))
     _classify_uses(group, graphs)
+    if narrow:
+        _note_rows(
+            group,
+            graphs,
+            lambda: _operand(
+                lhs,
+                ((m, 1), kdim),
+                batch,
+                graphs,
+                _widen(widen, rhs, graphs),
+                invariant_views,
+            ),
+        )
     return group
 
 
@@ -2935,12 +3113,15 @@ def _plan_full_k(
     widen: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
+    narrow: bool = False,
+    centered_nibbles: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
     the op emits itself.  Also a matmul with no acc in the loop over its
     tiled K (:func:`_tile_product_k`): one op per K tile, from zeros.
-    ``invariant_views``: see :func:`plan_mpp_matmuls`."""
+    ``invariant_views``: see :func:`plan_mpp_matmuls`; ``widen`` and
+    ``narrow``: see :func:`_plan_group`."""
     acc, lhs, rhs = matmul_operands(matmul)
     m, n, kdim, batch = _mnk(matmul, k_block)
     seed = acc
@@ -2963,7 +3144,13 @@ def _plan_full_k(
         matmul.replace_input_with(acc, seed)
         acc = seed
     lhs_operand = _operand(
-        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+        lhs,
+        ((m, 1), kdim),
+        batch,
+        graphs,
+        _widen(widen, rhs, graphs),
+        invariant_views,
+        narrow=narrow,
     )
     group = MppGroup(
         gid,
@@ -2984,6 +3171,8 @@ def _plan_full_k(
                 invariant_views=invariant_views,
                 nibbles=nibbles,
                 left=lhs_operand,
+                narrow=narrow,
+                centered_nibbles=centered_nibbles,
             ),
         ),
         batch_block=batch,
@@ -2992,7 +3181,98 @@ def _plan_full_k(
     _storage(group, acc)
     group.recomputable = Recomputable(group, graphs)
     _classify_uses(group, graphs)
+    if narrow:
+        _note_rows(
+            group,
+            graphs,
+            lambda: _operand(
+                lhs,
+                ((m, 1), kdim),
+                batch,
+                graphs,
+                _widen(widen, rhs, graphs),
+                invariant_views,
+            ),
+        )
     return group
+
+
+def _note_rows(
+    group: MppGroup, graphs: Graphs, computed: Callable[[], _Operand]
+) -> None:
+    """Record whether something besides the group's element loops reads its
+    result (:func:`_reads_result`), and, where its lhs is the float32 view
+    it rounds (``_Operand.narrowed``) beside a computed rhs, which
+    transposes the group (``fragment_mma.transposed``: its accumulator's
+    rows then hold N), the computed lhs ``computed()`` builds, as a plan
+    without such views builds it (:func:`_keep_rows`)."""
+    group.reads_result = _reads_result(group, graphs)
+    lhs, rhs = group.lhs, group.rhs
+    if (
+        lhs.view is None
+        or lhs.narrowed is None
+        or not rhs.staged
+        or group.k_factor != 1
+    ):
+        return
+    try:
+        group.computed_lhs = computed()
+    except exc.BackendUnsupported:
+        # Then a plan without such views refuses the group anyway.
+        group.computed_lhs = None
+
+
+def _reads_result(group: MppGroup, graphs: Graphs) -> bool:
+    """Whether something besides the group's element loops reads its
+    result: what :func:`_finalize` materializes, or what later planning
+    takes from its rows (a reduction's row values, another matmul's
+    operand, a partner's element-wise op, a fold, a carried seed)."""
+    keep = group.cur | group.derived | set(group.stores) | set(group.update)
+    for node in group.old | group.cur | group.derived:
+        for user in node.users:
+            if not (
+                (node, user) in group.plumbing
+                or user in keep
+                or user.target is torch.ops.aten.sym_size.int
+                or (user.op == "output" and not _live_exit(node, user, graphs))
+            ):
+                return True
+    return False
+
+
+def reads_narrowed_views(plan: MppPlan) -> bool:
+    """Whether a fragment plan reads some operand as the float32 view it
+    rounds (``_Operand.narrowed``), not as a computed operand."""
+    return any(
+        operand.view is not None and operand.narrowed is not None
+        for group in plan.by_matmul.values()
+        for operand in (group.lhs, group.rhs)
+    )
+
+
+def _keep_rows(plan: MppPlan) -> None:
+    """Plan every fragment group's lhs that its float32 view would transpose
+    computed, as before such views were read (:func:`_note_rows`), when the
+    kernel holds row values (``fragment_lines.plan_lines``' lines, whether
+    or not they read a matmul's result) or some group's result is read
+    besides by its element loops: the fragment forms that take values over
+    a group's rows (lines, chains, partners, folds, carried seeds) need
+    every group over those rows untransposed (``fragment_lines.line_rows``,
+    ``fragment_mma.check_fragment_group``).  A group's fold holds the
+    group's operands (:func:`_plan_fold`), so it takes the computed lhs
+    too: its update reads the product at its own grid's slots."""
+    groups = list(plan.by_matmul.values())
+    if (
+        plan.lines
+        or plan.line_seeds
+        or plan.line_reds
+        or any(g.reads_result for g in groups)
+    ):
+        for group in groups:
+            if group.computed_lhs is not None:
+                group.lhs = group.computed_lhs
+                if group.fold is not None:
+                    group.fold.lhs = group.computed_lhs
 
 
 def _plan_fold(
@@ -4094,7 +4374,7 @@ def _operand_key(
 ) -> tuple[object, ...] | None:
     """What decides how the group's op takes an operand, whichever way
     codegen takes it: a view's dtype, dims and strides (the descriptor's
-    transposes); a computed operand's dtype, widened view and K-major
+    transposes); a computed operand's dtype, widened or narrowed view and K-major
     staging (``_Operand.k_major``: the descriptor reads such a tile
     transposed), and under register runs what decides theirs
     (``RegisterLowering.operand_key``).
@@ -4128,6 +4408,7 @@ def _operand_key(
             view.strides,
             operand.few_rows,
             view.nibbles,
+            operand.narrowed is not None,
         )
     if (
         loop is None
@@ -4135,12 +4416,13 @@ def _operand_key(
         or not _reloaded(node, loop, graphs)
     ):
         return None
-    widened = operand.widened
+    widened, narrowed = operand.widened, operand.narrowed
     key: tuple[object, ...] = (
         operand.dtype,
         None
         if widened is None
         else (widened.tensor.dtype, widened.positions, widened.strides),
+        None if narrowed is None else (narrowed.positions, narrowed.strides),
         operand.few_rows,
         # The descriptor reads a K-major tile transposed.
         operand.k_major,
@@ -4273,13 +4555,18 @@ def _prune_partners(plan: MppPlan) -> None:
                 group.partners = []
 
 
-def storage_key(node: Node) -> StorageWeakRef:
-    """The fake storage a load or a write accesses."""
+def _accessed(node: Node) -> torch.Tensor:
+    """The fake tensor a load or a write accesses."""
     tensor = node.args[0]
     if isinstance(tensor, (list, tuple)):
         tensor = tensor[0]
     assert isinstance(tensor, Node)
-    return StorageWeakRef(tensor.meta["val"].untyped_storage())
+    return tensor.meta["val"]
+
+
+def storage_key(node: Node) -> StorageWeakRef:
+    """The fake storage a load or a write accesses."""
+    return StorageWeakRef(_accessed(node).untyped_storage())
 
 
 def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: Graphs) -> None:
@@ -4770,10 +5057,10 @@ def check_mpp_launch(plan: MppPlan, block_dims: Sequence[int]) -> None:
         plan.split,
     )
     for m, n in plan.wide.values():
-        if threads // 32 < _WIDE_MIN_SIMDGROUPS:
+        if threads // 32 < WIDE_MIN_SIMDGROUPS:
             raise metal_unsupported(
                 f"an MPP matmul tile {m}x{n} on {threads // 32} SIMD groups; over "
-                f"{MAX_OP_TILE[0]} rows or columns it needs {_WIDE_MIN_SIMDGROUPS} "
+                f"{MAX_OP_TILE[0]} rows or columns it needs {WIDE_MIN_SIMDGROUPS} "
                 "(raise num_warps)"
             )
 
@@ -5037,7 +5324,7 @@ def _acc_expr(
     current_plan().register_specs[group.gid] = spec
     tile = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     tile[2] *= group.k_factor
-    limits = (_WIDE_TILE, _WIDE_TILE, MAX_OP_TILE[2])
+    limits = (WIDE_TILE, WIDE_TILE, MAX_OP_TILE[2])
     if (
         lowering is None
         and spec is None
@@ -5045,7 +5332,7 @@ def _acc_expr(
     ):
         raise metal_unsupported(
             f"an MPP matmul tile {tile[0]}x{tile[1]}x{tile[2]}: one op covers M, "
-            f"N <= {_WIDE_TILE} and K <= {MAX_OP_TILE[2]}"
+            f"N <= {WIDE_TILE} and K <= {MAX_OP_TILE[2]}"
         )
     m, n, k = tile
     block_m, block_n = m, n
@@ -5075,15 +5362,19 @@ def _acc_expr(
                 "matmul computes"
             )
         groups = launch_thread_count(cg) // SIMD_WIDTH
-        if m != STEP_ROWS * groups or n not in STEP_COLUMNS or k % STEP_HALF:
+        m_size = CompileEnvironment.current().block_sizes[group.m_block].size
+        single_m_tile = isinstance(m_size, int) and m_size <= block_m
+        grid = step_grid(m, n, groups, single_m_tile=single_m_tile)
+        if grid is None or k % STEP_HALF:
             raise metal_unsupported(
                 f"metal_mpp_stage_nibbles=3 over a {m}x{n}x{k} tile on {groups} "
                 f"SIMD groups: it takes {STEP_ROWS} rows per SIMD group, "
                 f"{STEP_COLUMNS} columns and whole {STEP_HALF}-code halves of K"
             )
+        sg_m, sg_n, atom_n = grid
         atom = (
             STEP_ROWS,
-            n,
+            atom_n,
             STEP_K,
             "int8_t",
             "int8_t",
@@ -5093,8 +5384,8 @@ def _acc_expr(
             False,
             True,
         )
-        keywords = f", registers={atom!r}, grid=({groups}, 1)"
-        m, k = STEP_ROWS, STEP_K
+        keywords = f", registers={atom!r}, grid=({sg_m}, {sg_n})"
+        m, n, k = STEP_ROWS, atom_n, STEP_K
         current_plan().register_groups[group.gid] = launch_thread_count(cg)
     else:
         if m > MAX_OP_TILE[0] or n > MAX_OP_TILE[1]:
@@ -5157,6 +5448,25 @@ def _acc_expr(
         keywords += f", bits={dtype_str(group.bits_of)!r}"
     if carry is not None:
         keywords += f", carry={carry!r}"
+    # Rows past M's loop end that nothing reads (:func:`rows_unobserved`), in
+    # the stepped form (:func:`steps_nibbles`): its element loops read a
+    # row-masked load at the loop's last row there
+    # (``operand_elements.clamp_past_end``), and the walker's gather leaves
+    # them unmasked where its view's rows are the tile's.  At 508 rows on the
+    # M5 Max the stepped GEMM ran 1.01-1.05x as fast; the view form's ran
+    # 0.99-1.05x, so it keeps its masks.  ``rows=(mask, index, offset, end)``
+    # holds M's names as strings: a cooperative statement reads no lane's.
+    if steps_nibbles(group) and rows_unobserved(group):
+        # Imported here: operand_elements imports this module.
+        from .operand_elements import static_int
+        from .operand_elements import static_loop
+        from .operand_elements import tile_mask
+
+        past = tile_mask(cg, group.m_block)
+        loop = static_loop(cg, group.m_block)
+        end = None if loop is None else static_int(loop[0].end_expr)
+        if past is not None and loop is not None and end is not None and end > loop[1]:
+            keywords += f", rows={(*past, end)!r}"
     return expr_from_string(
         f"{ACC}({group.gid}, {m}, {n}, {k}, {dtypes!r}, "
         f"{int(_transposed(group.lhs))}, {int(_transposed(group.rhs))}, "
@@ -5243,7 +5553,7 @@ def op_dims(
     (``fragment_mma.plan_atom``, decided here first, at ``cg``).
 
     MPP computes every row and column of its descriptor, so a block past its
-    loop's extent (M = 4 under ``hl.dot``'s 16-row minimum block) multiplies
+    loop's extent (M = 4 under an 8- or 16-row block) multiplies
     padding.  A row of the product depends only on its own lhs row, so the
     rows the op keeps are unchanged, and the cooperative tensor has no
     element past the op's dims for a store to reach.  A group with a
@@ -5268,12 +5578,7 @@ def op_dims(
                 assert cg is not None, "a fragment op's dims before its atom"
                 plan.fragment.atom(cg)
             edge = 16 if plan.nax else 8
-    product = group.product or group
-    mats = (
-        product.mats
-        or (product.fold is not None and product.fold.mats)
-        or any(partner.mats for partner in group.partners)
-    )
+    mats = not rows_unobserved(group)
     dims = []
     for block, size in ((group.m_block, block_m), (group.n_block, block_n)):
         extent = env.block_sizes[block].size
@@ -5287,6 +5592,21 @@ def op_dims(
         elif n != block_n:
             n += 8
     return m, n
+
+
+def rows_unobserved(group: MppGroup) -> bool:
+    """Whether nothing reads the op's rows past M's extent: no tensor of its
+    op, nor of a partner's, is materialized (``mats``), whose Scalar reads
+    cover the whole tile (:func:`op_dims`).  Its element loops then compute
+    those rows only into its accumulator's rows past M and for stores that
+    re-run the store's mask, so they may compute them from any in-bounds row
+    (``operand_elements.clamp_past_end``)."""
+    product = group.product or group
+    return not (
+        product.mats
+        or (product.fold is not None and product.fold.mats)
+        or any(partner.mats for partner in group.partners)
+    )
 
 
 def virtual_thread(cg: GenerateAST, dims: Sequence[tuple[int, str]]) -> list[str]:
@@ -5317,7 +5637,7 @@ class _BlockLayout:
     of ``axis`` (None when one thread holds the block) and on lane ``l`` of
     the lane loop ``lane``.  A tile's lanes are blocked (``t = e / lanes``,
     ``l = e % lanes``); a ``:`` slice's are strided (``t = e % threads``,
-    ``l = e / threads``)."""
+    ``l = e / threads``) unless ``metal_blocked_slices`` blocks them too."""
 
     #: This thread's index within the tile.
     local: str
@@ -5378,8 +5698,9 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
             f"({cg.index_var(block)} - {cg.offset_var(block)})",
             axis,
             lane,
+            lanes=strategy.lane_extent,
             threads=threads,
-            strided=True,
+            strided=not strategy.blocks_lanes,
         )
     states = cg.active_device_loops.get(block)
     if not states:
@@ -6242,7 +6563,10 @@ def _codegen_matmul(
         buf = alloc_threadgroup_buffer(
             "uint", buffers * rows * pitch // 4, prefix=NIBBLE_TILE
         )
-        nibbles = f", nibbles=[{side}, {buf}, {pitch}, {form}, {buffers}]"
+        nibble_view = (lhs, rhs)[side].view
+        assert nibble_view is not None
+        centered_kw = ", centered=True" if nibble_view.centered else ""
+        nibbles = f", nibbles=[{side}, {buf}, {pitch}, {form}, {buffers}]{centered_kw}"
     outer_list = ", ".join(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
@@ -6695,6 +7019,7 @@ def elementize(
     fragment: FragmentLowering,
     registers: RegisterLowering,
     runtime_strides: Mapping[str, tuple[int, ...]] | None = None,
+    taken: set[str] | None = None,
 ) -> list[ast.stmt]:
     """Move each store of a cooperative value into a loop over the
     cooperative tensor's elements; ``tensor_dtypes`` are the kernel's tensor
@@ -6702,7 +7027,8 @@ def elementize(
     ``tg_size`` its threadgroup's threads per axis.  ``fragment`` lowers
     fragment groups' ops, and ``registers`` ops that take operands in
     registers.  ``runtime_strides`` (``RUNTIME_STRIDES_GLOBAL``) feeds a
-    refusal's :func:`stride_hint`.
+    refusal's :func:`stride_hint`, and ``taken``, the kernel's names, keeps a
+    lane loop's copies apart from them (``lane_fold.LaneJam``).
 
     The loop binds the Scalar layout's thread of each element and re-runs the
     recomputed statements the store reads, in body order.  A collective's
@@ -6772,7 +7098,7 @@ def elementize(
                     for i, a in enumerate(call.args)
                     if i not in (0, ACC_FILL, ACC_SEED)
                 ],
-                call.keywords,
+                [k for k in call.keywords if k.arg != "rows"],
             )
         )
         keyed.setdefault(key, []).append(root)
@@ -7206,6 +7532,15 @@ def elementize(
         # A staging write's threadgroup tile is what it exists to write.
         checked = [] if _is_stage(store_stmt) else [last]
         loop_body, chosen = rerun(binds, names_read(store_stmt), checked, seen)
+        rows = next((k.value for k in groups[root].keywords if k.arg == "rows"), None)
+        if rows is not None:
+            # Imported here: operand_elements imports this module.
+            from .operand_elements import clamp_past_end
+
+            mask, index, offset, end = ast.literal_eval(rows)
+            loop_body = clamp_past_end(
+                loop_body, mask, index, offset, binds, "_e_m", last=end - 1
+            )
         loop_body.append(copy.deepcopy(store_stmt))
         iter_args: list[ast.expr] = [ast.Name(root, ast.Load())]
         if fenced(chosen):
@@ -7229,9 +7564,11 @@ def elementize(
                 tg_buffers,
                 tg_size,
                 runtime_strides,
+                taken,
             )
         ),
         tg_buffers,
+        taken,
     )
     # The planner gives a staged vector only update and kept derived nodes
     # as readers, which run in element loops, between their barriers.
@@ -7334,7 +7671,9 @@ def _is_elements(s: ast.AST) -> TypeGuard[ast.For]:
     return isinstance(s, ast.For) and call_name(s.iter) in _ELEMENT_LOOPS
 
 
-def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
+def _jam_lane_loop(
+    loop: ast.For, coop: set[str], taken: set[str] | None = None
+) -> LaneJam:
     """``lane_fold``'s jam of a lane loop around a cooperative op: each
     cooperative statement, an element loop included, runs once where it
     stands, and the Scalar work beside it runs per lane in body order."""
@@ -7344,7 +7683,7 @@ def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
             return None
         return names_read(s) if _is_coop_stmt(s, coop) else None
 
-    jam = LaneJam(loop, run_once)
+    jam = LaneJam(loop, run_once, taken)
     if (why := jam.blocked()) is not None:
         raise metal_unsupported(
             f"a lane loop around an MPP op {why}, which a copy of it per lane "
@@ -7493,7 +7832,7 @@ _PIPELINE_COPIES = 16
 
 
 def _pipeline_loads(
-    stmts: list[ast.stmt], tg_buffers: frozenset[str]
+    stmts: list[ast.stmt], tg_buffers: frozenset[str], taken: set[str] | None
 ) -> list[ast.stmt]:
     """Issue the device loads of an MPP K loop's staging nests early, so
     each overlaps the ops and register work before its staging writes
@@ -7511,26 +7850,42 @@ def _pipeline_loads(
     index, the copy's own lane arithmetic, names assigned before the loop
     or a literal the body assigns once, not a threadgroup or cross-thread
     value; the first nest's only when each load at the K index is masked
-    below the loop's end (:func:`_bounded_on`)."""
+    below the loop's end (:func:`_bounded_on`).  A copy's names keep apart
+    from *taken*, the kernel's names (:func:`_unroll_nest_apart`)."""
     stored = {_store_tensor(x) for s in stmts for x in _stmts(s) if _is_store(x)}
-    return _pipeline_body(stmts, stored, tg_buffers)
+    # The copies' names a later K loop keeps apart from, besides *taken*: a
+    # set of its own, so the lane passes after this one don't see them.
+    apart = None if taken is None else set(taken)
+    return _pipeline_body(stmts, stored, tg_buffers, apart, frozenset())
 
 
 def _pipeline_body(
-    stmts: list[ast.stmt], stored: set[str], tg_buffers: frozenset[str]
+    stmts: list[ast.stmt],
+    stored: set[str],
+    tg_buffers: frozenset[str],
+    taken: set[str] | None,
+    declared: frozenset[str],
 ) -> list[ast.stmt]:
+    """*stmts* with their K loops pipelined; *declared*, the names declared
+    in the scopes around them (:func:`_pipeline_loop`)."""
     out: list[ast.stmt] = []
     for s in stmts:
         if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
-            s.body = _pipeline_body(s.body, stored, tg_buffers)
-            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers)
+            # A loop declares its variable in its own block.
+            inner = (
+                declared | _defines(s.target) if isinstance(s, ast.For) else declared
+            )
+            s.body = _pipeline_body(s.body, stored, tg_buffers, taken, inner)
+            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers, taken, declared)
         if (
             isinstance(s, ast.For)
-            and (piped := _pipeline_loop(s, stored, tg_buffers)) is not None
+            and (piped := _pipeline_loop(s, stored, tg_buffers, taken, declared))
+            is not None
         ):
             out.extend(piped)
         else:
             out.append(s)
+        declared |= _always_defines(s)
     return out
 
 
@@ -7584,6 +7939,26 @@ class _Renamer(ast.NodeTransformer):
         return ast.Name(new, node.ctx) if new is not None else node
 
 
+def _unroll_nest_apart(
+    nest: ast.For, j: int, taken: set[str] | None
+) -> list[ast.stmt] | None:
+    """:func:`_unroll_nest` of a K loop's ``j``-th staging nest, tagged
+    ``p<j>u``, or ``p<j>_<k>u`` for the first ``k`` whose copies assign no
+    name in *taken*: the kernel's names and the copies of the K loops
+    pipelined before."""
+    tags = itertools.chain([f"p{j}u"], (f"p{j}_{k}u" for k in itertools.count()))
+    for tag in tags:
+        flat = _unroll_nest(nest, tag, {})
+        if flat is None or not _stored_names_of(flat) & (taken or set()):
+            return flat
+    raise AssertionError("unreachable")
+
+
+def _stored_names_of(stmts: list[ast.stmt]) -> set[str]:
+    """The names *stmts* assign."""
+    return set().union(*(_stored_names(x) for x in stmts))
+
+
 def _unroll_nest(
     loop: ast.For, tag: str, outer: dict[str, str], copies: int = 1
 ) -> list[ast.stmt] | None:
@@ -7591,7 +7966,11 @@ def _unroll_nest(
     every name it assigns renamed per copy (``<name>__<tag><copy>``), or
     None for a nest of anything but assignments, staging writes and lane
     loops of literal extents, or of more than ``_PIPELINE_COPIES`` copies
-    in all (*copies*: those of the loops around *loop*)."""
+    in all (*copies*: those of the loops around *loop*), or with an inner
+    lane loop that assigns a name its parent's copy has bound: the rolled
+    loop carries such a value from lane to lane and out of the inner loop,
+    converted to the type of its first declaration, where each copy names
+    its own."""
     rng = _lane_extent(loop)
     if rng is None:
         return None
@@ -7617,6 +7996,8 @@ def _unroll_nest(
         names[target] = lane
         for x in loop.body:
             if isinstance(x, ast.For):
+                if _stored_names(x) & names.keys():
+                    return None
                 inner = _unroll_nest(x, f"{tag}{t}_", names, copies)
                 if inner is None:
                     return None
@@ -7639,6 +8020,19 @@ def _unroll_nest(
         if len(out) > 64 * _PIPELINE_COPIES:
             return None
     return out
+
+
+def _stored_names(node: ast.AST) -> set[str]:
+    """The names *node* assigns anywhere in it, without its loops' targets,
+    which each loop binds anew."""
+    targets = {id(n.target) for n in ast.walk(node) if isinstance(n, ast.For)}
+    return {
+        n.id
+        for n in ast.walk(node)
+        if isinstance(n, ast.Name)
+        and isinstance(n.ctx, ast.Store)
+        and id(n) not in targets
+    }
 
 
 def _load_slices(
@@ -7678,8 +8072,7 @@ def _load_slices(
             continue
         need.add(i)
         for n in names_read(flat[i]):
-            # The assignment the read sees: the last one before it (a copy
-            # may assign a name again after the load reads it).
+            # The assignment the read sees: the last one before it.
             before = [j for j in defs.get(n, ()) if j < i]
             if before:
                 work.append(before[-1])
@@ -7786,10 +8179,15 @@ def _bounded_on(sl: list[ast.stmt], var: str, end: ast.expr) -> bool:
 
 
 def _pipeline_loop(
-    loop: ast.For, stored: set[str], tg_buffers: frozenset[str]
+    loop: ast.For,
+    stored: set[str],
+    tg_buffers: frozenset[str],
+    taken: set[str] | None,
+    declared: frozenset[str] = frozenset(),
 ) -> list[ast.stmt] | None:
     """:func:`_pipeline_loads` of one K loop: the statements that replace
-    it (the first nest's loads of the first tile, then the loop), or None."""
+    it (the first nest's loads of the first tile, then the loop), or None.
+    *declared* are the names declared in the scopes around the loop."""
     k = _k_range(loop)
     if k is None:
         return None
@@ -7832,19 +8230,51 @@ def _pipeline_loop(
         assigned_in_body.update(_defines(s))
         if (a := _assigned(s)) is not None and isinstance(a[1], ast.Constant):
             literal[a[0]] = s
-    literal = {n: s for n, s in literal.items() if times[n] == 1 and n not in live_out}
+    # A name declared around the K loop, or the K index itself, is no
+    # literal: the rolled body assigns it into that declaration, in its type.
+    literal = {
+        n: s
+        for n, s in literal.items()
+        if times[n] == 1 and n not in live_out and n not in declared and n != var
+    }
+    # A nest that assigns a name declared around it (before the K loop, or
+    # before the nest in the K body) assigns into that declaration in the
+    # rolled loop, in its type, and carries the value from lane to lane and
+    # out, where each copy names its own.
+    for i in nests:
+        around = declared | {var} | set().union(*map(_always_defines, loop.body[:i]))
+        if _stored_names(loop.body[i]) & around:
+            return None
     unrolled: dict[int, list[ast.stmt]] = {}
     slices: dict[int, list[ast.stmt]] = {}
     load_ids: dict[int, set[int]] = {}
     consts: dict[int, list[ast.stmt]] = {}
     for j, i in enumerate(nests):
-        flat = _unroll_nest(cast("ast.For", loop.body[i]), f"p{j}u", {})
+        flat = _unroll_nest_apart(cast("ast.For", loop.body[i]), j, taken)
         if flat is None:
             return None
         found = _load_slices(flat, stored, tg_buffers)
         if found is None:
             return None
         sl, loads = found
+        # A slice assigns each name once: a statement of it that isn't a load
+        # runs again in place, which would see a later assignment's value,
+        # and a second load of a name, moved, would overwrite the first.
+        in_slice = collections.Counter(n for x in sl for n in _defines(x))
+        if any(k > 1 for k in in_slice.values()):
+            return None
+        # A slice statement that reassigns a name an earlier statement outside
+        # the slice assigned would declare it ahead in its own type, where the
+        # rolled loop converts into the first assignment's, and a moved load
+        # would overwrite a value a statement that stays still reads.
+        in_sl = {id(x) for x in sl}
+        assigned_before: set[str] = set()
+        for x in flat:
+            if id(x) in in_sl:
+                if _defines(x) & assigned_before:
+                    return None
+            else:
+                assigned_before |= _defines(x)
         reads = set().union(*map(names_read, sl)) - set().union(*map(_defines, sl))
         outside = reads & assigned_in_body
         if outside - set(literal):
@@ -7876,9 +8306,22 @@ def _pipeline_loop(
             )
             body += consts[first] + at(slices[first], nxt_index)
     loop.body = body
-    prologue = [_plain_copy(x) for x in consts[first]] + at(
-        slices[first], _plain_copy(start)
-    )
+    # The prologue reads the literals the first nest's loads read as their
+    # values: assigned there, they would be declared at the K loop's scope,
+    # which the rolled loop declares them in its body's.
+    first_tile = _plain_copy(slices[first])
+    for literal_stmt in consts[first]:
+        assigned = _assigned(literal_stmt)
+        assert assigned is not None
+        first_tile = [
+            cast("ast.stmt", _substitute(x, assigned[0], assigned[1]))
+            for x in first_tile
+        ]
+    prologue = at(first_tile, _plain_copy(start))
+    if taken is not None:
+        # A later K loop's copies keep apart from these (its prologue
+        # declares them at this loop's scope).
+        taken |= set().union(*map(_stored_names_of, unrolled.values()))
     return [*prologue, loop]
 
 
@@ -9322,6 +9765,7 @@ def _run_lane_loops_once(
     tg_buffers: frozenset[str],
     tg_size: Sequence[int] | None,
     runtime_strides: Mapping[str, tuple[int, ...]] | None = None,
+    taken: set[str] | None = None,
 ) -> list[ast.stmt]:
     """Splice in the body of each lane loop that holds a cooperative
     statement: the op reads its whole tile from memory, so the loop's lanes
@@ -9454,7 +9898,7 @@ def _run_lane_loops_once(
                                 f"of its Scalar work per thread (max {MAX_LANE_COPIES})"
                                 + stride_hint(runtime_strides)
                             )
-                        jam = _jam_lane_loop(s, coop)
+                        jam = _jam_lane_loop(s, coop, taken)
                         body = jam.jam()
                         jammed.update(jam.dependent - {lane})
                         copies_of.update((id(x), n) for x in body)

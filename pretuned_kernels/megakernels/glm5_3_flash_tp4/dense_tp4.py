@@ -52,6 +52,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
@@ -74,6 +75,7 @@ DOWN_SPLITS = 2
 @helion.kernel(
     static_shapes=True,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
@@ -277,6 +279,9 @@ def mk_config(bound) -> helion.Config:
     the ring roots and their loops warp-specialized (``ring_config_fields``'
     ``"root_loops"``); the all-reduce in band (Lamport). Every positional list
     is derived from the bound kernel."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     return helion.Config(
         indexing=fields["indexing"],
@@ -286,7 +291,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_inband_protocol=["lamport"],
+        cross_loop_transport=lamport_transports(bound),
     )
 
 
@@ -380,7 +385,7 @@ def kernel_args(
 
 def compile_kernel(args: tuple):
     """``glmf_dense_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_dense_tp4, mk_config, args)
+    return compiled(glmf_dense_tp4, mk_config, args)
 
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)

@@ -131,7 +131,12 @@ def scale_then_copy_then_tile(
     return out
 
 
-@helion.kernel(backend="metal", static_shapes=True)
+@helion.kernel(
+    # Intentional nesting (test fixture); would warn on every compile.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    backend="metal",
+    static_shapes=True,
+)
 def scale_then_toggle_then_tile(
     x: torch.Tensor, c: torch.Tensor, y: torch.Tensor
 ) -> torch.Tensor:

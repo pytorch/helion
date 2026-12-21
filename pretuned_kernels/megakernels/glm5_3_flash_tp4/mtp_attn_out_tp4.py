@@ -54,6 +54,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import mla_out_tp4
@@ -79,6 +80,7 @@ def splits_for(tokens: int, width: int = mla_out_tp4.TOPK_WIDTH) -> tuple[int, i
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
@@ -233,11 +235,13 @@ def glmf_mtp_attn_out_tp4(
 def mk_config(bound) -> helion.Config:
     """The weight streams (W_UV, o_proj) and their activation operands through the TMA
     ring, every other access by pointer (the key gathers among them); the dot roots
-    warp-specialized; W_UV's weight tiles stream into tensor memory ahead of its
-    tasks' waits (T=1, cold: 2% faster; o_proj's tail, the other candidate, adds
+    warp-specialized; W_UV's weight tiles (all 8 of its K steps) stream into tensor
+    memory ahead of its tasks' waits (T=1, cold: 2% faster; o_proj's tail, the other candidate, adds
     nothing); Lamport in-band all-reduce transport."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
-    default = bound.config_spec.default_config().config
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
@@ -246,9 +250,8 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_tmem_prefetch=[True, False],
-        cross_loop_inband_protocol=["lamport"]
-        * len(default.get("cross_loop_inband_protocol", [])),
+        cross_loop_tmem_prefetch=[8, 0],
+        cross_loop_transport=lamport_transports(bound),
     )
 
 
@@ -320,7 +323,7 @@ def kernel_args(
 
 def compile_kernel(args: tuple):
     """``glmf_mtp_attn_out_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_mtp_attn_out_tp4, mk_config, args)
+    return compiled(glmf_mtp_attn_out_tp4, mk_config, args)
 
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)

@@ -31,7 +31,9 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import index_tensor_kernels
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing import pairwise
 from helion._testing import skipIfCute
 from helion._testing import skipIfLowVRAM
@@ -43,11 +45,16 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessBlockPtr
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
+from helion._testing import zero_dim_index_kernels
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_fragment_models import _simulate_fragment_warp_reduction
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
+from helion._testing.new_axis_kernels import indices_new_axes
+from helion._testing.new_axis_kernels import indices_reference
+from helion._testing.new_axis_kernels import tiles_new_axes
+from helion._testing.new_axis_kernels import tiles_reference
 import helion.language as hl
 
 _LARGE_BF16_SHAPE = (51200, 51200)
@@ -92,6 +99,13 @@ def reduction_sum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _distinct_values(m: int, n: int) -> torch.Tensor:
+    """An [m, n] float32 tensor of distinct values in random order: torch's
+    sort / top-k indices are defined only up to ties, which random normals
+    sometimes have."""
+    return torch.randperm(m * n, device=DEVICE).reshape(m, n).to(torch.float32)
+
+
 @helion.kernel(static_shapes=True, autotune_effort="none")
 def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     prefix = torch.empty_like(x)
@@ -127,9 +141,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             expected[at] += 3
             torch.testing.assert_close(update(x, at), expected)
 
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
     def test_tile_count_top_level(self):
         @helion.kernel
         def fn(n: int, device: torch.device) -> torch.Tensor:
@@ -141,24 +152,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         n = 100
         code, result = code_and_output(fn, (n, DEVICE))
         expected = torch.full([n], (n + 64 - 1) // 64, dtype=torch.int32, device=DEVICE)
-        torch.testing.assert_close(result, expected)
-
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
-    def test_tile_count_with_begin_end(self):
-        @helion.kernel
-        def fn(begin: int, end: int, device: torch.device) -> torch.Tensor:
-            out = torch.zeros([1], dtype=torch.int32, device=device)
-            for tile in hl.tile(begin, end, block_size=32):
-                out[0] = tile.count
-            return out
-
-        begin, end = 10, 97
-        code, result = code_and_output(fn, (begin, end, DEVICE))
-        expected = torch.tensor(
-            [(end - begin + 32 - 1) // 32], dtype=torch.int32, device=DEVICE
-        )
         torch.testing.assert_close(result, expected)
 
     @skipIfRefEager(
@@ -263,8 +256,29 @@ class TestIndexing(RefEagerTestBase, TestCase):
             result, torch.arange(0, 100, device=DEVICE, dtype=torch.int32)
         )
 
+    @skipIfRefEager("checks the kernels compiled at their default configs")
+    def test_new_axes_in_subscripts_match_eager(self):
+        """A new axis takes a position of a subscript and indexes no dim of
+        the tensor: first, last, ahead of an integer and behind one, beside
+        an ellipsis (``tiles_new_axes``), and two of them around the row of
+        a store and of its loads through a tile, a scaled and a shifted
+        index and an index tensor (``indices_new_axes``).  The default
+        config follows the dims the tiles index."""
+        x = torch.randn(16, 256, device=DEVICE)
+        wide = torch.randn(16, 512, device=DEVICE)
+        bias = torch.randn(256, device=DEVICE)
+        col = torch.randn(16, device=DEVICE)
+        table = torch.randn(4, 256, device=DEVICE)
+        rows = torch.randint(0, 16, (16,), device=DEVICE)
+        for fn, args, reference in (
+            (tiles_new_axes, (x, bias, col, table), tiles_reference),
+            (indices_new_axes, (x, wide, rows), indices_reference),
+        ):
+            kernel = helion.kernel(fn, static_shapes=True)
+            _code, result = code_and_output(kernel, args)
+            torch.testing.assert_close(result, reference(*args))
+
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_swizzle_gather(self):
         # Allowlist: swizzled 1-D gathers with four-element contiguous runs.
@@ -299,7 +313,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_ignores_outer_axis_modulus(self):
         # Allowlist: outer-axis modulo is constant along the inner run axis.
@@ -328,7 +341,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, scale[(c // 4) * 512 + (r % 8) * 16 + c % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_allows_scalar_outer_terms(self):
         # Allowlist: scalar row swizzle terms are uniform across the inner run.
@@ -366,7 +378,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_outside_swizzle(self):
         # Blocklist: plain loads, data gathers, permutations, and non-vectorizable widths.
@@ -456,7 +467,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         self.assertNotIn("tl.max_contiguous", code)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_on_shifted_tile(self):
         # Blocklist: begin=1 breaks the four-element swizzle run.
@@ -479,7 +489,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result[1:], scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_aligned_begin(self):
         # Allowlist: begin=4 keeps the four-element swizzle run aligned.
@@ -625,7 +634,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected = x[1:-2] + x[3:]
         torch.testing.assert_close(result, expected)
 
-    @skipIfRefEager("ref-mode hl.store with an extra_mask takes no slice entries")
     def test_store_full_slice(self):
         # ``hl.store`` with a ``:`` entry and no other slice of that width
         # allocates its reduction dim as ``out[tile, :] = v`` does.
@@ -810,7 +818,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             result, torch.where(torch.arange(200, device=DEVICE) % 2 == 0, x, 0)
         )
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_extra_mask_load(self):
         """Verify extra_mask loads produce correct results with block_ptr
         and tensor_descriptor backends.
@@ -898,7 +905,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected[0, 0] = x[0, 0]
         torch.testing.assert_close(out, expected)
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfRefEager("test checks generated Triton code")
     def test_mask_store_falls_back_to_pointer(self):
         @helion.kernel
@@ -1961,7 +1967,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_broadcasting_block_ptr_indexing(self):
         x = torch.randn([16, 24, 32], device=DEVICE)
         bias1 = torch.randn([1, 24, 32], device=DEVICE)
@@ -2103,7 +2108,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton"])
     @skipUnlessTensorDescriptor("TensorDescriptor not supported")
-    @skipIfTileIR("block-size overshoot is gated to the triton backend")
     def test_tensor_descriptor_rejects_overshoot_dynamic_dim(self):
         # Matmul block-size overshoot lets the autotuner pick an M/N block
         # larger than a small dimension. When that dimension is dynamic (here M
@@ -2524,7 +2528,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 prods[tile, :] = torch.cumprod(x[tile, n // 2 :], dim=-1)
             return sums, prods
 
-        x = torch.randn([40, 64], device=DEVICE)
+        x = _distinct_values(40, 64)
         xp = torch.rand([40, 64], device=DEVICE) * 0.5 + 0.75
         sort_expected = (
             *torch.sort(x[:, 1::2], dim=-1),
@@ -2555,6 +2559,90 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 _code, result = code_and_output(scan_slices, (xp,), **config)
                 for actual, expected in zip(result, scan_expected, strict=True):
                     torch.testing.assert_close(actual, expected)
+
+    @skipIfRefEager("eager's unstable sort and top-k order ties their own way")
+    @skipIfXPU("XPU returns wrong values for these slice sorts and top-ks")
+    def test_sort_and_topk_of_a_slice_order_nans_zeros_and_ties(self):
+        """A sort and a top-k of a slice order as eager's stable sort does: a
+        NaN above every number, the infinities included (last ascending,
+        first descending), the two zeros equal, equal elements by position;
+        the values are the selected elements' bits.
+
+        On CuTe a slice takes the rank sort, whose compares are false for a
+        NaN: it took the first rank beside the row's true first element and
+        the last ranks went to no element.
+        """
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def order_slices(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            m, n = x.shape
+            up = torch.zeros(m, n // 2, device=x.device, dtype=x.dtype)
+            up_index = torch.zeros(m, n // 2, device=x.device, dtype=torch.int64)
+            down = torch.zeros(m, n // 2, device=x.device, dtype=x.dtype)
+            down_index = torch.zeros(m, n // 2, device=x.device, dtype=torch.int64)
+            low = torch.zeros(m, 3, device=x.device, dtype=x.dtype)
+            low_index = torch.zeros(m, 3, device=x.device, dtype=torch.int64)
+            high = torch.zeros(m, 3, device=x.device, dtype=x.dtype)
+            high_index = torch.zeros(m, 3, device=x.device, dtype=torch.int64)
+            for tile in hl.tile(m):
+                values, index = torch.sort(x[tile, 1::2], dim=-1)
+                up[tile, :] = values
+                up_index[tile, :] = index
+                values, index = torch.sort(x[tile, 1::2], dim=-1, descending=True)
+                down[tile, :] = values
+                down_index[tile, :] = index
+                values, index = torch.topk(x[tile, 1::2], 3, dim=-1, largest=False)
+                low[tile, :] = values
+                low_index[tile, :] = index
+                values, index = torch.topk(x[tile, 1::2], 3, dim=-1)
+                high[tile, :] = values
+                high_index[tile, :] = index
+            return up, up_index, down, down_index, low, low_index, high, high_index
+
+        nan, inf = float("nan"), float("inf")
+        x = (torch.arange(12 * 32).reshape(12, 32) * 7 % 13 - 6).to(torch.float32)
+        x[1, [3, 21]] = nan  # two NaNs, one of them the slice's first element
+        x[1, 1] = nan
+        x[2, [5, 9, 13, 17]] = torch.tensor([0.0, -0.0, -0.0, 0.0])
+        x[3, [7, 11]] = torch.tensor([inf, -inf])
+        x[3, 15] = nan
+        x[4, 1::2] = nan  # every element
+        x[5, 1::2] = 2.5  # all equal
+        x[6, 1::4] = nan
+        x[6, [3, 7]] = torch.tensor([-0.0, 0.0])
+        x = x.to(DEVICE)
+        row = x[:, 1::2]
+        ascending = torch.sort(row, dim=-1, stable=True)
+        descending = torch.sort(row, dim=-1, descending=True, stable=True)
+        expected = (
+            *ascending,
+            *descending,
+            ascending.values[:, :3],
+            ascending.indices[:, :3],
+            descending.values[:, :3],
+            descending.indices[:, :3],
+        )
+        configs: list[dict[str, object]] = [{"block_sizes": [4]}]
+        if _get_backend() == "cute":
+            # Lane loops and vector widths rank through the same re-reads.
+            configs += [
+                {"block_sizes": [8], "num_threads": [4, 8]},
+                {
+                    "block_sizes": [8],
+                    "num_threads": [4, 8],
+                    "cute_vector_widths": [2, 1],
+                },
+            ]
+        for config in configs:
+            with self.subTest(**config):
+                _code, result = code_and_output(order_slices, (x,), **config)
+                for actual, reference in zip(result, expected, strict=True):
+                    if actual.dtype.is_floating_point:
+                        actual, reference = (
+                            actual.view(torch.int32),
+                            reference.view(torch.int32),
+                        )
+                    self.assertTrue(torch.equal(actual, reference))
 
     @skipIfRefEager("the tile a sort ranks within follows block_sizes")
     def test_tile_sort_with_a_partial_row_block(self):
@@ -2778,6 +2866,559 @@ class TestIndexing(RefEagerTestBase, TestCase):
             expected = x.clone()
             expected[-2] = expected[-1] + 1.0
             torch.testing.assert_close(kernel(x), expected)
+
+    def test_negative_int_argument_index(self):
+        """An int that the kernel takes as an argument, and one that a host
+        statement computes from it, count from the end of their dim where
+        they are negative, as a literal does: their sign is known only when
+        the kernel runs.  Every value here is inside its dim."""
+
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor, i: int) -> torch.Tensor:
+            j = i - 1
+            for tile_c in hl.tile(x.size(1)):
+                y[j, tile_c] = x[i, tile_c] + 1.0
+            return y
+
+        x = torch.randn([33, 50], device=DEVICE)
+        for i in (-1, -32, 5):
+            y = torch.zeros_like(x)
+            expected = torch.zeros_like(x)
+            expected[i - 1] = x[i] + 1.0
+            torch.testing.assert_close(kernel(x, y, i), expected)
+
+    @onlyBackends(["triton", "cute"])
+    def test_loop_coordinate_index_under_dynamic_shapes(self):
+        """A loop's coordinate, or an expression of one, as an index entry
+        whose sign the compiler does not know gets the select that counts a
+        negative index from the end.  Compiled for a device under dynamic
+        shapes: the CuTe DSL takes a conditional expression only with
+        branches of one type, and a coordinate is an ``Int32`` there beside
+        the ``Int64`` of a dynamic size (it refused these kernels:
+        "TYPE_CONDITIONAL_BRANCH_MISMATCH").  The first two kernels index
+        inside their dim; the third runs a loop below zero and above it."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def last_of_each_tile(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(1)):
+                for own in hl.tile(x.size(0), block_size=2):
+                    out[own.begin, tile] = x[own.end - 1, tile]
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def row_above(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(1)):
+                for k in hl.grid(1, x.size(0)):
+                    out[k, tile] = x[k - 1, tile]
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def first_of_each_tile(
+            x: torch.Tensor, out: torch.Tensor, begin: int, end: int
+        ) -> torch.Tensor:
+            for tile in hl.tile(x.size(1)):
+                for own in hl.tile(begin, end, block_size=2):
+                    out[own.begin - begin, tile] = x[own.begin, tile]
+            return out
+
+        x = torch.randn([8, 50], device=DEVICE)
+        expected = torch.zeros_like(x)
+        expected[0::2] = x[1::2]
+        torch.testing.assert_close(last_of_each_tile(x, torch.zeros_like(x)), expected)
+        expected = torch.zeros_like(x)
+        expected[1:] = x[:-1]
+        torch.testing.assert_close(row_above(x, torch.zeros_like(x)), expected)
+        for begin, end in ((-4, 0), (2, 6)):
+            expected = torch.zeros_like(x)
+            expected[0] = x[begin]
+            expected[2] = x[begin + 2]
+            out = first_of_each_tile(x, torch.zeros_like(x), begin, end)
+            torch.testing.assert_close(out, expected)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager(
+        "reference mode reads a 0-d index tensor beside index tensors as an "
+        "integer in hl.store and has no layout for a new axis beside them in an "
+        "atomic: KNOWN_GAPS.md, zero-dim-index-counts-among-index-tensors"
+    )
+    def test_one_tiles_index_tensors_beside_a_zero_dim_index(self):
+        """The index tensors of one tile pair lane by lane beside a 0-d index
+        tensor, the same elements at every block size, which is eager
+        PyTorch's result; also where the value has a new axis.  (The index
+        tensors of two tiles there pair by the block, and are refused by
+        name.)  Fifty elements in blocks of 16 and of 64: both have padding
+        lanes."""
+
+        def paired(added, stored, rows, r, r2):
+            for tile in hl.tile(r.size(0)):
+                row = rows[0]
+                c = r[tile]
+                b = r2[tile]
+                hl.atomic_add(added, [None, row, c, b], 1.0)
+                hl.store(stored, [row, c, c, None], 2.0)
+            return added
+
+        generator = torch.Generator().manual_seed(0)
+        r = torch.randperm(50, generator=generator).to(DEVICE)
+        r2 = torch.randperm(50, generator=generator).to(DEVICE)
+        rows = torch.tensor([1, 0], device=DEVICE)
+        added = torch.zeros([3, 50, 50], device=DEVICE)
+        added[1].index_put_((r, r2), torch.ones([], device=DEVICE), accumulate=True)
+        stored = torch.zeros([3, 50, 50], device=DEVICE)
+        stored[1, r, r] = 2.0
+        for block in (16, 64):
+            args = (torch.zeros_like(added), torch.zeros_like(stored), rows, r, r2)
+            kernel = helion.kernel(paired, autotune_effort="none")
+            _code, out = code_and_output(kernel, args, block_sizes=[block])
+            torch.testing.assert_close(out, added, msg=f"block {block}")
+            torch.testing.assert_close(args[1], stored, msg=f"block {block}")
+
+    @onlyBackends(["triton"])
+    def test_operand_with_leading_dims_of_one_element_at_a_tile(self):
+        """A value or a ``bool`` mask with dims of one element ahead of its
+        region's: eager drops them in an assignment and broadcasts a mask the
+        same way, and Triton refuses an operand of more dims than its pointer
+        ("Expected pointer argument to have shape ...", when it compiles for
+        a device).  The value is a block of ``[1, B]`` in the code, or of
+        ``[B]`` beside a load through scalars; either is reshaped to the
+        region's dims."""
+
+        def stored(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile][None, :]
+            return out
+
+        def stored_by_hl_store(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                hl.store(out, [tile], x[tile][None, :])
+            return out
+
+        def added(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_add(out, [tile], x[tile][None, :])
+            return out
+
+        def stored_under_a_mask(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                hl.store(out, [tile], x[tile], extra_mask=(x[tile] > 0)[None, :])
+            return out
+
+        def loaded_under_a_mask(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = hl.load(x, [tile], extra_mask=(x[tile] > 0)[None, :])
+            return out
+
+        def stored_along_two_tiles(x, w, out, out2):
+            for tile_m, tile_n in hl.tile(w.size()):
+                out2[tile_m, tile_n] = w[tile_m, tile_n][None, :, :]
+            return out2
+
+        def stored_beside_a_load_through_scalars(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + x[3, None, None]
+            return out
+
+        def stored_under_a_mask_of_such_a_load(x, w, out, out2):
+            for tile in hl.tile(x.size(0)):
+                mask = (x[3, None, None] > 0) & (x[tile] > 0)
+                hl.store(out, [tile], x[tile], extra_mask=mask)
+            return out
+
+        x = torch.randn([48], device=DEVICE)
+        x[3] = 1.5
+        w = torch.randn([24, 40], device=DEVICE)
+        positive = torch.where(x > 0, x, 0.0)
+        cases = [
+            (stored, x),
+            (stored_by_hl_store, x),
+            (added, x),
+            (stored_under_a_mask, positive),
+            (loaded_under_a_mask, positive),
+            (stored_along_two_tiles, w),
+            (stored_beside_a_load_through_scalars, x + 1.5),
+            (stored_under_a_mask_of_such_a_load, positive),
+        ]
+        for fn, expected in cases:
+            kernel = helion.kernel(fn, autotune_effort="none")
+            args = (x, w, torch.zeros_like(x), torch.zeros_like(w))
+            torch.testing.assert_close(kernel(*args), expected, msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_operand_with_leading_dims_of_one_element_at_a_tile(self):
+        """``hl.atomic_cas`` broadcasts its expected and its new value to the
+        region itself, and Triton's broadcast refuses another rank than the
+        region's ("Cannot broadcast, rank mismatch"): the dims of one element
+        that either operand has ahead of the region's are dropped, as from a
+        stored value."""
+
+        def new_value(x, e, out):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(out, [tile], 0, x[tile][None, :])
+            return out
+
+        def expected_value(x, e, out):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(out, [tile], e[tile][None, :], 9)
+            return out
+
+        def both(x, e, out):
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(out, [tile], e[tile][None, None, :], x[tile][None, :])
+            return out
+
+        x = torch.arange(1, 49, dtype=torch.int32, device=DEVICE)
+        e = x + 100
+        even = torch.arange(48, device=DEVICE) % 2 == 0
+        # Every second element holds the value the swap expects.
+        zeros = torch.where(even, 0, 5).to(torch.int32)
+        expected_ones = torch.where(even, e, -3)
+        cases = [
+            (new_value, zeros, torch.where(even, x, 5)),
+            (expected_value, expected_ones, torch.where(even, 9, -3)),
+            (both, expected_ones, torch.where(even, x, -3)),
+        ]
+        for fn, start, result in cases:
+            kernel = helion.kernel(fn, autotune_effort="none")
+            out = kernel(x, e, start.clone())
+            torch.testing.assert_close(out, result.to(torch.int32), msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_over_a_dim_of_one_element(self):
+        """A subscript over a dim of one element (``out[row, :]`` on an
+        ``[N, 1]`` tensor) leaves the pointer of ``hl.atomic_cas`` a scalar
+        beside operands that are broadcast to the region's dims, which
+        failed in Triton's MLIR parser ("error encountered during
+        parsing"): the pointer takes the region's dims, and the swap's
+        result has them."""
+
+        @helion.kernel(static_shapes=True)
+        def swap_rows(
+            out: torch.Tensor, table: torch.Tensor, seen: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_cas(out, [row, slice(None)], table[row, :], 7)
+                seen[row, :] = old + 1
+            return out, seen
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        # Every second row holds the value its swap expects.
+        start = torch.where(table % 2 == 0, table, -3)
+        zeros = torch.zeros_like(table)
+        _, (result, seen) = code_and_output(swap_rows, (start.clone(), table, zeros))
+        swapped = torch.where(table % 2 == 0, 7, -3).to(torch.int32)
+        torch.testing.assert_close(result, swapped)
+        torch.testing.assert_close(seen, start + 1)
+
+    @onlyBackends(["triton"])
+    def test_subscript_of_a_value_of_one_element(self):
+        """A value that is typed with one element is a scalar or a block in
+        Triton's code: a load and an atomic through scalars and slices of
+        one element are scalars, of which Triton takes no subscript by the
+        typed dims ("too many indices for tensor of rank 0"), and
+        ``hl.full`` builds a block.  A subscript and an ``unsqueeze`` that
+        the kernel writes give a block of the result's dims from either."""
+
+        @helion.kernel(static_shapes=True)
+        def seen_rows(
+            out: torch.Tensor,
+            x: torch.Tensor,
+            seen: torch.Tensor,
+            loaded: torch.Tensor,
+            unsqueezed: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                old = hl.atomic_add(out, [row, slice(None)], 1)
+                seen[row, :, :] = old[None, :]
+                loaded[row, :, :] = x[row, None][:, None]
+                unsqueezed[row, :, :] = x[row, None].unsqueeze(0)
+            return out, seen, loaded, unsqueezed
+
+        @helion.kernel(static_shapes=True)
+        def beside_tiles(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                scalar = x[3, None]
+                block = hl.full([1], 2.0, dtype=torch.float32)
+                out[tile_m, tile_n] = (
+                    w[tile_m, tile_n]
+                    + scalar[None, :]
+                    + scalar.unsqueeze(1)
+                    + block[:, None]
+                )
+            return out
+
+        rows = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        x = torch.arange(10, 18, device=DEVICE, dtype=torch.int32)
+        zeros = torch.zeros(8, 1, 1, device=DEVICE, dtype=torch.int32)
+        _, (result, seen, loaded, unsqueezed) = code_and_output(
+            seen_rows, (rows.clone(), x, zeros, zeros.clone(), zeros.clone())
+        )
+        torch.testing.assert_close(result, rows + 1)
+        torch.testing.assert_close(seen, rows[:, :, None])
+        torch.testing.assert_close(loaded, x[:, None, None])
+        torch.testing.assert_close(unsqueezed, x[:, None, None])
+        values = torch.arange(1, 9, device=DEVICE, dtype=torch.float32)
+        w = torch.randn(16, 16, device=DEVICE)
+        # The tiles keep a dim each: a block of two dims beside tiles that
+        # ``flatten_loops`` made one dim is one dim too many (KNOWN_GAPS.md,
+        # load-through-scalars-is-rank-0).
+        _, result = code_and_output(
+            beside_tiles,
+            (values, w, torch.zeros_like(w)),
+            block_sizes=[4, 4],
+            flatten_loops=[False],
+        )
+        torch.testing.assert_close(result, w + 2 * values[3] + 2)
+
+    @onlyBackends(["triton"])
+    def test_operand_that_broadcasts_over_flattened_tiles(self):
+        """Where ``flatten_loops`` makes two tiles one dim of the pointer, an
+        operand with one element along each of them holds a dim of one
+        element for each in the code, one too many for the pointer ("Expected
+        pointer argument to have shape ...", "Cannot broadcast, rank
+        mismatch"), with or without a dim of one element ahead of the
+        region's.  It gets one such dim for the pair."""
+
+        def stored(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    out[tile_m, tile_n, tile_k] = w[tile_k][None, None, :]
+            return out
+
+        def stored_with_a_dim_ahead(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    out[tile_m, tile_n, tile_k] = w[tile_k][None, None, None, :]
+            return out
+
+        def added(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_add(
+                        out, [tile_m, tile_n, tile_k], w[tile_k][None, None, :]
+                    )
+            return out
+
+        def swapped(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    value = w[tile_k].to(torch.int32)[None, None, :]
+                    hl.atomic_cas(out_int, [tile_m, tile_n, tile_k], 0, value)
+            return out_int
+
+        def stored_under_a_mask(w, y, out, out_int):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.store(
+                        out,
+                        [tile_m, tile_n, tile_k],
+                        y[tile_m, tile_n, tile_k],
+                        extra_mask=(w[tile_k] > 3)[None, None, :],
+                    )
+            return out
+
+        w = torch.arange(1, 7, dtype=torch.float32, device=DEVICE)
+        y = torch.randn([4, 8, 6], device=DEVICE)
+        spread = w.expand(4, 8, 6)
+        cases = [
+            (stored, spread),
+            (stored_with_a_dim_ahead, spread),
+            (added, spread),
+            (swapped, spread.to(torch.int32)),
+            (stored_under_a_mask, torch.where(spread > 3, y, 0.0)),
+        ]
+        for fn, expected in cases:
+            args = (w, y, torch.zeros_like(y), torch.zeros_like(y, dtype=torch.int32))
+            # The pair of tiles as one dim, and the third tile its own.
+            kernel = helion.kernel(fn, autotune_effort="none")
+            _code, out = code_and_output(
+                kernel, args, block_sizes=[2, 4, 2], flatten_loops=[True]
+            )
+            torch.testing.assert_close(out, expected, msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_atomic_cas_operand_of_fewer_dims_than_flattened_tiles(self):
+        """``hl.atomic_cas`` broadcasts each operand to the region itself, so
+        one of fewer dims gets a dim of one element for each dim ahead of
+        its own.  Those are the pointer's dims: where ``flatten_loops``
+        makes two tiles one dim of the pointer, an operand along the third
+        tile got one such dim for each tile of the pair, one more than the
+        shape it is broadcast to has ("Cannot broadcast, rank mismatch").
+        The new value, the expected value, and both, one of them with a dim
+        of one element of its own."""
+
+        def new_value(w, e, out):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_cas(out, [tile_m, tile_n, tile_k], 0, w[tile_k])
+            return out
+
+        def expected_value(w, e, out):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_cas(out, [tile_m, tile_n, tile_k], e[tile_k], 9)
+            return out
+
+        def both(w, e, out):
+            for tile_m, tile_n in hl.tile([out.size(0), out.size(1)]):
+                for tile_k in hl.tile(out.size(2)):
+                    hl.atomic_cas(
+                        out, [tile_m, tile_n, tile_k], e[tile_k][None, :], w[tile_k]
+                    )
+            return out
+
+        w = torch.arange(1, 7, dtype=torch.int32, device=DEVICE)
+        e = w + 100
+        # Every second element along the third dim holds the value the swap
+        # expects.
+        even = (torch.arange(6, device=DEVICE) % 2 == 0).expand(4, 8, 6)
+        zeros = torch.where(even, 0, 5).to(torch.int32)
+        expected_ones = torch.where(even, e, -3)
+        cases = [
+            (new_value, zeros, torch.where(even, w, 5)),
+            (expected_value, expected_ones, torch.where(even, 9, -3)),
+            (both, expected_ones, torch.where(even, w, -3)),
+        ]
+        for fn, start, result in cases:
+            # The pair of tiles as one dim, and the third tile its own.
+            kernel = helion.kernel(fn, autotune_effort="none")
+            _code, out = code_and_output(
+                kernel,
+                (w, e, start.clone()),
+                block_sizes=[2, 4, 2],
+                flatten_loops=[True],
+            )
+            torch.testing.assert_close(out, result.to(torch.int32), msg=fn.__name__)
+
+    @onlyBackends(["triton"])
+    def test_operand_of_fewer_dims_with_ones_along_flattened_tiles(self):
+        """An operand of fewer dims than the region that has one element
+        along each of two flattened tiles kept a dim for each, where the
+        pointer has one for the pair.  Along the tile behind the pair
+        (``w[tile_k][None, None, :]``) an operand of ``hl.atomic_cas`` had
+        one dim more than the shape it is broadcast to ("Cannot broadcast,
+        rank mismatch").  Along a tile ahead of the pair
+        (``v[tile_j][:, None, None]``) a value stood one dim off, on the
+        dim of ``tile_i``: with the two blocks equal a store, an add and a
+        mask ran along the wrong tile, and with other blocks Triton refused
+        the shapes.  ``test_index_tensor_broadcast.py`` runs the same
+        kernels in Triton's interpreter."""
+
+        def swapped_behind(new, expected, w, e):
+            for tile_j in hl.tile(new.size(0)):
+                for tile_m, tile_n in hl.tile([new.size(1), new.size(2)]):
+                    for tile_k in hl.tile(new.size(3)):
+                        hl.atomic_cas(
+                            new,
+                            [tile_j, tile_m, tile_n, tile_k],
+                            0,
+                            w[tile_k][None, None, :],
+                        )
+                        hl.atomic_cas(
+                            expected,
+                            [tile_j, tile_m, tile_n, tile_k],
+                            e[tile_k][None, None, :],
+                            9,
+                        )
+            return new, expected
+
+        def ahead(stored, added, masked, swapped, v):
+            for tile_i in hl.tile(stored.size(0)):
+                for tile_j in hl.tile(stored.size(1)):
+                    for tile_m, tile_n in hl.tile([stored.size(2), stored.size(3)]):
+                        value = v[tile_j][:, None, None]
+                        hl.store(stored, [tile_i, tile_j, tile_m, tile_n], value)
+                        hl.atomic_add(added, [tile_i, tile_j, tile_m, tile_n], value)
+                        hl.store(
+                            masked,
+                            [tile_i, tile_j, tile_m, tile_n],
+                            7,
+                            extra_mask=value % 2 == 0,
+                        )
+                        hl.atomic_cas(
+                            swapped, [tile_i, tile_j, tile_m, tile_n], 0, value
+                        )
+            return stored, added, masked, swapped
+
+        w = torch.arange(1, 7, dtype=torch.int32, device=DEVICE)
+        e = w + 100
+        even = (torch.arange(6, device=DEVICE) % 2 == 0).expand(2, 4, 8, 6)
+        _code, (new, expected) = code_and_output(
+            helion.kernel(swapped_behind, autotune_effort="none"),
+            (
+                torch.where(even, 0, 5).to(torch.int32),
+                torch.where(even, e, -3).to(torch.int32),
+                w,
+                e,
+            ),
+            block_sizes=[2, 2, 4, 2],
+            flatten_loops=[True],
+        )
+        torch.testing.assert_close(new, torch.where(even, w, 5).to(torch.int32))
+        torch.testing.assert_close(expected, torch.where(even, 9, -3).to(torch.int32))
+
+        # Four elements a dim in blocks of 2: the blocks of the two tiles
+        # ahead of the pair are equal.
+        v = torch.tensor([3, 4, 6, 9], dtype=torch.int32, device=DEVICE)
+        along_j = v[None, :, None, None].expand(4, 4, 4, 4)
+        zeros = [
+            torch.zeros(4, 4, 4, 4, dtype=torch.int32, device=DEVICE) for _ in range(4)
+        ]
+        _code, (stored, added, masked, swapped) = code_and_output(
+            helion.kernel(ahead, autotune_effort="none"),
+            (*zeros, v),
+            block_sizes=[2, 2, 2, 2],
+            flatten_loops=[True],
+        )
+        torch.testing.assert_close(stored, along_j, msg="stored")
+        torch.testing.assert_close(added, along_j, msg="added")
+        torch.testing.assert_close(
+            masked, torch.where(along_j % 2 == 0, 7, 0).to(torch.int32), msg="masked"
+        )
+        torch.testing.assert_close(swapped, along_j, msg="swapped")
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("asserts on generated Triton code")
+    def test_operand_held_at_its_regions_dims_or_as_a_scalar_at_a_tile(self):
+        """The operands that compiled before the reshape of the test above.
+        ``torch.where`` of a load through scalars and a tile's block is typed
+        ``[1, B]`` and is a ``[B]`` block in the code: its reshape to ``[B]``
+        changes nothing.  An operand of one element (a load through scalars
+        and new axes) is a scalar in the code, which Triton splats: it is
+        passed as it is, a reshape of a scalar to ``[1]`` being an error of
+        Triton's (``KNOWN_GAPS.md``, ``load-through-scalars-is-rank-0``)."""
+
+        def stored_where(x, out):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.where(x[3, None, None] > 0, x[tile], 0.0)
+            return out
+
+        def added_where(x, out):
+            for tile in hl.tile(x.size(0)):
+                value = torch.where(x[3, None, None] > 0, x[tile], 0.0)
+                hl.atomic_add(out, [tile], value)
+            return out
+
+        def stored_one_element(x, out):
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[3, None, None]
+            return out
+
+        x = torch.randn([48], device=DEVICE)
+        x[3] = 1.5
+        for fn, access, reshaped, expected in (
+            (stored_where, "tl.store(out", True, x),
+            (added_where, "tl.atomic_add(out", True, x),
+            (stored_one_element, "tl.store(out", False, x[3].expand(48)),
+        ):
+            kernel = helion.kernel(fn, autotune_effort="none")
+            code, out = code_and_output(kernel, (x, torch.zeros_like(x)))
+            (line,) = [text for text in code.splitlines() if access in text]
+            assert ("tl.reshape(" in line) == reshaped, line
+            torch.testing.assert_close(out, expected, msg=fn.__name__)
 
     def test_negative_indexing_multidim(self):
         """Test negative indexing on multiple dimensions: x[-1, -1]"""
@@ -3447,7 +4088,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x[10:])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_tile_with_offset_block_ptr(self):
         """Test Tile+offset with block_ptr indexing"""
 
@@ -4032,7 +4672,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
 
-    @skipIfRefEager("Test requires dynamic shapes masking")
     def test_indexed_store_mask_propagation(self):
         """Test that indexed stores with broadcast tensor subscripts propagate masks correctly.
 
@@ -4461,7 +5100,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 idx[tile, 2:6] = top_idx
             return vals, idx
 
-        x = torch.randn([40, 64], device=DEVICE)
+        x = _distinct_values(40, 64)
         top_vals, top_idx = torch.topk(x[:, 1::2], 4, dim=-1)
         vals = torch.full((40, 8), 7.0, device=DEVICE)
         idx = torch.full((40, 8), 7, device=DEVICE, dtype=torch.int64)
@@ -4504,7 +5143,7 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 flipped[tile, 3 - hl.arange(4)] = low_vals
             return spread, idx, flipped
 
-        x = torch.randn([37, 50], device=DEVICE)
+        x = _distinct_values(37, 50)
         top_vals, top_idx = torch.topk(x, 4, dim=-1)
         low_vals, low_idx = torch.topk(x, 4, dim=-1, largest=False)
         spread = torch.full((37, 12), 7.0, device=DEVICE)
@@ -4557,6 +5196,60 @@ class TestIndexing(RefEagerTestBase, TestCase):
         cols = torch.tensor([7, 2, 5, 0], device=DEVICE)
         with self.assertRaisesRegex(exc.BackendUnsupported, "affine hl.arange"):
             code_and_output(topk_gathered, (x, cols), block_sizes=[8])
+
+    @onlyBackends(["cute"])
+    def test_topk_stored_under_a_column_mask(self):
+        """Flag ``j`` of a top-k store's ``extra_mask`` keeps or drops column
+        ``j``, whichever lanes hold the flags and the selected values."""
+
+        def topk_flagged(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 6], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                hl.store(
+                    out, [tile, slice(1, 5)], top_vals, extra_mask=flags[tile, :] > 0
+                )
+            return out
+
+        def topk_first_two(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 4], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                first_two = hl.arange(4)[None, :] < 2
+                hl.store(out, [tile, slice(None)], top_vals, extra_mask=first_two)
+            return out
+
+        def topk_from_first_step(x: torch.Tensor, steps: torch.Tensor) -> torch.Tensor:
+            out = torch.full([x.size(0), 4], 7.0, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                top_vals, _ = torch.topk(x[tile, :], 4, dim=-1)
+                stepped = torch.cumsum(steps[tile, :], dim=-1) > 0
+                hl.store(out, [tile, slice(None)], top_vals, extra_mask=stepped)
+            return out
+
+        x = torch.randn([37, 50], device=DEVICE)
+        flags = torch.randn([37, 4], device=DEVICE)
+        # Whole numbers: their running sums are exact in any order.
+        steps = torch.randint(-1, 2, [37, 4], device=DEVICE).to(torch.float32)
+        top_vals = torch.topk(x, 4, dim=-1).values
+        flagged = torch.full((37, 6), 7.0, device=DEVICE)
+        flagged[:, 1:5] = torch.where(flags > 0, top_vals, 7.0)
+        first_two = torch.full((37, 4), 7.0, device=DEVICE)
+        first_two[:, :2] = top_vals[:, :2]
+        stepped = torch.where(torch.cumsum(steps, dim=-1) > 0, top_vals, 7.0)
+        lanes: dict[str, object] = {"block_sizes": [8], "num_threads": [0, 4, 4]}
+        for fn, static_shapes, config, mask_input, expected in (
+            (topk_flagged, True, {"block_sizes": [4]}, flags, flagged),
+            (topk_flagged, False, lanes, flags, flagged),
+            (topk_first_two, True, {"block_sizes": [4]}, flags, first_two),
+            (topk_from_first_step, True, {"block_sizes": [4]}, steps, stepped),
+        ):
+            with self.subTest(fn=fn.__name__, static_shapes=static_shapes):
+                kernel = helion.kernel(
+                    fn, autotune_effort="none", static_shapes=static_shapes
+                )
+                _code, result = code_and_output(kernel, (x, mask_input), **config)
+                torch.testing.assert_close(result, expected)
 
     @onlyBackends(["cute"])
     def test_free_arange_beside_a_one_thread_vector_lane_tile(self):
@@ -5485,6 +6178,59 @@ def test_scaled_tile_slice_values(factor, block):
     torch.testing.assert_close(x, before, rtol=0, atol=0)
 
 
+@skipUnlessBackends(["cute", "triton"])
+# 60 elements under a block of 16 mask the last tile of each dim.
+@pytest.mark.parametrize(("n", "block"), [(64, None), (60, 16)])
+def test_index_tensors_that_broadcast_match_eager(n: int, block: int | None):
+    """Index tensors of one subscript that broadcast, in loads, stores and
+    an atomic: a 1-D one beside one of two dims (Triton laid the two out
+    like two vectors, each on a dim of its own), two of two dims in either
+    order, behind an int and a 0-d index tensor, with a slice between, and
+    one tensor standing twice (which counted the broadcast's dims twice)."""
+    for kernel, args, expected, tiles in index_tensor_kernels.cases(DEVICE, n):
+        blocks = {} if block is None else {"block_sizes": [block] * tiles}
+        actual = output_only(kernel, args, **blocks)
+        actual = actual if isinstance(actual, tuple) else (actual,)
+        assert len(actual) == len(expected)
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@skipUnlessBackends(["cute", "triton"])
+@pytest.mark.parametrize(("columns", "block"), [(64, None), (60, 16)])
+def test_a_zero_dim_index_matches_eager(columns: int, block: int | None):
+    """A 0-d index tensor beside the dims of the value and in a broadcast
+    with index tensors that have dims, in loads, stores, atomics and
+    prefetches, with whole column tiles and (60 columns under a block of
+    16) a masked one.  On Triton the index was expanded along a dim of the
+    value, which a rank-0 value has none of (``load_1[None, :]``: a
+    CompilationError), it failed an assertion behind the value's dims, and
+    it took the mask of a tile it has no lanes of."""
+    t = zero_dim_index_kernels.inputs(DEVICE, columns)
+    config = {} if block is None else {"block_sizes": [block]}
+
+    loads = [t[name] for name in ("x", "idx", "idx2", "cols", "w", "col", "cube")]
+    loaded = output_only(zero_dim_index_kernels.rows_loaded, (*loads,), **config)
+    expected = zero_dim_index_kernels.loaded_reference(*loads)
+    torch.testing.assert_close(loaded, expected, rtol=0, atol=0)
+
+    stores = (t["x"], t["perm"], t["cols"])
+    expected_stores = zero_dim_index_kernels.stored_reference(*stores)
+    for kernel in (
+        zero_dim_index_kernels.rows_stored,
+        zero_dim_index_kernels.rows_accumulated,
+    ):
+        stored = output_only(kernel, stores, **config)
+        assert len(stored) == len(expected_stores)
+        for actual, wanted in zip(stored, expected_stores, strict=True):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+    prefetched = output_only(
+        zero_dim_index_kernels.rows_prefetched, (t["x"], t["idx"]), **config
+    )
+    torch.testing.assert_close(prefetched, t["x"] * 2, rtol=0, atol=0)
+
+
 @helion.kernel(backend="cute", static_shapes=False, disable_autotuner_heuristics=True)
 def _singleton_cache_copy(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty((x.size(0), x.size(1)), device=x.device, dtype=x.dtype)
@@ -5819,7 +6565,16 @@ def _execute_integer_modulo_ir(
     return signed_value(values[output], widths[output]) if signed else values[output]
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+# The four remainder kernels below are compiled in every lane
+# (``ref_mode=helion.RefMode.OFF``): ``TestCuteIntegerModuloCPU`` runs under
+# every backend and reads their generated text, which a kernel that
+# ``HELION_INTERPRET=1`` puts into reference mode does not have.
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_integer_remainders(left, right, c_style: hl.constexpr):
     result = torch.empty_like(left)
     for tile in hl.tile(left.size(0)):
@@ -5830,7 +6585,12 @@ def _cute_integer_remainders(left, right, c_style: hl.constexpr):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_integer_modulo_offsets(values):
     result = torch.zeros_like(values)
     for row in hl.grid(values.size(0)):
@@ -5842,7 +6602,12 @@ def _cute_integer_modulo_offsets(values):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_wrapped_remainder(left, divisor: hl.constexpr):
     result = torch.empty_like(left)
     for tile in hl.tile(left.size(0)):
@@ -5850,7 +6615,12 @@ def _cute_wrapped_remainder(left, divisor: hl.constexpr):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_promoted_remainder(left, right, output_dtype: hl.constexpr):
     result = torch.empty(left.shape, dtype=output_dtype, device=left.device)
     for rows, columns in hl.tile(left.shape):

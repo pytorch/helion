@@ -38,7 +38,9 @@ def _pointwise(x: torch.Tensor) -> torch.Tensor:
 
 
 class _AdditionalAccuracyProvider(LocalBenchmarkProvider):
-    def _run_subprocess_accuracy_check_job(self, fn: object) -> AccuracyCheckResult:
+    def _run_subprocess_accuracy_check_job(
+        self, fn: object, *, config: object = None
+    ) -> AccuracyCheckResult:
         return AccuracyCheckResult(False, "additional validation rejects candidate")
 
 

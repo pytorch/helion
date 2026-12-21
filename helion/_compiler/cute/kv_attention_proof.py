@@ -1,5 +1,5 @@
-"""The structural proof the SM120 KV-cache prefill attention plans share (``nvfp4_attention_sm120``,
-``bf16_kv_attention_sm120``).
+"""The structural proof the KV-cache prefill attention plans share (``nvfp4_attention_sm120``,
+``bf16_kv_attention``).
 
 Both sources are GQA-packed flash attentions of one form: one program owns one kv head and a tile of query positions
 for all ``G = H_q / H_kv`` q heads, reads its positions at run time from an int32 device tensor, and sweeps the keys it
@@ -18,17 +18,31 @@ may see in one KV loop with an online exp2 softmax::
             m, l, acc: the online exp2 softmax over the visible keys and the PV product with the format's V tile
         o4[kvh, :, tile_m, :] = bf16(acc * (l > 0 ? 1/l : 0))
 
+A source may also serve every segment of its position table in one launch (``SEGMENTS``): its root grid then has a
+segment axis between the two, ``hl.tile([hkv, segments, lq], block_size=[1, 1, None])``, ``seg = tile_s.begin`` names
+the segment whose row of the table the program reads, its query rows are ``qrow = q_start + tile_m.index`` (the
+segment's first row ``q_start``, a format's load of that row), and the query load and the output store take those rows
+masked to the segment's (``live[None, :, None]``)::
+
+    q = q4[kvh, :, qrow, :] masked by live (cast).reshape(G * bm, D)
+    ...
+    o4[kvh, :, qrow, :] = bf16(...) masked by live
+
 ``KvAttentionProof`` proves that form op for op as the sources spell it, allowing only what changes no value
 (aliases and masking, ``fx_matcher.through``, and the operand order of products, sums, maxima and conjunctions), and
 leaves to a subclass what its format computes differently: the K and V tiles and the scores built from them
 (``scores``, ``value_tile``), the positions (``query_offset``, ``kv_end``), the extra values its KV loop carries
 (``LOOP_ARGS``, ``loop_args``) and, optionally, its output (``output``).  It names the host tensors by the roles they
 play, the root's kv-head and query tiles by their block ids and the KV loop's tile by its block size (block sizes
-themselves are free); the cache length and the window are integer constants the matcher reads (``LK``, ``W``).
+themselves are free); the cache length and the window are integer constants the matcher reads (``LK``, ``W``).  A
+source that addresses its keys through run-time vectors (``VARLEN_RANGE``, the BF16-KV source's varlen spelling) may
+have a window and a ring each on its own, ``start`` the oldest key either keeps, and no clamp of a global layer's
+``kv_len``.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import operator
@@ -169,6 +183,15 @@ class KvAttentionProof:
     STORES: tuple[int, ...] = (1,)
     # The score scale may also be a float constant of the source (a closure value), not only a scalar of the call.
     CONSTANT_SCALE = False
+    # The root grid may also have a segment axis (the module docstring's segmented form); ``segment_start`` proves the
+    # first row of the program's segment.
+    SEGMENTS = False
+    # The key range of a source that addresses its keys through run-time vectors (``bf16_kv_attention``'s varlen
+    # spelling): a window and a ring independently (``start`` the oldest key the window or the ring keeps, either
+    # alone, or both: ``clamp(max(window start, kv_len - LK), min=0)``), and a global layer's ``kv_len`` not clamped
+    # (no ring and no window: ``start = 0``).  Otherwise a sliding layer has both and a global layer neither, its
+    # ``kv_len`` clamped to the cache length ``LK``.
+    VARLEN_RANGE = False
     GROUPS = 16
     HEAD_DIM = 128
 
@@ -184,8 +207,17 @@ class KvAttentionProof:
         # set by ``kv_loop``
         self.placeholders: list[torch.fx.Node] = []
         self.kv_head = cast("torch.fx.Node", None)
-        self.sliding = False
         self.block = cast("torch.fx.Node", None)
+        # set by ``prove``: the keys live in a ring of ``LK`` slots (key ``p`` at slot ``p % LK``), and the queries
+        # see a window of ``W`` keys (a sliding layer has both; ``VARLEN_RANGE`` takes either alone too)
+        self.ring = False
+        self.windowed = False
+        # the segmented form (``SEGMENTS``), set by ``prove`` and ``output``: the root's segment axis, its
+        # ``tile_s.begin``, the query rows ``q_start + tile_m.index`` and the mask of the segment's rows
+        self.segment_block: int | None = None
+        self.segment: torch.fx.Node | None = None
+        self.qrow: torch.fx.Node | None = None
+        self.live: torch.fx.Node | None = None
 
     # ---- leaves
     def tensor(self, value: object, role: str, what: str) -> None:
@@ -273,7 +305,7 @@ class KvAttentionProof:
     def key_slot(self, slot: object) -> None:
         """``slot`` is the key ``tile_n.index`` of the KV loop's tile, modulo ``LK`` on a ring (sliding layers)."""
         key = slot
-        if self.sliding:
+        if self.ring:
             key, ring = node_calling(
                 slot, _aten.remainder.Scalar, 2, "the ring slot"
             ).args
@@ -318,6 +350,43 @@ class KvAttentionProof:
     ) -> None:
         """The root's values of the KV loop's arguments beyond the common ones (``LOOP_ARGS``)."""
 
+    def segment_start(self, value: object, what: str) -> None:
+        """``value`` is the first query row of the program's segment, ``q_start`` (the segmented form)."""
+        raise MatchFailure(what)
+
+    # ---- the segmented form
+    def segment_index(self, value: object, what: str) -> torch.fx.Node:
+        """``value`` is the root's ``tile_s.begin``, the program's segment: the same node wherever it appears."""
+        node = node_calling(value, tile_ops.tile_begin, 1, what)
+        self.block_size(node.args[0], self.segment_block, what)
+        if self.segment is not None:
+            require_same(node, self.segment, what)
+        self.segment = node
+        return node
+
+    def segment_rows(self, value: object, query_block: int, what: str) -> torch.fx.Node:
+        """The query block size of ``value = q_start + tile_m.index``, the segment's rows of the packed step."""
+        for start, index in commuted(value, _aten.add.Tensor, what):
+            try:
+                query = self.block_size(
+                    node_calling(index, tile_ops.tile_index, 1, what).args[0],
+                    query_block,
+                    what,
+                )
+                self.segment_start(start, what)
+                self.qrow = cast("torch.fx.Node", through(value))
+                return query
+            except MatchFailure:
+                continue
+        raise MatchFailure(what)
+
+    def row_mask(self, mask: object, what: str) -> None:
+        """``mask`` is ``live[None, :, None]``: the segment's rows, of the query load and the output store."""
+        live = subscript(mask, [None, ALL, None], what)
+        if self.live is not None:
+            require_same(live, self.live, what)
+        self.live = cast("torch.fx.Node", live)
+
     def output(
         self, stores: Sequence[torch.fx.Node], head_block: int, query_block: int
     ) -> tuple[object, torch.fx.Node, torch.fx.Node]:
@@ -332,17 +401,25 @@ class KvAttentionProof:
             raise MatchFailure(what)
         kv_head = node_calling(store_index[0], tile_ops.tile_begin, 1, what)
         self.block_size(kv_head.args[0], head_block, what)
-        query = self.block_size(store_index[2], query_block, what)
-        o = self.stored(stores[0], "out", [kv_head, ALL, query, ALL], what)
-        return o, kv_head, query
+        if self.segment_block is None:
+            query = self.block_size(store_index[2], query_block, what)
+            o = self.stored(stores[0], "out", [kv_head, ALL, query, ALL], what)
+            return o, kv_head, query
+        # the segmented form: o4[kvh, :, qrow, :] = o, masked to the segment's rows
+        query = self.segment_rows(store_index[2], query_block, what)
+        tensor, got, value, mask = node_calling(stores[0], STORE, 4, what).args
+        self.tensor(tensor, "out", what)
+        require_index(got, [kv_head, ALL, self.qrow, ALL], what)
+        self.row_mask(mask, what)
+        return through(value), kv_head, query
 
     # ---- the KV loop
     def kv_loop(
-        self, loop: ForLoopGraphInfo, kv_head: torch.fx.Node, sliding: bool
+        self, loop: ForLoopGraphInfo, kv_head: torch.fx.Node, windowed: bool
     ) -> None:
-        """The KV loop's body is the source's: the format's scores, the visibility mask, the online exp2 softmax and
-        the PV product with the format's V tile, carrying ``(m, l, acc)``.  Its placeholders are the root loop's
-        arguments (``LOOP_ARGS``)."""
+        """The KV loop's body is the source's: the format's scores, the visibility mask (with the window's test when
+        ``windowed``), the online exp2 softmax and the PV product with the format's V tile, carrying ``(m, l,
+        acc)``.  Its placeholders are the root loop's arguments (``LOOP_ARGS``)."""
         placeholders = [n for n in loop.graph.nodes if n.op == "placeholder"]
         outputs = loop.graph.output_node().args[0]
         if len(placeholders) != len(self.LOOP_ARGS) or not (
@@ -404,7 +481,7 @@ class KvAttentionProof:
             carried(subscript(value, [ALL, None], what), name, what)
 
         what = "the visibility mask"
-        if sliding:
+        if windowed:
             # visible = visible & (key[None, :] > qpos[:, None] - window)
             for causal, window_test in commuted(
                 visible, _aten.bitwise_and.Tensor, what
@@ -450,7 +527,7 @@ class KvAttentionProof:
                 continue
         else:
             raise MatchFailure(what)
-        self.kv_head, self.sliding, self.block = kv_head, sliding, block
+        self.kv_head, self.block = kv_head, block
         self.scores(scores, "the scores")
         # safe_m = torch.where(m_ij > -inf, m_ij, 0.0); alpha = torch.exp2(m_i - safe_m)
         # p = torch.exp2(qk - safe_m[:, None]); l_i = l_i * alpha + torch.sum(p, -1)
@@ -544,10 +621,10 @@ class KvAttentionProof:
         raise MatchFailure(what)
 
     def prove(self, device_ir: DeviceIR) -> bool:
-        """Whether the source's layer is sliding, when ``device_ir`` is the device IR of the source, op for op as it
-        spells it; else raises ``MatchFailure`` naming the value that differs.  The kernel's only side effects are its
-        output stores, in the root, and every other impure node (``fx_side_effects.is_impure_node``) declines the
-        proof (the plan replaces the whole root)."""
+        """Whether the source's layer is sliding (has a window or a ring: ``windowed``, ``ring``), when ``device_ir``
+        is the device IR of the source, op for op as it spells it; else raises ``MatchFailure`` naming the value that
+        differs.  The kernel's only side effects are its output stores, in the root, and every other impure node
+        (``fx_side_effects.is_impure_node``) declines the proof (the plan replaces the whole root)."""
         roots = [g for g in device_ir.graphs if isinstance(g, RootGraphInfo)]
         loops = [g for g in device_ir.graphs if isinstance(g, ForLoopGraphInfo)]
         if len(roots) != 1 or len(loops) != 1 or len(loops[0].block_ids) != 1:
@@ -573,7 +650,12 @@ class KvAttentionProof:
             or root.graph.output_node().args[0] is not None
         ):
             raise MatchFailure("the side effects")
-        head_block, query_block = self.grid
+        if self.SEGMENTS and len(self.grid) == 3:
+            head_block, self.segment_block, query_block = self.grid
+        elif len(self.grid) == 2:
+            head_block, query_block = self.grid
+        else:
+            raise MatchFailure("the root grid")
         o, kv_head, query = self.output(stores, head_block, query_block)
         acc_out, l_out = self.attention_output(o, query, "the output")
         # acc and l come out of the one KV loop: (m, l, acc) = loop(start, end, ..., m, l, acc)
@@ -627,7 +709,18 @@ class KvAttentionProof:
         loaded = view.args[0]
         if self.QUERY_DTYPE is not None:
             loaded = operand(loaded, CONVERT, what, self.QUERY_DTYPE)
-        self.load(loaded, "q", [kv_head, ALL, query, ALL], what)
+        if self.segment_block is None:
+            self.load(loaded, "q", [kv_head, ALL, query, ALL], what)
+        else:
+            # the segment's rows q4[kvh, :, qrow, :], masked to them
+            tensor, got, mask, policy = node_calling(
+                loaded, memory_ops.load, 4, what
+            ).args
+            self.tensor(tensor, "q", what)
+            require_index(got, [kv_head, ALL, self.qrow, ALL], what)
+            if policy is not None:
+                raise MatchFailure(what)
+            self.row_mask(mask, what)
         # qpos = q_offset + tile_m.index
         what = "the query positions"
         for offset, index in commuted(qpos, _aten.add.Tensor, what):
@@ -681,59 +774,103 @@ class KvAttentionProof:
                 continue
         else:
             raise MatchFailure(what)
-        sliding = not is_call(through(kv_len), _aten.clamp_max.default)
-        if sliding:
-            self.kv_end(kv_len, what)
-            # start = torch.clamp(torch.maximum(q_offset + tile_m.begin - window + 1, kv_len - lk), min=0)
-            oldest = operand(start, _aten.clamp_min.default, what, 0)
-            for window_start, ring_start in commuted(
-                oldest, _aten.maximum.default, what
-            ):
-                try:
-                    shifted = node_calling(
-                        operand(window_start, _aten.add.Tensor, what, 1),
-                        _aten.sub.Tensor,
-                        2,
-                        what,
-                    )
-                    first_query(shifted.args[0])
-                    self.constant(shifted.args[1], "W", what)
-                    kept = node_calling(ring_start, _aten.sub.Tensor, 2, what)
-                    require_same(kept.args[0], kv_len, what)
-                    self.constant(kept.args[1], "LK", what)
-                    break
-                except MatchFailure:
-                    continue
+
+        def window_start(value: object) -> None:
+            # q_offset + tile_m.begin - window + 1
+            shifted = node_calling(
+                operand(value, _aten.add.Tensor, what, 1), _aten.sub.Tensor, 2, what
+            )
+            first_query(shifted.args[0])
+            self.constant(shifted.args[1], "W", what)
+
+        def ring_start(value: object) -> None:
+            # kv_len - lk
+            kept = node_calling(value, _aten.sub.Tensor, 2, what)
+            require_same(kept.args[0], kv_len, what)
+            self.constant(kept.args[1], "LK", what)
+
+        zeros = through(start)
+        if (
+            is_call(zeros, _aten.full.default)
+            and cast("torch.fx.Node", zeros).args[:2] == ([], 0)
+            and cast("torch.fx.Node", zeros).kwargs.get("dtype") == torch.int32
+        ):
+            # start = torch.zeros_like(end): a global layer, its kv_len clamped to lk (a flat cache of lk positions)
+            # unless the source addresses its keys through run-time vectors
+            if self.VARLEN_RANGE:
+                self.kv_end(kv_len, what)
             else:
-                raise MatchFailure(what)
+                clamp = node_calling(kv_len, _aten.clamp_max.default, 2, what)
+                self.kv_end(clamp.args[0], what)
+                self.constant(clamp.args[1], "LK", what)
         else:
-            clamp = node_calling(kv_len, _aten.clamp_max.default, 2, what)
-            self.kv_end(clamp.args[0], what)
-            self.constant(clamp.args[1], "LK", what)
-            # start = torch.zeros_like(end)
-            zeros = through(start)
-            if not (
-                is_call(zeros, _aten.full.default)
-                and cast("torch.fx.Node", zeros).args[:2] == ([], 0)
-                and cast("torch.fx.Node", zeros).kwargs.get("dtype") == torch.int32
-            ):
+            self.kv_end(kv_len, what)
+            # start = torch.clamp(torch.maximum(q_offset + tile_m.begin - window + 1, kv_len - lk), min=0); with
+            # VARLEN_RANGE also the window's start or the ring's alone
+            oldest = operand(start, _aten.clamp_min.default, what, 0)
+            proved = self._key_start(oldest, window_start, ring_start, what)
+            if proved is None:
                 raise MatchFailure(what)
-        self.kv_loop(loop, kv_head, sliding)
-        if sliding and self.constants.get("W", 0) <= 0:
+            self.windowed, self.ring = proved
+        self.kv_loop(loop, kv_head, self.windowed)
+        if self.windowed and self.constants.get("W", 0) <= 0:
             raise MatchFailure("the window")
-        return sliding
+        if self.ring and self.constants.get("LK", 0) <= 0:
+            raise MatchFailure("the ring")
+        return self.windowed or self.ring
+
+    def _key_start(
+        self,
+        oldest: object,
+        window_start: Callable[[object], None],
+        ring_start: Callable[[object], None],
+        what: str,
+    ) -> tuple[bool, bool] | None:
+        """``(windowed, ring)`` of the form of the key range's start ``clamp(oldest, min=0)`` that ``oldest`` takes:
+        ``max(window start, ring start)`` or, with ``VARLEN_RANGE``, either start alone; None for none of them.  A
+        form that does not match leaves the constants as they were."""
+        try:
+            orders = commuted(oldest, _aten.maximum.default, what)
+        except MatchFailure:
+            orders = ()
+
+        def both(window_side: object, ring_side: object) -> Callable[[], None]:
+            def form() -> None:
+                window_start(window_side)
+                ring_start(ring_side)
+
+            return form
+
+        forms: list[tuple[Callable[[], object], tuple[bool, bool]]] = [
+            (both(w, r), (True, True)) for w, r in orders
+        ]
+        if self.VARLEN_RANGE:
+            forms += [
+                (functools.partial(window_start, oldest), (True, False)),
+                (functools.partial(ring_start, oldest), (False, True)),
+            ]
+        for form, proved in forms:
+            saved = dict(self.constants)
+            try:
+                form()
+            except MatchFailure:
+                self.constants = saved
+                continue
+            return proved
+        return None
 
 
-def kv_attention_candidate(device_ir: DeviceIR) -> bool:
-    """``device_ir`` may be a KV-cache prefill attention source for SM120: the target is SM120 and the device IR is
-    one root over a two-axis grid (kv heads x query positions) and one more graph (the KV loop)."""
+def kv_attention_candidate(device_ir: DeviceIR, *, allow_sm89: bool = False) -> bool:
+    """``device_ir`` may be a KV-cache prefill attention source for SM120: the target is SM120 (or, with
+    ``allow_sm89``, SM89) and the device IR is one root over a two-axis grid (kv heads x query positions), or a
+    three-axis one (kv heads x segments x query positions: the segmented form), and one more graph (the KV loop)."""
     capability = CompileEnvironment.current().config_spec.target_device_capability
     return not (
         capability is None
-        or capability[0] != 12
+        or (capability[0] != 12 and not (allow_sm89 and capability == (8, 9)))
         or len(device_ir.root_ids) != 1
         or len(device_ir.grid_block_ids) != 1
-        or len(device_ir.grid_block_ids[0]) != 2
+        or len(device_ir.grid_block_ids[0]) not in (2, 3)
         or len(device_ir.graphs) != 2
     )
 
@@ -755,11 +892,25 @@ def canonical_kv_grid(
     hkv: int,
     lq: int | torch.SymInt,
     resolve: Callable[[object], int | None],
+    segments: int | None = None,
 ) -> bool:
     """The root grid covers kv heads x query positions from 0, ``[hkv, lq]``, with one kv head per program
-    (``kvh = tile_h.begin``).  A symbolic ``lq`` (a runtime query length) must be the query axis' extent itself."""
+    (``kvh = tile_h.begin``), or with ``segments`` the segmented form's kv heads x segments x query positions,
+    ``[hkv, segments, lq]``, with one segment per program too.  A symbolic ``lq`` (a runtime query length) must be
+    the query axis' extent itself."""
     env = CompileEnvironment.current()
-    head_axis, query_axis = device_ir.grid_block_ids[0]
+    axes = device_ir.grid_block_ids[0]
+    if len(axes) != (2 if segments is None else 3):
+        return False
+    head_axis, query_axis = axes[0], axes[-1]
+    if segments is not None:
+        segment_block = env.block_sizes[axes[1]]
+        if not (
+            isinstance(segment_block.block_size_source, FixedBlockSizeSource)
+            and segment_block.block_size_source.value == 1
+            and resolve(segment_block.numel) == segments
+        ):
+            return False
     head_block = env.block_sizes[head_axis]
     query_numel = env.block_sizes[query_axis].numel
     if isinstance(lq, torch.SymInt):

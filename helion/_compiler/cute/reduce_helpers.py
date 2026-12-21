@@ -8,6 +8,7 @@ import cutlass.cute as cute
 
 from .device.sync import store_shared_remote_f32
 from .device.sync import store_shared_remote_f32x2
+from .device.sync import store_shared_remote_i64
 from .reduce_routing import cooperative_column_share
 from .reduce_routing import cooperative_column_slots
 from .reduce_routing import use_interleaved_shared_reduce
@@ -1198,6 +1199,18 @@ def _cute_argreduce_index(
     )
 
 
+def _cluster_exchange_slot_bytes(dtype: type) -> int:
+    """Bytes of one partial of ``dtype`` in a cluster exchange's receive
+    buffer, which is what its remote store adds to the mbarrier's
+    transaction count: Float32 (``store_shared_remote_f32``) or Int64
+    (``store_shared_remote_i64``)."""
+    if dtype is cutlass.Float32:
+        return 4
+    if dtype is cutlass.Int64:
+        return 8
+    raise TypeError(f"no cluster exchange for partials of {dtype}")
+
+
 @cute.jit
 def _cute_grouped_reduce_cluster_body(
     input_value: cute.Numeric,
@@ -1217,23 +1230,24 @@ def _cute_grouped_reduce_cluster_body(
     Every warp's partial is warp-reduced, then pushed into EVERY peer CTA's
     SMEM receive buffer with ``st.async`` + an mbarrier transaction count;
     after the mbarrier wait each CTA folds all ``warps * cluster_n``
-    partials locally.  Small exchanges fold them in every thread (a sum in
-    the tree order of ``_cute_tree_fold``, an extremum in slot order); larger
-    exchanges distribute the slots over warp lanes and finish with a warp
-    reduction.
+    partials locally.  Small exchanges fold them in every thread (a float
+    sum in the tree order of ``_cute_tree_fold``, an integer sum or an
+    extremum in slot order); larger exchanges distribute the slots over warp
+    lanes and finish with a warp reduction.
     Each (textual) call site must execute exactly once per kernel — the
     mbarrier is single-phase.
 
-    ``buf_ptr`` (``warps * cluster_n`` Float32 slots) and ``mbar_ptr`` (one
-    Int64 mbarrier, arrival count 1) must be allocated and initialized in
-    the kernel preamble, followed by ``mbarrier_init_fence`` +
-    ``cluster_arrive_relaxed`` + ``cluster_wait`` so peers' barriers are
+    ``buf_ptr`` (``warps * cluster_n`` slots of ``identity``'s dtype) and
+    ``mbar_ptr`` (one Int64 mbarrier, arrival count 1) must be allocated and
+    initialized in the kernel preamble, followed by ``mbarrier_init_fence``
+    + ``cluster_arrive_relaxed`` + ``cluster_wait`` so peers' barriers are
     live before the first remote store (the device-function codegen emits
     this once for all sites).
 
-    ``identity``'s dtype must be Float32: the exchange buffers every partial
-    as Float32, and the emitters of a cluster reduce refuse any other
-    accumulator dtype.
+    ``identity``'s dtype must be Float32 or Int64: the exchange stores every
+    partial as that type (four or eight bytes of the transaction count), and
+    the emitters of a cluster reduce refuse any other accumulator dtype
+    (``CLUSTER_EXCHANGE_DTYPES``).
     """
     warps = group_span // 32
     slots = warps * cluster_n
@@ -1241,18 +1255,30 @@ def _cute_grouped_reduce_cluster_body(
     mbar = mbar_ptr
     warp_partial = warp_op(input_value, threads_in_group=32)
     rank = cutlass.Int32(cute.arch.block_idx_in_cluster())
-    warp = lane_var // 32
-    lane = lane_var % 32
+    # The lane has the kernel's index type, which can be Int64; the peer rank
+    # of a remote store is a 32-bit operand (``mapa.shared::cluster.u32``).
+    lane32 = cutlass.Int32(lane_var)
+    warp = lane32 // 32
+    lane = lane32 % 32
+    slot_bytes = _cluster_exchange_slot_bytes(type(identity))
     if warp == 0:
         with cute.arch.elect_one():
-            cute.arch.mbarrier_arrive_and_expect_tx(mbar, slots * 4)
+            cute.arch.mbarrier_arrive_and_expect_tx(mbar, slots * slot_bytes)
     if lane < cluster_n:
-        store_shared_remote_f32(
-            cutlass.Float32(warp_partial),
-            buf.iterator + (rank * warps + warp),
-            mbar,
-            lane,
-        )
+        if cutlass.const_expr(slot_bytes == 8):
+            store_shared_remote_i64(
+                cutlass.Int64(warp_partial),
+                buf.iterator + (rank * warps + warp),
+                mbar,
+                lane,
+            )
+        else:
+            store_shared_remote_f32(
+                cutlass.Float32(warp_partial),
+                buf.iterator + (rank * warps + warp),
+                mbar,
+                lane,
+            )
     cute.arch.mbarrier_wait(mbar, phase=0)
     result = identity
     if cutlass.const_expr(slots <= 8):
@@ -1284,7 +1310,8 @@ def _cute_grouped_reduce_cluster(
     cluster_n: int,
     fp32_redux: bool = False,
 ) -> cute.Numeric:
-    # The exchange buffers Float32 partials: no product form.
+    # The exchange carries fp32 or int64 partials of a sum, max or min: no
+    # product form.
     warp_op, combine = _resolve_ops(
         reduction_type, fp32_redux=fp32_redux, allowed=("sum", "max", "min")
     )

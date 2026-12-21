@@ -48,6 +48,19 @@ def row_sum(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=False)
+def double_first_four(x: torch.Tensor) -> torch.Tensor:
+    """Each row's first four elements doubled, one ``hl.static_range`` step
+    an element: a straight-line run whose alignment reads ``x``'s row
+    stride, its run-time width (``lane_vectors.vector_straight_runs``)."""
+    m, _ = x.size()
+    out = torch.empty([m, 4], dtype=x.dtype, device=x.device)
+    for tm in hl.tile(m):
+        for v in hl.static_range(4):
+            out[tm, v] = x[tm, v] * 2
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
 def matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
     n = y.size(1)
@@ -500,6 +513,22 @@ class TestGuards(unittest.TestCase):
         sizes = _capture(kernel, args, config).to_mlx(init_value=None).runtime_sizes
         assert sizes is not None
         return sizes.guards
+
+    def test_runs_keep_the_strides_they_read(self) -> None:
+        """A straight-line run whose alignment reads ``x``'s row stride, its
+        run-time width, keeps that stride modulo four: the export refuses a
+        width whose rows the run's vectors would read misaligned.  Its step,
+        ``x``'s unit stride at every size, takes no guard."""
+        x = torch.randn(13, 1000).bfloat16()
+        launch = _capture(double_first_four, (x,), helion.Config(block_sizes=[16]))
+        self.assertIn("_helion_vrun4_at(", launch.source)
+        self.assertEqual(launch.msl.baked_reads, (("x_stride_0", 4), ("x_stride_1", 0)))
+        sizes = launch.to_mlx(init_value=None).runtime_sizes
+        assert sizes is not None
+        self.assertIn(("eq", ("mod", ("size", "x", 1), 4), 0), sizes.guards)
+        sizes.at({"x": (9, 1004)})
+        with self.assertRaisesRegex(ValueError, "'eq'"):
+            sizes.at({"x": (9, 1002)})
 
     def test_nonempty_and_index_width(self) -> None:
         """Every tensor argument is nonempty, and the kernel's 32-bit

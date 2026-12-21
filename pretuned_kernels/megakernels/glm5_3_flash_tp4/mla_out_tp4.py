@@ -48,6 +48,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
@@ -138,6 +139,7 @@ def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
@@ -373,8 +375,10 @@ def mk_config(bound) -> helion.Config:
     warp-specialized; the all-reduce in band (Lamport). No tensor-memory prefetch:
     at T=6 with raw combs (as served), cold, W_UV's tail gains nothing and W_UV's
     and o_proj's together cost 6%."""
+    # (Imported here, below the kernel: its source lines stay put.)
+    from pretuned_kernels.megakernels._ring_config import lamport_transports
+
     fields = ring_config_fields(bound, RING_LOADS)
-    default = bound.config_spec.default_config().config
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
@@ -383,8 +387,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_inband_protocol=["lamport"]
-        * len(default.get("cross_loop_inband_protocol", [])),
+        cross_loop_transport=lamport_transports(bound),
     )
 
 
@@ -478,7 +481,7 @@ def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
 
 def compile_kernel(args: tuple):
     """``glmf_mla_out_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_mla_out_tp4, mk_config, args)
+    return compiled(glmf_mla_out_tp4, mk_config, args)
 
 
 def _args(w, c, partial, mhc, out, group_name, raw=False) -> tuple:

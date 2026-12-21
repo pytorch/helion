@@ -3,7 +3,9 @@
 This module holds the small set of runtime symbols that Helion's *generated*
 Triton code depends on at execution time:
 
-* :func:`default_launcher` -- invokes a compiled ``triton.jit`` kernel.
+* :func:`default_launcher` -- invokes a compiled ``triton.jit`` kernel
+  (a plain launch of a specialization seen before without
+  ``JITFunction.run``: ``_CachedLaunches``).
 * :func:`get_num_sm` -- persistent-kernel grid size (host statement).
 * :func:`set_triton_allocator` -- installs the scratch allocator used by TMA /
   tensor-descriptor kernels (device-function prefix statement).
@@ -22,20 +24,29 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import functools
 import importlib
 import math
+import operator
 import threading
+import types
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 import weakref
 
 import torch
 
+# Inline rather than helion._compat: this module must stay importable when
+# exported verbatim into a standalone AOT kernel (see the module docstring).
+_IS_HIP = torch.version.hip is not None
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from types import ModuleType
+    from typing import Any
 
 try:
     import triton
@@ -87,6 +98,18 @@ else:
         pass
 
 
+# The SM and XCD counts of each indexed CUDA (and ROCm) device: the generated
+# host code of a persistent or ``xcd_remap`` config asks on every launch, and
+# reading device properties costs microseconds (reading a ``torch.device``'s
+# type alone takes 0.16 us; its hash and index are cheap).  A device's counts
+# do not change within a process.  Only torch's own queries are memoized: one
+# patched in their place (a test faking a device) answers every time.
+_CUDA_PROPERTIES = torch.cuda.get_device_properties
+_CUDA_IS_AVAILABLE = torch.cuda.is_available
+_CUDA_SM_COUNTS: dict[torch.device, int] = {}
+_CUDA_XCD_COUNTS: dict[torch.device | int, int] = {}
+
+
 def get_num_sm(
     device: torch.device, *, reserved_sms: int = 0, cluster_size: int = 1
 ) -> int:
@@ -108,24 +131,33 @@ def get_num_sm(
         for any reserved SMs. Always at least 1, and at least one whole
         cluster.
     """
+    if (
+        cluster_size <= 1
+        and type(device) is torch.device
+        and torch.cuda.get_device_properties is _CUDA_PROPERTIES
+        and (memoized := _CUDA_SM_COUNTS.get(device)) is not None
+    ):
+        return memoized if reserved_sms <= 0 else max(memoized - reserved_sms, 1)
     available_sms: int
-    assert device.type in [
+    device_type = device.type
+    assert device_type in [
         "cuda",
         "xpu",
         "mtia",
         "mps",
     ], "TODO: implement for other devices"
     check_cluster_device(device, cluster_size)
-    if device.type == "cuda":
-        available_sms = torch.cuda.get_device_properties(
-            device.index
-        ).multi_processor_count
+    if device_type == "cuda":
+        query = torch.cuda.get_device_properties
+        available_sms = query(device.index).multi_processor_count
+        if device.index is not None and query is _CUDA_PROPERTIES:
+            _CUDA_SM_COUNTS[device] = available_sms
     # TODO(EikanWang): gpu_subslice_count is an out-of-date term. we change update it to XeCore number.
-    elif device.type == "xpu":
+    elif device_type == "xpu":
         available_sms = torch.xpu.get_device_properties(device.index).gpu_subslice_count
-    elif device.type == "mps":
+    elif device_type == "mps":
         available_sms = torch.backends.mps.get_core_count()
-    elif device.type == "mtia":
+    elif device_type == "mtia":
         device_props = torch.mtia.get_device_properties(device.index)
         if "max_grid_height" in device_props and "max_grid_width" in device_props:
             available_sms = (
@@ -179,6 +211,25 @@ def get_num_xcd(device: torch.device | int | None = None) -> int:
     disables xcd_remap -- for unknown architectures or a CU count that does not
     look like an integer number of XCDs.
     """
+    # An indexed device's count, once a process (``_CUDA_XCD_COUNTS``): the
+    # generated host code of an ``xcd_remap`` config asks on every launch.
+    if (
+        (
+            type(device) is int
+            or (type(device) is torch.device and device.index is not None)
+        )
+        and torch.cuda.get_device_properties is _CUDA_PROPERTIES
+        and torch.cuda.is_available is _CUDA_IS_AVAILABLE
+    ):
+        num_xcd = _CUDA_XCD_COUNTS.get(device)
+        if num_xcd is None:
+            num_xcd = _CUDA_XCD_COUNTS[device] = _query_num_xcd(device)
+        return num_xcd
+    return _query_num_xcd(device)
+
+
+def _query_num_xcd(device: torch.device | int | None) -> int:
+    """``get_num_xcd`` of ``device``, from the device's properties."""
     if not torch.cuda.is_available():
         return 1
     try:
@@ -220,6 +271,7 @@ def default_launcher(
     _persistent_state_process_group_name: str | None = None,
     _persistent_state_rank_digest: str | None = None,
     _persistent_state_rank_shares: tuple[int, ...] = (),
+    _wait_record: tuple[int, int] | None = None,
     _timeline: tuple[int, object] | None = None,
     _timeline_register: Callable[[torch.Tensor], object] | None = None,
     _minimum_resident_programs: int = 0,
@@ -310,6 +362,10 @@ def default_launcher(
                     process_group_name=_persistent_state_process_group_name,
                     shares=_persistent_state_rank_shares,
                 )
+            # A bounded wait (``Settings.wait_deadline_s``): ``_wait_record`` is
+            # (the peer state's slot, its word holding the wait record's address).
+            if _wait_record is not None and slot == _wait_record[0]:
+                _bind_wait_record(cast("torch.Tensor", state_args[0]), _wait_record[1])
             # A megakernel_timeline launch: ``_timeline`` is (its state slot, the
             # compiler's metadata); helion.runtime's launcher also passes
             # ``_timeline_register``, which takes the slot's buffer (standalone
@@ -387,10 +443,643 @@ def default_launcher(
                 # Restore what Triton compiled, which the checks above read
                 # (Triton reads the metadata as it launches).
                 compiled_kernel.packed_metadata = metadata  # type: ignore[union-attr]
-    return triton_kernel.run(  # type: ignore[union-attr]
-        *args,
-        **run_kwargs,
+    # Dynamo traces run itself: a launch it captures takes no cached kernel.
+    # A warmup compiles and launches nothing: a cached kernel would launch.
+    launches = (
+        None
+        if run_kwargs["warmup"] or torch.compiler.is_compiling()
+        else _cached_launches(triton_kernel)
     )
+    if launches is None:
+        return triton_kernel.run(  # type: ignore[union-attr]
+            *args,
+            **run_kwargs,
+        )
+    return launches.launch(
+        triton_kernel,
+        grid,
+        args,
+        run_kwargs,
+        (num_warps, num_stages, launch_cooperative_grid, ptx_options, *kwargs.items()),
+    )
+
+
+# Cached plain launches.  ``JITFunction.run`` binds and specializes every
+# argument of every launch (on ROCm a callback into Python reads each
+# tensor's storage), which costs several times the launch itself.  The plain
+# launches of a ``triton.jit`` function keep the compiled kernel each one
+# selected, keyed by what run specializes it on, and launch it directly the
+# next time: ``_CachedLaunches``.
+
+# Every name ``JITFunction.run`` reads in the Triton releases whose run this
+# reproduces.  A Triton whose run reads anything else (a new knob, hook or
+# check) keeps launching through it.
+_RUN_NAMES = frozenset(
+    {
+        "RuntimeError",
+        "_do_compile",
+        "_pack_args",
+        "active",
+        "add_stages_inspection_hook",
+        "append",
+        "callable",
+        "compilation",
+        "compute_cache_key",
+        "debug",
+        "device_caches",
+        "driver",
+        "fpsan_homomorphic_casts",
+        "function",
+        "get",
+        "get_current_device",
+        "get_current_stream",
+        "instrumentation_mode",
+        "items",
+        "knobs",
+        "launch_enter_hook",
+        "launch_exit_hook",
+        "launch_metadata",
+        "len",
+        "object",
+        "packed_metadata",
+        "pre_run_hooks",
+        "run",
+        "runtime",
+        "str",
+        "used_global_vals",
+        "values",
+    }
+)
+
+# The knobs that run adds to the options it keys a kernel by.
+_RUN_OPTION_KNOBS = (
+    "runtime.debug",
+    "compilation.instrumentation_mode",
+    "compilation.fpsan_homomorphic_casts",
+)
+
+# The most launch keys a function keeps for a device; past them, launches of
+# keys not kept go through run.
+_CACHED_LAUNCH_KEYS = 64
+
+# The names ``HIPLauncher.__call__`` (with the functions it defines) reads in
+# the Triton releases whose launcher a cached launch calls past
+# (``_direct_launch``): 3.8 and 3.9 read all of them.
+_HIP_LAUNCHER_NAMES = frozenset(
+    {
+        "_allocation",
+        "_allocator",
+        "_profile_allocator",
+        "active",
+        "allocate_default_profile_scratch",
+        "arg_annotations",
+        "driver",
+        "get",
+        "global_scratch_align",
+        "global_scratch_size",
+        "has_profile_allocator",
+        "kernel_signature",
+        "launch",
+        "launch_cooperative_grid",
+        "profile_scratch_align",
+        "profile_scratch_size",
+        "runtime",
+        "triton",
+        "warp_size",
+    }
+)
+
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_INT64_MAX = 2**63 - 1
+
+
+class _LaunchRuntime(NamedTuple):
+    """What the cached launches take from the installed Triton
+    (``_launch_runtime``)."""
+
+    jit_function: type
+    compiled_kernel: type
+    driver: object
+    knobs: object
+    # The values of ``_RUN_OPTION_KNOBS`` (those of this Triton), in one call.
+    option_knobs: Callable[[object], object]
+    # The type of the launch hooks' default (``knobs.HookChain``: a chain of
+    # hooks, empty until one is added; older releases' default is None).
+    hook_chain: type
+    # ROCm's launcher class, where a cached launch calls past it
+    # (``_direct_launch``).
+    hip_launcher: type | None
+
+
+def _launch_runtime() -> _LaunchRuntime | None:
+    """The installed Triton's ``_LaunchRuntime``, or None where its
+    ``JITFunction.run`` is not one the cached launches reproduce.
+
+    The answer is for the run installed now (``_launch_runtime_of``): a run
+    patched in for a while (a test's CPU interpreter) is answered for itself,
+    and the run put back is inspected again.  A function keeps the answer of
+    its first launch (``_cached_launches``)."""
+    if triton is None:
+        return None
+    try:
+        from triton.runtime.jit import JITFunction
+    except ImportError:
+        return None
+    return _launch_runtime_of(JITFunction.run)
+
+
+@functools.lru_cache(1)
+def _launch_runtime_of(run: object) -> _LaunchRuntime | None:
+    """``_launch_runtime`` where ``run`` is ``JITFunction.run``."""
+    try:
+        from triton import knobs
+        from triton.compiler.compiler import CompiledKernel
+        from triton.runtime.driver import driver
+        from triton.runtime.jit import JITFunction
+    except ImportError:
+        return None
+    # A run patched in may be any callable (a mock), of no code to read.
+    code = getattr(run, "__code__", None)
+    if code is None or not set(code.co_names) <= _RUN_NAMES:
+        return None
+    # On ROCm, whether a tensor is within 2 GB is part of its specialization
+    # only while buffer operations are on.
+    wanted = (
+        *_RUN_OPTION_KNOBS,
+        *(("amd.use_buffer_ops",) if torch.version.hip else ()),
+    )
+    names = []
+    for name in wanted:
+        group, knob = name.split(".")
+        if hasattr(getattr(knobs, group, None), knob):
+            names.append(name)
+    return _LaunchRuntime(
+        JITFunction,
+        CompiledKernel,
+        driver,
+        knobs,
+        operator.attrgetter(*names) if names else lambda _knobs: (),
+        getattr(knobs, "HookChain", type(None)),
+        _hip_launcher(),
+    )
+
+
+def _code_names(code: types.CodeType) -> set[str]:
+    """The names ``code`` and the functions it defines read."""
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _code_names(const)
+    return names
+
+
+def _hip_launcher() -> type | None:
+    """Triton's ``HIPLauncher`` where its ``__call__`` is one that
+    ``_direct_launch`` reproduces, else None."""
+    if torch.version.hip is None:
+        return None
+    try:
+        from triton.backends.amd.driver import HIPLauncher
+    except ImportError:
+        return None
+    # All of the names and no other: an older launcher reads fewer (3.7's has
+    # no global scratch, and its C launch takes other arguments).
+    if _code_names(HIPLauncher.__call__.__code__) != _HIP_LAUNCHER_NAMES:
+        return None
+    return HIPLauncher
+
+
+def _cached_launches(triton_kernel: object) -> _CachedLaunches | None:
+    """The ``_CachedLaunches`` of ``triton_kernel``: None for an object other
+    than a ``triton.jit`` function of a Triton they support."""
+    try:
+        state = triton_kernel.__dict__
+    except AttributeError:
+        # No triton.jit function (one of slots alone).
+        return None
+    launches = state.get("_helion_cached_launches", _MISSING)
+    if launches is _MISSING:
+        runtime = _launch_runtime()
+        # A subclass's own run (if any) is not the one the launches reproduce.
+        launches = (
+            _CachedLaunches(runtime)
+            if runtime is not None
+            and isinstance(triton_kernel, runtime.jit_function)
+            and type(triton_kernel).run is runtime.jit_function.run
+            else None
+        )
+        state["_helion_cached_launches"] = launches
+    return launches
+
+
+class _CachedLaunches:
+    """The compiled kernels of a ``triton.jit`` function's plain launches, by
+    what ``JITFunction.run`` selects a compiled kernel on: the current device,
+    the launch options (with the knobs and the debug flag run adds to them,
+    and the pipeline hash of a stages-inspection hook, which
+    ``hl.prefetch_code`` installs), and each argument's specialization.
+
+    Run specializes a tensor on its dtype, its 16-byte alignment and, on ROCm
+    with buffer operations, whether its storage is within 2 GB; an integer on
+    being 1, its 16-byte divisibility and its width; a constexpr on its value;
+    a float, a bool and None on their types.  The key of a launch holds all of
+    these (``_arg_key_function``), so a launch of a key seen before selects
+    the compiled kernel run selected then, and launches it as run does (the
+    current stream, the grid, the packed metadata).  Each key is checked
+    against run's own specialization of the arguments that first gave it,
+    and a mismatch (a Triton that specializes on something else) leaves the
+    function to run.
+
+    Run does the work wherever a launch is not plain: a warmup (which
+    launches nothing), pre-run or launch hooks installed (a profiler's), a
+    global that the kernel read no longer equal to the value it was compiled
+    with (rebound, or changed in place), Triton's caches of the device
+    replaced (``device_caches``, which the autotuner's ephemeral cache
+    clears), a grid that is not a sequence (run calls a callable one), an
+    argument of another type than the first launch's, or a key not seen.
+    """
+
+    __slots__ = ("_arg_key", "_devices", "_globals", "_runtime")
+
+    def __init__(self, runtime: _LaunchRuntime) -> None:
+        self._runtime = runtime
+        # ``_arg_key_function`` for the argument types of the first launch:
+        # None before it, False where the cached launches cannot key them.
+        # Written under ``_ARG_KEY_LOCK`` only, and once but for False: a key
+        # does not hold the argument types its function guards, so the keys
+        # kept are all one function's.
+        self._arg_key: Any = None
+        # device -> (Triton's caches of the device, {launch key: (kernel,
+        # ``_direct_launch`` of it)}).
+        self._devices: dict[object, tuple[object, dict[object, object]]] = {}
+        # (namespace, name, value) of each global that the kernels read, with
+        # the copy of its value that Triton compared at the last launch
+        # through run (``used_global_vals``).
+        self._globals: tuple[tuple[dict[str, object], str, object], ...] = ()
+
+    def launch(
+        self,
+        triton_kernel: object,
+        grid: tuple[int, ...],
+        args: tuple[object, ...],
+        run_kwargs: dict[str, object],
+        options: tuple[object, ...],
+    ) -> object:
+        """``triton_kernel.run(*args, **run_kwargs)``, which returns the
+        compiled kernel launched; ``options``: the launch options."""
+        fn: Any = triton_kernel
+        runtime = self._runtime
+        knobs: Any = runtime.knobs
+        arg_key = self._arg_key
+        hooks = knobs.runtime
+        enter = hooks.launch_enter_hook
+        leave = hooks.launch_exit_hook
+        chain = runtime.hook_chain
+        if (
+            not arg_key
+            or fn.pre_run_hooks
+            # A launch hook: None, or a chain (Triton's default) of none.
+            or (enter is not None and (enter.__class__ is not chain or enter.calls))
+            or (leave is not None and (leave.__class__ is not chain or leave.calls))
+        ):
+            return self._run(fn, args, run_kwargs, options)
+        stages = hooks.add_stages_inspection_hook
+        drivers: Any = runtime.driver
+        driver = drivers.active
+        device = driver.get_current_device()
+        cached = self._devices.get(device)
+        if cached is None or fn.device_caches.get(device) is not cached[0]:
+            return self._run(fn, args, run_kwargs, options)
+        try:
+            # A grid of one to three dimensions (run also calls a callable).
+            grid_0, grid_1, grid_2 = (*grid, 1, 1)[:3]
+            key = arg_key(args)
+            # Run keys a stages-inspection hook's pipeline by its hash.
+            pipeline = None if stages is None else stages()[1]
+            entry: Any = (
+                None
+                if key is None
+                else cached[1].get(
+                    (key, options, runtime.option_knobs(knobs), fn.debug, pipeline)
+                )
+            )
+        except Exception:
+            # Something the key cannot read or hash: run tells what it is.
+            return self._run(fn, args, run_kwargs, options)
+        if entry is None:
+            return self._run(fn, args, run_kwargs, options)
+        # As run checks them: against the copy each compile made, so that a
+        # value changed in place counts as changed.
+        for namespace, name, value in self._globals:
+            if namespace.get(name, _MISSING) != value:
+                return self._run(fn, args, run_kwargs, options)
+        kernel, direct = entry
+        stream = driver.get_current_stream(device)
+        if direct is None:
+            kernel.run(
+                grid_0,
+                grid_1,
+                grid_2,
+                stream,
+                kernel.function,
+                kernel.packed_metadata,
+                None,
+                None,
+                None,
+                *args,
+            )
+        else:
+            launch, cooperative, warp_size, annotations, signature = direct
+            launch(
+                cooperative,
+                grid_0,
+                grid_1,
+                grid_2,
+                stream,
+                kernel.function,
+                None,
+                None,
+                kernel.packed_metadata,
+                None,
+                None,
+                None,
+                warp_size,
+                annotations,
+                signature,
+                args,
+            )
+        return kernel
+
+    def _run(
+        self,
+        triton_kernel: object,
+        args: tuple[object, ...],
+        run_kwargs: dict[str, object],
+        options: tuple[object, ...],
+    ) -> object:
+        """Launch through run, and keep the kernel it selects where the launch
+        is plain and its key gives what run specialized the arguments on."""
+        fn: Any = triton_kernel
+        if self._arg_key is False:
+            return fn.run(*args, **run_kwargs)
+        runtime = self._runtime
+        knobs: Any = runtime.knobs
+        hooks = knobs.runtime
+        enter = hooks.launch_enter_hook
+        leave = hooks.launch_exit_hook
+        chain = runtime.hook_chain
+        # As ``launch`` checks them; and as run finds them, before it runs: a
+        # hook may change what the launch reads.
+        if (
+            fn.pre_run_hooks
+            or (enter is not None and (enter.__class__ is not chain or enter.calls))
+            or (leave is not None and (leave.__class__ is not chain or leave.calls))
+        ):
+            # Not plain: run alone calls a stages-inspection hook.
+            return fn.run(*args, **run_kwargs)
+        stages = hooks.add_stages_inspection_hook
+        launch_options = (
+            options,
+            runtime.option_knobs(knobs),
+            fn.debug,
+            None if stages is None else stages()[1],
+        )
+        kernel = fn.run(*args, **run_kwargs)
+        if type(kernel) is runtime.compiled_kernel:
+            try:
+                self._remember(fn, args, kernel, launch_options)
+            except Exception:
+                # Keeping it is optional: a launch that ran must not fail here.
+                self._stop()
+        return kernel
+
+    def _stop(self) -> None:
+        """Leave every later launch to run."""
+        with _ARG_KEY_LOCK:
+            self._arg_key = False
+
+    def _remember(
+        self,
+        triton_kernel: object,
+        args: tuple[object, ...],
+        kernel: object,
+        options: tuple[object, object, object, object],
+    ) -> None:
+        """Keep ``kernel``, which run launched with ``args`` and ``options``
+        (the launch options, the knobs run read, the function's debug flag,
+        the stages-inspection hook's pipeline hash), under their key."""
+        fn: Any = triton_kernel
+        runtime = self._runtime
+        driver: Any = runtime.driver
+        device = driver.active.get_current_device()
+        # Triton 3.9's (kernels, keys, target, backend, binder); older
+        # releases' lack the keys.  Those that run took ``kernel`` from: the
+        # autotuner may have replaced them since, in another thread.
+        triton_caches = fn.device_caches.get(device)
+        if triton_caches is None:
+            return
+        # The globals run checked (``used_global_vals``, which Triton replaces
+        # when it hashes the function again): before a kernel is kept, since a
+        # launch that finds it checks them, and also once the keys are full,
+        # for the launches of the keys kept.
+        self._globals = tuple(
+            (namespace, name, value)
+            for (name, _), (value, namespace) in fn.used_global_vals.items()
+        )
+        cached = self._devices.get(device)
+        if (
+            cached is not None
+            and cached[0] is triton_caches
+            and len(cached[1]) >= _CACHED_LAUNCH_KEYS
+        ):
+            # Full: the launches of keys not kept go through run, without
+            # the work of keeping them below.
+            return
+        hip = triton_caches[-3].backend == "hip"
+        arg_key = self._arg_key
+        if arg_key is None:
+            made = _arg_key_function(fn, args, hip) or False
+            with _ARG_KEY_LOCK:
+                # Another thread's first launch may have made one first.
+                arg_key = self._arg_key
+                if arg_key is None:
+                    arg_key = self._arg_key = made
+        if arg_key is False:
+            return
+        # None for arguments of other types than the first launch's: no key,
+        # before the scan below.
+        key = arg_key(args)
+        if key is None or not any(
+            # A copy: another thread may be compiling into the dict.
+            compiled is kernel
+            for compiled in tuple(triton_caches[0].values())
+        ):
+            return
+        knobs: Any = runtime.knobs
+        buffer_ops = hip and bool(knobs.amd.use_buffer_ops)
+        _bound, specialization, _options = triton_caches[-1](*args)
+        if not _specialized_as_keyed(fn, args, specialization, buffer_ops):
+            self._stop()
+            return
+        cached = self._devices.get(device)
+        if cached is None or cached[0] is not triton_caches:
+            cached = self._devices[device] = (triton_caches, {})
+        kernels = cached[1]
+        if len(kernels) < _CACHED_LAUNCH_KEYS:
+            kernels[(key, *options)] = (kernel, _direct_launch(runtime, kernel))
+
+
+_MISSING = object()
+
+# Guards each write of a ``_CachedLaunches._arg_key``.
+_ARG_KEY_LOCK = threading.Lock()
+
+
+def _direct_launch(
+    runtime: _LaunchRuntime, kernel: object
+) -> tuple[object, ...] | None:
+    """What a cached launch of ``kernel`` (loaded) calls in place of its
+    launcher on ROCm: (the C launch, the cooperative flag, the warp size, the
+    argument annotations, the signature), or None to call the launcher.
+
+    ``HIPLauncher.__call__`` allocates a launch's global and profile scratch
+    and passes them to the C launch with its own constants; a kernel that
+    takes no scratch gets None for both, so the launch is that call alone
+    (1.1 us of Python a launch on an MI350)."""
+    launcher: Any = cast("Any", kernel).run
+    if (
+        runtime.hip_launcher is None
+        or type(launcher) is not runtime.hip_launcher
+        or launcher.global_scratch_size
+        or launcher.profile_scratch_size
+    ):
+        return None
+    return (
+        launcher.launch,
+        launcher.launch_cooperative_grid,
+        launcher.warp_size,
+        launcher.arg_annotations,
+        launcher.kernel_signature,
+    )
+
+
+def _arg_key_function(
+    triton_kernel: object, args: tuple[object, ...], hip: bool
+) -> Callable[[tuple[object, ...]], object] | None:
+    """A function of a launch's arguments of the types ``args`` have, which
+    returns what ``JITFunction.run`` specializes ``fn`` on (``_CachedLaunches``),
+    and None for arguments of other types; None where it cannot key them (an
+    argument of another type, a constexpr not a scalar).  A parameter that
+    Triton does not specialize (``do_not_specialize``), or not on its
+    alignment (``do_not_specialize_on_alignment``), is keyed on no more:
+    Helion marks its dynamic sizes so (``triton_do_not_specialize``), and
+    their values would each take one of the keys a function keeps."""
+    params = cast("Any", triton_kernel).params
+    if len(params) != len(args):
+        return None
+    namespace: dict[str, object] = {}
+    guards: list[str] = []
+    parts: list[str] = []
+    for index, (param, arg) in enumerate(zip(params, args, strict=True)):
+        name = f"a{index}"
+        kind = type(arg)
+        namespace[f"t{index}"] = kind
+        guards.append(f"type({name}) is t{index}")
+        specialize = not param.do_not_specialize
+        on_alignment = specialize and not param.do_not_specialize_on_alignment
+        if param.is_constexpr:
+            # The type guard tells 1 from True and 1.0, which hash alike.
+            if kind not in (int, bool, str, type(None)):
+                return None
+            parts.append(name)
+        elif kind is torch.Tensor or kind is torch.nn.Parameter:
+            parts.append(f"{name}.dtype")
+            if on_alignment:
+                parts.append(f"{name}.data_ptr() % 16 == 0")
+            if hip and specialize:
+                parts.append(f"{name}.untyped_storage().nbytes() <= {_INT32_MAX}")
+        elif kind is int:
+            if specialize:
+                parts.append(f"{name} == 1")
+            if on_alignment:
+                parts.append(f"{name} % 16 == 0")
+            parts += (
+                f"{_INT32_MIN} <= {name} <= {_INT32_MAX}",
+                f"{name} <= {_INT64_MAX}",
+            )
+        elif kind not in (float, bool, type(None)):
+            return None
+    if args:
+        names = ", ".join(f"a{index}" for index in range(len(args)))
+        check = f"    {names}, = args\n    if not ({' and '.join(guards)}):\n"
+    else:
+        check = "    if args:\n"
+    source = (
+        f"def arg_key(args):\n{check}        return None\n"
+        f"    return ({''.join(f'{part}, ' for part in parts)})\n"
+    )
+    exec(source, namespace)
+    return cast("Callable[[tuple[object, ...]], object]", namespace["arg_key"])
+
+
+def _specialized_as_keyed(
+    triton_kernel: object,
+    args: tuple[object, ...],
+    specialization: object,
+    buffer_ops: bool,
+) -> bool:
+    """Whether ``specialization``, run's of ``args``, is what the key of
+    ``args`` gives (``_CachedLaunches``)."""
+    if not isinstance(specialization, list) or len(specialization) != len(args):
+        return False
+    params = cast("Any", triton_kernel).params
+    for param, arg, spec in zip(params, args, specialization, strict=True):
+        kind = type(arg)
+        if param.is_constexpr:
+            expected: object = ("constexpr", arg)
+        elif kind is torch.Tensor or kind is torch.nn.Parameter:
+            tensor = cast("torch.Tensor", arg)
+            if not (isinstance(spec, tuple) and len(spec) == 2):
+                return False
+            attributes = None
+            if not param.do_not_specialize:
+                aligned = (
+                    not param.do_not_specialize_on_alignment
+                    and tensor.data_ptr() % 16 == 0
+                )
+                within = buffer_ops and tensor.untyped_storage().nbytes() <= _INT32_MAX
+                attributes = ("D" if aligned else "") + ("S" if within else "")
+            expected = (spec[0], attributes)
+            if not str(spec[0]).startswith("*"):
+                return False
+        elif kind is int:
+            value = cast("int", arg)
+            if value == 1 and not param.do_not_specialize:
+                expected = ("constexpr", 1)
+            else:
+                width = (
+                    "i32"
+                    if _INT32_MIN <= value <= _INT32_MAX
+                    else "i64"
+                    if value <= _INT64_MAX
+                    else "u64"
+                )
+                divisible = (
+                    "D"
+                    if value % 16 == 0 and not param.do_not_specialize_on_alignment
+                    else ""
+                )
+                expected = (width, None if param.do_not_specialize else divisible)
+        elif kind is bool:
+            expected = ("u1", None)
+        elif kind is float:
+            expected = ("fp32", None)
+        else:
+            expected = ("constexpr", None)
+        if spec != expected:
+            return False
+    return True
 
 
 def _check_hip_dispatch(grid: tuple[int, ...], num_ctas: int, num_warps: int) -> None:
@@ -627,6 +1316,37 @@ def _cuda_driver() -> ModuleType:
         ) from error
 
 
+@functools.lru_cache(1)
+def _hip_runtime_library() -> ctypes.CDLL:
+    """``libamdhip64`` as a ``ctypes.CDLL``, resolved through Triton's own
+    driver lookup: the occupancy query below must be asked of the same HIP
+    runtime that loaded the kernel's function handle (a second runtime
+    instance would not own it).  Triton's resolver raises a ``RuntimeError``
+    listing the paths it tried when it cannot locate the library."""
+    from triton.backends.amd.driver import _get_path_to_hip_runtime_dylib
+
+    return ctypes.CDLL(_get_path_to_hip_runtime_dylib())
+
+
+def _hip_occupancy_blocks(function: int, threads: int, shared: int) -> int:
+    """How many CTAs of ``threads`` with ``shared`` dynamic shared memory fit
+    per CU on Triton's ``function``: ``hipModuleOccupancy-
+    MaxActiveBlocksPerMultiprocessor``, the module-kernel occupancy query
+    (Triton's ROCm driver loads kernels as HIP modules, so its handles go to
+    the module variant directly)."""
+    lib = _hip_runtime_library()
+    blocks = ctypes.c_int(0)
+    err = lib.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+        ctypes.byref(blocks),
+        ctypes.c_void_p(function),
+        threads,
+        ctypes.c_size_t(shared),
+    )
+    if err != 0:
+        raise RuntimeError(f"HIP occupancy query failed: error {err}")
+    return blocks.value
+
+
 @contextlib.contextmanager
 def _empty_function(device: torch.device) -> Iterator[object]:
     """``_EMPTY_PTX``'s function on ``device``, allowed all the dynamic shared
@@ -670,8 +1390,28 @@ def check_cluster_device(device: torch.device, cluster_size: int) -> None:
 
 
 def get_cluster_capacity(device: torch.device, cluster_size: int) -> int:
-    """How many CTAs of one an SM fit at once in clusters of ``cluster_size``
-    (a GPC's SMs left over by its clusters stay idle).
+    """How many CTAs of one an SM stay resident at once in clusters of
+    ``cluster_size`` (a GPC's SMs left over by its clusters stay idle), also
+    while the GPU's occupancy drains: a dependent placed as a previous kernel's
+    CTAs leave (a PDL handoff, another stream's kernel finishing) gets its
+    clusters one at a time, and a megakernel whose resident workers wait on
+    unplaced ones never lets them in.
+
+    Clusters of odd size take the count of the next even size,
+    ``maxActiveClusters(c + c % 2)``, a lower bound on the clusters a
+    work-conserving placer keeps co-resident in every release order, given
+    that (1) a cluster lives in one GPC, (2) its CTA pairs take whole TPCs and
+    an odd cluster's last CTA one SM of another, (3) a TPC is 2 SMs, (4) the
+    placer places whenever a cluster fits and (5) each CTA takes an SM (with
+    ``num_sm_multiplier`` > 1 several share one: unproven). Per GPC of T TPCs,
+    clusters of 2m + 1 that leave no room touch at most m + 1 TPCs each and
+    leave at most m whole ones free, so at least floor(T / (m + 1)) stay, the
+    even size's count. The exact worst case is at most one cluster a GPC
+    larger (2 on GB300 at size 3), which no driver query can tell. Even sizes
+    compose from whole TPCs in any order: their empty-GPU count is reached.
+    Measured on GB300 (152 SMs, ``clsweep``): clusters of 3 and 5 failed to
+    co-reside at the driver's count in 267 and 258 of 300 handoffs; 7 and every
+    even size never did.
 
     CuTe asks the same of the driver through cutlass-dsl, which Triton and
     Gluon launches do not need, for clusters of up to 16 CTAs
@@ -684,12 +1424,14 @@ def get_cluster_capacity(device: torch.device, cluster_size: int) -> int:
     if not 1 <= cluster_size <= MAX_CLUSTER_SIZE:
         raise ValueError(f"clusters of {cluster_size} (1 to {MAX_CLUSTER_SIZE})")
     index = torch.cuda.current_device() if device.index is None else device.index
-    return _cluster_capacity(index, cluster_size)
+    paired = cluster_size + cluster_size % 2 if cluster_size > 1 else 1
+    return _cluster_capacity(index, paired) // paired * cluster_size
 
 
 @functools.cache
 def _cluster_capacity(index: int, cluster_size: int) -> int:
-    """``get_cluster_capacity`` of device ``index``."""
+    """The CTAs clusters of ``cluster_size`` keep resident on an idle device
+    ``index`` (``cuOccupancyMaxActiveClusters``)."""
     device = torch.device("cuda", index)
     cuda_driver = _cuda_driver()
     with _empty_function(device) as function:
@@ -900,6 +1642,73 @@ def _get_remote_copy_scratch(
     return scratch
 
 
+# A bounded wait's record (``Settings.wait_deadline_s``): host-mapped pinned
+# uint32 words, one record a device.  Words 0-7 take sgl-nvidia-mega's hop error
+# record layout: [magic, kind, site, rank | peer << 8 | row << 16, epoch,
+# elapsed ms, polled tag, deadline ms] (rank and peer 0xFF: the host knows its
+# rank); word 8 arms it (the waits fault only while it is nonzero).
+WAIT_RECORD_WORDS = 16
+WAIT_RECORD_ARMED = 8
+WAIT_RECORD_MAGIC = 0x48455252
+WAIT_KIND_INBAND_POLL = 5
+# Device index -> (host pointer, device pointer); records are never freed.
+_wait_records: dict[int, tuple[int, int]] = {}
+_wait_records_lock = threading.Lock()
+# (device, state pointer, word) of peer states holding their device's record.
+_bound_wait_records: set[tuple[torch.device, int, int]] = set()
+
+
+def wait_record(device: torch.device | int | None = None) -> tuple[int, int]:
+    """(host pointer, device pointer) of ``device``'s wait record, allocated and
+    zeroed once a process (``cuMemHostAlloc``, portable and device-mapped) and
+    never freed: the host reads it with ``ctypes`` and no CUDA call, so it
+    stays readable after a timed-out wait traps.  Raises if CUDA cannot
+    allocate it."""
+    index = torch.cuda._get_device_index(device, optional=True)
+    with _wait_records_lock:
+        record = _wait_records.get(index)
+        if record is not None:
+            return record
+        with torch.cuda.device(index):
+            torch.cuda.init()
+            torch.cuda.current_stream(index)  # the device's primary context
+            cuda = ctypes.CDLL("libcuda.so.1")
+            host = ctypes.c_void_p()
+            # CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP
+            result = cuda.cuMemHostAlloc(
+                ctypes.byref(host), ctypes.c_size_t(4 * WAIT_RECORD_WORDS), 0x3
+            )
+            if result != 0 or not host.value:
+                raise RuntimeError(f"cuMemHostAlloc of a wait record failed: {result}")
+            ctypes.memset(host.value, 0, 4 * WAIT_RECORD_WORDS)
+            device_ptr = ctypes.c_uint64()
+            result = cuda.cuMemHostGetDevicePointer_v2(
+                ctypes.byref(device_ptr), host, 0
+            )
+            if result != 0:
+                raise RuntimeError(
+                    f"cuMemHostGetDevicePointer of a wait record failed: {result}"
+                )
+        record = _wait_records[index] = (host.value, device_ptr.value)
+        return record
+
+
+def _bind_wait_record(state: torch.Tensor, word: int) -> None:
+    """Store the address of the device's wait record in word ``word`` of a
+    peer state, once (at its first launch, which runs eagerly)."""
+    key = (state.device, state.data_ptr(), word)
+    if key in _bound_wait_records:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Helion binds a bounded wait's record on first use; run the kernel "
+            "once before CUDA graph capture"
+        )
+    _, device_ptr = wait_record(state.device)
+    state.view(torch.int64)[word].fill_(device_ptr)
+    _bound_wait_records.add(key)
+
+
 def _get_persistent_state(
     triton_kernel: object,
     like: torch.Tensor,
@@ -1096,6 +1905,22 @@ def _validate_resident_program_capacity(
     )
     key = (device, num_warps, shared, cluster_size)
     capacity = cache.get(key)
+    if capacity is None and _IS_HIP and cluster_size <= 1:
+        # HIP has no cuda-bindings: ask libamdhip64's occupancy query of the
+        # same runtime that loaded the kernel (Triton's resolver reports the
+        # error, with the paths it tried, if the library cannot be located).
+        # There are no thread block clusters on this target, so this branch
+        # covers its launches.
+        properties = torch.cuda.get_device_properties(device)
+        # The CTA is num_warps wavefronts, 64 lanes each on CDNA: asking
+        # about num_warps * 32 threads would overstate how many CTAs fit
+        # and pass a spin schedule whose consumers outlive their producers.
+        with torch.cuda.device(device):
+            blocks_per_cu = _hip_occupancy_blocks(
+                int(function), num_warps * int(properties.warp_size), shared
+            )
+        capacity = blocks_per_cu * int(properties.multi_processor_count)
+        cache[key] = capacity
     if capacity is None:
         cuda_driver = _cuda_driver()
         if cluster_size > 1:

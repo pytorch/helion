@@ -496,3 +496,398 @@ def test_cuda_second_and_per_lane_fp8_packets_match_scalar(vec_width: int) -> No
     assert "_cute_store_fp8e4m3fn_vec(" in packet_bound.to_code(config)
     packet, _ = packet_bound.compile_config(config)(*args)
     assert torch.equal(packet.view(torch.uint8), scalar.view(torch.uint8))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _quantize_tile_2d(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    rows, cols = x.shape
+    out = torch.empty([rows, cols], dtype=dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([rows, cols]):
+        g = x[tile_m, tile_n].to(torch.float32)
+        out[tile_m, tile_n] = torch.clamp(g, -448.0, 448.0).to(dtype)
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def _quantize_rows_two_tile_loops(
+    y: torch.Tensor, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = y.shape
+    q = torch.empty([rows, cols], dtype=dtype, device=y.device)
+    s_out = torch.empty([rows, 1], dtype=torch.float32, device=y.device)
+    for tile_m in hl.tile(rows):
+        rmax = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(cols):
+            rmax = torch.maximum(
+                rmax, torch.amax(torch.abs(y[tile_m, tile_n].to(torch.float32)), 1)
+            )
+        s = torch.clamp_min(rmax, 1e-12) / 448.0
+        s_out[tile_m, 0] = s
+        for tile_n in hl.tile(cols):
+            g = y[tile_m, tile_n].to(torch.float32)
+            q[tile_m, tile_n] = torch.clamp(g / s[:, None], -448.0, 448.0).to(dtype)
+    return q, s_out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_fp8_tile_2d(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    rows, cols = x.shape
+    for tile_m, tile_n in hl.tile([rows, cols]):
+        out[tile_m, tile_n] = x[tile_m, tile_n]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _quantize_rolled_reduction(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    rows, cols = x.shape
+    out = torch.empty([rows, cols], dtype=dtype, device=x.device)
+    for tile_m in hl.tile(rows):
+        data = x[tile_m, :].to(torch.float32)
+        maximum = torch.clamp(data.abs().amax(-1), min=1.0)
+        out[tile_m, :] = (data / maximum[:, None]).to(dtype)
+    return out
+
+
+def _tile_2d_config(vec_width: int, *, store_policy: str = "default") -> helion.Config:
+    return helion.Config(
+        block_sizes=[1, 128],
+        num_threads=[1, 128 // max(vec_width, 1)],
+        cute_vector_widths=[1, vec_width],
+        cute_lane_layouts=["blocked", "strided"],
+        cute_store_policy=store_policy,
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "vec_width"),
+    [
+        (torch.float8_e4m3fn, 2),
+        (torch.float8_e4m3fn, 4),
+        (torch.float8_e4m3fn, 8),
+        (torch.float8_e4m3fn, 16),
+        (torch.float8_e5m2, 4),
+        (torch.float8_e5m2, 8),
+        (torch.float8_e5m2, 16),
+    ],
+)
+def test_tile_unroll_fp8_store_is_one_packet(
+    dtype: torch.dtype, vec_width: int
+) -> None:
+    args = (torch.empty((37, 128), dtype=torch.bfloat16), dtype)
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_quantize_tile_2d, args)
+        code = bound.to_code(_tile_2d_config(vec_width))
+    helper = (
+        "_cute_store_fp8e4m3fn_vec"
+        if dtype is torch.float8_e4m3fn
+        else "_cute_store_fp8e5m2_vec"
+    )
+    assert code.count(f"{helper}(") == 1, code
+    assert ".store(cutlass.Float8" not in code, code
+    # The list collects the unconverted FP32 lane values so ``_store_fp8_vec``
+    # lowers one vector ``arith.truncf`` instead of per-lane bitcast + shift-OR.
+    assert ".append(cutlass.Float8" not in code, code
+
+
+def test_tile_unroll_fp8_store_streaming_policy_gates_on_16_bytes() -> None:
+    args = (torch.empty((32, 256), dtype=torch.bfloat16), torch.float8_e4m3fn)
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_quantize_tile_2d, args)
+        # 16-byte FP8 packet rewrites under streaming store policy; 8-byte stays plain.
+        stream16 = bound.to_code(_tile_2d_config(16, store_policy="streaming"))
+        assert "_cute_store_fp8e4m3fn_vec_streaming(" in stream16, stream16
+        stream8 = bound.to_code(_tile_2d_config(8, store_policy="streaming"))
+        assert "_cute_store_fp8e4m3fn_vec(" in stream8, stream8
+        assert "_cute_store_fp8e4m3fn_vec_streaming(" not in stream8, stream8
+
+
+def test_resident_two_tile_loop_fp8_row_quant_packs_store_and_reuses_packets() -> None:
+    args = (torch.empty((64, 512), dtype=torch.bfloat16), torch.float8_e4m3fn)
+    with (
+        mock_cuda_unavailable(),
+        forbid_native_compile(),
+        patch(
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+            return_value=232448,
+        ),
+    ):
+        bound = cpu_bind(_quantize_rows_two_tile_loops, args)
+        cfg = helion.Config(
+            block_sizes=[1, 512, 512],
+            num_threads=[1, 64, 64],
+            cute_vector_widths=[1, 8, 8],
+            cute_lane_layouts=["blocked", "strided", "strided"],
+            cute_reduction_sequence="scalar",
+        )
+        code = bound.to_code(cfg)
+    assert "_one_trip_packets_" in code, code
+    assert code.count("_cute_store_fp8e4m3fn_vec(") == 1, code
+    assert ".store(cutlass.Float8" not in code, code
+
+
+@pytest.mark.parametrize(
+    ("dtype", "rows", "cols", "expect_packet"),
+    [
+        (torch.float8_e4m3fn, 16, 256, True),
+        (torch.float8_e5m2, 16, 256, True),
+        (torch.float8_e4m3fn, 1, 260, True),
+        (torch.float8_e4m3fn, 16, 260, False),
+    ],
+)
+def test_looped_reduction_fp8_store_is_one_packet(
+    dtype: torch.dtype, rows: int, cols: int, expect_packet: bool
+) -> None:
+    args = (torch.empty((rows, cols), dtype=torch.bfloat16), dtype)
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_quantize_rolled_reduction, args)
+        spec = bound.config_spec
+        (reduction,) = [
+            block.block_id for block in bound.env.block_sizes if block.reduction
+        ]
+        row_block = min(4, rows)
+        cfg = helion.Config(
+            block_sizes=[row_block],
+            reduction_loops=[128],
+            num_threads=[
+                16 if block == reduction else row_block
+                for block in spec.num_threads.valid_block_ids()
+            ],
+            cute_vector_widths=[
+                8 if block == reduction else 1
+                for block in spec.cute_vector_widths.valid_block_ids()
+            ],
+            cute_lane_layouts=[
+                "strided" if block == reduction else "blocked"
+                for block in spec.cute_lane_layouts.valid_block_ids()
+            ],
+        )
+        code = bound.to_code(cfg)
+    helper = (
+        "_cute_store_fp8e4m3fn_vec"
+        if dtype is torch.float8_e4m3fn
+        else "_cute_store_fp8e5m2_vec"
+    )
+    if expect_packet:
+        assert code.count(f"{helper}(") == 1, code
+        # Aligned straddling tail (rows=1, cols=260) keeps scalar tail fallback.
+        if cols % 8 == 0:
+            assert ".store(cutlass.Float8" not in code, code
+        else:
+            assert ".store(cutlass.Float8" in code, code
+    else:
+        # Row stride 260 is not 8-byte aligned; packet store stays scalar.
+        assert f"{helper}(" not in code, code
+
+
+def test_tile_fp8_e5m2_alignment_specialization_falls_back_on_misaligned_view() -> None:
+    buf_x = torch.empty((16, 136), dtype=torch.float8_e5m2)
+    buf_o = torch.empty((16, 136), dtype=torch.float8_e5m2)
+    aligned_args = (buf_x[:, :128], buf_o[:, :128])
+    misaligned_args = (buf_x[:, 1:129], buf_o[:, 1:129])
+    with mock_cuda_unavailable(), forbid_native_compile():
+        b_aligned = cpu_bind(_copy_fp8_tile_2d, aligned_args)
+        c_aligned = b_aligned.to_code(_tile_2d_config(8))
+        b_misaligned = cpu_bind(_copy_fp8_tile_2d, misaligned_args)
+        c_misaligned = b_misaligned.to_code(_tile_2d_config(8))
+    assert "_cute_store_fp8e5m2_vec(" in c_aligned, c_aligned
+    assert "_cute_store_fp8e5m2_vec(" not in c_misaligned, c_misaligned
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _quantize_rolled_col_reduction(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    rows, cols = x.shape
+    for tile_n in hl.tile(cols):
+        data = x[:, tile_n].to(torch.float32)
+        maximum = torch.clamp(data.abs().amax(0), min=1.0)
+        out[:, tile_n] = (data / maximum[None, :]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_fp8_persistent_rows(
+    x: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = x.shape
+    sums = torch.empty([rows], dtype=torch.float32, device=x.device)
+    for row in hl.tile(rows):
+        columns = hl.arange(cols)
+        vals = x[row, columns]
+        sums[row] = vals.to(torch.float32).sum(-1)
+        out[row, columns] = vals
+    return out, sums
+
+
+def test_looped_reduction_fp8_store_uses_actual_non_trailing_lane_axis() -> None:
+    # Column-major [256, 16] tensors (strides (1, 256)) place the stride-1
+    # reduction axis at subscript position 0 rather than ``len(index_exprs) - 1``.
+    x = torch.empty((16, 256), dtype=torch.bfloat16).t()
+    out = torch.empty((16, 256), dtype=torch.float8_e4m3fn).t()
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_quantize_rolled_col_reduction, (x, out))
+        spec = bound.config_spec
+        (reduction,) = [
+            block.block_id for block in bound.env.block_sizes if block.reduction
+        ]
+        cfg = helion.Config(
+            block_sizes=[4],
+            reduction_loops=[128],
+            num_threads=[
+                16 if block == reduction else 4
+                for block in spec.num_threads.valid_block_ids()
+            ],
+            cute_vector_widths=[
+                8 if block == reduction else 1
+                for block in spec.cute_vector_widths.valid_block_ids()
+            ],
+            cute_lane_layouts=[
+                "strided" if block == reduction else "blocked"
+                for block in spec.cute_lane_layouts.valid_block_ids()
+            ],
+        )
+        code = bound.to_code(cfg)
+    assert code.count("_cute_store_fp8e4m3fn_vec(") == 1, code
+    # The flush pointer must put ``reduction_lane_base_`` on dim 0 (stride[0]),
+    # keeping ``indices_0`` on dim 1 (stride[1]).
+    flush_line = next(
+        line for line in code.splitlines() if "_cute_store_fp8e4m3fn_vec(" in line
+    )
+    assert "reduction_lane_base_" in flush_line.split("out.layout.stride[0]")[0], (
+        flush_line
+    )
+    assert "indices_0" in flush_line.split("out.layout.stride[0]")[1], flush_line
+    # The hoisted column-major load also places the lane base on dim 0.
+    load_line = next(
+        line
+        for line in code.splitlines()
+        if "x.iterator" in line and "VectorType.get([8]" in line
+    )
+    assert "x.layout.stride[0]" in load_line, load_line
+    assert "_pipe_lane_base_" in load_line.split("x.layout.stride[0]")[0] or (
+        "reduction_lane_base_" in load_line.split("x.layout.stride[0]")[0]
+    ), load_line
+    assert "indices_0" in load_line.split("x.layout.stride[0]")[1], load_line
+
+
+def test_e4m3fn_load_copy_uses_bitcast_and_stays_packetized() -> None:
+    x = torch.empty((16, 128), dtype=torch.float8_e4m3fn)
+    out = torch.empty((16, 128), dtype=torch.float8_e4m3fn)
+    with mock_cuda_unavailable(), forbid_native_compile():
+        # Scalar & tile-unroll copy must bitcast raw Uint8 load bits (no uitofp).
+        b_tile = cpu_bind(_copy_fp8_tile_2d, (x, out))
+        c_scalar = b_tile.to_code(_tile_2d_config(1))
+        assert ".bitcast(cutlass.Float8E4M3FN)" in c_scalar, c_scalar
+        assert "cutlass.Float8E4M3FN(load)" not in c_scalar, c_scalar
+        c_vec = b_tile.to_code(_tile_2d_config(8))
+        assert "_cute_store_fp8e4m3fn_vec(" in c_vec, c_vec
+        assert ".bitcast(cutlass.Float8E4M3FN)" in c_vec, c_vec
+        assert "cutlass.Float8E4M3FN(load)" not in c_vec, c_vec
+
+        # Persistent-reduction copy also stays packetized via `_fp8_lane_value`.
+        b_pers = cpu_bind(
+            _copy_fp8_persistent_rows,
+            (x[:, :32].contiguous(), out[:, :32].contiguous()),
+        )
+        c_pers = b_pers.to_code(_config(b_pers, 8))
+        assert "_cute_store_fp8e4m3fn_vec(" in c_pers, c_pers
+        assert ".bitcast(cutlass.Float8E4M3FN)" in c_pers, c_pers
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_unversioned_aot_bundle_declines_input_fp8_store_packets(
+    dtype: torch.dtype,
+) -> None:
+    x = torch.empty((16, 128), dtype=dtype)
+    out = torch.empty((16, 128), dtype=dtype)
+    helper = (
+        "_cute_store_fp8e4m3fn_vec("
+        if dtype is torch.float8_e4m3fn
+        else "_cute_store_fp8e5m2_vec("
+    )
+    with mock_cuda_unavailable(), forbid_native_compile():
+        # Input-backed output tensor declines tile FP8 store packets under
+        # unversioned AOT for every width (alignment rests on input residue).
+        b_in = cpu_bind(_copy_fp8_tile_2d, (x, out))
+        assert helper in b_in.to_code(_tile_2d_config(8))
+        b_in.config_spec.unversioned_aot_bundle = True
+        for vw in (2, 4, 8, 16):
+            assert helper not in b_in.to_code(_tile_2d_config(vw))
+
+        # Fresh compiler-allocated output remains 256-byte aligned and keeps packets.
+        b_alloc = cpu_bind(
+            _quantize_tile_2d, (torch.empty((16, 128), dtype=torch.bfloat16), dtype)
+        )
+        b_alloc.config_spec.unversioned_aot_bundle = True
+        assert helper in b_alloc.to_code(_tile_2d_config(8))
+
+        # Persistent e5m2 store into an input tensor also declines under unversioned AOT.
+        if dtype is torch.float8_e5m2:
+            b_pers = cpu_bind(
+                _copy_fp8_persistent_rows,
+                (x[:, :32].contiguous(), out[:, :32].contiguous()),
+            )
+            assert helper in b_pers.to_code(_config(b_pers, 8))
+            b_pers.config_spec.unversioned_aot_bundle = True
+            assert helper not in b_pers.to_code(_config(b_pers, 8))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize(
+    ("dtype", "vec_widths"),
+    [
+        (torch.float8_e4m3fn, (8, 16)),
+        (torch.float8_e5m2, (8,)),
+    ],
+)
+def test_cuda_tile_and_resident_fp8_packets_match_scalar(
+    dtype: torch.dtype, vec_widths: tuple[int, ...]
+) -> None:
+    x = torch.randn((37, 512), dtype=torch.bfloat16, device=DEVICE) * 8
+    # Compile each width-1 scalar reference once per dtype.
+    scalar_tile = _quantize_tile_2d._bind_isolated((x, dtype))
+    expected_tile = scalar_tile.compile_config(_tile_2d_config(1))(x, dtype)
+
+    cfg_scalar_res = helion.Config(
+        block_sizes=[1, 512, 512],
+        num_threads=[1, 64, 64],
+        cute_vector_widths=[1, 1, 1],
+        cute_lane_layouts=["blocked", "strided", "strided"],
+        cute_reduction_sequence="scalar",
+    )
+    scalar_res = _quantize_rows_two_tile_loops._bind_isolated((x, dtype))
+    q_ref, s_ref = scalar_res.compile_config(cfg_scalar_res)(x, dtype)
+
+    out_ref = torch.empty_like(q_ref)
+    scalar_copy = _copy_fp8_tile_2d._bind_isolated((q_ref, out_ref))
+    scalar_copy.compile_config(_tile_2d_config(1))(q_ref, out_ref)
+
+    vec_tile = _quantize_tile_2d._bind_isolated((x, dtype))
+    vec_res = _quantize_rows_two_tile_loops._bind_isolated((x, dtype))
+    out_got = torch.empty_like(q_ref)
+    vec_copy = _copy_fp8_tile_2d._bind_isolated((q_ref, out_got))
+    for vec_width in vec_widths:
+        actual_tile = vec_tile.compile_config(_tile_2d_config(vec_width))(x, dtype)
+        assert torch.equal(
+            actual_tile.view(torch.uint8), expected_tile.view(torch.uint8)
+        )
+
+        cfg_vec_res = helion.Config(
+            block_sizes=[1, 512, 512],
+            num_threads=[1, 512 // (vec_width * 2), 512 // (vec_width * 2)],
+            cute_vector_widths=[1, vec_width, vec_width],
+            cute_lane_layouts=["blocked", "strided", "strided"],
+            cute_reduction_sequence="scalar",
+        )
+        q_got, s_got = vec_res.compile_config(cfg_vec_res)(x, dtype)
+        assert torch.equal(q_got.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s_got, s_ref)
+
+        out_got.zero_()
+        vec_copy.compile_config(_tile_2d_config(vec_width))(q_ref, out_got)
+        assert torch.equal(out_got.view(torch.uint8), out_ref.view(torch.uint8))

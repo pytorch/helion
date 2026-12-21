@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import itertools
@@ -283,9 +284,26 @@ class _Facts:
         return self.intervals.get(bound, (-math.inf, math.inf))
 
 
+# Modules whose ``alloc_smem`` takes its buffer out of the kernel's dynamic shared
+# memory (the register-MMA runtime's, ``_mma_dag_runtime.alloc_smem``): it counts
+# toward the block's opt-in capacity, not the 48 KiB static limit below sm_90.
+_DYNAMIC_SMEM_MODULES = frozenset({"_helion_mma_dag"})
+# Whether ``_is_alloc_smem`` counts those dynamic allocations (``check_smem_budget``
+# clears it to measure the static allocations alone).
+_COUNT_DYNAMIC_SMEM: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_cute_count_dynamic_smem", default=True
+)
+
+
 def _is_alloc_smem(call: ast.Call) -> bool:
-    """Whether ``call`` is a ``cute.arch.alloc_smem``."""
-    return isinstance(call.func, ast.Attribute) and call.func.attr == "alloc_smem"
+    """Whether ``call`` is a ``cute.arch.alloc_smem`` (or, unless
+    ``_COUNT_DYNAMIC_SMEM`` is cleared, a dynamic-memory ``alloc_smem``)."""
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr == "alloc_smem"):
+        return False
+    return _COUNT_DYNAMIC_SMEM.get() or not (
+        isinstance(call.func.value, ast.Name)
+        and call.func.value.id in _DYNAMIC_SMEM_MODULES
+    )
 
 
 def allocates_smem(call: ast.Call) -> bool:
@@ -1629,9 +1647,26 @@ def check_smem_budget(
         definition, constexpr_values, pid, resident_stages=True
     ).low
     env = CompileEnvironment.current()
-    capacity = target_facts.max_smem_per_block(
-        env.device, env.config_spec.target_device_capability
-    )
+    capability = env.config_spec.target_device_capability
+    capacity = target_facts.max_smem_per_block(env.device, capability)
+    static_limit = target_facts.static_smem_limit(capability)
+    if static_limit is not None and allocated > capacity:
+        # Below sm_90 the 48 KiB cap binds static arrays only: dynamic
+        # allocations count toward the block's opt-in capacity.
+        token = _COUNT_DYNAMIC_SMEM.set(False)
+        try:
+            static = kernel_smem_footprint(
+                definition, constexpr_values, pid, resident_stages=True
+            ).low
+        finally:
+            _COUNT_DYNAMIC_SMEM.reset(token)
+        optin = target_facts.per_cta_smem_capacity_bytes(env.device) or capacity
+        if static <= static_limit and allocated <= optin:
+            return
+        if static > static_limit:
+            allocated, capacity = static, static_limit
+        else:
+            capacity = optin
     if allocated > capacity:
         raise exc.BackendUnsupported(
             "cute",

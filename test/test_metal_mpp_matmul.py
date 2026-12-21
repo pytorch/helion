@@ -48,6 +48,8 @@ from helion._testing.metal import chained_around_another
 from helion._testing.metal import mpp_only
 from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
+from helion._testing.metal import w4a8_rows
+from helion._testing.metal import w4a8_rows_args
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import mixed_dot
@@ -4960,6 +4962,67 @@ class TestMppStaging(_MppCase):
                 )
                 self.assertIn("spaces=[1, 1]", code)
 
+    def test_factored_k_fragments(self) -> None:
+        """:meth:`test_factored_k`'s K held as parts on fragments
+        (``metal_matmul="fragment"``), against float64: a computed lhs from a
+        merged stack, a stacked rhs of 3 parts, two widened views through
+        hl.dot (with a K tail) and torch.addmm, and a stacked rhs beside a
+        NaN-padded widened lhs, on the 8x8 atom and, on an M5, the 16x16
+        atom where the operands are half and the K tiles whole 32-deep
+        steps; there a K of 2 parts takes its permuted order
+        (``FragmentAtom.side_decls``' ``kperm``) and one of 3 its natural
+        order."""
+        f16 = torch.float16
+        x = torch.randn(32, 48, device=DEVICE, dtype=f16)
+        w = torch.randn(96, 40, device=DEVICE, dtype=f16)
+        stacked = torch.stack([x, x * 2], dim=2).reshape(32, 96)
+        a3 = torch.randn(16, 96, device=DEVICE, dtype=f16)
+        bs = [torch.randn(32, 32, device=DEVICE, dtype=f16) for _ in range(3)]
+        rhs3 = torch.stack([bs[0], bs[1], bs[2] * 2], dim=1).reshape(96, 32)
+        a2, w2 = (
+            torch.randn(*s, device=DEVICE, dtype=f16) for s in ((48, 128), (128, 40))
+        )
+        at, wt = (
+            torch.randn(*s, device=DEVICE, dtype=f16) for s in ((16, 74), (74, 64))
+        )
+        ae, be = torch.randn(16, 74, device=DEVICE), torch.randn(37, 40, device=DEVICE)
+        parts = torch.stack([torch.exp(be * 0.1), torch.sigmoid(be)], dim=1)
+        # Kernel, arguments, block sizes, reference, its K's parts, and
+        # whether the 16x16 atom runs it.
+        cases = (
+            (stacked_into_dot, (x, w), [16, 16, 32], _mm(stacked, w), 2, True),
+            (dot_parts_c3, (a3, *bs), [32, 16, 32], _mm(a3, rhs3), 3, True),
+            (dot_two_widened, (a2, w2), [16, 16, 32], _mm(a2, w2), 2, True),
+            (dot_two_widened, (at, wt), [16, 16, 32], _mm(at, wt), 2, True),
+            (addmm_two_widened_root, (a2, w2), [16, 16, 32], _mm(a2, w2), 2, True),
+            (
+                parts_exp_rhs,
+                (_nan_padded(ae), be),
+                [16, 16, 16],
+                _mm(ae, parts.reshape(74, 40)),
+                2,
+                False,
+            ),
+        )
+        for nax in (False, True) if fast_half_inputs() else (False,):
+            for i, (kernel, args, blocks, ref, factor, on_nax) in enumerate(cases):
+                if nax and not on_nax:
+                    # The same 8x8 kernel as the first pass's.
+                    continue
+                config = fragment_config(blocks)
+                with (
+                    self.subTest(kernel=kernel.name, case=i, nax=nax),
+                    fragment_atom(nax),
+                ):
+                    out, _, msl = _run(kernel, args, config, f"fk{int(nax)}{i}")
+                    _close(out, ref)
+                    nax_run = "_nax_op.run(_nax_a, _nax_b, _nax_c);" in msl
+                    self.assertEqual(nax_run, nax)
+                    if not nax_run:
+                        self.assertIn("simdgroup_multiply_accumulate", msl)
+                    permuted = "4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)" in msl
+                    self.assertEqual(permuted, nax_run and factor == 2)
+
     def test_factored_k(self) -> None:
         """A K held as parts beyond int4_gemm: a stacked lhs, c = 3, two
         widened views through hl.dot and torch.addmm (under hl.grid and at
@@ -9460,8 +9523,9 @@ class TestMppSinkStaging(unittest.TestCase):
 class TestMppColonSlices(unittest.TestCase):
     """A ':' slice as an op's M or N, and operands staged over a ':' K
     outside every loop.  A slice holds position ``e`` on thread ``e % T``
-    and slice lane ``e / T`` (a tile holds element ``e`` on thread ``e / L``
-    and lane ``e % L``), so the element loop binds those."""
+    and slice lane ``e / T``, or under ``metal_blocked_slices`` on thread
+    ``e / L`` and lane ``e % L`` as a tile holds its elements, so the
+    element loop binds those."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -9547,8 +9611,8 @@ class TestMppColonSlices(unittest.TestCase):
         )
 
     def test_colon_n(self) -> None:
-        """A ':' N on threads and slice lanes, on threads only, and on one
-        thread's slice lanes, with an N tail."""
+        """A ':' N on threads and slice lanes, strided and blocked, on
+        threads only, and on one thread's slice lanes, with an N tail."""
         p = torch.randn(48, 72, device=DEVICE, dtype=torch.bfloat16)
         for n in (128, 72):
             v = torch.randn(72, n, device=DEVICE, dtype=torch.bfloat16)
@@ -9560,6 +9624,22 @@ class TestMppColonSlices(unittest.TestCase):
                 re.escape("uint3((_e_n % 16)"),
                 r"slice_lane_\d+ = \(_e_n / 16\)",
                 n=n,
+            )
+            lanes = -(-n // 16)
+            self._check(
+                colon_n_kloop,
+                (p, v),
+                helion.Config(
+                    block_sizes=[32, 32],
+                    num_threads=[8, 8],
+                    num_warps=32,
+                    metal_blocked_slices=True,
+                ),
+                _mm(p, v),
+                re.escape(f"uint3((_e_n / {lanes})"),
+                rf"slice_lane_\d+ = \(_e_n % {lanes}\)",
+                n=n,
+                blocked=True,
             )
             self._check(
                 colon_n_kloop,
@@ -11534,6 +11614,22 @@ def _nibble_codes(wpt: torch.Tensor, signed: bool) -> torch.Tensor:
 
 
 @helion.kernel(**S)
+def nibble_centered_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """int8 x centered unsigned 4-bit codes ``(nib - 8)``."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.int32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.int32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(xq[tm, tk], (nib - 8).to(torch.int8).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
 def nibble_int8_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
     """int8 x signed 4-bit codes, unpacked from bytes packed along K
     (wpt [N, K / 2]), accumulated by the op: an int4b view."""
@@ -12004,6 +12100,55 @@ class TestMppNibbles(_MppCase):
 
     @_mpp_4bit_formats
     @_float_bits_fold
+    def test_rows_past_m_change_no_live_row(self) -> None:
+        """At 508 rows, whose last 64-row tile has 60 live ones, the stepped
+        form's rows past M read the loop's last row unmasked
+        (``operand_elements.clamp_past_end``; its gather's words too): every
+        live row is bit for bit the same as at 512 rows, whole tiles, over
+        the same leading rows, with and without a flat threadgroup.  An
+        activation view shifted past its tensor's end keeps its gather's row
+        masks: bit for bit the view form's."""
+        full = w4a8_rows_args(512, device=DEVICE)
+        part = (full[0][:508], full[1][:508], full[2], full[3], full[4][:508])
+        for config in (
+            {
+                "block_sizes": [64, 64],
+                "num_warps": 4,
+                "metal_mpp_stage_nibbles": 3,
+                "metal_mpp_stage_buffers": 2,
+            },
+            {
+                "block_sizes": [64, 64],
+                "num_warps": 4,
+                "metal_mpp_stage_nibbles": 3,
+                "metal_mpp_stage_buffers": 2,
+                "pid_type": "xyz",
+                "loop_orders": [[1, 0]],
+                "metal_flat_threadgroup": True,
+            },
+        ):
+            with self.subTest(config=config):
+                whole, _, _ = _run(w4a8_rows, full, helion.Config(**config))
+                live, code, msl = _run(w4a8_rows, part, helion.Config(**config))
+                self.assertIn("rows=('mask_0', 'indices_0', 'offset_0', 508)", code)
+                self.assertIn(
+                    "_clamped_indices_0 = ((indices_0 < 507) ? indices_0 : 507);", msl
+                )
+                torch.testing.assert_close(live, whole[:508], atol=0, rtol=0)
+        xq = torch.randint(-127, 128, (508, 512), dtype=torch.int8, device=DEVICE)
+        wpt = torch.randint(0, 256, (256, 256), dtype=torch.uint8, device=DEVICE)
+        base = {"block_sizes": [64, 64, 256], "num_warps": 4}
+        view, _, _ = _run(nibble_int8_acc_shifted, (xq, wpt), helion.Config(**base))
+        stepped, _, msl = _run(
+            nibble_int8_acc_shifted,
+            (xq, wpt),
+            helion.Config(**base, metal_mpp_stage_nibbles=3, metal_mpp_stage_buffers=2),
+        )
+        self.assertIn("_g0mk0", msl)
+        torch.testing.assert_close(stepped, view, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    @_float_bits_fold
     def test_stepped_codes_match_the_view(self) -> None:
         """``metal_mpp_stage_nibbles=3`` stages the codes as int8 in its own
         K order and steps each SIMD group's op over its rows, the activation
@@ -12077,6 +12222,118 @@ class TestMppNibbles(_MppCase):
                 if kernel is nibble_int8_acc:
                     ref = _d(xq) @ _nibble_codes(wpt, signed=True).T
                     torch.testing.assert_close(view.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    def test_centered_unsigned_nibbles_and_2d_stepped_grids(self) -> None:
+        """Centered unsigned 4-bit codes ``(nib - 8)`` match exact int64 math
+        under forms 0, 1 and 3 (whole, partial-N and odd-byte partial-K tiles),
+        2-D SIMD-group stepped grids and partial-M tiles with idle-SG skip
+        match exact math at M = 16, 24 and 48, and one compiled versioned
+        stepped kernel handles aligned and unaligned slices with the same
+        strides."""
+        torch.manual_seed(0)
+
+        def ref_centered(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+            n, hk = wpt.shape
+            lo = (wpt.cpu().to(torch.int32) & 0xF) - 8
+            hi = ((wpt.cpu().to(torch.int32) >> 4) & 0xF) - 8
+            w = torch.stack([lo, hi], dim=-1).reshape(n, hk * 2)
+            return (xq.cpu().to(torch.int64) @ w.to(torch.int64).T).to(torch.int32)
+
+        # Whole and partial-N tiles across forms 0, 1 and 3 (buffers 2).
+        for m, k, n in ((64, 512, 128), (64, 512, 100)):
+            xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+            wpt = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE)
+            ref = ref_centered(xq, wpt)
+            for cfg in (
+                helion.Config(block_sizes=[64, 64, 256], num_warps=4),
+                helion.Config(
+                    block_sizes=[64, 64, 256],
+                    num_warps=4,
+                    metal_mpp_stage_nibbles=1,
+                ),
+                helion.Config(
+                    block_sizes=[64, 64, 256],
+                    num_warps=4,
+                    metal_mpp_stage_nibbles=3,
+                    metal_mpp_stage_buffers=2,
+                    metal_flat_threadgroup=True,
+                ),
+            ):
+                out, _, msl = _run(nibble_centered_acc, (xq, wpt), cfg)
+                if cfg.config.get("metal_mpp_stage_nibbles") == 3:
+                    self.assertNotIn("^ 0x88888888u", msl)
+                    self.assertNotIn("_rs_o", msl)
+                    self.assertIn("__builtin_expect(", msl)
+                torch.testing.assert_close(out.cpu(), ref, atol=0, rtol=0)
+
+        # Odd-byte partial-K + partial-N (K=158, 158 % 32 != 0) under form 1.
+        xq_pk = torch.randint(-127, 128, (64, 158), dtype=torch.int8, device=DEVICE)
+        wpt_pk = torch.randint(0, 256, (100, 79), dtype=torch.uint8, device=DEVICE)
+        out_pk, _, _ = _run(
+            nibble_centered_acc,
+            (xq_pk, wpt_pk),
+            helion.Config(
+                block_sizes=[64, 64, 64], num_warps=4, metal_mpp_stage_nibbles=1
+            ),
+        )
+        torch.testing.assert_close(
+            out_pk.cpu(), ref_centered(xq_pk, wpt_pk), atol=0, rtol=0
+        )
+
+        # 2-D SIMD-group grids and partial-M tiles at M = 16, 24, 48.
+        for m, bm, bn, warps in (
+            (16, 16, 64, 2),
+            (16, 32, 64, 4),
+            (24, 32, 64, 4),
+            (24, 32, 32, 2),
+            (48, 64, 64, 4),
+        ):
+            xq = torch.randint(-127, 128, (m, 512), dtype=torch.int8, device=DEVICE)
+            wpt = torch.randint(0, 256, (128, 256), dtype=torch.uint8, device=DEVICE)
+            cfg = helion.Config(
+                block_sizes=[bm, bn, 256],
+                num_warps=warps,
+                metal_mpp_stage_nibbles=3,
+                metal_mpp_stage_buffers=2,
+                metal_flat_threadgroup=True,
+            )
+            out, _, _ = _run(nibble_centered_acc, (xq, wpt), cfg)
+            torch.testing.assert_close(out.cpu(), ref_centered(xq, wpt), atol=0, rtol=0)
+
+        # Same compiled stepped kernel (matching shape & strides) handles
+        # aligned and unaligned slices through the versioned loop.
+        cfg_step = helion.Config(
+            block_sizes=[64, 64, 256],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=2,
+        )
+        wpt = torch.randint(0, 256, (128, 256), dtype=torch.uint8, device=DEVICE)
+        xq_buf = torch.randint(-127, 128, (64, 528), dtype=torch.int8, device=DEVICE)
+        xq_aligned = xq_buf[:, :512]
+        xq_unaligned = xq_buf[:, 1:513]
+        self.assertEqual(xq_aligned.stride(), xq_unaligned.stride())
+        self.assertEqual(xq_aligned.storage_offset() % 16, 0)
+        self.assertNotEqual(xq_unaligned.storage_offset() % 16, 0)
+        compiled = helion.kernel(
+            nibble_centered_acc.fn,
+            backend="metal",
+            static_shapes=True,
+            config=cfg_step,
+        )
+        torch.testing.assert_close(
+            compiled(xq_aligned, wpt).cpu(),
+            ref_centered(xq_aligned, wpt),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            compiled(xq_unaligned, wpt).cpu(),
+            ref_centered(xq_unaligned, wpt),
+            atol=0,
+            rtol=0,
+        )
 
     @_mpp_4bit_formats
     def test_half_by_unsigned_codes(self) -> None:

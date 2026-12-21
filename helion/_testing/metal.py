@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import math
+import re
 from typing import TYPE_CHECKING
+from typing import TypeVar
+from typing import overload
 from unittest import mock
 
 import torch
@@ -16,10 +20,15 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Sequence
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
+    from helion._compiler.metal.metal_jit import LaunchPlan
+    from helion._compiler.metal.metal_jit import _MetalKernel
     from helion.runtime.kernel import BoundKernel
+
+_T = TypeVar("_T")
 
 
 def _load(
@@ -35,20 +44,6 @@ def _load(
     args = kernel.normalize_args(*args)
     code = kernel.bind(args).to_code(config)
     return PyCodeCache.load(code, module_key), code, args
-
-
-def _compiled_msl(module: ModuleType) -> str:
-    """The MSL the generated ``module``'s Metal kernel compiled."""
-    # Imported here, on macOS: Linux CI imports the Metal test modules only to
-    # skip them, and they import metal_jit behind a darwin check.
-    from .._compiler.metal.metal_jit import _MetalKernel
-
-    (msl,) = [
-        obj.msl_source
-        for obj in vars(module).values()
-        if isinstance(obj, _MetalKernel) and obj.msl_source is not None
-    ]
-    return msl
 
 
 @helion.kernel(backend="metal", static_shapes=True, fp_contraction=False)
@@ -202,6 +197,18 @@ def msl_renderer(
     return code, render
 
 
+def direct_argument(index: int) -> Callable[[Sequence[object]], object]:
+    """A source projection of argument ``index`` that carries the index, as
+    the prepared call's projections of direct arguments do
+    (``_helion_arg_index``), for tests of prepared guard factories."""
+
+    def extract(args: Sequence[object]) -> object:  # noqa: FURB118
+        return args[index]
+
+    extract._helion_arg_index = index  # pyrefly: ignore[missing-attribute]
+    return extract
+
+
 def run_with_msl(
     kernel: helion.Kernel,
     args: tuple[object, ...],
@@ -211,12 +218,174 @@ def run_with_msl(
     """Compile and run ``kernel`` on ``args`` at ``config`` (None: as
     ``BoundKernel.to_code`` picks one, the kernel's own config if it has
     one) through the normal Helion pipeline;
-    return its result, its generated Python and the MSL it compiled.  A new
-    ``module_key`` loads a fresh module, whose MSL is generated anew."""
+    return its result, its generated Python and the MSL of the plan the
+    call dispatched, which an earlier call of the module may have compiled.
+    A new ``module_key`` loads a fresh module, whose MSL is generated anew."""
+    # Imported here, on macOS: Linux CI imports the Metal test modules only to
+    # skip them, and they import metal_jit behind a darwin check.
+    from .._compiler.metal.metal_jit import _MetalKernel
+
     module, code, args = _load(kernel, args, config, module_key)
-    result = getattr(module, kernel.fn.__name__)(*args)
+    recorded = {
+        obj: _RecordedPlans(obj._plans)
+        for obj in vars(module).values()
+        if isinstance(obj, _MetalKernel)
+    }
+    for metal_kernel, plans in recorded.items():
+        metal_kernel._plans = plans
+    try:
+        result = getattr(module, kernel.fn.__name__)(*args)
+    finally:
+        for metal_kernel, plans in recorded.items():
+            metal_kernel._plans = dict(plans)
     torch.mps.synchronize()
-    return result, code, _compiled_msl(module)
+    ((key, plans),) = [(p.key, p) for p in recorded.values() if p.key is not None]
+    return result, code, plans[key][2]
+
+
+class _RecordedPlans(dict["tuple[object, ...]", "LaunchPlan"]):
+    """A Metal kernel's plans, which note the key of the last plan a launch
+    looked up or stored: the plan that launch dispatched."""
+
+    key: tuple[object, ...] | None = None
+
+    @overload
+    def get(
+        self, key: tuple[object, ...], default: None = None, /
+    ) -> LaunchPlan | None: ...
+
+    @overload
+    def get(self, key: tuple[object, ...], default: LaunchPlan, /) -> LaunchPlan: ...
+
+    @overload
+    def get(self, key: tuple[object, ...], default: _T, /) -> LaunchPlan | _T: ...
+
+    def get(self, key: tuple[object, ...], default: object = None, /) -> object:
+        self.key = key
+        return super().get(key, default)
+
+    def __setitem__(self, key: tuple[object, ...], value: LaunchPlan, /) -> None:
+        self.key = key
+        super().__setitem__(key, value)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def subtract_row_max(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``y = x - max(x, dim=1)``: a loop over a row's tiles for its max, then
+    another, on tiles of its own block, that reads them again
+    (``tile_stash``).  ``y`` may be ``x``."""
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            mi = torch.maximum(mi, torch.amax(x[tile_m, tile_n].float(), dim=1))
+        for tile_n in hl.tile(n):
+            y[tile_m, tile_n] = (x[tile_m, tile_n].float() - mi[:, None]).to(y.dtype)
+    return y
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def elementwise_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``x + y`` over one tiled dim: a tail tile masks every position of
+    its loads, and the kernel has no reduction dim."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def previous_rows(x: torch.Tensor) -> torch.Tensor:
+    """Row t is x's row t - 1, 0 for t = 0: a load of a column tile under
+    a user's condition on the row (``extra_mask``)."""
+    t_len, n = x.shape
+    out = torch.empty_like(x)
+    for tile_n, tile_t in hl.tile([n, t_len], block_size=[None, 1]):
+        t = tile_t.begin
+        out[t, tile_n] = hl.load(
+            x, [t - 1, tile_n], extra_mask=tile_n.index * 0 + t - 1 >= 0
+        )
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def slice_row_sums(x: torch.Tensor) -> torch.Tensor:
+    """Each row's sum over its ``:`` slice: a row tile whose last tile is
+    partial masks the rows, not the slice, whose lanes each thread walks
+    when the slice is wider than its threads."""
+    out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile, :].sum(-1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chunk_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, chunk: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Each query row's attention over each ``chunk`` of keys, as a
+    one-token decode splits it: the unnormalized output, the running max and
+    the sum of exponentials of base 2 (merged by :func:`merge_chunks`).  q
+    is [heads, rows, D], k and v [heads, S, D].  The keys of a chunk are
+    dealt to ``block_w`` slots, each with its own softmax state, merged at
+    the chunk's end; each key's score reduces over the head dim."""
+    heads, rows, d = q.size()
+    s = k.size(1)
+    nchunks = (s + chunk - 1) // chunk
+    acc_out = torch.empty(
+        [nchunks, heads, rows, d], dtype=torch.float32, device=q.device
+    )
+    m_out = torch.empty([nchunks, heads, rows], dtype=torch.float32, device=q.device)
+    l_out = torch.empty([nchunks, heads, rows], dtype=torch.float32, device=q.device)
+    block_w = hl.register_block_size(1, 64)
+    for tile_c, tile_b, tile_m in hl.tile(
+        [nchunks, heads, rows], block_size=[1, 1, None]
+    ):
+        qq = q[tile_b, tile_m, :].to(torch.float32)
+        m_i = hl.full([tile_b, tile_m, block_w], -1e30, dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m, block_w], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, block_w, d], dtype=torch.float32)
+        for tile_n in hl.tile(  # pyrefly: ignore[no-matching-overload]
+            tile_c.begin * chunk,
+            torch.sym_min(s, (tile_c.begin + 1) * chunk),
+            block_size=block_w,
+        ):
+            kk = k[tile_b, tile_n, :].to(torch.float32)
+            vv = v[tile_b, tile_n, :].to(torch.float32)
+            qk = torch.sum(qq[:, :, None, :] * kk[:, None, :, :], -1)
+            m_new = torch.maximum(m_i, qk)
+            p = torch.exp2(qk - m_new)
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + p
+            acc = acc * alpha[:, :, :, None] + p[:, :, :, None] * vv[:, None, :, :]
+            m_i = m_new
+        mx = torch.amax(m_i, -1)
+        corr = torch.exp2(m_i - mx[:, :, None])
+        acc_out[tile_c, tile_b, tile_m, :] = torch.sum(acc * corr[:, :, :, None], 2)[
+            None, :, :, :
+        ]
+        m_out[tile_c, tile_b, tile_m] = mx[None, :, :]
+        l_out[tile_c, tile_b, tile_m] = torch.sum(l_i * corr, -1)[None, :, :]
+    return acc_out, m_out, l_out
+
+
+def merge_chunks(
+    acc: torch.Tensor, peaks: torch.Tensor, sums: torch.Tensor
+) -> torch.Tensor:
+    """The attention :func:`chunk_attention`'s chunks make up: [heads, rows,
+    D]."""
+    w = torch.exp2(peaks - peaks.amax(0))
+    return (acc * w[..., None]).sum(0) / (sums * w).sum(0)[..., None]
+
+
+def chunk_attention_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """:func:`merge_chunks` of :func:`chunk_attention` in float64 on the
+    CPU: a softmax of base 2 over every key."""
+    scores = torch.einsum("brd,bsd->brs", q.cpu().double(), k.cpu().double())
+    weights = torch.softmax(scores * math.log(2), -1)
+    return torch.einsum("brs,bsd->brd", weights, v.cpu().double())
 
 
 @helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
@@ -745,6 +914,16 @@ def lane_scale_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=False)
+def lane_scale_rows_dynamic(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``lane_scale_rows`` at run-time sizes: its strides baked in."""
+    r, h = x.size()
+    out = torch.empty([r, h], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] * w[tile_c][None, :]
+    return out
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def lane_add_int_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """Each int32 row of x plus w: lane_scale_rows's lane loop over integer
@@ -781,6 +960,20 @@ def run_triple_groups(x4: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=False)
+def run_triple_groups_dynamic(x4: torch.Tensor) -> torch.Tensor:
+    """``run_triple_groups`` at run-time sizes, its lanes and steps fixed:
+    the strides reach the shader as integer arguments, which it bakes in."""
+    m, ng, lanes, per = x4.shape
+    hl.specialize(lanes)
+    hl.specialize(per)
+    out = torch.empty_like(x4)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for v in hl.static_range(per):
+            out[tm, tg, :, v] = x4[tm, tg, :, v] * 3
+    return out
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def run_kept_quads(x4: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
     """``x4 * 3`` over [M, groups, lanes, 4] where ``keep`` is nonzero, zero
@@ -802,6 +995,103 @@ def run_kept_quads(x4: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
         hl.store(out, [tm, tg, slice(None), 2], a2 * 3, extra_mask=k2)
         hl.store(out, [tm, tg, slice(None), 3], a3 * 3, extra_mask=k3)
     return out
+
+
+#: Whether this Torch can tell which MPS buffers its allocator owns
+#: (``torch._C._mps_host_alias_storage``).  Without it no two MPS buffers are
+#: proven apart, so on an MPS call the passes that would move an access
+#: across another argument's (straight-line runs, staged stores) leave it
+#: in place; a run that moves none still forms.
+MPS_PROVES_BUFFERS_APART = (
+    getattr(torch._C, "_mps_host_alias_storage", None) is not None
+)
+
+
+def kernel_body(msl: str) -> str:
+    """A rendered kernel's function, without the helpers defined before it."""
+    return msl[msl.index("kernel void") :]
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows(x: torch.Tensor) -> torch.Tensor:
+    """int8 codes ``clamp(round(4 x), -127, 127)`` of x [M, G, P, L], each
+    thread one lane of a group's P rows, the rows' byte stores a lane apart
+    (the fused producers' layout): with L the SIMD width and P >= 8, they
+    are staged (``staged_stores``)."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """stage_codes_rows into out, which may start anywhere in its storage."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_pair(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """stage_codes_rows's codes and their negations, each row's two stores
+    side by side: two groups whose stores interleave."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    neg = torch.empty_like(out)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+            neg[tm, tg, a, :] = (-q).to(torch.int8)
+    return out, neg
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_looped(x: torch.Tensor) -> torch.Tensor:
+    """stage_codes_rows with each threadgroup looping over a row's groups:
+    the SIMD groups reuse their staged rows from one step to the next."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    for tm in hl.tile(m, block_size=1):
+        for tg in hl.tile(ng):
+            for a in hl.static_range(per):
+                q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+                out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def stage_codes_rows_2d(x: torch.Tensor) -> torch.Tensor:
+    """stage_codes_rows with both the rows and the groups tiled by the
+    config: a threadgroup of 32 x groups x rows threads."""
+    m, ng, per, lanes = x.shape
+    hl.specialize(per)
+    hl.specialize(lanes)
+    out = torch.empty([m, ng, per, lanes], dtype=torch.int8, device=x.device)
+    for tm, tg in hl.tile([m, ng]):
+        for a in hl.static_range(per):
+            q = torch.clamp(torch.round(x[tm, tg, a, :] * 4.0), -127.0, 127.0)
+            out[tm, tg, a, :] = q.to(torch.int8)
+    return out
+
+
+#: stage_codes_rows's config: 8 groups a threadgroup, one SIMD group each.
+STAGE_CONFIG = helion.Config(block_sizes=[8], num_warps=8)
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -865,6 +1155,19 @@ def lane_rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             inv = torch.rsqrt(torch.sum(xf * xf, dim=-1) / h + 1e-5)
             normed = (xf * inv[:, None]).to(x.dtype)
             out[tile_r, tile_c] = (w[tile_c].to(torch.float32) * normed).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def lane_named_local(x: torch.Tensor) -> torch.Tensor:
+    """A row sum that keeps column 0 in a local spelled like a lane copy of
+    the slice index (``indices_1__lane0``) and reads it after the slice:
+    the lane passes' copies of ``indices_1`` take another name."""
+    out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        indices_1__lane0 = x[tile, 0]
+        row = x[tile, :] + indices_1__lane0[:, None]
+        out[tile] = row.sum(-1) + indices_1__lane0
     return out
 
 
@@ -1039,3 +1342,131 @@ def split_scaled_sum(part: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
             acc = acc + part[s, tile_m, tile_n]
         out[tile_m, tile_n] = acc * sx[tile_m][:, None]
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def w4a8_rows(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    wks: torch.Tensor,
+    s: torch.Tensor,
+    sx: torch.Tensor,
+) -> torch.Tensor:
+    """A W4A8 GEMM over K-step-major bytes ``wks`` [K / 256, N, 128] whose
+    fold and epilogue read per-row values: each K tile's int8 x signed 4-bit
+    product plus its rows' group sums ``xs`` [M, K / 256] times 8, scaled by
+    the group's column scales, and the result by the rows' scales ``sx``."""
+    m, k = xq.size()
+    n = wks.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=256):
+            g = tk.begin // 256
+            byte = wks[g, tn, (tk.index - tk.begin) // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=torch.int32
+            )
+            acc = (
+                acc
+                + (d.to(torch.float32) + xs[tm, g][:, None] * 8.0) * s[g, tn][None, :]
+            )
+        out[tm, tn] = acc * sx[tm][:, None]
+    return out
+
+
+def w4a8_rows_args(
+    m: int, k: int = 512, n: int = 256, device: str | torch.device = "cpu"
+) -> tuple[torch.Tensor, ...]:
+    """Inputs of :func:`w4a8_rows` at ``m`` rows, seeded."""
+    gen = torch.Generator().manual_seed(0)
+    args = (
+        torch.randint(-127, 128, (m, k), dtype=torch.int8, generator=gen),
+        torch.randn(m, k // 256, generator=gen),
+        torch.randint(0, 256, (k // 256, n, 128), dtype=torch.uint8, generator=gen),
+        torch.rand(k // 256, n, generator=gen),
+        torch.rand(m, generator=gen),
+    )
+    return tuple(a.to(device) for a in args)
+
+
+#: The block dims and runtime-scalar positions of :func:`launch_key_cases`.
+LAUNCH_KEY_DIMS = (64, 1, 1)
+LAUNCH_KEY_BY_VALUE = (3,)
+
+
+def _five_parameters(a: object, b: object, c: object, d: object, e: object) -> None:
+    """The body of :func:`flagged_launch_kernel`: five parameters, one per
+    argument of :func:`launch_key_cases` (the run facts zip the parameter
+    names with the arguments)."""
+
+
+def flagged_launch_kernel(
+    *,
+    relations: bool,
+    atomic: bool,
+    overlaps: bool,
+    visible_max: bool,
+    tiles: bool,
+    spans: bool,
+) -> _MetalKernel:
+    """A kernel whose flags, read from its body otherwise, say which facts
+    of the arguments its launch key holds (``_MetalKernel._launch_key``)."""
+    from .._compiler.metal.metal_jit import _MetalKernel
+
+    kernel = _MetalKernel(_five_parameters)
+    kernel.__dict__.update(
+        _plan_keys_relations=relations,
+        _has_atomic_add=atomic,
+        _may_replay_visible_max=visible_max,
+        _keys_spans=spans,
+    )
+    kernel._keys_overlaps = overlaps
+    kernel._keys_tiles = tiles
+    return kernel
+
+
+def launch_key_cases(device: str | torch.device) -> dict[str, tuple[object, ...]]:
+    """Launch arguments on ``device`` that a launch key tells apart: distinct
+    tensors, views of one storage that overlap and that do not, one tensor
+    twice, empty views, a parameter, with a runtime scalar at
+    :data:`LAUNCH_KEY_BY_VALUE` and baked values elsewhere."""
+    buf = torch.empty(64, device=device)
+
+    def empty(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.empty(*shape, dtype=dtype, device=device)
+
+    return {
+        "distinct": (empty(16), empty(4, 4), empty(0), 2.0, 3),
+        "overlapping views": (buf[:32], buf[16:48], empty(8), 2.0, 3),
+        "disjoint views": (buf[:32], buf[32:], buf[::2], 2.0, "baked"),
+        "one tensor twice": (buf, buf, empty(8), 1, None),
+        "empty views": (buf[:0], buf[:0], empty(8, dtype=torch.half), 2.0, 3),
+        "parameter": (torch.nn.Parameter(empty(8)), buf, buf[1:], 2.0, 3),
+    }
+
+
+def walked_launch_key(
+    kernel: _MetalKernel, args: tuple[object, ...], *, keys_runs: bool
+) -> tuple[object, ...]:
+    """``kernel``'s key for a launch of ``args`` from the walks of the
+    arguments alone, without the one pass (``metal_jit._launch_facts``)."""
+    from .._compiler.metal import metal_jit
+
+    with mock.patch.object(metal_jit, "_launch_facts", return_value=None):
+        return kernel._launch_key(
+            LAUNCH_KEY_DIMS, args, LAUNCH_KEY_BY_VALUE, keys_runs=keys_runs
+        )
+
+
+def bf16_conversions_unread(msl: str, value: str) -> bool:
+    """Whether ``msl`` converts ``value`` to bfloat through float
+    (``static_cast<bfloat>`` or a lane copy's ``helion_bf16_cast``) and never
+    widens such a conversion back to float (``metal/exact_int_bf16.py``)."""
+    names = re.findall(
+        r"auto (\w+) = (?:static_cast<bfloat>|helion_bf16_cast)\("
+        rf"static_cast<float>\({re.escape(value)}\)\);",
+        msl,
+    )
+    return bool(names) and all(f"static_cast<float>({n})" not in msl for n in names)

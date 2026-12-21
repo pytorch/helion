@@ -8,6 +8,7 @@ import struct
 from typing import TYPE_CHECKING
 from typing import cast
 
+from cutlass import BFloat16
 from cutlass import Float32
 from cutlass import Int32
 from cutlass import Uint32
@@ -576,6 +577,117 @@ def _gelu_erf_exact_expr(
     return 0.5 * x * (1.0 + cute.math.erf(x * GELU_ERF_INV_SQRT2, fastmath=False))
 
 
+# Direct L_inf fit for ``erf(y) ~= tanh(y * (c1 + y^2 * (c3 + y^2 * c5)))``
+# with ``y^2`` capped at 10.0 (``0x41200000``, where ``erf(sqrt(10)) ~= 0.999992``
+# and ``tanh(arg) == 1.0`` in FP32 so large ``|y|`` and ``+-inf`` stay exact
+# ``+-1.0``). Polynomial-fit error evaluated with exact ``torch.tanh`` in FP32
+# vs FP64 ``torch.erf`` over ``[0, 6]`` + ``{10, 100, 1e10, inf}``: max abs
+# error ``3.05e-4`` (at ``y ~= 1.74``), max rel error ``3.10e-4`` (for
+# ``|y| > 1e-3``); hardware ``tanh.approx.f32`` adds up to its documented
+# ``~2^-11`` relative error.
+_ERF_FAST_C1 = 1.1283681560242194
+_ERF_FAST_C3 = 0.10292296942994913
+_ERF_FAST_C5 = -0.000758503302842618
+_ERF_FAST_Y2_MAX_HEX = "0f41200000"  # 10.0f
+
+
+def _min_y2_cap_f32(
+    y2: Float32,
+    *,
+    loc: ir.Location | None,
+    ip: ir.InsertionPoint | None,
+) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [y2.ir_value(loc=loc, ip=ip)],
+            f"min.f32 $0, $1, {_ERF_FAST_Y2_MAX_HEX};",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def erf_exact_f32x2(
+    x: Float32 | cute.TensorSSA,
+    fastmath: bool = False,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Float32 | cute.TensorSSA:
+    """``erf(x)`` evaluated op-major in packed f32x2.
+
+    ``fastmath=False`` evaluates the exact libdevice ``__nv_erff`` polynomial
+    in packed ``f32x2`` (0 ULP vs ``cute.math.erf`` across all FP32, ``-0.0``,
+    NaN, and ``+-inf``).  ``fastmath=True`` (opt-in fused-epilogue fast path;
+    pointwise ``erf`` keeps ``cute.math.erf(..., fastmath=True)``) evaluates
+    the 3-term minimax ``tanh.approx.f32`` approximation directly in ``x``
+    (single MUFU op per element; exact-``tanh`` polynomial-fit max abs error
+    ``<= 3.05e-4`` at ``|x| ~= 1.74``, max rel error ``<= 3.10e-4`` for
+    ``|x| > 1e-3``, exact ``+-1.0`` at ``+-inf``, before ``tanh.approx.f32``'s
+    ``~2^-11`` PTX tolerance).
+    """
+
+    def _fast_scalar(v: Float32 | cute.TensorSSA) -> Float32 | cute.TensorSSA:
+        if isinstance(v, Float32):
+            y2 = _min_y2_cap_f32(v * v, loc=loc, ip=ip)
+        else:
+            y2_raw = v * v
+            y2 = cute.where(y2_raw < 10.0, y2_raw, 10.0)
+        arg = v * (_ERF_FAST_C1 + y2 * (_ERF_FAST_C3 + _ERF_FAST_C5 * y2))
+        return cute.math.tanh(arg, fastmath=True)
+
+    def _chunk(xs: list[_F32Pair]) -> list[_F32Pair]:
+        if const_expr(fastmath):
+            y2s = [
+                (
+                    _min_y2_cap_f32(sq0, loc=loc, ip=ip),
+                    _min_y2_cap_f32(sq1, loc=loc, ip=ip),
+                )
+                for sq0, sq1 in (cute.arch.mul_packed_f32x2(p, p) for p in xs)
+            ]
+            polys = [
+                cute.arch.fma_packed_f32x2(
+                    y2,
+                    (_ERF_FAST_C5, _ERF_FAST_C5),
+                    (_ERF_FAST_C3, _ERF_FAST_C3),
+                )
+                for y2 in y2s
+            ]
+            polys = [
+                cute.arch.fma_packed_f32x2(y2, poly, (_ERF_FAST_C1, _ERF_FAST_C1))
+                for y2, poly in zip(y2s, polys, strict=True)
+            ]
+            args = list(
+                starmap(cute.arch.mul_packed_f32x2, zip(xs, polys, strict=True))
+            )
+            return [
+                (
+                    cute.math.tanh(a0, fastmath=True),
+                    cute.math.tanh(a1, fastmath=True),
+                )
+                for a0, a1 in args
+            ]
+        return _erf_libdevice_chunk(xs, loc=loc, ip=ip)
+
+    return _apply_packed_f32x2(
+        x,
+        _chunk,
+        lambda v: (
+            _fast_scalar(v)
+            if const_expr(fastmath)
+            else cute.math.erf(v, fastmath=False)
+        ),
+        loc=loc,
+        ip=ip,
+    )
+
+
 @dsl_user_op
 def gelu_erf_exact_f32x2(
     x: Float32 | cute.TensorSSA,
@@ -908,6 +1020,89 @@ def exp_exact_f32x2(
             cute.math.exp2(v * _LOG2_E, fastmath=True)
             if const_expr(fastmath)
             else cute.math.exp(v)
+        ),
+        loc=loc,
+        ip=ip,
+    )
+
+
+def _bf16_roundtrip_f32x2_ptx(
+    x0: Float32,
+    x1: Float32,
+    *,
+    loc: ir.Location | None,
+    ip: ir.InsertionPoint | None,
+) -> _F32Pair:
+    """Bit-exact packed ``f32 -> bf16 -> f32`` RNE via ``cvt.rn.bf16x2.f32`` +
+    ``prmt.b32``. Halves SM100 XU-pipe ``F2F.BF16.F32`` contention with
+    ``MUFU.EX2``/``MUFU.RCP`` compared to scalar ``.to(BFloat16).to(Float32)``."""
+    packed = llvm.inline_asm(
+        T.i32(),
+        [x0.ir_value(loc=loc, ip=ip), x1.ir_value(loc=loc, ip=ip)],
+        "cvt.rn.bf16x2.f32 $0, $2, $1;",
+        "=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0_bits = llvm.inline_asm(
+        T.i32(),
+        [packed],
+        "prmt.b32 $0, $1, 0, 0x1044;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r1_bits = llvm.inline_asm(
+        T.i32(),
+        [packed],
+        "prmt.b32 $0, $1, 0, 0x3244;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = Float32(
+        arith.bitcast(T.f32(), r0_bits, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    r1 = Float32(
+        arith.bitcast(T.f32(), r1_bits, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    return r0, r1
+
+
+@dsl_user_op
+def bf16_roundtrip_f32x2(
+    x: Float32 | cute.TensorSSA,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Float32 | cute.TensorSSA:
+    """Bit-exact IEEE-754 ``f32 -> bf16 -> f32`` round-to-nearest-even in
+    packed ``f32x2`` pairs (matches ``x.to(BFloat16).to(Float32)`` bit-for-bit
+    across finite, zero, infinity, subnormal, and NaN bit patterns)."""
+
+    def _chunk(xs: list[_F32Pair]) -> list[_F32Pair]:
+        return [_bf16_roundtrip_f32x2_ptx(x0, x1, loc=loc, ip=ip) for x0, x1 in xs]
+
+    return _apply_packed_f32x2(
+        x,
+        _chunk,
+        lambda v: (
+            v.to(BFloat16).to(Float32)
+            if const_expr(isinstance(v, cute.TensorSSA))
+            else Float32(BFloat16(v))
         ),
         loc=loc,
         ip=ip,

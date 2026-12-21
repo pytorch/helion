@@ -86,7 +86,10 @@ class TestCapabilityHooks(unittest.TestCase):
                     backend.lowers_integer_powers, codegen_name in ("triton", "cute")
                 )
                 self.assertEqual(backend.requires_proved_integer_powers, name == "cute")
-                self.assertEqual(backend.tracks_statement_owners(), name == "cute")
+                self.assertEqual(
+                    backend.tracks_statement_owners(),
+                    codegen_name in ("triton", "cute"),
+                )
                 self.assertEqual(
                     backend.canonicalizes_reduction_loop_blocks(), name == "cute"
                 )
@@ -121,13 +124,15 @@ class TestCapabilityHooks(unittest.TestCase):
                     )
                 # cross_loop_pipelines: cute lowers only the grid barrier;
                 # the Triton family adds the PTX static/dynamic pipelines on
-                # NVIDIA and narrows to the barrier on HIP.  Every other
-                # backend keeps the base default.
+                # NVIDIA, and on HIP keeps barrier plus the portable static
+                # waits.  Every other backend keeps the base default.
                 if name == "cute":
                     expected_pipelines: tuple[str, ...] = ("barrier",)
                 elif name in ("triton", "gluon", "tileir"):
                     expected_pipelines = (
-                        ("barrier",) if _compat.is_hip() else VALID_CROSS_LOOP_PIPELINES
+                        ("barrier", "static")
+                        if _compat.is_hip()
+                        else VALID_CROSS_LOOP_PIPELINES
                     )
                 else:
                     expected_pipelines = VALID_CROSS_LOOP_PIPELINES
@@ -135,7 +140,9 @@ class TestCapabilityHooks(unittest.TestCase):
                 if name in ("triton", "gluon", "tileir"):
                     # the HIP narrowing, pinned platform-independently
                     with patch("helion._compat.is_hip", return_value=True):
-                        self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
+                        self.assertEqual(
+                            backend.cross_loop_pipelines(), ("barrier", "static")
+                        )
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
                 self.assertEqual(
@@ -196,11 +203,12 @@ class TestCapabilityHooks(unittest.TestCase):
 
     def test_transform_launch_grid_default_is_identity(self) -> None:
         grid = object()
+        # Triton's reads the device function's strategies for a split
+        # reduction (``reduction_split.py``); there is none here.
+        fn = SimpleNamespace(tile_strategy=SimpleNamespace(strategies=[]))
         for name, backend in _backends().items():
             if name != "cute":
-                self.assertIs(
-                    backend.transform_launch_grid(SimpleNamespace(), grid), grid
-                )
+                self.assertIs(backend.transform_launch_grid(fn, grid), grid)
 
     def test_codegen_hook_defaults_are_no_ops(self) -> None:
         """The hooks that replaced the CuTe branches of generate_ast,
@@ -219,8 +227,20 @@ class TestCapabilityHooks(unittest.TestCase):
         kernel's stores, which ``test_metal_repeated_loop.py`` tests, and its
         ``new_device_state`` starts them empty."""
         arg = SimpleNamespace()
+        # Triton's finalize_kernel_def reads the axes it narrows and whether
+        # the config folds a max and its exp-sum (``online_softmax.py``).
         ctx = SimpleNamespace(
-            device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
+            device_function=SimpleNamespace(
+                triton_unbounded_uint64_axes=set(),
+                config=SimpleNamespace(reduction_fusion=False),
+            )
+        )
+        # Triton's finalize_host_statements reads the device function's
+        # strategies for a split reduction (``reduction_split.py``).
+        codegen = SimpleNamespace(
+            device_function=SimpleNamespace(
+                tile_strategy=SimpleNamespace(strategies=[])
+            )
         )
         for name, backend in _backends().items():
             if name == "cute":
@@ -243,6 +263,8 @@ class TestCapabilityHooks(unittest.TestCase):
                         backend.finish_device_loop_body(arg, arg, outputs, {})
                     )
                 self.assertEqual(outputs, [arg])
+                self.assertIsNone(backend.finish_while_loop_body(arg, outputs, {}))
+                self.assertEqual(outputs, [arg])
                 if name == "pallas":
                     # pallas reads the kernel's name (it refuses a kernel
                     # named like a helper its code calls) and leaves a kernel
@@ -256,7 +278,7 @@ class TestCapabilityHooks(unittest.TestCase):
                 elif name not in ("gluon", "metal"):
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
-                result = backend.finalize_host_statements(arg, arg, statements)
+                result = backend.finalize_host_statements(codegen, arg, statements)
                 self.assertIs(result[0], statements)
                 self.assertEqual(result[1], [])
                 self.assertEqual(statements, [arg])

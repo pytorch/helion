@@ -26,6 +26,7 @@ from torch._inductor.lowering import lowerings
 from torch._inductor.utils import fresh_cache
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
+from torch.fx.immutable_collections import immutable_list
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
 from torch.utils._ordered_set import OrderedSet
@@ -129,6 +130,15 @@ def k_add_ref(x, y):  # noqa: FURB118
 
 
 @helion.kernel(autotune_effort="none")
+def k_add_list_arg(x: torch.Tensor, y: torch.Tensor, shape: list[int]) -> torch.Tensor:
+    assert shape[0] == x.size(1), f"{shape} for columns {x.size(1)}"
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def k_add_sized_out(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """``k_add`` whose host code reads only ``x``'s size."""
     m, n = x.size()
@@ -212,6 +222,21 @@ def k_nested_reloads(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         for _ in hl.tile(y.size(0)):
             a = a + x[tile]
         out[tile] = a
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def k_nested_reloads_at_a_grid_index(x: torch.Tensor, begin: int) -> torch.Tensor:
+    """Reloads ``x[i, tile]`` in a branch inside its first load's block.
+    ``i`` is the index of a grid that begins at an int argument: its sign is
+    known only when the kernel runs."""
+    out = torch.zeros_like(x)
+    for i in hl.grid(begin, x.size(0)):
+        for tile in hl.tile(x.size(1)):
+            a = x[i, tile]
+            if tile.begin == 0:
+                a = a + x[i, tile]
+            out[i, tile] = a
     return out
 
 
@@ -968,7 +993,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch.compile(f, fullgraph=True, backend="inductor")(x, y)
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_add_kernel(self, allow_torch_compile_fusion):
         """Test: basic addition kernel with prologue/epilogue ops."""
 
@@ -990,8 +1014,54 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             expected_num_kernels_ref=1,
         )
 
-    @skipUnlessBackendFuses
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_constant_list_arg(self):
+        """A list argument reaches the kernel as the list it was called with,
+        where FX holds it as an immutable_list: in Inductor's lowering, and
+        in the dense HOP that runs an autograd.Function's forward graph."""
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+        from helion._compiler._dynamo.higher_order_ops import plain_constant_args
+
+        # Lists come back plain, also inside tuples; a call with a container
+        # argument keeps its constants as captured.
+        plain = plain_constant_args(
+            {"shape": immutable_list([8]), "dims": (immutable_list([1]),)}
+        )
+        self.assertIs(type(plain["shape"]), list)
+        self.assertIs(type(plain["dims"][0]), list)
+        kept = plain_constant_args(
+            {"shape": immutable_list([8]), "__container_specs": {"arg": ""}}
+        )
+        self.assertIs(type(kept["shape"]), immutable_list)
+
+        class AddListArg(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx: object, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return k_add_list_arg(x, y, [x.size(1)])
+
+            @staticmethod
+            def backward(ctx: object, grad: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                return grad, grad
+
+        x = torch.randn(4, 8, device=DEVICE, dtype=torch.float32)
+        y = torch.randn(4, 8, device=DEVICE, dtype=torch.float32)
+        torch._dynamo.reset()
+        with fresh_cache():
+            compiled = torch.compile(
+                lambda x, y: k_add_list_arg(x, y, [8]) + 1.0,
+                fullgraph=True,
+                backend="inductor",
+            )
+            torch.testing.assert_close(compiled(x, y), x + y + 1.0)
+        x.requires_grad_()
+        y.requires_grad_()
+        out = torch.compile(AddListArg.apply, fullgraph=True, backend="eager")(x, y)
+        torch.testing.assert_close(out, x + y)
+        out.sum().backward()
+        torch.testing.assert_close(x.grad, torch.ones_like(x))
+
+    @skipUnlessBackendFuses
     def test_prologue_fusion_survives_a_codegen_retry(self):
         """A backend's retry policy (the CuTe register-tile fallback) throws a
         first codegen pass away and generates the kernel again through the
@@ -1116,7 +1186,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_multiple_outputs(self, allow_torch_compile_fusion):
         """Test: kernel with multiple differently-shaped outputs."""
 
@@ -1254,7 +1323,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_constant_scalar_args(self, allow_torch_compile_fusion):
         """Test: scalar constants in prologue/epilogue operations."""
 
@@ -1450,7 +1518,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_empty_tensor(self, allow_torch_compile_fusion):
         """Test: tensors with zero-size dimensions."""
 
@@ -1570,7 +1637,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_view_input_mutate_different_view(self, allow_torch_compile_fusion):
         """Test: passing both view and base as separate args raises error."""
 
@@ -1736,7 +1802,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_detached_input(self, allow_torch_compile_fusion):
         """Test: input is detached from grad-tracking tensor."""
 
@@ -1886,7 +1951,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_multiple_outputs_same_storage(self, allow_torch_compile_fusion):
         """Test: multiple outputs that share the same underlying storage raises error."""
 
@@ -2406,7 +2470,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_no_mutation(self, allow_torch_compile_fusion):
         """Test: pure function kernel with no input mutations."""
 
@@ -2430,7 +2493,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_basic_prologue_epilogue_tuple(self, allow_torch_compile_fusion):
         """Test: prologue/epilogue with tuple (tensor, scalar) output."""
         kernel_scale = 2.0
@@ -2459,7 +2521,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_basic_prologue_epilogue_single(self, allow_torch_compile_fusion):
         """Test: prologue/epilogue with single tensor output."""
 
@@ -2487,7 +2548,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_prologue_epilogue_chained_ops(self, allow_torch_compile_fusion):
         """Test: prologue/epilogue with chained ops on both sides."""
         kernel_scale = 2.0
@@ -2520,7 +2580,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_rms_norm_prologue_epilogue(self, allow_torch_compile_fusion):
         """Test: prologue/epilogue with multi-output RMS norm kernel."""
 
@@ -2584,7 +2643,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fp16_prologue_epilogue_dtype_promotion_simple(
         self, allow_torch_compile_fusion
     ):
@@ -2619,7 +2677,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fp16_prologue_epilogue_dtype_promotion_chained(
         self, allow_torch_compile_fusion
     ):
@@ -3304,7 +3361,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_rejects_static_shapes(self, allow_torch_compile_fusion):
         """Regression: static_shapes=True must be rejected with dynamic=True.
 
@@ -3397,6 +3453,94 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                         dynamic=dynamic,
                         allow_torch_compile_fusion=allow_torch_compile_fusion,
                     )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_specialize(self):
+        """hl.specialize on dynamic dims installs Dynamo guards and matches lowering."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_add_d(x: torch.Tensor) -> torch.Tensor:
+            m, d = x.shape
+            d = hl.specialize(d)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = x[tile_m, :] + d
+            return out
+
+        compile_dynamic = functools.partial(
+            torch.compile, fullgraph=True, backend="inductor", dynamic=True
+        )
+        torch._dynamo.reset()
+        with fresh_cache():
+            # Start at d=64 (Inductor's placeholder default), then d=32 to catch
+            # both missing Dynamo guards (stale 64) and capture/lowering mismatch.
+            compiled = compile_dynamic(k_add_d)
+            for m, d in ((4, 64), (7, 32)):
+                x = torch.randn(m, d, device=DEVICE)
+                torch.testing.assert_close(compiled(x), x + d)
+
+            compiled_sliced = compile_dynamic(lambda x: k_add_d(x[:, 1:].contiguous()))
+            for m, d in ((4, 17), (6, 33)):
+                x = torch.randn(m, d, device=DEVICE)
+                torch.testing.assert_close(compiled_sliced(x), x[:, 1:] + (d - 1))
+
+            @helion.kernel(autotune_effort="none", static_shapes=False)
+            def k_add_stride(x: torch.Tensor) -> torch.Tensor:
+                m, n = x.shape
+                s0 = hl.specialize(x.stride(0))
+                out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+                for tile_m, tile_n in hl.tile([m, n]):
+                    out[tile_m, tile_n] = x[tile_m, tile_n] + s0
+                return out
+
+            compiled_stride = compile_dynamic(
+                lambda backing: k_add_stride(backing[:, :16])
+            )
+            for m, cols in ((8, 32), (10, 48)):
+                backing = torch.randn(m, cols, device=DEVICE)
+                torch.testing.assert_close(
+                    compiled_stride(backing), backing[:, :16] + cols
+                )
+
+            @helion.kernel(autotune_effort="none", static_shapes=False)
+            def k_add_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+                total = hl.specialize(a.size(0) + b.size(0))
+                out = torch.empty_like(a)
+                for tile_n in hl.tile(a.size(0)):
+                    out[tile_n] = a[tile_n] + total
+                return out
+
+            compiled_sum = compile_dynamic(k_add_sum)
+            for na, nb in ((10, 20), (12, 25)):
+                a = torch.randn(na, device=DEVICE)
+                b = torch.randn(nb, device=DEVICE)
+                torch.testing.assert_close(compiled_sum(a, b), a + (na + nb))
+
+    @parametrize("allow_torch_compile_fusion", (True, False))
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_shared_dim_in_device_ir(self, allow_torch_compile_fusion):
+        """Two inputs sharing a dynamic dim used in device IR match fingerprints."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def k_add_n(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            n = a.size(0)
+            out = torch.empty_like(a)
+            for tile in hl.tile(n):
+                out[tile] = a[tile] + b[tile] + n
+            return out
+
+        def f(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return k_add_n(a, b) + 1.0
+
+        a = torch.randn(8, device=DEVICE, dtype=torch.float32)
+        b = torch.randn(8, device=DEVICE, dtype=torch.float32)
+        self._run_compile_test(
+            f,
+            (a, b),
+            kernels=[k_add_n],
+            dynamic=True,
+            allow_torch_compile_fusion=allow_torch_compile_fusion,
+        )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
@@ -3577,7 +3721,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         lambda: not supports_torch_compile_template_lowering(),
         "needs Helion's Inductor template lowering",
     )
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_lowering_rejects_callable_read_in_host_code(self):
         """Test: a callable arg the host code calls cannot be lowered."""
         x = torch.randn(1024, device=DEVICE)
@@ -3638,7 +3781,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_captured_global_variable(self, allow_torch_compile_fusion):
         """Test: kernel using captured global variable from module scope.
 
@@ -3662,7 +3804,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fused_lowering_revalidates_eager_bound_host_trace(self):
         def f(x: torch.Tensor) -> torch.Tensor:
             return k_default_dtype_output(x)
@@ -3738,7 +3879,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             self.assertIsNotNone(bound._config)
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fused_lowering_revalidates_changed_index_dtype(self):
         @helion.kernel(
             static_shapes=True,
@@ -3783,7 +3923,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch._dynamo.reset()
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     @parametrize("static_shapes", (True, False))
     def test_fused_lowering_rejects_host_trace_change_during_compile(
         self, static_shapes
@@ -3835,7 +3974,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch._dynamo.reset()
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fused_lowering_rejects_container_argument_alias_change(self):
         @helion.kernel(
             static_shapes=False,
@@ -3886,7 +4024,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch._dynamo.reset()
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fused_lowering_isolates_user_global_bound(self):
         @helion.kernel(
             static_shapes=True,
@@ -3933,7 +4070,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch._dynamo.reset()
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fused_lowering_rejects_dynamic_user_global_change(self):
         @helion.kernel(
             static_shapes=False,
@@ -3984,7 +4120,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch._dynamo.reset()
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_fused_lowering_rejects_device_constant_change(self):
         global GLOBAL_SCALE_FACTOR
 
@@ -4133,7 +4268,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_kernel_returns_tuple_of_scalars(self, allow_torch_compile_fusion):
         """Test: kernel returning only scalars works with fusion (constants inlined)."""
 
@@ -4458,7 +4592,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_single_element_tuple_return(self, allow_torch_compile_fusion):
         """Test: kernel returning (out,) works with fusion."""
 
@@ -4595,7 +4728,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_kernel_returns_only_scalars(self, allow_torch_compile_fusion):
         """Test: kernel returning only scalars works with fusion (constants inlined)."""
 
@@ -4774,7 +4906,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_kernel_with_multiple_return_statements_in_branches(
         self, allow_torch_compile_fusion
     ):
@@ -5517,7 +5648,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_epilogue_self_read(self, allow_torch_compile_fusion):
         """Epilogue with same-index self-read: relu(out) + out.
 
@@ -5544,7 +5674,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_epilogue_matmul_with_transposed_self(self, allow_torch_compile_fusion):
         """Epilogue that computes out @ out.T on a non-square tensor.
 
@@ -5627,7 +5756,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_prologue_flip_fused(self, allow_torch_compile_fusion):
         """Prologue that flips the input tensor is correctly inlined.
 
@@ -5654,7 +5782,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_epilogue_triu_fused(self, allow_torch_compile_fusion):
         """Epilogue using triu (index_expr) is fused via _Handler.index_expr."""
 
@@ -5708,7 +5835,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_prologue_multi_read_fused(self, allow_torch_compile_fusion):
         """Both prologues of ``k_add(flip(x), y + b)`` fuse.
 
@@ -5916,7 +6042,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @skipUnlessBackendFuses
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_prologue_into_nested_reloads(self):
         """Reloads of x[tile] in blocks inside its first load's are one form
         of load: the producer fuses, and the inner loads reuse the prologue's
@@ -5933,6 +6058,22 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_prologue_into_nested_reloads_at_an_index_that_may_be_negative(self):
+        """The loads of a fused input are checked to have one subscript by the
+        text of their indexes.  The index of a grid that begins at an int
+        argument may be negative and is counted from the end of its dim by a
+        select: written as a statement, the select had another name at each
+        load, and the reload was taken for another subscript (an error at
+        compile time).  The fusion asks for the select as an expression."""
+        x = torch.randn(8, 64, device=DEVICE, dtype=torch.float32)
+        self._run_compile_test(
+            lambda x, begin: k_nested_reloads_at_a_grid_index(x * 2, begin),
+            (x, 0),
+            kernels=[k_nested_reloads_at_a_grid_index],
+            allow_torch_compile_fusion=True,
+        )
+
+    @skipUnlessBackendFuses
     def test_prologue_into_reduction_loops(self):
         """Reduction loops emit one load of x per loop: the fused prologue is
         emitted in each (its result variable was read out of scope in the
@@ -6055,7 +6196,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_fusion_recompile(self):
         """Recompile with shared BoundKernel still produces fused code."""
 
@@ -6097,7 +6237,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_different_epilogues(self):
         """Different epilogues (relu vs sigmoid) trigger separate autotuning."""
         kernel = self._make_autotune_kernel()
@@ -6156,7 +6295,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_different_shapes(self):
         """Different input shapes trigger re-autotuning with fused kernels."""
 
@@ -6209,7 +6347,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_same_epilogue_cache(self):
         """Same kernel + same epilogue called twice → second hits fusion cache."""
 
@@ -6278,7 +6415,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_standalone_call_after_fusion_triggers_autotuning(self):
         """Standalone call after torch.compile with fusion must trigger its own autotuning.
 
@@ -6345,7 +6481,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         )
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_fused_vs_unfused_config_stored_separately(self):
         """Unfused config (bk._config) and fused config (_fusion_config_cache) are independent."""
         from helion.runtime.config import Config
@@ -6403,7 +6538,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_epilogue_only_fusion(self):
         """Fusion-aware autotuning works with epilogue only (no prologue)."""
 
@@ -6435,7 +6569,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_prologue_only_fusion(self):
         """Fusion-aware autotuning works with prologue only (no epilogue)."""
 
@@ -6468,7 +6601,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             self.assertNotIn(ep, code, "Must NOT have epilogue in prologue-only test")
 
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_bare_kernel_no_prologue_epilogue(self):
         """Fusion-aware autotuning does not break when Inductor has no prologue or epilogue to fuse."""
 
@@ -6497,7 +6629,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(300)
     @skipUnlessBackendFuses
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_no_configs_uses_fusion_context(self):
         """Without explicit configs, fusion autotuning must benchmark the fused kernel.
 
@@ -6582,7 +6713,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
     @skipUnlessBackendFuses
     @requires_fusion_support
-    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     @patch.object(k_rms_norm.settings, "torch_compile_fusion", True)
     def test_inductor_output_code_has_helion_generated_triton_kernel(self):
         """Verify Helion-specific patterns appear in inductor output code."""

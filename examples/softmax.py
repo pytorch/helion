@@ -88,9 +88,12 @@ def softmax_two_pass(x: torch.Tensor) -> torch.Tensor:
             values = x[tile_m, tile_n]
             local_amax = torch.amax(values, dim=1)
             mi_next = torch.maximum(mi, local_amax)
-            di = di * torch.exp(mi - mi_next) + torch.exp(
-                values - mi_next[:, None]
-            ).sum(dim=1)
+            # Until a finite value arrives, subtract zero so -inf contributes
+            # zero to the sum. Keep the actual maximum for the next tile.
+            center = torch.where(mi_next == float("-inf"), 0.0, mi_next)
+            di = di * torch.exp(mi - center) + torch.exp(values - center[:, None]).sum(
+                dim=1
+            )
             mi = mi_next
         for tile_n in hl.tile(n, block_size=block_size_n):
             values = x[tile_m, tile_n]
@@ -118,10 +121,20 @@ def softmax_bwd(
     grad_input = torch.empty_like(grad_output)
 
     for tile_m in hl.tile(m):
-        sum_per_row = hl.zeros([tile_m], dtype=torch.float32)
+        # The row sums accumulate in FP32, or in FP64 when an input is FP64.
+        # Each tile's sum takes that dtype too: without it a half-precision
+        # tile's sum would be rounded to the inputs' dtype before the carry
+        # adds it.
+        acc_dtype = torch.promote_types(
+            torch.promote_types(grad_output.dtype, softmax_output.dtype),
+            torch.float32,
+        )
+        sum_per_row = hl.zeros([tile_m], dtype=acc_dtype)
         for tile_n in hl.tile(n):
             sum_per_row += torch.sum(
-                softmax_output[tile_m, tile_n] * grad_output[tile_m, tile_n], dim=1
+                softmax_output[tile_m, tile_n] * grad_output[tile_m, tile_n],
+                dim=1,
+                dtype=acc_dtype,
             )
         for tile_n in hl.tile(n):
             grad_input[tile_m, tile_n] = softmax_output[tile_m, tile_n] * (

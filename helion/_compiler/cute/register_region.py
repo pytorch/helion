@@ -685,8 +685,14 @@ def codegen_register_region(cg: GenerateAST, plan: RegisterRegionPlan) -> bool:
         emit(f"{name} = cute.make_rmem_tensor({registers}, {dtype})")
         emit(f"{name}.fill({dtype}(0))")
         memory = tensor_name(node)
+        element = f"{memory}[{row}, {lane}, {item}]"
+        if tensor.dtype is torch.bool:
+            # A bool tensor is bytes behind a ``Uint8`` pointer, and the
+            # register tensor holds Booleans: compare the byte against zero,
+            # as every other bool load does.
+            element = f"({element} != cutlass.Uint8(0))"
         emit(
-            f"for {item} in cutlass.range_constexpr({registers}):\n    if {valid}:\n        {name}[{item}] = {memory}[{row}, {lane}, {item}]"
+            f"for {item} in cutlass.range_constexpr({registers}):\n    if {valid}:\n        {name}[{item}] = {element}"
         )
         fragments.append(
             RowFragment(

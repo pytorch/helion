@@ -50,6 +50,41 @@ def test_out_of_range_int32_constants_match_eager_comparisons() -> None:
                 torch.testing.assert_close(reverse, compare(literal, values))
 
 
+@pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32], ids=str)
+def test_unsigned_constants_match_eager(dtype: torch.dtype) -> None:
+    """Eager converts a literal to the tensor's dtype before ``==``, ``!=``
+    and ``*``: one outside the dtype wraps (``x_uint32 == 2**32`` is true at
+    zero).  The DSL types a literal outside Int32 as Int64 and a uint16
+    one as Int32, so it compared the values and widened the product.  Eager
+    has no ordering comparison for these dtypes."""
+    info = torch.iinfo(dtype)
+    cute_type = cutlass.Uint16 if dtype == torch.uint16 else cutlass.Uint32
+    half = info.max // 2 + 1
+    values = torch.tensor(
+        [0, 1, 5, half - 1, half, half + 1, info.max - 1, info.max], dtype=dtype
+    )
+    outside = (-1, -half, info.max + 1, info.max + 6, 2**40, 2**40 + 5)
+    inside = (0, 1, 3, half - 1, half, info.max)
+    with cpu_render_target():
+        bound = cpu_bind(
+            integer_literal_comparisons, (torch.empty(37, dtype=torch.int32),)
+        )
+        overrides = bound.env.backend.inductor_op_overrides()
+        for literal in (*outside, *inside):
+            with bound.env:
+                text = overrides.constant(literal, dtype)
+            scalar = eval(text, {"cutlass": cutlass})
+            for compare in (operator.eq, operator.ne):
+                actual = torch.tensor(
+                    [bool(compare(cute_type(int(x)), scalar).value) for x in values]
+                )
+                torch.testing.assert_close(actual, compare(values, literal))
+            products = torch.tensor(
+                [bool((cute_type(int(x)) * scalar == 1).value) for x in values]
+            )
+            torch.testing.assert_close(products, values * literal == 1)
+
+
 def test_int64_large_scalar_domain_already_matches_eager() -> None:
     values = torch.tensor([-(2**63), -1, 0, 1, 2**63 - 1], dtype=torch.int64)
     with cpu_render_target():
@@ -73,15 +108,17 @@ def test_int64_large_scalar_domain_already_matches_eager() -> None:
                 torch.testing.assert_close(actual, compare(values, literal))
 
 
-def test_in_range_int32_constants_keep_existing_expression() -> None:
+@pytest.mark.parametrize("dtype", [torch.int32, torch.uint32], ids=str)
+def test_literals_that_int32_holds_keep_their_expression(dtype: torch.dtype) -> None:
     with cpu_render_target():
         bound = cpu_bind(
             integer_literal_comparisons, (torch.empty(37, dtype=torch.int32),)
         )
         overrides = bound.env.backend.inductor_op_overrides()
         for literal in (-(2**31), -1, 0, 1, 2**31 - 1):
-            before = CuteDSLOpOverrides.constant(literal, torch.int32)
-            after = overrides.constant(literal, torch.int32)
+            before = CuteDSLOpOverrides.constant(literal, dtype)
+            with bound.env:
+                after = overrides.constant(literal, dtype)
             assert ast.dump(ast.parse(after, mode="eval")) == ast.dump(
                 ast.parse(before, mode="eval")
             )

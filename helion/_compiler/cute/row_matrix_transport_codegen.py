@@ -296,13 +296,21 @@ if tid < {n1}:
         _row_global_store(({product}.iterator + (row_start + final_row) * {n1} + final_column).toint(), product_word)
 """)
     assert phase == len(ROW_MATRIX_BARRIERS) == 8
+    body_text = "".join(body)
+    helper_import = (
+        "from helion._compiler.cute.epilogue_helpers import "
+        "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2\n"
+        if "_cute_bf16_roundtrip_f32x2" in body_text
+        else ""
+    )
     source = (
         "from __future__ import annotations\nimport cutlass\nimport cutlass.cute as cute\n"
         "from cutlass._mlir.dialects import llvm\nfrom cutlass._mlir.extras import types as ir_types\n"
         "from cutlass.cutlass_dsl import dsl_user_op\n"
+        + helper_import
         + _PRIMITIVES
         + f"\n@cute.kernel\ndef _helion_row_resident({', '.join(arguments.values())}):\n"
-        + textwrap.indent("".join(body), "    ")
+        + textwrap.indent(body_text, "    ")
     )
     if min_blocks:
         source += (

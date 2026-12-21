@@ -54,6 +54,7 @@ def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bo
         or config.get("cute_split_k_schedule") == "cluster8_k4"
         or config.get("cute_split_k_workspace", False)
         or config.get(COMPACT_ROWS_KEY, False)
+        or config.get("cute_ragged_k_sm100_mode", "off") != "off"
         or config.get("cute_ragged_k_gemm", False)
         or config.get("cross_loop_pipeline") == "companion"
     ):
@@ -63,6 +64,10 @@ def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bo
         or (
             spec.tcgen05.warp_mma_admitted
             and config.get("cute_matmul_family") == "warp_mma"
+        )
+        or (
+            spec.tcgen05.simt_gemv_admitted
+            and config.get("cute_matmul_family") == "simt_gemv"
         )
         or (
             spec.cute_mma_dag_facts is not None

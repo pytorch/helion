@@ -14,6 +14,7 @@ import inspect
 import re
 import sys
 from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 import torch
@@ -69,6 +70,7 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import whole_refusal
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion.language import memory_ops
 from helion.runtime.cute.host_wrappers.block_scaled import emit_block_scaled
 from helion.runtime.cute.host_wrappers.context import HostWrapperContext
 from helion.runtime.cute.host_wrappers.mma_dag import MmaDagAliasGuard
@@ -98,6 +100,7 @@ def test_capability_marker_keeps_its_module_name_and_value() -> None:
     assert vars(block_scaled_row_base)["BLOCK_SCALED_ROW_BASE_ABI"] == 1
     assert vars(block_scaled_window_program)["BLOCK_SCALED_WINDOW_PROGRAM_ABI"] == 1
     assert vars(block_scaled_window_program)["BLOCK_SCALED_WINDOW_GATE_ABI"] == 1
+    assert vars(block_scaled_window_program)["BLOCK_SCALED_WINDOW_BF16_LOOKUP_ABI"] == 1
     assert vars(block_scaled_config)["BLOCK_SCALED_MXFP8_PAIRED_PLACEMENT_ABI"] == 1
     assert vars(block_scaled_config)["BLOCK_SCALED_ROWS_FIRST_ABI"] == 1
     assert vars(block_scaled_config)["BLOCK_SCALED_POOLED_LEADING_RHS_ABI"] == 1
@@ -174,10 +177,13 @@ def _roles(plan: dict[str, object], args: tuple) -> dict[str, torch.Tensor]:
     return roles
 
 
-def _schema(plan: dict[str, object], roles: dict[str, torch.Tensor]) -> list:
-    schema: list = [()] * (len(roles) + 1)
-    for role, tensor in roles.items():
-        index = plan[role + "_idx"]
+def _schema(
+    plan: dict[str, object], roles: dict[str, torch.Tensor], tables: tuple = ()
+) -> list:
+    positions = [(plan[role + "_idx"], tensor) for role, tensor in roles.items()]
+    positions.extend(zip(plan.get("window_table_idxs", ()), tables, strict=True))
+    schema: list = [()] * (len(positions) + 1)
+    for index, tensor in positions:
         assert isinstance(index, int)
         schema[index] = (
             "tensor",
@@ -192,6 +198,19 @@ def _schema(plan: dict[str, object], roles: dict[str, torch.Tensor]) -> list:
 
 def _emit(plan: dict[str, object], schema: list) -> None:
     emit_block_scaled(HostWrapperContext([], [], plan, None, schema, None, None), plan)
+
+
+def test_dense_table_gate_keeps_the_mxfp8_fp32_store() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8", e=3, m=19, k=128, columns=128)
+    table = torch.empty(65536)
+    kernel = with_index_type(batched_mxfp8)
+    values = kernel.normalize_args(*args, gate_table=table)
+    with cpu_target():
+        bound = cpu_bind(kernel, values)
+        (plan,) = wrapper_plans(bound.to_code(batched_mxfp8_config()))
+    assert plan["gated_columns"] == 8 and "gate_table_idx" in plan
+    assert plan["batch_operand_layouts"]["out"][0] == "torch.float32"
+    assert not bound.config_spec.tcgen05.gated_lane_pairs_available
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -249,6 +268,56 @@ OVERLAP = (
     ("cute_scaled_stages", 4),
     ("cute_scaled_accumulator_stages", 2),
 )
+
+
+@pytest.mark.parametrize("form", ["plain", "placed"])
+def test_batched_pdl_survives_search_and_respects_an_opt_out(form: str) -> None:
+    """The dense and row-placement searches repair the schedule separately."""
+    bound, args = _bound(form)
+    config = batched_mxfp8_config(cute_scaled_accumulator_stages=2, cute_pdl=True)
+    with cpu_target():
+        spec = bound.config_spec
+        selected = spec.create_config_generation().transfer_seed(config)
+        disabled = spec.create_config_generation(
+            overrides={"cute_pdl": False}
+        ).transfer_seed(config)
+        assert selected is not None and disabled is not None
+        source = bound.to_code(selected[1])
+        (plan,) = wrapper_plans(source)
+        (plain,) = wrapper_plans(bound.to_code(disabled[1]))
+    assert plan["pdl"] is True and plan["accumulator_stages"] == 2
+    assert plain == plan | {"pdl": False} and _plan(form)["pdl"] is False
+    # The native launch owns the dependency. Its replaced root stays inert.
+    assert "griddepcontrol" not in source and "_helion_cute_use_pdl" not in source
+    schema = _schema(plan, _roles(plan, args))
+    _emit(plan, schema)
+    for invalid in ({"pdl": 1}, {"companion": {}}):
+        with pytest.raises(exc.BackendUnsupported, match="wrapper geometry"):
+            _emit(plan | invalid, schema)
+
+
+def test_batched_pdl_requires_the_single_cta_direct_policy() -> None:
+    bound, args = _bound("plain", K_SHAPE)
+    with cpu_target():
+        # Generic release and spread settings are inert for a native plan.
+        single = batched_mxfp8_config(cute_pdl=True)
+        custom = batched_mxfp8_config(
+            cute_pdl=True, cute_pdl_release="none", cute_pdl_spread=True
+        )
+        assert wrapper_plans(bound.to_code(custom)) == wrapper_plans(
+            bound.to_code(single)
+        )
+        config = batched_mxfp8_config(cute_pdl=True, cute_scaled_cluster_m=2)
+        with pytest.raises(exc.BackendUnsupported, match="one CTA per tile"):
+            bound.to_code(config)
+        repaired = dict(config.config)
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["cute_pdl"] is False
+    pair = _plan("plain", PAIR, K_SHAPE)
+    schema = _schema(pair, _roles(pair, args))
+    _emit(pair, schema)
+    with pytest.raises(exc.BackendUnsupported, match="wrapper geometry"):
+        _emit(pair | {"pdl": True}, schema)
 
 
 @pytest.mark.parametrize("form", ["leading", "leading_placed"])
@@ -947,6 +1016,16 @@ def test_a_row_placement_takes_two_ctas_a_tile() -> None:
     assert (plan["cluster_m"], plan["bn"], plan["stages"]) == (2, 256, 3)
     assert plan["accumulator_stages"] == 2 and plan["pooled"] is True
     assert plan["warp_route"] is True and plan["row_placement_slots"] == 139
+    early = _plan(
+        "placed",
+        (
+            *paired,
+            ("cute_scaled_mixed_rows", True),
+            ("cute_scaled_reuse_row_scale", "tile"),
+        ),
+        shape,
+    )
+    assert early == plan | {"mixed_rows": True, "row_scale_per_tile": True}
     # One accumulator and a grid of workers per batch take the pair as well.
     grid = _plan("placed", (*paired[:3], paired[4]), shape)
     assert (grid["cluster_m"], grid["warp_route"]) == (2, True)
@@ -954,8 +1033,27 @@ def test_a_row_placement_takes_two_ctas_a_tile() -> None:
     odd = (("m", 300), ("k", 256), ("columns", 256))
     bound, _ = _bound("placed", odd)
     assert bound.config_spec.cute_scaled_owned_row_extents == (300, 256, 256)
-    with cpu_target(), pytest.raises(exc.InvalidConfig, match="warp route sharing"):
+    with (
+        cpu_target(),
+        pytest.raises(
+            exc.InvalidConfig, match="warp route sharing requires a batched MXFP8"
+        ),
+    ):
         bound.to_code(batched_mxfp8_config(**dict(paired)))
+
+
+def test_row_scale_reuse_requires_the_native_mxfp8_batch() -> None:
+    bound, _ = _bound("scaled")
+    config = batched_mxfp8_config(
+        cute_scaled_mma=False, cute_scaled_reuse_row_scale="tile"
+    )
+    with (
+        cpu_target(),
+        pytest.raises(
+            exc.InvalidConfig, match="row-scale reuse requires a batched MXFP8"
+        ),
+    ):
+        bound.config_spec.normalize(dict(config))
 
 
 def test_a_placement_whose_batch_count_is_a_device_value_binds() -> None:
@@ -1254,7 +1352,7 @@ def test_row_indices_of_64_bits_keep_the_form_and_decline_a_gate(form: str) -> N
         assert default.config["cute_scaled_mma"] is True
         assert default == narrow.default_config()
         assert seeds == list(narrow.compiler_seed_configs)
-        assert len(seeds) == {"placed": 5, "k_prefix": 3, "glu8": 3}.get(form, 4)
+        assert len(seeds) == {"placed": 6, "k_prefix": 3, "glu8": 3}.get(form, 4)
         if form == "glu8":
             with pytest.raises(exc.BackendUnsupported, match="proof declined"):
                 bound.to_code(default)
@@ -1273,7 +1371,7 @@ def test_row_indices_of_64_bits_keep_the_form_and_decline_a_gate(form: str) -> N
 _ROWS: dict[str, tuple[str, tuple[str, ...], int]] = {
     "product": ("plain", ("product",), 4),
     "multipliers": ("scaled", ("product",), 4),
-    "placement": ("placed", (), 5),
+    "placement": ("placed", (), 6),
     "gate": ("glu8", ("gate",), 3),
     "window": ("glu8_mx", ("payload", "codes"), 5),
     "k_prefix": ("k_prefix", ("product",), 3),
@@ -1336,10 +1434,9 @@ _LAYOUT = whole_refusal(
     "(batches, M) row multiplier and a (batches,) batch multiplier"
 )
 _GATE_ARITHMETIC = whole_refusal(
-    "a gated epilogue rounds as the kernel does only under "
-    "cute_exact_division, without fast_math and, where the gate itself is "
-    "stored, into an output of its type: BF16 for the rounded gate, FP32 for "
-    "its product"
+    "a gated epilogue requires fast_math=False. Computed sigmoid gates and "
+    "window programs also require cute_exact_division=True. A dense gate "
+    "store requires BF16 for a rounded gate or FP32 for its unrounded product"
 )
 _ROW_BASE = whole_refusal(
     "the one index of a flat destination is not rows behind a device offset "
@@ -1810,6 +1907,110 @@ def test_a_launch_refuses_window_codes_that_overlap_an_operand() -> None:
             launch(**{role: shared})
 
 
+@pytest.mark.parametrize("both", [False, True])
+def test_window_lookup_reads_rounded_panel_bits(both: bool) -> None:
+    # Different formal views with overlapping read-only storage and nonzero starts.
+    storage = torch.empty(65538)
+    first, second = storage[1:65537], storage[2:]
+    args = batched_mxfp8_operands("cpu", "glu8_mx")
+    with cpu_target():
+        bound = cpu_bind(
+            _NARROW_INDICES, (*args, None, None, None, first if both else None, second)
+        )
+        (plan,) = wrapper_plans(
+            bound.to_code(batched_mxfp8_config(**dict(_WHOLE_WINDOWS)))
+        )
+    program = plan["window_program"]
+    loads = [op for op in program[1] if op[0] == "lookup_bf16"]
+    assert loads == (
+        [("lookup_bf16", "float32", 0, 0), ("lookup_bf16", "float32", 1, 1)]
+        if both
+        else [("lookup_bf16", "float32", 1, 0)]
+    )
+    indices = plan["window_table_idxs"]
+    tables = (first, second) if both else (second,)
+    roles = _roles(plan, args)
+    schema = _schema(plan, roles, tables)
+    _emit(plan, schema)
+    for invalid in ((), (-1,), (len(schema),), (plan["out_idx"],)):
+        with pytest.raises(exc.BackendUnsupported):
+            _emit(plan | {"window_table_idxs": invalid}, schema)
+    width, ops, payload, code = program
+    slot = ops.index(loads[0])
+    for entry in (
+        ("lookup_bf16", "float32", 2, 0),
+        ("lookup_bf16", "float32", 0, False),
+    ):
+        changed_ops = (*ops[:slot], entry, *ops[slot + 1 :])
+        assert not valid_window_program(
+            (width, changed_ops, payload, code), len(tables)
+        )
+    for layout in (
+        ("torch.bfloat16", 1, (65536,), (1,)),
+        ("torch.float32", 1, (65535,), (1,)),
+        ("torch.float32", 1, (65536,), (2,)),
+    ):
+        changed = schema.copy()
+        changed[indices[-1]] = ("tensor", *layout)
+        with pytest.raises(exc.BackendUnsupported, match="window table layout"):
+            _emit(plan, changed)
+    alias = _alias_plan([plan])
+    assert alias is not None
+    physical = [None] * len(schema)
+    for role, tensor in roles.items():
+        physical[plan[role + "_idx"]] = tensor
+    for index, tensor in zip(indices, tables, strict=True):
+        physical[index] = tensor
+    guard = MmaDagAliasGuard(alias, tuple(physical))
+    guard.check(tuple(physical))
+    for output in (roles["out"], roles["window_codes"]):
+        physical[indices[-1]] = output
+        with pytest.raises(exc.BackendUnsupported, match="window_table"):
+            guard.check(tuple(physical))
+
+
+def test_short_or_strided_window_table_is_not_offered() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8_mx")
+    for table in (torch.empty(65535), torch.empty(131072)[::2]):
+        with cpu_target():
+            bound = cpu_bind(_NARROW_INDICES, (*args, None, None, None, table, None))
+            assert bound.config_spec.tcgen05.gate_window == 0
+            with pytest.raises(exc.InvalidConfig, match=_NOT_OFFERED):
+                bound.to_code(batched_mxfp8_config(**dict(_WHOLE_WINDOWS)))
+
+
+def test_window_lookup_proves_the_load_and_unsigned_index() -> None:
+    args = batched_mxfp8_operands("cpu", "glu8_mx")
+    with cpu_target():
+        bound = cpu_bind(
+            _NARROW_INDICES, (*args, None, None, None, torch.empty(65536), None)
+        )
+    ir = bound.host_function.device_ir
+    graph = ir.graphs[ir.root_ids[0]].graph
+    stores = list(graph.find_nodes(op="call_function", target=memory_ops.store))
+    (bits,) = graph.find_nodes(
+        op="call_function", target=torch.ops.aten.bitwise_and.Scalar
+    )
+    (load,) = (n for n in bits.users if n.target is memory_ops.load)
+    source, subscript, _, _ = load.args
+    with bound.env, bound.host_function:
+        assert block_scaled_window_program.match_window_program(stores, bound.env)
+        # An explicit mask or caching request and a sign-extended or truncated index
+        # have different semantics from a read at the complete BF16 bit pattern.
+        for node, replacement in (
+            (load, (source, subscript, stores[0].args[3], None)),
+            (load, (source, subscript, None, "first")),
+            (load, (source, [bits.args[0]], None, None)),
+            (bits, (bits.args[0], 32767)),
+        ):
+            with pytest.MonkeyPatch.context() as change:
+                change.setattr(node, "args", replacement)
+                assert (
+                    block_scaled_window_program.match_window_program(stores, bound.env)
+                    is None
+                )
+
+
 def test_a_window_program_is_not_a_rolled_reduction() -> None:
     """Beside a long K the window's maximum is a reduction the generic
     lowering would loop over in chunks. The native contraction replays it on
@@ -1959,6 +2160,22 @@ def test_the_saturating_conversion_stands_for_clamps_at_its_range() -> None:
     assert converted_entry(bounded(18, 448.0), _MX_PAYLOAD) == _G + 19
 
 
+def test_overflowing_window_constant_declines_a_saved_plan() -> None:
+    plan = _plan("glu8_mx", _WHOLE_WINDOWS)
+    width, ops, payload, code = plan["window_program"]
+    position = next(i for i, op in enumerate(ops) if op[:2] == ("const", "float32"))
+    malformed = (
+        *ops[:position],
+        ("const", "float32", "0x1p1024"),
+        *ops[position + 1 :],
+    )
+    program = (width, malformed, payload, code)
+    assert not valid_window_program(program)
+    _, args = _bound("glu8_mx")
+    with pytest.raises(exc.BackendUnsupported, match="invalid gate window program"):
+        _emit(plan | {"window_program": program}, _schema(plan, _roles(plan, args)))
+
+
 def test_window_program_entries_are_typed_and_straight_line() -> None:
     """The wrapper replays nothing it cannot prove: operands come from
     earlier entries with the types of the operator, the payload is the one
@@ -2060,6 +2277,20 @@ def test_a_window_program_without_its_proof_declines(
         bound.to_code(batched_mxfp8_config(**dict(overrides)))
 
 
+def test_row_share_seed_uses_the_gate_window() -> None:
+    bound, _ = _bound(
+        "glu8_mx16", (("e", 4), ("m", 128), ("k", 1024), ("columns", 768))
+    )
+    with cpu_target():
+        (seed,) = (
+            candidate
+            for candidate in bound.config_spec.compiler_seed_configs
+            if candidate.get("cute_scaled_retain_rhs") == 2
+        )
+        (plan,) = wrapper_plans(bound.to_code(seed))
+    assert plan["epilogue_n"] == 32 and plan["retain_rhs"] == 2
+
+
 def test_a_window_program_on_a_fixed_column_tile_keeps_its_starts() -> None:
     """A column tile the kernel fixes is no entry of ``block_sizes``, so no
     start adjusts it to whole windows: the starts and the native default of
@@ -2127,13 +2358,18 @@ def test_a_refusal_names_the_rule_of_this_form() -> None:
         dense, _ = _bound("plain")
         with pytest.raises(exc.InvalidConfig) as refused:
             dense.to_code(
-                batched_mxfp8_config(cute_scaled_accumulator_stages=2, cute_pdl=True)
+                batched_mxfp8_config(
+                    cute_scaled_cluster_m=2,
+                    cute_scaled_accumulator_stages=2,
+                    cute_pdl=True,
+                )
             )
     assert str(refused.value).splitlines()[0] == (
         "two accumulator stages require a batched whole-K MXFP8 product with "
         "one dense destination, a row placement or a gate quantized again in "
-        "windows, cute_scaled_prepare 'fused', a persistent schedule, no "
-        "cute_pdl and a cute_scaled_tile_n of 64, 128 or 256 (two "
+        "windows, cute_scaled_prepare 'fused', a persistent schedule, cute_pdl "
+        "only on one CTA, and a "
+        "cute_scaled_tile_n of 64, 128 or 256 (two "
         "accumulators of 256 columns share the columns the scales take)"
     )
 
@@ -2282,6 +2518,12 @@ def test_search_vocabulary_of_the_batched_format() -> None:
 
     base = {"cute_scaled_mma": True}
     assert normalize(dict(base), fix=False)["cute_scaled_prepare"] == "fused"
+    # A worker that moves between products cannot choose a single hint
+    # from the first product's live rows.
+    pooled = base | {"cute_scaled_persistent": "pooled", "cute_scaled_retain_rhs": 2}
+    with pytest.raises(exc.InvalidConfig, match="non-pooled"):
+        normalize(dict(pooled), fix=False)
+    assert "cute_scaled_retain_rhs" not in normalize(pooled, fix=True)
     # Shared memory bounds the ring at this format's bytes: six stages of
     # the 128 x 128 E4M3 tile (33,792 bytes each), three of the 128 x 256
     # tile (67,584), where NVFP4's 36,864 leave room for five.
@@ -2292,7 +2534,7 @@ def test_search_vocabulary_of_the_batched_format() -> None:
     }
     assert normalize(dict(six), fix=False)["cute_scaled_stages"] == 6
     deep = six | {"cute_scaled_tile_k": 256}
-    with pytest.raises(exc.InvalidConfig, match="fit shared memory"):
+    with pytest.raises(exc.InvalidConfig, match="MXFP8 rings .* fit shared memory"):
         normalize(dict(deep), fix=False)
     assert normalize(dict(deep), fix=True)["cute_scaled_stages"] == 3
     assert normalize(dict(deep), fix=True, mxfp8=False)["cute_scaled_stages"] == 5
@@ -2503,6 +2745,49 @@ def test_search_starts_are_native_and_follow_the_binding() -> None:
         )
 
 
+def test_per_tile_loads_without_output_multipliers_need_a_warp_route() -> None:
+    route = (("cute_scaled_warp_route", True),)
+    per_tile = (("cute_scaled_reuse_row_scale", "tile"),)
+    late = _plan("placed", route)
+    early = _plan("placed", (*route, *per_tile))
+    assert "row_multiplier_idx" not in late
+    assert "row_scale_per_tile" not in late and "reuse_row_scale" not in early
+    assert early == late | {"row_scale_per_tile": True}
+    assert "row_scale_per_tile" not in _plan("placed", per_tile)
+    _, args = _bound("placed")
+    schema = _schema(early, _roles(early, args))
+    _emit(early, schema)
+    without_route = {k: v for k, v in early.items() if k != "warp_route"}
+    with pytest.raises(exc.BackendUnsupported, match="per-tile loads"):
+        _emit(without_route, schema)
+    with pytest.raises(exc.BackendUnsupported, match="row-scale reuse"):
+        _emit(without_route | {"reuse_row_scale": True}, schema)
+
+
+@pytest.mark.slow
+def test_warp_route_loads_can_precede_the_accumulator_wait(tmp_path: Path) -> None:
+    route = (("cute_scaled_warp_route", True),)
+    for early in (False, True):
+        options = (*route, ("cute_scaled_reuse_row_scale", "tile")) if early else route
+        directory = tmp_path / ("early" if early else "late")
+        directory.mkdir()
+        ptx = _entry_ir(_plan("placed", options), "placed", (), ptx=directory)
+        # The epilogue's persistent tile loop ends its setup at the first
+        # TMEM read. Ignore the producer and MMA warps' loads and barriers.
+        prefix = ptx[: ptx.index("tcgen05.ld.sync.aligned")]
+        epilogue = prefix[prefix.rindex('.pragma "nounroll";') :]
+        route_load, owner_load = [
+            m.start() for m in re.finditer(r"\bld\.global\.(?:b|s|u)32\s", epilogue)
+        ]
+        (wait,) = [
+            m.start() for m in re.finditer(r"mbarrier\.try_wait\.parity", epilogue)
+        ]
+        if early:
+            assert route_load < owner_load < wait
+        else:
+            assert wait < route_load < owner_load
+
+
 def test_search_starts_of_placed_rows() -> None:
     """The starts of a row placement follow its rows and tiles: one route
     lookup per warp, the pool and the second accumulator where the
@@ -2512,8 +2797,23 @@ def test_search_starts_of_placed_rows() -> None:
     assert _schedule(placed[0]) == (1, 128, 128, 4, True)
     assert placed[0]["cute_scaled_warp_route"] is True
     assert placed[1] | {"cute_scaled_warp_route": True} == placed[0]
+    assert placed[0] | {"cute_scaled_reuse_row_scale": "tile"} in placed
     assert not any(seed["cute_scaled_cluster_m"] == 2 for seed in placed)
+    # With a deep K pipeline and one wave of column tiles the search
+    # also overlaps the launch. The first seed stays the default.
+    one_wave = _seeds("placed", (("e", 4), ("m", 128), ("k", 1024), ("columns", 3584)))
+    (overlap,) = (seed for seed in one_wave if seed.get("cute_pdl"))
+    assert _schedule(one_wave[0]) == (1, 128, 128, 6, True)
+    assert one_wave[0]["cute_scaled_warp_route"] is True
+    assert not one_wave[0].get("cute_pdl")
+    assert _schedule(overlap) == (1, 128, 128, 5, True)
+    assert overlap["cute_scaled_epilogue_teams"] == 2
+    assert overlap["cute_scaled_warp_route"] is True
+    assert overlap["cute_scaled_reuse_row_scale"] == "tile"
+    assert overlap["cute_scaled_retain_rhs"] is True
+    assert overlap["cute_compiler_pipeline"] == "opt2"
     routed = _seeds("placed", _ROUTED)
+    assert not any(seed.get("cute_pdl") for seed in (*placed, *routed))
     assert [
         (*_schedule(seed), seed.get("cute_scaled_warp_route")) for seed in routed[:4]
     ] == [
@@ -2645,6 +2945,11 @@ def test_search_starts_of_deep_slabs_and_quantized_gates() -> None:
         and seed["cute_scaled_accumulator_stages"] == 2
         for seed in quantized
     )
+    # Even if 192 divides N, the fixed column block only offers the
+    # standard widths. Neither the window nor the row-share start may ask for it.
+    shape = (("e", 4), ("m", 128), ("k", 1024), ("columns", 768))
+    fixed = _seeds("glu8_mx_fixed", shape)
+    assert fixed and all(s["cute_scaled_tile_n"] != 192 for s in fixed)
     narrow = _seeds("glu8_mx16", (("m", 137), ("k", 256), ("columns", 256)))
     assert _schedule(narrow[0]) == (1, 256, 128, 2, True)
     assert narrow[0]["cute_scaled_epilogue_teams"] == 4
@@ -2813,6 +3118,29 @@ def test_entry_traces_for_the_device(
 
 
 @pytest.mark.slow
+def test_batched_pdl_waits_before_the_worker_scan(tmp_path: Path) -> None:
+    """All threads read M and K prefixes before the TMA warp starts its work.
+    A successor can safely allocate its own TMEM only after this CTA owns its
+    columns."""
+    plan = _plan(
+        "k_prefix",
+        (("cute_scaled_persistent", "balanced"), ("cute_pdl", True)),
+        K_SHAPE,
+    )
+    ptx = _entry_ir(plan, "k_prefix", K_SHAPE, ptx=tmp_path)
+    wait = "griddepcontrol.wait"
+    release = "griddepcontrol.launch_dependents"
+    assert ptx.count(wait) == ptx.count(release) == 1
+    assert (
+        ptx.index(wait)
+        < ptx.index("ld.global")
+        < ptx.index("tcgen05.alloc")
+        < ptx.index(release)
+        < ptx.index("cp.async.bulk.tensor")
+    )
+
+
+@pytest.mark.slow
 def test_an_fp32_gate_off_16_bytes_is_stored_by_element(tmp_path: Path) -> None:
     """The halves of a packet of FP32 gate products leave as 16-byte vectors
     where the destination's pointer is on 16 bytes, and as single elements
@@ -2838,6 +3166,8 @@ def _entry_ir(
     shape: tuple[tuple[str, int], ...],
     out_align: int = 16,
     ptx: Path | None = None,
+    *,
+    args: tuple | None = None,
 ) -> str:
     """The IR of the plan's kernel, traced for SM103 without a device, its
     destination's pointer at ``out_align`` bytes (the launch takes that from
@@ -2847,7 +3177,8 @@ def _entry_ir(
     cute = pytest.importorskip("cutlass.cute")
     dsl = pytest.importorskip("cutlass.cutlass_dsl")
     driver = pytest.importorskip("cuda.bindings.driver")
-    _, args = _bound(form, shape)
+    if args is None:
+        _, args = _bound(form, shape)
     roles = _roles(plan, args)
     roles["workspace"] = torch.empty(1, dtype=torch.uint8)
     dtypes = {
@@ -2900,6 +3231,74 @@ def _entry_ir(
     return str(compiled.ir_module)
 
 
+def test_initial_operand_probes_require_a_nonempty_k_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trace both first-stage probes and compare their guard to the actual K loop bound."""
+    pipeline = pytest.importorskip("cutlass.pipeline")
+    ir = pytest.importorskip("cutlass._mlir.ir")
+    arith = pytest.importorskip("cutlass._mlir.dialects.arith")
+    scf = pytest.importorskip("cutlass._mlir.dialects.scf")
+    probes = ("producer_try_acquire", "consumer_try_wait")
+    verified = set()
+
+    def check(probe: Callable[..., object]) -> Callable[..., object]:
+        k_count = None
+
+        def traced(*args: object, **kwargs: object) -> object:
+            nonlocal k_count
+            block = ir.InsertionPoint.current.block
+            guard = block.owner.opview
+            assert isinstance(guard, scf.IfOp) and block == guard.then_block
+            condition = guard.condition.owner.opview
+            assert isinstance(condition, arith.CmpIOp)
+            if condition.predicate.value == int(arith.CmpIPredicate.sgt):
+                zero = condition.rhs.owner.opview
+                assert isinstance(zero, arith.ConstantOp) and zero.value.value == 0
+                k_count = ir.Value(condition.lhs)
+            else:
+                # The lookahead probe is inside the loop that uses these stages.
+                assert condition.predicate.value == int(arith.CmpIPredicate.slt)
+                loop = guard.parent.opview
+                assert isinstance(loop, scf.ForOp)
+                assert ir.Value(loop.upperBound) == k_count == ir.Value(condition.rhs)
+                verified.add(probe.__name__)
+            return probe(*args, **kwargs)
+
+        return traced
+
+    cls = pipeline.PipelineTmaUmma
+    for name in probes:
+        monkeypatch.setattr(cls, name, check(getattr(cls, name)))
+    _entry_ir(_plan("k_prefix", (), K_SHAPE), "k_prefix", K_SHAPE)
+    assert verified == set(probes)
+
+
+@pytest.mark.slow
+def test_row_share_sign_extends_int32_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For [-1, 0, 3] a zero extension reverses both half-share decisions."""
+    arith = pytest.importorskip("cutlass._mlir.dialects.arith")
+    _, args = _bound("plain")
+    narrow = (*args[:5], torch.empty_like(args[5], dtype=torch.int32), *args[6:])
+    with cpu_target():
+        bound = cpu_bind(_NARROW_INDICES, narrow)
+        (plan,) = wrapper_plans(
+            bound.to_code(batched_mxfp8_config(cute_scaled_retain_rhs=2))
+        )
+
+    retain = block_scaled_runtime._retain_batch_weights
+    seen = []
+
+    def check(*values: Any) -> object:
+        for offset in values[:4]:
+            seen.append(isinstance(offset.ir_value().owner.opview, arith.ExtSIOp))
+        return retain(*values)
+
+    monkeypatch.setattr(block_scaled_runtime, "_retain_batch_weights", check)
+    _entry_ir(plan, "plain", (), args=narrow)
+    assert seen == [True] * 4
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize(
     ("value", "policies"),
@@ -2907,16 +3306,16 @@ def _entry_ir(
         (False, []),
         (True, ["l2_policy_evict_last"]),
         (RHS_STREAM, ["l2_policy_evict_first"]),
+        (2, ["l2_policy_evict_last", "l2_policy_evict_first"]),
     ],
 )
 def test_the_weight_loads_carry_the_chosen_cache_policy(
-    value: bool | str, policies: list[str], monkeypatch: pytest.MonkeyPatch
+    value: bool | str | int, policies: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The traced producer creates the L2 policy of its weight loads once,
-    and no other: none by default, the one that keeps the payload, and the
-    one that gives it up first where the weights of another contraction of
-    the call are the ones L2 should keep. (The compiled module holds only
-    the device's code, so the trace's own calls are the evidence.)"""
+    """The trace builds no hint by default, one for a fixed policy and
+    both for a row share. Observe the constructors during tracing because
+    the compiled module only holds the device code.
+    """
     created = []
 
     def recording(name: str, real: Callable[[], object]) -> Callable[[], object]:
@@ -2933,7 +3332,7 @@ def test_the_weight_loads_carry_the_chosen_cache_policy(
         monkeypatch.setattr(block_scaled_runtime, name, recording(name, real))
     overrides = (("cute_scaled_retain_rhs", value),) if value else ()
     plan = _plan("plain", overrides)
-    assert plan.get("retain_rhs", False) is (value is True)
+    assert plan.get("retain_rhs", False) == (False if value == RHS_STREAM else value)
     assert plan.get("stream_rhs", False) is (value == RHS_STREAM)
     assert "tcgen05" in _entry_ir(plan, "plain", ())
     assert created == policies

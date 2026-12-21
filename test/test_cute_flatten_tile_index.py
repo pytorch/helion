@@ -197,8 +197,8 @@ def test_a_tile_index_rearranged_by_its_block_size_keeps_no_flatten_choice(
 def test_a_narrow_packet_axis_that_reads_tile_index_keeps_the_tile_seeds() -> None:
     """A stride-1 axis that takes packets but not a CTA of them (128 fp32
     columns: 4-wide packets) flattens its pointwise seed, or gets a flat
-    twin of it; where the kernel reads tile.index, the tile seeds stay, with
-    no flat twin."""
+    twin of it; for a power-of-two or unmasked kernel that reads tile.index,
+    the tile seeds stay, with no flat twin."""
     args = (torch.empty(64, 128), torch.empty(64, 128))
 
     def flattened(fn: Callable[..., torch.Tensor]) -> list[bool]:

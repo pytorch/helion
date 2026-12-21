@@ -44,6 +44,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from types import ModuleType
 
 
@@ -238,20 +239,23 @@ def _deep_gemm() -> ModuleType | None:
 
 
 def baselines(
-    args: tuple[torch.Tensor, ...], unpacked: tuple[torch.Tensor, torch.Tensor]
+    args: tuple[torch.Tensor, ...],
+    unpacked: tuple[torch.Tensor, torch.Tensor],
+    only: Collection[str] | None = None,
 ) -> list[tuple[str, Callable[[], object]]]:
     """Named zero-argument baseline calls for one shape's inputs.
 
     ``torch._scaled_mm`` (cuBLASLt MXFP8) is always available; DeepGEMM
     (``recipe=(1, 1, 32)``) is added when it is importable. The SUMMARY speedup
-    is Helion vs the fastest baseline.
+    is Helion vs the fastest baseline. ``only`` names the baselines to build
+    (all of them by default): one left out is neither imported nor run.
     """
     a, b, scale_a, scale_b = args
-    blocked_a, blocked_b = (_blocked_scales(scales) for scales in unpacked)
-    calls: list[tuple[str, Callable[[], object]]] = [
-        ("torch", lambda: _torch_scaled_mm(a, b, blocked_a, blocked_b))
-    ]
-    deep_gemm = _deep_gemm()
+    calls: list[tuple[str, Callable[[], object]]] = []
+    if only is None or "torch" in only:
+        blocked_a, blocked_b = (_blocked_scales(scales) for scales in unpacked)
+        calls.append(("torch", lambda: _torch_scaled_mm(a, b, blocked_a, blocked_b)))
+    deep_gemm = _deep_gemm() if only is None or "deepgemm" in only else None
     if deep_gemm is not None:
         out = torch.empty((a.size(0), b.size(0)), device=a.device, dtype=torch.bfloat16)
 

@@ -152,33 +152,6 @@ def _reduction_kernel(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-# The same two-pass softmax under the name the cluster online-pair tests render
-# (``test_cute_cluster_online_pair`` binds it; the cluster FMA, reduction
-# input-guard and online-cluster compatibility tests rebuild from its ``fn``).
-@helion.kernel(backend="cute")
-def softmax_two_pass_kernel(x: torch.Tensor) -> torch.Tensor:
-    """Mirrors ``examples/softmax.py::softmax_two_pass``."""
-    m, n = x.size()
-    out = torch.empty_like(x)
-    block_size_m = hl.register_block_size(m)
-    block_size_n = hl.register_block_size(n)
-    for tile_m in hl.tile(m, block_size=block_size_m):
-        mi = hl.full([tile_m], float("-inf"), dtype=torch.float32)
-        di = hl.zeros([tile_m], dtype=torch.float32)
-        for tile_n in hl.tile(n, block_size=block_size_n):
-            values = x[tile_m, tile_n]
-            local_amax = torch.amax(values, dim=1)
-            mi_next = torch.maximum(mi, local_amax)
-            di = di * torch.exp(mi - mi_next) + torch.exp(
-                values - mi_next[:, None]
-            ).sum(dim=1)
-            mi = mi_next
-        for tile_n in hl.tile(n, block_size=block_size_n):
-            values = x[tile_m, tile_n]
-            out[tile_m, tile_n] = torch.exp(values - mi[:, None]) / di[:, None]
-    return out
-
-
 # ---- dense attention with the log-sum-exp output ---------------------------
 
 

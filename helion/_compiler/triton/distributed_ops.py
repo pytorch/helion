@@ -8,6 +8,7 @@ from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import cast
 
+import sympy
 import torch
 from torch.fx.experimental.symbolic_shapes import guard_int
 
@@ -22,14 +23,16 @@ from ...language.distributed_ops import start_async_remote_copy_descriptor
 from ...language.distributed_ops import wait_async_remote_copy
 from ...language.distributed_ops import wait_recv_async_remote_copy
 from ...language.distributed_ops import wait_send_async_remote_copy
+from ..ast_extension import clone_ast
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
-from ..cross_loop_codegen import TaggedPeerFallback
+from ..cross_loop_codegen import TaggedRefusal
+from ..cross_loop_codegen import _is_tl_call
 from ..cross_loop_codegen import cta_threads
 from ..cross_loop_codegen import peer_state
-from ..cross_loop_codegen import tagged_allocations
+from ..cross_loop_codegen import tagged_codegen_graph
 from ..device_function import SyncRole
 from ..fx_side_effects import is_effectful_void_op
 from ..host_function import HostFunction
@@ -37,12 +40,14 @@ from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _in_warp_specialized_loop
 from ..tile_dependency import LAMPORT_KEYS
 from ..tile_dependency import TILE_ACCESS_META
+from ..tile_dependency import _coefficient_multiple
 from ..tile_dependency import _concrete_integer
 from ..tile_strategy import DeviceLoopState
 from .spin_loops import pin_num_stages_one
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ..cross_loop_codegen import PeerState
     from ..cross_loop_codegen import Scatter
@@ -686,6 +691,8 @@ class InbandPoll:
     scope: list[ast.AST] | None = field(default=None, compare=False)
     base: str | None = None
     delta: int = 0
+    # The word offset of the source's slot in this rank's state (a scalar).
+    slot: str | None = None
 
     def load(self, epoch: str) -> ast.stmt:
         # A plain volatile load vectorizes; masked lanes read as current (and
@@ -699,7 +706,7 @@ class InbandPoll:
 
 def _inband_access(state: CodegenState) -> tuple[TileAccess, tuple[int, ...]] | None:
     """The access an inband push or poll emits, and the node's access ids."""
-    graph = HostFunction.current().device_ir.tile_dependency_graph
+    graph = tagged_codegen_graph(state.device_function)
     assert state.fx_node is not None
     ids = state.fx_node.meta.get(TILE_ACCESS_META, ())
     if graph is None or not ids or not graph.is_inband(graph.accesses[ids[0]]):
@@ -739,6 +746,65 @@ def _inline_asm(
         f"dtype={dtype}, is_pure=False, pack={pack})",
         asm=create(ast.Constant, value=asm),
     )
+
+
+def _store_layout(
+    state: CodegenState, store: ast.AST, value: ast.AST
+) -> tuple[ast.AST, ast.AST]:
+    """Gluon: a pushed tile's local pointer store, reading ``value`` in the
+    layout that store gives it (Triton's coalesced one, ``gluon_ops.store_layout``)
+    as a new variable, and that variable: the push packs its words from the
+    registers the store writes, so one conversion serves both, and each thread's
+    words are row-adjacent.  As they are otherwise (a descriptor store stages its
+    tile in shared memory; Triton places a store's and an asm's operands itself)."""
+    if (
+        CompileEnvironment.current().backend_name != "gluon"
+        or not isinstance(value, ast.Name)
+        or not _is_tl_call(store, frozenset(["store"]))
+        or len(store.args) < 2
+        or not isinstance(store.args[1], ast.Name)
+        or store.args[1].id != value.id
+    ):
+        return store, value
+    lined = state.codegen.lift(
+        expr_from_string(
+            "_helion_gluon.store_layout({ptr}, {value})",
+            ptr=cast("ast.AST", clone_ast(store.args[0])),
+            value=value,
+        ),
+        dce=True,
+        prefix="inband_value",
+    )
+    store.args[1] = lined
+    return store, lined
+
+
+def _line_operands(
+    state: CodegenState,
+    indexing: SubscriptIndexing,
+    address: str,
+    words: list[str],
+    masks: list[str],
+    pair: bool,
+) -> tuple[str, list[str], list[str]]:
+    """A tile push's word offsets, words and masks in a layout each warp of
+    which writes whole 128-byte lines (Gluon: ``gluon_ops.line_operands``), as
+    new variables; as they are otherwise (Triton places an asm's operands
+    itself; a scalar push has no layout)."""
+    if CompileEnvironment.current().backend_name != "gluon" or not (
+        indexing.block_shaped_offset or indexing.needs_broadcast()
+    ):
+        return address, words, masks
+    operands = [address, *words, *masks]
+    names = [state.device_function.new_var("inband_line") for _ in operands]
+    line = 128 // (16 if pair else 8)
+    state.add_statement(
+        statement_from_string(
+            f"{', '.join(names)}, = _helion_gluon.line_operands("
+            f"{', '.join(operands)}, LINE={line})"
+        )
+    )
+    return names[0], names[1 : 1 + len(words)], names[1 + len(words) :]
 
 
 def _lift(
@@ -782,13 +848,19 @@ def _group_start(
     """A per-dim index or mask ``term`` at every ``count``-th last-axis element.
 
     Splitting only the last axis' vector skips the layout conversions Triton
-    emits when it splits a full tile. None when ``term``'s shape is unknown.
+    emits when it splits a full tile; a 1-D tile's term is that vector (or a
+    scalar, broadcast to it). None when ``term``'s shape is unknown.
     """
     tile_strategy = state.tile_strategy
     dims = tile_strategy.shape_dims(output_size)
     last = tile_strategy.expand_str(output_size, len(output_size) - 1)
-    if len(dims) != len(output_size) or len(dims) < 2:
+    if len(dims) != len(output_size) or not dims:
         return None
+    if len(dims) == 1:
+        vector = CompileEnvironment.current().backend.broadcast_to_expr(
+            f"({term})", f"[{dims[0]}]"
+        )
+        return _interleaved(state, vector, dims, count)[0]
     if term.endswith("None]"):
         return term
     if not term.endswith(last):
@@ -803,7 +875,10 @@ def _start_offset(
     output_size: list[int | torch.SymInt],
     count: int,
 ) -> str | None:
-    """The offset of every ``count``-th last-axis element, or None."""
+    """The offset of every ``count``-th last-axis element, or None (a 1-D
+    tile's: its whole offset is that vector)."""
+    if len(output_size) < 2:
+        return None
     terms = []
     for dim, (term, block) in enumerate(
         zip(indexing.dim_index_exprs, indexing.block_dims, strict=True)
@@ -868,8 +943,12 @@ def inband_store_codegen(
         if not isinstance(value, ast.Constant):
             value = state.codegen.lift(value, dce=True, prefix="inband_value")
         # The local store registers its tensor, which the peer state may need.
-        local_store = codegen_store(
-            state, fake_tensor, subscript, value, extra_mask, cache_modifier
+        local_store, value = _store_layout(
+            state,
+            codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            ),
+            value,
         )
         peer = peer_state(device_function)
         assert peer is not None
@@ -886,6 +965,7 @@ def inband_store_codegen(
             box.lane_bits,
         )
         slot = peer.mailbox(access.allocation_id, peer.rank)
+        lined = _line_operands(state, indexing, address, words, masks, box.pair)
         # Each word is single-copy atomic and current only in its launch (by
         # its epoch, or by its slot: readers re-arm Lamport words): no fence
         # needed, and a replicated layout's copies of a word, which all land
@@ -899,14 +979,17 @@ def inband_store_codegen(
                     push,
                     f"{store} mov.u32 $0, 0;",
                     "=r,l" + ",l" * len(words) + ",r" * len(masks),
-                    [f"{base} + ({slot}) + {address}", *words, *masks],
+                    [f"{base} + ({slot}) + {lined[0]}", *lined[1], *lined[2]],
                     "tl.int32",
                     1,
                 )
             )
         if access.allocation_id in peer.scatters:
             group = box.lanes * (2 if box.pair else 1)
-            _record_scatter(state, access, indexing, output_size, group, words, masks)
+            # The record anchors on the push's operands: one layout, no copies.
+            _record_scatter(
+                state, access, indexing, output_size, group, lined[1], lined[2]
+            )
         device_function.inband_access_ids.update(ids)
         return local_store
 
@@ -1030,14 +1113,14 @@ def _epoch_words(
 def tagged_access(state: CodegenState) -> TileAccess | None:
     """The access of a memory op on an allocation this config sends as tagged
     words (``cross_loop_codegen``), else None."""
-    graph = HostFunction.current().device_ir.tile_dependency_graph
+    graph = tagged_codegen_graph(state.device_function)
     if graph is None or state.fx_node is None:
         return None
     ids = state.fx_node.meta.get(TILE_ACCESS_META, ())
     if not ids:
         return None
     access = graph.accesses[ids[0]]
-    if access.allocation_id not in tagged_allocations(state.device_function):
+    if access.allocation_id not in graph.tagged_allocation_ids:
         return None
     return access
 
@@ -1066,6 +1149,14 @@ def tagged_store_codegen(
         device_function = state.device_function
         if not isinstance(value, ast.Constant):
             value = state.codegen.lift(value, dce=True, prefix="tagged_value")
+        # Nothing in the launch reads the copy, so the store needs no ordering.
+        local_store, value = _store_layout(
+            state,
+            codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            ),
+            value,
+        )
         peer = peer_state(device_function)
         assert peer is not None
         mirror = peer.mirrors[access.allocation_id]
@@ -1080,6 +1171,7 @@ def tagged_store_codegen(
             mirror.pair,
         )
         base = f"{peer.bases[owner]} + ({peer.mirror(access.allocation_id)})"
+        lined = _line_operands(state, indexing, address, words, masks, mirror.pair)
         # Each word is single-copy atomic and carries its epoch: no fence needed.
         push = device_function.new_var("tagged_push", dce=False)
         device_function.sync_roles[push] = SyncRole("release")
@@ -1088,7 +1180,7 @@ def tagged_store_codegen(
                 push,
                 f"{store} mov.u32 $0, 0;",
                 "=r,l" + ",l" * len(words) + ",r" * len(masks),
-                [f"{base} + {address}", *words, *masks],
+                [f"{base} + {lined[0]}", *lined[1], *lined[2]],
                 "tl.int32",
                 1,
             )
@@ -1104,10 +1196,7 @@ def tagged_store_codegen(
                 base,
                 peer.epoch,
             )
-        # Nothing in the launch reads the copy, so the store needs no ordering.
-        return codegen_store(
-            state, fake_tensor, subscript, value, extra_mask, cache_modifier
-        )
+        return local_store
 
     return push
 
@@ -1145,7 +1234,7 @@ def _push_presence(
             if isinstance(mask_node, torch.fx.Node)
             else None
         )
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"{access.tensor_name}: a push masked by more than its rows "
             f"(mask {shape}, tile {list(output_size)})"
         )
@@ -1214,60 +1303,24 @@ def _and_terms(mask: ast.AST | None) -> list[ast.AST]:
     return terms
 
 
-def _op_name(node: object) -> str:
-    """An FX call's operator name without overload, e.g. ``add`` for
-    ``aten.add.Tensor``; empty for anything else."""
-    if not isinstance(node, torch.fx.Node):
-        return ""
-    target = node.target
-    packet = getattr(target, "overloadpacket", None)
-    return str(getattr(packet if packet is not None else target, "__name__", ""))
-
-
-def _is_arange(node: object) -> bool:
-    """``hl.arange(n)``: an iota or arange from 0 with step 1."""
-    if _op_name(node) not in ("arange", "iota"):
-        return False
-    assert isinstance(node, torch.fx.Node)
-    return bool(node.kwargs.get("start", 0) == 0 and node.kwargs.get("step", 1) == 1)
-
-
-def _multiple_of(value: object, lanes: int) -> bool:
-    """Whether an index start is provably a multiple of ``lanes``."""
-    if isinstance(value, int):
-        return value % lanes == 0
-    if not isinstance(value, torch.fx.Node):
-        return False
-    name = _op_name(value)
-    if name in ("mul", "mul_"):
-        return any(_multiple_of(arg, lanes) for arg in value.args)
-    if name in ("add", "add_"):
-        return all(_multiple_of(arg, lanes) for arg in value.args)
-    return False
-
-
 def tagged_tile(
     state: CodegenState,
     fake_tensor: torch.Tensor,
     access: TileAccess,
     lanes: int,
+    box: Sequence[int],
 ) -> list[int]:
     """Check a consumer load's tile of a tagged allocation (rule T6): at most one
     non-unit dimension besides a contiguous last one, at least two (an even
     count of) mirror words wide, every dimension tiling the tensor exactly from
-    whole words (the ring producer polls the whole box, unmasked: a box past the
-    tensor would poll words nobody pushes). Returns the tensor's strides; raises
-    TaggedPeerFallback otherwise."""
-    fallback = TaggedPeerFallback
+    whole words (the ring producer polls the whole ``box``, unmasked: a box past
+    the tensor would poll words nobody pushes). Returns the tensor's strides;
+    raises TaggedRefusal otherwise."""
+    fallback = TaggedRefusal
     assert state.fx_node is not None
-    env = CompileEnvironment.current()
-    index = state.fx_node.args[1]
-    if (
-        access.has_explicit_mask
-        or not isinstance(index, (list, tuple))
-        or len(index) != fake_tensor.ndim
-        or access.subscript_dims != tuple(range(fake_tensor.ndim))
-    ):
+    # Each task's run along each dimension, at the config's block sizes.
+    ranges = state.device_function.memory_op_ranges(state.fx_node)
+    if access.has_explicit_mask or len(ranges) != fake_tensor.ndim:
         raise fallback(f"{access.tensor_name}: an unmasked load indexing every dim")
     # T2 made the shape and strides concrete.
     shape = [
@@ -1280,43 +1333,32 @@ def tagged_tile(
     ]
     extents: list[int] = []
     aligned: list[bool] = []
-    for dim, item in enumerate(index):
-        stride = strides[dim]
-        block_id = access.subscript_affine_block_ids[dim]
-        if isinstance(item, slice):
-            # The whole dimension, as a (power-of-two) ring box.
-            if item != slice(None) or shape[dim] & (shape[dim] - 1):
-                raise fallback(f"{access.tensor_name}: a partial or padded slice")
-            extent, multiple = shape[dim], True
-        elif isinstance(item, int):
-            extent, multiple = 1, item % lanes == 0
-        elif block_id is not None and access.subscript_offsets[dim] is not None:
-            scale = access.subscript_index_scales[dim]
-            offset = cast("int", access.subscript_offsets[dim])
-            scalar = access.subscript_is_scalar[dim]
-            block = env.block_sizes[block_id].from_config_int(state.config)
-            # A tile steps through the dimension from 0 and tiles it exactly.
-            if not scalar and (scale != 1 or offset or shape[dim] % block):
-                raise fallback(f"{access.tensor_name}: a tile not tiling its dim")
-            extent = 1 if scalar else block
-            multiple = (scale * block) % lanes == 0 and offset % lanes == 0
-        elif (
-            isinstance(item, torch.fx.Node)
-            and _op_name(item) in ("add", "add_")
-            and len(item.args) == 2
-            and any(_is_arange(arg) for arg in item.args)
-            and access.subscript_static_extents[dim]
+    for item, size, stride in zip(ranges, shape, strides, strict=True):
+        # pyrefly: ignore [unsupported-operation]
+        width = None if item is None else sympy.expand(item.hi - item.lo)
+        if (
+            item is None
+            or item.kind != "exact"
+            or item.step != 1
+            or width is None
+            or not width.is_Integer
         ):
-            # start + hl.arange(n): starts at multiples of n tile the dim exactly.
-            other = next(arg for arg in item.args if not _is_arange(arg))
-            extent = cast("int", access.subscript_static_extents[dim])
-            if shape[dim] % extent or not _multiple_of(other, extent):
-                raise fallback(f"{access.tensor_name}: a vector not tiling its dim")
-            multiple = _multiple_of(other, lanes)
-        else:
             raise fallback(f"{access.tensor_name}: an index whose start is unknown")
+        extent = int(width)
+        if item.lo == 0 and extent == size:
+            # The whole dimension, as a (power-of-two) ring box.
+            if size & (size - 1):
+                raise fallback(f"{access.tensor_name}: a partial or padded slice")
+        elif extent != 1 and (
+            size % extent or not _coefficient_multiple(item.lo, extent)
+        ):
+            raise fallback(f"{access.tensor_name}: a run not tiling its dim")
         extents.append(extent)
-        aligned.append(multiple or stride % lanes == 0)
+        # Each task's run starts at a multiple of ``lanes``.
+        aligned.append(_coefficient_multiple(item.lo, lanes) or stride % lanes == 0)
+    if extents != list(box):
+        # A tile past a dimension (its mask keeps it in) polls past the tensor.
+        raise fallback(f"{access.tensor_name}: a box of the tile's runs")
     big = [dim for dim, extent in enumerate(extents) if extent != 1]
     last = fake_tensor.ndim - 1
     words = extents[last] // lanes
@@ -1352,10 +1394,13 @@ def _record_scatter(
     """
     device_function = state.device_function
     peer = device_function.peer_state
-    assert peer is not None and state.fx_node is not None
+    assert peer is not None
     env = CompileEnvironment.current()
     scatter = peer.scatters[access.allocation_id]
     root = peer.scatter_roots[scatter.root]
+    if group > 1 and len(output_size) < 2:
+        # A rank-1 tile has no row to key its words' groups by.
+        raise exc.CrossLoopSchedulingError("because an inband scatter tile is ragged")
     terms = [
         _group_start(state, term, output_size, group) if block and group > 1 else term
         for term, block in zip(
@@ -1365,26 +1410,10 @@ def _record_scatter(
     rows = terms[scatter.position]
     if any(term is None for term in terms) or rows is None:
         raise exc.CrossLoopSchedulingError("because an inband scatter tile is ragged")
-    # Each lane's first element of its block keys the block; masks are per row.
+    # Each lane's first element of its block keys the block; masks are per row
+    # (planner rule R10).
     expand = rows[rows.rindex(")") + 1 :] if scatter.lanes > 1 else ""
     lane = f"(tl.arange(0, {scatter.lanes})){expand}" if scatter.lanes > 1 else "0"
-    row_dim = None
-    if scatter.lanes > 1:
-        entries = (
-            [entry.strip() for entry in expand[1:-1].split(",")] if expand else [":"]
-        )
-        row_dim = entries.index(":")
-    extra = state.fx_node.args[3]
-    if isinstance(extra, torch.fx.Node):
-        fake = extra.meta["val"]
-        if any(
-            dim + len(output_size) - fake.ndim != row_dim
-            and not env.known_equal(size, 1)
-            for dim, size in enumerate(fake.shape)
-        ):
-            raise exc.CrossLoopSchedulingError(
-                "because an inband scatter's mask must depend on its row alone"
-            )
     key = f"tl.cast({rows}, tl.int64) * {scatter.key_strides[scatter.position]}"
     first = []
     for dim, (term, extent, stride) in enumerate(
@@ -1751,6 +1780,7 @@ def inband_load_codegen(state: CodegenState, codegen_load: LoadCodegen) -> LoadC
                 scope=scope,
                 base=base,
                 delta=delta,
+                slot=slot,
             )
         )
         device_function.inband_access_ids.update(ids)
@@ -1845,14 +1875,151 @@ def _stale(peer_epoch: str, polls: list[InbandPoll]) -> str:
         "tl.sum((" + " | ".join(stale(poll) for poll in group) + ").to(tl.int32))"
         for group in _by_group(polls).values()
     )
+    # pyrefly: ignore [bad-argument-type]
+    return _vote_or(flags, polls[0].threads)
+
+
+def _wait_clock(dummy: str) -> str:
+    """%globaltimer >> 20 (~1.05 ms ticks) as a nonzero int32, read by each
+    thread (``dummy``: an operand, unused)."""
     asm = (
-        "{ .reg .pred p, q; setp.ne.s32 p, $1, 0; "
-        f"bar.red.or.pred q, 0, {polls[0].threads}, p; selp.s32 $0, 1, 0, q; }}"
+        "{ .reg .b64 t; mov.u64 t, %globaltimer; shr.u64 t, t, 20; "
+        "cvt.u32.u64 $0, t; or.b32 $0, $0, 1; }"
     )
     return (
-        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', args=[{flags}], "
-        "dtype=tl.int32, is_pure=False, pack=1)"
+        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', "
+        f"args=[{dummy}], dtype=tl.int32, is_pure=False, pack=1)"
     )
+
+
+def _vote_or(flag: str, threads: int) -> str:
+    """Whether any thread of the CTA's ``threads`` holds a nonzero ``flag``."""
+    asm = (
+        "{ .reg .pred p, q; setp.ne.s32 p, $1, 0; "
+        f"bar.red.or.pred q, 0, {threads}, p; selp.s32 $0, 1, 0, q; }}"
+    )
+    return (
+        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', "
+        f"args=[{flag}], dtype=tl.int32, is_pure=False, pack=1)"
+    )
+
+
+def _wait_site(node: torch.fx.Node) -> int:
+    """The site code of a bounded wait on ``node``: a crc of its file in the
+    high half (its top bit set: never 0) and its line, registered in
+    ``helion.runtime.wait_sites``."""
+    import os
+    import zlib
+
+    from ...runtime import wait_sites
+
+    location = node.meta.get("location")
+    filename = os.path.basename(getattr(location, "filename", "") or "")
+    line = getattr(location, "lineno", 0) or 0
+    site = (0x8000 | zlib.crc32(filename.encode()) & 0x7FFF) << 16 | line & 0xFFFF
+    wait_sites[site] = f"{filename}:{line}"
+    return site
+
+
+def _wait_expired(
+    peer: PeerState, now: str, clock: str, mailbox: str, site: int, deadline: float
+) -> str:
+    """Past the deadline: unarmed (the record's word 8 is 0), the wait restarts
+    its clock (returns ``now``); armed, thread 0 of the first CTA to claim the
+    record writes it (sgl-nvidia-mega's hop error record: the magic last, by a
+    system-scope release store) and every thread traps 1 ms after the magic is
+    visible to it, or 100 ms on.  Scalar operands only, and no barrier: every
+    thread of the CTA enters it.  No fence instruction: one anywhere in a
+    kernel makes ptxas keep every unused-result atomic (the tile dependency
+    releases) as a returning ATOMG instead of a REDG.  ``$0`` is written last:
+    without an early-clobber constraint it may share an input's register."""
+    from ...runtime.triton.launcher import WAIT_KIND_INBAND_POLL
+    from ...runtime.triton.launcher import WAIT_RECORD_ARMED
+    from ...runtime.triton.launcher import WAIT_RECORD_MAGIC
+
+    record, claim = 8 * peer.wait_record, 8 * (peer.wait_record + 1)
+
+    def store(word: int, value: str) -> str:
+        return f"@w st.relaxed.sys.global.b32 [rec+{4 * word}], {value};"
+
+    asm = " ".join(
+        [
+            "{ .reg .pred p, w; .reg .b32 a, o, v, x, lo, hi; .reg .b64 rec, m, t, u;",
+            f"ld.global.u64 rec, [$1+{record}];",
+            f"ld.relaxed.sys.global.b32 a, [rec+{4 * WAIT_RECORD_ARMED}];",
+            "setp.eq.u32 p, a, 0; @p bra DONE${:uid};",
+            "mov.u32 x, %tid.x; setp.eq.u32 w, x, 0;",
+            f"@w atom.relaxed.gpu.global.cas.b32 o, [$1+{claim}], 0, 1;",
+            "@w setp.eq.u32 w, o, 0;",
+            "@w ld.relaxed.sys.global.u64 m, [$5];",
+            f"@w mov.u32 x, {WAIT_KIND_INBAND_POLL};",
+            store(1, "x"),
+            f"@w mov.u32 x, {site};",
+            store(2, "x"),
+            "@w mov.u32 x, 65535;",
+            store(3, "x"),
+            store(4, "$4"),
+            "@w sub.s32 x, $2, $3; @w mul.lo.u32 x, x, 1074; @w shr.u32 x, x, 10;",
+            store(5, "x"),
+            "@w mov.b64 {lo, hi}, m;",
+            store(6, "hi"),
+            f"@w mov.u32 x, {round(deadline * 1000)};",
+            store(7, "x"),
+            f"@w mov.u32 x, {WAIT_RECORD_MAGIC};",
+            "@w st.release.sys.global.b32 [rec], x;",
+            "mov.u64 t, %globaltimer;",
+            "WAIT${:uid}: ld.relaxed.sys.global.b32 v, [rec];",
+            f"setp.eq.u32 p, v, {WAIT_RECORD_MAGIC};",
+            "mov.u64 u, %globaltimer; sub.s64 u, u, t;",
+            "@p setp.ge.s64 p, u, 1000000; @p bra TRAP${:uid};",
+            "setp.lt.s64 p, u, 100000000; @p bra WAIT${:uid};",
+            "TRAP${:uid}: trap;",
+            "DONE${:uid}: mov.u32 $0, $2; }",
+        ]
+    )
+    return (
+        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,l,r,r,r,l', "
+        f"args=[{peer.state}, {now}, {clock}, tl.cast({peer.epoch}, tl.uint32), "
+        f"{mailbox}], dtype=tl.int32, is_pure=False, pack=1)"
+    )
+
+
+def _bounded_wait(
+    device_function: DeviceFunction,
+    peer: PeerState,
+    stale: str,
+    clock: str,
+    voting: list[InbandPoll],
+    deadline: float,
+) -> ast.stmt:
+    """The vote loop's deadline check, on its stale trips (``stale``, a CTA vote,
+    is uniform): each thread's clock starts at its first stale vote; a second
+    vote on whether any thread is past the deadline keeps the expiry uniform."""
+    ticks = -(-int(deadline * 1e9) // (1 << 20))
+    now = device_function.new_var("inband_now", dce=False)
+    late = device_function.new_var("inband_late", dce=False)
+    poll = voting[0]
+    assert poll.slot is not None and poll.threads is not None
+    mailbox = f"{peer.state} + ({poll.slot})"
+    expired = statement_from_string(f"if {late} != 0: pass")
+    assert isinstance(expired, ast.If)
+    expired.body = [
+        statement_from_string(
+            f"{clock} = "
+            f"{_wait_expired(peer, now, clock, mailbox, _wait_site(poll.node), deadline)}"
+        )
+    ]
+    check = statement_from_string(f"if {stale} != 0: pass")
+    assert isinstance(check, ast.If)
+    check.body = [
+        statement_from_string(f"{now} = {_wait_clock(stale)}"),
+        statement_from_string(f"{clock} = tl.where({clock} == 0, {now}, {clock})"),
+        statement_from_string(
+            f"{late} = {_vote_or(f'(({now} - {clock}) > {ticks}).to(tl.int32)', poll.threads)}"
+        ),
+        expired,
+    ]
+    return check
 
 
 def _select(index: str, values: list[int] | list[str]) -> str:
@@ -2152,6 +2319,14 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         raise exc.CrossLoopSchedulingError(
             "because an inband scatter read must be a block outside WS loops"
         )
+    deadline = CompileEnvironment.current().settings.wait_deadline_s
+    if deadline > 0 and any(poll.threads is None for poll in polls):
+        # Only the CTA vote is bounded; its spins then end within a reload.
+        raise exc.BackendUnsupported(
+            "triton",
+            "wait_deadline_s > 0 with an in-band poll outside a CTA vote "
+            "(a warp-specialized loop's or a scalar's)",
+        )
     # Issue every group's first loads before any spin so their latencies overlap.
     for poll in polls:
         cg.add_statement(poll.load(peer.epoch))
@@ -2160,11 +2335,17 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         # A per-thread spin reloads one asm's words at a time; this reloads all.
         # The first trip votes on the first loads, so the vote is emitted once.
         stale = device_function.new_var("inband_stale", dce=False)
-        first = device_function.new_var("inband_first", dce=False)
         device_function.sync_roles[stale] = SyncRole("poll")
         cg.add_statement(statement_from_string(f"{stale} = 1"))
-        cg.add_statement(statement_from_string(f"{first} = 1"))
-        reload = statement_from_string(f"if {first} == 0: pass")
+        if deadline > 0:
+            # The clock doubles as the first-trip flag (0 until a stale vote).
+            first = device_function.new_var("inband_t0", dce=False)
+            cg.add_statement(statement_from_string(f"{first} = 0"))
+            reload = statement_from_string(f"if {first} != 0: pass")
+        else:
+            first = device_function.new_var("inband_first", dce=False)
+            cg.add_statement(statement_from_string(f"{first} = 1"))
+            reload = statement_from_string(f"if {first} == 0: pass")
         assert isinstance(reload, ast.If)
         reload.body = [
             *(poll.load(peer.epoch) for poll in voting),
@@ -2172,11 +2353,18 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         ]
         loop = statement_from_string(f"while {stale} != 0: pass")
         assert isinstance(loop, ast.While)
-        loop.body = [
-            reload,
-            statement_from_string(f"{first} = 0"),
-            statement_from_string(f"{stale} = {_stale(peer.epoch, voting)}"),
-        ]
+        if deadline > 0:
+            loop.body = [
+                reload,
+                statement_from_string(f"{stale} = {_stale(peer.epoch, voting)}"),
+                _bounded_wait(device_function, peer, stale, first, voting, deadline),
+            ]
+        else:
+            loop.body = [
+                reload,
+                statement_from_string(f"{first} = 0"),
+                statement_from_string(f"{stale} = {_stale(peer.epoch, voting)}"),
+            ]
         cg.add_statement(loop)
     for group in _by_group(polls).values():
         words = [poll.word for poll in group]

@@ -1,0 +1,14 @@
+{
+  "kernel": "flash_mla_cute",
+  "hardware": "b200",
+  "files": {"pretuned_kernels/_bench.py": "31cf7e3756320ee467859ca271072fa0b4d0219ee34f891aac00b06945e42b73", "pretuned_kernels/megakernels/flash_mla/_helion_aot_flash_mla_cuda_sm100.py": "f1078e40a54213c1e2e291b20ad42a990a4d80075f4bc71b248b680fbf265976", "pretuned_kernels/megakernels/flash_mla/_helion_aot_flash_mla_cute_cuda_sm100.py": "2816b389cf6b3fb465dbcb6118e959119699bd8aea964684cb4ca5a346a729e9", "pretuned_kernels/megakernels/flash_mla/flash_mla.py": "ade2619bcfc07eee683966702714d99fc1083fe80856dddeb9341348921e96bf", "pretuned_kernels/megakernels/flash_mla/flash_mla_cute.py": "3f07ae5c13230f475454ebbbdaa6490d22e2c12047e52a57975e9d40b98c48ad"},
+  "configs": [
+    {"block_sizes": [64, 16, 128, 1, 512], "cross_loop_pipeline": "dynamic", "loop_orders": [[1, 0], [1, 0]], "num_stages": 4, "num_warps": 4, "pid_type": "persistent_blocked"},
+    {"block_sizes": [32, 1, 128, 1, 128], "cross_loop_pipeline": "barrier", "cute_fragment_half_mma": true, "cute_gathered_page_pipeline": true, "cute_gathered_page_stages": 8, "cute_in_kernel_grid_init": true, "num_threads": [1, 1, 1, 1, 128, 1, 1], "pid_type": "persistent_interleaved"}
+  ],
+  "launches": [
+    {"args": [{"dtype": "bfloat16", "shape": [1, 1, 16, 576]}, {"dtype": "bfloat16", "shape": [1024, 1, 64, 576]}, {"dtype": "int32", "runs": [[676, 1], [761, 1], [742, 1], [54, 1], [278, 1], [758, 1], [0, 1], [503, 1], [204, 1], [883, 1], [375, 1], [917, 1], [918, 1], [306, 1], [143, 1], [787, 1], [0, 1008]], "shape": [1, 1024]}, {"dtype": "int32", "shape": [1], "values": [1024]}, 0.041666666666666664], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "93c71ea7ad02ed70", "function": ["pretuned_kernels/megakernels/flash_mla/flash_mla.py", "flash_mla"], "inference": true, "module": "pretuned_kernels.megakernels.flash_mla.flash_mla"},
+    {"args": [{"dtype": "bfloat16", "shape": [1, 1, 16, 576]}, {"dtype": "bfloat16", "shape": [1024, 1, 64, 576]}, {"dtype": "int32", "runs": [[676, 1], [761, 1], [742, 1], [54, 1], [278, 1], [758, 1], [0, 1], [503, 1], [204, 1], [883, 1], [375, 1], [917, 1], [918, 1], [306, 1], [143, 1], [787, 1], [0, 1008]], "shape": [1, 1024]}, {"dtype": "int32", "shape": [1], "values": [1024]}, 0.041666666666666664], "backend": "cute", "config": 1, "cpu_matches_device": false, "cpu_renders": false, "device_source": "41ba239aa7357d05", "function": ["pretuned_kernels/megakernels/flash_mla/flash_mla.py", "flash_mla_cute"], "inference": true, "module": "pretuned_kernels.megakernels.flash_mla.flash_mla"}
+  ],
+  "skipped": []
+}

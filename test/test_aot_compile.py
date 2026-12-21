@@ -27,6 +27,7 @@ from helion._testing import skipIfTileIR
 from helion.autotuner.aot_cache import _config_uses_tensor_descriptor
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.triton import launcher as triton_launcher
 
 
 def _synthetic_code(kernel_name: str = "add") -> str:
@@ -70,6 +71,16 @@ class TestAOTRuntimeEmbedding(TestCase):
                 "unsupported Helion runtime helper",
             ),
             ("collision", "helion", _synthetic_code("helion"), "collides"),
+            (
+                "class fallback",
+                "add",
+                (
+                    "import helion.language as hl\n"
+                    "class Label:\n    value = hl.constexpr\n    hl = None\n"
+                    "def add(x):\n    return Label.value\n"
+                ),
+                "unsupported Helion import",
+            ),
         )
         for name, kernel_name, code, error in cases:
             with (
@@ -101,7 +112,20 @@ class TestAOTRuntimeEmbedding(TestCase):
             self.assertNotIn("import helion", path.read_text())
             self.assertEqual(import_path(path).chunk(100, 3), 64)
             plain = generate_standalone_file("add", [_synthetic_code()], "", Path(tmp))
-            self.assertNotIn("_make_helion_functions", plain.read_text())
+            self.assertNotIn("_make_helion_namespace", plain.read_text())
+
+    def test_removes_helion_language_import_for_postponed_class_annotations(
+        self,
+    ) -> None:
+        code = (
+            "import helion.language as hl\n"
+            "class Label:\n    value: hl.constexpr\n    hl = None\n"
+            "def label(x):\n    return Label.__annotations__['value']\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("label", [code], "", Path(tmp))
+            self.assertNotIn("import helion", path.read_text())
+            self.assertEqual(import_path(path).label(None), "hl.constexpr")
 
 
 @helion.kernel(
@@ -188,18 +212,13 @@ class TestAOTConfigNames(TestCase):
         self.assertIn("def leaf(x):", text)
 
     def test_name_that_an_f_string_reads(self) -> None:
-        """The syntax tree places the parts of an f-string since Python 3.12;
-        before, a name that one reads cannot be renamed."""
+        """Rewriting the whole f-string also works before Python 3.12."""
         codes = [
             _shared_names_code("pick_text", high)
             + '\ndef show():\n    return f"{HIGH}"\n'
             for high in (2, 3)
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            if sys.version_info < (3, 12):
-                with self.assertRaisesRegex(ValueError, "an f-string reads it"):
-                    generate_standalone_file("pick_text", codes, "", Path(tmp))
-                return
             module = import_path(
                 generate_standalone_file("pick_text", codes, "", Path(tmp))
             )
@@ -265,7 +284,8 @@ class TestAOTConfigNames(TestCase):
         the file, but its names count: the parameter of a lambda in one would
         capture the name that the pass writes into it."""
         codes = [
-            _shared_names_code("pick_taken", high)
+            "from __future__ import annotations\n"
+            + _shared_names_code("pick_taken", high)
             + "\ndef taken(x: (lambda HIGH_c0, HIGH_c1: HIGH)(4, 5)):\n"
             + "    return x\n"
             for high in (2, 3)
@@ -322,19 +342,27 @@ class TestAOTConfigNames(TestCase):
             generate_standalone_file("pick_import", codes, "", Path(tmp))
 
     def test_name_that_a_class_binds_too_is_refused(self) -> None:
-        """A class body reads a name from the module while it has not bound
-        the name itself, so there the identifier can be either."""
-        codes = [
-            _shared_names_code("pick_refused", high) + "\nclass Holder:\n    HIGH = 0\n"
-            for high in (2, 3)
+        """A class attribute and a module read can have the same spelling."""
+        bodies = [
+            "    original = HIGH\n    HIGH = 0\n",
+            "    HIGH += 1\n",
         ]
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            self.assertRaisesRegex(
-                ValueError, "the class 'Holder' has an attribute of that name"
-            ),
-        ):
-            generate_standalone_file("pick_refused", codes, "", Path(tmp))
+        if sys.version_info >= (3, 12):
+            # The inlined comprehension reads the module's HIGH.
+            bodies.append("    HIGH = 0\n    values = [HIGH for _ in range(1)]\n")
+        for body in bodies:
+            codes = [
+                _shared_names_code("pick_refused", high) + "\nclass Holder:\n" + body
+                for high in (2, 3)
+            ]
+            with (
+                self.subTest(body=body),
+                tempfile.TemporaryDirectory() as tmp,
+                self.assertRaisesRegex(
+                    ValueError, "the class 'Holder' has an attribute of that name"
+                ),
+            ):
+                generate_standalone_file("pick_refused", codes, "", Path(tmp))
 
 
 @helion.kernel(autotune_effort="none")
@@ -428,10 +456,44 @@ def _aot_prefetch_copy(w: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(
+    static_shapes=True,
+    config=helion.Config(block_sizes=[64], num_warps=4, num_stages=1),
+)
+def _aot_add_integer_fill(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + torch.full([tile], 3, dtype=torch.int32)
+    return out
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfCute(_TRITON_RUNTIME_EMBEDDING)
 @onlyOn(["cuda", "xpu"])
 class TestAOTStandaloneRuntime(RefEagerTestDisabled, TestCase):
+    def test_device_helpers_are_inlined(self) -> None:
+        """A kernel that calls a device helper of Helion (an integer fill)
+        compiles to a file without a Helion import: the helpers are inlined
+        as ``to_code``'s Helion-free output inlines them.  A helper other
+        than ``device_error`` was refused as unsupported."""
+        x = torch.randn(64, device=DEVICE)
+        code = _aot_add_integer_fill.bind((x,)).to_triton_code()
+        self.assertIn("helion_triton_helpers.integer_full(", code)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file(
+                "_aot_add_integer_fill", [code], "", Path(tmp)
+            )
+            source = path.read_text()
+            self.assertNotIn("import helion", source)
+            self.assertNotIn("from helion", source)
+            self.assertEqual(source.count("def _define_helion_triton_helpers("), 1)
+            name = "_helion_aot_device_helpers_test"
+            spec = importlib.util.spec_from_file_location(name, path)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            torch.testing.assert_close(module._aot_add_integer_fill(x), x + 3)
+
     def test_multiple_configs_share_and_execute_canonical_runtime(self) -> None:
         heuristic = "def key_add(*args):\n    return 0\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -506,15 +568,30 @@ class TestAOTStandaloneRuntime(RefEagerTestDisabled, TestCase):
             sys.modules[name] = module
             try:
                 spec.loader.exec_module(module)
-                first = module._aot_add_one(x)
-                torch.testing.assert_close(first, x + 1)
-                jit_fn = module._helion__aot_add_one_c0
+                from triton import knobs
 
-                other = torch.randn_like(x)
-                with patch.object(jit_fn, "run", wraps=jit_fn.run) as jit_run:
-                    second = module._aot_add_one(other)
+                # Triton's default launch hooks for both calls (a hook
+                # installed by another test of the process would send the
+                # launches through run).
+                chain = getattr(knobs, "HookChain", None)
+                with knobs.runtime.scope():
+                    knobs.runtime.launch_enter_hook = None if chain is None else chain()
+                    knobs.runtime.launch_exit_hook = (
+                        None if chain is None else chain(True)
+                    )
+                    first = module._aot_add_one(x)
+                    torch.testing.assert_close(first, x + 1)
+                    jit_fn = module._helion__aot_add_one_c0
+
+                    other = torch.randn_like(x)
+                    with patch.object(jit_fn, "run", wraps=jit_fn.run) as jit_run:
+                        second = module._aot_add_one(other)
                 torch.testing.assert_close(second, other + 1)
-                jit_run.assert_called_once()
+                # The inlined launcher launches the kernel that the first call
+                # compiled without JITFunction.run, where it reproduces this
+                # Triton's run (``_launch_runtime``), else through run.
+                cached = triton_launcher._launch_runtime() is not None
+                self.assertEqual(jit_run.call_count, 0 if cached else 1)
             finally:
                 sys.modules.pop(name, None)
 

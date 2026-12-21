@@ -46,13 +46,18 @@ KERNELS = [
     "rope",
     "rms_norm",
     "layer_norm",
+    "sum_cute",
+    "rms_norm_fwd_cute",
     "softmax",
+    "bmm_cute",
     "scaled_mm",
     "scale_mm_cute",
     "nvfp4_gemv",
     "nvfp4_gemv_cute",
     "mxfp8_gemm",
     "mxfp8_gemm_cute",
+    # MXFP4 dense GEMM; its heuristic is for ROCm gfx950 (MI350X) alone.
+    "mxfp4_gemm",
     # SM120 (RTX 50xx) CuTe native plans; their heuristics are for sm120 alone.
     "mxfp8_gemm_sm120",
     "nvfp4_gemm_sm120",
@@ -95,7 +100,7 @@ KERNELS = [
     # External grouped references compile substantial CuTe/DeepGEMM code.
     "grouped_gemm",
     "grouped_gemm_deepgemm",
-    # GB300 CuTe: Dist-MoE's kernels of benchmarks/cute/dist_moe/kernels, at the
+    # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels, at the
     # bindings its benchmark cells ran; eager PyTorch baselines.
     "dist_moe",
 ]

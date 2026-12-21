@@ -98,8 +98,9 @@ def row_softmax(x: torch.Tensor) -> torch.Tensor:
             values = x[tile_m, tile_n].to(torch.float32)
             local_max = torch.amax(values, dim=1)
             new_max = torch.maximum(row_max, local_max)
-            row_sum = row_sum * torch.exp(row_max - new_max) + torch.sum(
-                torch.exp(values - new_max[:, None]), dim=1
+            center = torch.where(new_max == float("-inf"), 0.0, new_max)
+            row_sum = row_sum * torch.exp(row_max - center) + torch.sum(
+                torch.exp(values - center[:, None]), dim=1
             )
             row_max = new_max
 

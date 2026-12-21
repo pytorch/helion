@@ -152,7 +152,9 @@ class _FakeMeasurer:
 
 
 # A backend that leaves the final selection in the search's regime.
-_BACKEND_WITHOUT_REGIME = SimpleNamespace(default_final_selection_regime=lambda: None)
+_BACKEND_WITHOUT_REGIME = SimpleNamespace(
+    default_final_selection_regime=lambda: None, generated_source_hash=lambda fn: None
+)
 
 
 def _make_search(
@@ -501,6 +503,7 @@ def test_abandoned_final_selection_excludes_every_config_of_a_failed_kernel(
     search.config_spec.backend = SimpleNamespace(
         default_final_selection_regime=lambda: None,
         collapses_generated_source_aliases=lambda config_spec: True,
+        generated_source_hash=lambda fn: None,
     )
     provider = _mock_worker_provider(search)
     provider.settles_source_aliases.return_value = True
@@ -538,7 +541,7 @@ def test_abandoned_final_selection_excludes_every_config_of_a_failed_kernel(
     # the warmup of the best finalist, then the window the worker survives
     assert timed[0] is failed
     assert timed[-1] is under_test
-    # the alias keeps the kernel's reading, which is better than safe's
+    # An alias of the failed kernel also loses its earlier reading.
     assert alias.perfs == kernel.perfs
     assert config == safe.config
     assert search._fallback_excluded_configs == {
@@ -833,6 +836,7 @@ def _defending_default_selection(
         autotune_config_is_viable=lambda config_spec, config: True,
     )
     search.benchmark_provider.settles_source_aliases = lambda: True
+    search.benchmark_provider.invalidate_effective_source_hash = Mock()
     # what a render of the default's config in this process would return
     search.kernel.compile_config = Mock(return_value=default.fn)
     search.pin_finalist_configs([member.config for member in pinned])
@@ -2011,10 +2015,11 @@ class TestFinalSelection(TestCase):
 
     def test_worker_warmup_failure_skips_screen_and_applies_alias_policy(self) -> None:
         # Failed warmups cannot consume another window or win selection.
-        # The existing flash policy additionally quarantines source aliases.
+        # Errors quarantine source aliases. Flash also quarantines timeouts.
         for flash in (False, True):
             for status in ("error", "timeout"):
                 with self.subTest(flash=flash, status=status):
+                    quarantine = flash or status == "error"
                     failed, alias, best, other = members = [
                         _member(16, 0.5),
                         _member(32, 1.0),
@@ -2055,7 +2060,7 @@ class TestFinalSelection(TestCase):
                         selected = search._run_final_selection(
                             members, {alias.config}, failed, policy
                         )
-                    self.assertIs(selected, best if flash else alias)
+                    self.assertIs(selected, best if quarantine else alias)
                     metrics = search._autotune_metrics.final_selection
                     assert metrics is not None
                     rows = metrics["shortlist_rows"]
@@ -2063,24 +2068,24 @@ class TestFinalSelection(TestCase):
                         [row["warmup_status"] for row in rows],
                         [status, "not_run", "not_run", "not_run"],
                     )
-                    screened_indices = [2, 3] if flash else [1, 2, 3]
+                    screened_indices = [2, 3] if quarantine else [1, 2, 3]
                     self.assertEqual(
                         [row["screen_status"] for row in rows],
-                        ["not_run", "not_run" if flash else "ok", "ok", "ok"],
+                        ["not_run", "not_run" if quarantine else "ok", "ok", "ok"],
                     )
                     self.assertEqual(
                         [row["screen_ms"] for row in rows],
-                        [None, None if flash else 1.0, 2.0, 3.0],
+                        [None, None if quarantine else 1.0, 2.0, 3.0],
                     )
                     self.assertEqual(
                         calls,
                         [
                             (0, "Final selection warmup"),
                             *[(i, "Final selection") for i in screened_indices],
-                            *[(2 if flash else 1, "Final selection")] * 2,
+                            *[(2 if quarantine else 1, "Final selection")] * 2,
                         ],
                     )
-                    if flash:
+                    if quarantine:
                         self.assertEqual(failed.perfs, [float("inf")])
                         self.assertEqual(alias.perfs, [float("inf")])
                         self.assertEqual(
@@ -2223,7 +2228,8 @@ class TestFinalSelection(TestCase):
                             _finalization_tail(search, Mock(return_value=measurer)),
                         ):
                             config = search._finalize()
-                        self.assertEqual(config, (safe if flash else alias).config)
+                        quarantine = flash or status == "error"
+                        self.assertEqual(config, (safe if quarantine else alias).config)
                         self.assertEqual(calls[0], (0, "warmup"))
                         self.assertEqual(calls[-1], (2, stage))
                         self.assertEqual(sum(index == 0 for index, _ in calls), 1)
@@ -2232,7 +2238,7 @@ class TestFinalSelection(TestCase):
                             search._fallback_excluded_configs,
                             {failed.config, unkillable.config},
                         )
-                        if flash:
+                        if quarantine:
                             self.assertEqual(failed.status, status)
                             self.assertEqual(alias.status, status)
                             self.assertEqual(failed.perfs, [float("inf")])
@@ -2395,7 +2401,8 @@ class TestFinalSelection(TestCase):
                             ) as apply,
                         ):
                             config = search._finalize()
-                        self.assertEqual(config, (safe if flash else alias).config)
+                        quarantine = flash or status == "error"
+                        self.assertEqual(config, (safe if quarantine else alias).config)
                         self.assertEqual(calls[-1], (2, abort_stage))
                         self.assertEqual(calls.count((0, failure_stage)), 1)
                         self.assertEqual(
@@ -2405,7 +2412,7 @@ class TestFinalSelection(TestCase):
                             search._fallback_excluded_configs,
                             {failed.config, unkillable.config},
                         )
-                        if flash:
+                        if quarantine:
                             self.assertEqual(failed.status, status)
                             self.assertEqual(alias.status, status)
                             self.assertEqual(failed.perfs, [float("inf")])
@@ -2413,7 +2420,7 @@ class TestFinalSelection(TestCase):
                             committed = [
                                 member
                                 for member in emitted_finalists
-                                if member is failed or member is unkillable
+                                if member is failed or (flash and member is unkillable)
                             ]
                             apply.assert_called_once_with(
                                 committed,
@@ -2896,7 +2903,7 @@ class TestFinalSelection(TestCase):
                     )
                     self.assertFalse(metrics["shortlist_rows"][2]["survived"])
 
-    def test_incomplete_fallback_excludes_failures_without_invalidating_history(
+    def test_incomplete_fallback_excludes_aliases_of_an_errored_finalist(
         self,
     ) -> None:
         for status, all_failed in (
@@ -2925,7 +2932,7 @@ class TestFinalSelection(TestCase):
                     )
                 )
                 with patch.object(search, "_final_selection_measurer", new=measurer):
-                    if all_failed:
+                    if all_failed or status == "error":
                         with self.assertRaises(helion.exc.NoConfigFound):
                             search._run_final_selection(members, set(), failed, policy)
                     else:
@@ -2933,19 +2940,18 @@ class TestFinalSelection(TestCase):
                             search._run_final_selection(members, set(), failed, policy),
                             incomplete,
                         )
-                self.assertEqual(
-                    failed.perf, float("inf") if status == "error" else 0.5
-                )
-                self.assertEqual(
-                    failed.perfs, [0.5, float("inf")] if status == "error" else [0.5]
-                )
-                self.assertEqual(
-                    incomplete.perfs,
-                    [1.0, float("inf")] if all_failed and status == "error" else [1.0],
-                )
-                self.assertEqual(failed.status, "ok")
-                self.assertEqual(incomplete.status, "ok")
-                search.benchmark_provider.invalidate_effective_source_hash.assert_not_called()
+                invalidate = search.benchmark_provider.invalidate_effective_source_hash
+                if status == "error":
+                    for member in members:
+                        self.assertEqual(member.perfs, [float("inf")])
+                        self.assertEqual(member.status, "error")
+                    invalidate.assert_called_once_with("shared")
+                else:
+                    self.assertEqual(failed.perfs, [0.5])
+                    self.assertEqual(incomplete.perfs, [1.0])
+                    self.assertEqual(failed.status, "ok")
+                    self.assertEqual(incomplete.status, "ok")
+                    invalidate.assert_not_called()
                 self.assertEqual(_rows(search)[0]["disqualified"], status)
 
     def test_warm_skip_indices_follow_rank_zero_source_partition(self) -> None:
@@ -5009,6 +5015,25 @@ class TestFinalSelection(TestCase):
                     final_selection_second_regime(regime), expected, (target, regime)
                 )
                 self.assertEqual(final_selection_target_regime(), expected_target)
+
+    def test_error_in_cold_window_invalidates_warm_winner_and_alias(self) -> None:
+        search, measurer, members = self._tied_warm_search(cold={})
+        failed, alias, safe = members.values()
+        search.config_spec = _shared_source_spec(False, failed, alias)
+        search.benchmark_provider.invalidate_effective_source_hash = Mock()
+        measurer.second_model = lambda member, _n: (
+            IsolatedBenchmarkFailure("error") if member is failed else 1.0
+        )
+        with (
+            patch.dict(os.environ, _SHORTLIST_ALL),
+            patch.object(search, "_final_selection_measurer", new=measurer),
+        ):
+            _clear_regime_envs()
+            os.environ["HELION_AUTOTUNE_L2_FLUSH"] = "replay"
+            self.assertIs(search.final_rebenchmark_best(failed), safe)
+        self.assertEqual(failed.perfs, [float("inf")])
+        self.assertEqual(alias.perfs, [float("inf")])
+        self.assertEqual(search.best_perf_so_far, min(safe.perfs))
 
     def test_cold_failure_keeps_the_warm_ranking(self) -> None:
         """A finalist that fails only in the cold column keeps its replay

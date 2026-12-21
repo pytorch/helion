@@ -11,7 +11,6 @@ import pytest
 import torch
 
 import helion
-from helion._testing import _has_fbtriton
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
@@ -21,6 +20,9 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.row_iota_kernels import half_row_fill
 from helion._testing.row_iota_kernels import onehot_row_update
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion._testing.triton_codegen import (
+    skip_unless_interpreter_stores_through_descriptors,
+)
 from helion._utils import triton_is_available
 import helion.language as hl
 
@@ -36,12 +38,6 @@ pytestmark = [
         not triton_is_available(), reason="Triton is required for source generation"
     ),
 ]
-
-# fbtriton's frontend passes store_reduce to create_descriptor_store, which
-# its interpreter's InterpreterBuilder does not take (a TypeError).
-_FBTRITON_INTERPRETED_DESCRIPTOR_STORE = (
-    "fbtriton's interpreter cannot store through a descriptor"
-)
 
 
 @pytest.fixture
@@ -192,8 +188,7 @@ def test_scalar_and_vector_indices_share_a_broadcast_axis(
     code = cpu_bind(gather, args).to_code(
         helion.Config(block_sizes=[], indexing="tensor_descriptor")
     )
-    if _has_fbtriton():
-        pytest.skip(_FBTRITON_INTERPRETED_DESCRIPTOR_STORE)
+    skip_unless_interpreter_stores_through_descriptors()
     path = tmp_path / "gather.py"
     path.write_text(code)
     load_generated_module(path).gather(*args, _launcher=interpret_triton_kernel)
@@ -226,8 +221,7 @@ def test_correlated_shifted_indices_do_not_form_a_descriptor(
         )
     assert "tl.load(x +" in source
     assert "_helion_tensor_descriptor(out," in source
-    if _has_fbtriton():
-        pytest.skip(_FBTRITON_INTERPRETED_DESCRIPTOR_STORE)
+    skip_unless_interpreter_stores_through_descriptors()
     path = tmp_path / "diagonal.py"
     path.write_text(source)
     load_generated_module(path).diagonal(*args, _launcher=interpret_triton_kernel)
@@ -262,6 +256,46 @@ def test_batched_descriptor_loop_keeps_matched_axes_unconditional(
     )
     assert not any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(kernel))
     assert src.count("_desc.load(") == 2 and src.count("_desc.store(") == 1
+
+
+def test_routed_row_descriptor_load_is_branch_free() -> None:
+    """A plain load of a routed row (a loaded expert id) inside a K loop takes
+    the whole-box rule: one descriptor load whose origin a ``tl.where`` moves
+    past the tensor for a dead box, with no native/live branches around it."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def routed(w, ids, out):
+        for t in hl.grid(ids.size(0)):
+            e = ids[t]
+            acc = hl.zeros([w.size(2)], dtype=torch.float32)
+            for k in hl.tile(w.size(1), block_size=16):
+                acc = acc + w[e, k, :].to(torch.float32).sum(0)
+            out[t, :] = acc
+
+    args = (
+        torch.empty(8, 64, 32, dtype=torch.bfloat16),
+        torch.zeros(4, dtype=torch.int32),
+        torch.empty(4, 32),
+    )
+    with (
+        cuda_metadata_trace(),
+        patch("helion._compat._supports_host_tensor_descriptor", return_value=True),
+    ):
+        src = cpu_bind(routed, args, capability=(9, 0)).to_code(
+            helion.Config(
+                indexing="tensor_descriptor",
+                block_sizes=[],
+                host_tensor_descriptors=True,
+            )
+        )
+    kernel = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
+    )
+    assert not any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(kernel))
+    assert src.count("w_desc.load(") == 1
+    assert re.search(r"w_desc\.load\(\[tl\.cast\(tl\.where\(", src)
 
 
 @pytest.mark.parametrize(
@@ -304,6 +338,116 @@ def test_shifted_half_atomic_keeps_the_native_descriptor_branch(
         branch.orelse[0]
     )
     assert f"tl.{op}(" not in code
+
+
+def test_guarded_descriptor_takes_its_pointer_arm_in_a_warp_specialized_loop(
+    tmp_path: Path,
+) -> None:
+    """A guarded descriptor access is nested branches of a TMA arm and a
+    pointer arm, which Triton's sm100 PartitionLoops pass does not take in a
+    warp-specialized loop. There the access is the pointer arm alone, under
+    the descriptor's bounds: rows past the tensor read zero and are not
+    written. A whole-box access keeps its descriptor."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def shifted(x, y, offsets, out, acc):
+        for row_tile in hl.tile(x.size(0), block_size=16):
+            row_idx = offsets[0] + row_tile.begin + hl.arange(16)
+            for col_tile in hl.tile(x.size(1), block_size=16):
+                val = x[row_idx, col_tile] + y[row_tile, col_tile]
+                out[row_idx, col_tile] = val
+                hl.atomic_add(acc, [row_idx, col_tile], val, sem="relaxed")
+
+    # Each 32-row tensor is the head of a longer buffer, whose tail an access
+    # past row 31 would reach.
+    buffers = {
+        name: torch.full((40, 32), fill)
+        for name, fill in (("x", 1000.0), ("out", -7.0), ("acc", 0.0))
+    }
+    x, out, acc = (buffers[name][:32] for name in ("x", "out", "acc"))
+    x.copy_(torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32))
+    y = torch.ones(32, 32)
+    offsets = torch.tensor([3], dtype=torch.int32)
+    args = (x, y, offsets, out, acc)
+
+    with (
+        cpu_render_target(capability=(10, 0)),
+        patch("helion._compat._supports_tensor_descriptor", return_value=True),
+        patch("helion.language.loops._supports_warp_specialize", return_value=True),
+    ):
+        bound = cpu_bind(shifted, args)
+        specialized, plain = (
+            bound.to_code(
+                helion.Config(
+                    indexing="tensor_descriptor",
+                    atomic_indexing="tensor_descriptor",
+                    range_warp_specializes=[None, specialize],
+                )
+            )
+            for specialize in (True, False)
+        )
+
+    assert "warp_specialize=True" in specialized
+    assert "y_desc.load(" in specialized
+    for name in ("x", "out", "acc"):
+        assert f"{name}_desc" not in specialized, name
+    kernel = next(
+        node
+        for node in ast.parse(specialized).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    assert not any(isinstance(node, (ast.If, ast.IfExp)) for node in ast.walk(kernel))
+    # Rows 3 + 16 + 13.. of the second row tile lie past the tensors' 32 rows.
+    in_bounds = "tl.arange(0, 16)[:, None] < 32)"
+    for access in ("tl.load(x + ", "tl.store(out + ", "tl.atomic_add(acc + "):
+        (line,) = (text for text in specialized.splitlines() if access in text)
+        assert in_bounds in line, line
+        assert "tl.int64) * 32" in line, line
+    for access in (
+        "x_desc.load(",
+        "y_desc.load(",
+        "out_desc.store(",
+        "acc_desc.atomic_add(",
+    ):
+        assert access in plain, access
+
+    path = tmp_path / "shifted.py"
+    path.write_text(specialized)
+    load_generated_module(path).shifted(*args, _launcher=interpret_triton_kernel)
+    expected = torch.full((32, 32), -7.0)
+    expected[3:] = x[3:] + 1.0
+    torch.testing.assert_close(out, expected)
+    summed = torch.zeros(32, 32)
+    summed[3:] = x[3:] + 1.0
+    torch.testing.assert_close(acc, summed)
+    for name, fill in (("x", 1000.0), ("out", -7.0), ("acc", 0.0)):
+        assert torch.equal(buffers[name][32:], torch.full((8, 32), fill)), name
+
+
+def test_half_atomic_extrema_through_a_tiles_own_lanes(sm90_descriptors: None) -> None:
+    """``tile.begin + hl.arange(tile.block_size)`` has the tile's lanes, those
+    of a partial last tile masked. Along a dim that the loop ends with they
+    lie past the tensor, where a descriptor's bounds drop them: the atomic
+    keeps its box, which a half-precision maximum needs (Triton has it
+    through TMA only). Where the loop ends short of the dim the box would
+    write rows of the tensor, and the kernel is refused by name."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def extrema(x, out):
+        for m, n in hl.tile([20, 16], block_size=[16, 16]):
+            rows = m.begin + hl.arange(m.block_size)
+            hl.atomic_max(out, [rows, n], x[m, n], sem="relaxed")
+
+    x = torch.empty((32, 16), dtype=torch.float16)
+    # The loop's 20 rows are all of ``ended`` and the first of ``longer``.
+    ended = torch.empty((20, 16), dtype=torch.float16)
+    longer = torch.empty((32, 16), dtype=torch.float16)
+    config = helion.Config(indexing="pointer", atomic_indexing="tensor_descriptor")
+    code = cpu_bind(extrema, (x, ended)).to_code(config)
+    assert "out_desc.atomic_max(" in code, code
+    assert "tl.atomic_max(" not in code, code
+    with pytest.raises(helion.exc.BackendUnsupported, match="takes every lane"):
+        cpu_bind(extrema, (x, longer)).to_code(config)
 
 
 @pytest.mark.parametrize("operation", ["load", "store", "atomic_add"])

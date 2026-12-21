@@ -31,6 +31,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch.fx.node import Node
 
 from ...language import _tracing_ops
 from ...language.creation_ops import full
@@ -42,6 +43,8 @@ from ..inductor_lowering import ReductionLowering
 from .affine_fold import Affine
 from .affine_fold import Fact
 from .affine_fold import fold
+from .factored_dims import factored_size
+from .factored_dims import merged_block
 from .free_arange import live_graphs
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
@@ -51,6 +54,7 @@ from .mpp_matmul import Graphs
 from .mpp_matmul import MppGroup
 from .mpp_matmul import MppPlan
 from .mpp_matmul import Recomputable
+from .mpp_matmul import _aliases
 from .mpp_matmul import assign_target
 from .mpp_matmul import assigned_names
 from .mpp_matmul import block_id_of
@@ -63,8 +67,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
-
-    from torch.fx.node import Node
 
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
@@ -96,12 +98,62 @@ class OperandRecomputable(Recomputable):
         return self._operand_blocks
 
     def _compute(self, node: Node, val: object) -> bool:
+        merged = merged_stack_parts(node)
+        if merged is not None:
+            # A K held as parts (``factored_dims.merged_stack``): an element
+            # at K position ``c * k + r`` recomputes part ``r`` at ``k``
+            # (``fragment_mma.fragment_run``), so each part must be
+            # recomputable over the K block.
+            stack, parts, block, factor = merged
+            ok = (block, factor) == (self.group.k_block, self.group.k_factor) and all(
+                map(self, parts)
+            )
+            # ``nodes`` walks the stack to the parts' loads.
+            self.memo[stack] = ok
+            return ok
         if node.target not in _ELEMENT_MOVES:
             return super()._compute(node, val)
         return all(map(self, node.all_input_nodes)) and (
             not isinstance(val, torch.Tensor)
-            or all(s == 1 or block_id_of(s) in self.blocks() for s in val.size())
+            or all(
+                s == 1 or block_id_of(s) in self.blocks() or self._factored_k(s)
+                for s in val.size()
+            )
         )
+
+    def _factored_k(self, size: object) -> bool:
+        """Whether ``size`` is the group's K held as parts, ``k_factor`` times
+        its K block (a mask fill of such a value: ``_mask_to``)."""
+        return self.group.k_factor != 1 and factored_size(size) == (
+            self.group.k_block,
+            self.group.k_factor,
+        )
+
+
+_VIEWS = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
+
+
+def merged_stack_parts(node: Node) -> tuple[Node, list[Node], int, int] | None:
+    """``(stack, parts, block, factor)`` of ``view(stack(parts, dim=d))``
+    merging the stacked dim into the block dim right before it, the form
+    ``factored_dims.merged_stack`` holds as ``factor`` per-thread parts
+    (``factored_dims.merged_block``), or None for any other node."""
+    if node.target not in _VIEWS or not isinstance(node.args[0], Node):
+        return None
+    stack = node.args[0]
+    if stack.target is not torch.ops.aten.stack.default:
+        return None
+    parts = stack.args[0]
+    if not isinstance(parts, (list, tuple)) or not all(
+        isinstance(p, Node) for p in parts
+    ):
+        return None
+    dim = stack.args[1] if len(stack.args) > 1 else stack.kwargs.get("dim", 0)
+    assert isinstance(dim, int)
+    block = merged_block(node, dim % stack.meta["val"].ndim, len(parts))
+    if block is None:
+        return None
+    return stack, cast("list[Node]", list(parts)), block, len(parts)
 
 
 #: A kernel whose SIMD groups split its K loops (fragment runs' and MPP's
@@ -112,14 +164,64 @@ SIMDGROUP = "_frag_sg"
 SPLIT_BUFFER = "_frag_split"
 
 
-def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
+def is_additive_fold(fold: MppGroup) -> bool:
+    """Whether ``fold``'s loop carry is updated purely additively
+    (``acc = acc + term`` or ``acc = acc - term`` with ``term`` independent of
+    ``acc`` and no non-unit ``alpha`` scaling the carry), starting from a
+    constant fill in float32, so SIMD groups can split its K loop and sum
+    their partial accumulators at the end."""
+    if fold.bits_of is not None:
+        return False
+    assert fold.upd is not None
+    placeholder, new = fold.upd.args[0], fold.upd.args[1]
+    if not (isinstance(placeholder, Node) and isinstance(new, Node)):
+        return False
+    carry = set(_aliases(placeholder))
+    graph = fold.matmul.graph
+    reach: set[Node] = set(carry)
+    for node in graph.nodes:
+        if (
+            node not in reach
+            and node.target is not torch.ops.aten.sym_size.int
+            and any(inp in reach for inp in node.all_input_nodes)
+        ):
+            reach.add(node)
+
+    def _additive(node: Node) -> bool:
+        if node in carry:
+            return True
+        if node.target not in (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor):
+            return False
+        lhs, rhs = node.args[0], node.args[1]
+        l_in = isinstance(lhs, Node) and lhs in reach
+        r_in = isinstance(rhs, Node) and rhs in reach
+        if l_in and not r_in:
+            assert isinstance(lhs, Node)
+            return _additive(lhs)
+        if (
+            node.target is torch.ops.aten.add.Tensor
+            and r_in
+            and not l_in
+            and node.kwargs.get("alpha", 1) == 1
+        ):
+            assert isinstance(rhs, Node)
+            return _additive(rhs)
+        return False
+
+    return _additive(new)
+
+
+def split_refusal(
+    plan: MppPlan, graphs: list[GraphInfo], *, allow_folded: bool = False
+) -> str | None:
     """Why the SIMD groups of a threadgroup can't split the K loops of the
     plan's groups (fragment runs, or MPP's register runs), or None when they
     can. Each SIMD group runs the kernel as one SIMD group would, over its
     share of each K loop's tiles, and after the loop the first adds the
     others' accumulators to its own; the others then hold zeros and write
     nothing. So a K loop may carry nothing but accumulators its runs alone
-    update, and write nothing; an accumulator starts from a constant (the
+    update (or, under ``allow_folded``, a per-K-tile product's additive fold),
+    and write nothing; an accumulator starts from a constant (the
     first SIMD group's; the others start from 0); the kernel reads no tensor
     it writes, which the SIMD groups past the first would read without
     having written it; it has no reduction, whose threadgroup combine
@@ -156,9 +258,14 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
             "the kernel has an hl.dot the fragment runs don't take, whose "
             "contraction reduces across threads"
         )
-    loops: dict[Node, list[MppGroup]] = {}
+    loops: dict[Node, list[tuple[MppGroup, Node]]] = {}
     for group in plan.by_matmul.values():
         if not group.levels:
+            if allow_folded and group.fold is not None and is_additive_fold(group.fold):
+                fold = group.fold
+                assert fold.upd is not None
+                loops.setdefault(fold.levels[0].owner, []).append((fold, fold.upd))
+                continue
             # One run over the whole K, or over one K tile from zeros: no K
             # loop of its own to split.
             return "a matmul over a ':' K or one K tile's product"
@@ -166,11 +273,11 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
             return "an accumulator starts from a tile"
         if group.update or group.upd is not None:
             return "the K loop updates an accumulator other than by its matmul"
-        loops.setdefault(group.levels[0].owner, []).append(group)
-    for groups in loops.values():
-        body = groups[0].matmul.graph
+        loops.setdefault(group.levels[0].owner, []).append((group, group.matmul))
+    for entries in loops.values():
+        body = entries[0][0].matmul.graph
         (output,) = body.find_nodes(op="output")
-        accumulators = {group.matmul for group in groups}
+        accumulators = {carried_node for _, carried_node in entries}
         carried = output.args[0]
         assert isinstance(carried, (list, tuple))
         if any(value not in accumulators for value in carried):
@@ -433,10 +540,12 @@ def clamp_past_end(
     offset: str,
     binds: Mapping[str, ast.expr],
     position: str,
+    last: int | None = None,
 ) -> list[ast.stmt]:
     """A computed operand's element statements ``stmts`` with each load
     that its M or N tile's ``mask`` guards reading, where the mask is off,
-    at the tile's first position ``offset`` instead of 0: such an element
+    at the tile's first position ``offset`` instead of 0, or at the loop's
+    ``last`` position where its end is known: such an element
     reaches only accumulator rows or columns past the tile's loop end (or
     past the tile, in a fragment wider than it), which the element loops
     never store, since they re-run the store's ``mask``.  Its value is
@@ -454,7 +563,12 @@ def clamp_past_end(
     Such an address (``tile.index // 2``) would be left neither masked nor
     clamped, and such a term (``tile.index < x.size(0)``) can admit an
     element past the end while it excludes the tile's first position,
-    whose address the kernel then never reads."""
+    whose address the kernel then never reads.  The loop's last position
+    lies inside its range too, and the smaller of ``index`` and ``last``, a
+    comparison and a select that narrow no index (a ``last`` past int32's
+    range widens a uint index to long), reads no mask: in the stepped W4A8
+    GEMM's element loops at 508 rows (M5 Max) the select on the mask ran
+    up to 3% slower."""
     assigned = {assign_target(s) for s in stmts}
     if mask not in assigned or index not in assigned:
         # A mask this thread holds as it stands, not the element's.
@@ -508,7 +622,9 @@ def clamp_past_end(
                         ast.Name(mask, ast.Load()),
                         ast.Name(index, ast.Load()),
                         ast.Name(offset, ast.Load()),
-                    ),
+                    )
+                    if last is None
+                    else parse_expr(f"({index} if {index} < {last} else {last})"),
                 )
             )
     for s in out:

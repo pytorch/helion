@@ -12,6 +12,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import ExactWeakKeyDictionary
 from torch._inductor.codecache import PyCodeCache
@@ -54,6 +55,7 @@ from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
+from .._dynamo.higher_order_ops import plain_constant_args
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
@@ -65,7 +67,10 @@ from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..ast_extension import unparse
 from ..ast_read_writes import ReadWrites
+from ..backend_registry import get_backend
 from ..compile_environment import HELION_STATIC_DIMS_ATTR
+from ..compile_environment import HELION_STATIC_STRIDES_ATTR
+from ..compile_environment import CompileEnvironment
 from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
 from ..indexing_strategy import SubscriptIndexing
@@ -217,6 +222,8 @@ def render_inductor_ast(
     env.config_spec.normalize(config)
 
     def render(config: Config) -> ast.Module:
+        # As ``BoundKernel.to_code``'s renders do (``_start_codegen``).
+        bound_kernel._start_codegen()
         return generate_ast(
             bound_kernel.host_function,  # pyrefly: ignore[bad-argument-type]
             config,
@@ -227,6 +234,8 @@ def render_inductor_ast(
         )
 
     with (
+        # As ``BoundKernel.to_code`` holds it where renders start alike.
+        compile_lock if env.backend.renders_start_alike() else nullcontext(),
         env,
         inductor_call_facts(
             bound_kernel,
@@ -1254,15 +1263,21 @@ class HelionTemplateBuffer(TemplateBuffer):
             else:
                 state.device_function.sourceless_prologue_params.add(param_name)
         # The linearized offset + mask where the placeholder is emitted;
-        # elsewhere only the per-dimension offsets, to check them.
+        # elsewhere only the per-dimension offsets, to check them.  The
+        # sites are compared by the text of their offsets, so the select
+        # of a scalar index that may be negative is an expression here: as
+        # a statement it has another name at each site, and a site that
+        # only checks would leave one that nothing reads.
         indexing = (
             None
             if in_scope
-            else SubscriptIndexing.create(state, tensor, [*subscript], extra_mask)
+            else SubscriptIndexing.create(
+                state, tensor, [*subscript], extra_mask, select_statements=False
+            )
         )
         dims = (
             SubscriptIndexing.compute_per_dim_indexing(
-                state, tensor, [*subscript], extra_mask
+                state, tensor, [*subscript], extra_mask, select_statements=False
             )
             if indexing is None
             else indexing
@@ -1840,6 +1855,7 @@ def lower_helion_kernel(
     input is a buffer of the graph's.
     """
     kernel = get_helion_kernel(kernel_idx)
+    constant_args = plain_constant_args(constant_args)
     mutated_inputs_list = cast("list[str]", output_spec.get("mutated_inputs", []))
 
     # Realize inputs: convert TensorBox to buffer / ReinterpretView
@@ -1904,6 +1920,7 @@ def lower_helion_kernel(
 
     all_args: dict[str, object] = {**constant_args}
     has_static_dims = False
+    has_unaligned_example = False
     symbolic_stride_examples: list[torch.Tensor] = []
     same = cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {}))
     for n, r in realized.items():
@@ -1924,6 +1941,8 @@ def lower_helion_kernel(
             device=device,
             extra_size=offset,
         ).as_strided(size, stride, offset)
+        if example.data_ptr() % GPU_ALIGN_BYTES != 0:
+            has_unaligned_example = True
         if not kernel.settings.static_shapes:
             # Capture bound Dynamo's FakeTensors, whose static dims are
             # literal ints; keep them literal here too, or this bind traces
@@ -1936,6 +1955,14 @@ def lower_helion_kernel(
             )
             if static_dims:
                 setattr(example, HELION_STATIC_DIMS_ATTR, static_dims)
+                has_static_dims = True
+            static_strides = frozenset(
+                i
+                for i, s in enumerate(r.get_stride())
+                if isinstance(s, (int, sympy.Integer)) and int(s) not in (0, 1)
+            )
+            if static_strides:
+                setattr(example, HELION_STATIC_STRIDES_ATTR, static_strides)
                 has_static_dims = True
             # The placeholder stride of 1 proves no layout fact
             # (``CompileEnvironment.traced_strides_hold``).
@@ -1954,41 +1981,54 @@ def lower_helion_kernel(
         if n in all_args or p.default is not p.empty
     ]
     bind_args = tuple(fake_tensors)
-    # Static dims are not part of a dynamic-shape kernel's cache key, so a
-    # bound that keeps them literal must not be shared through the cache.
-    if output_spec.get(_REQUIRES_ISOLATED_LOWERING) or has_static_dims:
-        bound = kernel._bind_isolated(bind_args)
-    else:
-        bound = _bind_kernel_for_lowering(kernel, bind_args)
-    expected_semantic_fingerprint = output_spec.get(_HOST_SEMANTIC_FINGERPRINT)
-    input_normalization = output_spec.get(_HOST_SEMANTIC_INPUT_NORMALIZATION)
-    if not isinstance(input_normalization, tuple):
-        input_normalization = ()
-    host_function = bound.host_function
-    assert host_function is not None
-    flat_leaves, tree_spec, return_ast = _get_flat_output(host_function)
-    actual_semantic_fingerprint: str | None = None
-    needs_isolated_bind = bound._cache_managed and bool(host_function.global_imports)
-    if isinstance(expected_semantic_fingerprint, str) and not needs_isolated_bind:
-        actual_semantic_fingerprint = bound._get_host_semantic_fingerprint(
-            flat_leaves,
-            input_normalization=input_normalization,
-        )
-        needs_isolated_bind = (
-            bound._cache_managed
-            and actual_semantic_fingerprint != expected_semantic_fingerprint
-        )
-    if needs_isolated_bind:
-        log.debug(
-            "cached bound for %s depends on external state or does not match "
-            "the Dynamo host trace; using an isolated bind",
-            kernel.name,
-        )
-        bound = kernel._bind_isolated(bind_args)
+    # Static dims are not part of a dynamic-shape kernel's cache key, and
+    # unaligned lowering examples skip runtime-only bound-base staging so they
+    # stay consistent with Dynamo capture without polluting eager cache entries.
+    with CompileEnvironment.inductor_lowering_context():
+        if (
+            output_spec.get(_REQUIRES_ISOLATED_LOWERING)
+            or has_static_dims
+            or (
+                has_unaligned_example
+                and get_backend(
+                    kernel.settings.backend
+                ).isolates_unaligned_lowering_binds
+            )
+        ):
+            bound = kernel._bind_isolated(bind_args)
+        else:
+            bound = _bind_kernel_for_lowering(kernel, bind_args)
+        expected_semantic_fingerprint = output_spec.get(_HOST_SEMANTIC_FINGERPRINT)
+        input_normalization = output_spec.get(_HOST_SEMANTIC_INPUT_NORMALIZATION)
+        if not isinstance(input_normalization, tuple):
+            input_normalization = ()
         host_function = bound.host_function
         assert host_function is not None
         flat_leaves, tree_spec, return_ast = _get_flat_output(host_function)
-        actual_semantic_fingerprint = None
+        actual_semantic_fingerprint: str | None = None
+        needs_isolated_bind = bound._cache_managed and bool(
+            host_function.global_imports
+        )
+        if isinstance(expected_semantic_fingerprint, str) and not needs_isolated_bind:
+            actual_semantic_fingerprint = bound._get_host_semantic_fingerprint(
+                flat_leaves,
+                input_normalization=input_normalization,
+            )
+            needs_isolated_bind = (
+                bound._cache_managed
+                and actual_semantic_fingerprint != expected_semantic_fingerprint
+            )
+        if needs_isolated_bind:
+            log.debug(
+                "cached bound for %s depends on external state or does not match "
+                "the Dynamo host trace; using an isolated bind",
+                kernel.name,
+            )
+            bound = kernel._bind_isolated(bind_args)
+            host_function = bound.host_function
+            assert host_function is not None
+            flat_leaves, tree_spec, return_ast = _get_flat_output(host_function)
+            actual_semantic_fingerprint = None
 
     if isinstance(expected_semantic_fingerprint, str):
         if actual_semantic_fingerprint is None:

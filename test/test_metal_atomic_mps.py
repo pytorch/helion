@@ -42,6 +42,12 @@ def _gather_add(out: torch.Tensor, indices: torch.Tensor) -> None:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def _value_add(out: torch.Tensor, indices: torch.Tensor, vals: torch.Tensor) -> None:
+    for tile in hl.tile(indices.size(0)):
+        hl.atomic_add(out, [indices[tile]], vals[tile])
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def _tile_add(out: torch.Tensor) -> None:
     for tile in hl.tile(out.size(0)):
         hl.atomic_add(out, [tile], 1.0)
@@ -148,3 +154,44 @@ def test_arguments_named_like_the_atomic_intrinsics() -> None:
     config = helion.Config(block_sizes=[32], num_warps=1)
     _named_like_the_intrinsics.bind((out, values)).compile_config(config)(out, values)
     torch.testing.assert_close(out.cpu(), values.cpu() + 1, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("combine", [False, True])
+def test_combined_atomic_adds_match_eager(combine: bool) -> None:
+    # metal_atomic_combine sums each SIMD group's adds to one address
+    # first.  Small integers make every sum exact in any order: runs of 7
+    # equal buckets (many lanes to one address), a ragged tail, and a
+    # nonzero target that the adds must keep.
+    n = 10_007
+    indices = torch.arange(n) // 7 % 37
+    out = (torch.arange(37, dtype=torch.float32) - 5).to(DEVICE)
+    config = helion.Config(block_sizes=[256], num_warps=8, metal_atomic_combine=combine)
+    _gather_add.bind((out, indices.to(DEVICE))).compile_config(config)(
+        out, indices.to(DEVICE)
+    )
+    ref = torch.arange(37, dtype=torch.float32) - 5
+    ref += torch.bincount(indices, minlength=37).float()
+    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+    # Each lane to its own address.
+    out = torch.zeros(300, device=DEVICE)
+    _tile_add.bind((out,)).compile_config(config)(out)
+    torch.testing.assert_close(out.cpu(), torch.ones(300), rtol=0, atol=0)
+    # Under the lane fold's masks.
+    scatter = torch.arange(259) % 5
+    xs = ((torch.arange(8 * 259).reshape(8, 259) % 11) - 3).to(torch.bfloat16)
+    out = torch.zeros(5, device=DEVICE)
+    args = (xs.to(DEVICE), scatter.to(DEVICE), out)
+    _scatter_add.bind(args).compile_config(
+        helion.Config(**_CONFIG.config, metal_atomic_combine=combine)
+    )(*args)
+    ref = torch.zeros(5).scatter_add_(0, scatter, xs.float().sum(0))
+    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+    # Bucket 4 takes only negative zeros, from SIMD groups whose other lanes
+    # add to the other buckets: it stays a negative zero.
+    vals = torch.where(scatter == 4, -0.0, 2.0)
+    out = torch.full((5,), -0.0, device=DEVICE)
+    args = (out, scatter.to(DEVICE), vals.to(DEVICE))
+    _value_add.bind(args).compile_config(config)(*args)
+    ref = torch.full((5,), -0.0).scatter_add_(0, scatter, vals)
+    assert ref[4].item() == 0.0 and ref[4].signbit()
+    assert torch.equal(out.cpu().view(torch.int32), ref.view(torch.int32))

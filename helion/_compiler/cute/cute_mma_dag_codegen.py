@@ -65,6 +65,7 @@ import torch
 
 from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
+from . import target_facts
 from .cute_mma_dag import AXIS_LEAD
 from .cute_mma_dag import AXIS_LOOP
 from .cute_mma_dag import AXIS_RDIM
@@ -221,6 +222,13 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
             continue
         names.append(name)
         stored.append(is_store)
+    for fake, prefer in program.side_tensors:
+        # (The index tables and the scalar reductions' inputs are read
+        # ahead of the stores as well.)
+        name = df.tensor_arg(fake, prefer_name=prefer).name
+        if name not in names:
+            names.append(name)
+            stored.append(False)
     return {"kind": ALIAS_KIND, "tensor_names": names, "stored": stored}
 
 
@@ -323,7 +331,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         }
         # Element pairs of the passes, derived values, exchanges and stores
         # render their fp32 mul / add / sub as packed f32x2 ops.
-        self.pairs = True
+        # (mul/add/sub.rn.f32x2 are sm_100+ PTX; before that each lane is its own
+        # scalar op, which rounds the same.)
+        capability = CompileEnvironment.current().config_spec.target_device_capability
+        self.pairs = capability is not None and capability >= (10, 0)
         self.packable_memo: dict[Node, bool] = {}
         # Lines redirected ahead of a loop (see ``redirected``), the nest of
         # blocks being emitted (ids, outermost first) and the lane bases
@@ -586,6 +597,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         window = self.window_guard(access, access.tile_positions[tile_position], coord)
         if window is not None:
             terms.append(window)
+        if access.row_map is not None and tile_position == 0:
+            # A row-mapped tile's rows at or past its limits, at the loop
+            # values of the iteration being issued.
+            limits = self.row_limits_guard(access, coord, self.issue_values)
+            if limits is not None:
+                terms.append(limits)
         return " and ".join(terms) if terms else None
 
     def packet_exists(
@@ -912,6 +929,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     tile.is_raw
                     or len(load.tile_dims) != 2
                     or load.windows
+                    or load.row_map is not None
                     or tile.rows > 256
                     or tile.cpr not in (1, 2, 4, 8)
                     or tile.slots != plan.stages
@@ -991,6 +1009,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if (
                 es != 2
                 or access.windows
+                or access.row_map is not None
                 or plan.ragged(access.tile_dims[0])
                 or plan.ragged(access.tile_dims[1])
                 or tile.rows > 256
@@ -1041,8 +1060,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         for position, dim in enumerate(tmap.dims):
             subscript = access.subscripts[dim]
             if subscript.kind == "scalar":
-                assert subscript.expr is not None
-                value = self.uniform(subscript.expr, dict(values))
+                value = self.scalar(subscript, dict(values))
             else:
                 axis = subscript.axis
                 assert axis is not None
@@ -1064,6 +1082,32 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         """The running iteration count of TMA ring loop ``loop`` (across its
         re-entries: slot and barrier phase follow it)."""
         return f"md_cnt{loop}"
+
+    def fit_tma_barriers(self) -> None:
+        """Leave the ring tiles to their cp.async packets where the TMA
+        rings' mbarriers would not fit beside the plan's buffer: one 8-byte
+        barrier per stage of each loop with tensor-map tiles, as many again
+        under the mbarrier slot release, allocated beside ``md_smem``
+        (``render``), which the admission and the plan count without them.
+        The capacity is the one the kernel's final check holds it to
+        (``smem_footprint.check_smem_budget``).  The buffer's layout is the
+        same either way (``plan_tma`` takes the offsets the plan laid
+        out)."""
+        if not self.tma_tx:
+            return
+        capacity = target_facts.max_smem_per_block(
+            self.env.device, self.env.config_spec.target_device_capability
+        )
+        barriers = sum(
+            8 * self.plan.stages * (2 if self.slot_release_ring(loop) else 1)
+            for loop in self.tma_tx
+        )
+        if self.smem_bytes + barriers <= capacity:
+            return
+        self.tma_tiles.clear()
+        self.tma_maps.clear()
+        self.tma_tx.clear()
+        self.slot_release_memo.clear()
 
     def slot_release_ring(self, index: int) -> bool:
         """Whether loop ``index``'s TMA ring hands its slots back through
@@ -1242,6 +1286,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         smem = tile.base(stage)
         gbase = self.iteration_base(load, values)
         row_bytes = tile.row_bytes
+        if load.row_map is not None and rows_pos != 0:
+            raise _decline("a row-mapped tile is staged along its rows")
+        # A row-mapped tile's table slots are read only for the rows that
+        # exist: a padded row axis has rows past the source's, and the rows
+        # at or past a row limit may index slots past the table's (the page
+        # ids behind a sequence's last page).
+        tables = load.row_map is not None and any(
+            part.table is not None for part in load.row_map.parts
+        )
         # The rows of a ragged axis past the extent, and of a window past
         # its limit, are zero-filled (the packet reads nothing: ``src-size``
         # 0).
@@ -1278,7 +1331,21 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         def body(pk: _Packet) -> None:
             gofs = f" + {pk.row_off * row_stride}" if pk.row_off else ""
             dst = f"{smem} + {pk.offset(row_bytes)} + {pk.swz} * 16"
-            src = f"{gbase} + cutlass.Int64({pk.pr}) * {row_stride} + cutlass.Int64({pk.pch} * 16){gofs}"
+            if load.row_map is not None:
+                # Each folded dim's index of the packet's row, times its
+                # stride (``row_offset``), in place of one row stride.
+                exists = self.row_exists(load, rows_pos, pk.prow) if tables else None
+                pred = (
+                    self.bind("md_ok", self.pred_int(exists))
+                    if exists is not None
+                    else None
+                )
+                src = (
+                    f"{gbase} + {self.row_offset(load, pk.prow, values, pred)}"
+                    f" + cutlass.Int64({pk.pch} * 16)"
+                )
+            else:
+                src = f"{gbase} + cutlass.Int64({pk.pr}) * {row_stride} + cutlass.Int64({pk.pch} * 16){gofs}"
             guard = self.packet_exists(load, rows_pos, pk.prow, pk.pch)
             if guard is not None:
                 src_bytes = self.bind(
@@ -2819,6 +2886,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
 
     def render(self) -> str:
         self.plan_tma()
+        self.fit_tma_barriers()
         self.plan_tma_stores()
         for dot in self.program.dots:
             role = self.plan.bound_masks.get(dot.node)
@@ -2959,7 +3027,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         for hint in sorted(used - {""}):
             self.policy_var(hint)
         self.define_iteration_bases(-1)
-        self.emit_region(self.program.body, -1, set())
+        if self.program.guard is not None:
+            # The root ``if`` around the whole body: one uniform predicate
+            # over the scalars read above; a CTA where it is false runs
+            # nothing (no thread has issued or awaits anything yet).
+            guard = self.evaluator.evaluate(self.program.guard, ())
+            with self.nest(f"if {guard}:"):
+                self.emit_region(self.program.body, -1, set())
+        else:
+            self.emit_region(self.program.body, -1, set())
         return "\n".join(self.lines) + "\n"
 
     # -- regions -----------------------------------------------------------------
@@ -2998,6 +3074,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         earlier, CTA barrier) precedes the first step of each segment that
         reads them.  ``written`` tracks the exchange tiles valid here.
         """
+        self.emit_trip_guards(steps)
         last_loop = max(
             (index for index, step in enumerate(steps) if isinstance(step, Loop)),
             default=-1,
@@ -3590,6 +3667,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if store.loop == loop.index and store.source == "carry_in":
                 self.emit_store(store)
         self.emit_region(loop.steps, loop.index, written)
+        if loop.index in self.early_prologues and loop.index not in self.early_issued:
+            # No step after the nested loop issued the next iteration's
+            # prologue (``emit_region``): the iteration's end does.
+            self.emit_early_prologue(loop.index)
         self.emit_carry_copies(loop)
         # The side loads of this iteration's own body load the next
         # iteration's values here (``prefetch_level``).

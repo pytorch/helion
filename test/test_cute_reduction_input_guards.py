@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from test._cute_kernels import softmax_two_pass_kernel
 from test.test_cute_persistent_reduction import _persistent_shifted_direct_update
 from test.test_cute_persistent_reduction import _persistent_state_update
 
@@ -15,6 +14,7 @@ from helion._compiler.cute.autotune.heuristics.cute import (
     CutePersistentSubwarpRowsHeuristic,
 )
 from helion._compiler.cute.hoist_warp_reduce import _try_hoist_one_vloop
+from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
 
 pytestmark = [
     pytest.mark.cpu_only,

@@ -101,7 +101,9 @@ _CACHE_POLICY_DYNAMIC_HELPER: object = None
 @onlyBackends(["cute"])
 class TestAutotunerCuteFlash(AutotunerTestCase):
     @pytest.mark.cpu_only
-    @parametrize("missing_phase", [None, "rounds", "all", "confirmation", "reference"])
+    @parametrize(
+        "missing_phase", [None, "rounds", "all", "confirmation", "reference", "error"]
+    )
     def test_lfbo_flash_terminal_coordinate_refinement_runs_two_rounds(
         self, missing_phase
     ):
@@ -251,6 +253,15 @@ class TestAutotunerCuteFlash(AutotunerTestCase):
                 else "ok"
                 for member in members
             ]
+            if missing_phase == "error":
+                if mirrored_rebenchmark.calls == 1:
+                    self.assertIs(members[0], best)
+                    best.status = "error"
+                    best.perfs[:] = [math.inf]
+                    statuses[0] = "error"
+                    search._terminal_refinement_members[best.config] = best
+                else:
+                    self.assertNotIn(best.config, [m.config for m in members])
             timings = [
                 values[member.config.config[cute_flash.FLASH_WAIT_HINT_KEY]]
                 if status == "ok"
@@ -276,6 +287,11 @@ class TestAutotunerCuteFlash(AutotunerTestCase):
 
         selected = search.run_terminal_refinement(best)
 
+        if missing_phase == "error":
+            self.assertEqual(mirrored_rebenchmark.calls, 3)
+            self.assertEqual(selected.config.config[cute_flash.FLASH_WAIT_HINT_KEY], 2)
+            self.assertEqual(best.perfs, [math.inf])
+            return
         if missing_phase is not None:
             transcript = search._autotune_metrics.search_phase_metrics[
                 "terminal_coordinate_refinement"
@@ -7809,6 +7825,23 @@ class TestCuteFlashSearchPolicyCacheKey(unittest.TestCase):
         self.assertNotEqual(self._hash(identity), self._hash(increment))
         self.assertNotEqual(self._hash(identity), self._hash(atol))
         self.assertNotEqual(self._hash(identity), self._hash(rtol))
+
+    def test_baseline_function_policy_reads_no_reference_counts(self) -> None:
+        # Marshalled code reads how many references hold each constant (a
+        # second one marks it for back references), which another process
+        # need not share. The digest of the code's contents reads none.
+        def baseline(value):
+            return value * 1.375 + 0.0137
+
+        first = self._hash(self._search(baseline_fn=baseline))
+        held = [
+            constant
+            for constant in baseline.__code__.co_consts
+            if isinstance(constant, float)
+        ]
+        second = self._hash(self._search(baseline_fn=baseline))
+        self.assertEqual(len(held), 2)
+        self.assertEqual(first, second)
 
     def test_fp8_accuracy_mode_changes_policy(self) -> None:
         # The fp8 mode changes which configs the default check accepts.

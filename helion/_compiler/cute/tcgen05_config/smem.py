@@ -22,9 +22,16 @@ from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
 from ..grouped_ab_k import physical_grouped_ab_k
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from ..pipeline_smem import max_pipeline_ab_stages
+from ..pipeline_smem import one_cta_pipeline_smem_bytes
 from ..pipeline_smem import one_cta_pipeline_tile_modeled
 from ..pipeline_smem import paired_pipeline_max_ab_stages
+from ..pipeline_smem import paired_pipeline_tile_modeled
 from ..pipeline_smem import pipeline_smem_bytes
+from ..pipeline_smem import prologue_coop_n_for_shape
+from ..pipeline_smem import prologue_mbar_smem_bytes
+from ..pipeline_smem import prologue_stage_and_align_smem_bytes
+from ..pipeline_smem import side_k_extra_smem_bytes
+from ..pipeline_smem import tcgen05_priced_epilogue_tile
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
@@ -47,6 +54,8 @@ from ..tcgen05.knobs import epi_warps_knob
 from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.knobs import positive_int_knob
+from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -62,8 +71,11 @@ from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
-from ..tcgen05_constants import TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
+from ..tcgen05_constants import TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_LDST
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
@@ -74,6 +86,7 @@ from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
+from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
@@ -94,6 +107,7 @@ from ..tcgen05_constants import tcgen05_c_smem_bytes_per_cta
 from ..tcgen05_constants import tcgen05_cluster_split_k
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
+from ..tcgen05_constants import tcgen05_col_reduction_exchange_bytes
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
 from ..tcgen05_constants import tcgen05_fixed_smem_overhead_bytes
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
@@ -134,12 +148,22 @@ if TYPE_CHECKING:
     from . import CuteTcgen05Config
 
 
+def stacked_ab_bm(state: CuteTcgen05Config, bm: int) -> int:
+    """The staged A-tile M of a tile M ``bm``: swapped dual-B stages two
+    independent A tiles (``W_g`` and ``W_u``) alongside one shared B tile
+    (``X^T``), doubling A SMEM per stage."""
+    if state.dual_b_count > 1 and state.swap_ab:
+        return bm * state.dual_b_count
+    return bm
+
+
 def stacked_bn(state: CuteTcgen05Config, bn: int) -> int:
     """The MMA N of a tile N ``bn``: a members loop or dual-B stacked-B pair
     stacks its B tiles into one MMA, so its B stage and accumulator are that
-    many tiles wide."""
+    many tiles wide. Swapped dual-B stacks its two A tiles instead, leaving N
+    at ``bn``."""
     if state.dual_b_count > 1:
-        return bn * state.dual_b_count
+        return bn if state.swap_ab else bn * state.dual_b_count
     return bn * (1 if state.member_major else state.member_count)
 
 
@@ -189,6 +213,9 @@ def _one_cta_pipeline_stage_limit(
             else 0
         ),
         epilogue_layout=epilogue_layout_knob(config),
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 
@@ -249,6 +276,10 @@ def _paired_pipeline_stage_limit(
             else 0
         ),
         epilogue_layout=epilogue_layout_knob(config),
+        cluster_n=cast("int", config.get("tcgen05_cluster_n", 1)),
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 
@@ -437,11 +468,15 @@ def _materialized_paired_stage_limits(
 
     The persistent GEMM launches of a fission plan or ordered chain (barrier
     phases, independent GEMM roots) run the persistent CtaGroup.TWO
-    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``; its tiles
+    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``,
+    ``tcgen05_cluster_n in (1, 2)``; its tiles
     dealt statically, or by the hardware tile scheduler under
     ``persistent_clc``) on
-    128/256-row tiles, whole for a fission plan's launches and partial at
-    the M / N edges for an ordered chain's (below); each such region's
+    128/256/512-row tiles, whole for a fission plan's launches and partial at
+    the M / N edges for an ordered chain's (below); ``tcgen05_cluster_n=2``
+    (the 2x2 multicast cluster) is admitted on unmerged, fanout-free,
+    unbatched plain-epilogue persistent regions with whole M tiles and whole
+    N-cluster pairs (``n % (2 * bn) == 0``).  Each such region's
     budget is its complete
     single-output allocation proof (``materialized_pipeline_facts``),
     or, for a region whose two outputs the shared fanout merges, the
@@ -453,10 +488,18 @@ def _materialized_paired_stage_limits(
     if not state.materialized_matmul_block_ids:
         return None
     pid_types = surface._region_pid_types(state, config)
+    cluster_n = config.get("tcgen05_cluster_n", 1)
     if (
         config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two"
         or config.get("tcgen05_cluster_m", 1) != 2
-        or config.get("tcgen05_cluster_n", 1) != 1
+        or cluster_n not in (1, 2)
+        or (
+            cluster_n == 2
+            and (
+                config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+                or config.get(FANOUT_CONFIG_KEY, "off") != "off"
+            )
+        )
         or not all(
             pid_type
             in (
@@ -560,6 +603,24 @@ def _materialized_paired_stage_limits(
             return None
         assert pipeline_facts is not None
         if edge and (pairs or pipeline_facts.exact_aux_itemsizes):
+            return None
+        if cluster_n == 2 and (
+            edge
+            or stored_bn != bn
+            or shape[1] % (2 * bn) != 0
+            or (region < len(batches) and batches[region] != 1)
+            or (
+                region < len(state.materialized_matmul_has_leading_passthrough)
+                and state.materialized_matmul_has_leading_passthrough[region]
+            )
+            or (
+                region < len(state.materialized_output_tma_legal)
+                and not state.materialized_output_tma_legal[region]
+            )
+            or pipeline_facts.has_auxiliary_loads
+            or bool(pipeline_facts.rows)
+            or bool(pipeline_facts.exact_aux_itemsizes)
+        ):
             return None
         if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M and not region_m_pair_eligible(
             state,
@@ -716,9 +777,15 @@ def _materialized_one_cta_stage_limits(
             and bn > 0
             and any(rn % bn != 0 for _rm, rn, _rk in state.materialized_matmul_shapes)
         )
-        n_edge_allowed = (
-            merged_n_edge
-            and len(state.materialized_pipeline_facts)
+        merged_m_edge = (
+            config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and all(pid_type != "flat" for pid_type in pid_types)
+            and type(bm) is int
+            and bm > 0
+            and any(rm % bm != 0 for rm, _rn, _rk in state.materialized_matmul_shapes)
+        )
+        plain_16bit_unbatched = (
+            len(state.materialized_pipeline_facts)
             == len(state.materialized_matmul_shapes)
             and all(
                 pf is not None
@@ -734,10 +801,20 @@ def _materialized_one_cta_stage_limits(
                 )
             )
         )
+        n_edge_allowed = merged_n_edge and plain_16bit_unbatched
+        m_edge_allowed = (
+            merged_m_edge
+            and plain_16bit_unbatched
+            and not state.region_is_k_parts(region)
+            and all(
+                pf is not None and pf.output_column_major
+                for pf in state.materialized_pipeline_facts
+            )
+        )
         if (
             not all(type(value) is int and value > 0 for value in (bm, bn, bk))
             or type(c_count) is not int
-            or shape[0] % bm
+            or (shape[0] % bm and not m_edge_allowed)
             or (shape[1] % bn and not n_edge_allowed)
             or shape[2] % bk
             or not one_cta_pipeline_tile_modeled(
@@ -759,9 +836,15 @@ def ab_stages_three_fits(
     cluster_m: int,
     ab_stages: int = 3,
 ) -> bool:
+    if state.dual_b_count > 1 and state.swap_ab:
+        return (
+            1
+            <= ab_stages
+            <= max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m)
+        )
     return _ab_stages_fit_constraints(
         constraints=state.ab_stages_three_search_constraints,
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=stacked_bn(state, bn),
         bk=bk,
         cluster_m=cluster_m,
@@ -856,6 +939,7 @@ def default_layout_smem_bytes(
     sched_stage_count: int = 1,
     epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
     shared_fanout: bool = False,
+    a_source_tmem: bool = False,
 ) -> int | None:
     """Modelled static SMEM arena of a DEFAULT-layout tile, in bytes.
 
@@ -889,7 +973,9 @@ def default_layout_smem_bytes(
     ``partial_output_row_stage_fits``) to the leading stage chunk.
     ``sched_stage_count`` charges the scheduler warp's work-tile mailbox
     stages past the ones the small-allocation allowance covers
-    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``).
+    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``). When ``a_source_tmem`` is True
+    on a prologue kernel, ``ab_bytes`` includes the TMEM-A raw-A stage delta,
+    alignment slack, and prologue mbarriers.
     """
     bn = stacked_bn(state, bn)
     constraints = state.ab_stages_three_search_constraints
@@ -904,13 +990,36 @@ def default_layout_smem_bytes(
     if acc_stages <= 0 or epi_warps <= 0 or epi_warp_groups <= 0:
         return None
     ab_bytes = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
         ab_stages=ab_stages,
         cluster_m=cluster_m,
     )
+    if state.prologue_active and a_source_tmem:
+        p_stage_bytes, p_align_slack = prologue_stage_and_align_smem_bytes(
+            prologue_active=True,
+            prologue_side=state.prologue_side or "A",
+            prologue_raw_mode=state.prologue_raw_mode,
+            prologue_raw_itemsize=state.prologue_raw_itemsize,
+            prologue_is_packed_int4=state.prologue_is_packed_int4,
+            prologue_side_2d_modes=state.prologue_side_2d_modes,
+            prologue_side_2d_itemsizes=state.prologue_side_2d_itemsizes,
+            prologue_side_2d_sides=state.prologue_side_2d_sides,
+            input_dtype_bytes=constraints.dtype_bytes,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=cluster_m,
+            a_source_tmem=True,
+            a_prologue_k_vec_count=state.a_prologue_k_vec_count,
+        )
+        ab_bytes += (
+            p_stage_bytes * ab_stages
+            + p_align_slack
+            + prologue_mbar_smem_bytes(ab_stages, a_source_tmem=True)
+        )
     if facts is None:
         output_itemsize = 4
         stage_bytes = 0
@@ -988,8 +1097,13 @@ def default_layout_smem_bytes(
             else facts.producer_ring_aux_itemsizes
         )
         if ring_itemsizes:
-            ring_tile_m, ring_tile_n = tcgen05_default_epilogue_tile_size(
-                bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
+            ring_tile_m, ring_tile_n = (
+                (epi_tile_m, epi_tile_n)
+                if aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                and epi_subtile_n is not None
+                else tcgen05_default_epilogue_tile_size(
+                    bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
+                )
             )
             aux_ring_bytes = tcgen05_aux_ring_smem_bytes_per_cta(
                 epi_tile_m=ring_tile_m,
@@ -1007,14 +1121,19 @@ def default_layout_smem_bytes(
         + stage_bytes
         + aux_ring_bytes
         + mailbox_bytes
-        # the bm=128 pair's row-reduction hand-off, or the single-CTA 128-row
-        # column-reduction warp-exchange buffer
+        # the bm=128 pair's row-reduction hand-off, or the 128-row-per-CTA
+        # column-reduction warp-exchange buffer (plus 2-CTA sync barriers)
         + (
             state.pipeline_smem_facts.exchange_bytes
             if state.pipeline_smem_facts is not None and cluster_m == 2 and bm == 128
             else (
-                TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
-                if state.has_col_reduction_sink and cluster_m == 1 and bm == 128
+                tcgen05_col_reduction_exchange_bytes(bn, state.col_reduction_sink_count)
+                + (TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES if cluster_m == 2 else 0)
+                if state.has_col_reduction_sink
+                and (
+                    (cluster_m == 1 and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M)
+                    or (cluster_m == 2 and bm == TCGEN05_TWO_CTA_BLOCK_M)
+                )
                 else 0
             )
         )
@@ -1044,6 +1163,7 @@ def default_layout_smem_fits(
     sched_stage_count: int = 1,
     epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
     shared_fanout: bool = False,
+    a_source_tmem: bool = False,
 ) -> bool:
     """Whether a DEFAULT-layout tile's SMEM plan fits the opt-in capacity.
 
@@ -1073,6 +1193,7 @@ def default_layout_smem_fits(
         sched_stage_count=sched_stage_count,
         epilogue_layout=epilogue_layout,
         shared_fanout=shared_fanout,
+        a_source_tmem=a_source_tmem,
     )
     if arena_bytes is None:
         return False
@@ -1158,7 +1279,7 @@ def c_stages_fits(
     if ab_stages <= 0 or c_stages <= 0:
         return False
     ab_bytes = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -1738,6 +1859,7 @@ def _region_arena_bytes(
                 TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
             ),
         ),
+        cluster_n=cast("int", launch.get("tcgen05_cluster_n", 1)),
     )
 
 
@@ -2030,6 +2152,9 @@ def _config_arena_fits(
         epilogue_layout=epilogue_layout_knob(config),
         shared_fanout=bool(state.epilogue_fanout_plans)
         and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
     )
 
 
@@ -2205,8 +2330,8 @@ def _grouped_worklist_nm_ab_config_mismatch(
             if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
             else (2,)
         )
-        and block_sizes[m_index] == TCGEN05_TWO_CTA_BLOCK_M
-        and block_sizes[n_index] == 128
+        and block_sizes[m_index] == state.grouped_carrier_bm
+        and block_sizes[n_index] in (state.grouped_carrier_bn, 128)
     ):
         return TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH
     if (
@@ -2267,12 +2392,49 @@ def _grouped_worklist_nm_ab_config_mismatch(
         else None
     )
     immutable_tensormaps = _grouped_worklist_immutable_smem(state, config)
+    orient_str = str(config.get("tcgen05_grouped_worklist_orientation", "nm"))
+    is_wide_n = orient_str == "mn" and physical_bn == 512
+    smem_bn = 256 if is_wide_n else physical_bn
+    smem_n_subtiles = 2 if is_wide_n else 1
+    grouped_a_coop = (
+        orient_str == "mn"
+        and config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_LDST
+        and profile.cluster_m == 2
+        and config.get("tcgen05_cluster_n", 1) == 2
+        and physical_bm == 256
+        and block_k == 64
+        and not state.grouped_dual_b
+    )
+    decoupled_a_pipeline = (
+        orient_str == "mn"
+        and config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+        and profile.cluster_m == 2
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and not grouped_a_coop
+    )
+    has_sched_warp = (
+        config.get(TCGEN05_STRATEGY_CONFIG_KEY)
+        == Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+    )
+    cta_rows = physical_bm // profile.cluster_m
+    pre_rows_cta_rows = (
+        cta_rows
+        if (
+            decoupled_a_pipeline
+            and has_sched_warp
+            and sched_stage_count >= 2
+            and cta_rows % 32 == 0
+        )
+        else 0
+    )
     required_bytes = tcgen05_grouped_worklist_smem_bytes(
         group_count=smem_facts.group_count,
         device_split_sizes=smem_facts.device_split_sizes,
         sched_stage_count=sched_stage_count,
         bm=physical_bm,
-        bn=physical_bn,
+        bn=smem_bn,
         bk=cast("int", block_k),
         dtype_bytes=constraints.dtype_bytes,
         output_dtype_bytes=smem_facts.output_dtype_bytes,
@@ -2280,11 +2442,32 @@ def _grouped_worklist_nm_ab_config_mismatch(
         acc_stages=2,
         c_stages=cast("int", config.get("tcgen05_c_stages", 2)),
         cluster_m=profile.cluster_m,
-        orientation=str(config.get("tcgen05_grouped_worklist_orientation", "nm")),
+        orientation=orient_str,
         epi_tile_shape=epi_tile_shape,
         immutable_ab_tensormaps=immutable_tensormaps,
         immutable_d_tensormap=immutable_tensormaps,
         output_staging=smem_facts.output_staging,
+        mailbox_clc=(
+            config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+            == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        ),
+        grouped_dual_b=state.grouped_dual_b,
+        n_subtile_count=smem_n_subtiles,
+        grouped_a_coop=grouped_a_coop,
+        decoupled_a_pipeline=decoupled_a_pipeline,
+        pre_rows_cta_rows=pre_rows_cta_rows,
+        a_alignment=(
+            1024
+            if orient_str == "mn"
+            and (state.grouped_a_gather_required or state.grouped_a_prologue_required)
+            else 128
+        ),
+        b_alignment=(
+            1024
+            if orient_str != "mn"
+            and (state.grouped_a_gather_required or state.grouped_a_prologue_required)
+            else 128
+        ),
     )
     if required_bytes <= target_capacity_bytes:
         return None
@@ -2596,7 +2779,14 @@ def max_ab_stages_that_fit(
     bn: int,
     bk: int,
     cluster_m: int,
+    cluster_n: int = 1,
     hard_cap: int | None = None,
+    split_k_cluster_splits: int = 1,
+    a_source_tmem: bool = False,
+    c_stages: int = 2,
+    ctas_per_sm: int = 1,
+    configured_epi_subtile_n: int | None = None,
+    epi_layout_override: bool = False,
 ) -> int:
     """Compute maximum ab_stages that fits in per-CTA SMEM budget.
 
@@ -2639,9 +2829,11 @@ def max_ab_stages_that_fit(
         return 0
 
     # Calculate SMEM cost for ab_stages=1 (baseline); stacked_bn above already
-    # scales bn by member_count / dual_b_count.
+    # scales bn by member_count / dual_b_count, while swapped dual-B stages two
+    # A tiles (Wg and Wu) alongside one shared B tile (X^T).
+    ab_bm = stacked_ab_bm(state, bm)
     bytes_per_stage = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=ab_bm,
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -2649,22 +2841,103 @@ def max_ab_stages_that_fit(
         cluster_m=cluster_m,
     )
     budget_bytes = constraints.per_cta_smem_budget_bytes
+    if ctas_per_sm > 1:
+        smem_capacity = (
+            constraints.per_cta_smem_budget_bytes
+            + TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
+        )
+        # Account for 1 KiB per-CTA driver SMEM reservation on each extra
+        # resident CTA and any C-ring stages beyond the baseline 2.
+        per_cta_cap = (smem_capacity - (ctas_per_sm - 1) * 1024) // ctas_per_sm
+        out_elem_bytes = constraints.output_dtype_bytes or constraints.dtype_bytes
+        extra_c_bytes = (
+            max(0, c_stages - 2) * min(bm, 128) * min(bn, 32) * out_elem_bytes
+        )
+        budget_bytes = (
+            per_cta_cap - TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES - extra_c_bytes
+        )
+    if split_k_cluster_splits > 1:
+        budget_bytes -= tcgen05_cluster_split_k_exchange_smem_bytes(
+            bm=bm,
+            bn=bn,
+            splits=split_k_cluster_splits,
+            one_cta=(cluster_m == 1),
+        )
+    if state.prologue_active or state.a_side_k_reduction:
+        coop_n = prologue_coop_n_for_shape(
+            can_coop_n2=(
+                state.prologue_can_coop_n2
+                and not a_source_tmem
+                and not state.a_side_k_reduction
+            ),
+            is_two_cta=cluster_m == 2,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            bm=bm,
+            bk=bk,
+            bn=bn,
+            fixed_k=state.prologue_fixed_k,
+        )
+        extra_per_stage, align_slack = prologue_stage_and_align_smem_bytes(
+            prologue_active=True,
+            prologue_side=state.prologue_side or "A",
+            prologue_raw_mode=state.prologue_raw_mode,
+            prologue_raw_itemsize=state.prologue_raw_itemsize,
+            prologue_is_packed_int4=state.prologue_is_packed_int4,
+            prologue_side_2d_modes=state.prologue_side_2d_modes,
+            prologue_side_2d_itemsizes=state.prologue_side_2d_itemsizes,
+            prologue_side_2d_sides=state.prologue_side_2d_sides,
+            input_dtype_bytes=constraints.dtype_bytes,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=cluster_m,
+            coop_n=coop_n,
+            a_source_tmem=a_source_tmem,
+            a_prologue_k_vec_count=state.a_prologue_k_vec_count,
+        )
+        bytes_per_stage += extra_per_stage
+        # Reserve alignment slack + prologue/TMEM-A mbarriers up to max stage
+        # count (16) + side K-reduction sStats / mbarriers when active.
+        budget_bytes -= (
+            align_slack
+            + prologue_mbar_smem_bytes(16, coop_n=coop_n, a_source_tmem=a_source_tmem)
+            + side_k_extra_smem_bytes(
+                a_side_k_reduction=state.a_side_k_reduction,
+                a_side_k_reduction_with_prologue=state.a_side_k_reduction_with_prologue,
+                term_count=state.a_side_k_reduction_term_count,
+                post_count=state.a_side_k_reduction_post_count,
+                bm=bm,
+                cluster_m=cluster_m,
+                acc_stages=2,
+                a_source_tmem=a_source_tmem,
+            )
+        )
     if state.dual_b_count > 1:
         epi_m = bm // 2 if cluster_m == 2 else bm
         out_elem_bytes = constraints.output_dtype_bytes or constraints.dtype_bytes
         pre_elem_bytes = state.dual_b_preact_dtype_bytes or out_elem_bytes
         # Base per_cta_smem_budget_bytes already reserves a (128, 32, 2) sD
         # buffer; charge any dual-B epilogue SMEM (sD, sPre/sPre1, bm=128
-        # sXchg) that exceeds that reservation.
+        # sXchg) that exceeds that reservation. Swapped dual-B writes directly
+        # via transposed SIMT store with zero epilogue SMEM.
         base_epi_bytes = 128 * 32 * 2 * out_elem_bytes
         actual_epi_bytes = (
-            0 if state.dual_b_interleaved_only else (epi_m * 32 * 2 * out_elem_bytes)
+            0
+            if (state.dual_b_interleaved_only or state.swap_ab)
+            else (epi_m * 32 * 2 * out_elem_bytes)
         )
-        if state.dual_b_has_preact:
+        if state.dual_b_has_preact and not state.swap_ab:
             actual_epi_bytes += epi_m * 64 * 2 * pre_elem_bytes
-        if cluster_m == 2 and bm == 128:
+        if cluster_m == 2 and bm == 128 and not state.swap_ab:
             actual_epi_bytes += 2 * 64 * (16 + 4) * 4
-        budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
+        if state.swap_ab:
+            # The fixed 28 KiB reservation budgets a BF16-sized sD (16 KiB);
+            # add back only that fixed share so FP32 outputs cannot exceed
+            # device SMEM capacity.
+            budget_bytes += 128 * 32 * 2 * 2
+        else:
+            budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
 
     # Edge cases: invalid calculation or even ab_stages=1 doesn't fit
     if bytes_per_stage <= 0 or budget_bytes <= 0:
@@ -2680,8 +2953,115 @@ def max_ab_stages_that_fit(
     if hard_cap is None:
         hard_cap = _get_dtype_ab_stages_hard_cap(constraints.dtype_bytes)
 
-    # Return clamped value: at least 1, at most hard_cap or budget limit
-    return max(1, min(max_from_budget, hard_cap))
+    # Return clamped value: at least 1, at most hard_cap or budget limit.
+    # For TMEM-A / side K-reductions (which add staged k_vecs / sStats and
+    # epilogue rowvecs beside 1024-byte-aligned sD), cross-check against the
+    # exact pipeline SMEM model.
+    cap = max(1, min(max_from_budget, hard_cap))
+    if (
+        a_source_tmem or state.a_side_k_reduction
+    ) and state.pipeline_smem_facts is not None:
+        facts = state.pipeline_smem_facts
+        # ``paired_pipeline_tile_modeled`` / ``one_cta_pipeline_tile_modeled``
+        # model ``c_stages in (2, 4)``: price ``c_stages=3`` conservatively as
+        # 4 (never under-pricing a 3rd stage) and ``c_stages=1`` as 2 (never
+        # skipping the exact cross-check).
+        priced_c_stages = 4 if c_stages > 2 else 2
+        if cluster_m == 2 and paired_pipeline_tile_modeled(
+            bm=bm, bn=bn, bk=bk, c_stages=priced_c_stages, acc_stages=2
+        ):
+            ext_s = state.matmul_compile_time_static_extents
+            whole_k = (
+                ext_s is not None and isinstance(ext_s[2], int) and ext_s[2] % bk == 0
+            )
+            whole_n = (
+                ext_s is not None and isinstance(ext_s[1], int) and ext_s[1] % bn == 0
+            )
+            whole_m = (
+                ext_s is not None and isinstance(ext_s[0], int) and ext_s[0] % bm == 0
+            )
+            n_aux_total = len(facts.rows) + len(facts.exact_aux_itemsizes)
+            plain_narrow_ok = (
+                not facts.has_auxiliary_loads
+                and facts.output_count == 1
+                and whole_k
+                and whole_n
+                and bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
+            )
+            multi_aux_narrow_ok = (
+                n_aux_total >= 2
+                and not facts.ring_aux_itemsizes
+                and whole_m
+                and whole_n
+                and bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
+            )
+            inferred_epi_subtile_n = (
+                TCGEN05_PLAIN_NARROW_SUBTILE_N
+                if (
+                    bm == 256
+                    and not facts.output_column_major
+                    and facts.input_dtype_bytes == 2
+                    and facts.output_dtype_bytes == 2
+                    and (plain_narrow_ok or multi_aux_narrow_ok)
+                )
+                else None
+            )
+            if epi_layout_override:
+                epi_subtile_n: int | None = None
+            elif configured_epi_subtile_n is not None:
+                if inferred_epi_subtile_n is not None:
+                    default_epi_n = inferred_epi_subtile_n
+                else:
+                    _, default_epi_n = tcgen05_priced_epilogue_tile(
+                        bm=bm,
+                        bn=bn // 2 if bn > 256 else bn,
+                        output_dtype_bytes=facts.output_dtype_bytes,
+                        output_column_major=facts.output_column_major,
+                    )
+                epi_subtile_n = max(configured_epi_subtile_n, default_epi_n)
+            else:
+                epi_subtile_n = inferred_epi_subtile_n
+            while (
+                cap > 1
+                and pipeline_smem_bytes(
+                    facts,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    ab_stages=cap,
+                    c_stages=priced_c_stages,
+                    acc_stages=2,
+                    epi_subtile_n=epi_subtile_n,
+                    cluster_n=cluster_n,
+                    a_source_tmem=a_source_tmem,
+                )
+                > facts.capacity_bytes
+            ):
+                cap -= 1
+        elif cluster_m == 1 and one_cta_pipeline_tile_modeled(
+            bm=bm, bn=bn, bk=bk, c_stages=priced_c_stages, acc_stages=2
+        ):
+            one_cta_cap = (
+                (facts.capacity_bytes - (ctas_per_sm - 1) * 1024) // ctas_per_sm
+                if ctas_per_sm > 1
+                else facts.capacity_bytes
+            )
+            while (
+                cap > 1
+                and one_cta_pipeline_smem_bytes(
+                    facts,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    ab_stages=cap,
+                    c_stages=priced_c_stages,
+                    acc_stages=2,
+                    a_source_tmem=a_source_tmem,
+                )
+                > one_cta_cap
+            ):
+                cap -= 1
+    return cap
 
 
 def pair_ab_stage_fit(
@@ -2702,7 +3082,17 @@ def pair_ab_stage_fit(
     proof = _paired_pipeline_stage_limit(state, config)
     if proof is not None:
         return proof
-    return max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m)
+    return max_ab_stages_that_fit(
+        state,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=cluster_m,
+        cluster_n=cast("int", config.get("tcgen05_cluster_n", 1)),
+        a_source_tmem=(
+            config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
+        ),
+    )
 
 
 def epi_tma_ab_stage_limit(

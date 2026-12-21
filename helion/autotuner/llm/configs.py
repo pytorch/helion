@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ..config_fragment import EnumFragment
+from ..config_fragment import _same_search_value
 from .parsing import parse_jsonish
 
 if TYPE_CHECKING:
@@ -54,8 +56,32 @@ def validate_sparse_config_shape(
                 f"num_warps must be a positive power-of-two integer, got {val!r}"
             )
 
+        # An explicit worklist can accept the backend's policy field even
+        # when the flat search omits it. A user tunable of this name has its own type.
+        if (
+            key == "load_eviction_policies"
+            and key not in config_spec.user_defined_tunables
+            and val is not None
+            and not isinstance(val, str)
+        ):
+            if not isinstance(val, (list, tuple)) or any(
+                not isinstance(policy, str) for policy in val
+            ):
+                raise ValueError(
+                    f"{key} must be a policy string or an array of strings, got {val!r}"
+                )
+
         if (expected_len := _expected_json_array_length(field)) is not None:
             _validate_json_array_length(key, val, expected_len=expected_len)
+            continue
+
+        if isinstance(field, EnumFragment) and any(
+            isinstance(choice, list) for choice in field.choices
+        ):
+            if not any(_same_search_value(val, choice) for choice in field.choices):
+                raise ValueError(
+                    f"{key} must be an advertised enum choice, got {val!r}"
+                )
             continue
 
         if field is not None and isinstance(val, list):
@@ -113,6 +139,7 @@ def describe_config_space(config_spec: ConfigSpec) -> str:
     """Build a human-readable description of the tunable config space."""
     from ..block_id_sequence import BlockIdSequence
     from ..config_fragment import ListOf
+    from ..config_fragment import ListOfChoices
 
     lines: list[str] = []
     for key, field in config_spec._flat_fields().items():
@@ -130,6 +157,9 @@ def describe_config_space(config_spec: ConfigSpec) -> str:
                 lines.append(f"  {key}: list of 1 x {items[0]}")
             else:
                 lines.append(f"  {key}: [{', '.join(items)}]")
+        elif isinstance(field, ListOfChoices):
+            items = [describe_fragment(field.position(i)) for i in range(field.length)]
+            lines.append(f"  {key}: [{', '.join(items)}]")
         elif isinstance(field, ListOf):
             lines.append(
                 f"  {key}: list of {field.length} x {describe_fragment(field.inner)}"

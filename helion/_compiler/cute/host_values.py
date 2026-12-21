@@ -404,7 +404,8 @@ def refuse_unheld_launches(
     """Guard the compiled launcher of a bind with a held caller proof.
 
     ``CuteBackend.guard_launches`` wraps ``run`` if ``unheld_host_value`` is
-    None. Otherwise it returns the original callable. A grouped bind can
+    None or ``prologue_view_held`` is True. Otherwise it returns the original
+    callable. A grouped bind can
     keep the proof even when its search is disabled. When a weight row
     view was its only potential consumer, a declined view releases it.
 
@@ -412,8 +413,8 @@ def refuse_unheld_launches(
     the torch modes of a call, so a later call with an instance of a tensor
     subclass, or under a torch mode, reaches the bind that was made for a
     plain call; and the kernel keeps a bind under more keys than its own (a
-    call that leaves a default out is looked up by a shorter key, read
-    before the bind's own: KNOWN_GAPS.md,
+    call that leaves out a default that keys the same in every call is
+    looked up by a shorter key, read before the bind's own: KNOWN_GAPS.md,
     bind-kept-under-a-shorter-key-that-disagrees-with-its-own). Such a call
     of a held bind is refused here (``exc.BackendUnsupported``) before
     anything of it runs. Every call is asked
@@ -651,7 +652,8 @@ def _call_check(
     """What a held bind asks of the arguments of a call
     (``refuse_unheld_launches``), raising where the call is not what the
     proof is of; None for a bind that is not held."""
-    if cute_env_state(bound.env).unheld_host_value is not None:
+    state = cute_env_state(bound.env)
+    if state.unheld_host_value is not None and not state.prologue_view_held:
         return None
     return partial(
         check_held_grouped_call, bound.kernel.name, _held_tensor_layouts(bound), ()
@@ -770,14 +772,18 @@ def _key_not_held() -> str | None:
     key of a call is taken, before the bind is made, with the arguments in
     its hands. No bind of such a kernel is held.
 
-    A call that leaves an argument out is keyed by the arguments that it
+    A call that leaves out a default that keys the same in every call
+    (``kernel._default_key_is_fixed``) is keyed by the arguments that it
     passes: ``Kernel._bind`` makes the bind of the call with the defaults
-    applied and stores it under the shorter key as well. So no key holds a
-    default, and every call that leaves it out gets that bind, whatever
-    the default has become since (a list that grew in place), whichever
-    call made the bind. A default is held where it can become nothing
-    else: a value of the kinds that the trace takes as they are
-    (``_constant``); a kernel with any other default has no held bind. The
+    applied and stores it under the shorter key as well. So the shorter
+    key holds nothing of such a default, and every call that leaves it out
+    gets that bind, whichever call made the bind (a function among them,
+    while it has the code object that the bind was traced over:
+    ``Kernel._default_codes``). (A call that leaves another default out,
+    as a list that grows in place, is keyed as the call that passes it.)
+    A default is held where it can become nothing else: a value of the
+    kinds that the trace takes as they are (``_constant``); a kernel with
+    any other default has no held bind. The
     shorter key is read before the arguments are completed and the bind's
     own key after, and only the bind's own key is compared with the trace
     (``_keyed_as_traced``): where code of the caller's changes an argument
@@ -822,10 +828,15 @@ class _HostCode:
     in the list's constructs, and else the source of the first construct that
     is not."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        allowed_prologue_view_tensors: frozenset[torch.Tensor] = frozenset(),
+    ) -> None:
         self.env = CompileEnvironment.current()
         self.imports = self.env.backend.library_imports
         self.parameters = HostFunction.current().params.arguments
+        self.allowed_prologue_view_tensors = allowed_prologue_view_tensors
 
     @staticmethod
     def refuse(node: ast.AST) -> str:
@@ -1070,6 +1081,22 @@ class _HostCode:
             and cast("int", cast("LiteralType", place).value) >= 0
             for argument in arguments
         )
+        if not held and self.allowed_prologue_view_tensors:
+            result_info = _info(node)
+            held = (
+                callee.attr() == "view"
+                and not node.keywords
+                and bool(node.args)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self.parameters
+                and isinstance(result_info, TensorType)
+                and result_info.fake_value in self.allowed_prologue_view_tensors
+                and all(
+                    _literal(dim := _info(argument), int)
+                    and cast("int", cast("LiteralType", dim).value) > 0
+                    for argument in node.args
+                )
+            )
         return None if held else self.refuse(node)
 
 
@@ -1338,3 +1365,24 @@ def key_the_caller() -> str | None:
     if not cute_env_state(env).caller_modes_held:
         return "a torch mode of the caller"
     return None
+
+
+def prologue_arg_views_only_held(
+    allowed_view_tensors: frozenset[torch.Tensor],
+) -> bool:
+    """Whether a bind whose host code is outside the closed list fails it
+    solely on positive-int ``arg.view(...)`` calls producing tensors in
+    ``allowed_view_tensors`` (e.g. packed 3-D SwiGLU prologue views), while
+    the caller itself was held by ``key_the_caller`` during binding."""
+    env = CompileEnvironment.current()
+    if (
+        not allowed_view_tensors
+        or not cute_env_state(env).caller_held_without_host_code
+    ):
+        return False
+    return (
+        _HostCode(allowed_prologue_view_tensors=allowed_view_tensors).statements(
+            HostFunction.current().body
+        )
+        is None
+    )

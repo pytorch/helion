@@ -59,6 +59,37 @@ _SCALAR_ANNOTATIONS = {
 }
 
 
+def check_runtime_int(value: int, index: int, cute_kernel: object = None) -> None:
+    """Raise OverflowError for a runtime int argument that does not fit in
+    int64, naming the kernel and its parameter at ``index``.
+
+    The wrapper takes a runtime int as ``cutlass.Int64``
+    (``scalar_annotation``).  A wrapper reloaded from the on-disk cache
+    (``CompiledCuteLauncher._reload_from_disk``) does not check the int it
+    packs, and the kernel would compute with the int wrapped to 64 bits; a
+    wrapper compiled in the process raises a TypeError of its own.  A launch
+    classifies its scalars through ``ArgSignature.build``, which asks here,
+    before a wrapper is compiled, reloaded or called; the fast relaunch and
+    the last-launch cache skip the classification only to repeat a launch
+    with the scalars of one that was classified."""
+    if -(2**63) <= value < 2**63:
+        return
+    try:
+        names = tuple(inspect.signature(cute_kernel).parameters)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        names = ()
+    parameter = f"`{names[index]}`" if index < len(names) else f"at position {index}"
+    kernel = (
+        "a CuTe kernel"
+        if cute_kernel is None
+        else f"the CuTe kernel {cast('Any', cute_kernel).__name__}"
+    )
+    raise OverflowError(
+        f"The int argument {parameter} of {kernel} is {value}, which does not "
+        "fit in int64"
+    )
+
+
 def scalar_annotation(kind: str) -> str:
     """The wrapper parameter annotation of a runtime scalar of ``kind``."""
     return _SCALAR_ANNOTATIONS[kind]
@@ -300,15 +331,20 @@ class TensorArgFact:
 
     @staticmethod
     def of(index: int, tensor: torch.Tensor) -> TensorArgFact:
+        # Every launch that the relaunch tiers do not serve builds these
+        # facts for each tensor: the device is read once, and the sizes and
+        # strides are converted in one pass each (a generator per dimension
+        # doubled the cost of a launch's signature).
         data_ptr = int(tensor.data_ptr())
+        device = tensor.device
         return TensorArgFact(
             index=index,
             dtype=tensor.dtype,
-            device_type=tensor.device.type,
-            device_index=tensor.device.index,
+            device_type=device.type,
+            device_index=device.index,
             ndim=tensor.ndim,
-            shape=tuple(int(tensor.size(d)) for d in range(tensor.ndim)),
-            stride=tuple(int(tensor.stride(d)) for d in range(tensor.ndim)),
+            shape=tuple(map(int, tensor.shape)),
+            stride=tuple(map(int, tensor.stride())),
             data_ptr=data_ptr,
             alignment=pointer_alignment(data_ptr),
         )
@@ -426,7 +462,11 @@ class ArgSignature:
         args: tuple[object, ...],
         constexpr_flags: tuple[bool, ...],
         validate_tensor: Callable[[torch.Tensor], None],
+        cute_kernel: object = None,
     ) -> ArgSignature:
+        """The facts of a launch's ``args``.  ``cute_kernel``, when given,
+        names the parameter of an int that the launch refuses
+        (``check_runtime_int``)."""
         entries: list[TensorArgFact | ScalarArgFact] = []
         for index, arg in enumerate(args):
             if isinstance(arg, torch.Tensor):
@@ -434,13 +474,12 @@ class ArgSignature:
                 entries.append(TensorArgFact.of(index, arg))
                 continue
             kind, value = normalize_scalar(arg)
+            is_constexpr = index < len(constexpr_flags) and constexpr_flags[index]
+            if kind == "int" and not is_constexpr:
+                check_runtime_int(cast("int", value), index, cute_kernel)
             entries.append(
                 ScalarArgFact(
-                    index=index,
-                    kind=kind,
-                    value=value,
-                    is_constexpr=index < len(constexpr_flags)
-                    and constexpr_flags[index],
+                    index=index, kind=kind, value=value, is_constexpr=is_constexpr
                 )
             )
         return ArgSignature(tuple(entries))

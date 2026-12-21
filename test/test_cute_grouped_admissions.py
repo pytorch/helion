@@ -36,11 +36,11 @@ the kernel:
   worklist configs it had under 64-bit row indices as under 32-bit ones;
 - operands that are not compact;
 - weights stored along N, which the launcher takes on the N,M route and on
-  the plain M,N worklist (read there through the descriptors the worklist
-  rewrites for every group), beside no immutable input of an M,N worklist,
-  and on no M,N worklist beside a statement of the kernel's own, into a
+  the M,N worklist (explicit immutable M,N inputs compile via rank-3 B where
+  its domain and output proof hold, while plain M,N seeds stay mutable and no
+  M,N worklist is offered beside a statement of the kernel's own, into a
   destination whose base the bind does not prove, or into one whose last
-  row is not known to fit the index type (a row stride that the bind holds
+  row is not known to fit the index type — a row stride that the bind holds
   as a symbol, under 64-bit row indices too);
 - for a named panel, an output that is neither the kernel's own nor a
   caller's behind the launch guard: the order of a group's tiles is free
@@ -75,17 +75,18 @@ before; nothing offers it), ``nm`` (an N,M schedule over weights stored
 along N, which the launcher validates; the bind is offered it), ``mn``
 (the plain M,N worklist over such weights, likewise, in the worklist's
 order and in panels) or ``explicit`` (a config that a caller names
-compiles and nothing offers it: the mixed rows, which a kernel with static
-shapes takes where it takes the panel they reorder, every tensor of the
-kernel is proven within the reach of its row indices and the destination
-has its two proofs; a kernel without static shapes is refused them by name
-under either index type, on the panel that it had).
+compiles and nothing offers it: mixed rows on static-shape proven binds,
+and explicit M,N full-allocation-A or bounded D-shift configs on contiguous
+MN-major weights within the rank-3 index domain; a kernel without static
+shapes is refused mixed rows by name under either index type, on the panel
+that it had).
 
-One column is no admission: an M,N worklist's bounded D shift
-(``M,N D shift``). A fresh output compiled it before and compiles it, a
+For K-major weights, an M,N worklist's bounded D shift (``M,N D shift``) is
+no new admission: a fresh output compiled it before and compiles it, a
 search proposes it only behind its gate (``grouped_d_shift.d_shift_searched``),
 and a caller's output is refused it by name, behind the launch guard as
-without it.
+without it. Contiguous MN-major weights within the rank-3 index domain now
+also admit explicit bounded D-shift configs (``explicit`` in the table).
 
 A host worklist keeps what it had where its bind is not held: into a view
 of a host selection whose tensors are aligned and compact it has the default
@@ -1589,8 +1590,8 @@ TABLE: dict[str, tuple[str, ...]] = {
         "nm",
         "nm",
         "retire",
-        "pure",
-        "pure",
+        "explicit",
+        "explicit",
         "mn",
         "nm",
         "pure",
@@ -1601,7 +1602,7 @@ TABLE: dict[str, tuple[str, ...]] = {
         "nm",
         "nm",
         "nm",
-        "pure",
+        "explicit",
         "shift",
         "mn",
         "nm",

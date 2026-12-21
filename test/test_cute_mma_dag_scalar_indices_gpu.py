@@ -11,6 +11,15 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_mma_dag_scalar_entries import EDGE
+from helion._testing.cute_mma_dag_scalar_entries import PLANES
+from helion._testing.cute_mma_dag_scalar_entries import grid_entry
+from helion._testing.cute_mma_dag_scalar_entries import host_entry
+from helion._testing.cute_mma_dag_scalar_entries import int_entry
+from helion._testing.cute_mma_dag_scalar_entries import literal_entry
+from helion._testing.cute_mma_dag_scalar_entries import operands
+from helion._testing.cute_mma_dag_scalar_entries import stored_entry
+from helion._testing.cute_mma_dag_scalar_entries import table_entry
 from helion._testing.cute_mma_dag_scalar_indices import scalar_index_args
 from helion._testing.cute_mma_dag_scalar_indices import scalar_index_config
 from helion._testing.cute_mma_dag_scalar_indices import scalar_index_matmul
@@ -133,3 +142,57 @@ def test_typed_index_wrapping_order_and_guarded_replay(
         captured.fill_(float("nan"))
         graph.replay()
         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+def _between_sentinel_planes(planes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A copy of ``planes`` as a view with one plane of -7 ahead of it and one
+    behind: a kernel that takes the plane ahead of the tensor reads or
+    writes the buffer, and shows."""
+    buffer = planes.new_full((planes.size(0) + 2, *planes.shape[1:]), -7)
+    buffer[1:-1] = planes
+    return buffer, buffer[1:-1]
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_a_scalar_entry_below_zero_counts_from_the_end_on_the_device():
+    """An entry below zero indexes the operand, the table and the stored
+    tensor from the end of the dim, as a Python int does: an int argument, a
+    host statement's value, a grid loop's coordinate and a literal.  Plane
+    ``p`` of the operand holds ``p + 1`` and the other operand is the
+    identity, so a product names the plane it read."""
+
+    def compiled(kernel, *args):
+        bound = helion.kernel(kernel, backend="cute", static_shapes=True).bind(args)
+        return bound.compile_config(bound.config_spec.default_config())
+
+    def plane(row: int) -> torch.Tensor:
+        return torch.full((EDGE, EDGE), float(row % PLANES + 1), device=DEVICE)
+
+    x, y = operands(DEVICE, values=True)
+    _x_buffer, x = _between_sentinel_planes(x)
+    order = torch.tensor([3, 1, 4, 0, 2], device=DEVICE)
+    by_int = compiled(int_entry, x, y, 0)
+    by_host = compiled(host_entry, x, y, 0)
+    by_table = compiled(table_entry, x, y, order, 0)
+    for value in (-1, -PLANES, 0, PLANES - 1):
+        torch.testing.assert_close(by_int(x, y, value), plane(value))
+        torch.testing.assert_close(by_host(x, y, value + 1), plane(value))
+        torch.testing.assert_close(
+            by_table(x, y, order, value), plane(int(order[value]))
+        )
+    torch.testing.assert_close(compiled(literal_entry, x, y)(x, y), plane(-1))
+    # Two iterations below zero: the last two planes.
+    torch.testing.assert_close(
+        compiled(grid_entry, x, y, -2, 0)(x, y, -2, 0), plane(-2) + plane(-1)
+    )
+    # The stored plane takes 64 * (1 + 4 + 9); every other plane, and the
+    # sentinel planes around the tensor, stay.
+    out_buffer, out = _between_sentinel_planes(torch.full_like(x, -7))
+    by_store = compiled(stored_entry, x[:3], x[:3], out, 0)
+    for value in (-1, -PLANES, 0, PLANES - 1):
+        out_buffer.fill_(-7)
+        by_store(x[:3], x[:3], out, value)
+        expected = torch.full_like(out_buffer, -7)
+        expected[1 + value % PLANES] = 896
+        torch.testing.assert_close(out_buffer, expected)

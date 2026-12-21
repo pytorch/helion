@@ -31,10 +31,18 @@ def fragment_coverage_carrier(
 
     The fragment knobs belong to the ordinary lowering: where an MMA
     dataflow mode is promoted to the default, the default drops them as
-    inert, so the carrier is that default with the mode off."""
+    inert, so the carrier is that default with the mode off.  A program
+    only that owner was to run (``CuteMmaDagFacts.owner_only``) has no
+    carrier: at the default tiles the ordinary lowering refuses it or
+    renders code that names a block size it does not define.  That holds
+    where the owner lowers no config of it as well, whose search samples
+    the ordinary lowering alone (``owner_lowers_nothing``)."""
     from ...cute_mma_dag import MMA_DAG_KEY
     from ...cute_mma_dag import MMA_DAG_OFF
 
+    facts = spec.cute_mma_dag_facts
+    if facts is not None and facts.owner_only:
+        return None
     generation = spec.create_config_generation()
     try:
         carrier = resource_carrier

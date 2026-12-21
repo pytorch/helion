@@ -3012,14 +3012,12 @@ def differentiate_graph(
         return gm
 
     root = dict(combine_attrs) if combine_attrs else {}
-    decomps = dict(select_decomp_table())
-    # prims.convert_element_type has no autograd formula and adding it
-    # to the decomp table causes an infinite recursion
-    # (_to_copy ↔ convert_element_type cycle).  Instead, rewrite any
-    # convert_element_type nodes in a COPY of the graph to aten._to_copy
-    # before tracing so AOT autograd can differentiate through them.
-    # Use a deep copy so the shared compute_graph (also referenced by
-    # FXToHelionConverter.compute_graph) is not permanently mutated in-place.
+    # AOTAutograd still annotates keys as OpOverload. Keep Inductor's
+    # higher-order entries such as out_dtype as well.
+    decomps: dict[Any, Callable[..., object]] = dict(select_decomp_table())
+    # prims.convert_element_type has no autograd formula. Rewrite it in
+    # place before tracing. Adding it to the decomposition table would
+    # recurse between _to_copy and convert_element_type.
     _rewrite_convert_element_type(compute_graph)
     # Normalize out_dtype matmul overloads (bmm.dtype/baddbmm.dtype/...) that
     # torch's scan re-trace cannot reconstruct (see _rewrite_dtype_matmul).

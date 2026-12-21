@@ -324,6 +324,9 @@ def paged_attention(
     Same argument contract as :func:`paged_attention_reference`; derives the
     specialization key and launches the kernel.
     """
+    # The kernel indexes the flattened table by the row stride: copy a table
+    # whose rows do not follow each other (a column slice) first.
+    block_table = block_table.contiguous()
     return paged_attention_kernel(
         q,
         key_cache,

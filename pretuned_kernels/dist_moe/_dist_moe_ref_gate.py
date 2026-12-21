@@ -1,9 +1,9 @@
 """The gate of ``helion_swiglu`` in eager PyTorch.
 
-``helion_swiglu._gate_forward`` is device code: it spells some FP32
-operations as single PTX instructions so that no product is fused.  This is
-the same arithmetic in FP32 tensors, without that control over rounding, so
-a value can differ from the kernel's in the last place.
+``helion_swiglu._gate_forward`` spells selected FP32 roundings in PTX.
+The eager SiTU forward uses the same fused denominator, whose last bit can
+affect the FP8 payload when the gate is requantized. Other FP32 gate
+operations can still differ in the last place between implementations.
 """
 
 from __future__ import annotations
@@ -29,11 +29,12 @@ def forward(
         s = 1.0 / (1.0 + torch.exp(-alpha * g))
         return g * s * (u + 1.0)
     if situ:
-        tg = torch.tanh(x / gate_beta)
-        tu = torch.tanh(y / up_beta)
+        # A CUDA tensor divisor preserves the kernel's round-to-nearest division.
+        tg = torch.tanh(x / x.new_full((), gate_beta))
+        tu = torch.tanh(y / y.new_full((), up_beta))
         if gate_beta == 4.0:
-            # sigmoid(x) from tanh(x / 4), as the kernel forms it.
-            s = tg / (tg * tg + 1.0) + 0.5
+            # The forward kernels round the multiply-add in the denominator once.
+            s = tg / torch.addcmul(torch.ones_like(tg), tg, tg) + 0.5
         else:
             s = 1.0 / (1.0 + torch.exp(-x))
         return gate_beta * tg * s * (up_beta * tu)
@@ -62,7 +63,7 @@ def backward(
         dx = torch.where(
             x > limit, 0.0, dz * (u + 1.0) * (s + alpha * g * s * (1.0 - s))
         )
-        dy = torch.where((y > limit) | (y < -limit), 0.0, dz * gate)
+        dy = torch.where((y >= -limit) & (y <= limit), dz * gate, 0.0)
         return dx, dy
     if situ:
         tg = torch.tanh(x / gate_beta)

@@ -21,6 +21,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import mpp_matmul
 from helion._compiler.metal._constants import NIBBLE_PAD
 from helion._compiler.metal.metal_jit import _MetalKernel
 from helion._compiler.metal.metal_jit import _spans_fit
@@ -30,6 +31,7 @@ from helion._compiler.metal.search_surface import METAL_FLAT_THREADGROUP
 from helion._compiler.metal.search_surface import METAL_MPP_STAGE_BUFFERS
 from helion._compiler.metal.search_surface import METAL_MPP_STAGE_NIBBLES
 from helion._compiler.metal.search_surface import kernel_facts
+from helion._compiler.metal.search_surface import step_grid
 from helion._compiler.metal.search_surface import steps_fit
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -143,6 +145,37 @@ def _codes_args(m: int, x_dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
     return x, torch.randint(0, 256, (128, 128), dtype=torch.uint8)
 
 
+def test_provided_steps_keep_16_rows() -> None:
+    """A provided stepped config with 8 rows, under the 16-row floor of a
+    matmul's default (``MetalBackend.min_dot_search_size``), takes 16 rows,
+    as normalization gave it before the search reached 8; on threads of its
+    own, which codegen checks, it compiles at 16 rows (``MetalRetry``); a
+    searched one keeps its rows and stages the codes whole."""
+    args = _w4a8_args(128)
+    spec = cpu_bind(w4a8_steps, args).config_spec
+    provided = helion.Config(
+        block_sizes=[8, 64], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(provided)
+    assert provided["block_sizes"] == [16, 64]
+    assert provided[METAL_MPP_STAGE_NIBBLES] == 3
+    knobs = {
+        "num_threads": [1, 32],
+        "num_warps": 1,
+        "metal_matmul": "mpp",
+        "metal_mpp_stage_nibbles": 3,
+    }
+    eight = render_msl(w4a8_steps, args, helion.Config(block_sizes=[8, 64], **knobs))
+    sixteen = render_msl(w4a8_steps, args, helion.Config(block_sizes=[16, 64], **knobs))
+    assert eight == sixteen
+    searched = helion.Config(
+        block_sizes=[8, 64], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(searched, _fix_invalid=True)
+    assert searched["block_sizes"] == [8, 64]
+    assert searched[METAL_MPP_STAGE_NIBBLES] == 1
+
+
 def test_search_offers_staging_beside_an_int8_lhs() -> None:
     """The key's field where an op reads signed codes beside int8, and none
     beside half, whose codes the staged tile doesn't hold."""
@@ -207,14 +240,23 @@ def test_normalize() -> None:
     spec = cpu_bind(w4a8_steps, _w4a8_args(128)).config_spec
     with pytest.raises(exc.InvalidConfig, match="metal_mpp_stage_nibbles"):
         spec.normalize(helion.Config(block_sizes=[64, 64], metal_mpp_stage_nibbles=4))
-    # The stepped form takes 16 rows per SIMD group: a tile it doesn't fit
-    # is refused, or under the search's fixing stages the codes as int8.
-    unfit = {"block_sizes": [32, 64], "num_warps": 4, "metal_mpp_stage_nibbles": 3}
-    with pytest.raises(exc.InvalidConfig, match="16 rows"):
-        spec.normalize(helion.Config(**unfit))
-    fixed = helion.Config(**unfit)
-    spec.normalize(fixed, _fix_invalid=True)
-    assert fixed.config[METAL_MPP_STAGE_NIBBLES] == 1
+    # The stepped form fits a (sg_m, sg_n) grid of 16x(32|64) ops: [32, 64] on
+    # 4 warps fits a (2, 2) grid of 16x32 ops, while [32, 32] on 4 warps and
+    # [128, 64] on 4 warps do not.
+    grid_2x2 = helion.Config(
+        block_sizes=[32, 64], num_warps=4, metal_mpp_stage_nibbles=3
+    )
+    spec.normalize(grid_2x2)
+    assert grid_2x2.config[METAL_MPP_STAGE_NIBBLES] == 3
+    for unfit in (
+        {"block_sizes": [32, 32], "num_warps": 4, "metal_mpp_stage_nibbles": 3},
+        {"block_sizes": [128, 64], "num_warps": 4, "metal_mpp_stage_nibbles": 3},
+    ):
+        with pytest.raises(exc.InvalidConfig, match="16 rows"):
+            spec.normalize(helion.Config(**unfit))
+        fixed = helion.Config(**unfit)
+        spec.normalize(fixed, _fix_invalid=True)
+        assert fixed.config[METAL_MPP_STAGE_NIBBLES] == 1
     fit = helion.Config(block_sizes=[64, 64], num_warps=4, metal_mpp_stage_nibbles=3)
     spec.normalize(fit)
     assert fit.config[METAL_MPP_STAGE_NIBBLES] == 3
@@ -429,6 +471,7 @@ def test_stepped_form(buffers: int) -> None:
     assert "_d[0] = ((_u & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;" in msl
     assert "_d[1] = (((_u >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;" in msl
     assert "uint _g0w0_1;" in msl and "if (_g0al) {" in msl
+    assert "_rs_o" not in msl
     loop = "_g0h" if buffers == 2 else "_g0q"
     # With two tiles, each copy of the loop versioned on its reads'
     # alignment (test_stepped_loop_versioned_on_alignment) sits one block in.
@@ -561,11 +604,13 @@ def test_stepped_loop_versioned_on_alignment() -> None:
     """With two tiles, the stepped form's reads are as aligned at every K
     tile as at the first (K's origin, the loop's offset, steps by a multiple
     of the words; the codes' outer index moves by whole chunks): the first
-    K tile's tests, made before the loop, pick its copy whose reads take no
-    test or fallback, or the loop as it is.  With one tile the loop isn't
-    versioned."""
+    K tile's tests, made before the loop under ``__builtin_expect(..., 1)``,
+    pick its copy whose reads take no test or fallback, or the loop as it is.
+    With one tile the loop isn't versioned."""
     msl = _stepped_msl(2)
-    before, loops = msl.split("    if (_g0kal && _mpp_nib_kal) {\n", 1)
+    before, loops = msl.split(
+        "    if (__builtin_expect(_g0kal && _mpp_nib_kal, 1)) {\n", 1
+    )
     assert "bool _mpp_nib_kal = false;" in before
     assert "_mpp_nib_kal = _mpp_b_vec;" in before
     assert "bool _g0kal = false;" in before and "_g0kal = _g0al;" in before
@@ -840,15 +885,19 @@ def test_stepped_words_carried_only_over_fixed_rows() -> None:
 
 def test_stepped_rows_past_the_live_ones_masked_by_word() -> None:
     """An M that the tile doesn't divide (508 rows over 64) zeroes the
-    gathered rows past the live ones with one mask per row, ANDed into each
-    of the row's words, not a select per element; a whole M has no mask."""
+    gathered rows past the live ones, where something reads them, with one
+    mask per row, ANDed into each of the row's words, not a select per
+    element; where nothing does (``mpp_matmul.rows_unobserved``, as in
+    ``w4a8_steps``) and at a whole M there is no mask."""
     config = helion.Config(
         block_sizes=[64, 64],
         num_warps=4,
         metal_mpp_stage_nibbles=3,
         metal_mpp_stage_buffers=2,
     )
-    partial = render_msl(w4a8_steps, _w4a8_args(508), config)
+    assert "_g0mk" not in render_msl(w4a8_steps, _w4a8_args(508), config)
+    with patch.object(mpp_matmul, "rows_unobserved", return_value=False):
+        partial = render_msl(w4a8_steps, _w4a8_args(508), config)
     assert "const uint _g0mk0 = " in partial and "const uint _g0mk1 = " in partial
     # One AND per word, into a masked copy the extracts read.
     assert "_g0w0_0m = _g0w0_0 & _g0mk0;" in partial
@@ -888,3 +937,355 @@ def test_two_int8_tiles_too_large() -> None:
                 metal_mpp_stage_buffers=2,
             ),
         )
+
+
+@helion.kernel(**S)
+def centered_nibbles_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """Unsigned 4-bit codes centered by subtracting 8 (``(nib - 8)``) beside an
+    int8 lhs: lowered through int8-expanded staging (forms 1 and 3), not raw
+    ``int4b_format``."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=I32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=I32)
+        for tk in hl.tile(k, block_size=256):
+            byte = wpt[tn, tk.index // 2].to(I32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = acc + hl.dot(xq[tm, tk], (nib - 8).to(torch.int8).T, out_dtype=I32)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def centered_nibbles_half(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """``(nib - 8).to(float16)`` beside a float16 lhs must not take raw
+    two's-complement ``int4b_format``."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=F32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wpt[tn, tk.index // 2].to(I32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = acc + hl.dot(x[tm, tk], (nib - 8).to(torch.float16).T, out_dtype=F32)
+        out[tm, tn] = acc
+    return out
+
+
+def test_centered_unsigned_nibbles() -> None:
+    """Centered unsigned 4-bit codes ``(nib - 8).to(torch.int8)`` enter
+    ``nibble_matmuls`` and lower cleanly under forms 1 and 3 (omitting the
+    ``0x88888888u``/``0x08080808u`` sign-bit XOR and padding partial tiles with
+    ``0x88888888u``); default form 0 stays computed, form 2 is refused, and
+    float16 operands do not treat ``(nib - 8)`` as ``int4b_format``."""
+    args = (
+        torch.randint(-127, 128, (64, 512), dtype=torch.int8),
+        torch.randint(0, 256, (128, 256), dtype=torch.uint8),
+    )
+    spec = cpu_bind(centered_nibbles_acc, args).config_spec
+    assert len(kernel_facts(spec).nibble_matmuls) == 1
+    assert kernel_facts(spec).nibble_centered is True
+    assert spec._flat_fields()[METAL_MPP_STAGE_NIBBLES] == EnumFragment((0, 1, 3))
+
+    # Form 2 (raw packed bytes) is excluded from search and refused by normalize
+    # on explicit MPP configs, while omitting metal_matmul still lets
+    # MatmulFallback retry and non-MPP configs drop the key cleanly.
+    with pytest.raises(exc.InvalidConfig, match="metal_mpp_stage_nibbles"):
+        spec.normalize(
+            helion.Config(
+                block_sizes=[64, 64],
+                num_warps=4,
+                metal_matmul="mpp",
+                metal_mpp_stage_nibbles=2,
+            )
+        )
+    omitted = helion.Config(
+        block_sizes=[64, 64], num_warps=4, metal_mpp_stage_nibbles=2
+    )
+    spec.normalize(omitted)
+    assert omitted.config[METAL_MPP_STAGE_NIBBLES] == 2
+    repaired = helion.Config(
+        block_sizes=[64, 64], num_warps=4, metal_mpp_stage_nibbles=2
+    )
+    spec.normalize(repaired, _fix_invalid=True)
+    assert repaired.config[METAL_MPP_STAGE_NIBBLES] == 1
+    for non_mpp in ("scalar", "fragment"):
+        cfg = spec.normalized_config(
+            helion.Config(
+                block_sizes=[64, 64],
+                metal_matmul=non_mpp,
+                metal_mpp_stage_nibbles=2,
+            )
+        )
+        assert METAL_MPP_STAGE_NIBBLES not in cfg.config
+
+    # A kernel mixing a two's-complement dot and a centered dot keeps form 2.
+    @helion.kernel(**S)
+    def mixed_signed_and_centered(
+        xq: torch.Tensor, w_twos: torch.Tensor, w_cent: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = xq.size()
+        n = w_twos.size(0)
+        out = torch.empty([m, n], dtype=I32, device=xq.device)
+        for tm, tn in hl.tile([m, n]):
+            acc0 = hl.zeros([tm, tn], dtype=I32)
+            acc1 = hl.zeros([tm, tn], dtype=I32)
+            for tk in hl.tile(k, block_size=256):
+                b0 = w_twos[tn, tk.index // 2].to(I32)
+                n0 = (b0 >> ((tk.index % 2) * 4)[None, :]) & 0xF
+                acc0 = hl.dot(xq[tm, tk], ((n0 ^ 8) - 8).to(torch.int8).T, acc=acc0)
+                b1 = w_cent[tn, tk.index // 2].to(I32)
+                n1 = (b1 >> ((tk.index % 2) * 4)[None, :]) & 0xF
+                acc1 = hl.dot(xq[tm, tk], (n1 - 8).to(torch.int8).T, acc=acc1)
+            out[tm, tn] = acc0 + acc1
+        return out
+
+    mixed_spec = cpu_bind(
+        mixed_signed_and_centered, (args[0], args[1], args[1])
+    ).config_spec
+    assert kernel_facts(mixed_spec).nibble_centered is False
+    assert mixed_spec._flat_fields()[METAL_MPP_STAGE_NIBBLES] == EnumFragment(
+        (0, 1, 2, 3)
+    )
+
+    # Default (form 0): computed int8 operand, never raw int4b_format.
+    default_msl = render_msl(
+        centered_nibbles_acc, args, helion.Config(block_sizes=[64, 64], num_warps=4)
+    )
+    assert "int4b_format" not in default_msl
+
+    # Form 1 (unpermuted int8 tile) omits ^ 0x08080808u and uses 0x88888888u zero fill.
+    f1_msl = render_msl(
+        centered_nibbles_acc,
+        args,
+        helion.Config(block_sizes=[64, 64], num_warps=4, metal_mpp_stage_nibbles=1),
+    )
+    assert "_e0 = ((_e0) + 0x78787878u) ^ 0x80808080u;" in f1_msl
+    assert "0x08080808u" not in f1_msl
+    assert "uint4(0x88888888u)" in f1_msl
+    # Non-stepped MPP element-loop stores still use _RunStore.
+    non_stepped_msl = render_msl(
+        w4a8_steps,
+        _w4a8_args(128),
+        helion.Config(block_sizes=[64, 64], num_warps=4, metal_mpp_stage_nibbles=1),
+    )
+    assert "_rs_o" in non_stepped_msl
+
+    # Form 3 (stepped) omits ^ 0x88888888u and skips _RunStore.
+    f3_msl = render_msl(
+        centered_nibbles_acc,
+        args,
+        helion.Config(
+            block_sizes=[64, 64],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=2,
+        ),
+    )
+    assert "const uint4 _u = _mpp_nib_pf[_i];" in f3_msl
+    assert "^ 0x88888888u" not in f3_msl
+    assert "_rs_o" not in f3_msl
+
+    # Partial-N centered tile uses masked byte insertion with 0x80u odd-nibble fill.
+    partial_args = (
+        torch.randint(-127, 128, (64, 512), dtype=torch.int8),
+        torch.randint(0, 256, (100, 256), dtype=torch.uint8),
+    )
+    part_msl = render_msl(
+        centered_nibbles_acc,
+        partial_args,
+        helion.Config(block_sizes=[64, 64], num_warps=4, metal_mpp_stage_nibbles=1),
+    )
+    assert "| 0x80u;" in part_msl and "uint4(0x88888888u)" in part_msl
+
+    # float16 (nib - 8) is never lowered as hardware two's-complement int4b_format.
+    half_args = (
+        torch.randn((64, 128), dtype=torch.float16),
+        torch.randint(0, 256, (128, 64), dtype=torch.uint8),
+    )
+    half_msl = render_msl(
+        centered_nibbles_half,
+        half_args,
+        helion.Config(block_sizes=[64, 64], num_warps=4),
+    )
+    assert "int4b_format" not in half_msl
+
+
+def test_step_grid_and_small_m_seeds() -> None:
+    """``step_grid`` selects 2-D ``(sg_m, sg_n)`` grids and partial-M single
+    tiles, ``MetalNibbleStageHeuristic`` seeds stepped tiles from ``MIN_ROWS``
+    (16), and codegen offsets the staged B pointer by ``_mst0_n0 * pitch`` for
+    2-D grids and guards idle SIMD groups with ``_mst0_m0 < block_m``."""
+    assert step_grid(64, 64, 4) == (4, 1, 64)
+    assert step_grid(128, 64, 8) == (8, 1, 64)
+    assert step_grid(32, 64, 4) == (2, 2, 32)
+    assert step_grid(64, 64, 8) == (4, 2, 32)
+    assert step_grid(16, 64, 2) == (1, 2, 32)
+    assert step_grid(32, 32, 2) == (2, 1, 32)
+    assert step_grid(32, 32, 4) is None
+    assert step_grid(128, 64, 4) is None
+    assert step_grid(64, 128, 4) is None
+    assert step_grid(24, 64, 4, single_m_tile=True) == (2, 2, 32)
+    assert step_grid(24, 32, 2, single_m_tile=True) == (2, 1, 32)
+    assert step_grid(48, 64, 4, single_m_tile=True) == (4, 1, 64)
+    assert step_grid(16, 64, 4, single_m_tile=True) == (2, 2, 32)
+    assert step_grid(48, 64, 4, single_m_tile=False) is None
+
+    # Static N cut below block_n (M=24, N=48): steps_fit rejects [32, 64] on 4
+    # warps and the heuristic drops the 64-column seed, keeping only [32, 32].
+    n48_args = (
+        torch.randint(-127, 128, (24, 512), dtype=torch.int8),
+        torch.randint(0, 256, (2, 48, 128), dtype=torch.uint8),
+        torch.randn(2, 48),
+    )
+    spec_n48 = cpu_bind(w4a8_steps, n48_args).config_spec
+    assert not steps_fit(
+        spec_n48,
+        {"block_sizes": [32, 64], "num_warps": 4, METAL_MPP_STAGE_NIBBLES: 3},
+    )
+    n48_cols = {
+        c.config["block_sizes"][1]
+        for c in spec_n48.compiler_seed_configs
+        if c.config.get(METAL_MPP_STAGE_NIBBLES) == 3
+    }
+    assert n48_cols == {32}
+
+    # Static M=8, N=24 with block_sizes=[8, 32], num_warps=1: op_dims bumps the
+    # cut N=24 to 32 (since both 8 and 24 are non-multiples of 16), so both
+    # steps_fit and codegen accept (1, 1, 32).
+    m8_n24_args = (
+        torch.randint(-127, 128, (8, 512), dtype=torch.int8),
+        torch.randint(0, 256, (2, 24, 128), dtype=torch.uint8),
+        torch.randn(2, 24),
+    )
+    spec_m8_n24 = cpu_bind(w4a8_steps, m8_n24_args).config_spec
+    cfg_m8_n24 = helion.Config(
+        block_sizes=[8, 32], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    assert steps_fit(spec_m8_n24, cfg_m8_n24.config)
+    assert "matmul2d_descriptor(16, 32, 32," in render_msl(
+        w4a8_steps, m8_n24_args, cfg_m8_n24
+    )
+
+    # Dynamic M with K and N specialized (m_extent is None, nibble_matmuls
+    # populated): steps_fit does not treat the M size hint as a single-tile
+    # static bound, refusing [32, 64] on 8 warps and repairing it to form 1.
+    @helion.kernel(backend="metal", static_shapes=False)
+    def w4a8_dyn_m(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+        m, k = xq.size()
+        hl.specialize(k)
+        hl.specialize(wpt.size())
+        hl.specialize(wpt.stride())
+        hl.specialize(xq.stride())
+        n = wpt.size(0)
+        out = torch.empty([m, n], dtype=I32, device=xq.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=I32)
+            for tk in hl.tile(k, block_size=256):
+                byte = wpt[tn, tk.index // 2].to(I32)
+                nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+                acc = hl.dot(xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, acc=acc)
+            out[tm, tn] = acc
+        return out
+
+    dyn_args = (
+        torch.randint(-127, 128, (24, 512), dtype=torch.int8),
+        torch.randint(0, 256, (128, 256), dtype=torch.uint8),
+    )
+    spec_dyn = cpu_bind(w4a8_dyn_m, dyn_args).config_spec
+    assert len(kernel_facts(spec_dyn).nibble_matmuls) == 1
+    assert kernel_facts(spec_dyn).nibble_extents[0][0] is None
+    bad_dyn = helion.Config(
+        block_sizes=[32, 64], num_warps=8, metal_mpp_stage_nibbles=3
+    )
+    assert not steps_fit(spec_dyn, bad_dyn.config)
+    spec_dyn.normalize(bad_dyn, _fix_invalid=True)
+    assert bad_dyn.config[METAL_MPP_STAGE_NIBBLES] == 1
+    # Every dynamic-M heuristic seed fits codegen's non-single-tile rule.
+    for seed in spec_dyn.compiler_seed_configs:
+        if seed.config.get(METAL_MPP_STAGE_NIBBLES) == 3:
+            assert steps_fit(spec_dyn, seed.config)
+
+    # Fixed M=8 block with N=24 and tunable N block 32: steps_fit does not
+    # reject before codegen's op_dims % 16 bump turns N=24 into 32.
+    @helion.kernel(**S)
+    def w4a8_fixed_m8(
+        xq: torch.Tensor, wks: torch.Tensor, s: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = xq.size()
+        n = wks.size(1)
+        out = torch.empty([m, n], dtype=F32, device=xq.device)
+        for tm, tn in hl.tile([m, n], block_size=[8, None]):
+            acc = hl.zeros([tm, tn], dtype=F32)
+            for tk in hl.tile(k, block_size=256):
+                byte = wks[tk.begin // 256, tn, (tk.index - tk.begin) // 2].to(I32)
+                nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+                d = hl.dot(xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=I32)
+                acc = acc + d.to(F32) * s[tk.begin // 256, tn][None, :]
+            out[tm, tn] = acc
+        return out
+
+    spec_fixed_m8 = cpu_bind(w4a8_fixed_m8, m8_n24_args).config_spec
+    cfg_fixed_m8 = helion.Config(
+        block_sizes=[32], num_threads=[4], num_warps=1, metal_mpp_stage_nibbles=3
+    )
+    assert steps_fit(spec_fixed_m8, cfg_fixed_m8.config)
+
+    # Heuristic seeds at M=16, 24 (2x2 + 2x1) and M=48 (4x1 + 2x1).
+    for rows, expected_first in (
+        (16, ([16, 64], 4)),
+        (24, ([32, 64], 4)),
+        (48, ([64, 64], 4)),
+    ):
+        spec = cpu_bind(w4a8_steps, _w4a8_args(rows)).config_spec
+        assert MetalNibbleStageHeuristic.name in spec.autotuner_heuristics
+        staged = [
+            (c.config["block_sizes"][:2], c.config["num_warps"])
+            for c in spec.compiler_seed_configs
+            if c.config.get(METAL_MPP_STAGE_NIBBLES) == 3
+        ]
+        assert staged[0] == expected_first
+
+    # M=24 on 32x64 w4 emits a (2, 2) grid of 16x32 ops with N offset (both M
+    # sub-tiles 0..15 and 16..23 are active, so no idle-SG branch).
+    msl24 = render_msl(
+        w4a8_steps,
+        _w4a8_args(24),
+        helion.Config(
+            block_sizes=[32, 64],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=2,
+        ),
+    )
+    assert "matmul2d_descriptor(16, 32, 32," in msl24
+    assert "(_mst0_n0) * 144" in msl24
+    assert "(offset_0) + (_mst0_m0) < 24" not in msl24
+
+    # M=48 on 64x64 w4 emits a (4, 1) grid of 16x64 ops with idle-SG skip (SG 3
+    # at m0=48 lies wholly past M=48); M=508 (508 % 64 = 60 > 48) omits it.
+    msl48 = render_msl(
+        w4a8_steps,
+        _w4a8_args(48),
+        helion.Config(
+            block_sizes=[64, 64],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=2,
+        ),
+    )
+    assert "matmul2d_descriptor(16, 64, 32," in msl48
+    assert "if ((offset_0) + (_mst0_m0) < 48) {" in msl48
+    msl508 = render_msl(
+        w4a8_steps,
+        _w4a8_args(508),
+        helion.Config(
+            block_sizes=[64, 64],
+            num_warps=4,
+            metal_mpp_stage_nibbles=3,
+            metal_mpp_stage_buffers=2,
+        ),
+    )
+    assert "(offset_0) + (_mst0_m0) < 508" not in msl508

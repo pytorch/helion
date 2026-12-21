@@ -15,22 +15,20 @@ from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max as SymbolicMax
 from torch.utils._sympy.functions import Min as SymbolicMin
 
+from .. import _compat
 from .. import exc
 from .._dist_utils import _resolve_process_group
 from .._utils import indexing_uses_tensor_descriptor
-from ..language import memory_ops
-from ..language.atomic_ops import ATOMIC_OPS
 from .ast_extension import ExtendedAST
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .compile_environment import CompileEnvironment
-from .compile_environment import warn_dropped
 from .cross_loop_dsmem import CLUSTER_FLAG
 from .cross_loop_dsmem import CLUSTER_READY
 from .cross_loop_dsmem import check_dispatch
 from .cross_loop_dsmem import check_replicated
-from .cross_loop_dsmem import config_fallback
+from .cross_loop_dsmem import config_refusal
 from .cross_loop_dsmem import dsmem_transports
 from .cross_loop_dsmem import dsmem_worker_count
 from .cross_loop_dsmem import split_task
@@ -41,13 +39,13 @@ from .cross_loop_scheduler import CrossLoopDispatchMode
 from .cross_loop_scheduler import ReadinessConsumer
 from .cross_loop_scheduler import ReadinessCounterPlan
 from .cross_loop_scheduler import ReadinessProducer
-from .cross_loop_scheduler import _root_barrier_reachability
 from .cross_loop_scheduler import build_static_pipeline_plan
 from .cross_loop_scheduler import nested_wait_placement
 from .cross_loop_timeline import Timeline
 from .device_function import SyncRole
 from .device_function import TensorArg
 from .device_function import TensorDescriptorArg
+from .device_function import compiler_libdevice_function
 from .host_function import HostFunction
 from .program_id import _clone_ast_value
 from .program_id import _clone_stmt
@@ -59,11 +57,15 @@ from .tile_dependency import CoordinateDomain
 from .tile_dependency import CoordinateRelation
 from .tile_dependency import DenseTaskOrder
 from .tile_dependency import TileDependencyKind
-from .tile_dependency import _access_interval_expression
 from .tile_dependency import _concrete_integer
+from .tile_dependency import _entry_position
+from .tile_dependency import _logical_expression_bounds
+from .tile_dependency import configured_transports
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import instantiate_coordinate_domains
 from .tile_dependency import nested_logical_axes
+from .tile_dependency import scatter_operands
+from .tile_dependency import task_interval
 from .tile_dependency import tile_dependency_site_id
 from .tile_strategy import L2GroupingProgramIDs
 from .tile_strategy import TileStrategy
@@ -75,6 +77,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from .cross_loop_dsmem import DsmemTransport
     from .device_function import DeviceFunction
@@ -83,6 +86,7 @@ if TYPE_CHECKING:
     from .program_id import PIDInfo
     from .program_id import ProgramIDs
     from .tile_dependency import DependencyObligation
+    from .tile_dependency import RelationBounds
     from .tile_dependency import TileAccess
     from .tile_dependency import TileDependencyGraph
 
@@ -415,6 +419,26 @@ def _wait_for_counter(
     load_fence: bool = True,
 ) -> list[ast.stmt]:
     value = device_function.new_var(prefix, dce=False)
+    device_function.sync_roles[value] = SyncRole("wait")
+    if _compat.is_hip():
+        # No PTX acquire load or warp-sync broadcast on AMD: poll with a
+        # zero-add acquire atomic (the portable Triton read), and reconverge
+        # the threads with the portable CTA barrier.  The batched-wait pass
+        # below recognizes the PTX shape only, so HIP spins stay unbatched
+        # (correct, one extra round trip when several waits share a group).
+        device_function.spin_ends.add(value)
+        poll = f"tl.atomic_add({counter}, 0, sem='acquire', scope='gpu')"
+        return [
+            statement_from_string(f"{value} = {poll}"),
+            create(
+                ast.While,
+                test=expr_from_string(f"{value} != ({target})"),
+                body=[statement_from_string(f"{value} = {poll}")],
+                orelse=[],
+            ),
+            statement_from_string("tl.debug_barrier()"),
+            *(device_function.async_load_fence() if load_fence else []),
+        ]
     sync = device_function.new_var(f"{prefix}_sync", dce=False)
     warp_sync = (
         f"{sync} = tl.inline_asm_elementwise("
@@ -422,7 +446,6 @@ def _wait_for_counter(
         "constraints='=r,r', args=[VEHICLE], dtype=tl.uint32, is_pure=False, pack=1)"
     )
     scalar = warp_sync.replace("VEHICLE", "tl.full([], 0, tl.int32)")
-    device_function.sync_roles[value] = SyncRole("wait")
     device_function.sync_roles[sync] = SyncRole(
         "wait", scalar=statement_from_string(scalar)
     )
@@ -459,8 +482,9 @@ def _covering(
     ordering every access.  ``gluon_ring._orders`` checks that when a partition
     reads the covers, since a wait emitted before the access that registers a
     tensor's argument (a barrier before a loop's first access of it) may
-    cover it."""
-    for name in _stored_names(wait) & device_function.sync_names("wait"):
+    cover it.  A release's drain records what its publication orders the
+    same way (``DeviceFunction.scope_proxy_fences``)."""
+    for name in _stored_names(wait) & device_function.sync_names("wait", "release"):
         role = device_function.sync_roles[name]
         role.covers, role.publication = allocations, publication
     return wait
@@ -525,6 +549,35 @@ class _Inline:
 
     body: tuple[ast.stmt, ...]
     membership: str = "True"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Held:
+    """A root's arrivals each worker holds and releases in bulk
+    (``held_publication``).  Counter ``i``'s key ``k`` is lane ``offset_i + k``
+    (each counter with the last position of each key, ``last_ordinal_by_source``),
+    the root-barrier arrival lane ``barrier`` after them; ``lanes``, ``pending``,
+    ``next`` and ``high`` name the lane indices, the held counts and the least
+    and the greatest last position among held lanes."""
+
+    root: int
+    counters: tuple[
+        tuple[ReadinessCounterPlan, ReadinessProducer, int, CoordinateRelation], ...
+    ]
+    barrier: int | None
+    width: int
+    lanes: str
+    pending: str
+    next: str
+    high: str
+    # A claimed root's hold: its keys all end in its final wave and it
+    # releases them once after its loop, with no per-task tests
+    # (``held_publication``).
+    end_only: bool = False
+
+
+# No position: past every task of a root.
+_NO_POSITION = 2**31 - 1
 
 
 def _both(first: str, second: str) -> str:
@@ -677,33 +730,94 @@ def _is_cluster_recv(node: ast.AST) -> TypeGuard[ast.Call]:
 
 
 def _allocation(tensor: torch.Tensor) -> int:
-    """The allocation a (fake) tensor views: a peer view stands for its owner's."""
+    """The allocation a (fake) tensor views: a peer view stands for its owner's,
+    and tensor arguments that overlap at run time are one
+    (``CompileEnvironment.input_storage_aliases``), as in the tile accesses."""
     state = HostFunction.current().compiler_state
     source = state.ssa_source(tensor)
     storage = (tensor if source is None else source).untyped_storage()
     owner = state.peer_views.get(storage)
-    return id(owner[0] if owner else storage)
+    allocation = id(owner[0] if owner else storage)
+    aliases = CompileEnvironment.current().input_storage_aliases
+    return aliases.get(allocation, allocation)
 
 
 def _access_allocations() -> dict[int, int]:
-    """The allocation (``_allocation``) of each tile access of the device IR."""
+    """The allocation (``_allocation``) of each tile access of the device IR
+    that names a tensor (``tile_access_effect``)."""
+    from .device_ir_analysis import tile_access_effect
+    from .loop_dependency_checker import target_tensor
+
     return {
-        access_id: _allocation(node.args[0].meta["val"])
+        access_id: _allocation(tensor)
         for info in HostFunction.current().device_ir.graphs
         for node in info.graph.nodes
         for access_id in node.meta.get(TILE_ACCESS_META, ())
+        if (tensor := target_tensor(tile_access_effect(node, access_id).target))
+        is not None
     }
 
 
-def _written_allocations() -> set[int]:
-    """The allocations this kernel stores to or atomically updates, on any rank,
-    from the device IR (so also in roots the codegen outlines)."""
-    return {
-        _allocation(node.args[0].meta["val"])
-        for info in HostFunction.current().device_ir.graphs
-        for node in info.graph.nodes
-        if node.target is memory_ops.store or node.target in ATOMIC_OPS
+def _launch_writes() -> frozenset[int] | None:
+    """The allocations (``_allocation``) the launch may write or atomically
+    update, on any rank: the write accesses of the barrier walk
+    (``loop_dependency_checker.graph_accesses``: stores, atomics and every
+    tensor an opaque op is given, such as an ``hl.inline_triton`` snippet's)
+    in every graph of the device IR, so also in roots the codegen outlines.
+    None when a write may reach any allocation: through device pointers (a
+    stack tensor's store, an opaque op given a pointer) or to a tensor behind
+    an ambiguous SSA join."""
+    from .loop_dependency_checker import _THROUGH_POINTERS
+    from .loop_dependency_checker import graph_accesses
+
+    host = HostFunction.current()
+    graphs = host.device_ir.graphs
+    tensors: dict[int, torch.Tensor] = {}
+    storages = {
+        access.storage
+        for graph_id in range(len(graphs))
+        for access in graph_accesses(graphs, graph_id, tensors=tensors).accesses
+        if access.kind != "read"
     }
+    written = [tensors[s] for s in storages if s != _THROUGH_POINTERS]
+    if _THROUGH_POINTERS in storages or any(
+        host.compiler_state.ssa_source(tensor) is None for tensor in written
+    ):
+        return None
+    return frozenset(map(_allocation, written))
+
+
+def _read_only_allocations() -> frozenset[int]:
+    """The allocations the launch reads (the barrier walk's accesses,
+    ``loop_dependency_checker.graph_accesses``) and does not write
+    (``_launch_writes``), so no in-kernel wait orders a load of one, and that
+    are not symmetric memory, which peers' kernels write unordered by this
+    launch.  Empty when a write may reach any allocation or the backend does
+    not order overlapping arguments as one allocation."""
+    from .loop_dependency_checker import _THROUGH_POINTERS
+    from .loop_dependency_checker import graph_accesses
+
+    env, host = CompileEnvironment.current(), HostFunction.current()
+    if (
+        not env.backend.orders_overlapping_inputs
+        or (writes := _launch_writes()) is None
+    ):
+        return frozenset()
+    tensors: dict[int, torch.Tensor] = {}
+    reads = {
+        _allocation(tensors[access.storage])
+        for root in host.device_ir.root_ids
+        for access in graph_accesses(
+            host.device_ir.graphs, root, tensors=tensors
+        ).accesses
+        if access.kind == "read" and access.storage != _THROUGH_POINTERS
+    }
+    state = host.compiler_state
+    symmetric = {
+        env.input_storage_aliases.get(id(storage), id(storage))
+        for storage in (*state.peer_views, *state.symmetric_locals)
+    }
+    return frozenset(reads - writes - symmetric)
 
 
 def _argument_allocations(device_function: DeviceFunction) -> dict[str, int]:
@@ -760,6 +874,15 @@ def _reload_unmet(load: ast.stmt, loop: ast.stmt) -> ast.stmt:
     )
 
 
+def _asm_text(statement: ast.stmt) -> str:
+    """The asm text of an inline-asm assignment (else empty)."""
+    call = statement.value if isinstance(statement, ast.Assign) else None
+    if not (isinstance(call, ast.Call) and call.keywords):
+        return ""
+    text = next((k.value for k in call.keywords if k.arg == "asm"), None)
+    return cast("str", text.value) if isinstance(text, ast.Constant) else ""
+
+
 def _batch_waits(
     device_function: DeviceFunction, body: list[ast.stmt]
 ) -> list[ast.stmt]:
@@ -774,13 +897,6 @@ def _batch_waits(
     what an earlier wait ordered) keep their place."""
     waits = device_function.sync_names("wait")
 
-    def asm(statement: ast.stmt) -> str:
-        call = statement.value if isinstance(statement, ast.Assign) else None
-        if not (isinstance(call, ast.Call) and call.keywords):
-            return ""
-        text = next((k.value for k in call.keywords if k.arg == "asm"), None)
-        return cast("str", text.value) if isinstance(text, ast.Constant) else ""
-
     def spin(statements: list[ast.stmt], index: int) -> int:
         """The length of the spin at ``index`` (``_wait_for_counter``'s load,
         while loop, warp sync and optional fence), else 0."""
@@ -792,15 +908,15 @@ def _batch_waits(
             isinstance(load, ast.Assign)
             and len(target) == 1
             and target <= waits
-            and asm(load) == _COUNTER_POLL_ASM
+            and _asm_text(load) == _COUNTER_POLL_ASM
             and isinstance(loop, ast.While)
             and _all_names([loop.test]) & target
-            and "bar.warp.sync" in asm(sync)
+            and "bar.warp.sync" in _asm_text(sync)
         ):
             return 0
-        fence = index + 3 < len(statements) and asm(statements[index + 3]).startswith(
-            "fence.proxy.async.global; mov"
-        )
+        fence = index + 3 < len(statements) and _asm_text(
+            statements[index + 3]
+        ).startswith("fence.proxy.async.global; mov")
         return 3 + fence
 
     def run(statements: list[ast.stmt], index: int) -> list[list[ast.stmt]]:
@@ -922,6 +1038,204 @@ def _batch_waits(
         else:
             kept.append(create(ast.If, test=test, body=polled, orelse=[]))
     return kept
+
+
+# A token wait's guard when its spin has no membership test of its own: true in
+# every program, but no compiler level folds it (a folded guard would leave the
+# spin a direct child of its loop, which then runs unpipelined: still sound).
+_TOKEN_GUARD = "tl.program_id(0) >= 0"
+# A token's scale in elements: 16 keeps a covered address's divisibility.
+_TOKEN_SCALE = 16
+
+
+def _threadable(
+    covered: frozenset[int],
+    rest: list[ast.stmt],
+    allocations: dict[str, int],
+    descriptors: dict[str, int],
+) -> bool:
+    """Whether a token can order ``rest``'s accesses of ``covered`` by name
+    (DESIGN_waitform R11): tensor arguments or descriptors name each covered
+    allocation, every load is a tensor argument plus index math, and a covered
+    descriptor appears only as its loads' and stores' receiver.
+
+    A wait whose covers fail this keeps the task PID threaded instead (and a
+    PEER_WAIT always does).  That is sound under one contract: every access
+    of a covered allocation in the task computes its address from the task
+    PID (directly or through values loaded at PID-derived addresses), or the
+    loop is one Triton neither pipelines nor warp-specializes (PEER_WAIT's
+    claim loops: in program order the asm, with side effects and an acquire
+    load, precedes every later access).  A kernel breaks it by reading a
+    covered allocation at a task-invariant address (a whole covered tensor,
+    a fixed element) in a pipelined or warp-specialized task loop: the
+    pipeliner or the loader partition may issue that read before the wait."""
+    named = {**allocations, **descriptors}
+    if covered - set(named.values()) or any(
+        p.loaded is None for p in _footprints(rest, named, {})
+    ):
+        return False
+    nodes = [node for statement in rest for node in ast.walk(statement)]
+    receivers = {
+        id(node.func.value)
+        for node in nodes
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("load", "store")
+    }
+    return all(
+        id(node) in receivers
+        for node in nodes
+        if isinstance(node, ast.Name) and descriptors.get(node.id) in covered
+    )
+
+
+def _token_waits(
+    device_function: DeviceFunction,
+    body: list[ast.stmt],
+    candidates: AbstractSet[str],
+    allocations: dict[str, int],
+    descriptors: dict[str, int],
+    tokens: Mapping[str, frozenset[int]],
+) -> list[ast.stmt]:
+    """``body`` (a task of a loop Triton pipelines) with each run of the
+    ``candidates``' wait statements at its top level, or the body of a guard
+    holding only them, in an ``if`` (on ``_TOKEN_GUARD`` or the guard's test)
+    whose last warp sync is a scalar token: every tensor argument the run
+    covers is read as ``X + token * 16`` after it, and a covered descriptor's
+    loads and stores add the token to their first coordinate (DESIGN_waitform
+    2).  A run stays a plain spin unless its covers are ``_threadable``.
+    ``tokens``: those of waits before ``body`` (READY_WAIT), to their covers."""
+    if not candidates and not tokens:
+        return body
+    roles = device_function.sync_roles
+    stamps = device_function.sync_names("stamp")
+
+    def member(statement: ast.stmt) -> bool:
+        if isinstance(statement, ast.While):
+            return bool(_all_names([statement.test]) & candidates)
+        stored = _stored_names([statement])
+        return (
+            isinstance(statement, ast.Assign)
+            and bool(stored)
+            and stored <= candidates
+            and not _is_tl_call(statement.value, frozenset({"full"}))
+        )
+
+    def token_if(
+        run: list[ast.stmt], stamped: list[ast.stmt], test: str, rest: list[ast.stmt]
+    ) -> tuple[list[ast.stmt], str, frozenset[int]] | None:
+        syncs = [s for s in run if "bar.warp.sync" in _asm_text(s)]
+        if not syncs or not any(isinstance(s, ast.While) for s in run):
+            return None
+        # Each candidate is a covering wait's (``_covering``).
+        covered = frozenset().union(
+            *(cast("frozenset[int]", roles[n].covers) for n in _stored_names(syncs))
+        )
+        if not _threadable(covered, rest, allocations, descriptors):
+            return None
+        (token,) = _stored_names(syncs[-1:])
+        role = roles[token]
+        assert role.scalar is not None
+        role.zero = True
+        guard = create(
+            ast.If,
+            test=expr_from_string(test),
+            body=[
+                *(_clone_stmt(role.scalar) if s is syncs[-1] else s for s in run),
+                *stamped,
+            ],
+            orelse=[],
+        )
+        init = statement_from_string(f"{token} = tl.full([], 0, tl.uint32)")
+        return [init, guard], token, covered
+
+    threads: dict[str, list[str]] = {}
+
+    class Thread(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            tokens = threads.get(node.id)
+            if not tokens or not isinstance(node.ctx, ast.Load):
+                return node
+            offset = " + ".join(f"{t} * {_TOKEN_SCALE}" for t in tokens)
+            return expr_from_string(f"({node.id} + {offset})")
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            receiver = getattr(node.func, "value", None)
+            name = receiver.id if isinstance(receiver, ast.Name) else None
+            if name not in descriptors or name not in threads:
+                return self.generic_visit(node)
+            node.args = [self.visit(arg) for arg in node.args]
+            first = cast("ast.List", node.args[0]).elts
+            offset = " + ".join(f"{t}.to(tl.int32)" for t in threads[name])
+            first[0] = cast(
+                "ast.expr", expr_from_string(f"{{c}} + {offset}", c=first[0])
+            )
+            return node
+
+    def register(token: str, covered: frozenset[int]) -> None:
+        for name, allocation in {**allocations, **descriptors}.items():
+            if allocation in covered:
+                threads.setdefault(name, []).append(token)
+
+    for token, covered in tokens.items():
+        register(token, covered)
+
+    def append(statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            if _all_names([statement]) & threads.keys():
+                # Its own copy (a subtree shared with a statement before the
+                # ``if`` keeps that one's names); the statement itself stays,
+                # since the caller holds the write guard.
+                for field in statement._fields:
+                    setattr(
+                        statement, field, _clone_ast_value(getattr(statement, field))
+                    )
+                Thread().visit(statement)
+            result.append(statement)
+
+    result: list[ast.stmt] = []
+    index = 0
+    while index < len(body):
+        statement = body[index]
+        end = index
+        while end < len(body) and member(body[end]):
+            end += 1
+        if end > index:
+            run, test = body[index:end], _TOKEN_GUARD
+            # The ready stamp after the run (``Timeline.ready``) goes inside it
+            # (R9): outside, it would be a user-less stamp in the last stage.
+            stamped: list[ast.stmt] = []
+            while (
+                end < len(body)
+                and isinstance(body[end], ast.Assign)
+                and (stored := _stored_names([body[end]]))
+                and stored <= stamps
+            ):
+                stamped.append(body[end])
+                end += 1
+        elif (
+            isinstance(statement, ast.If)
+            and not statement.orelse
+            and statement.body
+            and member(statement.body[0])
+            and all(member(s) or _stored_names([s]) <= stamps for s in statement.body)
+        ):
+            run = [s for s in statement.body if member(s)]
+            stamped = [s for s in statement.body if not member(s)]
+            test, end = ast.unparse(statement.test), index + 1
+        else:
+            append([statement])
+            index += 1
+            continue
+        converted = token_if(run, stamped, test, body[end:])
+        if converted is None:
+            append(body[index:end])
+        else:
+            statements, token, covered = converted
+            append(statements)
+            register(token, covered)
+        index = end
+    return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1053,6 +1367,7 @@ def _schedule_waits(
     state: frozenset[str],
     guard: ast.If | None = None,
     kept: frozenset[int] = frozenset(),
+    hoist: _ReadOnlyHoist | None = None,
 ) -> list[ast.stmt]:
     """A task body with its scoped ``waits`` (statements, covered
     allocations), waited for in the order the body first names what they
@@ -1068,7 +1383,8 @@ def _schedule_waits(
     order.  ``guard``: the body's trailing write guard (``_write_guard``): a
     wait no statement before it, its test nor a task that fails it (``kept``:
     the waits its publication relies on) needs goes into its body, scheduled
-    there alike."""
+    there alike.  ``hoist``: then each load of read-only memory issues before
+    the compiler waits it does not depend on (``_hoist_read_only``)."""
     prints = _footprints(body, allocations, renames)
     order = sorted(
         range(len(waits)),
@@ -1116,13 +1432,225 @@ def _schedule_waits(
             allocations,
             renames,
             state,
+            hoist=hoist,
         )
     scheduled = [body[i] for i in range(len(body)) if levels[i] < 0]
     for level, (wait, _) in enumerate(waits):
         if level not in needed and guard is not None:
             continue
         scheduled += [*wait, *(body[i] for i in range(len(body)) if levels[i] == level)]
+    if hoist is not None:
+        scheduled = _hoist_read_only(
+            scheduled,
+            hoist,
+            allocations,
+            renames,
+            skip=guard if guard is not None and len(needed) < len(waits) else None,
+        )
     return scheduled
+
+
+@dataclasses.dataclass(frozen=True)
+class _ReadOnlyHoist:
+    """What ``_hoist_read_only`` needs: the read-only allocations and the names
+    the compiler's own ordering assigns (``DeviceFunction.sync_roles``: waits,
+    polls, releases, stamps, dsmem exchanges; and ``spin_ends``), among them
+    the waits a read-only load moves above."""
+
+    read_only: frozenset[int]
+    sync: frozenset[str]
+    waits: frozenset[str]
+    cluster: frozenset[str]
+
+    @staticmethod
+    def of(
+        device_function: DeviceFunction, read_only: frozenset[int] | None = None
+    ) -> _ReadOnlyHoist | None:
+        read_only = _read_only_allocations() if read_only is None else read_only
+        if not read_only:
+            return None
+        roles = device_function.sync_roles
+
+        def named(*kinds: str) -> frozenset[str]:
+            return frozenset(n for n, r in roles.items() if r.kind in kinds)
+
+        waits = named("wait", "poll") | device_function.spin_ends
+        sync = waits | named("release", "stamp", "cluster")
+        return _ReadOnlyHoist(read_only, sync, waits, named("cluster"))
+
+    def ordering(
+        self,
+        statement: ast.stmt,
+        allocations: dict[str, int],
+        renames: Mapping[str, str],
+    ) -> bool:
+        """Whether ``statement`` is the compiler's own ordering: it assigns only
+        sync names (a spin's load, sync and fence; an in-band poll's words and
+        vote; a release's push), or names a sync name and no tensor argument
+        (a poll's rearm store), or is a spin loop or a wait-only guard of
+        such statements."""
+        if isinstance(statement, ast.While):
+            return bool(_renamed(statement.test, renames) & self.sync)
+        if isinstance(statement, ast.If):
+            return not statement.orelse and all(
+                self.ordering(s, allocations, renames) for s in statement.body
+            )
+        if isinstance(statement, ast.Pass):
+            return True
+        if stored := _stored_names([statement], renames):
+            return stored <= self.sync
+        named = _renamed(statement, renames)
+        return bool(named & self.sync) and not (named & allocations.keys())
+
+
+def _renamed(node: ast.AST, renames: Mapping[str, str]) -> set[str]:
+    return {renames.get(n, n) for n in _all_names([node])}
+
+
+# Gluon ops that only compute in registers.
+_REGISTER_GLUON = frozenset(["ksplit_zeros", "view_reshape", "view_permute"])
+
+
+def _hoist_read_only(
+    body: list[ast.stmt],
+    hoist: _ReadOnlyHoist,
+    allocations: dict[str, int],
+    renames: Mapping[str, str],
+    skip: ast.stmt | None = None,
+    groups: Sequence[list[ast.stmt]] | None = None,
+) -> list[ast.stmt]:
+    """``body`` with each load of read-only memory (``hoist.read_only``: no
+    access of the launch writes it, so no in-kernel wait orders it) issued
+    just before the earliest compiler wait it would otherwise follow: walking
+    back from the load (with the pure statements and read-only loads its
+    address needs), past waits and statements that order no read-only memory,
+    to the first statement it cannot pass: one that assigns what it reads or
+    reads or assigns what it assigns, a loop or a branch other than a spin or
+    a wait-only guard, user ordering (inline asm, a helper, an ordered atomic,
+    a volatile load of a user tensor) or anything unknown.  A load that passes
+    no wait stays.  ``groups``: move these runs of statements instead (the
+    prologues of pipelines of read-only memory, ``gluon_pipeline``), which
+    also stop at shared-memory work (a CTA barrier, a TMA copy, a load
+    through an address no tensor argument names, a dsmem exchange) and at
+    any other unknown on-chip operation.  Then the same in each nested block
+    but ``skip`` (scheduled already) and spins."""
+    starts = {id(group[0]): group for group in groups or () if group}
+    units: list[list[ast.stmt]] = []
+    at = 0
+    while at < len(body):
+        group = starts.get(id(body[at]))
+        units.append(
+            group
+            if group and body[at : at + len(group)] == group
+            else body[at : at + 1]
+        )
+        at += len(units[-1])
+    prints = [
+        _footprint(
+            unit[0] if len(unit) == 1 else ast.If(ast.Constant(True), unit, []),
+            allocations,
+            renames,
+        )
+        for unit in units
+    ]
+
+    def plain(index: int) -> bool:
+        current = prints[index]
+        return not (current.compound or current.volatile) and (
+            current.written == frozenset() and current.loaded is not None
+        )
+
+    def read_only_load(index: int) -> bool:
+        loaded = prints[index].loaded
+        return (
+            isinstance(units[index][0], ast.Assign)
+            and plain(index)
+            and bool(loaded)
+            and loaded <= hoist.read_only  # pyrefly: ignore [unsupported-operation]
+        )
+
+    def passable(index: int, group: bool) -> bool:
+        statement, current = units[index][0], prints[index]
+        calls = [c for c in ast.walk(statement) if isinstance(c, ast.Call)]
+        if group and (
+            current.barrier
+            or _renamed(statement, renames) & hoist.cluster
+            or not hoist.ordering(statement, allocations, renames)
+            and (
+                current.loaded is None
+                or any(
+                    _is_tl_call(c, DESCRIPTOR_LOADS) or _is_cluster_recv(c)
+                    for c in calls
+                )
+            )
+        ):
+            return False  # shared memory a ring's slots may share, or its order
+        if current.barrier and isinstance(statement, ast.Expr):
+            return True  # orders the CTA's own accesses only
+        if current.compound or current.volatile:
+            return hoist.ordering(statement, allocations, renames)
+        return (
+            current.written is not None  # loads, a plain store or relaxed atomic
+            or all(
+                not _may_write(c) or _is_tl_call(c, _REGISTER_GLUON, ("_helion_gluon",))
+                for c in calls
+            )
+            or hoist.ordering(statement, allocations, renames)
+        )
+
+    def waits(index: int) -> bool:
+        statement = units[index][0]
+        return bool(_renamed(statement, renames) & hoist.waits) and hoist.ordering(
+            statement, allocations, renames
+        )
+
+    order = list(range(len(units)))
+    for index in range(len(units)):
+        group = len(units[index]) > 1
+        if not (group if groups is not None else read_only_load(index)):
+            continue
+        moving = [index]
+        reads, stores = set(prints[index].reads), set(prints[index].stores)
+        target = None
+        for cursor in range(order.index(index) - 1, -1, -1):
+            current = prints[order[cursor]]
+            if current.stores & stores or current.reads & stores:
+                break
+            if current.stores & reads:
+                if not plain(order[cursor]) or (
+                    current.loaded and not read_only_load(order[cursor])
+                ):
+                    break
+                moving.append(order[cursor])
+                reads |= current.reads
+                stores |= current.stores
+            elif not passable(order[cursor], group):
+                break
+            elif waits(order[cursor]):
+                target = cursor
+        if target is not None:
+            chain = sorted(
+                (i for i in moving if order.index(i) > target), key=order.index
+            )
+            rest = [i for i in order if i not in chain]
+            anchor = rest.index(order[target])
+            order = [*rest[:anchor], *chain, *rest[anchor:]]
+    hoisted = [statement for i in order for statement in units[i]]
+    for statement in hoisted:
+        if statement is skip or (
+            isinstance(statement, ast.While)
+            and hoist.ordering(statement, allocations, renames)
+        ):
+            continue
+        for block in (
+            getattr(statement, "body", None),
+            getattr(statement, "orelse", None),
+        ):
+            if block and isinstance(block, list) and isinstance(block[0], ast.stmt):
+                block[:] = _hoist_read_only(
+                    block, hoist, allocations, renames, groups=groups
+                )
+    return hoisted
 
 
 def _split_publication(
@@ -1238,7 +1766,10 @@ def cta_threads(device_function: DeviceFunction) -> int:
 
 
 def _publication_sync(device_function: DeviceFunction) -> ast.stmt:
-    if cta_threads(device_function) != 32:
+    if cta_threads(device_function) != 32 or _compat.is_hip():
+        # HIP has no bar.warp.sync; the portable CTA barrier is what the
+        # multi-thread case already uses (and ROCm launches at least 4 warps,
+        # but a pinned 32-thread config would otherwise take the PTX path).
         return statement_from_string("tl.debug_barrier()")
     sync = device_function.new_var("tile_dependency_publication_sync", dce=False)
     device_function.sync_roles[sync] = SyncRole("release")
@@ -1362,8 +1893,8 @@ class Scatter:
 # * T1-T3 and T5 of ``tile_dependency._tagged_failure`` on the graph: one push
 #   per task to every rank, a dense tensor all accesses share, one later
 #   consumer root, the parity credit;
-# * here, a native Gluon ring kernel (``Config.ring_depth``), whose producers poll
-#   the words;
+# * a native Gluon ring kernel (``Config.ring_depth``), whose producers poll the
+#   words (normalize refuses a mirror's tagged words without one);
 # * in ``peer_state``: T7, each rank pushing one share of the tensor (the
 #   launcher checks at the first launch that the ranks' shares differ), and
 #   mirrors within the inband push budget;
@@ -1373,10 +1904,10 @@ class Scatter:
 #   ring producer fills (``gluon_ring``), whole mirror words tiling the tensor;
 # * in ``gluon_ring``: the pollers' registers come from what the body leaves.
 #
-# A failed rule regenerates the kernel with keyed peer counters
-# (``generate_ast``).  The push still stores the tile to every rank's copy, after
-# its words and unordered (nothing in the launch reads the copy, and no rank
-# waits for those stores): the copy holds what peer counters leave once the
+# A failed rule refuses the config (``TaggedRefusal``); its ``cross_loop_transport``
+# entry may say "counter".  The push still stores the tile to every rank's copy,
+# after its words and unordered (nothing in the launch reads the copy, and no
+# rank waits for those stores): the copy holds what peer counters leave once the
 # pushing ranks' launches complete, which a later reader on another rank must
 # order itself after.  Inside the launch, rows no rank pushes read as zeros,
 # where peer counters read the copy's earlier contents (exact semantics cost a
@@ -1395,54 +1926,31 @@ class Scatter:
 # whatever the guards' bounds on each rank.
 
 
-class TaggedPeerFallback(exc.Base):
-    """A tagged-transport precondition failed during codegen: regenerate the kernel
-    with keyed peer counters."""
+class TaggedRefusal(exc.InvalidConfig):
+    """A mirror's tagged words break a rule only codegen checks: the config is
+    invalid (the autotuner drops it; a pinned config fails)."""
 
-    def report(self) -> str:
-        return f"tagged peer transport fallback: {self}"
-
-
-def tagged_allocations(device_function: DeviceFunction) -> frozenset[int]:
-    """The allocations this config sends as tagged words."""
-    if device_function.tagged_allocation_ids is None:
-        device_function.tagged_allocation_ids = frozenset(
-            _select_tagged(device_function)
-        )
-    return device_function.tagged_allocation_ids
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"cross_loop_transport: a mirror's tagged words: {reason}")
 
 
 def tagged_codegen_graph(device_function: DeviceFunction) -> TileDependencyGraph | None:
-    """The dependency graph whose transport is "tagged" (or "cluster") for the
-    allocations this config enables."""
+    """The dependency graph under this config's transports
+    (``cross_loop_transport``) and launch clusters (``cross_loop_dsmem``)."""
     if device_function.codegen_dependency_graph is None:
         graph = HostFunction.current().device_ir.tile_dependency_graph
         if graph is None:
             return None
-        tagged = tagged_allocations(device_function)
-        cluster = frozenset(dsmem_transports(device_function))
-        device_function.codegen_dependency_graph = (
-            dataclasses.replace(
-                graph, tagged_allocation_ids=tagged, dsmem_load_ids=cluster
-            )
-            if tagged or cluster
-            else graph
-        )
+        graph = graph.with_transports(configured_transports(device_function.config))
+        # A ring producer polls a mirror's words into its slots (``gluon_ring``
+        # sizes the pollers' warps and registers).
+        if graph.tagged_allocation_ids and device_function.ring is None:
+            fallback = CompileEnvironment.current().ring_disabled
+            raise TaggedRefusal(f"no Gluon ring polls them (it fell back: {fallback})")
+        if cluster := frozenset(dsmem_transports(device_function)):
+            graph = dataclasses.replace(graph, dsmem_load_ids=cluster)
+        device_function.codegen_dependency_graph = graph
     return device_function.codegen_dependency_graph
-
-
-def _select_tagged(device_function: DeviceFunction) -> list[int]:
-    graph = HostFunction.current().device_ir.tile_dependency_graph
-    if (
-        graph is None
-        or not graph.tagged_candidate_ids
-        or CompileEnvironment.current().tagged_peer_disabled
-        # A ring producer polls the words into its slots, in a native Gluon ring
-        # megakernel (where ``gluon_ring`` sizes the pollers' warps and registers).
-        or device_function.ring is None
-    ):
-        return []
-    return sorted(graph.tagged_candidate_ids)
 
 
 def tagged_coverage_failure(
@@ -1548,6 +2056,12 @@ class PeerState:
     started: int = 0
     # One word per worker for CTA votes in noinline helpers.
     votes: int = 0
+    # Bounded waits (``Settings.wait_deadline_s``): word ``wait_record`` holds
+    # the device's wait record address (the launcher stores it), the next word
+    # the CTAs' claim to write the record; 0 when unbounded.  ``slot``: the
+    # state's launcher slot.
+    wait_record: int = 0
+    slot: int = 0
 
     def mailbox(self, allocation_id: int, source: object) -> str:
         """Word offset of ``source``'s slot for this launch's phase."""
@@ -1631,14 +2145,13 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
 
     mailboxes: dict[int, Mailbox] = {}
     words = 0
-    # One protocol per Lamport candidate, in allocation id order.
-    choices = cast("list[str]", config.config.get("cross_loop_inband_protocol") or [])
+    # The mailboxes the config sends as Lamport words, by entry.
     enabled = {
         allocation_id: entry
-        for entry, (allocation_id, choice) in enumerate(
-            zip(sorted(graph.lamport_candidate_ids), choices, strict=False)
+        for entry, (allocation_id, value) in enumerate(
+            configured_transports(config).items()
         )
-        if choice == "lamport"
+        if value == "lamport"
     }
     for allocation_id in sorted(graph.inband_allocation_ids):
         # Sub-word elements share a tagged word when tile rows align to it; a
@@ -1649,11 +2162,10 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         itemsize = store.dtype.itemsize
         lamport = allocation_id in enabled and row % (8 // itemsize) == 0
         if allocation_id in enabled and not lamport:
-            warn_dropped(
-                f"cross_loop_inband_protocol[{enabled[allocation_id]}]",
-                "lamport",
-                f"{store.tensor_name} keeps epoch words: its tiles' rows of "
-                f"{row} elements do not fill 8-byte words",
+            raise exc.InvalidConfig(
+                f"cross_loop_transport[{enabled[allocation_id]}]='lamport': "
+                f"{store.tensor_name}'s tiles' rows of {row} elements do not fill "
+                "8-byte words"
             )
         lanes = (8 if lamport else 4) // itemsize
         lanes = lanes if row % lanes == 0 else 1
@@ -1671,7 +2183,7 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         store = graph.tagged_stores(allocation_id)[0]
         share = _pushed_share(graph, store, block_size, world_size)
         if share is None:
-            raise TaggedPeerFallback(
+            raise TaggedRefusal(
                 f"T7: {store.tensor_name}: each rank pushes a share of one dim"
             )
         assert store.dtype is not None
@@ -1707,7 +2219,7 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
     # Two mirrors per tagged allocation, 8 bytes a word, in every rank's state:
     # tagged words within the inband pushes' budget.
     if 16 * sum(m.words for m in mirrors.values()) > _INBAND_PUSH_BYTES:
-        raise TaggedPeerFallback("tagged mirrors past their budget")
+        raise TaggedRefusal("tagged mirrors past their budget")
     scatters, scatter_roots, flag = _scatter_layout(
         graph, block_size, world_size, words
     )
@@ -1724,13 +2236,16 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
     )
     slots = {root: words + i * _PEER_SLOT_WORDS for i, root in enumerate(producers)}
     done = words + len(producers) * _PEER_SLOT_WORDS
+    # A bounded wait's record address and claim follow the done slot.
+    wait_record = done + 1 if env.settings.wait_deadline_s > 0 else 0
     state = _register_cross_loop_state(
         device_function,
         name_hint="tile_dependency_peer_state",
-        numel=str(done + 1),
+        numel=str(done + 1 + (2 if wait_record else 0)),
         dtype=torch.uint64,
         symmetric=True,
     )
+    slot = len(device_function.triton_persistent_state_specs) - 1
     ptrs = device_function.triton_persistent_state_args[-1]
     rank = device_function.new_var("tile_dependency_peer_rank", dce=True)
     bases = tuple(
@@ -1764,6 +2279,8 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         flag=flag,
         started=flag + 1,
         votes=flag + 1 + world_size,
+        wait_record=wait_record,
+        slot=slot,
     )
     return device_function.peer_state
 
@@ -1785,46 +2302,33 @@ def _pushed_share(
         _concrete_integer(extent, description="tagged shape")
         for extent in store.tensor_shape
     ]
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
     bounds: list[tuple[int, int]] = []
-    for dim, size in enumerate(shape):
-        if dim not in store.subscript_dims:
-            bounds.append((0, size))
-            continue
-        position = store.subscript_dims.index(dim)
-        block_id = store.subscript_affine_block_ids[position]
-        offset = store.subscript_offsets[position]
-        if store.subscript_is_full_slice[position]:
-            bounds.append((0, size))
-            continue
-        # Whole tiles of the axis: tile c covers [c, c + 1) * block * scale.
-        span = spans[position]
-        if span is None and block_id is not None and offset is not None:
-            span = (
-                (block_id, 1, offset)
-                if store.subscript_index_scales[position] == 1
-                and not store.subscript_is_scalar[position]
-                else None
-            )
-        if span is not None:
-            axis = family.axis(span[0])
-            extent = axis.extent if axis is not None else None
-            if not (
-                axis is not None
-                and axis.canonical_origin
-                and isinstance(extent, int | sympy.Integer)
-                and int(extent) % block_size(span[0]) == 0
-            ):
-                return None
-            bounds.append((span[2], span[2] + int(extent) * span[1]))
-            continue
-        # A static index or vector, e.g. ``start + hl.arange(n)``.
-        static = store.subscript_static_extents[position] or (
-            1 if store.subscript_is_scalar[position] else None
-        )
-        if block_id is not None or offset is None or static is None:
+    for span in store.spans:
+        elements = None if span is None else span.elements(block_size)
+        offset = None if span is None else sympy.sympify(span.offset)
+        if elements is None or offset is None or not offset.is_Integer:
             return None
-        bounds.append((offset, offset + static))
+        # pyrefly: ignore [missing-attribute]
+        if span.axis is None:
+            # The same run in every task: the whole dimension, or a static
+            # index or vector, e.g. ``start + hl.arange(n)``.
+            bounds.append((int(offset), int(offset) + elements))
+            continue
+        # Whole tiles of a root axis: tile c covers offset + [c, c + 1) * elements.
+        # pyrefly: ignore [bad-argument-type]
+        axis = family.axis(span.axis)
+        extent = axis.extent if axis is not None else None
+        if not (
+            axis is not None
+            and axis.canonical_origin
+            and isinstance(extent, int | sympy.Integer)
+            # pyrefly: ignore [bad-argument-type]
+            and int(extent) % block_size(span.axis) == 0
+        ):
+            return None
+        # pyrefly: ignore [bad-argument-type]
+        count = int(extent) // block_size(span.axis)
+        bounds.append((int(offset), int(offset) + count * elements))
     shares = [dim for dim, size in enumerate(shape) if bounds[dim] != (0, size)]
     if len(shares) != 1:
         return None
@@ -1856,8 +2360,10 @@ def _presence_layout(
         len(shape) >= 2
         and 0 < rows <= 32
         and rows & (rows - 1) == 0
-        and store.subscript_dims == tuple(range(len(shape)))
-        and store.subscript_is_full_slice[-2]
+        and (span := store.spans[-2]) is not None
+        and span.whole(rows)
+        # Presence bits name the rows of the value's second-to-last axis.
+        and store.lane_axes[-2:] == (-2, -1)
         and all(
             graph.inband_extent(store, dim, block_size) == 1
             for dim in range(len(shape) - 2)
@@ -1865,7 +2371,7 @@ def _presence_layout(
         and row % lanes == 0
         and (shape[-1] // lanes) % (row // lanes) == 0
     ):
-        raise TaggedPeerFallback(
+        raise TaggedRefusal(
             f"{store.tensor_name}: a masked or guarded push of one row block of "
             "whole words"
         )
@@ -1905,10 +2411,7 @@ def _scatter_layout(
             for axis in family.axes
         }
         mine = [store for store in stores.values() if store.root == root]
-        if len({store.graph_id for store in mine}) != 1:
-            raise exc.CrossLoopSchedulingError(
-                "because a root's inband scatter stores must share one block"
-            )
+        assert len({store.graph_id for store in mine}) == 1, "R11"
         last = max(mine, key=lambda store: store.graph_node_index)
         scatter_roots[root] = ScatterRoot(
             axis_order=family.logical_axis_order,
@@ -1921,18 +2424,11 @@ def _scatter_layout(
     for allocation_id, store in stores.items():
         position = graph.scatter_position(allocation_id)
         assert position is not None
-        node = next(
-            node
-            for node in device_ir.graphs[store.graph_id].graph.nodes
-            if store.access_id in node.meta.get(TILE_ACCESS_META, ())
-        )
-        index = node.args[1][position]
+        subscript = scatter_operands(device_ir, store)[0]
+        index = subscript[_entry_position(subscript, position)]
         assert isinstance(index, torch.fx.Node)
         rows = index.meta["val"]
-        if rows.ndim > 1:
-            raise exc.CrossLoopSchedulingError(
-                "because an inband scatter's row index must be a vector"
-            )
+        assert rows.ndim <= 1, "R10"
         lanes = 1
         if rows.ndim == 1:
             size = rows.size(0)
@@ -1944,10 +2440,7 @@ def _scatter_layout(
             extent = (
                 1 if dim == position else graph.inband_extent(store, dim, block_size)
             )
-            if extent is None:
-                raise exc.CrossLoopSchedulingError(
-                    "because an inband scatter must write aligned row blocks"
-                )
+            assert extent is not None, "R1 admits only aligned row blocks"
             extents.append(extent)
         counts = [-(-n // extent) for n, extent in zip(shape, extents, strict=True)]
         strides = [math.prod(counts[dim + 1 :]) for dim in range(len(shape))]
@@ -2055,6 +2548,10 @@ def _outline_opaque_tile_body(
     )
 
 
+# ``gluon_ops`` calls of generated code that only relayout registers.
+_REGISTER_GLUON_CALLS = frozenset({"line_operands", "store_layout"})
+
+
 def _triton_root_requires_kernel_scope(
     body: list[ast.stmt],
     target_device_capability: tuple[int, int] | None,
@@ -2076,8 +2573,13 @@ def _triton_root_requires_kernel_scope(
         and (
             (node.func.value.id == "tl" and node.func.attr in {"dot", "dot_scaled"})
             # Gluon ring sites (``gluon_ring`` / ``gluon_ops`` in generated
-            # code) carry the kernel's ring step and TMEM accumulators.
-            or node.func.value.id in {"_helion_ring", "_helion_gluon"}
+            # code) carry the kernel's ring step and TMEM accumulators; a
+            # register relayout does not.
+            or node.func.value.id == "_helion_ring"
+            or (
+                node.func.value.id == "_helion_gluon"
+                and node.func.attr not in _REGISTER_GLUON_CALLS
+            )
         )
         for statement in body
         for node in ast.walk(statement)
@@ -2121,13 +2623,18 @@ def _is_tl_call(
     )
 
 
+# The Gluon backend's descriptor loads (``Backend.descriptor_call``): a box, and
+# the rows of a TMA gather.
+DESCRIPTOR_LOADS = frozenset(["load_tensor_descriptor", "gather_tensor_descriptor"])
+
+
 def _is_load(node: ast.AST) -> TypeGuard[ast.Call]:
     """A pointer or descriptor load: ``tl.load``, ``desc.load``, or the backend's
-    ``tl.load_tensor_descriptor`` (``Backend.descriptor_call``)."""
+    ``DESCRIPTOR_LOADS``."""
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr in ("load", "load_tensor_descriptor")
+        and (node.func.attr == "load" or node.func.attr in DESCRIPTOR_LOADS)
     )
 
 
@@ -2768,7 +3275,12 @@ def _dry_pass_call_kind(call: ast.Call, helpers: frozenset[str]) -> str:
     """Classify a call as ``helper``, ``masked``, ``skipped``, or ``pure``."""
     func = call.func
     if isinstance(func, ast.Name):
-        return "helper" if func.id in helpers else "skipped"
+        if func.id in helpers:
+            return "helper"
+        # The compiler's own calls of libdevice's fast_math functions are
+        # elementwise math, as the ``libdevice.*`` and ``tl_math.*`` calls
+        # are; a raw inline snippet's call of such a name may be anything.
+        return "pure" if compiler_libdevice_function(func.id) else "skipped"
     if not isinstance(func, ast.Attribute):
         return "skipped"
     if not (
@@ -3004,9 +3516,9 @@ def emit_cross_loop_schedule(
     # Guard-skipped tasks mark their inband scatter done words from each
     # worker's lanes, which static and claimed roots keep; packets have none (a
     # ring kernel regenerated without its ring runs static).
-    if (
-        dispatch_mode == "dynamic"
-        and CompileEnvironment.current().config_spec.inband_scatter
+    if dispatch_mode == "dynamic" and any(
+        dependency_graph.scatter_position(allocation_id) is not None
+        for allocation_id in dependency_graph.inband_allocation_ids
     ):
         dispatch_mode = "static"
 
@@ -3140,10 +3652,38 @@ def emit_cross_loop_schedule(
         ),
         prove_nonnegative=CompileEnvironment.current().known_nonnegative,
         cross_loop_dispatch_mode=dispatch_mode,
+        pre_wait_roots=owner.pre_wait,
     )
     device_ir = HostFunction.current().device_ir
     log_root_barriers(
         static_pipeline_plan, dependency_graph, device_ir, device_function.name
+    )
+    # Each rank derives its peer synchronization from its own build (its view
+    # offsets and index constants): the launch state's rank digest covers it.
+    device_function.peer_counter_facts = (
+        tuple(sorted(static_pipeline_plan.peer_edges)),
+        tuple(sorted(static_pipeline_plan.done_roots)),
+        tuple(
+            (
+                tuple(
+                    (
+                        producer.producer_root,
+                        producer.producer_site_id,
+                        producer.incidence,
+                    )
+                    for producer in plan.producers
+                ),
+                tuple(
+                    (
+                        consumer.consumer_root,
+                        consumer.consumer_site_id,
+                        consumer.incidence,
+                    )
+                    for consumer in plan.consumers
+                ),
+            )
+            for plan in static_pipeline_plan.peer_counters
+        ),
     )
     # StaticPipelinePlan accepts only a fixed physical task universe.  Convert
     # task-family offsets only after that invariant has been established.
@@ -3297,7 +3837,8 @@ def emit_cross_loop_schedule(
     root_barrier_counter_arg = state_section(root_barrier_state_offset)
     claim_counter_arg = state_section(claim_state_offset)
 
-    timeline_prefix = CompileEnvironment.current().settings.megakernel_timeline
+    settings = CompileEnvironment.current().settings
+    timeline_prefix = settings.megakernel_timeline
     if timeline_prefix is not None:
 
         def register_timeline(numel: str) -> tuple[str, int]:
@@ -3321,9 +3862,14 @@ def emit_cross_loop_schedule(
                     static_pipeline_plan.execution_orders[root].task_count,
                     names.root(root),
                 )
-                for root in range(len(static_pipeline_plan.execution_orders))
+                # (Pre-wait loops run before the launch's stamps.)
+                for root in range(
+                    static_pipeline_plan.pre_wait_roots,
+                    len(static_pipeline_plan.execution_orders),
+                )
             },
             register=register_timeline,
+            steps=settings.megakernel_timeline_steps,
         )
     timeline = device_function.timeline
 
@@ -3402,16 +3948,48 @@ def emit_cross_loop_schedule(
         )
         peer_key_ptrs = device_function.triton_persistent_state_args[-1]
 
+    # A write that may reach any allocation (``_launch_writes``) may reach a
+    # covered one no name threads.
+    writes_anywhere = _launch_writes() is None
+
+    def descriptors() -> dict[str, int]:
+        """Each tensor descriptor's name to the allocation it reaches."""
+        return {
+            arg.name: _allocation(arg.fake_value)
+            for arg in device_function._tensor_descriptor_args.values()
+        }
+
+    # The roots that publish to other ranks (a peer edge, the done slot or a
+    # keyed peer counter: peer state exists whenever one does), and every root
+    # a peer edge, the done slot or a keyed peer counter touches.
+    peer_publishers = {
+        *done_roots,
+        *(producer for producer, _consumer in peer_edges),
+        *(p.producer_root for plan in peer_counter_plans for p in plan.producers),
+    }
+    peer_roots = peer_publishers | {
+        *(consumer for _producer, consumer in peer_edges),
+        *(c.consumer_root for plan in peer_counter_plans for c in plan.consumers),
+    }
+
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
 
     def peer_counter_publications(
-        root: int, coordinates: dict[int, str], sem: str, guard: str | None = None
+        root: int,
+        coordinates: dict[int, str],
+        sem: str,
+        guard: str | None = None,
+        skip: Collection[ReadinessCounterPlan] = (),
     ) -> list[ast.stmt]:
         result: list[ast.stmt] = []
         for plan in peer_counter_plans:
             publication = plan.producers[0].incidence.keys_by_item
-            if plan.producers[0].producer_root != root or publication is None:
+            if (
+                plan.producers[0].producer_root != root
+                or publication is None
+                or plan in skip
+            ):
                 continue
             key, membership = relation_flat_target(
                 publication,
@@ -3646,7 +4224,7 @@ def emit_cross_loop_schedule(
     # scope orders (barrier_covers).  A launch's barrier stays complete, so a
     # later wait ordering no more is redundant.
     kernel_barrier_waits: dict[int, list[tuple[frozenset[int] | None, bool]]] = {}
-    root_barrier_reachability = _root_barrier_reachability(root_barrier_edges)
+    cover_sources = dict(static_pipeline_plan.barrier_cover_sources)
     # Per consumer root: the obligations its readiness counters' waits order.
     counter_ordered_obligations: dict[int, set[DependencyObligation]] = {}
     for plan in all_readiness_counter_plans:
@@ -3654,26 +4232,34 @@ def emit_cross_loop_schedule(
             counter_ordered_obligations.setdefault(
                 consumer.consumer_root, set()
             ).update(consumer.covered_obligations)
+    # The producer roots of counters that carry other roots' obligations
+    # (their waits order those roots transitively: carries_ordered_roots):
+    # every arrival they make releases, after their barrier waits.
+    carrying_producers = frozenset(
+        producer.producer_root
+        for plan in all_readiness_counter_plans
+        if plan.carries_ordered_roots
+        for producer in plan.producers
+    )
 
     def barrier_covers(root: int, producer: int) -> tuple[frozenset[int] | None, bool]:
         """The allocations whose reads ``root``'s wait on ``producer``'s barrier
         orders (None: every access), and whether it also orders root's own
         barrier publication."""
         assert dependency_graph is not None
-        # The barrier orders root's edges from producer and (barrier edges
-        # being transitively reduced) from every root producer's barrier waits
-        # for, except the dependencies root's readiness counters order at all
-        # site pairs: their waits precede those reads, so the barrier's need not
-        # (a read of an earlier root's output ordered by a counter runs ahead
-        # of a later root's barrier).  One with an allocation unknown to the
-        # partitions orders every access, as does one no edge explains.  In a
+        # The barrier orders root's edges from producer and from the producers
+        # the plan assigns to this wait (barrier_cover_sources: transitive
+        # pairs whose first reads it precedes), except the dependencies root's
+        # readiness counters order at all site pairs: their waits precede those
+        # reads, so the barrier's need not (a read of an earlier root's output
+        # ordered by a counter runs ahead of a later root's barrier).  One with
+        # an allocation unknown to the partitions orders every access, as does
+        # one no edge explains.  In a
         # root publishing a barrier it also orders that publication: its
         # waiters rely on it transitively (without ring partitions, which keep
         # waits by what they order, it orders every access, so that later
         # waits on producer are redundant).
-        sources = {producer} | {
-            source for source, target in root_barrier_reachability if target == producer
-        }
+        sources = {producer, *cover_sources.get((producer, root), ())}
         edges = [
             edge
             for edge in dependency_graph.edges
@@ -3695,7 +4281,11 @@ def emit_cross_loop_schedule(
             or (publication and device_function.ring is None)
         ):
             return None, False
-        return covered, publication
+        # A root whose counters carry what this wait orders keeps it in its
+        # publishing partition too.
+        return covered, publication or (
+            root in carrying_producers and device_function.ring is not None
+        )
 
     def root_barrier_wait(
         root: int, producer: int, every_worker: bool
@@ -3739,20 +4329,29 @@ def emit_cross_loop_schedule(
             )
         ]
 
+    def ordered_release_sync(root: int) -> list[ast.stmt]:
+        """``_release_sync`` before ``root``'s publication, recorded as ordering
+        what the root's dependencies order (``ordered_allocations``)."""
+        return _covering(
+            device_function,
+            _release_sync(device_function),
+            frozenset(ordered_allocations.get(root, ())),
+        )
+
     def root_barrier_publication(root: int, *, synced: bool = False) -> list[ast.stmt]:
         arrivals = root_barrier_arrivals(root)
         if not arrivals:
             return []
         return [
-            *([] if synced else _release_sync(device_function)),
+            *([] if synced else ordered_release_sync(root)),
             *_emit_arrivals(device_function, list(arrivals), "release"),
         ]
 
     def folds_root_arrival(root: int) -> bool:
         """Whether a task's root-barrier arrival may ride its own release atomic.
-        Not for kernel-scope roots: a task whose write guard fails arrives
-        relaxed, which cannot certify the worker's earlier writes."""
-        return root in root_barrier_indices and root not in kernel_scope_roots
+        (A root whose arrival rides its tasks' atomics takes no write guard, so
+        that atomic is always a release.)"""
+        return root in root_barrier_indices
 
     root_axis_counts = [domain.axis_count_expressions for domain in root_domains]
     root_counters_by_producer: dict[
@@ -3819,11 +4418,6 @@ def emit_cross_loop_schedule(
                 readiness_consumer.consumer_root, []
             ).append((plan, readiness_consumer))
     # A skipped task must not owe a per-task publication or reorder body PIDs.
-    written_allocations = {
-        access.allocation_id
-        for access in dependency_graph.accesses
-        if access.kind == "store"
-    }
     dependency_kinds = {
         dependency.dependency_id: dependency.kind
         for edge in dependency_graph.edges
@@ -3840,17 +4434,6 @@ def emit_cross_loop_schedule(
     # The allocation of each access (the device IR's view), and of each tensor
     # argument, for placing waits by what statements touch.
     access_allocations = _access_allocations()
-    # The allocations the kernel's host tensors' accesses touch, by whether any
-    # access writes them.
-    accessed_allocations = {
-        written: frozenset(
-            allocation
-            for access_id, allocation in access_allocations.items()
-            if (access := dependency_graph.accesses[access_id]).tensor_name is not None
-            and (access.allocation_id in written_allocations) == written
-        )
-        for written in (False, True)
-    }
     # The allocations each root accesses in order with another root (its side of
     # every dependency it produces): its completion must follow those accesses.
     ordered_allocations: dict[int, set[int]] = {}
@@ -3860,6 +4443,7 @@ def emit_cross_loop_schedule(
             for dependency in edge.access_dependencies
         )
     argument_allocations = _argument_allocations(device_function)
+    read_only = _read_only_allocations()
     dependencies_by_id = {
         dependency.dependency_id: dependency
         for edge in dependency_graph.edges
@@ -4009,8 +4593,7 @@ def emit_cross_loop_schedule(
             block_size=block_sizes[axis_order[-1]],
             inner_tasks=math.prod(cast("list[int]", inner_counts)),
             variant_names=frozenset({owner.shared_pid_var, strategy.virtual_pid_var}),
-            read_only=accessed_allocations[False] - accessed_allocations[True]
-            | settled_allocations(root),
+            read_only=read_only | settled_allocations(root),
             allocations=argument_allocations,
             # A replicated slab is every CTA's: a task may skip or hoist its
             # receives.
@@ -4019,10 +4602,14 @@ def emit_cross_loop_schedule(
         if extent is not None:
             guarded_extents[root] = extent
     if clusters and (uses_packet_dispatch or static_pipeline_plan.continuation_roots):
-        # Of the whole config: every entry goes off at once.
-        raise config_fallback(
+        # Of the whole config: every enabled entry is refused at once (with
+        # the reason a ring that fell back to packets gave).
+        ring = CompileEnvironment.current().ring_disabled
+        raise config_refusal(
             clusters,
-            "C2: packet dispatch" if uses_packet_dispatch else "C2: continuations",
+            ("C2: packet dispatch" + (f" (the ring fell back: {ring})" if ring else ""))
+            if uses_packet_dispatch
+            else "C2: continuations",
         )
     for transport in clusters.values():
         if transport.replicated:
@@ -4046,7 +4633,7 @@ def emit_cross_loop_schedule(
                 else None
             )
             if unfit is not None:
-                raise transport.fallback(f"C2: root {root}: {unfit}")
+                raise transport.refusal(f"C2: root {root}: {unfit}")
     split_multipliers = check_dispatch(
         clusters,
         config=device_function.config,
@@ -4057,7 +4644,7 @@ def emit_cross_loop_schedule(
     if tagged := dependency_graph.tagged_allocation_ids:
         failure = tagged_coverage_failure(dependency_graph, tagged, guarded_extents)
         if failure is not None:
-            raise TaggedPeerFallback(failure)
+            raise TaggedRefusal(failure)
     # Consumers wait on one done word per scatter task (or skip mark) per launch.
     for root in {} if peer is None else peer.scatter_roots:
         extent = guarded_extents.get(root)
@@ -4077,18 +4664,6 @@ def emit_cross_loop_schedule(
         for access in dependency_graph.accesses
         if dependency_graph.is_inband(access) and access.kind != "store"
     }
-    # Claim groups (``_claim_groups``) among consecutive guarded roots of
-    # claimed dispatch that only synchronize on this rank, each group one claim
-    # counter (its first root's, which claims its tasks itself): a single-wave
-    # root may join a group behind a claimed one.
-    peer_counter_roots = {
-        endpoint
-        for plan in peer_counter_plans
-        for endpoint in (
-            *(producer.producer_root for producer in plan.producers),
-            *(consumer.consumer_root for consumer in plan.consumers),
-        )
-    }
     # A trigger between loops (``hl.pdl_launch_dependents()``) runs at the
     # block of its root (or the first resident one after it), a code prefetch
     # (``hl.prefetch_code()``) at its root's.
@@ -4105,6 +4680,10 @@ def emit_cross_loop_schedule(
         pdl_trigger_root,
         *CompileEnvironment.current().prefetch_code_sites,
     }
+    # Claim groups (``_claim_groups``) among consecutive guarded roots of
+    # claimed dispatch that only synchronize on this rank, each group one claim
+    # counter (its first root's, which claims its tasks itself): a single-wave
+    # root may join a group behind a claimed one.
     claim_runs: list[list[int]] = [[]]
     for root in static_pipeline_plan.resident_roots:
         if root in between_roots and claim_runs[-1]:
@@ -4114,9 +4693,7 @@ def emit_cross_loop_schedule(
             dispatch_mode == "claimed"
             and root in guarded_extents
             and root not in deferred_releases
-            and not any(root in edge for edge in peer_edges)
-            and root not in done_roots
-            and root not in peer_counter_roots
+            and root not in peer_roots
             and root not in inband_consumer_roots
             and (peer is None or root not in peer.scatter_roots)
         ):
@@ -4150,6 +4727,23 @@ def emit_cross_loop_schedule(
         else ([], frozenset(), frozenset())
     )
     claim_group_of = {root: group for group in claim_groups for root in group}
+    # One wave of a static or claimed root gives each worker at most one of its
+    # tasks (a claimed root's further tasks are claimed only past the first
+    # wave); a claim group's worker may run any of its roots' tasks.  Cluster
+    # transports: replicated producers step by the cluster size; the other
+    # cluster roles are conservatively left out too.
+    if dispatch_mode in ("static", "claimed"):
+        clustered = {t.producer_root for t in clusters.values()} | {
+            t.consumer_root for t in clusters.values()
+        }
+        device_function.single_task_roots = frozenset(
+            device_ir.root_ids[root]
+            for root in static_pipeline_plan.resident_roots
+            if root not in clustered
+            and root not in claim_group_of
+            and static_pipeline_plan.execution_orders[root].task_count
+            <= launch_worker_count
+        )
 
     def waits_on_dependency(root: int) -> bool:
         return bool(
@@ -4563,12 +5157,24 @@ def emit_cross_loop_schedule(
             root_axis_counts[root],
         )
 
+    def token_counter(plan: ReadinessCounterPlan, root: int) -> bool:
+        """Whether ``root``'s wait on ``plan`` may become a token wait: each
+        producer an earlier root, which publishes before ``root``'s task loop
+        on every worker, so a wait issued early cannot hold up its own key
+        (DESIGN_waitform 3.2; a same-root counter, a continuation or a split
+        within a root, is ineligible)."""
+        return all(producer.producer_root < root for producer in plan.producers)
+
     def body_with_nested_loop_waits(
         plan: ReadinessCounterPlan,
         readiness_consumer: ReadinessConsumer,
         body: list[ast.stmt],
         consumer_coordinates: dict[int, str],
+        candidates: set[str] | None = None,
     ) -> list[ast.stmt]:
+        """``body`` with the waits of a nested loop's counter: in its loop, or
+        before each of its segments.  ``candidates``: where segment waits may
+        become token waits (``_token_waits``), their names."""
         assert readiness_consumer.consumer_site_id is not None
         placement = nested_wait_placement(
             root_domains[readiness_consumer.consumer_root], readiness_consumer
@@ -4656,20 +5262,23 @@ def emit_cross_loop_schedule(
             )
             if membership == "False":
                 raise AssertionError("nested-loop segment has no readiness key")
-            segment_waits.append(
-                tuple(
-                    _covering(
-                        device_function,
-                        _wait_for_counter(
-                            device_function=device_function,
-                            counter=readiness_counter(plan, readiness_key),
-                            target=readiness_target(plan, readiness_key),
-                            prefix="tile_dependency_nested_loop_wait",
-                        ),
-                        covered,
-                    )
-                )
+            wait = _covering(
+                device_function,
+                _wait_for_counter(
+                    device_function=device_function,
+                    counter=readiness_counter(plan, readiness_key),
+                    target=readiness_target(plan, readiness_key),
+                    prefix="tile_dependency_nested_loop_wait",
+                ),
+                covered,
             )
+            if (
+                candidates is not None
+                and covered
+                and token_counter(plan, readiness_consumer.consumer_root)
+            ):
+                candidates.update(_stored_names(wait))
+            segment_waits.append(tuple(wait))
         return _clone_opaque_statements_with_loop_segments(
             body,
             site_id=readiness_consumer.consumer_site_id,
@@ -4964,6 +5573,8 @@ def emit_cross_loop_schedule(
         invariant_placed: bool = False,
         barrier_waits: Sequence[tuple[list[ast.stmt], frozenset[int]]] = (),
         root_arrival: _Arrival | None = None,
+        held: bool = False,
+        token_form: bool = False,
     ) -> list[ast.stmt]:
         """One task of ``root``; with ``invariant_placed``, the caller waits
         on the counters that are the same for every task (``invariant_wait``).
@@ -4971,8 +5582,15 @@ def emit_cross_loop_schedule(
         invariant counters) and the allocations they cover, placed like the
         covered readiness waits.
         ``root_arrival``: the worker's root-barrier arrival, made with its last
-        task's arrivals."""
+        task's arrivals.
+        ``held``: the task loop holds the task's readiness arrivals
+        (``held_publication``), so the task makes none.
+        ``token_form``: the task loop is one Triton pipelines in which a wait
+        issued early cannot deadlock (``static_root_body``): the task's
+        eligible waits become token waits (``_token_waits``)."""
         body: list[ast.stmt] = []
+        # The names of waits that may become token waits.
+        token_candidates: set[str] = set()
         if root in dsmem_producers:
             # Before any send, the barriers it reaches are this launch's.
             assert state_arg is not None
@@ -4986,6 +5604,7 @@ def emit_cross_loop_schedule(
         root_body = case_bodies[root] if extent is None else extent.body
         has_task_scheduling = root in nested_loop_counters_by_consumer
         producer_counters = tuple(root_counters_by_producer.get(root, ()))
+        published_counters = () if held else producer_counters
         scheduled_logical_pid = logical_pid
         scheduled_coordinates = execution_coordinates(root, root_local_pid_task)
         if producer_counters or root in nested_producer_roots:
@@ -5004,6 +5623,8 @@ def emit_cross_loop_schedule(
             body.append(statement_from_string(f"{pid_task} = {pid_task_expression}"))
             scheduled_logical_pid = f"{case_offset_strings[root]} + {pid_task}"
         readiness_tokens: list[str] = []
+        # READY_WAIT tokens that order their covered accesses by name.
+        token_threads: dict[str, frozenset[int]] = {}
         token_waits = any(
             CompileEnvironment.current().backend.range_warp_specializes(
                 device_function.config
@@ -5032,7 +5653,8 @@ def emit_cross_loop_schedule(
             covered = consumer_covers(incoming_consumer)
             if token_waits:
                 # Triton's warp specialization rejects a while loop in a task
-                # loop: spin in one asm block and gate the task PID on its token.
+                # loop: spin in one asm block whose token the covered accesses
+                # add (``_token_waits``), else the task PID.
                 token = device_function.new_var(
                     "tile_dependency_readiness_token", dce=False
                 )
@@ -5052,7 +5674,16 @@ def emit_cross_loop_schedule(
                         "dtype=tl.int32, is_pure=False, pack=1)"
                     )
                 ]
-                readiness_tokens.append(token)
+                if (
+                    covered
+                    and not writes_anywhere
+                    and _threadable(
+                        covered, root_body, argument_allocations, descriptors()
+                    )
+                ):
+                    token_threads[token] = covered
+                else:
+                    readiness_tokens.append(token)
                 device_function.spin_ends.add(token)
                 if not total:
                     body.append(statement_from_string(f"{token} = 0"))
@@ -5067,6 +5698,13 @@ def emit_cross_loop_schedule(
                     ),
                     covered,
                 )
+            if (
+                token_form
+                and covered
+                and not token_waits
+                and token_counter(incoming_readiness_counter, root)
+            ):
+                token_candidates.update(_stored_names(wait))
             if not total:
                 wait = [
                     create(
@@ -5115,6 +5753,7 @@ def emit_cross_loop_schedule(
                     loop_consumer,
                     scheduled_root_body,
                     scheduled_coordinates,
+                    token_candidates if token_form else None,
                 )
             tile_body = [
                 statement_from_string(
@@ -5157,12 +5796,7 @@ def emit_cross_loop_schedule(
         write_guard = _write_guard(tile_body)
         transitive = (
             root in superseding_roots
-            or bool(peer_publications(root))
-            or any(
-                producer.producer_root == root
-                for plan in peer_counter_plans
-                for producer in plan.producers
-            )
+            or root in peer_publishers
             or any(
                 plan.continuation_consumer is not None
                 for plan, _consumer in (
@@ -5186,12 +5820,21 @@ def emit_cross_loop_schedule(
                 for position, index in enumerate(order)
                 if transitive or index >= readiness_waits
             ),
+            hoist=_ReadOnlyHoist.of(device_function, read_only),
         )
         tile_body[:] = _batch_waits(device_function, tile_body)
         body[:] = _batch_waits(device_function, body)
         if timeline is not None:
             timeline.ready(root, root_local_pid_task, tile_body)
             timeline.ready(root, root_local_pid_task, body)
+        tile_body[:] = _token_waits(
+            device_function,
+            tile_body,
+            token_candidates,
+            argument_allocations,
+            descriptors(),
+            token_threads,
+        )
         task_body_head = body
         peer_counter_adds = peer_counter_publications(
             root,
@@ -5207,17 +5850,19 @@ def emit_cross_loop_schedule(
         guard = (
             write_guard
             if root in kernel_scope_roots
-            and producer_counters
+            and published_counters
             and not peer_counter_adds
             and root_arrival is None
             and arrives_unreleased(root)
+            # Its counters carry what its barrier waits ordered.
+            and root not in carrying_producers
             else None
         )
         arrivals = _arrival_parts_under(
             [
                 *(
                     part
-                    for plan, producer in producer_counters
+                    for plan, producer in published_counters
                     for part in emit_readiness_arrivals_from_producer(
                         plan, producer, scheduled_coordinates
                     )
@@ -5242,7 +5887,7 @@ def emit_cross_loop_schedule(
         if split is not None:
             tile_body[:] = [
                 *split[0],
-                *_release_sync(device_function),
+                *ordered_release_sync(root),
                 *_emit_arrivals(device_function, arrivals, "release"),
                 *split[1],
             ]
@@ -5268,7 +5913,7 @@ def emit_cross_loop_schedule(
                 _arrival_parts_under(
                     [
                         part
-                        for plan, producer in producer_counters
+                        for plan, producer in published_counters
                         for part in emit_readiness_arrivals_from_producer(
                             plan, producer, scheduled_coordinates
                         )
@@ -5279,8 +5924,12 @@ def emit_cross_loop_schedule(
             )
             body = guard.body
         if not published:
-            if producer_counters or peer_counter_adds or root_arrival is not None:
-                body.extend(_release_sync(device_function))
+            if published_counters or peer_counter_adds or root_arrival is not None:
+                body.extend(
+                    _release_sync(device_function)
+                    if peer_counter_adds
+                    else ordered_release_sync(root)
+                )
             body.extend(_emit_arrivals(device_function, arrivals, "release"))
         body.extend(peer_counter_adds)
         if guard is not None:
@@ -5341,15 +5990,13 @@ def emit_cross_loop_schedule(
             orelse=[],
         )
 
-    # Where each resident root's lane 0 starts, in tasks: packed, a root starts
-    # where the earlier roots' tasks end when it fits on the workers they leave
-    # idle; a root that would wrap onto busy workers stays W-aligned instead (its
-    # tasks then run on the workers of the earlier root's tasks they most likely
-    # consume, not one rotation away).
+    # Where each resident root's lane 0 starts, in tasks, the roots in source
+    # order ("word wrap"): a root starts where the earlier roots' tasks end when
+    # it fits on the workers they leave idle in the current wave; a root that
+    # would wrap starts the next wave instead (its W-aligned base), which keeps
+    # the wave's idle workers for the roots after it rather than starting the
+    # wrapping root's weight stream, prefetches and polls there early.
     root_lane_origins: dict[int, int] = {}
-    # The roots since the last W-aligned one: their live tasks shift a packed
-    # root's start.
-    packed_runs: dict[int, list[int]] = {}
     lanes_end = 0
     run: list[int] = []
     for resident in static_pipeline_plan.resident_roots:
@@ -5364,7 +6011,6 @@ def emit_cross_loop_schedule(
             or any(earlier in guarded_extents for earlier in run)
         ):
             root_lane_origins[resident] = lanes_end
-            packed_runs[resident] = list(run)
         else:
             root_lane_origins[resident] = static_pipeline_plan.static_base(resident)
             run = []
@@ -5448,16 +6094,11 @@ def emit_cross_loop_schedule(
         # A root begins mid-wave, where the earlier roots' live tasks end
         # (without packing, only trailing roots): rotate workers onto its
         # lanes. Waves and slots stay the plan's; only a lane's worker moves.
-        plan = static_pipeline_plan
         start = root_lane_origins[root]
         skipped = [
             f"({count} - tl.minimum({live}, {count}))"
             for earlier, (live, count) in resident_live_tasks.items()
-            if (
-                earlier in packed_runs[root]
-                if root in packed_runs
-                else plan.static_base(earlier) < start
-            )
+            if earlier < root
         ]
         if skipped:
             # Whole waves keep the dividend nonnegative.
@@ -5473,6 +6114,11 @@ def emit_cross_loop_schedule(
 
     def guarded_live_tasks(extent: _GuardedExtent) -> tuple[list[ast.stmt], str]:
         live = device_function.new_var("tile_dependency_live_tasks", dce=False)
+        if _compat.is_hip():
+            # redux.sync proves warp-uniformity to tcgen05's elected issue;
+            # there is no tcgen05 on AMD and the bound is already lane-
+            # uniform, so the raw bound serves.
+            return list(extent.hoisted), extent.live_tasks
         # redux.sync makes the bound provably warp-uniform, so tcgen05 issue
         # inside the task loop stays a single elected thread.
         return [
@@ -5510,12 +6156,10 @@ def emit_cross_loop_schedule(
         """The row presence word of the tile a task (``coordinates``) of the
         store's root pushes into the mirror (T1: one tile per task)."""
         first: sympy.Expr = sympy.Integer(0)
-        for position, dim in enumerate(store.subscript_dims):
-            interval = _access_interval_expression(
-                store, position=position, domain=root_domains[store.root]
-            )
+        for dim in range(len(store.tensor_shape)):
+            interval = task_interval(store, dim, root_domains[store.root])
             if interval is None:
-                raise TaggedPeerFallback(
+                raise TaggedRefusal(
                     f"T4: {store.tensor_name}: a skipped task's tile is unknown"
                 )
             stride = _concrete_integer(
@@ -5566,19 +6210,72 @@ def emit_cross_loop_schedule(
             f"{launch_worker_count}"
         )
         coordinates = execution_coordinates(root, f"({skipped}) - {segment_begin}")
-        body = peer_counter_publications(root, coordinates, "relaxed")
-        # A skipped task writes nothing, so its arrivals need no release.
+        # Keyed peer arrivals of skipped tiles that own their keys: one vector
+        # add a worker, on its share of the skipped keys (each worker's lane
+        # strides them), instead of one add on every rank a skipped task.
+        peer_keys_by_tile = {
+            plan: tile_keys
+            for plan in peer_counter_plans
+            if plan.producers[0].producer_root == root
+            and (tile_keys := skipped_keys_by_tile(root, plan.producers[0])) is not None
+        }
+        body = peer_counter_publications(
+            root, coordinates, "relaxed", skip=peer_keys_by_tile
+        )
+        # Local counters' skipped arrivals without a per-task loop: in closed
+        # form where every tile of the guarded axis arrives alike, else as one
+        # vector over the worker's skipped tasks.  A continuation's elections
+        # keep the loop.  Released, after the worker's waits: a counter wait
+        # then orders what those waits ordered.
+        looped = [
+            (plan, readiness_producer)
+            for plan, readiness_producer in local_counters
+            if plan.continuation_consumer is not None
+            or not skipped_arrivals_vectorize(root, readiness_producer)
+        ]
+        trailer = [
+            statement
+            for plan, readiness_producer in local_counters
+            if (plan, readiness_producer) not in looped
+            for statement in skipped_arrivals(
+                root, plan, readiness_producer, live, first, segment_end
+            )
+        ]
+        for plan, (advance, count) in peer_keys_by_tile.items():
+            key_count = cast("int", plan.readiness_key_domain.size)
+            width = 1 << (-(-key_count // launch_worker_count) - 1).bit_length()
+            keys = device_function.new_var("tile_dependency_skipped_keys", dce=True)
+            task_count = static_pipeline_plan.execution_orders[root].task_count
+            inner = guarded_extents[root].inner_tasks
+            skipped_tiles = f"(tl.minimum({live}, {task_count}) // {inner})"
+            first_key = (
+                skipped_tiles if advance == 1 else f"{advance} * {skipped_tiles}"
+            )
+            trailer += [
+                statement_from_string(
+                    f"{keys} = {first_key} + ({lane}) + {launch_worker_count} * "
+                    f"tl.arange(0, {width})"
+                ),
+                statement_from_string(
+                    f"helion_dist_utils._add_keys_on_every_rank({peer_key_ptrs}, "
+                    f"{peer_key_word(plan, keys)}, {count}, {keys} < {key_count}, "
+                    f"{world_size}, {lanes})"
+                ),
+            ]
+        # A skipped task writes nothing, so its arrivals need no release,
+        # unless a counter of the root carries what the worker's barrier waits
+        # ordered (``carrying_producers``).
         body.extend(
             _emit_arrivals(
                 device_function,
                 [
                     part
-                    for plan, readiness_producer in local_counters
+                    for plan, readiness_producer in looped
                     for part in emit_readiness_arrivals_from_producer(
                         plan, readiness_producer, coordinates
                     )
                 ],
-                "relaxed",
+                "release" if root in carrying_producers else "relaxed",
             )
         )
         if scatter_root is not None:
@@ -5621,9 +6318,530 @@ def emit_cross_loop_schedule(
                 )
             ]
 
-        return over_skipped(marks), over_skipped(body)
+        return over_skipped(marks), [*over_skipped(body), *trailer]
+
+    def skipped_keys_by_tile(
+        root: int, readiness_producer: ReadinessProducer
+    ) -> tuple[int, int] | None:
+        """(keys a tile, arrivals a key) when every tile of the guarded
+        (slowest) axis arrives on keys of its own: each task on one key, tile
+        t on keys [t * advance, (t + 1) * advance), and every key the same
+        count, all from its tile.  The tiles a guard skips (whole ones,
+        ``_GuardedExtent.inner_tasks``) then own the keys from the first
+        skipped tile's on, and each of those takes its whole count."""
+        inner = guarded_extents[root].inner_tasks
+        execution = static_pipeline_plan.execution_orders[root]
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        bounds = cast(
+            "CoordinateRelation", readiness_producer.incidence.count_by_key
+        ).value_bounds()
+        key_count = keys.target_domain.size
+        if (
+            bounds is None
+            or bounds[0] != bounds[1]
+            or execution.task_count % inner
+            or not isinstance(key_count, int)
+            or not keys.is_total_function()
+        ):
+            return None
+        ordinal_keys = execution.tasks_by_ordinal.then(keys)
+        if ordinal_keys is None or len(ordinal_keys.pieces) != 1:
+            return None
+        (piece,) = ordinal_keys.pieces
+        domain = ordinal_keys.source_domain
+
+        def span(
+            expression: sympy.Expr, tasks: RelationBounds
+        ) -> tuple[int, int] | None:
+            """The expression's integer bounds over ``tasks`` (the relation analysis)."""
+            found = _logical_expression_bounds(expression, domain, tasks)
+            if found is None or not all(bound.is_Integer for bound in found):
+                return None
+            return int(found[0]), int(found[1])
+
+        # The task's key, flat in the key domain's order (``relation_flat_target``).
+        ranges = {
+            axis: (begin, end, step) for axis, begin, end, step in piece.target_ranges
+        }
+        begin: sympy.Expr = sympy.Integer(0)
+        multiplier = 1
+        for axis in keys.target_domain.axis_order:
+            axis_begin, axis_end, axis_step = ranges[axis]
+            count = sympy.sympify(keys.target_domain.axis_count_expressions[axis])
+            if (
+                axis_step != 1
+                # pyrefly: ignore [unsupported-operation]
+                or span(axis_end - axis_begin, piece.source_bounds_items) != (1, 1)
+                or not count.is_Integer
+            ):
+                return None
+            begin = begin + axis_begin * multiplier  # pyrefly: ignore[unsupported-operation]
+            multiplier *= int(count)
+        (ordinal_axis,) = execution.tasks_by_ordinal.source_domain.axis_order
+        ordinal = coordinate_axis_symbol(ordinal_axis)
+        # Tile t + 1's keys from tile t's: the shift ``advance`` on every task.
+        shift = span(
+            begin.xreplace({ordinal: ordinal + inner}) - begin,  # pyrefly: ignore[unsupported-operation]
+            piece.source_bounds_items,
+        )
+        if (
+            len(ranges) != len(piece.target_ranges)
+            or shift is None
+            or shift[0] != shift[1]
+            or shift[0] * (execution.task_count // inner) != key_count
+        ):
+            return None
+        advance = shift[0]
+        # The first tile's tasks: on keys [0, advance).
+        first_tile = tuple(
+            (axis, 0, inner, axis_step)
+            if axis == ordinal_axis
+            else (axis, lo, hi, axis_step)
+            for axis, lo, hi, axis_step in piece.source_bounds_items
+        )
+        if span(begin, first_tile) != (0, advance - 1):
+            return None
+        return advance, int(bounds[0])
+
+    def skipped_arrivals_vectorize(
+        root: int, readiness_producer: ReadinessProducer
+    ) -> bool:
+        """Whether one vector can render the producer's arrivals: a total
+        single-piece key map over a single-piece task order."""
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        execution = static_pipeline_plan.execution_orders[root].tasks_by_ordinal
+        return (
+            len(keys.pieces) == 1
+            and len(execution.pieces) == 1
+            and keys.is_total_function()
+        )
+
+    def skipped_arrivals_per_key(
+        root: int, readiness_producer: ReadinessProducer, live: str
+    ) -> str | None:
+        """Each key's skipped arrivals in closed form, when every tile of the
+        guarded (slowest) axis arrives on the keys alike: the key does not
+        move with that axis and every key takes the same count.  The skipped
+        tasks are whole tiles (``_GuardedExtent.inner_tasks``)."""
+        inner = guarded_extents[root].inner_tasks
+        execution = static_pipeline_plan.execution_orders[root]
+        task_count = execution.task_count
+        count = cast("CoordinateRelation", readiness_producer.incidence.count_by_key)
+        bounds = count.value_bounds()
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        if (
+            bounds is None
+            or bounds[0] != bounds[1]
+            or task_count % inner
+            or not isinstance(keys.target_domain.size, int)
+        ):
+            return None
+        tiles = task_count // inner
+        ordinal_keys = execution.tasks_by_ordinal.then(keys)
+        if bounds[0] % tiles or ordinal_keys is None or len(ordinal_keys.pieces) != 1:
+            return None
+        (ordinal_axis,) = execution.tasks_by_ordinal.source_domain.axis_order
+        ordinal = coordinate_axis_symbol(ordinal_axis)
+        if any(
+            step != 1
+            or sympy.simplify(
+                begin.xreplace({ordinal: ordinal + inner}) - begin  # pyrefly: ignore[unsupported-operation]
+            )
+            != 0
+            for _axis, begin, _end, step in ordinal_keys.pieces[0].target_ranges
+        ):
+            return None
+        return (
+            f"{bounds[0] // tiles} * (({task_count} - "
+            f"tl.minimum({live}, {task_count})) // {inner})"
+        )
+
+    def skipped_arrivals(
+        root: int,
+        plan: ReadinessCounterPlan,
+        readiness_producer: ReadinessProducer,
+        live: str,
+        first: str,
+        segment_end: int,
+    ) -> list[ast.stmt]:
+        """One vector add of the root's guard-skipped arrivals on the plan's
+        keys: per key in closed form by one worker (lane 0, after its waits),
+        else over each worker's skipped tasks in chunks of up to 128.  Every
+        cluster's workers arrive: a guarded root is no replicated producer (C2)."""
+        assert root not in replicated_producers
+        segment_begin = static_pipeline_plan.static_base(root)
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
+        # A skipped task writes nothing: its arrivals release only where the
+        # root's counters carry what its barrier waits ordered (as looped ones).
+        sem = "release" if root in carrying_producers else "relaxed"
+        per_key = skipped_arrivals_per_key(root, readiness_producer, live)
+        if per_key is not None:
+            key_count = cast("int", plan.readiness_key_domain.size)
+            lanes = device_function.new_var("tile_dependency_skipped_keys", dce=True)
+            return [
+                create(
+                    ast.If,
+                    test=expr_from_string(
+                        _both(
+                            f"({root_lane(root)}) == 0",
+                            f"({per_key}) > 0",
+                        )
+                    ),
+                    body=[
+                        statement_from_string(
+                            f"{lanes} = tl.arange(0, {1 << (key_count - 1).bit_length()})"
+                        ),
+                        statement_from_string(
+                            f"tl.atomic_add({readiness_counter(plan, lanes)}, "
+                            f"tl.zeros_like({lanes}) + ({per_key}), "
+                            f"mask={lanes} < {key_count}, sem='{sem}', scope='gpu')"
+                        ),
+                    ],
+                    orelse=[],
+                )
+            ]
+        task_count = static_pipeline_plan.execution_orders[root].task_count
+        share = -(-task_count // launch_worker_count)
+        width = min(1 << (share - 1).bit_length(), 128)
+        chunk = device_function.new_var("tile_dependency_skipped_chunk", dce=False)
+        tasks = device_function.new_var("tile_dependency_skipped_tasks", dce=True)
+        key, _membership = relation_flat_target(
+            keys,
+            execution_coordinates(root, f"({tasks}) - {segment_begin}"),
+            trusted_total_point_map=True,
+        )
+        mask = f"{tasks} < {segment_end}"
+        return [
+            create(
+                ast.For,
+                target=create(ast.Name, id=chunk, ctx=ast.Store()),
+                iter=expr_from_string(
+                    f"range({first}, {segment_end}, {launch_worker_count * width})"
+                ),
+                body=[
+                    statement_from_string(
+                        f"{tasks} = {chunk} + {launch_worker_count} * "
+                        f"tl.arange(0, {width})"
+                    ),
+                    statement_from_string(
+                        f"tl.atomic_add({readiness_counter(plan, key)}, "
+                        f"tl.full([{width}], 1, tl.int32), "
+                        f"mask={mask}, sem='{sem}', scope='gpu')"
+                    ),
+                ],
+                orelse=[],
+                type_comment=None,
+            )
+        ]
 
     claim_group_parts: dict[int, _ClaimGroupPart] = {}
+
+    def held_publication(root: int, task_step: int, barrier: bool) -> _Held | None:
+        """The arrivals ``root``'s workers hold instead of releasing per task.
+
+        A worker adds each task's arrivals to its held counts and releases a
+        key's at the earliest program point where it proves that none of its
+        own later tasks arrives on it, i.e. that its next position is past the
+        key's last (``last_ordinal_by_source``), and every held key at the
+        end of its loop.  Under static dispatch its next position after task
+        p is p + ``task_step``, known at p's end: when every task's keys end
+        within that, each task's end proves it and nothing is held; else the
+        worker tests it after each task.  A claimed worker's next position is
+        known only once its next claim returns, a round trip after its task.
+        A key ending before the root's final wave completes while the root
+        runs, so its consumers would wait on that round trip: such a root
+        holds nothing and each task releases its own arrivals.  When every
+        key ends in the final wave, only a claim in that wave can pass one:
+        the loop's end, at most its final-wave tasks later, proves it with no
+        test a task (``end_only``).  One drain and one vector release then
+        publish what several tasks wrote.  Every wait
+        is an equality on the total, so counts may rise by more than one.  The
+        root-barrier arrival (``barrier``) is one more lane, held until the
+        worker's last task.
+
+        A consumer waiting on a held key holds nothing that the holder waits
+        for: a worker holding key k at position p has positions up to p
+        behind it, and it waits only for keys whose last position is before
+        p, which their holders have released.  An end-only hold is claimed,
+        and claimed dispatch admits no counter within a root, so its holder
+        waits only on earlier roots.
+
+        Not for counters whose arrival runs a continuation (one arrival a
+        task), roots publishing to peers, claim groups, warp specialization
+        without the ring partitions (no task-loop state), a root with a
+        single task a worker, a key domain with more lanes than the
+        publishing threads, nor a key with no closed-form last position."""
+        counters = root_counters_by_producer.get(root, ())
+        if (
+            not counters
+            or root in claim_group_of
+            or root in deferred_last_task
+            or (root in ws_roots and device_function.ring is None)
+            or static_pipeline_plan.execution_orders[root].task_count <= task_step
+            or any(
+                producer.producer_root == root
+                for plan in peer_counter_plans
+                for producer in plan.producers
+            )
+        ):
+            return None
+        order = static_pipeline_plan.execution_orders[root].ordinal_by_task
+        held: list[
+            tuple[ReadinessCounterPlan, ReadinessProducer, int, CoordinateRelation]
+        ] = []
+        lanes = 0
+        for plan, producer in counters:
+            # Every counter's size is concrete (its state offset is).
+            size = plan.readiness_key_domain.size
+            last = producer.incidence.items_by_key.last_ordinal_by_source(order)
+            if plan.continuation_consumer is not None or last is None:
+                return None
+            held.append((plan, producer, lanes, last))
+            lanes += size
+        if lanes + barrier > cta_threads(device_function):
+            return None
+        claimed = root in claim_indices and guarded_extents.get(root) is not None
+        if claimed:
+            final_wave = (
+                static_pipeline_plan.execution_orders[root].task_count - task_step
+            )
+            if not all(
+                (bounds := last.value_bounds()) is not None and bounds[0] >= final_wave
+                for _plan, _producer, _lane, last in held
+            ):
+                return None
+        elif all(
+            keys_end_within(root, task_step, producer, last)
+            for _plan, producer, _lane, last in held
+        ):
+            return None
+        return _Held(
+            root,
+            tuple(held),
+            lanes if barrier else None,
+            1 << (lanes + barrier - 1).bit_length(),
+            device_function.new_var("tile_dependency_held_lane", dce=False),
+            device_function.new_var("tile_dependency_held", dce=False),
+            device_function.new_var("tile_dependency_held_next", dce=False),
+            device_function.new_var("tile_dependency_held_high", dce=False),
+            claimed,
+        )
+
+    def keys_end_within(
+        root: int,
+        advance: int,
+        producer: ReadinessProducer,
+        last: CoordinateRelation,
+    ) -> bool:
+        """Whether each task's keys end (``last``) less than ``advance``
+        positions past it: the largest lag last(key(p)) - p over the root's
+        task order, bounded symbolically (``n // d`` rewritten as
+        ``(n - n mod d) / d`` so the ordinal cancels)."""
+        keys = cast("CoordinateRelation", producer.incidence.keys_by_item)
+        execution = static_pipeline_plan.execution_orders[root]
+        by_ordinal = execution.tasks_by_ordinal.then(keys)
+        lasts = None if by_ordinal is None else by_ordinal.then(last)
+        if lasts is None or len(lasts.source_domain.axis_order) != 1:
+            return False
+        (axis,) = lasts.source_domain.axis_order
+        ordinal = coordinate_axis_symbol(axis)
+
+        def as_remainder(term: sympy.Expr) -> sympy.Expr:
+            numerator, denominator = term.args
+            # pyrefly: ignore [unsupported-operation]
+            return (numerator - sympy.Mod(numerator, denominator)) / denominator
+
+        for piece in lasts.pieces:
+            if len(piece.target_ranges) != 1 or piece.target_ranges[0][3] != 1:
+                return False
+            ((_axis, _begin, end, _step),) = piece.target_ranges
+            lag = sympy.expand(
+                (end - 1 - ordinal).replace(  # pyrefly: ignore[unsupported-operation]
+                    lambda term: isinstance(term, FloorDiv), as_remainder
+                )
+            )
+            bounds = _logical_expression_bounds(
+                lag, lasts.source_domain, piece.source_bounds_items
+            )
+            if bounds is None:
+                return False
+            top = sympy.simplify(bounds[1])
+            if not (top.is_number and top < advance):
+                return False
+        return True
+
+    def last_position(last: CoordinateRelation, key: str) -> str:
+        """The last position of key ``key`` (a lane vector or a scalar): -1
+        for a key no task arrives on."""
+        coordinates = flat_task_coordinates(
+            key,
+            last.source_domain.axis_order,
+            last.source_domain.axis_count_expressions,
+        )
+        result = "-1"
+        for piece in reversed(last.pieces):
+            ((_axis, value, _end, _step),) = piece.target_ranges
+            conditions = [
+                condition
+                for axis, begin, end, _step in piece.source_bounds_items
+                if (begin, end) != (0, last.source_domain.axis_count_expressions[axis])
+                for condition in (
+                    f"(({coordinates[axis]}) >= {begin})",
+                    f"(({coordinates[axis]}) < {end})",
+                )
+            ]
+            rendered = relation_expression(value, coordinates)
+            result = (
+                f"tl.where({' & '.join(conditions)}, {rendered}, {result})"
+                if conditions
+                else rendered
+            )
+        return result
+
+    def held_init(held: _Held) -> list[ast.stmt]:
+        return [
+            statement_from_string(f"{held.lanes} = tl.arange(0, {held.width})"),
+            statement_from_string(f"{held.pending} = tl.zeros_like({held.lanes})"),
+            # An end-only hold is due at the end of the loop whatever it holds.
+            statement_from_string(
+                f"{held.next} = tl.cast({-1 if held.end_only else _NO_POSITION}, tl.int32)"
+            ),
+            statement_from_string(f"{held.high} = tl.cast(-1, tl.int32)"),
+        ]
+
+    def held_arrivals(
+        held: _Held, coordinates: dict[int, str], last_task: str
+    ) -> list[ast.stmt]:
+        """A task's arrivals added to the held counts (``last_task``: whether
+        it is the worker's last, which holds the root-barrier arrival)."""
+        result: list[ast.stmt] = []
+        for _plan, producer, offset, last in held.counters:
+            publication = producer.incidence.keys_by_item
+            assert publication is not None
+            key, membership = relation_flat_target(
+                publication, coordinates, trusted_single_valued=True
+            )
+            position = device_function.new_var("tile_dependency_held_at", dce=True)
+            result.extend(
+                _guarded(
+                    _both(membership, first_cluster(held.root)),
+                    [
+                        statement_from_string(
+                            f"{held.pending} = {held.pending} + "
+                            f"tl.where({held.lanes} == {offset} + ({key}), 1, 0)"
+                        ),
+                        *(
+                            []
+                            if held.end_only
+                            else [
+                                statement_from_string(
+                                    f"{position} = tl.cast("
+                                    f"{last_position(last, f'({key})')}, tl.int32)"
+                                ),
+                                statement_from_string(
+                                    f"{held.next} = tl.minimum({held.next}, {position})"
+                                ),
+                                statement_from_string(
+                                    f"{held.high} = tl.maximum({held.high}, {position})"
+                                ),
+                            ]
+                        ),
+                    ],
+                )
+            )
+        if held.barrier is not None:
+            result.extend(
+                _guarded(
+                    last_task,
+                    [
+                        statement_from_string(
+                            f"{held.pending} = {held.pending} + "
+                            f"tl.where({held.lanes} == {held.barrier}, 1, 0)"
+                        ),
+                        statement_from_string(
+                            f"{held.next} = tl.minimum({held.next}, -1)"
+                        ),
+                    ],
+                )
+            )
+        return result
+
+    def held_release(held: _Held, position: str) -> list[ast.stmt]:
+        """Release the held keys no position after ``position`` reaches (the
+        worker's next position; past every position: the end of the loop)."""
+        lanes = held.lanes
+        last = (
+            f"tl.where({lanes} == {held.barrier}, -1, {_NO_POSITION})"
+            if held.barrier is not None
+            else str(_NO_POSITION)
+        )
+        counters = root_barrier_counter(held.root) if held.barrier is not None else None
+        for plan, _producer, offset, key_last in reversed(held.counters):
+            size = plan.readiness_key_domain.size
+            key = f"({lanes} - {offset})"
+            last = (
+                f"tl.where(({lanes} >= {offset}) & ({lanes} < {offset + size}), "
+                f"{last_position(key_last, key)}, {last})"
+            )
+            counter = readiness_counter(plan, key)
+            counters = (
+                counter
+                if counters is None
+                else f"tl.where({lanes} < {offset + size}, {counter}, {counters})"
+            )
+        lasts = device_function.new_var("tile_dependency_held_last", dce=True)
+        released = device_function.new_var("tile_dependency_released", dce=True)
+
+        def release(mask: str) -> ast.stmt:
+            return statement_from_string(
+                f"tl.atomic_add({counters}, {held.pending}, mask={mask}, "
+                "sem='release', scope='gpu')"
+            )
+
+        # Every held key at once (the worker is past their latest last
+        # position) needs no reduction for the next one.
+        every = [
+            release(f"{held.pending} > 0"),
+            statement_from_string(f"{held.pending} = tl.zeros_like({held.pending})"),
+            statement_from_string(f"{held.next} = tl.cast({_NO_POSITION}, tl.int32)"),
+            statement_from_string(f"{held.high} = tl.cast(-1, tl.int32)"),
+        ]
+        some = [
+            statement_from_string(f"{lasts} = {last}"),
+            statement_from_string(
+                f"{released} = ({held.pending} > 0) & ({lasts} < {position})"
+            ),
+            release(released),
+            statement_from_string(
+                f"{held.pending} = tl.where({released}, 0, {held.pending})"
+            ),
+            statement_from_string(
+                f"{held.next} = tl.cast(tl.min(tl.where({held.pending} > 0, "
+                f"{lasts}, {_NO_POSITION}), 0), tl.int32)"
+            ),
+        ]
+        return [
+            create(
+                ast.If,
+                test=expr_from_string(f"{held.next} < {position}"),
+                body=[
+                    *ordered_release_sync(held.root),
+                    *(
+                        every
+                        if position == str(_NO_POSITION)
+                        else [
+                            create(
+                                ast.If,
+                                test=expr_from_string(f"{held.high} < {position}"),
+                                body=every,
+                                orelse=some,
+                            )
+                        ]
+                    ),
+                ],
+                orelse=[],
+            )
+        ]
 
     def claim_group_body(group: tuple[int, ...]) -> list[ast.stmt]:
         """A claim group's roots as one claimed task loop (``_group_ticket``).
@@ -5730,12 +6948,23 @@ def emit_cross_loop_schedule(
                 orelse=[],
             )
         )
-        # One release sync covers every root's arrivals after the loop.
-        synced = False
-        for root in group:
-            publication = root_barrier_publication(root, synced=synced)
-            body.extend(publication)
-            synced = synced or bool(publication)
+        # One release sync covers every root's arrivals after the loop: it
+        # orders what each of those roots orders.
+        publishers = [root for root in group if root in root_barrier_indices]
+        if publishers:
+            body.extend(
+                _covering(
+                    device_function,
+                    _release_sync(device_function),
+                    frozenset(
+                        allocation
+                        for root in publishers
+                        for allocation in ordered_allocations.get(root, ())
+                    ),
+                )
+            )
+        for root in publishers:
+            body.extend(root_barrier_publication(root, synced=True))
         log.info(
             "Roots %s claim one interleaved ticket stream (key lags %s rounds)",
             list(group),
@@ -5863,6 +7092,19 @@ def emit_cross_loop_schedule(
             > 1
         )
         local_task = f"({strategy.virtual_pid_var}) - {segment_begin}"
+        # Its per-task waits become token waits where one issued ahead of the
+        # tasks before it cannot deadlock (DESIGN_waitform 3.3): no counter
+        # shared with other ranks (deferred releases are WS or peer roots).
+        # Claimed loops keep their code (never pipelined), nor do kernels
+        # whose writes may reach any allocation (``writes_anywhere``).
+        token_form = (
+            task_loop_pipelined
+            and not writes_anywhere
+            and not claimed
+            and root not in claim_group_of
+            and root not in ws_roots
+            and root not in peer_roots
+        )
 
         def before_task_loop(covered: frozenset[int] | None) -> bool:
             # A claimed task (a claim group's too) is no worker's first.
@@ -5933,19 +7175,22 @@ def emit_cross_loop_schedule(
         # release atomic instead of a second after the loop (each waits for
         # the previous one's acknowledgment).  Without an extent every member
         # runs a task.
-        root_arrival = (
-            _Arrival(
-                root_barrier_counter(root),
-                membership=f"({strategy.virtual_pid_var}) + {task_step}"
-                f" >= {segment_stop}",
-            )
-            if folds_root_arrival(root)
+        last_task = f"({strategy.virtual_pid_var}) + {task_step} >= {segment_stop}"
+        folds_arrival = bool(
+            folds_root_arrival(root)
             and root_counters_by_producer.get(root)
             and extent is None
             # Every worker of cluster 0 arrives (``root_barrier_dependency``).
             and root not in replicated_producers
             and root not in ws_roots
             and root not in deferred_last_task
+        )
+        # The worker's arrivals held across its tasks (``held_publication``),
+        # its root-barrier arrival among them.
+        held = held_publication(root, task_step, folds_arrival)
+        root_arrival = (
+            _Arrival(root_barrier_counter(root), membership=last_task)
+            if folds_arrival and held is None
             else None
         )
         task_body = task_prologue + scheduled_root_task_body(
@@ -5956,9 +7201,18 @@ def emit_cross_loop_schedule(
             invariant_placed=True,
             barrier_waits=task_barriers,
             root_arrival=root_arrival,
+            held=held is not None,
+            token_form=token_form,
         )
         if timeline is not None:
             task_body = timeline.task(root, local_task, epoch_var, worker, task_body)
+        if held is not None:
+            task_body = [
+                *task_body,
+                *held_arrivals(
+                    held, execution_coordinates(root, local_task), last_task
+                ),
+            ]
         if root in claim_group_of:
             # A claim group's worker may run any of its roots' tasks: the
             # waits precede the group's loop.
@@ -6011,6 +7265,7 @@ def emit_cross_loop_schedule(
                 f"{claim_indices[root] * _CROSS_LOOP_COUNTER_ALIGNMENT_WORDS}, "
                 f"{tasks}, {launch_worker_count}, {task_count_value})"
             )
+            # A claimed root's held keys are released after its loop.
             task_loop = create(
                 ast.While,
                 test=expr_from_string(f"{index} < {task_count_value}"),
@@ -6030,6 +7285,11 @@ def emit_cross_loop_schedule(
                 )
             )
         else:
+            if held is not None:
+                task_body = [
+                    *task_body,
+                    *held_release(held, f"({local_task}) + {task_step}"),
+                ]
             task_loop = create(
                 ast.For,
                 target=create(ast.Name, id=strategy.virtual_pid_var, ctx=ast.Store()),
@@ -6070,7 +7330,15 @@ def emit_cross_loop_schedule(
         task_dispatch: list[ast.stmt] = [
             *hoisted,
             *skipped_marks,
+            *([] if held is None else held_init(held)),
             task_loop,
+            # A guarded loop may end before a held key's last position (a
+            # claimed root's hold is due here).
+            *(
+                held_release(held, str(_NO_POSITION))
+                if held is not None and extent is not None
+                else []
+            ),
             *no_task_waits,
             *skipped_dispatch,
         ]
@@ -6096,7 +7364,7 @@ def emit_cross_loop_schedule(
         active_body.extend(task_dispatch)
         if publications:
             active_body.extend(_release_sync(device_function))
-        if root_arrival is None:
+        if root_arrival is None and (held is None or held.barrier is None):
             active_body.extend(
                 root_barrier_publication(root, synced=bool(publications))
             )

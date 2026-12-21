@@ -160,6 +160,10 @@ def plan_owned_launch(state: CuteDeviceFunctionState) -> LaunchShape | None:
         return LaunchShape(
             (state.root_plans.warp_mma_gemm_plan.threads, 1, 1), "warp_mma_gemm"
         )
+    if state.root_plans.simt_gemv_plan is not None:
+        return LaunchShape(
+            (32, state.root_plans.simt_gemv_plan.n_warps, 1), "simt_gemv"
+        )
     # Fused tcgen05 flash-attention: 128 threads (single-warpgroup Stage-3)
     # or 256 threads (Stage-4 warp-spec producer/consumer split). The custom
     # flash codegen owns the whole device body, so the SIMT thread-axis

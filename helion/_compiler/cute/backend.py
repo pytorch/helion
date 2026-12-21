@@ -50,7 +50,9 @@ from ..ast_extension import statement_from_string
 from ..backend import Backend
 from ..backend import BackendState
 from ..backend import DeviceIRStage
+from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
+from ..backend import ldexp_product
 from ..backend import log
 from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
@@ -70,6 +72,7 @@ from .attention_plan import flash_head_dims_supported
 from .cache_policy_loads import PACKET_LOAD_HELPERS
 from .compile_options import config_compile_options
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
+from .dtypes import cute_cast_text
 from .exp2_fastmath import FTZ_SAFE_EXP2_META_KEY
 from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
 from .gathered_launch import gathered_launch_compatible
@@ -82,6 +85,7 @@ from .math_templates import argreduce_candidate_expr
 from .math_templates import nan_extremum_expr
 from .packet_flush_names import streaming_store_rendered
 from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
+from .pdl_release import CUTE_PDL_SPREAD_KEY
 from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
@@ -102,6 +106,7 @@ from .state import new_env_state
 from .target_facts import validate_grid_yz
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from .tcgen05_prologue import ALTERNATE_PROLOGUE_IMPORT
 from .tcgen05_prologue import PROLOGUE_RUNTIME_IMPORT
@@ -163,6 +168,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import TileStrategy
     from ..tile_strategy import VecLaneWrapper
     from .attention_plan import AttentionScorePlan
+    from .cute_mma import _CuteMmaNode
     from .device_state import CuteDeviceFunctionState
     from .lane_loops.statements import LanePlacement
     from .lane_loops.statements import LaneScope
@@ -172,7 +178,11 @@ if TYPE_CHECKING:
     InductorOpOverrides = OpsHandler[Any]
 
 # Integer dtypes narrower than the Int32 the DSL gives a Python int.
-_NARROW_INTEGER_DTYPES = (torch.int8, torch.int16, torch.uint8)
+_NARROW_INTEGER_DTYPES = (torch.int8, torch.int16, torch.uint8, torch.uint16)
+# The 32-bit integer dtypes.  An operation with one of their values converts
+# an Int32 literal to the value's type; a literal outside Int32 is Int64 in
+# the DSL, which widens the operation instead.
+_INT32_WIDE_INTEGER_DTYPES = (torch.int32, torch.uint32)
 
 # Operations the ``fast_math`` setting lowers to an approximate fp32
 # instruction on this backend only (``sqrt.approx.ftz`` for the IEEE
@@ -260,21 +270,49 @@ _CUTE_ARCH_PER_THREAD_CALLS = frozenset(
 )
 # Helion's kernel-side helpers a thread calls on its own; the others
 # (``_cute_grouped_reduce_*``, ``_cute_resident_*``, the rank-1 and tcgen05
-# paths) combine or stage values across threads.
+# paths) combine or stage values across threads.  ``_cute_constant_bits``
+# is called by the trace, with a constant of the config
+# (``handler_ops.config_constant_in_dtype``).
 _CUTE_PER_THREAD_HELPERS = frozenset(
     {
         "_cute_argreduce_index",
         "_cute_atomic_max_float32",
         "_cute_atomic_min_float32",
+        "_cute_constant_bits",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_bf16_roundtrip_f32x2",
+        "_cute_erf_exact_f32x2",
         "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
         "_cute_gelu_tanh_exact_f32x2",
         "_cute_log1p_exact_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
         "_cute_silu_exact_f32x2",
+        "_cute_stg_v2_f32",
         "_cute_tanh_exact_f32x2",
+        "_cute_ctc_ldg_u32",
+        "_cute_ctc_ldg_u32x2",
+        "_cute_ctc_ldg_u32x4",
+        "_cute_ctc_ldg_f32x4_to_e4m3x4",
+        "_cute_ctc_ldg_f32x2_to_bf16x2",
+        "_cute_ctc_ldg_f32x2_to_fp16x2",
+        "_cute_ctc_stg_u32x4",
+        "_cute_i8x8_to_bf16x8",
+        "_cute_i8x16_to_bf16x16",
+        "_cute_u4sym_x8_to_bf16x8",
+        "_cute_u4sym_x16_to_bf16x16",
+        "_cute_u4_x8_to_bf16x8_bias128",
+        "_cute_u4_x16_to_bf16x16_bias128",
+        "_cute_e4m3x8_to_f32x8",
+        "_cute_e4m3x16_to_f32x16",
+        "_cute_f32x8_to_bf16x8",
+        "_cute_ldsm_x2_trans_b8",
+        "_cute_i8x4_word_to_bf16x4",
+        "_cute_e4m3x4_word_to_f32x4",
+        "_cute_bf16x4_to_i32x2",
+        "_cute_tmem_st_16x256b_x2",
+        "_cute_cpasync_bulk_s2cluster",
     }
 )
 # The ``cute`` entry points through which a body partitions a tile across
@@ -632,6 +670,26 @@ def _pointwise_grid_thread_dims(
     return dims[0], dims[1], dims[2]
 
 
+def _padded_operand_mma_admitted(fn: DeviceFunction, candidate: _CuteMmaNode) -> bool:
+    """Whether a candidate's resolved ``(bm, bn, bk)`` passes the pure-TMA
+    tcgen05 gate when it requires pure tcgen05 TMA (bounds-padded,
+    hierarchical-K, or singleton-0 operand/output view)."""
+    from .cute_mma import _tcgen05_padded_operand_planned
+
+    if not candidate.operands.requires_pure_tma_tcgen05:
+        return True
+    op = candidate.operands
+    bm = fn.resolved_block_size(op.m_block_id)
+    bn = fn.resolved_block_size(op.n_block_id)
+    bk = fn.resolved_block_size(op.k_block_id)
+    return (
+        isinstance(bm, int)
+        and isinstance(bn, int)
+        and isinstance(bk, int)
+        and _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=bk)
+    )
+
+
 def _detect_mma_loop(
     fn: DeviceFunction,
     block_ids: list[int],
@@ -649,6 +707,8 @@ def _detect_mma_loop(
     """
     from ..device_ir import ForLoopGraphInfo
     from ..host_function import HostFunction
+    from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
 
     # MMA lowering currently relies on a single grid state that carries
@@ -692,6 +752,35 @@ def _detect_mma_loop(
                 and candidate.operands.k_block_id in block_ids
                 and (candidate.with_acc or candidate.is_dot)
             ):
+                if not _padded_operand_mma_admitted(fn, candidate):
+                    continue
+                if (
+                    candidate.operands.prologue is not None
+                    or candidate.side_k_reduction is not None
+                ):
+                    bm = fn.resolved_block_size(candidate.operands.m_block_id)
+                    bn = fn.resolved_block_size(candidate.operands.n_block_id)
+                    bk = fn.resolved_block_size(candidate.operands.k_block_id)
+                    if not (
+                        isinstance(bm, int)
+                        and isinstance(bn, int)
+                        and isinstance(bk, int)
+                    ):
+                        continue
+                    if (
+                        candidate.operands.prologue is not None
+                        and not _tcgen05_operand_prologue_planned(
+                            fn, candidate, bm=bm, bn=bn, bk=bk
+                        )
+                    ):
+                        continue
+                    if (
+                        candidate.side_k_reduction is not None
+                        and not _tcgen05_side_k_reduction_planned(
+                            fn, candidate, bm=bm, bn=bn, bk=bk
+                        )
+                    ):
+                        continue
                 return True
     return False
 
@@ -904,7 +993,12 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
     from .cute_mma import _tcgen05_dual_b_planned
     from .cute_mma import _tcgen05_fp32_lowering_blocked
+    from .cute_mma import _tcgen05_grouped_dual_b_planned
+    from .cute_mma import _tcgen05_k_parts_planned
     from .cute_mma import _tcgen05_member_group_planned
+    from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_padded_operand_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -968,31 +1062,72 @@ def _detect_specialized_mma_loop(
         candidates[0][1], config, inactive_root_block_ids=inactive_root_block_ids
     )
     assert root_mn_block_ids is not None
-    root_layout = _specialized_mma_root_thread_layout(root_mn_block_ids, config)
-    if root_layout is None:
-        return False
-    (
-        bm,
-        bn,
-        root_m_threads,
-        root_n_threads,
-        root_m_threads_explicit,
-        root_n_threads_explicit,
-    ) = root_layout
+    fixed_n = candidates[0][1].operands.rhs.rhs_fixed_n
+    if fixed_n is not None:
+        from .cute_mma import _tcgen05_root_m_threads
+        from .cute_mma import _tcgen05_root_n_threads
+
+        bm_raw = env.block_sizes[root_mn_block_ids[0]].from_config(config)
+        if not isinstance(bm_raw, int):
+            return False
+        if fixed_n.tiled_n_block_id is not None:
+            bn_raw = env.block_sizes[fixed_n.tiled_n_block_id].from_config(config)
+            if not isinstance(bn_raw, int):
+                return False
+            bm, bn = bm_raw, 2 * bn_raw
+        else:
+            bm, bn = bm_raw, fixed_n.width
+        m_req = env.config_spec.num_threads.config_get(
+            config.num_threads, root_mn_block_ids[0], 0
+        )
+        n_req = (
+            env.config_spec.num_threads.config_get(
+                config.num_threads, root_mn_block_ids[1], 0
+            )
+            if root_mn_block_ids[1] >= 0
+            else 0
+        )
+        root_m_threads_explicit = m_req > 0
+        root_n_threads_explicit = n_req > 0
+        root_m_threads = m_req if m_req > 0 else _tcgen05_root_m_threads(bm, bn)
+        root_n_threads = n_req if n_req > 0 else _tcgen05_root_n_threads(bn)
+    else:
+        root_layout = _specialized_mma_root_thread_layout(root_mn_block_ids, config)
+        if root_layout is None:
+            return False
+        (
+            bm,
+            bn,
+            root_m_threads,
+            root_n_threads,
+            root_m_threads_explicit,
+            root_n_threads_explicit,
+        ) = root_layout
     (bk,) = block_sizes
     if not isinstance(bk, int):
         return False
     # Ragged batched tiles take the flat one-CTA tcgen05 pipeline (TMA
-    # zero-fill, predicated stores) or the persistent CTA pairs' TMA producer
+    # zero-fill, predicated stores) or a role-local persistent TMA producer
     # (``_ragged_batched_tcgen05_config``); the launch geometry must agree
     # with ``plan_tcgen05_pipeline``'s admission or the MMA warp never exists.
+    from .tcgen05.operand_prologue import prologue_effective_bk
+
     candidates = [
         (node, candidate)
         for node, candidate in candidates
         if not candidate.operands.has_leading_passthrough
-        or _mma_tiles_are_static_full(candidate.operands, bm=bm, bn=bn, bk=bk)
+        or _mma_tiles_are_static_full(
+            candidate.operands,
+            bm=bm,
+            bn=bn,
+            bk=prologue_effective_bk(candidate.operands.prologue, bk),
+        )
         or _ragged_batched_tcgen05_config(
-            config, candidate.operands, bm=bm, bn=bn, bk=bk
+            config,
+            candidate.operands,
+            bm=bm,
+            bn=bn,
+            bk=prologue_effective_bk(candidate.operands.prologue, bk),
         )
     ]
     if not candidates:
@@ -1009,36 +1144,93 @@ def _detect_specialized_mma_loop(
     k_subrange_in_root = k_subrange_parent is None or k_subrange_parent in root_grid_ids
     fp32_exact = not cute_fp32_dot_uses_tf32()
     for node, candidate in candidates:
+        cand_bk = prologue_effective_bk(candidate.operands.prologue, bk)
         lhs_val = candidate.operands.lhs.source_fake
+        k_parts_planned = False
+        if candidate.k_parts is not None:
+            primary_bk = fn.resolved_block_size(candidate.k_parts.primary_k_block_id)
+            if isinstance(primary_bk, int) and _tcgen05_k_parts_planned(
+                fn, candidate, bm=bm, bn=bn, bk=primary_bk
+            ):
+                if node in candidate.k_parts.absorbed_dots:
+                    continue
+                if candidate.k_parts.is_anchor_for_k_loop(node, block_ids[0]):
+                    k_parts_planned = True
+                    cand_bk = primary_bk
         mma_impl = _choose_mma_impl(
-            lhs_val.dtype,
+            candidate.operands.lhs.mma_dtype,
             # the cp.async-A kernel's 256-row tile runs 128-row subtiles
             bm=_tcgen05_cp_async_a_mma_bm(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
             ),
-            bn=2 * bn if candidate.dual_b is not None else bn,
-            bk=bk,
+            bn=2 * bn
+            if (candidate.dual_b is not None and not candidate.operands.swapped)
+            else bn,
+            bk=cand_bk,
             config=config,
             input_device=lhs_val.device,
         )
+        if (
+            candidate.k_parts is not None
+            and not k_parts_planned
+            and candidate.operands.swapped
+        ):
+            mma_impl = "universal"
+        if mma_impl == "tcgen05" and (
+            (candidate.k_parts is not None and not k_parts_planned)
+            or candidate.has_later_seeded_mma_loop
+        ):
+            mma_impl = "universal"
         if candidate.member_chains and not _tcgen05_member_group_planned(
-            fn, candidate, bm=bm, bn=bn, bk=bk
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             # A members loop runs lane-free only through its tcgen05 plan:
             # declined, its chains take the lowering they had before, over
             # the K loop's lanes.
             continue
         if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
-            fn, candidate, bm=bm, bn=bn, bk=bk
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             continue
-        if lhs_val.dtype == torch.int8 and (
+        if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
+        ):
+            continue
+        if candidate.operands.requires_pure_tma_tcgen05 and (
+            not _tcgen05_padded_operand_planned(fn, candidate, bm=bm, bn=bn, bk=cand_bk)
+            or (
+                lhs_val.dtype == torch.float32
+                and _tcgen05_fp32_lowering_blocked(
+                    fn.codegen,
+                    node,
+                    lhs_operand=candidate.operands.lhs,
+                    rhs_operand=candidate.operands.rhs,
+                    config=config,
+                )
+            )
+        ):
+            continue
+        if (
+            candidate.operands.prologue is not None
+            and not _tcgen05_operand_prologue_planned(
+                fn, candidate, bm=bm, bn=bn, bk=cand_bk
+            )
+        ):
+            continue
+        if (
+            candidate.side_k_reduction is not None
+            and not _tcgen05_side_k_reduction_planned(
+                fn, candidate, bm=bm, bn=bn, bk=cand_bk
+            )
+        ):
+            continue
+        if candidate.operands.lhs.mma_dtype == torch.int8 and (
             mma_impl != "warp" or candidate.requires_accumulator_seed
         ):
             # ``plan_tcgen05_pipeline`` declines it to the scalar path (a
             # seeded accumulator would move it to the universal atom).
             continue
-        if candidate.requires_accumulator_seed:
+        if candidate.requires_accumulator_seed and not k_parts_planned:
             if not k_loop_is_subrange and _specialized_mma_root_threads_support_impl(
                 "universal",
                 bm=bm,
@@ -1107,7 +1299,7 @@ def _detect_specialized_mma_loop(
                 candidate,
                 bm=bm,
                 bn=bn,
-                bk=bk,
+                bk=cand_bk,
                 config=config,
             ):
                 continue
@@ -1529,6 +1721,8 @@ def _loop_may_use_mma(
     """Whether the device loop over ``block_ids`` (nested for-loops included)
     has a matmul the MMA lowering admits."""
     from ..device_ir import iter_loop_graph_nodes
+    from .cute_mma import _tcgen05_operand_prologue_planned
+    from .cute_mma import _tcgen05_side_k_reduction_planned
     from .cute_mma import analyze_cute_mma_node
 
     for node in iter_loop_graph_nodes(fn, block_ids):
@@ -1538,6 +1732,33 @@ def _loop_may_use_mma(
             and not candidate.requires_scalar_fallback
             and (candidate.with_acc or candidate.is_dot)
         ):
+            if not _padded_operand_mma_admitted(fn, candidate):
+                continue
+            if (
+                candidate.operands.prologue is not None
+                or candidate.side_k_reduction is not None
+            ):
+                bm = fn.resolved_block_size(candidate.operands.m_block_id)
+                bn = fn.resolved_block_size(candidate.operands.n_block_id)
+                bk = fn.resolved_block_size(candidate.operands.k_block_id)
+                if not (
+                    isinstance(bm, int) and isinstance(bn, int) and isinstance(bk, int)
+                ):
+                    continue
+                if (
+                    candidate.operands.prologue is not None
+                    and not _tcgen05_operand_prologue_planned(
+                        fn, candidate, bm=bm, bn=bn, bk=bk
+                    )
+                ):
+                    continue
+                if (
+                    candidate.side_k_reduction is not None
+                    and not _tcgen05_side_k_reduction_planned(
+                        fn, candidate, bm=bm, bn=bn, bk=bk
+                    )
+                ):
+                    continue
             return True
     return False
 
@@ -1640,20 +1861,26 @@ class CuteBackend(Backend):
         (``pdl_searched``) and ``config`` leaves it off, at the release
         placement ``auto`` (``CUTE_PDL_RELEASE_DEFAULT``; an inert placement
         the knob-off config names, such as ``none``, would release nothing),
-        which releases a kernel without its own wait and release at entry or
-        from its last wave (``finalist_preference`` reads which off the
-        rendered module)."""
+        and with any inert ``cute_pdl_spread=True`` cleared to ``False`` so
+        turning ``cute_pdl`` on does not unexpectedly inject a shared-memory
+        occupancy pad.  ``auto`` releases a kernel without its own wait and
+        release at entry or from its last wave (``finalist_preference`` reads
+        which off the rendered module)."""
         if config.config.get("cute_pdl") is True or not cls.names_releasing_twins(
             config_spec
         ):
             return None
-        return type(config).from_dict(
-            {
-                **config.config,
-                "cute_pdl": True,
-                "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
-            }
-        )
+        overrides: dict[str, object] = {
+            "cute_pdl": True,
+            "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
+        }
+        # ``cute_pdl_spread`` is inert while ``cute_pdl`` is off; a knob-off
+        # config may carry ``cute_pdl_spread=True`` by chance, which would
+        # suddenly inject a shared-memory occupancy pad once ``cute_pdl`` turns
+        # on and distort the twin's timing.
+        if config.config.get(CUTE_PDL_SPREAD_KEY):
+            overrides[CUTE_PDL_SPREAD_KEY] = False
+        return type(config).from_dict({**config.config, **overrides})
 
     @classmethod
     def finalist_preference(cls, config: Config, source: Callable[[], str]) -> int:
@@ -1715,7 +1942,8 @@ class CuteBackend(Backend):
         the elements of its O output itself, with the streaming operator of
         its own template (``_paged_attention_io.store_output_rows``), and
         the same reader knows that kernel by the policy its call of the body
-        names.
+        names. Ragged-K grouped GEMM also follows the rule when its
+        embedded TMA output copy requests L2 evict-first.
 
         The direction is fixed, so this is a tie break with a bounded loss
         and not a claim that default stores are faster: it acts only
@@ -1829,6 +2057,16 @@ class CuteBackend(Backend):
         from .serial_row_nest import serial_row_nest
 
         return serial_row_nest(host_function)
+
+    @property
+    def float_floor_division(self) -> FloorDivision:
+        return FloorDivision.EAGER_CUDA
+
+    @property
+    def refuses_bool_power_by_loop_bool(self) -> bool:
+        # The kernel bound, and the DSL did not compile its power of two
+        # bools: the form never compiled here.
+        return True
 
     def default_final_selection_regime(self) -> str | None:
         """Finalists are timed from the CUDA activity trace (``kernel``):
@@ -1955,6 +2193,22 @@ class CuteBackend(Backend):
                 f"{TCGEN05_SPLIT_K_CONFIG_KEY} > 1 requires the flat one-CTA "
                 "tcgen05 GEMM pipeline, which this kernel did not take"
             )
+        tile_factor_val = fn.config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY, 1)
+        if (
+            isinstance(tile_factor_val, int)
+            and not isinstance(tile_factor_val, bool)
+            and tile_factor_val > 1
+            and not fn.cute_state.tcgen05.tile_factor_applied
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{TCGEN05_TILE_FACTOR_CONFIG_KEY} > 1 requires a tcgen05 staged "
+                "or reduction-sink epilogue, which this config did not take",
+            )
+        if fn.cute_state.lanes.vertical_chain_grid_ctas is not None:
+            return expr_from_string(
+                f"({fn.cute_state.lanes.vertical_chain_grid_ctas},)"
+            )
         grid_multiplier = fn.cute_state.lanes.launch_grid_multiplier
         item_group = fn.cute_state.lanes.attention_item_group
         if item_group != 1:
@@ -2021,8 +2275,11 @@ class CuteBackend(Backend):
         self, result: torch.fx.Node, source: torch.fx.Node, dims: tuple[int, ...]
     ) -> bool:
         from .full_reduction_owner import defer_full_logical_reduction
+        from .tcgen05.row_reduction import defer_2d_tile_reduction_sink
 
-        return defer_full_logical_reduction(result, source, dims)
+        return defer_full_logical_reduction(
+            result, source, dims
+        ) or defer_2d_tile_reduction_sink(result, source, dims)
 
     @property
     def warns_fast_math_unused(self) -> bool:
@@ -2084,6 +2341,12 @@ class CuteBackend(Backend):
     def binds_inductor_call_facts(self) -> bool:
         # The layout proofs read base residues, the dispatch guards and the
         # traced strides (``keyed_hint``, ``traced_strides_hold``).
+        return True
+
+    @property
+    def isolates_unaligned_lowering_binds(self) -> bool:
+        # Unaligned lowering examples skip runtime-only bound-base staging
+        # so they match Dynamo capture without polluting eager cache entries.
         return True
 
     def render_checked_static_aot(
@@ -2255,6 +2518,16 @@ class CuteBackend(Backend):
                 priors["cute_mma_dag"] = weighted_choice({"warp": 4.0, "off": 1.0})
         return priors
 
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        # CuTe's options change with its design: a winner that an earlier
+        # version saved and this one refuses is a cache miss, which is tuned
+        # again, rather than a config that fails every call.
+        try:
+            spec.normalized_config(config)
+        except exc.InvalidConfig:
+            return True
+        return False
+
     def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
         from .autotune.config_keys import GRID_INIT_KEY
         from .cooperative_grid_init import grid_init_schedule
@@ -2362,6 +2635,7 @@ class CuteBackend(Backend):
         from .cute_mma_dag import MMA_DAG_ATTENTION_PASS_WARPS
         from .cute_mma_dag import MMA_DAG_AUX_KEY
         from .cute_mma_dag import MMA_DAG_AUX_REGISTER
+        from .cute_mma_dag import MMA_DAG_CHAIN_GROUPS_KEY
         from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
         from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
         from .cute_mma_dag import MMA_DAG_DERIVED_KEY
@@ -2421,6 +2695,14 @@ class CuteBackend(Backend):
                 ]
             except (KeyError, IndexError):
                 return True
+        for block_id in facts.configured_blocks:
+            # The blocks the configured rdims are multiples of.
+            try:
+                sizes[block_id] = block_sizes[
+                    config_spec.block_sizes.block_id_to_index(block_id)
+                ]
+            except (KeyError, IndexError):
+                return True
         if (
             apply_mma_dag_cluster(
                 facts,
@@ -2467,6 +2749,9 @@ class CuteBackend(Backend):
                     in MMA_DAG_ATTENTION_PASS_WARPS
                     else MMA_DAG_PASS_WARPS_OFF
                 ),
+                chain_groups=cast(
+                    "int", config.config.get(MMA_DAG_CHAIN_GROUPS_KEY, 1)
+                ),
             )
             is None
         )
@@ -2480,6 +2765,7 @@ class CuteBackend(Backend):
 
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
+        from ..inductor_lowering_extra import float_power_by_a_scalar_of_both_arms
         from .aten_lowering import NumericExtremumLowering
         from .scalar_fragment_assertion import ScalarFragmentAssertionLowering
         from .static_indexing import StaticIndexLowering
@@ -2492,8 +2778,34 @@ class CuteBackend(Backend):
             return ScalarFragmentAssertionLowering(node)
         if node.target is torch.ops.aten.sort.stable:
             # CuTe's rank/fragment sorting already breaks ties by input index.
-            # Keep other backends' existing Inductor stable-sort lowering.
             return sort_lowering
+        if node.target is torch.ops.aten.ldexp.Tensor:
+            # The backend has no ``ldexp`` (a float ``x`` with an integer
+            # ``n`` raised an internal error).  With a float ``n`` or an
+            # integer ``x`` Inductor lowers the op as ``x * 2.0 ** n``, the
+            # power of a float ``n`` in the dtype of ``x``, where eager
+            # computes it in the dtype of ``n``: that did not compile, since
+            # the DSL has no ``**`` for the number base, and the backend's
+            # ``pow`` (``CuteHandlerOpOverrides.pow``) would let it through.
+            # The refusal names the product that is eager's, where there is
+            # one (``ldexp_product``).
+            x, n = (arg.meta["val"] for arg in node.args[:2])  # pyrefly: ignore [missing-attribute]
+            product = ldexp_product(x, n)
+            raise self.unsupported("torch.ldexp" + (f". {product}" if product else ""))
+        if float_power_by_a_scalar_of_both_arms(node):
+            # The DSL refused every read of such a name (a NameError of its
+            # compile), a power or not, until the branch bound each arm's
+            # number to a variable: no kernel of this backend had such a
+            # power, and it would be the ``pow`` that stands for a root.
+            # The backends that compiled the form keep their ``pow``.
+            raise self.unsupported(
+                "a float power by a scalar that both arms of a branch of the "
+                "device loop assign (`if c: e = a` / `else: e = b`, then "
+                "`x ** e`). PyTorch computes a power by 0.5 or -0.5 as a root, "
+                "which differs from `pow` at -0.0 and -inf, and which exponent "
+                "the name holds is known when the kernel runs. Compute the power "
+                "in each arm (`y = x ** e` in both)"
+            )
         if (lowering := super().pre_inductor_lowering(node)) is not None:
             return lowering
         if node.target in (torch.ops.aten.fmin.default, torch.ops.aten.fmax.default):
@@ -2541,12 +2853,35 @@ class CuteBackend(Backend):
         node: torch.fx.Node,
         operand_env: Mapping[torch.fx.Node, object],
     ) -> object | None:
+        from ...language import _tracing_ops
+        from ...language import memory_ops as lang_memory_ops
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
+        from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
         cute_state = cg.device_function.cute_state
+        if (
+            node in cute_state.tcgen05.prologue_suppressed_nodes
+            or node in cute_state.tcgen05.colvec_row_reduce_suppressed_root_nodes
+        ):
+            if (
+                node in cute_state.tcgen05.prologue_suppressed_nodes
+                and node.op == "call_function"
+                and node.target is _tracing_ops._if
+            ):
+                return []
+            return expr_from_string("cutlass.Float32(0.0)")
+        if node in cute_state.tcgen05.side_k_reduction_suppressed_root_nodes:
+            if node.op == "call_function" and node.target is lang_memory_ops.store:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
+            return expr_from_string("cutlass.Float32(0.0)")
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
+            staged = cute_state.tcgen05_staged_epilogue(
+                cg.device_function.codegen.codegen_graphs, node
+            )
+            if staged is not None and node in staged.owned_nodes:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
             sink = cute_state.tcgen05_row_reduction_sink(
                 cg.device_function.codegen.codegen_graphs, node
             )
@@ -2557,6 +2892,12 @@ class CuteBackend(Backend):
             )
             if scatter_sink is not None and node in scatter_sink.owned:
                 return DEFERRED_TCGEN05_ROW_SCATTER
+        if node.meta.get(TCGEN05_2D_SINK_OWNER_KEY) is not None:
+            raise exc.BackendUnsupported(
+                self.name,
+                "multi-dimensional 2-D tile reduction was deferred for a "
+                "tcgen05 matmul epilogue sink that did not claim it",
+            )
         if cute_state.has_tcgen05_fragment_epilogue_plan:
             if cute_state.is_deferred_tcgen05_fragment_epilogue_node(node):
                 return DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
@@ -2796,6 +3137,8 @@ class CuteBackend(Backend):
     ) -> bool:
         # Detect MMA-compatible K-loops: device loops containing addmm/mm
         # with float16/bfloat16 operands.
+        from .cute_simt_gemv import detect_simt_gemv
+        from .cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
         from .cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
         from .cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
         from .cute_warp_mma_gemm import detect_warp_mma_gemm
@@ -2806,6 +3149,8 @@ class CuteBackend(Backend):
             # a kernel that is not the plain GEMM it lowers fails
             # closed with the reason instead of running tcgen05.
             return detect_warp_mma_gemm(fn, block_ids, config=config)
+        if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_SIMT_GEMV:
+            return detect_simt_gemv(fn, block_ids, config=config)
         if _detect_attention_mma_loop(fn, block_ids, config=config):
             # Fused tcgen05 flash-attention: suppress synthetic lane
             # loops (mma_mode) and run a single 128-thread warpgroup
@@ -2849,9 +3194,17 @@ class CuteBackend(Backend):
 
         env = CompileEnvironment.current()
         m_axis = block_ids.index(specialized_mma_plan.m_block_id)
-        n_axis = block_ids.index(specialized_mma_plan.n_block_id)
+        n_axis = (
+            block_ids.index(specialized_mma_plan.n_block_id)
+            if specialized_mma_plan.n_block_id >= 0
+            else None
+        )
         m_block_size = block_sizes[m_axis]
-        n_block_size = block_sizes[n_axis]
+        n_block_size = (
+            specialized_mma_plan.fixed_n_width
+            if specialized_mma_plan.fixed_n_width is not None
+            else (block_sizes[n_axis] if n_axis is not None else None)
+        )
         # The generic SIMT budget above can resolve an automatic
         # M axis before this specialized plan is known. Preserve
         # the original auto setting: that temporary width is not
@@ -2868,18 +3221,28 @@ class CuteBackend(Backend):
             and isinstance(n_block_size, int)
             else num_threads_config[m_axis]
         )
-        root_n_threads = (
-            _tcgen05_root_n_threads(
-                int(n_block_size),
-                epi_warp_groups=launch_epi_warp_groups_knob(config),
-            )
-            if original_num_threads_config[n_axis] == 0
-            and isinstance(n_block_size, int)
-            else num_threads_config[n_axis]
-        )
         result = list(num_threads_config)
         result[m_axis] = root_m_threads
-        result[n_axis] = root_n_threads
+        if n_axis is not None:
+            root_n_threads = (
+                _tcgen05_root_n_threads(
+                    int(n_block_size),
+                    epi_warp_groups=launch_epi_warp_groups_knob(config),
+                )
+                if original_num_threads_config[n_axis] == 0
+                and isinstance(n_block_size, int)
+                else num_threads_config[n_axis]
+            )
+            if (
+                env.config_spec.tcgen05.prologue_active
+                and original_num_threads_config[n_axis] == 0
+                and isinstance(n_block_size, int)
+            ):
+                # Operand prologues launch up to 16 warps (4 epi + 4 ctrl + up to 8
+                # transform warps); widen the auto SIMT N axis to 16 so the final
+                # compact launch check never rejects a 12- or 16-warp role launch.
+                root_n_threads = min(int(n_block_size), max(root_n_threads, 16))
+            result[n_axis] = root_n_threads
         return result
 
     def free_iota_reductions(
@@ -2901,15 +3264,15 @@ class CuteBackend(Backend):
             are independent and compile to a more efficient layout on
             the CuTe backend.
           * ``stage_unaligned_matmul_operands`` pads matmul operands whose
-            strides fail the TensorMap proof through a host copy so the
-            tcgen05 pipeline keeps its TMA producers.
+            strides or bound base pointers fail the TensorMap proof through
+            a host copy so the tcgen05 pipeline keeps its TMA producers.
         """
+        from ..compile_environment import CompileEnvironment
         from .online_to_3pass import rewrite_online_to_3pass
 
-        rewritten = rewrite_online_to_3pass(hf)
-        from ..compile_environment import CompileEnvironment
-
-        plan = cute_env_state(CompileEnvironment.current()).fission_plan
+        state = cute_env_state(CompileEnvironment.current())
+        rewritten = rewrite_online_to_3pass(hf, state=state)
+        plan = state.fission_plan
         if plan is not None:
             from .materialized_fission import apply_materialized_fission
 
@@ -2992,6 +3355,7 @@ class CuteBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..device_ir import RootGraphInfo
+        from ..packed_values import refuse_packed_operations
         from .block_scaled_mma import plan_block_scaled
         from .chunk_prepare import plan_chunk_prepare
         from .chunk_recurrence import plan_chunk_recurrence
@@ -3011,6 +3375,7 @@ class CuteBackend(Backend):
         )
         from .view_subtile import annotate_view_subtiles
 
+        refuse_packed_operations(graphs, self.name)
         device_function = DeviceFunction.current()
         # The marks depend on the graphs and the target only, so every config
         # lowers the marked exps alike, whichever planner below takes the root.
@@ -3071,10 +3436,10 @@ class CuteBackend(Backend):
         )
         if device_function.cute_state.root_plans.nvfp4_attention_plan is not None:
             return
-        from .bf16_kv_attention_sm120 import plan_bf16_kv_attention_sm120
+        from .bf16_kv_attention import plan_bf16_kv_attention
 
         device_function.cute_state.root_plans.bf16_kv_attention_plan = (
-            plan_bf16_kv_attention_sm120(graphs)
+            plan_bf16_kv_attention(graphs)
         )
         if device_function.cute_state.root_plans.bf16_kv_attention_plan is not None:
             return
@@ -3325,7 +3690,9 @@ class CuteBackend(Backend):
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
     ) -> list[Config]:
+        from .autotune.heuristics import CuteCollectiveMatmulHeuristic
         from .autotune.heuristics import postprocess_seed_configs
+        from .autotune.heuristics.cute_matmul_lead_seeds import mark_matmul_lead_seeds
         from .pdl_ops import config_conflicts_with_required_owner
         from .scalar_fragment_assertion import requires_assertion_owner
 
@@ -3348,12 +3715,24 @@ class CuteBackend(Backend):
             from .tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
             from .tcgen05_config.surface import scalar_offset_pair_config
 
-            return [
+            configs = [
                 type(seed).from_dict({**seed.config, GROUPED_SPECIALIZED_INT: True})
                 if scalar_offset_pair_config(spec.tcgen05, seed.config)
                 else seed
                 for seed in configs
             ]
+        # Last of the filters: the gathered pipeline's knobs open on the
+        # gathered seeds that every step above left in the list.
+        configs = CuteCollectiveMatmulHeuristic.withhold_unproved_gathered_seeds(
+            env, device_ir, configs
+        )
+        # The list and the promoted default are final here (the filters above
+        # can drop seeds and the default, and the grouped offset pair's tag
+        # replaces the seeds it marks): which of the matmul lists' seeds
+        # lead.  (A seed that the heuristics' postprocessing names as it
+        # appends it, the two-group GELU seed, was named ahead of the
+        # filters.)
+        mark_matmul_lead_seeds(env, device_ir, configs)
         return configs
 
     def register_coverage_groups(
@@ -3377,6 +3756,11 @@ class CuteBackend(Backend):
 
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
+
+    def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        from .q4_kv_attention import check_q4_views_follow_their_storage
+
+        check_q4_views_follow_their_storage(bound, args)
 
     def guard_launches(
         self, bound: BoundKernel[Any], run: Callable[..., Any]
@@ -3530,7 +3914,7 @@ class CuteBackend(Backend):
         if dtype is torch.uint32:
             return "cutlass.Uint32"
         if dtype is torch.uint64:
-            return "cutlass.Int64"
+            return "cutlass.Uint64"
 
         raise ValueError(f"Unsupported dtype for Cute backend: {dtype}")
 
@@ -3848,6 +4232,73 @@ class CuteBackend(Backend):
     # multi-second launches). Event timing avoids charging per-launch host
     # overhead to the kernel, which the wall path does.
 
+    def default_autotuner(
+        self, bound_kernel: BoundKernel[Any]
+    ) -> tuple[str, Mapping[str, object]] | None:
+        """At ``autotune_effort="quick"``: HeuristicSearch with the full
+        effort's budget of timed configs (``HEURISTIC_SEARCH_DEFAULTS``, 100),
+        under the time budget that ``autotune`` gives an effort below
+        ``full``. Two kinds of kernel keep LFBOTreeSearch (``None``):
+
+        - the kernel of a ``torch.distributed`` process group: HeuristicSearch
+          has not been run across real ranks;
+        - a kernel that another kernel of its sequence runs right behind
+          (``benchmark_prelude.followed_in_sequence``, the mark that
+          helion.inductor gives a kernel of a compiled graph which the next
+          kernel's first call is timed behind, or which the graph calls
+          back to back; it is set around this call
+          in the process that runs the graph and in the tuner process
+          alike, so both build the same search). LFBOTreeSearch's final
+          verification (``final_rebenchmark_best``) times the releasing twin
+          of such a kernel's fastest finalist and prefers a releasing config
+          within a wider band, because the kernel's own timing cannot see
+          what its release saves the kernel launched behind it. (A search
+          keeps ``cute_pdl`` off for a threaded resident or reload
+          reduction sequence, so a finalist that is one has no twin to
+          time.)
+          HeuristicSearch reads the mark nowhere, and no kernel of the
+          measurement behind this default carried it. A helion.inductor
+          kernel without the mark, the last or only kernel of its graph
+          among them unless the graph calls it back to back, gets the
+          answer above.
+
+        The answer chooses the search that runs, not the result a kernel
+        uses. An ordinary kernel's cache entry names neither its search nor
+        the mark (``local_cache._search_and_timing_policy_hash``; a flash
+        kernel's names the search), so a result that a search outside the
+        mark stored is a hit under it, and is used as stored, where the
+        rest of the key is the same. The key also names the kernels that a
+        search is timed behind (``BenchmarkPrelude.fingerprint``): this is
+        a graph's first kernel that was tuned on its own, or a later kernel
+        whose result was stored behind the same kernels in another graph.
+        That was so before this default as well: both searches were
+        LFBOTreeSearch then, and the entry of the one outside the mark had
+        no releasing twin either. What is new is that such an entry can be
+        HeuristicSearch's.
+
+        docs/api/autotuner.md ("The default search at quick effort on
+        CuTe") has what was measured, on B200s against LFBOTreeSearch at
+        quick effort, and what this default changes for a kernel. The
+        measured search is this one run by name at full effort, which
+        differs from the default in the effort's re-timing threshold.
+        HeuristicSearch reads it in one place, as one term of the cutoff of
+        the first readings that are read again when a search changes timers
+        (``PopulationBasedSearch._settled_reach``); the section says from
+        which readings that term decides.
+        ``HELION_AUTOTUNER=LFBOTreeSearch`` is the search that quick effort
+        ran until then.
+        """
+        from ...autotuner.benchmark_prelude import is_followed_in_sequence
+        from ...autotuner.effort_profile import HEURISTIC_SEARCH_DEFAULTS
+
+        if (
+            bound_kernel.settings.autotune_effort != "quick"
+            or bound_kernel.env.process_group_name is not None
+            or is_followed_in_sequence()
+        ):
+            return None
+        return "HeuristicSearch", dataclasses.asdict(HEURISTIC_SEARCH_DEFAULTS)
+
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],
@@ -3911,6 +4362,7 @@ class CuteBackend(Backend):
             "_default_cute_launcher": "from helion.runtime import default_cute_launcher as _default_cute_launcher",
             "_cute_check_held_grouped_call": "from helion._compiler.cute.host_values import check_held_grouped_call as _cute_check_held_grouped_call",
             "_cute_checked_block_dims": "from helion._compiler.cute.thread_budget import checked_thread_block_dims as _cute_checked_block_dims",
+            "_cute_constant_bits": "from helion._compiler.cute.dtypes import constant_bits as _cute_constant_bits",
             "_next_power_of_2": "from helion._utils import next_power_of_2 as _next_power_of_2",
             "_cute_argreduce_index": "from helion._compiler.cute.reduce_helpers import _cute_argreduce_index",
             "_cute_nan_max": "from helion._compiler.cute.reduce_helpers import _cute_nan_max",
@@ -3933,9 +4385,85 @@ class CuteBackend(Backend):
                 "select_small_alloc_class as _cute_select_small_alloc_class"
             ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
+            "_cute_erf_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "erf_exact_f32x2 as _cute_erf_exact_f32x2"
+            ),
             "_cute_exp_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "exp_exact_f32x2 as _cute_exp_exact_f32x2"
+            ),
+            "_cute_stg_v2_f32": (
+                "from helion._compiler.cute.device.ptx import "
+                "stg_v2_f32 as _cute_stg_v2_f32"
+            ),
+            "_cute_i8x8_to_bf16x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x8_to_bf16x8 as _cute_i8x8_to_bf16x8"
+            ),
+            "_cute_i8x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x16_to_bf16x16 as _cute_i8x16_to_bf16x16"
+            ),
+            "_cute_u4sym_x8_to_bf16x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4sym_x8_to_bf16x8 as _cute_u4sym_x8_to_bf16x8"
+            ),
+            "_cute_u4sym_x16_to_bf16x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4sym_x16_to_bf16x16 as _cute_u4sym_x16_to_bf16x16"
+            ),
+            "_cute_u4_x8_to_bf16x8_bias128": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4_x8_to_bf16x8_bias128 as _cute_u4_x8_to_bf16x8_bias128"
+            ),
+            "_cute_u4_x16_to_bf16x16_bias128": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "u4_x16_to_bf16x16_bias128 as _cute_u4_x16_to_bf16x16_bias128"
+            ),
+            "_cute_e4m3x8_to_f32x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x8_to_f32x8 as _cute_e4m3x8_to_f32x8"
+            ),
+            "_cute_e4m3x16_to_f32x16": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x16_to_f32x16 as _cute_e4m3x16_to_f32x16"
+            ),
+            "_cute_f32x8_to_bf16x8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "f32x8_to_bf16x8 as _cute_f32x8_to_bf16x8"
+            ),
+            "_cute_ldsm_x2_trans_b8": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "ldsm_x2_trans_b8 as _cute_ldsm_x2_trans_b8"
+            ),
+            "_cute_i8x4_word_to_bf16x4": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "i8x4_word_to_bf16x4 as _cute_i8x4_word_to_bf16x4"
+            ),
+            "_cute_e4m3x4_word_to_f32x4": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "e4m3x4_word_to_f32x4 as _cute_e4m3x4_word_to_f32x4"
+            ),
+            "_cute_bf16x4_to_i32x2": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "bf16x4_to_i32x2 as _cute_bf16x4_to_i32x2"
+            ),
+            "_cute_tmem_st_16x256b_x2": (
+                "from helion._compiler.cute.tcgen05.prologue_math import "
+                "tmem_st_16x256b_x2 as _cute_tmem_st_16x256b_x2"
+            ),
+            "_cute_cpasync_bulk_s2cluster": (
+                "from helion._compiler.cute._flash_runtime import "
+                "cpasync_bulk_s2cluster as _cute_cpasync_bulk_s2cluster"
+            ),
+            "_cute_tma_l2_evict_first": (
+                "from helion._compiler.cute.device.ptx import "
+                "l2_policy_evict_first as _cute_tma_l2_evict_first"
+            ),
+            "_cute_tma_l2_evict_last": (
+                "from helion._compiler.cute.device.ptx import "
+                "l2_policy_evict_last as _cute_tma_l2_evict_last"
             ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -3952,6 +4480,10 @@ class CuteBackend(Backend):
             "_cute_sigmoid_approx_ftz_f32": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "sigmoid_approx_ftz_f32 as _cute_sigmoid_approx_ftz_f32"
+            ),
+            "_cute_bf16_roundtrip_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2"
             ),
             "_cute_silu_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -3973,8 +4505,12 @@ class CuteBackend(Backend):
             "_cute_ring_lds_b32": "from helion._compiler.cute._mma_dag_runtime import lds_b32 as _cute_ring_lds_b32",
             "_cute_ring_lds_f32": "from helion._compiler.cute._flash_row_mma_runtime import lds_f32 as _cute_ring_lds_f32",
             "_cute_ring_sts_f32": "from helion._compiler.cute._flash_row_mma_runtime import sts_f32 as _cute_ring_sts_f32",
+            "_cute_lds_v2_b32": "from helion._compiler.cute._warp_mma_runtime import lds_v2_b32 as _cute_lds_v2_b32",
             "_cute_lds_v4_b32": "from helion._compiler.cute._warp_mma_runtime import lds_v4_b32 as _cute_lds_v4_b32",
             "_cute_sts_v4_b32": "from helion._compiler.cute._warp_mma_runtime import sts_v4_b32 as _cute_sts_v4_b32",
+            "_cute_mask_bool_zero_true_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_bool_zero_true_u4_b16 as _cute_mask_bool_zero_true_u4_b16",
+            "_cute_mask_bool_zero_false_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_bool_zero_false_u4_b16 as _cute_mask_bool_zero_false_u4_b16",
+            "_cute_mask_range_u4_b16": "from helion._compiler.cute._warp_mma_runtime import mask_range_u4_b16 as _cute_mask_range_u4_b16",
             "_cute_grouped_reduce_shared_tree": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_tree",
             "_cute_grouped_reduce_shared_two_stage": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_two_stage",
             "_cute_grouped_reduce_shared_two_stage_fragment": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_shared_two_stage_fragment",
@@ -4003,6 +4539,10 @@ class CuteBackend(Backend):
             "_cute_grouped_reduce_cluster_warp_online_pair": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster_warp_online_pair",
             "_cute_grouped_reduce_cluster_online_pair": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster_online_pair",
             "_cute_store_shared_remote_x4": "from helion._compiler.cute.cluster_helpers import store_shared_remote_x4 as _cute_store_shared_remote_x4",
+            "_cute_cluster_load_remote_f32": "from helion._compiler.cute.cluster_helpers import load_shared_remote_f32 as _cute_cluster_load_remote_f32",
+            "_cute_fence_release_shared_cluster": "from helion._compiler.cute.cluster_helpers import fence_release_shared_cluster as _cute_fence_release_shared_cluster",
+            "_cute_mbar_arrive_relaxed_cluster": "from helion._compiler.cute.cluster_helpers import mbar_arrive_relaxed_cluster as _cute_mbar_arrive_relaxed_cluster",
+            "_cute_mbar_wait_shared_cluster": "from helion._compiler.cute.cluster_helpers import mbar_wait_shared_cluster as _cute_mbar_wait_shared_cluster",
             "_cute_issue_clc_query_nomulticast": "from helion._compiler.cute.clc_helpers import issue_clc_query_nomulticast as _cute_issue_clc_query_nomulticast",
             "_cute_python_mod": "from helion._compiler.cute.integer_helpers import python_mod as _cute_python_mod",
             "_cute_flex_tanh": "from helion._compiler.cute.flex_score_mod_runtime import tanh_f32 as _cute_flex_tanh",
@@ -4034,6 +4574,9 @@ class CuteBackend(Backend):
             "_cute_store_fp8e4m3fn_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_fp8e4m3fn_vec_l2_evict_last as _cute_store_fp8e4m3fn_vec_l2_evict_last",
             "_cute_store_fp8e5m2_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_fp8e5m2_vec_l2_evict_last as _cute_store_fp8e5m2_vec_l2_evict_last",
             "_cute_store_u32_vec": "from helion._compiler.cute.vec_utils import store_u32_vec as _cute_store_u32_vec",
+            "_cute_store_u64_vec": "from helion._compiler.cute.vec_utils import store_u64_vec as _cute_store_u64_vec",
+            "_cute_store_u64_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_u64_vec_l2_evict_last as _cute_store_u64_vec_l2_evict_last",
+            "_cute_store_u64_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_u64_vec_streaming as _cute_store_u64_vec_streaming",
             "_cute_red_add_f32_vec": "from helion._compiler.cute.vec_utils import red_add_f32_vec as _cute_red_add_f32_vec",
             "_cute_red_add_f16_vec": "from helion._compiler.cute.vec_utils import red_add_f16_vec as _cute_red_add_f16_vec",
             "_cute_red_add_bf16_vec": "from helion._compiler.cute.vec_utils import red_add_bf16_vec as _cute_red_add_bf16_vec",
@@ -4057,6 +4600,13 @@ class CuteBackend(Backend):
             "_cute_store_u32x4_l2_evict_last": "from helion._compiler.cute.l2_policy import store_u32x4_l2_evict_last as _cute_store_u32x4_l2_evict_last",
             "_cute_store_u16x8_streaming": "from helion._compiler.cute.l2_policy import store_u16x8_streaming as _cute_store_u16x8_streaming",
             "_cute_store_u32x4_streaming": "from helion._compiler.cute.l2_policy import store_u32x4_streaming as _cute_store_u32x4_streaming",
+            "_cute_ctc_stg_u32x4": "from helion._compiler.cute.l2_policy import store_u32x4 as _cute_ctc_stg_u32x4",
+            "_cute_ctc_ldg_u32": "from helion._compiler.cute.l2_policy import load_u32_evict_first as _cute_ctc_ldg_u32",
+            "_cute_ctc_ldg_u32x2": "from helion._compiler.cute.l2_policy import load_u32x2_evict_first as _cute_ctc_ldg_u32x2",
+            "_cute_ctc_ldg_u32x4": "from helion._compiler.cute.l2_policy import load_u32x4_evict_first as _cute_ctc_ldg_u32x4",
+            "_cute_ctc_ldg_f32x4_to_e4m3x4": "from helion._compiler.cute.l2_policy import load_f32x4_to_e4m3x4_evict_first as _cute_ctc_ldg_f32x4_to_e4m3x4",
+            "_cute_ctc_ldg_f32x2_to_bf16x2": "from helion._compiler.cute.l2_policy import load_f32x2_to_bf16x2_evict_first as _cute_ctc_ldg_f32x2_to_bf16x2",
+            "_cute_ctc_ldg_f32x2_to_fp16x2": "from helion._compiler.cute.l2_policy import load_f32x2_to_fp16x2_evict_first as _cute_ctc_ldg_f32x2_to_fp16x2",
             "_cute_store_fp8e4m3fn_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e4m3fn_vec_streaming as _cute_store_fp8e4m3fn_vec_streaming",
             "_cute_store_fp8e5m2_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e5m2_vec_streaming as _cute_store_fp8e5m2_vec_streaming",
             "_cute_toolkit_grid_sync": "from helion._compiler.cute.cooperative_grid_op import toolkit_grid_sync as _cute_toolkit_grid_sync",
@@ -4075,9 +4625,16 @@ class CuteBackend(Backend):
             "_cute_exp_f32x2_parts": "from helion._compiler.cute.device.ptx import exp_f32x2_parts as _cute_exp_f32x2_parts",
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",
             "_cute_copysign": "from helion._compiler.cute.copysign import copysign as _cute_copysign",
+            "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",
             "_cute_atomic_warp_fetch_add_int32": "from helion._compiler.cute.warp_atomic_runtime import warp_fetch_add_int32 as _cute_atomic_warp_fetch_add_int32",
+            "_cute_ld_acquire_gpu_u32": "from helion._compiler.cute.device.ptx import ld_acquire_gpu_u32 as _cute_ld_acquire_gpu_u32",
+            "_cute_st_release_gpu_u32": "from helion._compiler.cute.device.ptx import st_release_gpu_u32 as _cute_st_release_gpu_u32",
+            "_cute_st_relaxed_gpu_u32": "from helion._compiler.cute.device.ptx import st_relaxed_gpu_u32 as _cute_st_relaxed_gpu_u32",
+            "_cute_atom_add_acq_rel_gpu_u32": "from helion._compiler.cute.device.ptx import atom_add_acq_rel_gpu_u32 as _cute_atom_add_acq_rel_gpu_u32",
+            "_cute_ld_relaxed_gpu_f32": "from helion._compiler.cute.device.ptx import ld_relaxed_gpu_f32 as _cute_ld_relaxed_gpu_f32",
+            "_cute_st_relaxed_gpu_f32": "from helion._compiler.cute.device.ptx import st_relaxed_gpu_f32 as _cute_st_relaxed_gpu_f32",
         }
 
     def flat_tile_coordinate_expr(
@@ -4197,15 +4754,27 @@ class CuteBackend(Backend):
                 # range. Eager first converts the scalar to the tensor dtype,
                 # wrapping it (x_uint8 % -7 divides by 249). Comparisons need
                 # this before promotion: int32(0) < 2**31 compares against
-                # -2**31, rather than widening both operands to Int64.
+                # -2**31, rather than widening both operands to Int64, and
+                # uint32(0) == 2**32 is true. So does arithmetic: an Int64
+                # literal makes x_uint32 * 4294967295 an Int64 product.
+                # A kernel whose unsigned pointer-table members keep their
+                # signed words (``uses_unsigned_member_values``) keeps those
+                # words' uint32 literals as below.
+                member_values = (
+                    dtype is torch.uint32
+                    and cute_env_state(
+                        CompileEnvironment.current()
+                    ).uses_unsigned_member_values
+                )
                 if isinstance(value, int) and (
                     dtype in _NARROW_INTEGER_DTYPES
-                    or (dtype == torch.int32 and not -(2**31) <= value < 2**31)
                     or (
-                        dtype is torch.uint32
-                        and cute_env_state(
-                            CompileEnvironment.current()
-                        ).uses_unsigned_member_values
+                        dtype in _INT32_WIDE_INTEGER_DTYPES
+                        and not member_values
+                        and not -(2**31) <= value < 2**31
+                    )
+                    or (
+                        member_values
                         and not 0 <= value < 2**31
                         and (expected := CuteDSLOpOverrides._expected_tensor_val())
                         is not None
@@ -4216,20 +4785,9 @@ class CuteBackend(Backend):
                     value &= (1 << bits) - 1
                     if dtype.is_signed and value >= 1 << (bits - 1):
                         value -= 1 << bits
-                    if dtype is torch.uint32:
-                        # Inductor's CuTe cast helper falls back to the bare
-                        # Python integer for uint32, which the DSL can widen
-                        # to Int64 before comparing a native Int32 word.
-                        return f"cutlass.Uint32({value})"
-                    return CuteDSLOpOverrides._cast_expr(repr(value), dtype)
-                if (
-                    dtype is torch.uint32
-                    and cute_env_state(
-                        CompileEnvironment.current()
-                    ).uses_unsigned_member_values
-                    and type(value) is int
-                    and not 0 <= value < 2**31
-                ):
+                    # Inductor's table of DSL types has no uint32.
+                    return f"{self.dtype_str(dtype)}({value!r})"
+                if member_values and type(value) is int and not 0 <= value < 2**31:
                     # Keep the former arithmetic carrier at subsequent raw
                     # joins. A literal that originally needed Int64 can hold
                     # every wrapped uint32 value in that same signed type.
@@ -4241,6 +4799,22 @@ class CuteBackend(Backend):
                     return CuteDSLOpOverrides._cast_expr(
                         self.scalar_literal_expr(value), dtype
                     )
+                if type(value) is float and dtype in (
+                    torch.float32,
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    # Beside numbers alone the DSL computes with the double.
+                    from ..device_function import DeviceFunction
+                    from ..device_function import NoCurrentFunction
+                    from .handler_ops import number_operand_in_fp32
+
+                    try:
+                        device_function = DeviceFunction.current()
+                    except NoCurrentFunction:
+                        pass
+                    else:
+                        value = number_operand_in_fp32(value, device_function, dtype)
                 return CuteDSLOpOverrides.constant(value, dtype)
 
             @staticmethod
@@ -4254,6 +4828,25 @@ class CuteBackend(Backend):
 
                 node = V.current_node
                 expected = CuteDSLOpOverrides._expected_tensor_val()
+                if isinstance(node, torch.fx.Node):
+                    # A product of numbers in a power that eager multiplies
+                    # out is rounded to the dtype, as eager rounds each one.
+                    from ..device_function import DeviceFunction
+                    from ..device_function import NoCurrentFunction
+                    from .handler_ops import product_in_a_power_of_a_number
+
+                    try:
+                        device_function = DeviceFunction.current()
+                    except NoCurrentFunction:
+                        pass
+                    else:
+                        product = product_in_a_power_of_a_number(
+                            node, str(a), str(b), device_function
+                        )
+                        if product is not None:
+                            return CuteDSLOpOverrides._apply_binary_op(
+                                a, b, ast.unparse(product)
+                            )
                 if (
                     not HelionCuteDSLOpOverrides._fastmath_on()
                     and isinstance(node, torch.fx.Node)
@@ -4283,6 +4876,66 @@ class CuteBackend(Backend):
                         a, b, FP32_MULTIPLY_ROUNDING_EXPR
                     )
                 return CuteDSLOpOverrides.mul(a, b)
+
+            @staticmethod
+            def _computation_dtype() -> tuple[torch.fx.Node | None, torch.dtype | None]:
+                """The FX node being lowered and the dtype it computes in
+                (``division_dtype``, which is not about divisions only):
+                fp32 for a compound operation of 16-bit floats, which is
+                lowered on operands widened to fp32
+                (``compound_sixteen_bit_dtype``).  ``(None, None)`` outside
+                a node."""
+                from torch._inductor.virtualized import V
+
+                from ..inductor_lowering import computes_in_fp32
+                from ..inductor_lowering import division_dtype
+
+                node = V.current_node
+                if not isinstance(node, torch.fx.Node):
+                    return None, None
+                if computes_in_fp32(node):
+                    return node, torch.float32
+                return node, division_dtype(node)
+
+            @staticmethod
+            # pyrefly: ignore [bad-override]
+            def mul_rn(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
+                """The product a lowering rounds before it uses it, for a
+                node that computes in fp32 or fp64.
+
+                ``ops.mul_rn`` is the product of ``torch.addcmul`` with a
+                ``value`` other than 1, ``fma(value, mul_rn(y, z), x)``:
+                eager rounds ``y * z`` and fuses the scaling with the sum.
+                The base lowering is a plain ``*``, which the device compiler
+                may fuse instead: NVVM folds ``fma(-1, y * z, x)`` to
+                ``x - y * z`` and contracts that into ``fma(-y, z, x)``, the
+                unrounded product.  ``mul.rn`` is not contracted.
+
+                As for ``fma``, the dtype is the one the node computes in.
+                ``fast_math`` keeps the plain product, and so does a floor
+                division's product with a host scalar's reciprocal, which
+                NVVM leaves as it is (its quotients are eager's on a B200).
+                """
+                from ..inductor_lowering import rounds_its_quotient
+                from .scalar_recipe_rounding import FP32_MULTIPLY_ROUNDING_EXPR
+
+                node, dtype = HelionCuteDSLOpOverrides._computation_dtype()
+                if (
+                    HelionCuteDSLOpOverrides._fastmath_on()
+                    or dtype not in (torch.float32, torch.float64)
+                    or (node is not None and rounds_its_quotient(node))
+                ):
+                    return HelionCuteDSLOpOverrides.mul(a, b)
+                if dtype == torch.float32:
+                    return CuteDSLOpOverrides._apply_binary_op(
+                        a, b, FP32_MULTIPLY_ROUNDING_EXPR
+                    )
+                return CuteDSLOpOverrides._apply_binary_op(
+                    a,
+                    b,
+                    "cute.math.mul(cutlass.Float64({a}), cutlass.Float64({b}), "
+                    "rounding=cute.math.RoundingMode.NEAREST_EVEN)",
+                )
 
             @staticmethod
             def _unary_math(x: CuteDSLArg, name: str) -> CuteDSLArg:
@@ -4390,6 +5043,22 @@ class CuteBackend(Backend):
                 )
 
             @staticmethod
+            # pyrefly: ignore [bad-override]
+            def hypot(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
+                # CuTe DSL has no hypot.  The helper is the CUDA math
+                # library's routine, eager's, in the compute type; a 16-bit
+                # result is its fp32 result rounded (FP32_FALLBACK_OPS_BINARY).
+                expected = CuteDSLOpOverrides._expected_tensor_val()
+                result_dtype = expected.dtype if expected is not None else None
+                dtype = upcast_compute_type(result_dtype or torch.float32)
+                return CuteDSLOpOverrides._apply_binary_op(
+                    a,
+                    b,
+                    f"_cute_hypot({CuteDSLOpOverrides._cast_expr('{a}', dtype)}, "
+                    f"{CuteDSLOpOverrides._cast_expr('{b}', dtype)})",
+                )
+
+            @staticmethod
             def erf(x: CuteDSLArg) -> CuteDSLArg:
                 return HelionCuteDSLOpOverrides._unary_math(x, "erf")
 
@@ -4470,24 +5139,29 @@ class CuteBackend(Backend):
                   rounded to fp32 (eager CUDA's result).  In fp64 neither
                   scalar is rounded: it is the fma, eager's result, where
                   the folded sum would add the rounded product.
+
+                A compound operation of 16-bit floats is no 16-bit
+                computation: its lowering widens the operands to fp32 and
+                rounds the fp32 result (``compound_sixteen_bit_dtype``), so
+                the fma of ``torch.addcmul(x, y, z, value=0.5)`` or of
+                ``torch.addcdiv`` with a value is the fp32 one, as in
+                eager's kernels.
                 """
-                from torch._inductor.virtualized import V
-
-                from ..inductor_lowering import division_dtype
-
-                node = V.current_node
-                dtype = (
-                    division_dtype(node) if isinstance(node, torch.fx.Node) else None
-                )
+                node, dtype = HelionCuteDSLOpOverrides._computation_dtype()
                 # A Python scalar as the second argument is ``add``'s
                 # ``other``, beside its scalar ``alpha``: the other nodes
-                # that reach ``ops.fma`` take tensors there.
+                # that reach ``ops.fma`` take tensors there.  With a scalar
+                # kernel argument for ``alpha`` (``torch.sub(x, 2.5,
+                # alpha=s)``) nothing is folded.
                 if (
-                    dtype is None
+                    node is None
+                    or dtype is None
                     or dtype not in (torch.float32, torch.float64)
                     or (
                         dtype == torch.float32
                         and isinstance(node.args[1], (int, float))
+                        and isinstance(node.kwargs.get("alpha", 1), (int, float))
+                        and not isinstance(node.args[-1], torch.fx.Node)
                     )
                 ):
                     # pyrefly: ignore [bad-argument-type]
@@ -4616,6 +5290,7 @@ class CuteBackend(Backend):
                 from ..inductor_lowering import division_dtype
                 from ..inductor_lowering import rounds_its_quotient
 
+                b = HelionCuteDSLOpOverrides._zero_divisor_of_numbers(a, b)
                 node = V.current_node
                 dtype = (
                     division_dtype(node) if isinstance(node, torch.fx.Node) else None
@@ -4721,14 +5396,85 @@ class CuteBackend(Backend):
                 return ops.floordiv(ops.sub(a, ops.mod(a, b)), b)
 
             @staticmethod
+            def _zero_divisor_of_numbers(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
+                """``b``, the divisor of a float division or remainder of
+                ``a``, or a zero of the kernel in its place where both are
+                numbers to the DSL and ``b`` is zero: the DSL would divide
+                them itself, in Python, which raises
+                (``handler_ops.zero_divisor_of_numbers``).
+
+                The rule reads the device function's graph and statements.
+                A printer that is called for no device function (the
+                score-mod emulation of the flex attention kernels prints
+                its own graph) has neither: its divisor is left as it is."""
+                from torch._inductor.virtualized import V
+
+                from ..device_function import DeviceFunction
+                from ..device_function import NoCurrentFunction
+                from .handler_ops import zero_divisor_of_numbers
+
+                node = V.current_node
+                expected = CuteDSLOpOverrides._expected_tensor_val()
+                if (
+                    not isinstance(node, torch.fx.Node)
+                    or expected is None
+                    or not expected.dtype.is_floating_point
+                ):
+                    return b
+                try:
+                    device_function = DeviceFunction.current()
+                except NoCurrentFunction:
+                    return b
+                dividend = ast.parse(str(a), mode="eval").body
+                divisor = ast.parse(str(b), mode="eval").body
+                zero = zero_divisor_of_numbers(
+                    node, dividend, divisor, device_function, expected.dtype
+                )
+                return b if zero is None else ast.unparse(zero)
+
+            @staticmethod
+            def _remainder_of_numbers(
+                a: CuteDSLArg, b: CuteDSLArg, floored: bool = False
+            ) -> str | None:
+                """The text of the remainder of ``a`` by ``b`` where both
+                are numbers to the DSL, which would compute Python's ``%``
+                of them, with the divisor's sign and of their doubles: the
+                device's remainder, or ``floored`` ``torch.remainder``'s
+                (``handler_ops.remainder_of_numbers``).  None for values of
+                the kernel, whose ``%`` is the device's, and for a printer
+                without a device function."""
+                from torch._inductor.virtualized import V
+
+                from ..device_function import DeviceFunction
+                from ..device_function import NoCurrentFunction
+                from .handler_ops import remainder_of_numbers
+
+                node = V.current_node
+                if not isinstance(node, torch.fx.Node):
+                    return None
+                try:
+                    device_function = DeviceFunction.current()
+                except NoCurrentFunction:
+                    return None
+                dividend = ast.parse(str(a), mode="eval").body
+                divisor = ast.parse(str(b), mode="eval").body
+                return remainder_of_numbers(
+                    node, dividend, divisor, device_function, floored
+                )
+
+            @staticmethod
             def mod(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
                 b = HelionCuteDSLOpOverrides._nonzero_divisor(b)
-                return CuteDSLOpOverrides._apply_binary_op(a, b, "(({a}) % ({b}))")
+                b = HelionCuteDSLOpOverrides._zero_divisor_of_numbers(a, b)
+                text = HelionCuteDSLOpOverrides._remainder_of_numbers(a, b)
+                return CuteDSLOpOverrides._apply_binary_op(
+                    a, b, "(({a}) % ({b}))" if text is None else text
+                )
 
             @staticmethod
             # pyrefly: ignore [bad-override]
             def fmod(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
-                # CuTe DSL's % truncates like C: the result takes a's sign.
+                # ``%`` truncates like C: the result takes a's sign.
                 return HelionCuteDSLOpOverrides.mod(a, b)
 
             @staticmethod
@@ -4762,8 +5508,13 @@ class CuteBackend(Backend):
                     )
                 # A float remainder is Python-style too: a nonzero C remainder
                 # whose sign differs from the divisor's moves by one divisor.
+                # Of two numbers that is computed when the code is written:
+                # the DSL would add the divisor to the doubles.
                 from torch._inductor.virtualized import ops
 
+                number = HelionCuteDSLOpOverrides._remainder_of_numbers(a, b, True)
+                if number is not None:
+                    return CuteDSLOpOverrides._apply_binary_op(a, b, number)
                 result = ops.mod(a, b)
                 zero = ops.constant(0, torch.int32)
                 wrong_sign = ops.logical_and(
@@ -4804,7 +5555,7 @@ class CuteBackend(Backend):
         return self.uint64_expr(value)
 
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
-        return f"{dtype_str}({expr_str})"
+        return cute_cast_text(expr_str, dtype_str)
 
     def cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         from ..device_function import DeviceFunction
@@ -4822,6 +5573,20 @@ class CuteBackend(Backend):
                 ):
                     return x
         return super().cast_ast(x, target_dtype)
+
+    def pointwise_result_ast(self, node: torch.fx.Node, result: ast.AST) -> ast.AST:
+        # The DSL computes an operation of numbers alone in doubles, and its
+        # constant keeps the double under any float type.
+        from ..device_function import DeviceFunction
+        from ..device_function import NoCurrentFunction
+        from .handler_ops import number_result_in_dtype
+
+        try:
+            device_function = DeviceFunction.current()
+        except NoCurrentFunction:
+            return result
+        rounded = number_result_in_dtype(node, result, device_function)
+        return result if rounded is None else rounded
 
     def scalar_literal_expr(self, value: float | bool) -> str:
         if _is_negative_zero(value):
@@ -4849,6 +5614,18 @@ class CuteBackend(Backend):
         ):
             return x
         return self.cast_ast(x, torch.float32)
+
+    def scalar_integer_operand_ast(self, x: ast.AST) -> ast.AST:
+        # A constant of the config, and an int that the kernel's text
+        # writes, is a Python int when the kernel is traced: the DSL's cast
+        # rounds its double, where torch converts the integer.
+        from ..device_function import DeviceFunction
+        from .handler_ops import rounded_number
+
+        converted = rounded_number(
+            x, torch.float32, torch.int64, DeviceFunction.current()
+        )
+        return self.cast_ast(x, torch.float32) if converted is None else converted
 
     def transform_host_arg(
         self, arg: Argument, host_str: str, tensor_host_args: list[str]
@@ -4919,6 +5696,19 @@ class CuteBackend(Backend):
         from .printer import cute_texpr
 
         return cute_texpr(expr)
+
+    @property
+    def rounds_floats_as_floats(self) -> bool:
+        return True
+
+    def float_rounding_expr(self, rounding: str, operand: str) -> str:
+        # The rounding that a float takes, with no Int64 in between: a
+        # whole float from 2**63 is itself.  Widened first, as the integer
+        # rounding of the printer is.  ``+ 0.0`` makes a negative zero (the
+        # ceiling of -0.25) the +0.0 of the integer.
+        from .printer import cute_float_rounding
+
+        return f"({cute_float_rounding(rounding, operand)} + 0.0)"
 
     def range_str(
         self,
@@ -5358,7 +6148,7 @@ class CuteBackend(Backend):
         self, shape_dims: list[str], value_expr: str, dtype: torch.dtype
     ) -> str:
         # One element per thread: tile-shaped temporaries are scalars.
-        return f"{self.dtype_str(dtype)}({value_expr})"
+        return self.cast_expr(value_expr, self.dtype_str(dtype))
 
     def reshape_expr(self, expr: str, shape: str) -> str:
         return expr
@@ -6068,7 +6858,10 @@ class CuteBackend(Backend):
 
         recorded_tcgen05_block_shape = device_function.cute_state.tcgen05.block_shape
         specialized_root_tcgen05 = recorded_tcgen05_block_shape is not None or (
-            _kernel_specialized_mma_impl(device_function, config=device_function.config)
+            bool(device_function.cute_state.tcgen05.matmul_fx_nodes)
+            and _kernel_specialized_mma_impl(
+                device_function, config=device_function.config
+            )
             == "tcgen05"
             and root_static_dims != (1, 1, 1)
             and root_static_threads <= MAX_THREADS_PER_BLOCK
@@ -6171,8 +6964,10 @@ class CuteBackend(Backend):
             # ``dim_exprs`` is the strategy's static per-axis launch shape; it
             # has no entry for synthetic free-``hl.arange`` axes, so adopting it
             # wholesale would shrink those axes back to 1. Skip it when they are
-            # live (the synthetic extents are already folded into ``dims``).
+            # live (the synthetic extents are already folded into ``dims``), or
+            # when a tcgen05 role launch explicitly set ``tcgen05_compact_dims``.
             and not cute_codegen_state(codegen).synthetic_arange_axis_sizes
+            and tcgen05_compact_dims is None
         ):
             if all(expr.isdigit() for expr in dim_exprs):
                 expr_dims = tuple(int(expr) for expr in dim_exprs)
@@ -6451,12 +7246,17 @@ class CuteBackend(Backend):
             return StagedProjectionProgramIDs(fn)
         if not pid_type.startswith("persistent"):
             return None
+        from .cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
         from .cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
         from .cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 
-        # The register-MMA family owns the whole body (one CTA per tile); the
-        # tcgen05 persistent scheduler would need a tcgen05 plan it never gets.
-        if fn.config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+        # The register-MMA and SIMT-GEMV families own the whole body (one CTA
+        # per tile); the tcgen05 persistent scheduler would need a tcgen05 plan
+        # it never gets.
+        if fn.config.get(WARP_MMA_FAMILY_KEY) in (
+            MATMUL_FAMILY_WARP_MMA,
+            MATMUL_FAMILY_SIMT_GEMV,
+        ):
             return None
         if _kernel_specialized_mma_impl(fn, config=fn.config) != "tcgen05":
             return None
@@ -6496,6 +7296,7 @@ class CuteBackend(Backend):
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
+        from .coalesced_transpose_copy import lower_coalesced_transpose_copy
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
         from .single_row_publication import partition_row_publication
@@ -6503,6 +7304,8 @@ class CuteBackend(Backend):
         from .warp_row_partition import partition_row_sums
 
         record_root_read_axes(codegen, grid_state, body)
+        if lower_coalesced_transpose_copy(codegen, grid_state, body):
+            return True
         if lower_ordered_columns(codegen, grid_state, body):
             return True
         partition_row_sums(codegen, grid_state, body)
@@ -6668,7 +7471,12 @@ class CuteBackend(Backend):
         statements = lower_host_sums(host, statements, layout)
         statements = lower_host_zero_fills(host, statements, env, fn.config)
         fill_kernels: list[ast.AST] = []
-        dependent = zero_fill_launches_apply(fn, env, fn.config)
+        # False in a stage of a bundle of separately launched roots, whose
+        # fills are its wrapper's.  A copy kernel in such a stage (none is
+        # built with a staged operand today) then launches as an ordinary
+        # kernel, which the stage's kernel waits for: the order of the
+        # dependent launch without its overlap.
+        dependent = zero_fill_launches_apply(host, fn, env, fn.config)
         if dependent:
             # The zero fills that survive the elision launch as
             # dependent fill kernels ahead of this (``cute_pdl``)
@@ -6740,6 +7548,13 @@ class CuteBackend(Backend):
         from .loop_carries import finish_device_loop_body
 
         finish_device_loop_body(state, device_loop, outputs, initials)
+
+    def finish_while_loop_body(
+        self, state: CodegenState, outputs: list[object], initials: dict[int, str]
+    ) -> None:
+        from .loop_carries import finish_while_loop_body
+
+        finish_while_loop_body(state, outputs, initials)
 
     def synthetic_thread_axis_sizes(self, codegen: GenerateAST) -> Mapping[int, int]:
         return cute_codegen_state(codegen).synthetic_arange_axis_sizes
@@ -6939,6 +7754,11 @@ class CuteBackend(Backend):
         from .lane_loops.markers import required_lane_reduce_owners
 
         return required_lane_reduce_owners(body)
+
+    def uniform_comparison_placeholder(
+        self, device_function: DeviceFunction
+    ) -> str | None:
+        return device_function.cute_state.uniform_comparison_marker
 
     def check_lane_loop_nest(self, state: DeviceLoopState) -> None:
         from .lane_loops.nest_check import check_lane_loop_nest

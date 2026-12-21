@@ -608,7 +608,7 @@ def test_runtime_scale_flattened_form_matches(head_dim: int) -> None:
     assert plan.qk_scale_log2 == 1.0
     assert plan.lse_scale == 1.0
     assert not plan.modifiers
-    assert not cute_flash._standard_dense_score_plan_supported(plan)
+    assert cute_flash._standard_dense_score_plan_supported(plan)
 
 
 @pytest.mark.cpu_render(

@@ -36,11 +36,12 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         from ...tcgen05_schedule_facts import prove_full_tile_schedule_facts
 
         state = env.config_spec._cute_tcgen05_config
-        if state.has_col_reduction_sink:
-            return frozenset()
         # The preceding TMA registrar owns alignment/metadata specialization.
         # These proofs read only its result and compile-time shape/graph facts.
         gemm = analyze_native_gemm(env, device_ir)
+        if state.has_col_reduction_sink:
+            state.dense_gemm_facts = prove_dense_gemm_facts(gemm)
+            return frozenset()
         schedule_facts = prove_full_tile_schedule_facts(gemm)
         if schedule_facts is not None:
             facts.register_full_tile_schedule_facts(state, schedule_facts)
@@ -65,6 +66,7 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
             or state.n_edge_cluster_schedule_facts is not None
             or state.dense_gemm_facts is not None
             or state.one_cta_pipeline_facts is not None
+            or state.prologue_active
         )
 
     @classmethod
@@ -79,12 +81,19 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
         state = env.config_spec._cute_tcgen05_config
-        return [
-            *seeds.full_tile_schedule_seed_configs(state),
-            *seeds.n_edge_cluster_schedule_seed_configs(state),
-            *seeds.dense_aligned_n_seed_configs(state),
-            *seeds.dense_aligned_n_search_seed_configs(state),
-            *seeds.swapped_dense_aligned_n_seed_configs(state),
-            *seeds.one_cta_aligned_n_seed_configs(state),
-            *seeds.one_cta_pipeline_seed_configs(state),
-        ]
+        if state.prologue_active:
+            pro_seeds = seeds.prologue_seed_configs(state)
+            if pro_seeds:
+                return seeds.size_row_stats_seeds(state, pro_seeds)
+        return seeds.size_row_stats_seeds(
+            state,
+            [
+                *seeds.full_tile_schedule_seed_configs(state),
+                *seeds.n_edge_cluster_schedule_seed_configs(state),
+                *seeds.dense_aligned_n_seed_configs(state),
+                *seeds.dense_aligned_n_search_seed_configs(state),
+                *seeds.swapped_dense_aligned_n_seed_configs(state),
+                *seeds.one_cta_aligned_n_seed_configs(state),
+                *seeds.one_cta_pipeline_seed_configs(state),
+            ],
+        )

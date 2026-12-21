@@ -1,14 +1,17 @@
 """The metadata-guarded, zero-marshalling relaunch of a compiled CuTe kernel.
 
-:class:`CuteFastRelaunch` is the per-kernel state the launcher builds after a
-kernel's first successful launch (``launcher._cute_build_fast_relaunch``
-probes the DSL's marshalled argument slots): on a relaunch whose tensor
+:class:`CuteFastRelaunch` is the state the launcher builds for a launch's
+metadata after a successful marshalled launch
+(``launcher._cute_build_fast_relaunch`` probes the DSL's marshalled argument
+slots): on a relaunch whose tensor
 metadata, scalars, grid and block match, only the data pointers and the
 stream are poked into the pre-packed C argument array before the compiled
 entry point runs.  This module holds the relaunch state machine and its
 guards (the one-call C++ tensor guard, the compiled metadata lambda, the
-packed-argument copy); the probe itself stays with the launcher because it
-reads the launcher's test seams.  Leaf module: imports ``arg_signature``.
+packed-argument copy), and :class:`FastRelaunchTable`, the bounded set of
+states a kernel keeps, one per launch metadata; the probe itself stays with
+the launcher because it reads the launcher's test seams.  Leaf module:
+imports ``arg_signature``.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import functools
 import logging
 import math
 import operator
+import struct
 import sys
 import threading
 from typing import TYPE_CHECKING
@@ -88,6 +92,7 @@ class CuteFastRelaunch:
     """
 
     __slots__ = (
+        "adopted",
         "alias_guard",
         "alias_pick",
         "arg_count",
@@ -107,11 +112,14 @@ class CuteFastRelaunch:
         "grid",
         "keepalive",
         "last_raw",
+        "lenient_masks",
+        "lenient_wants",
         "lock",
         "packed_args",
         "pick_tensors",
         "pointer_indices",
         "pointer_masks",
+        "pointer_wants",
         "pointer_writers",
         "pointer_slots",
         "raw_grid",
@@ -122,6 +130,7 @@ class CuteFastRelaunch:
         "tensor_guard",
         "tensor_guards",
         "tensor_slots",
+        "wrapper_ready",
     )
 
     def __init__(
@@ -145,8 +154,20 @@ class CuteFastRelaunch:
         packed_launch: PackedLaunch | None = None,
         alias_guard: MmaDagAliasGuard | None = None,
         cxx_guards: object | None = None,
+        wrapper_ready: Callable[[tuple[int, ...]], bool] | None = None,
     ) -> None:
         self.executor = executor
+        # Whether the marshalled path would launch this metadata with other
+        # pointer alignments (an alignment class per pointer, in
+        # ``pointer_indices`` order) through a compiled wrapper that the
+        # process holds with its C-API function, so that a state of its own
+        # would cost a build only (``launcher._cute_relaunch_wrapper_ready``);
+        # None: never (``FastRelaunchTable._try_lenient``).
+        self.wrapper_ready = wrapper_ready
+        # The alignment classes of better-aligned launches that this state
+        # serves through its own wrapper as it serves its own, which its
+        # table keeps it under (``FastRelaunchTable._adopt``).
+        self.adopted: frozenset[tuple[int, ...]] = frozenset()
         self.alias_guard = alias_guard
         # One C++ check of every tensor's type / dtype / device / shape /
         # stride (``cxx_tensor_guards``); the Python guards decide when it
@@ -170,9 +191,26 @@ class CuteFastRelaunch:
         # for the compiled alignment check, the alias guard and the patch.
         self.pointer_indices = tuple(index for index, _slot, _writer in tensor_slots)
         alignments = {g[0]: g[6] for g in tensor_guards}
-        self.pointer_masks = tuple(
-            alignments.get(index, 1) - 1 for index in self.pointer_indices
+        # The compiled schema's pointer alignment, exactly: a pointer serves
+        # when ``pointer & mask == want`` (``alignment_test``).
+        tests = [
+            alignment_test(alignments.get(index)) for index in self.pointer_indices
+        ]
+        self.pointer_masks = tuple(mask for mask, _want in tests)
+        self.pointer_wants = tuple(want for _mask, want in tests)
+        # The test a pointer of at least the compiled alignment passes
+        # (``pointer & mask == 0``), for a launch of a better-aligned pointer
+        # whose own metadata has no state yet (``try_launch_lenient``): the
+        # exact masks themselves when no pointer is compiled for less than 16
+        # bytes, so that the two tests are one.
+        lenient = tuple(
+            min(16, alignment) - 1 if (alignment := alignments.get(index)) else 0
+            for index in self.pointer_indices
         )
+        self.lenient_masks = (
+            self.pointer_masks if lenient == self.pointer_masks else lenient
+        )
+        self.lenient_wants = (0,) * len(lenient)
         # The by-reference cells and the by-value slots the pointers patch, as
         # two plain lists paired with the gathered pointers.
         self.pointer_writers = tuple(
@@ -250,6 +288,30 @@ class CuteFastRelaunch:
             return FASTPATH_MISS
         return self.relaunch(self, args)
 
+    def try_launch_lenient(
+        self,
+        args: tuple[object, ...],
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        compile_options: str | None,
+    ) -> tuple[bool, object]:
+        """``try_launch`` that takes a pointer of at least each compiled
+        alignment, not only of exactly it: a state compiled for an
+        under-aligned pointer also launches a better-aligned one, through its
+        own wrapper, which is correct for it (the marshalled path would pick
+        the better-aligned pointer's wrapper).  For a launch whose own
+        metadata has no state yet (``FastRelaunchTable.try_launch``, which
+        asks only a state compiled for an under-aligned pointer: for any
+        other the two tests are one)."""
+        if (
+            len(args) != self.arg_count
+            or grid != self.grid
+            or block != self.block
+            or compile_options != self.compile_options
+        ):
+            return FASTPATH_MISS
+        return self.launch_general(args, None, True)
+
     def try_launch_raw(
         self,
         args: tuple[object, ...],
@@ -272,13 +334,17 @@ class CuteFastRelaunch:
         return self.relaunch(self, args)
 
     def launch_general(
-        self, args: tuple[object, ...], guarded: bool | None = None
+        self,
+        args: tuple[object, ...],
+        guarded: bool | None = None,
+        lenient: bool = False,
     ) -> tuple[bool, object]:
         """``launch`` for every shape of launch, read from the state at each
         call (``relaunch`` is this method, or the code that
         ``compile_relaunch`` writes for one shape).  ``guarded`` is the C++
         guard's answer for ``args`` where the caller has asked it, so that a
-        launch asks it once."""
+        launch asks it once; ``lenient``: the pointer test of
+        ``try_launch_lenient``."""
         # One C++ check of every tensor (``cxx_tensor_guards``); when it
         # is absent or misses (a negative view misses it, unless the caller
         # excluded the Negative dispatch key, under which eager PyTorch reads
@@ -312,8 +378,24 @@ class CuteFastRelaunch:
             args[index].data_ptr()  # pyrefly: ignore[missing-attribute]
             for index in self.pointer_indices
         ]
-        # The compiled schema's pointer alignment (no pointer equality).
-        if any(map(operator.and_, pointers, self.pointer_masks)):
+        # The compiled schema's pointer alignment (no pointer equality), or
+        # the alignment classes of a launch this state adopted.
+        if any(
+            map(
+                operator.ne,
+                map(
+                    operator.and_,
+                    pointers,
+                    self.lenient_masks if lenient else self.pointer_masks,
+                ),
+                self.lenient_wants if lenient else self.pointer_wants,
+            )
+        ) and (
+            lenient
+            or not self.adopted
+            or tuple(_ALIGNMENT_CLASS[pointer & 15] for pointer in pointers)
+            not in self.adopted
+        ):
             return FASTPATH_MISS
         if self.alias_guard is not None:
             if self.alias_pick is not None:
@@ -355,6 +437,454 @@ class CuteFastRelaunch:
             if error_code == 0:
                 return (True, 0)
             raise cast("Any", self.cuda_error)(error_code)
+
+
+class FastRelaunchTable:
+    """The fast relaunch states of one kernel object, one per launch metadata.
+
+    A :class:`CuteFastRelaunch` pins the metadata of the launch it was built
+    from (tensor dtypes, devices, sizes, strides and compiled pointer
+    alignments; scalar values; grid, block and compile options), and its
+    guards refuse any other.  A kernel object launched at several shapes (one
+    binding serving every size of a bucket, a generated module shared by
+    several bindings) therefore needs a state per metadata.  The kernel's
+    ``FASTPATH_ATTRIBUTE`` names the state that served last, which the
+    launcher's entry tries first; when it misses, the launcher computes the
+    launch's ``launch_key`` once, asks the one state kept under it here
+    (``try_launch``), which decides by all its own guards, and the state
+    that serves becomes the kernel's current state.
+
+    The policy, in three rules and no clock:
+
+    * the kernel's first launch builds its state at once (the launcher does
+      that before there is a table).  Any other metadata gets its state once
+      its marshalled launches weigh ``BUILD_AFTER``, or ``BUILD_AFTER_JIT``
+      when the build would JIT the compiled wrapper's C-API twin (a wrapper
+      that bakes its layout is compiled per shape, and its twin costs tens of
+      milliseconds).  A launch on the full marshalled path weighs
+      ``FULL_LAUNCH``, one that the last-launch entry serves (the same
+      tensors again, a cheaper launch, so a build takes more of them to pay
+      back) ``REPEAT_LAUNCH``.  Launches are counted per key, for at most
+      ``COUNTS`` keys, the least recently launched forgotten first; a build
+      starts its key's count over.  The counts are kept by the key's hash:
+      a key holds some forty small objects, and freeing the least recently
+      launched one, long out of the CPU's caches, at every marshalled launch
+      of never-repeating metadata cost several microseconds.  Two keys of
+      one hash share a count, which can move a build but not decide a
+      launch, as states are kept under their keys; keys that differ only in
+      a scalar of -1 and -2 are such keys (``hash(-1) == hash(-2)``);
+    * at most ``limit`` states are kept.  One more evicts the oldest state
+      that is not the kernel's current one, passing once over a state that
+      has served through the table since an eviction last looked at it
+      (second chance);
+    * a state evicted before it served a launch, or a build that failed,
+      counts toward ``PAUSE_AFTER``; reaching it pauses building (and
+      counting) for ``PAUSE_LAUNCHES`` launches of metadata without a state
+      (marshalled, or served by the lenient fallback), twice as many
+      for each pause since a new state last served its first launch, up to
+      ``2 ** PAUSE_DOUBLINGS`` times.  The pause answers for the states the
+      table keeps when it begins: their evictions do not count toward the
+      next one.  The states keep serving meanwhile, and building resumes
+      after it, so a workload that shifts gets its states within its own
+      counts of launches.
+
+    A launch whose metadata has no state may be served by the current state
+    when that was compiled for an under-aligned pointer and the launch's
+    pointers are better aligned (``_try_lenient``), through that state's
+    own wrapper, as the kernel's one state served it before there was a
+    table.  Unless the wrapper that the marshalled path would launch the
+    metadata through is loaded with its C-API function, the state adopts
+    the metadata (``_adopt``): it takes those launches on its own relaunch
+    from then on, and the table keeps it under their key too, so that no
+    other state is built for them while it does.  Otherwise the launches
+    count toward a state of their own, which serves them once built.
+
+    A new state is kept, not made current: the launch it first serves finds
+    it through ``try_launch``, which marks it as having served.  Lookups read
+    ``slots`` without the lock; the bookkeeping changes it under the lock.
+    What the table keeps holds no tensor: keys are metadata (dtypes,
+    devices, sizes, strides, alignment classes, scalars, grid, block and
+    options), and only the states hold compiled code.
+    """
+
+    __slots__ = (
+        "building",
+        "counts",
+        "limit",
+        "lock",
+        "pause",
+        "pauses",
+        "slots",
+        "unserved",
+    )
+
+    # The weight of a launch on the full marshalled path and of one that the
+    # last-launch entry serves, and the weights of a metadata's marshalled
+    # launches that build its state, or one whose build JITs a C-API twin:
+    # at least 68 full-path launches or 269 of the same tensors, and 1536
+    # full-path launches for a twin.  A model with per-layer KV caches
+    # launches a prefill shape once per layer on the full path, so at
+    # exactly 68 layers each prefill shape builds a state that never serves:
+    # a CPU model of a serving loop pauses building 2-7 times there, and
+    # never at 12, 16, 24, 32, 48, 60, 64, 72, 80 or 96 layers (at a count
+    # of 64, a 64-layer model paused).  A build costs 1-2 ms where it runs
+    # (0.6-1.2 ms timed alone), as much as 15-25 launches of the paged
+    # attention kernel on the full path through a TVM-FFI wrapper, and 60-70
+    # launches that the last-launch entry serves (17-26 us for a tiny kernel
+    # and the paged one through TVM-FFI, the cheapest marshalled launches
+    # measured); a twin about 30 ms, as much as 750 full-path launches of a
+    # small kernel whose wrapper bakes its layout.  So a metadata launched
+    # just more than its count costs at most about 1.6x of what it did
+    # before there was a table, launcher only, and 1.4x through the kernel's
+    # wrapper, on every marshalled path measured (smaller counts left the
+    # paged kernel's same-tensor launches at 1.65x for 3/1/192 and 2.1x for
+    # 2/1/48, and a twin at 1.8x for 1024 launches).  A better-aligned
+    # metadata that the lenient fallback serves while it counts toward a
+    # state of its own (only when the wrapper it would get is loaded with
+    # its C-API function, or the marshalled path launched the metadata
+    # before; otherwise it is adopted at once and costs what it did) costs
+    # about 2.2x per launch, launcher only, until its state is built (about
+    # 3x over its count, the build included) or it is adopted at the
+    # threshold; once both alignment classes have states, alternating them
+    # costs about 1.85x (a small kernel's launches through C-API).
+    FULL_LAUNCH = 4
+    REPEAT_LAUNCH = 1
+    BUILD_AFTER = 272
+    BUILD_AFTER_JIT = 6144
+    # The keys whose launches the table counts: a metadata keeps its count
+    # while up to 255 others are launched between two of its launches, four
+    # times the 64 states, so a recurring set as large as the table keeps
+    # its counts among as many never-repeating metadata three times over.
+    COUNTS = 256
+    # States evicted unserved (or builds that failed) that pause building: a
+    # quarter of the 64 states, so a table that churns stops after 79 such
+    # builds (the 63 that fill it and 16 more).  The launches of metadata
+    # without a state that a first pause lasts (marshalled ones, and those
+    # that the lenient fallback serves): about 60 metadata of the full-path
+    # count, which keeps a churning workload's builds to 79 per 4096 + 79 x
+    # 68 launches or fewer.  The doublings of a pause that follows pauses
+    # with no new state serving in between: at most 65,536 launches, about
+    # 2-12 s of the paged kernel's marshalled ones, the longest that a
+    # workload which shifts after churn waits before it builds again.
+    PAUSE_AFTER = 16
+    PAUSE_LAUNCHES = 4096
+    PAUSE_DOUBLINGS = 4
+
+    def __init__(self, limit: int, key: object | None, state: CuteFastRelaunch) -> None:
+        """A table of at most ``limit`` states that starts with the kernel's
+        first, ``state`` (kept under ``key`` unless that is None), which
+        serves as its current state from the start."""
+        assert limit >= 2, limit
+        self.limit = limit
+        self.lock = threading.Lock()
+        # Launch key -> its state, the next eviction candidate first.
+        self.slots: dict[object, _Slot] = {}
+        if key is not None:
+            self.slots[key] = _Slot(state, served=True)
+        # A launch key's hash -> the weight of the key's marshalled launches
+        # since its last build, the least recently launched first.
+        self.counts: dict[int, int] = {}
+        # Launch keys whose state is being built.
+        self.building: set[object] = set()
+        # States evicted before they served, and failed builds, since the
+        # last pause.
+        self.unserved = 0
+        # Marshalled launches the pause still lasts (0: building), and the
+        # pauses since a new state last served its first launch.
+        self.pause = 0
+        self.pauses = 0
+
+    @property
+    def states(self) -> tuple[CuteFastRelaunch, ...]:
+        """The states, the next eviction candidate first (a state kept under
+        the keys it adopted too, once)."""
+        return tuple(dict.fromkeys(slot.state for slot in self.slots.values()))
+
+    def try_launch(
+        self,
+        current: object,
+        key: object,
+        args: tuple[object, ...],
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        compile_options: str | None,
+    ) -> tuple[bool, object, CuteFastRelaunch | None]:
+        """``CuteFastRelaunch.try_launch`` of the state kept under ``key``,
+        unless it is ``current`` (which the launcher tried): the hit, its
+        result, and the state that launched.  With no state under ``key``,
+        ``current`` may launch it leniently (``_try_lenient``)."""
+        slot = self.slots.get(key)
+        if slot is None:
+            return self._try_lenient(current, key, args, grid, block, compile_options)
+        if slot.state is current:
+            return TABLE_MISS
+        hit, result = slot.state.try_launch(args, grid, block, compile_options)
+        if not hit:
+            return TABLE_MISS
+        if not slot.served:
+            self._first_service(slot)
+        slot.referenced = True
+        return True, result, slot.state
+
+    def _try_lenient(
+        self,
+        current: object,
+        key: object,
+        args: tuple[object, ...],
+        grid: tuple[int, int, int],
+        block: tuple[int, int, int],
+        compile_options: str | None,
+    ) -> tuple[bool, object, CuteFastRelaunch | None]:
+        """A launch whose metadata has no state: ``current``, when it was
+        compiled for an under-aligned pointer, launches it if every pointer
+        has at least the compiled alignment
+        (``CuteFastRelaunch.try_launch_lenient``), as the kernel's one state
+        did before there was a table.
+
+        The first such launch of the metadata (no count of it), and each one
+        that brings its count to ``BUILD_AFTER`` or past it, ask whether a
+        state of its own would cost a build only: whether the wrapper that
+        the marshalled path would launch it through is loaded with its C-API
+        function (``CuteFastRelaunch.wrapper_ready``).  If not, ``current``
+        adopts the metadata (``_adopt``), as the kernel's one state took it
+        before there was a table, and no wrapper is compiled, loaded or
+        JITed for it.  If so, the launches count toward the metadata's state
+        like ones that the last-launch entry serves (``REPEAT_LAUNCH``), and
+        those from the threshold on go to the marshalled path, whose launch
+        the build needs: one that it cannot build from (under CUDA-graph
+        capture, or with another thread's last-launch entry) leaves the
+        count past the threshold, and the next one tries again.  Neither is
+        asked during a pause, whose launches the pause counts."""
+        if current.__class__ is not CuteFastRelaunch:
+            return TABLE_MISS
+        state = cast("CuteFastRelaunch", current)
+        if state.lenient_masks is state.pointer_masks:
+            return TABLE_MISS
+        weight = self.REPEAT_LAUNCH
+        count = self.counts.get(hash(key), 0) + weight
+        classes = None
+        if not self.pause:
+            # (A wrapper that is ready needs no C-API twin JIT, so
+            # ``BUILD_AFTER_JIT`` does not apply.)
+            due = count >= self.BUILD_AFTER
+            if due or count == weight:
+                if len(args) != state.arg_count:
+                    return TABLE_MISS
+                # (An argument that is no tensor is refused by the guards.)
+                classes = tuple(
+                    _ALIGNMENT_CLASS[arg.data_ptr() & 15]
+                    if isinstance(arg := args[index], torch.Tensor)
+                    else 0
+                    for index in state.pointer_indices
+                )
+                ready = state.wrapper_ready
+                if ready is not None and ready(classes):
+                    if due:
+                        return TABLE_MISS
+                    classes = None
+        hit, result = state.try_launch_lenient(args, grid, block, compile_options)
+        if not hit:
+            return TABLE_MISS
+        if classes is None:
+            self.count(key, weight)
+        else:
+            self._adopt(key, state, classes)
+        return True, result, state
+
+    def _adopt(
+        self, key: object, state: CuteFastRelaunch, classes: tuple[int, ...]
+    ) -> None:
+        """``state``, the kernel's current one, takes the launches of
+        metadata ``key``, whose pointers have the alignment ``classes``, on
+        its own relaunch (``CuteFastRelaunch.adopted``), and the table keeps
+        it under ``key`` too: a lookup from another current state finds it,
+        and no state is built for ``key`` while that slot stays.  The slot
+        counts as having served; evicting it gives the launches up
+        (``_evict``)."""
+        with self.lock:
+            self.counts.pop(hash(key), None)
+            if key in self.slots or key in self.building:
+                return
+            while len(self.slots) >= self.limit:
+                self._evict(state)
+            self.slots[key] = _Slot(state, served=True, adopted=classes)
+            state.adopted = state.adopted | {classes}
+
+    def count(self, key: object, weight: int) -> int:
+        """Count a marshalled launch of metadata ``key`` that weighs
+        ``weight`` (``FULL_LAUNCH`` or ``REPEAT_LAUNCH``): the weight of its
+        launches since its last build, or 0 while building is paused."""
+        with self.lock:
+            if self.pause:
+                self.pause -= 1
+                return 0
+            counts = self.counts
+            digest = hash(key)
+            count = counts.pop(digest, 0) + weight
+            counts[digest] = count
+            if len(counts) > self.COUNTS:
+                del counts[next(iter(counts))]
+            return count
+
+    def claim(self, key: object) -> bool:
+        """Start the build of the state of metadata ``key``, whose count
+        starts over: False when it has a state or another thread is building
+        one."""
+        with self.lock:
+            self.counts.pop(hash(key), None)
+            if key in self.slots or key in self.building:
+                return False
+            self.building.add(key)
+            return True
+
+    def settle(
+        self, key: object, state: CuteFastRelaunch | None, current: object
+    ) -> None:
+        """End the build that ``claim`` started: keep ``state`` under
+        ``key``, evicting a state first when ``limit`` are kept (never the
+        kernel's ``current`` state); None for a build that failed or
+        raised."""
+        with self.lock:
+            self.building.discard(key)
+            if state is None:
+                self._unserved()
+                return
+            pauses = self.pauses
+            while len(self.slots) >= self.limit:
+                self._evict(current)
+            slot = self.slots[key] = _Slot(state)
+            # (A pause that this eviction began answers for the new state.)
+            slot.counted = self.pauses != pauses
+
+    def _evict(self, current: object) -> None:
+        """Under the lock: evict the oldest state that is not ``current``
+        and has not served since an eviction last passed over it (a state
+        that has goes behind the others).  A key that a state adopted
+        counts as a state of its own, ``current``'s too: evicting it gives
+        its launches up (``_adopt``).  A lookup marks a slot ``referenced``
+        without the lock, so another thread's hits can mark every candidate
+        again between the two passes: the second evicts the oldest candidate
+        whatever its mark."""
+        slots = self.slots
+        for second in (False, True):
+            for key, slot in list(slots.items()):
+                if slot.state is current and slot.adopted is None:
+                    continue
+                if slot.referenced and not second:
+                    slot.referenced = False
+                    del slots[key]
+                    slots[key] = slot
+                    continue
+                del slots[key]
+                if slot.adopted is not None:
+                    slot.state.adopted = slot.state.adopted - {slot.adopted}
+                elif not slot.served and not slot.counted:
+                    self._unserved()
+                return
+        # (A limit of at least two leaves a key that is not the current
+        # state's own.)
+        raise AssertionError("no state to evict")
+
+    def _first_service(self, slot: _Slot) -> None:
+        """A state serves its first launch: a pause after this one waits the
+        first pause's launches again."""
+        with self.lock:
+            if not slot.served:
+                slot.served = True
+                self.pauses = 0
+
+    def _unserved(self) -> None:
+        """Under the lock: count a state evicted unserved or a failed build;
+        pause building at ``PAUSE_AFTER`` of them."""
+        self.unserved += 1
+        if self.unserved >= self.PAUSE_AFTER:
+            self.unserved = 0
+            self.pause = self.PAUSE_LAUNCHES << min(self.pauses, self.PAUSE_DOUBLINGS)
+            self.pauses += 1
+            # The pause answers for the states kept now as well: evicted
+            # unserved after it, they do not start the next one.
+            for slot in self.slots.values():
+                slot.counted = True
+
+
+TABLE_MISS: tuple[bool, None, None] = (False, None, None)
+
+
+class _Slot:
+    """A state in its kernel's table, with what the table knows of it."""
+
+    __slots__ = ("adopted", "counted", "referenced", "served", "state")
+
+    def __init__(
+        self,
+        state: CuteFastRelaunch,
+        *,
+        served: bool = False,
+        adopted: tuple[int, ...] | None = None,
+    ) -> None:
+        self.state = state
+        # The alignment classes of the key's launches, when ``state`` was
+        # built for another key and adopted this one
+        # (``FastRelaunchTable._adopt``).
+        self.adopted = adopted
+        # Whether the state has served a launch, and whether it has served
+        # one through the table since an eviction last passed over it.
+        self.served = served
+        self.referenced = False
+        # Whether a pause began while the table kept the state, which then
+        # answers for its eviction unserved (``FastRelaunchTable._unserved``).
+        self.counted = False
+
+
+# The alignment ``arg_signature.pointer_alignment`` proves of a pointer (its
+# lowest set bit, at most 16 bytes), by the pointer's four low bits.
+_ALIGNMENT_CLASS = tuple(16 if bits == 0 else bits & -bits for bits in range(16))
+_tensor_metadata = operator.attrgetter("dtype", "device", "shape")
+
+
+def launch_key(
+    args: tuple[object, ...],
+    grid: tuple[int, int, int],
+    block: tuple[int, int, int],
+    compile_options: str | None,
+) -> tuple[object, ...] | None:
+    """The key of a launch's metadata in its kernel's table: the metadata
+    that a state built for the launch pins, the pointers aside.  The grid,
+    block and compile options as the launcher normalizes them; the argument
+    count (the key's length); each tensor's dtype, device, sizes, strides
+    and the alignment class of its pointer, which selects the compiled
+    wrapper; each other argument's exact type and value, a float by its bits
+    where equal values differ (``0.0`` and ``-0.0``, NaNs), so ``True`` and
+    ``1`` are two keys, as are ``0.0`` and ``-0.0``.  Equal keys are equal
+    metadata; a state found by its key still decides by its own guards
+    (which also refuse a lazily negated view, as the marshalled path does).
+    None for an argument that cannot be hashed (which the marshalled path
+    refuses, or a ``Sym*`` scalar): such a launch goes without the table."""
+    key = (
+        grid,
+        block,
+        compile_options,
+        *[
+            (
+                _tensor_metadata(arg),
+                arg.stride(),
+                _ALIGNMENT_CLASS[arg.data_ptr() & 15],
+            )
+            if isinstance(arg, torch.Tensor)
+            else (
+                arg.__class__,
+                arg
+                if not isinstance(arg, float) or (arg == arg and arg)
+                else struct.pack("<d", arg),
+            )
+            for arg in args
+        ],
+    )
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
 
 
 def compile_relaunch(
@@ -426,16 +956,38 @@ def compile_relaunch(
     for position, index in enumerate(state.pointer_indices):
         lines.append(f"    pointer{position} = args[{index}].data_ptr()")
     # The compiled schema's pointer alignment (no pointer equality): one
-    # test for the pointers of each alignment.
+    # test for the pointers of each alignment that wants no low bit set, and
+    # one for each pointer that must have its lowest set bit where the
+    # compiled alignment puts it (``alignment_test``).
     aligned: dict[int, list[str]] = {}
-    for position, mask in enumerate(state.pointer_masks):
-        if mask:
+    exact: list[str] = []
+    for position, (mask, want) in enumerate(
+        zip(state.pointer_masks, state.pointer_wants, strict=True)
+    ):
+        if want:
+            exact.append(f"pointer{position} & {mask} != {want}")
+        elif mask:
             aligned.setdefault(mask, []).append(f"pointer{position}")
-    if aligned:
-        tests = " or ".join(
-            f"({' | '.join(pointers)}) & {mask}" for mask, pointers in aligned.items()
-        )
-        lines += [f"    if {tests}:", "        return miss"]
+    tests = [
+        f"({' | '.join(pointers)}) & {mask}" for mask, pointers in aligned.items()
+    ] + exact
+    if tests:
+        lines.append(f"    if {' or '.join(tests)}:")
+        if exact:
+            # A state compiled for an under-aligned pointer also takes the
+            # alignment classes of the launches it adopted.
+            namespace["classes"] = _ALIGNMENT_CLASS
+            found = ", ".join(
+                f"classes[pointer{position} & 15]"
+                for position in range(len(state.pointer_indices))
+            )
+            lines += [
+                "        adopted = state.adopted",
+                f"        if not adopted or ({found},) not in adopted:",
+                "            return miss",
+            ]
+        else:
+            lines.append("        return miss")
     lines += [
         "    raw = torch._C._cuda_getCurrentRawStream(device_index)",
         "    with lock:",
@@ -472,6 +1024,25 @@ def compile_relaunch(
         "Callable[[CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]]",
         namespace.pop("relaunch"),
     )
+
+
+def alignment_test(alignment: int | None) -> tuple[int, int]:
+    """``(mask, want)``: the pointers with ``pointer & mask == want`` are
+    those that the marshalled path would launch through the wrapper compiled
+    for ``alignment``.
+
+    That path proves a pointer's alignment as its lowest set bit, at most 16
+    bytes (``arg_signature.pointer_alignment``), and compiles a wrapper for
+    each proved alignment (``schema_with_pointer_alignment``).  So a state
+    compiled for 16 bytes takes every multiple of 16, and one compiled for
+    1, 2, 4 or 8 bytes only the pointers whose lowest set bit is that
+    alignment: a better-aligned pointer is another wrapper's.  None (a
+    pointer with no compiled alignment): no test."""
+    if alignment is None:
+        return (0, 0)
+    if alignment >= 16:
+        return (15, 0)
+    return (2 * alignment - 1, alignment)
 
 
 SCALAR_TYPES: dict[str, type] = {"bool": bool, "int": int, "float": float}

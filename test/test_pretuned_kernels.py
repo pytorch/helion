@@ -45,14 +45,17 @@ from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import is_cuda
+from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfCute
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessGluon
 from helion._testing import slowIfBackends
+from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -394,6 +397,97 @@ def test_flash_mla_gb300_sweep_compiles_its_recorded_controls() -> None:
     ]
 
 
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
+    name = "rms_norm_fwd_cute"
+    entry = _import_pretuned_kernel_module(name)
+    assert entry.rms_norm_fwd_cute.fn is import_example("rms_norm").rms_norm_fwd.fn
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    select = _import_pretuned_heuristic(name, "sm103").autotune_rms_norm_fwd_cute
+
+    def tensor(shape: tuple[int, ...], offset: int = 0) -> SimpleNamespace:
+        return SimpleNamespace(
+            shape=shape,
+            device=torch.device("cuda"),
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 4096 + offset,
+        )
+
+    for shape in entry.SHAPES:
+        x = tensor(shape)
+        weight = tensor((shape[1],))
+        selected = select(x, weight)
+        assert selected is not None
+        assert select(x, weight, 1e-6) == selected
+    x = tensor((16384, 3072))
+    weight = tensor((3072,))
+    assert select(tensor((128, 3072)), weight, 1e-6) is None
+    assert select(x, tensor((3072,), 2), 1e-6) is None
+    assert select(x, tensor((1, 3072)), 1e-6) is None
+    weight.dtype = torch.float32
+    assert select(x, weight, 1e-6) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_sum_cute_selects_only_measured_inputs() -> None:
+    module = _import_pretuned_kernel_module("sum_cute")
+    heuristic = _import_pretuned_heuristic("sum_cute", "sm103")
+    runner = _import_pretuned_runner()
+    assert module.sum_cute.fn is import_example("sum").sum_kernel.fn
+    assert "sum_cute" in runner.KERNELS
+    assert "gb300" in runner._supported_hardware("sum_cute")
+    select = heuristic.autotune_sum_cute
+
+    def sample(
+        shape: tuple[int, int],
+        *,
+        dtype: torch.dtype = torch.float32,
+        offset: int = 0,
+        contiguous: bool = True,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            shape=shape,
+            dtype=dtype,
+            is_contiguous=lambda: contiguous,
+            data_ptr=lambda: 4096 + offset,
+        )
+
+    for shape in module.SHAPES:
+        assert select(sample(shape)) is not None
+    shape = module.SHAPES[0]
+    assert select(sample(shape, dtype=torch.float16)) is None
+    assert select(sample(shape, contiguous=False)) is None
+    assert select(sample(shape, offset=4)) is None
+    assert select(sample((8192, 4096), offset=16)) is None
+    assert select(sample((1, shape[1]))) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_bmm_cute_selects_the_two_measured_layouts() -> None:
+    name = "bmm_cute"
+    module = _import_pretuned_kernel_module(name)
+    assert module.bmm_cute.fn is import_example("bmm").bmm.fn
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    select = _import_pretuned_heuristic(name, "sm103").autotune_bmm_cute
+    a = torch.empty(16, 512, 1024, dtype=torch.bfloat16)
+    b = torch.empty(16, 1024, 768, dtype=a.dtype)
+    assert select(a, b)["tcgen05_warp_spec_ab_load_warps"] == 2
+    assert select(a, b.mT.contiguous().mT)["tcgen05_warp_spec_ab_load_warps"] == 1
+    assert select(a[:8], b[:8]) is None
+    assert (
+        select(a, torch.empty_strided(b.shape, (1024 * 769, 769, 1), dtype=a.dtype))
+        is None
+    )
+    misaligned = torch.empty(a.numel() + 1, dtype=a.dtype)[1:].view_as(a)
+    assert select(misaligned, b) is None
+
+
 def _norm_bwd_arguments(
     name: str,
     shape: tuple[int, int],
@@ -464,6 +558,8 @@ def test_norm_bwd_cute_is_its_examples_kernel_with_a_config_per_input(
         tensors = _norm_bwd_arguments(name, (m, n))[:count]
         assert select(*tensors) is configs[0]
         assert select(*tensors, False) is None
+        assert select(*tensors, True, None) is configs[0]
+        assert select(*tensors, True, torch.float16) is None
     # ... nor for another layout of a tuned shape: a kernel is compiled for
     # its tensors' strides, and a config of the table need not compile for a
     # transposed ``x`` (the store of its gradient has no unit stride).
@@ -590,6 +686,57 @@ def test_gather_gemv_cute_triton_configs_follow_the_gpu() -> None:
         assert module._triton_configs() is module._TRITON_CONFIGS_GB300
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
         assert module._triton_configs() is module._TRITON_CONFIGS
+
+
+def _nvfp4_gemv_cute_cpu_arguments(variant: str, n: int, k: int) -> tuple[object, ...]:
+    """CPU tensors of a W4A4 (``fp4in``) or W4A16 (``bf16in``) call of the
+    pretuned kernels for an ``(N, K)`` projection: binding reads only their
+    shapes, strides and dtypes.  The scales are flat in the swizzled layout
+    (rows to 128, groups to 4)."""
+    k_bytes = k // 2
+    groups = k_bytes // 8
+    padded_groups = -(-groups // 4) * 4
+    weight = torch.empty(n, k_bytes, dtype=torch.uint8)
+    weight_scale = torch.empty(
+        -(-n // 128) * 128 * padded_groups, dtype=torch.float8_e4m3fn
+    )
+    out = torch.empty(n, dtype=torch.bfloat16)
+    if variant == "fp4in":
+        x = torch.empty(k_bytes, dtype=torch.uint8)
+        x_scale = torch.empty(128 * padded_groups, dtype=torch.float8_e4m3fn)
+        return (weight, x, weight_scale, x_scale, out, 1.0)
+    return (
+        weight,
+        torch.empty(groups, 16, dtype=torch.bfloat16),
+        weight_scale,
+        out,
+        1.0,
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("variant", ["fp4in", "bf16in"])
+@pytest.mark.parametrize(("rows", "shape"), [(2, (4096, 14336)), (4, (28672, 4096))])
+def test_nvfp4_gemv_cute_kernels_render_their_pretuned_configs(
+    variant: str, rows: int, shape: tuple[int, int]
+) -> None:
+    """Each pretuned W4A4 and W4A16 kernel (two and four rows a program) binds
+    for a B200 and renders its CuTe source under the checked-in config of a
+    benchmark shape: a compiler change that refuses one of them fails here,
+    on a pull request, rather than in the pretuned nightly."""
+    name = "nvfp4_gemv_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name)
+    assert shape in module.SHAPES
+    kernel_name = f"nvfp4_gemv_{variant}_rows{rows}_kernel"
+    args = _nvfp4_gemv_cute_cpu_arguments(variant, *shape)
+    config = helion.Config(**getattr(heuristic, f"autotune_{kernel_name}")(*args))
+    # A B200 warp-specializes, which the configs' ``range_warp_specializes``
+    # entries take for granted; a CPU device does not.
+    with patch("helion.language.loops._supports_warp_specialize", return_value=True):
+        bound = cpu_bind(getattr(module, kernel_name), args)
+        assert "@cute.kernel" in bound.to_code(config)
 
 
 _INT4_INT8_ENTRIES = {"int4_int8_gemm_cute": False, "int4_int8_gate_up_cute": True}
@@ -2728,8 +2875,11 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.timeout(600)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_qwen3_30b_a3b_moe(self):
-        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("qwen3_30b_a3b_moe is pretuned for NVIDIA SM100.")
+        cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+        if not ((is_cuda() and cap == (10, 0)) or (is_rocm() and cap == (9, 5))):
+            self.skipTest(
+                "qwen3_30b_a3b_moe is pretuned for NVIDIA SM100 and AMD gfx950."
+            )
         # The FP32 reference needs no vLLM; only main()'s baseline does.
         _import_pretuned_kernel_module("qwen3_30b_a3b_moe").correctness_check()
 
@@ -2905,6 +3055,14 @@ class TestPretunedKernelsCorrectness(TestCase):
         module = _import_pretuned_kernel_module("mxfp8_gemm")
         module.correctness_check()
 
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute("mxfp4_gemm is pinned to backend='triton'")
+    def test_mxfp4_gemm(self):
+        if not is_rocm() or torch.cuda.get_device_capability() != (9, 5):
+            self.skipTest("mxfp4_gemm is pretuned for AMD gfx950.")
+        _import_pretuned_kernel_module("mxfp4_gemm").correctness_check()
+
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_deepseek_v3_moe_nvfp4(self):
@@ -2918,6 +3076,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_llama32_1b_verify_layer_bf16(self):
         # The FP32 PyTorch reference needs no vLLM.
@@ -2928,6 +3087,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_qwen3_verify_layer_bf16(self):
         module = _import_pretuned_kernel_module("qwen3_verify_layer_bf16")
@@ -2937,6 +3097,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_deepseek_v3_moe_nvfp4_verify(self):
         module = _import_pretuned_kernel_module("deepseek_v3_moe_nvfp4_verify")
@@ -2969,6 +3130,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_decode_layer(self):
         self._run_gpt_oss_check("gpt_oss_decode_layer")
@@ -2976,6 +3138,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_gpt_oss_verify_layer(self):
         self._run_gpt_oss_check("gpt_oss_verify_layer")
@@ -2983,6 +3146,7 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @pytest.mark.timeout(900)
     @skipIfCute(_PINNED_TO_GLUON)
+    @skipIfTileIR(_PINNED_TO_GLUON)
     @skipUnlessGluon()
     def test_kda_mtp_verify(self):
         # T=8 only; the FP32 PyTorch reference needs no SGLang.
@@ -3024,6 +3188,23 @@ class TestPretunedCuteCodegen(TestCase):
         _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module(name)
         module.correctness_check()
+
+    def test_bmm_cute(self) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("bmm_cute")
+        module.bmm_cute.reset()
+        with patch.object(
+            module._example_kernel,
+            "default_autotuner_fn",
+            side_effect=AssertionError("a measured BMM layout searched"),
+        ):
+            module.correctness_check()
+        select = _import_pretuned_heuristic("bmm_cute", "sm103").autotune_bmm_cute
+        for layout, bound in zip(
+            module._LAYOUTS, module.bmm_cute._bound_kernels.values(), strict=True
+        ):
+            expected = helion.Config.from_dict(select(*module._inputs(layout)))
+            self.assertEqual(bound._config, expected)
 
     def test_projection_rotary(self) -> None:
         self._run_tcgen05_fragment_epilogue_correctness("projection_rotary")
@@ -3099,6 +3280,46 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_sum_cute(self) -> None:
+        """Exercise the padded 3,072-column row without online tuning."""
+        self._check_gb300_rows("sum_cute", remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_sum_cute_other_shapes(self) -> None:
+        """Check all other saved row sums against FP64 with no search."""
+        self._check_gb300_rows("sum_cute", remaining=True)
+
+    @onlyBackends(["cute"])
+    def test_rms_norm_fwd_cute(self) -> None:
+        self._check_gb300_rows("rms_norm_fwd_cute", remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_rms_norm_fwd_cute_other_shapes(self) -> None:
+        self._check_gb300_rows("rms_norm_fwd_cute", remaining=True)
+
+    def _check_gb300_rows(self, name: str, *, remaining: bool) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module(name)
+        kernel = getattr(module, name)
+        kernel.reset()
+        with patch.object(
+            module._example_kernel,
+            "default_autotuner_fn",
+            side_effect=AssertionError(f"a measured {name} input searched"),
+        ):
+            shapes = [s for s in module.SHAPES if (s[1] != 3072) == remaining]
+            self.assertTrue(shapes)
+            module.correctness_check(shapes)
+        heuristic = _import_pretuned_heuristic(name, "sm103")
+        for shape, bound in zip(shapes, kernel._bound_kernels.values(), strict=True):
+            expected = helion.Config.from_dict(heuristic._CUTE_CONFIGS[shape])
+            self.assertEqual(
+                bound._config, bound.config_spec.normalized_config(expected)
+            )
 
     @onlyBackends(["cute"])
     def test_norm_bwd_cute(self) -> None:

@@ -456,6 +456,10 @@ class CompanionState:
     # settings did not ask for (the heuristic sets it).  A config that names
     # the pipeline is taken all the same.
     unsearched: bool = False
+    # Other column panels the search can try after its initial seeds.
+    panel_choices: list[list[dict[str, object]]] = dataclasses.field(
+        default_factory=list
+    )
 
 
 def _names(node: ast.AST, ctx: type[ast.expr_context]) -> set[str]:
@@ -1461,10 +1465,8 @@ def analyze_companion_roots(
             assert name is not None
             by_row = all(
                 write.layout_is_symbolically_exact
-                and write.subscript_dims[:1] == (0,)
-                and write.subscript_affine_block_ids[:1] == (axis.block_id,)
-                and write.subscript_index_scales[:1] == (1,)
-                and write.subscript_offsets[:1] == (0,)
+                and (row := next(iter(write.spans), None)) is not None
+                and row.is_tile(axis.block_id)
                 # A task that writes row ``r`` writes no byte of another row.
                 and _rows_lie_apart(write)
                 for write in writes

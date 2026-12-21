@@ -14,6 +14,9 @@ import torch
 
 import helion
 from helion._compiler.cute.autotune.heuristics.cute import CutePointwiseVecHeuristic
+from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
+    CuteFallbackTileHeuristic,
+)
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
@@ -58,6 +61,15 @@ def _nested_scale(x: torch.Tensor) -> torch.Tensor:
     for tile_e in hl.tile(elements):
         for tile_c in hl.tile(components):
             out[tile_e, tile_c] = x[tile_e, tile_c] * 2
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scale_under_a_new_axis(x: torch.Tensor) -> torch.Tensor:
+    elements, components = x.shape
+    out = torch.empty_like(x)
+    for tile_e, tile_c in hl.tile([elements, components]):
+        out[None, tile_e, tile_c] = x[None, tile_e, tile_c] * 2
     return out
 
 
@@ -109,10 +121,16 @@ _SEED_KEYS = {"block_sizes", "num_threads", "cute_vector_widths", "loop_orders"}
 
 def _component_seeds(bound: BoundKernel) -> list[dict[str, object]]:
     """The seeds that set the tiles, threads, vector widths and loop order
-    alone and keep one tile on a single thread: the component-packet seeds."""
+    alone and keep one tile on a single thread: the component-packet seeds.
+    A kernel no heuristic seeds has the fallback seed alone
+    (``CuteFallbackTileHeuristic``), which sets those keys too where the
+    lowering takes packets of the dtype and is none of them."""
+    spec = bound.config_spec
+    if spec.autotuner_heuristics == [CuteFallbackTileHeuristic.name]:
+        return []
     return [
         dict(seed.config)
-        for seed in bound.config_spec.compiler_seed_configs
+        for seed in spec.compiler_seed_configs
         if set(seed.config) == _SEED_KEYS and 1 in seed.config["num_threads"]
     ]
 
@@ -226,6 +244,10 @@ def test_lane_and_components_go_innermost_in_a_wider_tile() -> None:
         # No chunk of 4 pairs may straddle the extent: the lowering asks for
         # an extent that is a multiple of the vector width.
         (_scatter_component, _scatter_args((1 << 20) + 2)),
+        # The store's fact has the lane and the component tile on the last
+        # two dims, behind the new axis of its subscript, under which the
+        # lowering takes no component packet.
+        (_scale_under_a_new_axis, (torch.empty(1 << 20, 2),)),
     ],
     ids=[
         "four-fp32",
@@ -236,6 +258,7 @@ def test_lane_and_components_go_innermost_in_a_wider_tile() -> None:
         "int32",
         "fp64",
         "extent-not-multiple",
+        "new-axis",
     ],
 )
 def test_no_seeds_without_a_packet_of_several_elements(

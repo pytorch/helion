@@ -52,8 +52,9 @@ from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 import helion.language as hl
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-    reason="tcgen05 requires an sm_100 GPU",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="tcgen05 requires an SM100 or SM103 GPU",
 )
 
 
@@ -530,6 +531,8 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
     def _run_batched_aligned_pairs(
         self,
         cases: tuple[tuple[int, int, int, int, bool, int, int, int, str, dict], ...],
+        *,
+        b_k_major: bool = False,
     ) -> None:
         """Run ``_bmm_into`` on the aligned-N CTA pairs over a batch
         (``DenseGemmFacts.batch``) for each case (batch, m, n, k, transposed,
@@ -543,6 +546,8 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
         for batch, m, n, k, transposed, block_m, width, stages, raster, extra in cases:
             a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            if b_k_major:
+                b = b.mT.contiguous().mT
             out = torch.full(
                 (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
             )
@@ -562,6 +567,8 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             )
             code = bound.to_code(config)
             self.assertIn(f"CtaGroup.TWO, ({block_m}, {width})", code)
+            if extra.get("tcgen05_cluster_n") == 2:
+                self.assertIn("_helion_cute_cluster_shape = (2, 2, 1)", code)
             if extra is not _DIRECT:
                 self.assertIn(
                     f"tcgen05_tma_store_tensor, ({block_m}, {width}, 1)", code
@@ -584,6 +591,19 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
                 (12, 1000, 128, 256, True, 128, 112, 8, "batch_slowest", {}),
             )
         )
+
+    def test_batched_multicast_across_aligned_columns(self) -> None:
+        # An odd number of M tiles exercises the batch and row coordinates
+        # of the two N tiles that share the A load.
+        multicast = {
+            "tcgen05_cluster_n": 2,
+            "l2_groupings": [1],
+            "tcgen05_l2_swizzle_size": 1,
+        }
+        slow = (17, 768, 384, 256, False, 256, 192, 4, "batch_slowest", multicast)
+        fast = (17, 768, 384, 256, False, 256, 192, 4, "batch_fastest", multicast)
+        self._run_batched_aligned_pairs((slow, fast))
+        self._run_batched_aligned_pairs((slow,), b_k_major=True)
 
     def test_batched_256_row_pairs_run_aligned_widths(self) -> None:
         # As written, the 256-row pair at 160 (480 = 3 x 160) and 224 columns

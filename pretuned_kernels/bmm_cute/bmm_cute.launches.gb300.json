@@ -1,0 +1,14 @@
+{
+  "kernel": "bmm_cute",
+  "hardware": "gb300",
+  "files": {"examples/bmm.py": "bb0e700a6909b06f09d41109864347ab47be9777de9c4cb23adfa83680e02f0c", "pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_example_kernel.py": "0347e28e1c64f4d68dd0831d44ab7ffa1b7b4ce6e75c6f6d672f09cde85ae3c7", "pretuned_kernels/bmm_cute/_helion_aot_bmm_cute_cuda_sm103.py": "5095952fa78e7ca0959269846c844de95d40667c979d4265f6435ecd5b5c02b6", "pretuned_kernels/bmm_cute/bmm_cute.py": "fb1035a0ced196d6e53710828b20162930b75478ca343e91d4cfaa6bb174c6ba"},
+  "configs": [
+    {"block_sizes": [1, 256, 256, 64], "cute_compiler_pipeline": "default", "indexing": ["pointer", "pointer", "pointer"], "l2_groupings": [1], "pid_type": "persistent_interleaved", "tcgen05_ab_stages": 7, "tcgen05_batch_raster": "batch_slowest", "tcgen05_cluster_n": 2, "tcgen05_tile_n": 192, "tcgen05_warp_spec_ab_load_warps": 2},
+    {"block_sizes": [1, 256, 256, 64], "cute_compiler_pipeline": "default", "indexing": ["pointer", "pointer", "pointer"], "l2_groupings": [1], "pid_type": "persistent_interleaved", "tcgen05_ab_stages": 7, "tcgen05_batch_raster": "batch_slowest", "tcgen05_cluster_n": 2, "tcgen05_tile_n": 192, "tcgen05_warp_spec_ab_load_warps": 1}
+  ],
+  "launches": [
+    {"args": [{"dtype": "bfloat16", "shape": [16, 512, 1024]}, {"dtype": "bfloat16", "shape": [16, 1024, 768]}], "backend": "cute", "config": 0, "cpu_matches_device": true, "device_source": "8ff3d050b552de52", "function": ["pretuned_kernels/bmm_cute/bmm_cute.py", "bmm_cute"], "module": "_helion_pretuned_run_bmm_cute"},
+    {"args": [{"dtype": "bfloat16", "shape": [16, 512, 1024]}, {"dtype": "bfloat16", "shape": [16, 1024, 768], "stride": [786432, 1, 1024]}], "backend": "cute", "config": 1, "cpu_matches_device": true, "device_source": "8d210ae785dcadc3", "function": ["pretuned_kernels/bmm_cute/bmm_cute.py", "bmm_cute"], "module": "_helion_pretuned_run_bmm_cute"}
+  ],
+  "skipped": []
+}

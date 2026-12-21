@@ -37,6 +37,7 @@ import torch.nn.functional
 from torch.utils._pytree import tree_map
 
 from .._compat import GLUON_REQUIREMENT
+from .._compat import _supported_launch_options
 from .._compat import get_mtia_tunable_fragments
 from .._compat import get_tensor_descriptor_fn_name
 from .._compat import requires_torch_version
@@ -404,6 +405,13 @@ def skipIfTileIR(reason: str) -> Callable[[Callable], Callable]:
     return skipIfFn(lambda: _get_backend() == "tileir", reason)
 
 
+def xfailIfTileIR(reason: str) -> Callable[[Callable], Callable]:
+    """Mark test xfail when the TileIR backend compiles it (not in ref eager mode)."""
+    return xfailIfFn(
+        lambda: _get_backend() == "tileir" and not in_ref_eager_mode(), reason
+    )
+
+
 def skipUnlessTritonBarriers(test: Callable) -> Callable:
     """Skip a test of the barriers Triton code generation emits unless the
     backend is Triton: TileIR does not legalize ``tl.debug_barrier``, and
@@ -730,8 +738,10 @@ def patch_target_facts(
       is returned as is, a callable replaces the probe); ``facts`` with a
       ``hardware_name`` contributes ``facts.hardware_info()``. A concrete CUDA/ROCm
       record and explicit ``is_hip`` also model the matching ``torch.version``
-      runtime and clear the other runtime, independently of the installed wheel.
-      Inconsistent CUDA/ROCm records and ``is_hip`` values are rejected.
+      runtime and clear the other runtime, independently of the installed wheel,
+      and probe the launch options that follow it
+      (``helion._compat._supported_launch_options``) uncached. Inconsistent
+      CUDA/ROCm records and ``is_hip`` values are rejected.
     * ``is_hip`` -> ``helion._compat._is_hip``
     """
     from .._hardware import HardwareInfo
@@ -810,6 +820,16 @@ def patch_target_facts(
                 stack.enter_context(
                     patch("torch.version.hip", probe.runtime_version if hip else None)
                 )
+                # The launch options follow torch.version: probed uncached
+                # under the model, so that it neither reads the host's cached
+                # options nor leaves its own (a B200's on a ROCm host, say) to
+                # the process's later kernels.
+                stack.enter_context(
+                    patch(
+                        "helion._compat._supported_launch_options",
+                        new=_supported_launch_options.__wrapped__,
+                    )
+                )
         elif not isinstance(probe, _Unset):
             stack.enter_context(patch("helion._hardware.get_hardware_info", new=probe))
         yield
@@ -843,13 +863,14 @@ def cpu_render_target(
     ``forbid_native_compile`` (``forbid_native``) and a ``torch.cuda._lazy_init``
     guard raising ``AssertionError(forbid_cuda_init)`` (``None`` leaves CUDA
     initialization alone).  ``fake_device_sm_count`` additionally traces the
-    CPU inputs as ``cuda:0`` tensors (``cute_codegen.cuda_fake``; ``torch.cuda``'s
+    CPU inputs as ``cuda:0`` tensors (``cute_codegen.device_inputs``; ``torch.cuda``'s
     current device 0 with the modelled capability, the kernel's argument
     device ``cuda:0``, inductor's ``DeviceProperties`` with that SM count),
     which the tcgen05 planners need to see a CUDA target.
     """
+    from .._compiler.cute.backend import CuteBackend
     from .._compiler.cute.target_facts import B200
-    from .cute_codegen import cuda_fake
+    from .cute_codegen import device_inputs
     from .cute_codegen import forbid_native_compile
     from .cute_codegen import mock_cuda_unavailable
 
@@ -895,13 +916,7 @@ def cpu_render_target(
                     return_value=torch.device("cuda:0"),
                 )
             )
-            stack.enter_context(
-                patch(
-                    "helion._compiler.cute.backend.CuteBackend"
-                    ".normalize_input_fake_tensor",
-                    new=cuda_fake,
-                )
-            )
+            stack.enter_context(device_inputs(CuteBackend))
             stack.enter_context(
                 patch(
                     "torch._inductor.runtime.hints.DeviceProperties.create",
@@ -1080,6 +1095,16 @@ def skipIfNotCUDA() -> Callable[[Callable], Callable]:
     return skipIfFn(
         lambda: not is_cuda(),
         reason="Test skipped: CUDA (NVIDIA GPU) is not available.",
+    )
+
+
+def skipUnlessCudaBuilt() -> Callable[[Callable], Callable]:
+    """Skip a test that traces a fake CUDA device (``cuda_metadata_trace``)
+    on a torch built without CUDA, such as the XPU and CPU wheels: views of a
+    fake CUDA tensor need the CUDA build's device guard."""
+    return unittest.skipUnless(
+        torch.backends.cuda.is_built(),
+        "traces a fake CUDA device, which this torch build lacks",
     )
 
 
@@ -1949,6 +1974,10 @@ def run_example(
                 repeat=repeat,
                 desc="Benchmarking",
                 default_cudagraph=True,
+                # (the ranks agree on captures and batch sizes, as do_bench's
+                # do below: a collective launched a different number of
+                # times on each rank hangs)
+                process_group_name=process_group_name,
             )
         else:
             timings = typing.cast(

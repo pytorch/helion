@@ -2276,18 +2276,18 @@ class FlashGraphOutputFacts(NamedTuple):
     # The LSE's direct layout addresses ``batch * seq`` rows in Int32.
     lse_plan_valid: bool
     small_biased_candidate: bool
-    # Output ``O`` only (no LSE, bias, ALiBi or document gather) at the
-    # standard softmax scale: the dense plan, or one causal-structured mask
-    # (the plain causal mask or a KV-tile-pruned interval mask with a proven
-    # three-segment fa4 loop; causal-only consumers conjoin ``is_causal``).
+    # Output ``O`` only (no LSE, bias, ALiBi or document gather) with a
+    # positive peeled softmax scale (literal or dense ``runtime_scale``, not a
+    # flex runtime ``scale_arg``): the dense plan, or one causal-structured
+    # mask (the plain causal mask or a KV-tile-pruned interval mask with a
+    # proven three-segment fa4 loop; causal-only consumers conjoin
+    # ``is_causal``).
     standard_dense_output: bool
     standard_causal_output: bool
     # Dense ``O`` plus the LSE row vector (``m + log(l)`` in the plan's log
-    # base) and nothing else.  Unlike the output-only facts it does not ask
-    # for the standard softmax scale: the lowerings it admits (the resident
-    # value graph) take the scale as a runtime operand of the exp2 pass, so a
-    # kernel that applies its scale as a scalar argument (the flex kernel)
-    # qualifies.
+    # base) and nothing else.  Unlike the output-only facts it also admits
+    # flex-dense kernels carrying a runtime ``scale_arg``: the resident value
+    # graph takes the scale as a runtime operand of the exp2 pass.
     dense_lse_output: bool
     # The output store is a fused row-epilogue program.
     has_row_epilogue: bool
@@ -2374,22 +2374,31 @@ def flash_graph_output_facts(
     )
 
 
-def _standard_scale(score_plan: AttentionScorePlan) -> bool:
-    """A literal softmax scale of ``1 / sqrt(head_dim)``."""
-    return score_plan.runtime_scale is None and math.isclose(
-        score_plan.qk_scale_log2,
-        math.log2(math.e) / math.sqrt(score_plan.head_dim),
-        rel_tol=1e-8,
-        abs_tol=1e-8,
+def _peeled_positive_scale(score_plan: AttentionScorePlan) -> bool:
+    """A positive finite peeled softmax scale (literal or dense
+    ``runtime_scale``), excluding flex-envelope hooks and flex runtime
+    ``scale_arg`` (which has no host positivity assert).
+
+    Every ``tcgen05`` flash body consumes ``_flash_scale_log2`` from the host
+    wrapper (and ``row_mma`` consumes the literal or runtime scale directly),
+    so output-only dense and causal/interval schedules apply whenever the
+    scale is positive, finite, and peeled (including literal-scale
+    ``flex_dense`` plans without a runtime ``scale_arg``).
+    """
+    return (
+        not score_plan.flex_envelope
+        and score_plan.scale_arg is None
+        and math.isfinite(score_plan.qk_scale_log2)
+        and score_plan.qk_scale_log2 > 0.0
     )
 
 
 def _standard_dense_score_plan_supported(score_plan: AttentionScorePlan) -> bool:
-    return not score_plan.modifiers and _standard_scale(score_plan)
+    return not score_plan.modifiers and _peeled_positive_scale(score_plan)
 
 
 def _standard_causal_score_plan_supported(score_plan: AttentionScorePlan) -> bool:
-    return score_plan.modifier_kinds == (CAUSAL_MASK_KIND,) and _standard_scale(
+    return score_plan.modifier_kinds == (CAUSAL_MASK_KIND,) and _peeled_positive_scale(
         score_plan
     )
 
@@ -2405,7 +2414,7 @@ _FLASH_STANDARD_INTERVAL_MASK_KINDS = frozenset(
 
 
 def _standard_interval_score_plan_supported(score_plan: AttentionScorePlan) -> bool:
-    """Whether the plan is one causal-structured mask at the standard scale:
+    """Whether the plan is one causal-structured mask with a peeled positive scale:
     the plain causal mask or one of the KV-tile-pruned masks with a proven
     three-segment fa4 loop (``_flash_fa4_pruned_split_proof``).  These share
     the causal body's output-only semantics, so the compound exp2 packets the
@@ -2414,7 +2423,7 @@ def _standard_interval_score_plan_supported(score_plan: AttentionScorePlan) -> b
     return (
         len(kinds) == 1
         and kinds[0] in _FLASH_STANDARD_INTERVAL_MASK_KINDS
-        and _standard_scale(score_plan)
+        and _peeled_positive_scale(score_plan)
     )
 
 
@@ -25788,9 +25797,16 @@ def emit_flash_fa4_device_body(
         and ctx.cfg.exp2_impl == "split"
         and ctx.cfg.exp2_packet in _FLASH_DEG1_EXP2_PACKETS
     )
+    # Folding a nonzero ``probability_log2_shift`` into the centering constant
+    # (``Float32(shift) - flash_row_max_safe * _flash_scale_log2``) rounds the
+    # constant even when ``_flash_scale_log2`` is an exact power of two. Keep
+    # non-standard custom-literal and dense ``runtime_scale`` plans
+    # (``score_plan.custom_scale``) on the unshifted centering constant
+    # ``(0.0 - m) * s`` without affecting standard-scale or ``flex_dense``
+    # plans.
     ctx.effective_probability_log2_shift = (
         0
-        if ctx.explicit_resident_value_graph
+        if ctx.explicit_resident_value_graph or ctx.score_plan.custom_scale
         else _flash_fitted_probability_log2_shift(
             probability_log2_shift, ctx.cfg.rescale_threshold
         )
