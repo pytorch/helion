@@ -6596,13 +6596,125 @@ class TestPointwiseGatheredSlab(TestCase):
                 ):
                     self.assertEqual(_pointwise_seed(bound, hardware, num_sm), seed)
 
+    def test_whole_rows_get_no_block_floor_on_the_row_axis(self) -> None:
+        # The floor keeps a coalesced run on the stride-1 axis. When every op
+        # that moves a slab reads its stride-1 dim through a slice of at least
+        # the floor (``out[tile, :] = table[ids[tile], :]``), that run is
+        # there already, and the floor on the row axis only cuts the grid: 16
+        # ids over 768-wide rows got ``[8]``, two programs. Where the floor's
+        # tile launches fewer programs than a quarter of the SMs it yields to
+        # the grid cap; a larger grid keeps it. A slice shorter than the floor,
+        # a stepped slice, an element gather beside the rows, a view of a
+        # tile's values (which may need the tile to divide), tiled columns or a
+        # flat copy keep it.
+        def bf16(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16)
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def row_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def prefix_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :128] = x[tile_t, :128]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def grid_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for b in hl.grid(x.size(0)):
+                for tile_t in hl.tile(x.size(1)):
+                    out[b, tile_t, :] = x[b, tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def nested_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_b in hl.tile(x.size(0)):
+                for tile_t in hl.tile(x.size(1)):
+                    out[tile_b, tile_t, :] = x[tile_b, tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def flat_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile]
+            return out
+
+        def ids(n: int) -> torch.Tensor:
+            return torch.zeros([n], device=DEVICE, dtype=torch.int32)
+
+        # (case, kernel, args, H100 tile, B200 tile)
+        cases = [
+            ("lookup", _lookup_whole_rows, (ids(16), bf16(4096, 768)), [1], [1]),
+            ("copy", row_copy, (bf16(16, 768),), [1], [1]),
+            ("prefix", _lookup_row_prefixes, (ids(16), bf16(4096, 1024)), [1], [1]),
+            (
+                "256 ids, 32 programs",
+                _lookup_whole_rows,
+                (ids(256), bf16(4096, 768)),
+                [1],
+                [1],
+            ),
+            (
+                "1024 ids, 128 programs",
+                _lookup_whole_rows,
+                (ids(1024), bf16(4096, 768)),
+                [8],
+                [8],
+            ),
+            # 33 programs at [8], one of them masked: H100's 132 // 4 keeps the
+            # floor, B200's 148 // 4 does not.
+            ("257 ids", _lookup_whole_rows, (ids(257), bf16(4096, 768)), [8], [1]),
+            # The row tile of a loop inside the program: shrinking it adds
+            # iterations, not programs.
+            ("hl.grid copy", grid_copy, (bf16(4, 1024, 256),), [8], [8]),
+            ("nested copy", nested_copy, (bf16(16, 64, 768),), [1, 8], [1, 8]),
+            ("large grid", _lookup_whole_rows, (ids(65536), bf16(4096, 768)), [8], [8]),
+            (
+                "short prefix",
+                _lookup_row_prefixes,
+                (ids(16), bf16(4096, 256)),
+                [16],
+                [16],
+            ),
+            ("short slice of a wide row", prefix_copy, (bf16(16, 256),), [16], [16]),
+            ("stepped", _lookup_stepped_rows, (ids(16), bf16(4096, 1024)), [8], [8]),
+            ("paired ids", _lookup_paired_ids, (ids(512), bf16(1024, 256)), [16], [16]),
+            (
+                "element gather beside the rows",
+                _lookup_rows_and_paired_elements,
+                (ids(512), bf16(4096, 512), bf16(1 << 20)),
+                [4],
+                [4],
+            ),
+            ("tiled columns", _lookup, (ids(16), bf16(4096, 768)), [1, 256], [1, 256]),
+            ("flat copy", flat_copy, (bf16(16 * 768),), [256], [256]),
+        ]
+        for name, kernel, args, h100, b200 in cases:
+            bound = kernel.bind(args)
+            for hardware, num_sm, block_sizes in (
+                (HOPPER_HARDWARE, 132, h100),
+                (BLACKWELL_HARDWARE, 148, b200),
+            ):
+                with self.subTest(case=name, hardware=hardware.compute_capability):
+                    self.assertEqual(
+                        _pointwise_seed(bound, hardware, num_sm)[0], block_sizes
+                    )
+
     def test_rows_behind_a_loaded_index_get_no_lane_warps_on_b200(self) -> None:
         # The address of ``table[ids[tile], ...]`` waits on the ids load, and
         # every warp of the program waits with it: on sm100 such a kernel gets
         # no warps beyond the default 4 from its tile's lanes. A grid too small
-        # to fill the device still gets its residency warps (512 ids leave most
-        # cases below at 8 or 16); "saturated grid" and "few tokens" show both
-        # sides.
+        # to fill the device still gets its residency warps, up to what its
+        # lanes can use (512 ids leave most cases below at 8 or 16); "saturated
+        # grid" and "few tokens" show both sides.
         def bf16(*shape: int) -> torch.Tensor:
             return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16)
 
@@ -6688,14 +6800,15 @@ class TestPointwiseGatheredSlab(TestCase):
             # Both sides of the cap. On a grid that fills the device the lanes of
             # a [1, 4096] tile ask for 8 warps, which a row lookup does not get
             # (the column gather below keeps them); 16 tokens of whole rows are
-            # 2 programs, and the residency warps hide the ids load.
+            # 16 programs, and the residency warps hide the ids load, up to the
+            # 8 that a 768-element row has lanes for.
             ("saturated grid", _lookup, (many_ids, x), True, ([1, 4096], None)),
             (
                 "few tokens",
                 _lookup_whole_rows,
                 (ids[:16], bf16(4096, 768)),
                 True,
-                ([8], 16),
+                ([1], 8),
             ),
             # The cap is on the warps a tile's lanes add: three transcendentals
             # still get their 8.

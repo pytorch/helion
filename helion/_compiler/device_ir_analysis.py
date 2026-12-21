@@ -833,6 +833,30 @@ def _index_dims(subscript: object) -> tuple[int | torch.SymInt, ...]:
     )
 
 
+_VIEW_OPS = (
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten._unsafe_view.default,
+)
+
+
+def _slice_run(
+    env: CompileEnvironment, subscript: object, size: int | torch.SymInt
+) -> int:
+    """The elements a step-1 slice with constant bounds reads along a dim of
+    ``size``, else 0 (a bound computed in the kernel included)."""
+    if (
+        not isinstance(subscript, slice)
+        or subscript.step not in (None, 1)
+        or not all(
+            bound is None or isinstance(bound, int)
+            for bound in (subscript.start, subscript.stop)
+        )
+    ):
+        return 0
+    return env.size_hint(compute_slice_size(subscript, size))
+
+
 def _indexed_region_sizes(
     env: CompileEnvironment, tensor: torch.Tensor, index_list: torch.fx.node.Argument
 ) -> list[int | torch.SymInt]:
@@ -2081,6 +2105,7 @@ class DeviceIRAnalysis:
             row_gather: bool | None = None
             loaded_index_block_ids: tuple[int | None, ...] = ()
             subscript_is_scalar: tuple[bool, ...] = ()
+            subscript_slice_runs: tuple[int, ...] = ()
             inner_extent: int | None = None
             accessed_numel = 0
             new_axes = 0
@@ -2116,6 +2141,10 @@ class DeviceIRAnalysis:
                     )
                     subscript_is_scalar = tuple(
                         is_scalar_subscript(subscript) for _, subscript in indexed
+                    )
+                    subscript_slice_runs = tuple(
+                        _slice_run(env, subscript, fake.shape[dim])
+                        for dim, subscript in indexed
                     )
                     # Every subscript with the dim it addresses: ``None`` adds
                     # an axis and addresses no dim of the tensor
@@ -2199,6 +2228,7 @@ class DeviceIRAnalysis:
                         loaded_index_block_ids=loaded_index_block_ids,
                         new_axes=new_axes,
                         subscript_is_scalar=subscript_is_scalar,
+                        subscript_slice_runs=subscript_slice_runs,
                     ),
                 )
             )
@@ -2685,6 +2715,21 @@ class DeviceIRAnalysis:
 
         tiled_ids = {block_size.block_id for block_size in spec.block_sizes}
         contiguous_block_ids: set[int] = set()
+        # Per full-extent op moving a slab outside a rolled graph, the run its
+        # stride-1 dim reads through a step-1 slice (0 when it addresses that
+        # dim any other way). An op of one element per tiled element (the ids
+        # of a lookup) moves nothing beside the slabs and adds no run.
+        untiled_runs: list[int] = []
+        # A view of a tile's values (``ids[tile].reshape(-1, 2)``) may need the
+        # tile to divide by a size no fact records: such a kernel keeps the
+        # floor (no run). Coarse: a view of a whole row's values asks nothing
+        # of the tile, and could be told apart by the dims it views.
+        if any(
+            node.op == "call_function" and node.target in _VIEW_OPS
+            for graph in self.graphs
+            for node in graph.nodes
+        ):
+            untiled_runs.append(0)
         slab_numel = 0
         max_op_slab_numel = 1
         storage_itemsize = 1
@@ -2744,6 +2789,21 @@ class DeviceIRAnalysis:
             ):
                 if block_id is not None and stride == 1 and block_id in tiled_ids:
                     contiguous_block_ids.add(block_id)
+            if op_slab > 1 and memory_fact.graph_id not in rolled_graph_ids:
+                untiled_runs.append(
+                    next(
+                        (
+                            run
+                            for stride, run in zip(
+                                memory_fact.subscript_strides,
+                                memory_fact.subscript_slice_runs,
+                                strict=True,
+                            )
+                            if stride == 1
+                        ),
+                        0,
+                    )
+                )
             for block_id, scale, stride in zip(
                 memory_fact.subscript_affine_block_ids,
                 memory_fact.subscript_index_scales,
@@ -2762,6 +2822,7 @@ class DeviceIRAnalysis:
             sfu_ops=sfu_op_count,
             gather_stride=gather_stride,
             max_op_slab_numel=max_op_slab_numel,
+            untiled_contig_run=min(untiled_runs, default=0),
             # An element gather beside the rows fetches once per element of
             # its index. Along the blocks the rows are picked along
             # (``scales[ids[tile]]``, one per row) that is nothing next to the

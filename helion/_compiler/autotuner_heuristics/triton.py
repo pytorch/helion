@@ -4745,6 +4745,14 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
     TILE_BYTES_SM100 = 16384
     MIN_WAVES = 8  # grid >= num_sm * MIN_WAVES (size_hint-aware grid floor)
     BLOCK_FLOOR = 256  # never regress toward the bs=32 default
+    # Whole rows give up the floor only when the floor's tile launches fewer
+    # programs than the SMs over this. Timed on B200 and H200 over whole-row
+    # lookups and copies, the grid-capped tile against the floor's: at 32
+    # programs or fewer (256 ids over 768-wide rows at ``[8]``) 7-13% faster
+    # on average; at 128 programs (1024 ids over 768-wide rows, ``[8]`` to
+    # ``[1]``) level; at 256 programs (a lookup of 4096 ids over 256-wide rows,
+    # ``[16]`` to ``[2]`` on H200) 9% slower.
+    WHOLE_ROW_SM_DIVISOR = 4
     # Per-program register/working-set ceiling (fp32-compute bytes) before spill / block-numel
     # overflow: wide enough not to bind the flat family, tight enough to bind a heavy rope slab.
     REGISTER_BYTES = 65536
@@ -4844,6 +4852,32 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         block_sizes = cls._seed_block_sizes(
             spec, target, inner_floor, fact.contig_block_ids, balance_cap
         )
+        # Every op that moves a slab already reads a run of at least the floor
+        # through a slice of its stride-1 dim (a whole row), so the floor lands on
+        # the row axis, where it is not needed for coalescing. Where the floor's
+        # tile launches fewer programs than ``num_sm // WHOLE_ROW_SM_DIVISOR``
+        # (the launched grid: ``hl.grid`` axes and a masked last tile counted),
+        # it yields to the grid cap, not to the byte budget (16 ids over
+        # 768-wide rows got ``[8]``, two programs). On a larger grid the floor's
+        # tile measured as fast or faster.
+        floor_grid = (
+            TritonH100MatmulHeuristic._launch_grid(env, block_sizes)
+            if fact.untiled_contig_run >= cls.BLOCK_FLOOR
+            else None
+        )
+        if floor_grid is not None and floor_grid < num_sm // cls.WHOLE_ROW_SM_DIVISOR:
+            relaxed = cls._seed_block_sizes(
+                spec,
+                target,
+                min(inner_floor, cls._pow2_floor(occ_cap)),
+                fact.contig_block_ids,
+                balance_cap,
+            )
+            # A tile of a loop inside the program (under ``hl.grid`` or an outer
+            # tile) only adds iterations: keep the relaxed tile only where it
+            # launches more programs.
+            if TritonH100MatmulHeuristic._launch_grid(env, relaxed) > floor_grid:
+                block_sizes = relaxed
         tile_numel = 1
         for b in block_sizes:
             tile_numel *= b
@@ -4916,7 +4950,7 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         contiguous dim fetches element by element and keeps its warps. The
         residency term still applies: on a grid too small to fill the device there
         are no other programs to take slots from, and the extra warps hide the
-        wait (whole-row lookups over a few dozen tokens are fastest at 16).
+        wait, up to the warps the starvation cap below leaves a row.
         """
         per_thread = cls._elems_per_thread(fact.gather_stride)
         work = cls._pow2_floor(max(1, tile_numel // (32 * per_thread)))
