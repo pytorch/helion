@@ -39,10 +39,12 @@ reduction loop, where a load gathers the row
 (``CuteLooplessVectorRowHeuristic``); a lone such row past one warp gets an
 eighth, one row per CTA (``CuteLaneSplitCtaRowHeuristic``).
 
-All are seeds only: no default changes, and ``postprocess_seed_configs``
-appends them after every other seed (``row_packet_seed_configs``), so the
-existing seed prefixes stay as they were.  The eight classes are seed
-families of that postprocessor, not entries of the ranked registry.
+These families add candidates without changing defaults. They belong to
+``postprocess_seed_configs`` outside the ranked registry. The first five
+share a plan in ``row_packet_seed_configs``. After the existing seeds,
+the postprocessor also tries ``CuteEvictFirstRowsHeuristic`` on FP32
+inputs that can be reduced in complete trips and ``CuteWideRowReloadHeuristic``
+on wide 16-bit rows read twice alongside a shared vector.
 """
 
 from __future__ import annotations
@@ -59,6 +61,7 @@ from typing import cast
 import torch
 
 from .....autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
+from .....exc import InvalidConfig
 from .....language.memory_ops import load as language_load
 from .....language.tile_ops import tile_index
 from .....runtime.config import Config
@@ -68,11 +71,13 @@ from ....indexing_strategy import subscript_tile_info
 from ....utils import compute_slice_size
 from ....utils import normalize_slice
 from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
+from ...flat_gather_lane import base_aligned_for_seed
 from ...reduction_lanes import WARP_THREADS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import cute_lone_row_reduction
 from ..search_surface import enable_cute_proven_bounds
 from .cute import CuteReductionTileHeuristic
+from .cute import _block_size_value_reachable
 from .cute import _cute_static_block_extent
 from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
@@ -87,6 +92,7 @@ from .cute import _row_tile_axes
 from .cute import _row_tile_groups
 from .cute import _seq_config_list
 from .cute_column_per_sm import _reads_own_base
+from .cute_row_stream_retention import row_streams
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -360,7 +366,12 @@ def slice_packet_entries(
 
 
 def _row_packet_elements(
-    env: CompileEnvironment, device_ir: DeviceIR, plan: _RowPlan, packet_bytes: int
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    plan: _RowPlan,
+    packet_bytes: int,
+    *,
+    require_aligned_base: bool = False,
 ) -> int:
     """Elements of the widest packet, of at most ``packet_bytes``, that the
     row of ``plan`` loads: a power of two, 1 for a row that loads none.
@@ -401,7 +412,8 @@ def _row_packet_elements(
     streams beside weights that the rows share get no seed either.
 
     The packet is sized by the rows' starts and strides, not by the
-    tensors' bases: codegen proves each base where it loads the packet
+    tensors' bases, unless the seed requires the full packet at the base
+    (``require_aligned_base``). Codegen proves each base where it loads the packet
     (``cute_tensor_base_is_aligned``) and loads elements where it cannot, as
     for the warp rows of the same plan.  That proof can misplace a view
     that the wrapper takes of an argument (``KNOWN_GAPS.md``,
@@ -457,6 +469,10 @@ def _row_packet_elements(
                     continue
                 widest = max(widest, fake.dtype.itemsize)
                 if grid <= tiled and fake.dtype in _CUTE_VECTOR_UNROLL_DTYPES:
+                    if require_aligned_base and not base_aligned_for_seed(
+                        env, fake, packet_bytes
+                    ):
+                        return 1
                     floating = floating or fake.dtype.is_floating_point
                     start = normalize_slice(subscript, fake.shape[dim]).start
                     rows.append((fake, dim, 0 if start is None else start))
@@ -1932,3 +1948,194 @@ def row_packet_seed_configs(
             CuteFlooredPacketRowHeuristic,
         )
     ]
+
+
+class CuteEvictFirstRowsHeuristic(AutotunerHeuristic):
+    """Try two FP32 rows per CTA when a single full-width trip needs padding.
+
+    Each of two rows gets 256 threads. This keeps more reads in flight
+    while each thread loads one 8-byte packet per trip. For a GB300 row
+    sum over 16384 x 3072 FP32 values, the same layout took 34.82 µs with
+    the L1 evict-first hint and 43.01 µs without it. Only try the hint on
+    a single load of disjoint matrix rows covering the entire grid.
+    """
+
+    name = "cute_evict_first_rows"
+    backend = "cute"
+    ROWS = 2
+    THREADS = 256
+    WIDTH = 2
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        spec = env.config_spec
+        if (
+            len(spec.block_sizes) != 1
+            or not _has_one_sized_reduction_loop(spec)
+            or not _block_size_value_reachable(spec, 0, cls.ROWS)
+            or not spec.supports_config_key("load_eviction_policies")
+            or "first" not in spec.search_surface.eviction_policies()
+        ):
+            return None
+        trip = cls.THREADS * cls.WIDTH
+        extent = spec.cute_static_reduction_extents.get(
+            spec.reduction_loops[0].block_id
+        )
+        if extent is None or extent.bit_count() <= 1 or extent % trip:
+            return None
+        # The same input may appear in both the original and rolled graphs.
+        inputs = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+        if len({fact.tensor_name for fact in inputs}) != 1 or any(
+            fact.dtype != torch.float32 for fact in inputs
+        ):
+            return None
+        # Check every input base and row start for 8-byte alignment.
+        # Below, the rolled load must cover the only axis of the root grid.
+        plan = _row_plan(env, device_ir)
+        if (
+            plan is None
+            or _row_packet_elements(env, device_ir, plan, 8, require_aligned_base=True)
+            != cls.WIDTH
+        ):
+            return None
+        values = CuteReductionTileHeuristic.rolled_rows_seed(
+            spec,
+            row_index=plan.row_index,
+            block_id=plan.block_id,
+            extent=trip,
+            rows=cls.ROWS,
+            threads=cls.THREADS,
+            vec=cls.WIDTH,
+        )
+        try:
+            config = spec.normalized_config(Config.from_dict(values))
+        except InvalidConfig:
+            return None
+        if any(config.config.get(k) != v for k, v in values.items()):
+            return None
+        # Rolling can duplicate a load or change its eviction slot.
+        facts = device_ir.config_memory_op_facts(config)
+        loads = [fact for fact in facts if fact.kind == "load"]
+        if len(loads) != 1 or not row_streams(spec, facts):
+            return None
+        (load,) = loads
+        (grid,) = device_ir.grid_block_ids
+        if (
+            len(grid) != 1
+            or load.subscript_block_ids != (grid[0], None)
+            or len(load.subscript_extents) != 2
+            or load.subscript_extents[0] <= 1
+            or len(load.subscript_strides) != 2
+            or load.subscript_strides[0] < extent
+        ):
+            return None
+        slot = load.eviction_index
+        policies = spec.load_eviction_policies.default()
+        if slot is None or not 0 <= slot < len(policies):
+            return None
+        policies[slot] = "first"
+        return Config.from_dict(values | {"load_eviction_policies": policies})
+
+
+class CuteWideRowReloadHeuristic(AutotunerHeuristic):
+    """Try a cached second pass over a wide row with a shared vector.
+
+    A reduction followed by scaling can reread the row from cache.
+    This frees the registers that would hold the row across the reduction.
+    Keep the first read in L1 and favor L2 for the reread and shared vector.
+    """
+
+    name = "cute_wide_row_reload"
+    backend = "cute"
+    ELEMENTS_PER_TRIP = 16
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        spec = env.config_spec
+        if (
+            len(spec.block_sizes) != 1
+            or not _loads_32_byte_packets(spec)
+            or not _block_size_value_reachable(spec, 0, 1)
+            or not spec.supports_config_key("load_eviction_policies")
+            or not {"last", "l2_last"}.issubset(spec.search_surface.eviction_policies())
+            or not any(f.kind == "load" and f.ndim == 1 for f in spec.memory_op_facts)
+        ):
+            return None
+        plan = _row_plan(env, device_ir)
+        if plan is None or plan.vec != 8:
+            return None
+        # Cover the padded row in two trips with four or eight warps.
+        chunk = (1 << (plan.extent - 1).bit_length()) // 2
+        threads = chunk // cls.ELEMENTS_PER_TRIP
+        if (
+            not 4 * WARP_THREADS <= threads <= 8 * WARP_THREADS
+            or _row_packet_elements(env, device_ir, plan, 32, require_aligned_base=True)
+            != cls.ELEMENTS_PER_TRIP
+        ):
+            return None
+        # At eight warps two narrower packets and streaming stores gave
+        # steadier times on GB300. At four warps a single wide load won.
+        stream = threads == 8 * WARP_THREADS
+        values = CuteReductionTileHeuristic.rolled_rows_seed(
+            spec,
+            row_index=plan.row_index,
+            block_id=plan.block_id,
+            extent=chunk,
+            rows=1,
+            threads=threads,
+            vec=plan.vec if stream else cls.ELEMENTS_PER_TRIP,
+        )
+        # Leave reloads at their automatic policy.
+        values.pop("cute_reduction_reloads", None)
+        if stream:
+            values["cute_store_policy"] = "streaming"
+        else:
+            values.update(
+                cute_independent_reduction=True,
+                cute_replicated_reduction=True,
+                cute_wide_packet_hints=True,
+            )
+        try:
+            seed = spec.normalized_config(Config.from_dict(values))
+        except InvalidConfig:
+            return None
+        if any(seed.config.get(k) != v for k, v in values.items()):
+            return None
+
+        facts = device_ir.config_memory_op_facts(seed)
+        streams = row_streams(spec, facts)
+        if len(streams) != 1:
+            return None
+        (slots,) = streams.values()
+        if len(slots) != 2:
+            return None
+        policies = spec.load_eviction_policies.default()
+        shared = False
+        for fact in facts:
+            if fact.kind != "load":
+                continue
+            slot = fact.eviction_index
+            if slot is None or not 0 <= slot < len(policies):
+                return None
+            if fact.tensor_name not in streams:
+                if (
+                    fact.ndim != 1
+                    or fact.indexed_block_ids != (plan.block_id,)
+                    # A per-row scale can have the same length as a row.
+                    # Only a full slice is shared across the grid.
+                    or fact.subscript_block_ids != (None,)
+                    or fact.subscript_affine_block_ids != (None,)
+                    or fact.gather_numel is not None
+                    or fact.subscript_is_scalar != (False,)
+                    or fact.subscript_strides != (1,)
+                ):
+                    return None
+                shared = True
+            policies[slot] = "last" if slot == slots[0] else "l2_last"
+        if not shared:
+            return None
+        return Config.from_dict(values | {"load_eviction_policies": policies})

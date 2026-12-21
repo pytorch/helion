@@ -5,12 +5,19 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import importlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import threading
+import types
 from typing import TYPE_CHECKING
 from typing import cast
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
@@ -27,11 +34,14 @@ from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import onlyBackends
 from helion._testing import skipIfTileIR
+from helion._utils import _compiled_guard_source
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Sequence
+    from typing import Any
     from typing import Hashable
     from typing_extensions import Self
 
@@ -41,6 +51,10 @@ kernel_module = importlib.import_module("helion.runtime.kernel")
 @dataclasses.dataclass
 class _TensorContainer:
     x: torch.Tensor
+
+
+class _TensorSubclass(torch.Tensor):
+    pass
 
 
 _RESET_SPECIALIZATION_USES_X = False
@@ -123,6 +137,329 @@ def _tensor_size(values: Sequence[object]) -> int:
     value = values[0]
     assert isinstance(value, torch.Tensor)
     return value.size(0)
+
+
+def _make_dynamic_add() -> helion.Kernel:
+    @helion.kernel(
+        static_shapes=False,
+        config=helion.Config(block_sizes=[64]),
+    )
+    def dynamic_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + y[tile]
+        return out
+
+    return dynamic_add
+
+
+def _make_dynamic_scale() -> helion.Kernel:
+    @helion.kernel(
+        static_shapes=False,
+        config=helion.Config(block_sizes=[64]),
+    )
+    def dynamic_scale(
+        x: torch.Tensor, factor: hl.constexpr, value: int
+    ) -> torch.Tensor:
+        value = hl.specialize(value)
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] * factor * value
+        return out
+
+    return dynamic_scale
+
+
+def _make_dynamic_axpy() -> helion.Kernel:
+    @helion.kernel(
+        static_shapes=False,
+        config=helion.Config(block_sizes=[64]),
+    )
+    def dynamic_axpy(
+        x: torch.Tensor, y: torch.Tensor, alpha: float, k: hl.constexpr
+    ) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + y[tile] * alpha * k
+        return out
+
+    return dynamic_axpy
+
+
+# Strided nested tensors, as an argument and in a list argument, in calls
+# that the front refuses in Python, of the element counts of a prepared call
+# in the back, or of its hint None
+# (``test_nested_tensor_behind_the_front_goes_to_its_dispatch``).
+# From a file: a kernel is bound from its source.
+_NESTED_TENSOR_BEHIND_THE_FRONT = """
+import importlib
+
+import torch
+
+import helion
+from helion._testing import DEVICE
+import helion.language as hl
+
+kernel_module = importlib.import_module("helion.runtime.kernel")
+# A front of two, so that the back holds a prepared call after three.
+kernel_module._PREPARED_CALL_FRONT_SIZE = 2
+
+
+@helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+def axpy(
+    x: torch.Tensor, ys: list[torch.Tensor], alpha: float, k: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + ys[0][tile] * alpha * k
+    return out
+
+
+y = torch.randn(64, device=DEVICE)
+
+
+def call(n, k):
+    x = torch.randn(n, device=DEVICE)
+    torch.testing.assert_close(axpy(x, [y[:n]], 2.0, k), x + y[:n] * 2.0 * k)
+    return x
+
+
+# Both bindings first: no later call binds (and drops the prepared calls).
+for k in (3, 4):
+    call(64, k)
+x8 = call(8, 3)
+for n in (16, 24):
+    call(n, 4)
+(of_x8,) = axpy._prepared_index[axpy._prepared_hint((x8, [y[:8]], 2.0, 3))]
+assert of_x8 in axpy._prepared_back, axpy._prepared_calls
+kept = axpy._prepared_calls
+
+
+def nested():
+    return torch.nested.nested_tensor(
+        [torch.randn(3, device=DEVICE), torch.randn(5, device=DEVICE)]
+    )
+
+
+assert type(nested()) is torch.Tensor and nested().numel() == x8.numel()
+# The front (k=4) refuses k=3 in Python; the prepared call of x8 in the back
+# would pass its Python checks (the hint reads the element count of x only).
+for args in ((nested(), [y[:8]], 2.0, 3), (torch.randn(8, device=DEVICE), [nested()], 2.0, 3)):
+    try:
+        axpy(*args)
+    except RuntimeError as error:
+        assert "NestedTensorImpl" in str(error), error
+    else:
+        raise AssertionError("a nested tensor was accepted")
+assert axpy._prepared_calls == kept
+# The argument guard of x8's call refuses another type of alpha and another
+# constant before its C++ check reads a nested tensor's strides.
+for args in (
+    (nested(), [y[:8]], 1, 3),
+    (nested(), [y[:8]], 2.0, 4),
+    (x8, [nested()], 1, 3),
+    (x8, [nested()], 2.0, 4),
+):
+    assert not of_x8._matches_args(args), args
+
+
+# The hint None (no tensor at a position where the first prepared call had
+# one) is a bucket like any other: a call that holds a nested tensor and
+# whose hint is None does not reach the prepared call of the back filed
+# under it either.
+@helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+def axpb(
+    x: torch.Tensor, b: torch.Tensor | None, ys: list[torch.Tensor], k: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile] + ys[0][tile] * k
+        if b is not None:
+            acc = acc + b[tile]
+        out[tile] = acc
+    return out
+
+
+def call_b(n, with_b, k):
+    x = torch.randn(n, device=DEVICE)
+    b = torch.randn(n, device=DEVICE) if with_b else None
+    expected = x + y[:n] * k + (b if with_b else 0)
+    torch.testing.assert_close(axpb(x, b, [y[:n]], k), expected)
+
+
+# The first prepared call has b: the hint reads x and b.
+call_b(64, True, 4)
+call_b(8, False, 3)
+for n in (16, 24):
+    call_b(n, True, 4)
+(without_b,) = axpb._prepared_index[None]
+assert without_b in axpb._prepared_back, axpb._prepared_calls
+kept = axpb._prepared_calls
+for args in (
+    (nested(), None, [y[:8]], 3),
+    (torch.randn(8, device=DEVICE), None, [nested()], 3),
+):
+    try:
+        axpb(*args)
+    except RuntimeError as error:
+        assert "NestedTensorImpl" in str(error), error
+    else:
+        raise AssertionError("a nested tensor was accepted")
+assert axpb._prepared_calls == kept
+# A call without one that the front refuses takes that prepared call.
+x = torch.randn(8, device=DEVICE)
+torch.testing.assert_close(axpb(x, None, [y[:8]], 3), x + y[:8] * 3)
+assert axpb._prepared_call is without_b, axpb._prepared_calls
+
+
+# Inside torch.vmap over a nested tensor the argument is a batched nested
+# tensor: exactly torch.Tensor, not nested by is_nested, of the count 0, and
+# its sizes end the process in the C++ check.  A call that holds one does not
+# reach the prepared call of an empty tensor in the back.
+@helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+def scale(x: torch.Tensor, k: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * k
+    return out
+
+
+def call_s(n, k):
+    x = torch.randn(n, device=DEVICE)
+    torch.testing.assert_close(scale(x, k), x * k)
+    return x
+
+
+for k in (3, 4):  # both bindings first
+    call_s(64, k)
+x0 = call_s(0, 3)
+for n in (16, 24):
+    call_s(n, 4)
+(of_x0,) = scale._prepared_index[(0,)]
+assert of_x0 in scale._prepared_back, scale._prepared_calls
+kept = scale._prepared_calls
+try:
+    torch.vmap(lambda z: scale(z, 3))(nested())
+except RuntimeError as error:
+    assert "batched nested" in str(error), error
+else:
+    raise AssertionError("a batched nested tensor was accepted")
+assert scale._prepared_calls == kept
+# One kept after the transform returns does not reach it either.
+saved = []
+torch.vmap(lambda z: saved.append(z) or z)(nested())
+try:
+    scale(saved[0], 3)
+except RuntimeError as error:
+    assert "batched nested" in str(error), error
+else:
+    raise AssertionError("a kept batched nested tensor was accepted")
+assert scale._prepared_calls == kept
+# Outside the transform the empty tensor's call takes it.
+torch.testing.assert_close(scale(x0, 3), x0 * 3)
+assert scale._prepared_call is of_x0, scale._prepared_calls
+print("SURVIVED")
+"""
+
+
+# More sizes than main's eight kept prepared calls, all bound by one binding
+# of the dynamic-shape kernels above.
+_ROTATION_SIZES = tuple(1024 + 64 * index for index in range(12))
+
+
+def _rotation_inputs() -> list[tuple[torch.Tensor, torch.Tensor]]:
+    return [
+        (torch.randn(n, device=DEVICE), torch.randn(n, device=DEVICE))
+        for n in _ROTATION_SIZES
+    ]
+
+
+def _prepared_call_violations(kernel: object) -> list[str]:
+    """What the kept prepared calls of ``kernel`` break of their invariants
+    (read under its ``_bind_lock``, or with no other thread changing them):
+    each is kept once, in the front or the back; the back holds any only
+    behind a full front; the bounds hold; and the index files exactly the
+    back, by hint, each bucket in the back's order."""
+    state = cast("Any", kernel)
+    front = state._prepared_front
+    back = state._prepared_back
+    kept = front + back
+    violations = []
+    if len({id(prepared) for prepared in kept}) != len(kept):
+        violations.append("a prepared call is kept twice")
+    if len(front) > kernel_module._PREPARED_CALL_FRONT_SIZE or (
+        back and len(front) != kernel_module._PREPARED_CALL_FRONT_SIZE
+    ):
+        violations.append(f"a front of {len(front)} before a back of {len(back)}")
+    if len(kept) > kernel_module._PREPARED_CALL_CACHE_SIZE:
+        violations.append(f"{len(kept)} prepared calls kept")
+    by_hint: dict[Hashable, tuple[object, ...]] = {}
+    for prepared in kept:
+        by_hint[prepared.hint] = (*by_hint.get(prepared.hint, ()), prepared)
+    if any(
+        len(of_hint) > kernel_module._PREPARED_CALL_BUCKET_SIZE
+        for of_hint in by_hint.values()
+    ):
+        violations.append("too many prepared calls of one hint")
+    filed: dict[Hashable, tuple[object, ...]] = {}
+    for prepared in back:
+        filed[prepared.hint] = (*filed.get(prepared.hint, ()), prepared)
+    if state._prepared_index != filed:
+        violations.append("the index does not file the back")
+    return violations
+
+
+class _MissingOnce(dict[object, object]):
+    """A dispatch cache whose lookup of ``key`` misses once."""
+
+    def __init__(self, entries: dict[object, object], key: object) -> None:
+        super().__init__(entries)
+        self.key = key
+        self.missed = False
+
+    def get(self, key: object, default: object = None, /) -> object:  # type: ignore[override]
+        if not self.missed and key == self.key:
+            self.missed = True
+            return default
+        return super().get(key, default)
+
+
+@dataclasses.dataclass(eq=False)
+class _StandInPreparedCall:
+    """What ``Kernel._prepared_call``, ``_promote_prepared_call`` and
+    ``_drop_prepared_calls_of`` read of a prepared call: its hint, its
+    binding, and its identity, which is its equality, as for a prepared
+    call (two of one hint and one binding are two prepared calls)."""
+
+    hint: Hashable
+    bound: object = None
+
+
+class _FiledBetweenReads(dict[object, object]):
+    """A ``Kernel._prepared_index`` whose first lookup finds no bucket and
+    every later lookup ``bucket``: as if another thread filed a prepared
+    call between two reads of the index."""
+
+    def __init__(self, bucket: tuple[object, ...]) -> None:
+        super().__init__()
+        self.bucket = bucket
+        self.reads = 0
+
+    def get(self, key: object, default: object = None, /) -> object:  # type: ignore[override]
+        self.reads += 1
+        return default if self.reads == 1 else self.bucket
+
+
+class _RecordingPreparedCall:
+    """A prepared call of the back that records the calls that try it and
+    refuses them."""
+
+    def __init__(self) -> None:
+        self.tried: list[object] = []
+
+    def matches(self, kernel: object, args: object) -> bool:
+        self.tried.append(args)
+        return False
 
 
 @onlyBackends(["triton", "cute"])
@@ -1506,6 +1843,78 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
 
     @onlyBackends(["triton"])
     @skipIfTileIR("legacy torch.compile rejects TileIR launch options")
+    def test_fullgraph_capture_without_fusion_integration_keeps_warm_keys(
+        self,
+    ) -> None:
+        """Where ``torch.compile`` traces a kernel call inline (a build
+        without the fusion entrypoints, a backend whose launch Dynamo
+        traces), the dispatch cache is the capture's only warm path and a
+        miss takes an isolated bind, which the trace cannot follow: the
+        cache keeps every key there, so that a shape warmed in eager mode
+        is still captured after more shapes than the bound."""
+
+        @helion.kernel(
+            static_shapes=True,
+            config=helion.Config(block_sizes=[64]),
+            torch_compile_fusion=False,
+        )
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def call(x: torch.Tensor) -> torch.Tensor:
+            return add_one(x)
+
+        x = torch.randn(64, device=DEVICE)
+        wider = torch.randn(96, device=DEVICE)
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 1),
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=False
+            ),
+            patch(
+                "helion._compiler._dynamo.variables.supports_torch_compile_fusion",
+                return_value=False,
+            ),
+        ):
+            torch.testing.assert_close(add_one(x), x + 1)
+            torch.testing.assert_close(add_one(wider), wider + 1)
+            compiled = torch.compile(call, fullgraph=True)
+            torch.testing.assert_close(compiled(x), x + 1)
+            self.assertEqual(len(add_one._dispatch_cache), 2)  # type: ignore[attr-defined]
+
+            # Nor does a hit move its key: between the two steps of a move
+            # the key would be missing for a lock-free reader, such as a
+            # capture on another thread.
+            class _Unmoved(dict[object, object]):
+                def pop(self, *args: object) -> object:
+                    raise AssertionError("a key was moved")
+
+            add_one._dispatch_cache = _Unmoved(add_one._dispatch_cache)  # type: ignore[attr-defined]
+            with add_one._bind_lock:  # type: ignore[attr-defined]
+                add_one._prepared_call = None  # type: ignore[attr-defined]
+            torch.testing.assert_close(add_one(x), x + 1)
+            add_one._dispatch_cache = dict(add_one._dispatch_cache)  # type: ignore[attr-defined]
+        # With the fusion entrypoints the bound holds: a store drops the key
+        # used longest ago.
+        entry = add_one._fast_dispatch_key_and_guards((x,))  # type: ignore[attr-defined]
+        assert entry is not None
+        self.assertIn(entry.key, add_one._dispatch_cache)  # type: ignore[attr-defined]
+        widest = torch.randn(128, device=DEVICE)
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 1),
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=True
+            ),
+        ):
+            torch.testing.assert_close(add_one(widest), widest + 1)
+        self.assertEqual(len(add_one._dispatch_cache), 2)  # type: ignore[attr-defined]
+        self.assertNotIn(entry.key, add_one._dispatch_cache)  # type: ignore[attr-defined]
+
+    @onlyBackends(["triton"])
+    @skipIfTileIR("legacy torch.compile rejects TileIR launch options")
     def test_fullgraph_capture_without_fusion_integration_with_torch_ops_call(
         self,
     ) -> None:
@@ -1925,6 +2334,735 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         # The dropped specialization dispatches again and is prepared again.
         torch.testing.assert_close(add_one(x64), x64 + 1)
         self.assertIs(add_one._prepared_call.bound, prepared_64.bound)  # type: ignore[attr-defined]
+
+    def test_rotation_past_eight_shapes_keeps_every_prepared_call(self) -> None:
+        """A kernel called with more shapes in turn than main kept prepared
+        calls for (eight) finds each one's after the first round, through
+        its size hint: no dispatch, no guard built again.  Each guard text
+        is compiled once, and each guard runs its own copy of the code.  The
+        calls of the first round, which find no prepared call of their hint,
+        do not walk their arguments for nested tensors."""
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()
+        _compiled_guard_source.cache_clear()
+        # A new shape finds no prepared call of its hint in the back, and
+        # its prepared call is filed by its counts: neither walks the
+        # arguments for nested tensors.
+        with patch.object(
+            kernel_module,
+            "_holds_nested_tensor",
+            side_effect=AssertionError("a new shape walked its arguments"),
+        ):
+            for x, y in inputs:
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+        prepared_calls = dynamic_add._prepared_calls  # type: ignore[attr-defined]
+        self.assertEqual(len(prepared_calls), len(_ROTATION_SIZES))
+        self.assertEqual(
+            {prepared.hint for prepared in prepared_calls},
+            {(x.numel(), y.numel()) for x, y in inputs},
+        )
+        codes = [prepared._matches_args.__code__ for prepared in prepared_calls]
+        self.assertEqual(len(set(map(id, codes))), len(codes))
+        self.assertEqual(len({code.co_code for code in codes}), 1)
+        # One text per kind of guard, each compiled once for all the sizes:
+        # every guard is built through the cache, and its texts are few.
+        compiled = _compiled_guard_source.cache_info()
+        self.assertGreaterEqual(compiled.hits + compiled.misses, len(_ROTATION_SIZES))
+        self.assertGreater(compiled.misses, 0)
+        self.assertLess(compiled.misses, len(_ROTATION_SIZES))
+        # The front, the most recently used, is tried in turn without the
+        # hint; the others are found by it.
+        front = kernel_module._PREPARED_CALL_FRONT_SIZE
+        self.assertLess(front, len(_ROTATION_SIZES))
+        with patch.object(
+            dynamic_add,
+            "_prepared_hint",
+            side_effect=AssertionError("a call of the front computed its hint"),
+        ):
+            for x, y in reversed(inputs[-front:]):
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+        with (
+            patch.object(
+                dynamic_add,
+                "_fast_dispatch_key_and_guards",
+                side_effect=AssertionError("a call of the rotation was dispatched"),
+            ),
+            patch.object(
+                kernel_module,
+                "_make_prepared_arg_guard",
+                side_effect=AssertionError("a call of the rotation was prepared"),
+            ),
+        ):
+            for _ in range(2):
+                for x, y in inputs:
+                    other = torch.randn_like(x)
+                    torch.testing.assert_close(dynamic_add(other, y), other + y)
+        self.assertEqual(
+            set(dynamic_add._prepared_calls),  # type: ignore[attr-defined]
+            set(prepared_calls),
+        )
+        self.assertEqual(_prepared_call_violations(dynamic_add), [])
+        # After it, a rotation of the eight it used last is served by the
+        # front alone, as when a Kernel kept eight.
+        with patch.object(
+            dynamic_add,
+            "_prepared_hint",
+            side_effect=AssertionError("a call of the front computed its hint"),
+        ):
+            for _ in range(2):
+                for x, y in inputs[-front:]:
+                    torch.testing.assert_close(dynamic_add(x, y), x + y)
+        # A call that the back serves moves its prepared call to the head of
+        # the front, and the front's last to the head of the back.
+        x, y = inputs[0]
+        (served,) = dynamic_add._prepared_index[(x.numel(), y.numel())]  # type: ignore[attr-defined]
+        last = dynamic_add._prepared_front[-1]  # type: ignore[attr-defined]
+        torch.testing.assert_close(dynamic_add(x, y), x + y)
+        self.assertIs(dynamic_add._prepared_call, served)  # type: ignore[attr-defined]
+        self.assertIs(dynamic_add._prepared_back[0], last)  # type: ignore[attr-defined]
+        self.assertEqual(_prepared_call_violations(dynamic_add), [])
+
+    def test_prepared_calls_found_by_hint_refuse_other_arguments(self) -> None:
+        """The prepared call that a call's size hint finds still has to
+        pass its whole guard: arguments of that shape with another stride,
+        dtype, device, aliasing or (CuTe) pointer alignment are refused and
+        dispatched, and so are another constexpr or specialized value."""
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()
+        for x, y in inputs:
+            dynamic_add(x, y)
+        n = _ROTATION_SIZES[3]
+        y = torch.randn(n, device=DEVICE)
+        aliased = torch.randn(n, device=DEVICE)
+        unaligned = torch.randn(n + 1, device=DEVICE)[1:]
+        variants = {
+            "stride": (torch.randn(2 * n, device=DEVICE)[::2], y),
+            "dtype": (
+                torch.randn(n, device=DEVICE, dtype=torch.float16),
+                torch.randn(n, device=DEVICE, dtype=torch.float16),
+            ),
+            "device": (torch.randn(n), torch.randn(n)),
+            "alias": (aliased, aliased),
+            "alignment": (unaligned, y),
+        }
+        # Every refusal is decided before any variant runs: a variant that
+        # binds anew drops the prepared calls of the others.
+        for name, args in variants.items():
+            hint = dynamic_add._prepared_hint(args)  # type: ignore[attr-defined]
+            bucket = dynamic_add._prepared_index[hint]  # type: ignore[attr-defined]
+            self.assertEqual(len(bucket), 1, name)
+            matched = bucket[0].matches(dynamic_add, args)
+            if name == "alignment" and _get_backend() != "cute":
+                # Triton's launcher keys the pointer's alignment itself.
+                self.assertTrue(matched)
+            else:
+                self.assertFalse(matched, name)
+        for name, args in variants.items():
+            if name == "device":
+                continue
+            with self.subTest(name):
+                torch.testing.assert_close(dynamic_add(*args), args[0] + args[1])
+
+        dynamic_scale = _make_dynamic_scale()
+        xs = [x for x, _y in inputs[:9]]
+        for x in xs:
+            torch.testing.assert_close(dynamic_scale(x, 2.0, 3), x * 6.0)
+        # The one of the first size is in the back.
+        x = xs[0]
+        for factor, value in ((5.0, 3), (2.0, 7)):
+            args = (x, factor, value)
+            bucket = dynamic_scale._prepared_index[  # type: ignore[attr-defined]
+                dynamic_scale._prepared_hint(args)  # type: ignore[attr-defined]
+            ]
+            self.assertEqual(len(bucket), 1)
+            self.assertFalse(bucket[0].matches(dynamic_scale, args))
+        for factor, value in ((5.0, 3), (2.0, 7), (2.0, 3)):
+            with patch.object(
+                dynamic_scale,
+                "_fast_dispatch_key_and_guards",
+                wraps=dynamic_scale._fast_dispatch_key_and_guards,  # type: ignore[attr-defined]
+            ) as fast_key:
+                torch.testing.assert_close(
+                    dynamic_scale(x, factor, value), x * factor * value
+                )
+            if (factor, value) != (2.0, 3):
+                fast_key.assert_called()
+
+    def test_prepared_call_bounds_evict_the_least_recently_used(self) -> None:
+        """The first ``_PREPARED_CALL_FRONT_SIZE`` prepared calls are the
+        front, the rest the back, which the index files by hint.  A call
+        that takes one in the front reorders the front; one that takes one
+        in the back moves it to the head of the front, whose last goes to
+        the head of the back.  At most ``_PREPARED_CALL_CACHE_SIZE`` stay,
+        and at most ``_PREPARED_CALL_BUCKET_SIZE`` of one hint; the least
+        recently used leave first.  None is lost, kept twice, or in both."""
+        kernel = _make_dynamic_add()
+        bound = object()
+        a1, a2, a3, a4 = (_StandInPreparedCall("a") for _ in range(4))
+        b1, c1, d1 = (_StandInPreparedCall(hint) for hint in "bcd")
+        e1, e2, e3, e4 = (_StandInPreparedCall("e") for _ in range(4))
+        # What a drop of ``bound`` takes.
+        a3.bound = e3.bound = bound
+
+        def check(
+            front: tuple[object, ...],
+            back: tuple[object, ...],
+            index: dict[str, tuple[object, ...]],
+        ) -> None:
+            self.assertEqual(kernel._prepared_front, front)  # type: ignore[attr-defined]
+            self.assertEqual(kernel._prepared_back, back)  # type: ignore[attr-defined]
+            self.assertEqual(kernel._prepared_index, index)  # type: ignore[attr-defined]
+            self.assertEqual(_prepared_call_violations(kernel), [])
+
+        with (
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 5),
+            patch.object(kernel_module, "_PREPARED_CALL_BUCKET_SIZE", 2),
+            patch.object(kernel_module, "_PREPARED_CALL_FRONT_SIZE", 2),
+        ):
+            for prepared in (a1, b1, a2):
+                kernel._prepared_call = prepared  # type: ignore[attr-defined]
+            check((a2, b1), (a1,), {"a": (a1,)})
+            # The third of hint "a" takes the place of the oldest one.
+            kernel._prepared_call = a3  # type: ignore[attr-defined]
+            check((a3, a2), (b1,), {"b": (b1,)})
+            kernel._promote_prepared_call(a2)  # type: ignore[attr-defined]
+            check((a2, a3), (b1,), {"b": (b1,)})
+            kernel._prepared_call = c1  # type: ignore[attr-defined]
+            kernel._prepared_call = d1  # type: ignore[attr-defined]
+            check((d1, c1), (a2, a3, b1), {"a": (a2, a3), "b": (b1,)})
+            # From the back: a3 to the head of the front, c1 to the back's.
+            kernel._promote_back_prepared_call(a3)  # type: ignore[attr-defined]
+            check((a3, d1), (c1, a2, b1), {"a": (a2,), "b": (b1,), "c": (c1,)})
+            # Nothing moves for one that is not where the call found it.
+            kernel._promote_back_prepared_call(d1)  # type: ignore[attr-defined]
+            kernel._promote_prepared_call(b1)  # type: ignore[attr-defined]
+            check((a3, d1), (c1, a2, b1), {"a": (a2,), "b": (b1,), "c": (c1,)})
+            # Past five, the back's last leaves.
+            kernel._prepared_call = e1  # type: ignore[attr-defined]
+            check((e1, a3), (d1, c1, a2), {"a": (a2,), "c": (c1,), "d": (d1,)})
+            # Past two of a hint, its least recently used: in the back ...
+            kernel._prepared_call = a4  # type: ignore[attr-defined]
+            check((a4, e1), (a3, d1, c1), {"a": (a3,), "c": (c1,), "d": (d1,)})
+            kernel._prepared_call = e2  # type: ignore[attr-defined]
+            check((e2, a4), (e1, a3, d1), {"a": (a3,), "d": (d1,), "e": (e1,)})
+            kernel._prepared_call = e3  # type: ignore[attr-defined]
+            check((e3, e2), (a4, a3, d1), {"a": (a4, a3), "d": (d1,)})
+            # ... or in the front, where the back has none of it.
+            kernel._prepared_call = e4  # type: ignore[attr-defined]
+            check((e4, e3), (a4, a3, d1), {"a": (a4, a3), "d": (d1,)})
+            # A drop keeps the order; the back's first moves up to the front.
+            kernel._drop_prepared_calls_of(bound)  # type: ignore[attr-defined]
+            check((e4, a4), (d1,), {"d": (d1,)})
+            kernel._promote_back_prepared_call(a3)  # type: ignore[attr-defined]
+            check((e4, a4), (d1,), {"d": (d1,)})
+            # One published again moves to the head; nothing leaves.
+            kernel._prepared_call = a4  # type: ignore[attr-defined]
+            check((a4, e4), (d1,), {"d": (d1,)})
+            kernel._prepared_call = d1  # type: ignore[attr-defined]
+            check((d1, a4), (e4,), {"e": (e4,)})
+            kernel._prepared_call = None  # type: ignore[attr-defined]
+            check((), (), {})
+
+    def test_prepared_guard_checks_tensors_after_the_other_arguments(self) -> None:
+        """The C++ check of the tensors (dynamo's ``TensorGuards``) comes
+        after the Python checks of the arguments, so that a call that
+        another argument refuses never reaches it: for a strided nested
+        tensor it throws a C++ error that ends the process.  An argument of
+        another type in a tensor's place is refused without an error."""
+        x = torch.randn(64, device=DEVICE)
+        y = torch.randn(64, device=DEVICE)
+        guard = kernel_module._make_prepared_arg_guard(_make_dynamic_add(), (x, y))
+        names = guard.__code__.co_names
+        self.assertGreater(names.index("cxx_tensor_check"), names.index("type"))
+        self.assertTrue(guard((torch.randn_like(x), torch.randn_like(y))))
+        for args in (
+            (torch.randn(65, device=DEVICE), y),
+            (x, 1.0),
+            (x, None),
+            (x, [y]),
+            (x, y.as_subclass(_TensorSubclass)),
+            (x,),
+            (x, y, y),
+        ):
+            self.assertFalse(guard(args))
+        nested = kernel_module._make_prepared_arg_guard(_make_add_one(), ([x, y],))
+        names = nested.__code__.co_names
+        self.assertGreater(names.index("cxx_tensor_check"), names.index("type"))
+        self.assertTrue(nested(([torch.randn_like(x), torch.randn_like(y)],)))
+        self.assertFalse(nested(([x],)))
+        self.assertFalse(nested(([x, 1.0],)))
+        # Behind the checks of a float's type and of a constant's value too:
+        # the last check of the text.
+        with patch.object(
+            kernel_module,
+            "eval_guard_source",
+            wraps=kernel_module.eval_guard_source,
+        ) as build:
+            axpy = kernel_module._make_prepared_arg_guard(
+                _make_dynamic_axpy(), (x, y, 2.0, 3)
+            )
+        checks = build.call_args.args[0].removeprefix("lambda args: ").split(" and ")
+        self.assertEqual(checks[-1], "cxx_tensor_check(args[0], args[1])")
+        self.assertEqual(
+            [check for check in checks if "cxx_tensor_check" in check], checks[-1:]
+        )
+        self.assertTrue(axpy((torch.randn_like(x), torch.randn_like(y), 0.5, 3)))
+        self.assertFalse(axpy((x, y, 1, 3)))
+        self.assertFalse(axpy((x, y, 2.0, 4)))
+
+    @pytest.mark.slow  # starts a fresh interpreter
+    def test_nested_tensor_behind_the_front_goes_to_its_dispatch(self) -> None:
+        """A strided nested tensor is exactly ``torch.Tensor`` and has an
+        element count.  A call that holds one, as an argument or in a list,
+        and that the front refuses in Python, does not try the back
+        (``Kernel._prepared_hint``): it goes to its dispatch, which refuses
+        it with a ``RuntimeError``.  It does not reach the C++ check of a
+        prepared call of its hint in the back, whose Python checks it
+        passes, and which would end the process: one of its element counts,
+        or one filed under the hint None, as a call that passes None for an
+        optional tensor is.  The argument guard of that prepared call
+        refuses calls whose other arguments differ before its C++ check
+        reads a nested tensor's strides.  A call that holds the batched
+        nested tensor that ``torch.vmap`` over a nested tensor passes,
+        inside the transform or kept after it, does not reach the prepared
+        call of its count (0) in the back either, whose C++ check would
+        read its sizes.  (In a fresh interpreter, which such an error
+        ends.)"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "nested_tensor_behind_the_front.py"
+            script.write_text(_NESTED_TENSOR_BEHIND_THE_FRONT)
+            done = subprocess.run(
+                [sys.executable, str(script)],
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+        self.assertIn("SURVIVED", done.stdout)
+
+    def test_nested_call_tries_only_the_bucket_it_walked_for(self) -> None:
+        """A call that the front refuses reads the bucket of its hint once,
+        and both the walk for nested tensors and the loop over the bucket
+        use that read.  A call that holds a nested tensor and found the
+        bucket empty, so did not walk, tries no prepared call that another
+        thread files meanwhile: it goes to its dispatch, which refuses it in
+        Python.  (The prepared call filed meanwhile is a stand-in: a real
+        one whose Python checks the call passes would end the process in its
+        C++ check.)"""
+        dynamic_axpy = _make_dynamic_axpy()
+        with patch.object(kernel_module, "_PREPARED_CALL_FRONT_SIZE", 2):
+            for n in (8, 16, 24):
+                x = torch.randn(n, device=DEVICE)
+                y = torch.randn(n, device=DEVICE)
+                torch.testing.assert_close(dynamic_axpy(x, y, 2.0, 4), x + y * 2.0 * 4)
+            self.assertTrue(dynamic_axpy._prepared_back)  # type: ignore[attr-defined]
+            filed = _RecordingPreparedCall()
+            index = _FiledBetweenReads((filed,))
+            dynamic_axpy._prepared_index = index  # type: ignore[attr-defined]
+            nested = torch.nested.nested_tensor(
+                [torch.randn(3, device=DEVICE), torch.randn(5, device=DEVICE)]
+            )
+            # The front (k=4) refuses k=3 in Python.
+            with self.assertRaisesRegex(RuntimeError, "NestedTensorImpl"):
+                dynamic_axpy(nested, torch.randn(8, device=DEVICE), 2.0, 3)
+        self.assertGreater(index.reads, 0)
+        self.assertEqual(filed.tried, [])
+
+    def test_reset_and_invalidation_drop_the_back_with_the_front(self) -> None:
+        """``reset()`` and an invalidation (which publishes None) drop the
+        back and its index with the front.  The shapes called after them
+        start from an empty front, whatever was kept before: a rotation of
+        three after one of twelve prepares nothing after its first round,
+        with no state from before that would keep it from the front."""
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()
+
+        def invalidate() -> None:
+            with dynamic_add._bind_lock:  # type: ignore[attr-defined]
+                dynamic_add._prepared_call = None  # type: ignore[attr-defined]
+
+        for name, drop in (("invalidation", invalidate), ("reset", dynamic_add.reset)):
+            with self.subTest(name):
+                for x, y in inputs:
+                    torch.testing.assert_close(dynamic_add(x, y), x + y)
+                self.assertTrue(dynamic_add._prepared_back)  # type: ignore[attr-defined]
+                drop()
+                self.assertEqual(dynamic_add._prepared_front, ())  # type: ignore[attr-defined]
+                self.assertEqual(dynamic_add._prepared_back, ())  # type: ignore[attr-defined]
+                self.assertEqual(dynamic_add._prepared_index, {})  # type: ignore[attr-defined]
+                for x, y in inputs[:3]:
+                    torch.testing.assert_close(dynamic_add(x, y), x + y)
+                with patch.object(
+                    dynamic_add,
+                    "_prepare_dispatch_entry",
+                    side_effect=AssertionError("a kept shape was prepared again"),
+                ):
+                    for _ in range(3):
+                        for x, y in inputs[:3]:
+                            torch.testing.assert_close(dynamic_add(x, y), x + y)
+
+    def test_prepared_calls_stay_consistent_under_threads(self) -> None:
+        """Threads that call a kernel with more shapes in turn than its
+        front holds, two of each hint, get their own results while another
+        thread drops prepared calls now and then; whenever that thread takes
+        ``_bind_lock``, the kept prepared calls hold their invariants."""
+        dynamic_add = _make_dynamic_add()
+        cases = []
+        for index in range(8):
+            n = 1024 + 64 * index
+            y = torch.randn(n, device=DEVICE)
+            # Two of one hint: the second of another stride.
+            cases.extend(
+                (
+                    (torch.randn(n, device=DEVICE), y),
+                    (torch.randn(2 * n, device=DEVICE)[::2], y),
+                )
+            )
+        # Every binding is compiled before the threads start.
+        for x, y in cases:
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+        expected = [x + y for x, y in cases]
+        errors: list[str] = []
+        checks = 0
+        stop = threading.Event()
+
+        def call(windows: tuple[int, ...]) -> None:
+            try:
+                for step in range(300):
+                    window = windows[(step // 40) % len(windows)]
+                    case = step % window
+                    out = dynamic_add(*cases[case])
+                    if not torch.equal(out, expected[case]):
+                        errors.append(f"case {case}: wrong result")
+            except Exception as error:
+                errors.append(repr(error))
+
+        def check() -> None:
+            nonlocal checks
+            try:
+                while not stop.wait(0.002):
+                    with dynamic_add._bind_lock:  # type: ignore[attr-defined]
+                        errors.extend(_prepared_call_violations(dynamic_add))
+                        checks += 1
+                        if checks % 5 == 0:
+                            dynamic_add._prepared_call = None  # type: ignore[attr-defined]
+                        elif checks % 7 == 0 and (
+                            latest := dynamic_add._prepared_call  # type: ignore[attr-defined]
+                        ):
+                            dynamic_add._drop_prepared_calls_of(latest.bound)  # type: ignore[attr-defined]
+            except Exception as error:
+                errors.append(f"checker: {error!r}")
+
+        with (
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 8),
+            patch.object(kernel_module, "_PREPARED_CALL_FRONT_SIZE", 3),
+            patch.object(kernel_module, "_PREPARED_CALL_BUCKET_SIZE", 2),
+        ):
+            # What the warm-up kept, under the bounds that it ran with.
+            with dynamic_add._bind_lock:  # type: ignore[attr-defined]
+                dynamic_add._prepared_call = None  # type: ignore[attr-defined]
+            checker = threading.Thread(target=check)
+            checker.start()
+            callers = [
+                threading.Thread(target=call, args=(windows,))
+                for windows in ((2, 16), (3, 5), (16,), (7, 2, 11))
+            ]
+            for thread in callers:
+                thread.start()
+            for thread in callers:
+                thread.join()
+            stop.set()
+            checker.join()
+            self.assertEqual(errors, [])
+            self.assertGreater(checks, 0)
+            self.assertEqual(_prepared_call_violations(dynamic_add), [])
+
+    def test_evicted_and_reset_prepared_calls_are_prepared_again(self) -> None:
+        """A shape whose prepared call left at the bound is dispatched and
+        prepared again; a reset drops the index with the prepared calls, and
+        one held from before it no longer matches."""
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()[:6]
+        with (
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 4),
+            patch.object(kernel_module, "_PREPARED_CALL_FRONT_SIZE", 2),
+        ):
+            for x, y in inputs:
+                dynamic_add(x, y)
+            kept = dynamic_add._prepared_calls  # type: ignore[attr-defined]
+            self.assertEqual(
+                [prepared.hint for prepared in kept],
+                [(x.numel(), y.numel()) for x, y in reversed(inputs[2:])],
+            )
+            self.assertEqual(
+                dynamic_add._prepared_index,  # type: ignore[attr-defined]
+                {prepared.hint: (prepared,) for prepared in kept[2:]},
+            )
+            x, y = inputs[0]
+            with patch.object(
+                dynamic_add,
+                "_fast_dispatch_key_and_guards",
+                wraps=dynamic_add._fast_dispatch_key_and_guards,  # type: ignore[attr-defined]
+            ) as fast_key:
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            fast_key.assert_called()
+            latest = dynamic_add._prepared_call  # type: ignore[attr-defined]
+            self.assertEqual(latest.hint, (x.numel(), y.numel()))
+            self.assertEqual(dynamic_add._prepared_calls, (latest, *kept[:3]))  # type: ignore[attr-defined]
+            self.assertEqual(_prepared_call_violations(dynamic_add), [])
+
+        held = dynamic_add._prepared_call  # type: ignore[attr-defined]
+        dynamic_add.reset()
+        self.assertEqual(dynamic_add._prepared_index, {})  # type: ignore[attr-defined]
+        self.assertFalse(held.matches(dynamic_add, (x, y)))
+        torch.testing.assert_close(dynamic_add(x, y), x + y)
+        self.assertIsNot(dynamic_add._prepared_call, held)  # type: ignore[attr-defined]
+
+    def test_dispatch_cache_keeps_the_latest_keys(self) -> None:
+        """The dispatch cache keeps the ``_DISPATCH_CACHE_SIZE`` keys used
+        last, and the fast-key schemas stay as few: a stream of shapes that
+        never come back holds no more.  A shape whose key left binds again
+        and finds its binding, without binding anew.  A hit, and a store of
+        a key that is there, move the key to the end."""
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4),
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 2),
+            # A build with the fusion entrypoints, where the cache is
+            # bounded (``_dispatch_cache_is_bounded``).
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=True
+            ),
+        ):
+            keys = []
+            for x, y in inputs:
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+                entry = dynamic_add._fast_dispatch_key_and_guards((x, y))  # type: ignore[attr-defined]
+                assert entry is not None
+                keys.append(entry.key)
+                self.assertLessEqual(len(dynamic_add._dispatch_cache), 4)  # type: ignore[attr-defined]
+                self.assertLessEqual(len(dynamic_add._fast_dispatch_schemas), 4)  # type: ignore[attr-defined]
+            self.assertEqual(list(dynamic_add._dispatch_cache), keys[-4:])  # type: ignore[attr-defined]
+            (bound,) = set(dynamic_add._dispatch_cache.values())  # type: ignore[attr-defined]
+            bindings = dict(dynamic_add._bound_kernels)  # type: ignore[attr-defined]
+            x, y = inputs[0]
+            self.assertNotIn(keys[0], dynamic_add._dispatch_cache)  # type: ignore[attr-defined]
+            with (
+                patch.object(
+                    kernel_module.BoundKernel,
+                    "__init__",
+                    side_effect=AssertionError("an evicted shape was bound anew"),
+                ),
+                patch.object(dynamic_add, "bind", wraps=dynamic_add.bind) as bind,
+            ):
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            bind.assert_called()
+            self.assertEqual(dynamic_add._bound_kernels, bindings)  # type: ignore[attr-defined]
+            self.assertIs(dynamic_add._dispatch_cache[keys[0]], bound)  # type: ignore[attr-defined]
+            self.assertEqual(list(dynamic_add._dispatch_cache)[-1], keys[0])  # type: ignore[attr-defined]
+            self.assertEqual(len(dynamic_add._dispatch_cache), 4)  # type: ignore[attr-defined]
+            # The hit on the key used longest ago keeps it past the store
+            # of the next new one, which drops the key used after it.
+            for index in (9, 1):
+                x, y = inputs[index]
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(
+                list(dynamic_add._dispatch_cache),  # type: ignore[attr-defined]
+                [keys[11], keys[0], keys[9], keys[1]],
+            )
+            # A key stored again, as when another thread stores it between
+            # a call's lookup and its publication, moves to the end.
+            missing = _MissingOnce(dynamic_add._dispatch_cache, keys[11])  # type: ignore[attr-defined]
+            dynamic_add._dispatch_cache = missing  # type: ignore[attr-defined]
+            x, y = inputs[11]
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertTrue(missing.missed)
+            self.assertEqual(list(missing), [keys[0], keys[9], keys[1], keys[11]])
+
+    def test_dispatch_cache_eviction_that_does_not_end_empties_the_cache(
+        self,
+    ) -> None:
+        """Deleting the key used longest ago hashes it again, which can fail
+        to end at the depth of a later call (``RecursionError``, here from
+        the cache itself).  The call, which has run, returns its result, and
+        the cache is emptied, which hashes nothing, so that it stays bounded;
+        a later call of that shape binds again."""
+
+        class _RecursesWhenDeleted(dict[object, object]):
+            def __delitem__(self, key: object) -> None:
+                raise RecursionError("maximum recursion depth exceeded")
+
+        dynamic_add = _make_dynamic_add()
+        inputs = _rotation_inputs()[:5]
+        with (
+            patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4),
+            patch.object(kernel_module, "_PREPARED_CALL_CACHE_SIZE", 2),
+            patch.object(
+                kernel_module, "supports_torch_compile_fusion", return_value=True
+            ),
+        ):
+            for x, y in inputs[:4]:
+                torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(len(dynamic_add._dispatch_cache), 4)  # type: ignore[attr-defined]
+            cache = _RecursesWhenDeleted(dynamic_add._dispatch_cache)  # type: ignore[attr-defined]
+            dynamic_add._dispatch_cache = cache  # type: ignore[attr-defined]
+            x, y = inputs[4]
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(dict(cache), {})
+            x, y = inputs[0]
+            torch.testing.assert_close(dynamic_add(x, y), x + y)
+            self.assertEqual(len(cache), 1)
+
+    def test_prepared_hint_reads_only_plain_tensors(self) -> None:
+        kernel = _make_dynamic_add()
+        self.assertIsNone(kernel._prepared_hint((torch.empty(3),)))  # type: ignore[attr-defined]
+        kernel._prepared_hint_positions = (0, 2)  # type: ignore[attr-defined]
+        x = torch.empty(3)
+        parameter = torch.nn.Parameter(torch.empty(2, 4))
+
+        class _Counted:
+            shape = (2, 4)
+
+            def numel(self) -> int:
+                return 8
+
+        self.assertEqual(
+            kernel._prepared_hint((x, 1.0, parameter)),  # type: ignore[attr-defined]
+            (3, 8),
+        )
+        for args in (
+            (x, 1.0),
+            (x, 1.0, [parameter]),
+            (x, 1.0, _Counted()),
+            (x, 1.0, parameter.detach().as_subclass(_TensorSubclass)),
+        ):
+            self.assertIsNone(kernel._prepared_hint(args))  # type: ignore[attr-defined]
+        # A strided nested tensor is exactly ``torch.Tensor``, with a count,
+        # which the hint reads.  ``_holds_nested_tensor``, which a call that
+        # the front refused runs before it tries the back, finds one
+        # wherever a prepared guard can read it: a Parameter of one too.
+        nested = torch.nested.nested_tensor([torch.empty(3), torch.empty(5)])
+        nested_parameter = torch.nn.Parameter(
+            torch.nested.nested_tensor([torch.empty(3), torch.empty(5)]),
+            requires_grad=False,
+        )
+        self.assertEqual(
+            kernel._prepared_hint((nested, 1.0, nested_parameter)),  # type: ignore[attr-defined]
+            (8, 8),
+        )
+
+        def holding(value: object) -> Callable[[], object]:
+            return lambda: value
+
+        def defaulting(value: object = nested) -> None:
+            pass
+
+        def keyword_defaulting(*, value: object = nested) -> None:
+            pass
+
+        cycle: list[object] = [x]
+        cycle.append(cycle)
+        for args in (
+            (x, 1.0, nested),
+            (nested, 1.0, parameter),
+            (x, nested, parameter),
+            (x, 1.0, nested_parameter),
+            (x, 1.0, [parameter, (x, {"a": [nested]})]),
+            (x, 1.0, [nested_parameter]),
+            (x, holding(holding(nested)), parameter),
+            (x, defaulting, parameter),
+            (x, keyword_defaulting, parameter),
+            (x, [cycle, nested], parameter),
+            # A tuple or a dict as an argument; a holder between arguments
+            # that hold none; a holder walked after a list met twice.
+            (x, (nested,), parameter),
+            (x, {"a": nested}, parameter),
+            (x, [parameter], [nested], [parameter]),
+            (x, [nested], cycle, cycle),
+        ):
+            self.assertTrue(kernel_module._holds_nested_tensor(args), args)
+        held = (x, [cycle, holding(x)], parameter)
+        self.assertFalse(kernel_module._holds_nested_tensor(held))
+        self.assertEqual(kernel._prepared_hint(held), (3, 8))  # type: ignore[attr-defined]
+
+        # Defaults held in a subclass of tuple or of dict, which a function
+        # accepts, are not read (their methods are the caller's code): the
+        # walk answers True, and the call goes to its dispatch.
+        read: list[str] = []
+
+        class _Defaults(tuple[object, ...]):
+            __slots__ = ()
+
+            def __bool__(self) -> bool:
+                read.append("defaults")
+                return True
+
+            def __iter__(self) -> Iterator[object]:
+                read.append("defaults")
+                return super().__iter__()
+
+        class _KeywordDefaults(dict[str, object]):
+            def __bool__(self) -> bool:
+                read.append("kwdefaults")
+                return True
+
+            def values(self) -> Any:
+                read.append("kwdefaults")
+                return super().values()
+
+        def defaulting_x(value: object = x) -> None:
+            pass
+
+        def keyword_defaulting_x(*, value: object = x) -> None:
+            pass
+
+        class _Closure(tuple[object, ...]):
+            __slots__ = ()
+
+            def __bool__(self) -> bool:
+                read.append("closure")
+                return True
+
+            def __iter__(self) -> Iterator[object]:
+                read.append("closure")
+                return super().__iter__()
+
+        source = holding(x)
+        self.assertFalse(kernel_module._holds_nested_tensor((x, source)))
+        closing = types.FunctionType(
+            source.__code__,
+            source.__globals__,
+            source.__name__,
+            None,
+            _Closure(source.__closure__ or ()),
+        )
+        self.assertIs(type(closing.__closure__), _Closure)
+        self.assertFalse(kernel_module._holds_nested_tensor((x, defaulting_x)))
+        self.assertFalse(kernel_module._holds_nested_tensor((x, keyword_defaulting_x)))
+        defaulting_x.__defaults__ = _Defaults((x,))
+        keyword_defaulting_x.__kwdefaults__ = _KeywordDefaults(value=x)
+        for function in (closing, defaulting_x, keyword_defaulting_x):
+            self.assertTrue(
+                kernel_module._holds_nested_tensor((x, [holding(function)])), function
+            )
+        self.assertEqual(read, [])
+
+        # A tensor that a functorch transform wraps, also one kept after the
+        # transform returns: the batched nested tensor that torch.vmap over
+        # a nested tensor passes is not nested by is_nested.
+        batched: list[torch.Tensor] = []
+        torch.vmap(lambda z: batched.append(z) or z)(nested)
+        self.assertFalse(batched[0].is_nested)
+        for args in ((x, 1.0, batched[0]), (x, [batched[0]], parameter)):
+            self.assertTrue(kernel_module._holds_nested_tensor(args), args)
+        # A count is read as torch.Tensor.numel reads it: an instance
+        # attribute does not replace it.
+        odd = torch.empty(3)
+        odd.numel = None  # type: ignore[method-assign]
+        self.assertEqual(kernel._prepared_hint((odd, 1.0, parameter)), (3, 8))  # type: ignore[attr-defined]
 
     def test_dispatch_hit_prepares_without_repeating_extractors(self) -> None:
         add_one = _make_add_one()

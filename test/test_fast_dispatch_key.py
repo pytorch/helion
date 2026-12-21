@@ -109,6 +109,7 @@ pytestmark = pytest.mark.cpu_only
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Hashable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
 kernel_module = importlib.import_module("helion.runtime.kernel")
@@ -822,6 +823,16 @@ def _unmemoized_key(
 
 
 class TestFastDispatchKey(unittest.TestCase):
+    def _defer_collection_at_recursion_limit(self) -> None:
+        # These tests intentionally run out of Python frames. A cyclic
+        # collection there can fail to enter a GC callback, leaving pytest
+        # an unraisable RecursionError unrelated to the argument refusal.
+        # Run the callbacks with room on the stack, even if a test fails.
+        if gc.isenabled():
+            self.addCleanup(gc.collect)
+            self.addCleanup(gc.enable)
+            gc.disable()
+
     def test_argument_device_discovery_preserves_precedence(self) -> None:
         cpu = torch.device("cpu")
         meta = torch.device("meta")
@@ -1503,6 +1514,7 @@ class TestFastDispatchKey(unittest.TestCase):
         autotune and the construction of a bound kernel refuse.  So does a
         container nested deeper than a read goes.  A container that two
         items hold, without a cycle, keys."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1641,6 +1653,7 @@ class TestFastDispatchKey(unittest.TestCase):
         bind and the call of a kernel, keyed or not, refuse the second.
         The same value again is found, since a lookup compares by identity
         first."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1697,6 +1710,7 @@ class TestFastDispatchKey(unittest.TestCase):
         ahead of the key and reads every argument at once: a bind, the bind
         of a capture and the call of a keyed kernel that was called before
         refuse without a name."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1728,6 +1742,8 @@ class TestFastDispatchKey(unittest.TestCase):
         The same dataclass without the cycle is typed.  The call of a bound
         kernel compares the arguments with those it was bound for, and
         refuses another list, one that holds itself, there."""
+
+        self._defer_collection_at_recursion_limit()
 
         @dataclasses.dataclass(eq=False)
         class Link:
@@ -1789,6 +1805,7 @@ class TestFastDispatchKey(unittest.TestCase):
         more bind.  A constexpr whose hash raises another error raises it,
         and an unhashable constexpr raises that it is unhashable, also one
         that holds itself: at the first lookup of the key, as before."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -1884,6 +1901,7 @@ class TestFastDispatchKey(unittest.TestCase):
         the kernel's result, or is refused before the kernel runs.  So for a
         dispatch cache whose store does not end: nothing is published and
         the call returns."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         runs: list[int] = []
 
@@ -2675,6 +2693,7 @@ class TestFastDispatchKey(unittest.TestCase):
         the default holds: in a ``collections.deque``, which those walks do
         not enter, and a holder that holds itself beside an unhashable
         item, on which its hash ends."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
 
         def full(default: object) -> Hashable:
@@ -2738,6 +2757,7 @@ class TestFastDispatchKey(unittest.TestCase):
         call stands: a read by recursion ended where the stack ended,
         which is another holder or function from a call that stands
         deeper, down to the last frames of the stack."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         limit = sys.getrecursionlimit()
         room = limit - len(inspect.stack(0))
@@ -3032,6 +3052,7 @@ class TestFastDispatchKey(unittest.TestCase):
         stands beside it is.  Lists nested half as deep as the read enters
         are read; nested as deep as the frames that are left let the
         constexpr rules go ahead of the read, they have a key."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
 
         def full(default: object) -> Hashable:
@@ -3136,6 +3157,7 @@ class TestFastDispatchKey(unittest.TestCase):
         as it was: the same functions key once the list no longer holds
         itself, where a function left in the walk would be refused as one
         that reaches itself."""
+        self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
         items.append(items)
@@ -3567,6 +3589,82 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             rebuilt.generation,
             kernel._specialization_generation,  # type: ignore[attr-defined]
         )
+
+    def test_memo_keeps_the_prefixes_stored_last(self) -> None:
+        """Past ``_DISPATCH_CACHE_SIZE`` prefixes, each one stored drops the
+        one stored longest ago, so the memo stays full with the latest; a
+        prefix stored again (its schema resolved again after a settings
+        change) moves to the end."""
+        kernel = _make_extras_kernel()
+        matrix = [(torch.empty(64 + i), torch.empty(8, 8), 2) for i in range(7)]
+        for args in matrix:
+            _publish(kernel, args, [operator.itemgetter(2)])
+        with patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4):
+            prefixes = []
+            for args in matrix:
+                prefixes.append(kernel._fast_dispatch_key(args)[:-1])  # type: ignore[index]
+                self.assertEqual(
+                    list(kernel._fast_dispatch_schemas),  # type: ignore[attr-defined]
+                    prefixes[-4:],
+                )
+            kernel.settings.static_shapes = True
+            _publish(kernel, matrix[4], [operator.itemgetter(2)])
+            self.assertEqual(kernel._fast_dispatch_key(matrix[4])[:-1], prefixes[4])  # type: ignore[index]
+            self.assertEqual(
+                list(kernel._fast_dispatch_schemas),  # type: ignore[attr-defined]
+                [prefixes[3], prefixes[5], prefixes[6], prefixes[4]],
+            )
+
+    def test_memo_eviction_survives_a_clear_between_its_steps(self) -> None:
+        """The memo is trimmed without a lock, so another thread can empty
+        it in place (``Kernel._retain_opaque_binding``) between the check
+        of its length and the read of its oldest prefix: the store that
+        trims it then stops, and the call gets its key as it would have."""
+
+        class _ClearedWhenIterated(dict[object, object]):
+            def __iter__(self) -> Iterator[object]:
+                self.clear()
+                return super().__iter__()
+
+        kernel = _make_extras_kernel()
+        matrix = [(torch.empty(64 + i), torch.empty(8, 8), 2) for i in range(5)]
+        for args in matrix:
+            _publish(kernel, args, [operator.itemgetter(2)])
+        with patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4):
+            for args in matrix[:4]:
+                kernel._fast_dispatch_key(args)  # type: ignore[attr-defined]
+            schemas = _ClearedWhenIterated(kernel._fast_dispatch_schemas)  # type: ignore[attr-defined]
+            kernel._fast_dispatch_schemas = schemas  # type: ignore[attr-defined]
+            self.assertEqual(
+                kernel._fast_dispatch_key(matrix[4]),  # type: ignore[attr-defined]
+                _unmemoized_key_and_guards(kernel, matrix[4])[0],
+            )
+            self.assertEqual(dict(schemas), {})
+
+    def test_memo_eviction_that_does_not_end_empties_the_memo(self) -> None:
+        """Deleting the oldest prefix hashes it again, which can fail to end
+        at the depth of a later call (``RecursionError``, here from the memo
+        itself): the memo is emptied, which hashes nothing, so that it stays
+        bounded, and the call gets its key as it would have."""
+
+        class _RecursesWhenDeleted(dict[object, object]):
+            def __delitem__(self, key: object) -> None:
+                raise RecursionError("maximum recursion depth exceeded")
+
+        kernel = _make_extras_kernel()
+        matrix = [(torch.empty(64 + i), torch.empty(8, 8), 2) for i in range(5)]
+        for args in matrix:
+            _publish(kernel, args, [operator.itemgetter(2)])
+        with patch.object(kernel_module, "_DISPATCH_CACHE_SIZE", 4):
+            for args in matrix[:4]:
+                kernel._fast_dispatch_key(args)  # type: ignore[attr-defined]
+            schemas = _RecursesWhenDeleted(kernel._fast_dispatch_schemas)  # type: ignore[attr-defined]
+            kernel._fast_dispatch_schemas = schemas  # type: ignore[attr-defined]
+            self.assertEqual(
+                kernel._fast_dispatch_key(matrix[4]),  # type: ignore[attr-defined]
+                _unmemoized_key_and_guards(kernel, matrix[4])[0],
+            )
+            self.assertEqual(dict(schemas), {})
 
     def test_settings_change_rebuilds_schema(self) -> None:
         kernel = _make_extras_kernel()

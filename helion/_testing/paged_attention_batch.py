@@ -4,8 +4,9 @@
 ``paged_attention`` wrapper as the example's own ``test`` does, at sizes a
 test picks; ``kernel_arguments`` are the kernel's arguments behind it, for
 tests that bind a config; ``example_variant`` is the example with a few
-lines of its source changed.  ``limited_attention`` is an online-softmax loop
-the fused flash body does not take (a key limit read from a tensor), and
+lines of its source changed; ``fused_projection_query`` passes the queries
+as a view of a fused projection.  ``limited_attention`` is an online-softmax
+loop the fused flash body does not take (a key limit read from a tensor), and
 ``basis_attention`` one whose weights' dot reads a tile staged once, for the
 tensor-memory region renderer's tests.
 """
@@ -240,6 +241,58 @@ def one_page_pool_batch(
         (args[0], keys[:1], values[:1], torch.zeros_like(table), *args[4:]),
         args,
     )
+
+
+def shared_page_batch(
+    query_lens: Sequence[int],
+    seq_lens: Sequence[int],
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str = "cpu",
+) -> tuple[object, ...]:
+    """``paged_batch`` with every sequence (of at most a page) over the one
+    page of a pool of one page."""
+    args = paged_batch(
+        query_lens,
+        seq_lens,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        device=device,
+    )
+    keys, values, table = args[1], args[2], args[3]
+    assert isinstance(keys, torch.Tensor) and isinstance(values, torch.Tensor)
+    assert isinstance(table, torch.Tensor) and table.size(1) == 1
+    return (
+        args[0],
+        keys[:1].clone(),
+        values[:1].clone(),
+        torch.zeros_like(table),
+        *args[4:],
+    )
+
+
+def fused_projection_query(
+    args: tuple[object, ...], num_kv_heads: int
+) -> tuple[object, ...]:
+    """``args`` (``paged_batch``) with the same queries as the query part of
+    a fused query-key-value projection,
+    ``qkv.split(...)[0].view(-1, num_heads, head_dim)``: a view whose token
+    stride is ``(num_heads + 2 * num_kv_heads) * head_dim`` (for more than
+    one token).  The key and value parts hold NaN, so a read of a query row
+    at another token stride reaches the output."""
+    q = args[0]
+    assert isinstance(q, torch.Tensor)
+    tokens, num_heads, head_dim = q.shape
+    width = (num_heads + 2 * num_kv_heads) * head_dim
+    qkv = torch.full((tokens, width), float("nan"), dtype=q.dtype, device=q.device)
+    query = qkv[:, : num_heads * head_dim].view(-1, num_heads, head_dim)
+    query.copy_(q)
+    return (query, *args[1:])
 
 
 def limited_attention(

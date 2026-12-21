@@ -52,8 +52,9 @@ from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 import helion.language as hl
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-    reason="tcgen05 requires an sm_100 GPU",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="tcgen05 requires an SM100 or SM103 GPU",
 )
 
 

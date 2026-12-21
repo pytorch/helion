@@ -100,6 +100,44 @@ def test_actual_local_cache_policy_hit_miss_and_legacy_payload(tmp_path: Path) -
     )
 
 
+@skipUnlessBackends(["cute"])
+def test_a_cached_winner_that_normalization_refuses_is_a_miss(tmp_path: Path) -> None:
+    # CuTe's options change with its design: an entry an earlier version
+    # saved and this one refuses (here a block size that is not a power of
+    # two) is tuned again, not handed to set_config, which would refuse it
+    # on every call.
+    search = _search(CuteStructuralPolicy())
+    cache = _cache(search)
+    config = search.config_spec.default_config()
+    cache.put(config)
+    assert cache._get_usable_config() == config
+    stale = helion.Config(**{**config.config, "block_sizes": [3]})
+    with pytest.raises(helion.exc.InvalidConfig, match="power of two"):
+        search.config_spec.normalized_config(stale)
+    path = cache._get_local_cache_path()
+    payload = json.loads(path.read_text())
+    payload["config"] = stale.to_json()
+    path.write_text(json.dumps(payload))
+    assert cache.get() == stale
+    assert cache._get_usable_config() is None
+
+
+@skipUnlessBackends(["cute"])
+def test_aot_collection_tunes_a_shape_whose_entry_the_backend_refuses() -> None:
+    # The collect mode reuses an entry tuned for the shape; one that an
+    # earlier version saved and this one refuses (a block size of 3) is not
+    # applied, and the shape is tuned again.
+    search = _search(CuteStructuralPolicy())
+    cache = AOTAutotuneCache(search)
+    assert cache.mode == "collect"
+    config = search.config_spec.default_config()
+    stale = helion.Config(**{**config.config, "block_sizes": [3]})
+    cache._add_tuned_config(search.kernel.kernel.name, stale, cache.shape_key)
+    assert cache.get() is None
+    cache._add_tuned_config(search.kernel.kernel.name, config, cache.shape_key)
+    assert cache.get() == config
+
+
 @pytest.mark.parametrize("kind", ["wrong", "missing", "bad_version"])
 @skipUnlessBackends(["cute"])
 def test_local_payload_checks_policy_before_reading_config(kind: str) -> None:
@@ -197,6 +235,20 @@ def test_actual_remote_read_through_checks_and_preserves_policy(
         json.loads(path.read_text())["cute_structural_policy"]
         == CuteStructuralPolicy().to_dict()
     )
+    # A remote entry that this version refuses (a block size of 3, no power
+    # of two) is not copied: the lookup falls back to the local entry, and
+    # misses without one.
+    key = cache.key.stable_hash()
+    valid = remote.records[key]
+    stale = json.loads(valid)
+    stale["config"] = helion.Config(**{**config.config, "block_sizes": [3]}).to_json()
+    remote.records[key] = json.dumps(stale)
+    assert cache.get() == config
+    path.unlink()
+    assert cache.get() is None
+    assert not path.exists()
+    remote.records[key] = valid
+    assert cache.get() == config
     foreign = json.loads(remote.records[cache.key.stable_hash()])
     foreign["cute_structural_policy"] = CuteStructuralPolicy(
         cute_region_fission=True
@@ -394,7 +446,9 @@ def test_actual_aot_heuristic_import_and_cache_round_trip(
         assert cache._get_heuristic_config() == config
         assert cache._get_heuristic_config() == config
         module = AOTAutotuneCache._heuristic_modules[heuristic]
-        assert module.calls == [(37,)]
+        # The module is shared. Its selector sees each request because
+        # equal shapes alone do not establish equal model keys.
+        assert module.calls == [(37,), (37,)]
         if new_policy:
             selected = cache._get_heuristic_config()
             assert selected is not None
@@ -409,12 +463,12 @@ def test_actual_aot_heuristic_import_and_cache_round_trip(
     last_module = AOTAutotuneCache._heuristic_modules[heuristic]
     if new_policy:
         assert last_module is module
-        assert module.calls == [(37,), (37,)]
+        assert module.calls == [(37,)] * 5
     else:
-        # The new content-keyed loader does not reuse an unverified legacy
-        # bytecode module. Both actual callbacks still run exactly once.
+        # A content-keyed lookup executes the file from its own bytes.
         assert last_module is not module
-        assert module.calls == last_module.calls == [(37,)]
+        assert module.calls == [(37,), (37,)]
+        assert last_module.calls == [(37,)]
 
 
 @pytest.mark.parametrize(

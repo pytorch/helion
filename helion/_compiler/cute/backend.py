@@ -2518,6 +2518,16 @@ class CuteBackend(Backend):
                 priors["cute_mma_dag"] = weighted_choice({"warp": 4.0, "off": 1.0})
         return priors
 
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        # CuTe's options change with its design: a winner that an earlier
+        # version saved and this one refuses is a cache miss, which is tuned
+        # again, rather than a config that fails every call.
+        try:
+            spec.normalized_config(config)
+        except exc.InvalidConfig:
+            return True
+        return False
+
     def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
         from .autotune.config_keys import GRID_INIT_KEY
         from .cooperative_grid_init import grid_init_schedule
@@ -3257,12 +3267,12 @@ class CuteBackend(Backend):
             strides or bound base pointers fail the TensorMap proof through
             a host copy so the tcgen05 pipeline keeps its TMA producers.
         """
+        from ..compile_environment import CompileEnvironment
         from .online_to_3pass import rewrite_online_to_3pass
 
-        rewritten = rewrite_online_to_3pass(hf)
-        from ..compile_environment import CompileEnvironment
-
-        plan = cute_env_state(CompileEnvironment.current()).fission_plan
+        state = cute_env_state(CompileEnvironment.current())
+        rewritten = rewrite_online_to_3pass(hf, state=state)
+        plan = state.fission_plan
         if plan is not None:
             from .materialized_fission import apply_materialized_fission
 

@@ -258,6 +258,14 @@ class RuntimeInputSpecialization:
     # Classifier results may retain explicit input owners. This cache-lifetime
     # requirement also applies to later traces inheriting the published guard.
     retains_input_identity: bool = dataclasses.field(default=False, compare=False)
+    # Whether a binding whose trace does not register this specialization can
+    # share a signature's schema that holds it
+    # (``Kernel._runtime_specialization_extensions``): its key then holds the
+    # published result, which its code does not read, and its snapshot of the
+    # reusable results leaves that out.  Otherwise every binding of a schema
+    # registers each of its specializations that has
+    # ``reusable_tensor_properties``; one without them is always optional.
+    optional_in_schema: bool = dataclasses.field(default=False, compare=False)
 
     # Properties a standalone dispatcher can recompute, independently of
     # whether eagerly compiled code can reuse a snapshot of the result.
@@ -1204,6 +1212,16 @@ class CompileEnvironment:
         self._runtime_layout_storages: set[torch.UntypedStorage] = set()
         self._runtime_layout_stride_symbols: dict[
             torch.UntypedStorage, set[sympy.Symbol]
+        ] = {}
+        # Each ``torch.empty_like(x)`` allocation whose layout stays a
+        # runtime property: ``x`` and the allocation, then the strides its
+        # host tensor takes (``runtime_layout_tensor``); read by
+        # ``empty_like_template``.
+        self._empty_like_templates: dict[
+            torch.UntypedStorage, tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._empty_like_strides: dict[
+            torch.UntypedStorage, tuple[sympy.Expr | None, ...]
         ] = {}
         self._runtime_arg_values_by_name: contextvars.ContextVar[
             dict[str, object] | None
@@ -2853,6 +2871,43 @@ class CompileEnvironment:
     def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
         return tensor.untyped_storage() in self._runtime_layout_storages
 
+    def empty_like_template(self, tensor: torch.Tensor) -> torch.Tensor | None:
+        """The tensor ``x`` when ``tensor`` has the storage, the sizes,
+        storage offset 0 and the runtime strides (``runtime_layout_tensor``)
+        of the host code's ``torch.empty_like(x)`` -- the allocation, or a
+        view that keeps its layout, not relaid by later host code -- and the
+        host code points no tensor at another storage, and no call it makes
+        that the trace cannot see into (``track_runtime_layout_mutations``)
+        voids the provenance of the allocation's or ``x``'s storage; else
+        None.  Its strides at a launch are the ones ``torch.empty_like``
+        derives from ``x``'s sizes and strides then, which a backend that
+        keys ``x``'s strides can derive too."""
+        storage = tensor.untyped_storage()
+        strides = self._empty_like_strides.get(storage)
+        if strides is None or self.host_changed_tensor_storage:
+            return None
+        template = self._empty_like_templates[storage][0]
+        invalid = self._invalidated_storage_provenance
+        if (
+            storage in invalid
+            or template.untyped_storage() in invalid
+            or tensor.ndim != template.ndim
+            or not self.known_equal(tensor.storage_offset(), 0)
+            or not all(
+                itertools.starmap(
+                    self.known_equal, zip(tensor.size(), template.size(), strict=True)
+                )
+            )
+            or any(
+                expected is None
+                or not isinstance(stride, torch.SymInt)
+                or _symint_expr(stride) != expected
+                for stride, expected in zip(tensor.stride(), strides, strict=True)
+            )
+        ):
+            return None
+        return template
+
     def mark_runtime_tensor_layout(self, tensor: torch.Tensor) -> None:
         storage = tensor.untyped_storage()
         self._runtime_layout_storages.add(storage)
@@ -3132,6 +3187,16 @@ class CompileEnvironment:
             changed = True
         if not changed:
             return tensor
+        template = self._empty_like_templates.get(storage)
+        if template is not None and template[1] is tensor:
+            # The allocation itself, not a view taken of it.
+            self._empty_like_strides.setdefault(
+                storage,
+                tuple(
+                    _symint_expr(stride) if isinstance(stride, torch.SymInt) else None
+                    for stride in strides
+                ),
+            )
         result = torch.as_strided(
             tensor, tensor.size(), strides, tensor.storage_offset()
         )
@@ -3214,6 +3279,11 @@ class CompileEnvironment:
                 # dimension ordering. Bind-time hints cannot fix that choice,
                 # even when empty_strided specifies its input layout exactly.
                 self.mark_runtime_tensor_layout(result)
+                if isinstance(like_input, torch.Tensor):
+                    # In preserve format, as ``_prove_empty_like_layout``
+                    # assumes too: host code cannot name a memory format
+                    # (``TypeInfo`` has no type for one).
+                    self._empty_like_templates[result_storage] = (like_input, result)
         if is_exact:
             # The fresh-storage/alias checks above ensure that this cannot
             # erase uncertainty belonging to an existing marked input/view.
@@ -4625,6 +4695,10 @@ class CompileEnvironment:
         with them (``factory_joined_extents``), so the axis has one dim and
         nothing pins it, as when ``n`` is a power of two.
         """
+        from .host_function import HostFunction
+
+        # Only walk the typed AST if a factory actually pinned a slice.
+        checked = False
         for info in list(self.block_sizes):
             size = info.size
             if (
@@ -4634,6 +4708,10 @@ class CompileEnvironment:
                 and size != next_power_of_2(size)
                 and info.var._sympy_() == next_power_of_2(size)
             ):
+                if not checked:
+                    if not self.backend.joins_factory_extents(HostFunction.current()):
+                        return
+                    checked = True
                 info.retire_reduction()
                 self.factory_joined_extents.add(size)
                 self.padded_extent_dim(size)

@@ -2617,6 +2617,29 @@ class TestEmulatePrecisionCasts(TestCase):
                     self.assertNotIn("fp_contraction", plain)
                     self.assertEqual(plain.count(f".to({dtype})"), 1)
 
+    def test_half_erf_respects_fast_math_and_the_graph_cache(self):
+        x = cuda_tensor(256, dtype=torch.float16)
+        keys = []
+        for cuda, fast_math, env, widen in (
+            ("13.0", False, "0", True),
+            ("13.0", True, "0", False),
+            ("13.0", False, "1", False),
+            ("13.2", False, "0", False),
+        ):
+            with (
+                patch.object(torch.version, "cuda", cuda),
+                patch.dict(os.environ, HELION_FAST_MATH=env),
+                helion_config.patch(backend="cute", fast_math=fast_math),
+                config.patch(cuda_backend="helion", emulate_precision_casts=True),
+            ):
+                keys.append(HelionPostGradPass(None).uuid())
+                (source,) = helion_sources(
+                    torch.erf, x, backend="cute", emulate_precision_casts=True
+                )
+                self.assertEqual("torch.float64" in source, widen)
+        for key in keys[1:]:
+            self.assertNotEqual(keys[0], key)
+
     def test_float32_ops_contract_nothing(self):
         # A float32 x * w + b has no rounding to emulate, only the FMA to
         # keep out: the same source, compiled without contraction.

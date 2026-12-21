@@ -47,6 +47,7 @@ jobs:
           run_tests=true
           skip_b200=false
           skip_rocm=false
+          h100=all
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             files=""
             # The API lists at most 3000 files: a longer pull request runs every job.
@@ -76,9 +77,15 @@ jobs:
             pallas='^(helion/_compiler/pallas/|helion/_compiler/autotuner_heuristics/pallas\.py$|helion/runtime/pallas/|helion/_testing/pallas(_[^/]*)?\.py$|test/test_pallas[._/]|test/test_pretuned_(kernels_pallas|pallas_kernels)\.[^/]+$)'
             flydsl='^(helion/_compiler/flydsl/|helion/_testing/flydsl(_[^/]*)?\.py$|test/test_flydsl[._/])'
             non_b200_backends="$metal|$pallas|$flydsl"
-            cute='^(helion/(_compiler|runtime)/cute/.+\.py$|test/test_cute_[^/]+\.(py|expected(_cute)?)$)'
+            cute_tests='^test/test_cute_[^/]+\.(py|expected(_cute)?)$'
+            cute="^helion/(_compiler|runtime)/cute/.+\.py$|$cute_tests"
+            preset_docs='^pretuned_kernels/README\.md$'
+            # The Dist-MoE entry selects its preset by exact architecture.
+            # Keep kernels, the binding loader and other architectures out.
+            gb300_tables='^pretuned_kernels/dist_moe/(_helion_aot_dist_moe_cuda_sm103\.py|bindings/[a-z0-9_]+\.json)$'
+            gb300="^pretuned_kernels/dist_moe/(dist_moe|_dist_moe_ref_[a-z0-9_]+)\.py$|$gb300_tables"
             # Other Triton PR jobs cover platform-independent transitive CuTe
-            # imports. Keep ROCm for known shared API/configuration entry points,
+            # imports. Keep all jobs for shared API/configuration entry points,
             # package initializers and CuTe modules with explicit HIP checks.
             shared_compiler='backend|cutedsl_compat|cute_flash|execution_plans|flash_facts|loop_nesting|memory_ops'
             shared_compiler+='|autotune/(config_generation_ext|config_keys|flash_search|search_surface)|lane_loops/(markers|placement|statements)'
@@ -92,16 +99,29 @@ jobs:
             elif [[ -n "$files" ]] && ! grep -vE "$docs|$non_b200_backends" <<<"$files" >/dev/null; then
               echo "Only Metal, Pallas, or FlyDSL files and documentation changed; skipping the B200 jobs."
               skip_b200=true
-            elif [[ -n "$files" ]] && ! grep -vE "$docs|$cute" <<<"$files" >/dev/null \
+            elif [[ -n "$files" ]] && ! grep -vE "$docs|$cute|$preset_docs|$gb300" <<<"$files" >/dev/null \
                 && ! grep -qE "$tested_docs|$shared_cute|^helion/.*/__init__\.py$" <<<"$files"; then
-              echo "Only CuTe implementation or CuTe-only tests and documentation changed; skipping ROCm Triton jobs."
-              skip_rocm=true
+              # The four-GPU job runs the Triton distributed examples and
+              # TestRemoteCopyGPU. Keep the single H100 for implementation
+              # changes, since shared tests can exercise CuTe indirectly.
+              h100=single
+              if ! grep -vE "$docs|$cute_tests|$preset_docs|$gb300_tables" <<<"$files" >/dev/null; then
+                # Triton ignores test_cute_*, the preset README and sm103 tables.
+                h100=none
+              fi
+              echo "Selected H100 coverage for this pull request is $h100."
+              # Preserve the existing ROCm selection, including preset changes.
+              if ! grep -qE "$preset_docs|$gb300" <<<"$files"; then
+                echo "No preset files changed. Skipping ROCm Triton jobs."
+                skip_rocm=true
+              fi
             fi
           fi
           {
             echo "run-tests=$run_tests"
             echo "skip-b200=$skip_b200"
             echo "skip-rocm=$skip_rocm"
+            echo "h100=$h100"
           } >> "$GITHUB_OUTPUT"
 
       - name: Load matrix from file
@@ -121,15 +141,22 @@ jobs:
           # MetalBackend, PallasBackend, or FlyDSLBackend — all of which the
           # other Triton jobs, the backend-specific jobs, and the CuTe CPU lane
           # run as well. The push runs after it lands give the first B200 result.
-          # CuTe-only changes omit just the ROCm Triton rows on pull requests.
+          # Apply the ROCm and H100 reductions only to Triton PR jobs.
+          # Pushes retain both H100 lanes and the extra fbtriton job.
           PR="${{ github.event_name == 'pull_request' }}"
           SKIP_B200="${{ steps.changes.outputs.skip-b200 }}"
+          H100="${{ steps.changes.outputs.h100 }}"
           SKIP_ROCM="${{ steps.changes.outputs.skip-rocm }}"
-          matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" --argjson skip_rocm "$SKIP_ROCM" '{include: [
+          matrix=$(jq -c --argjson pr "$PR" --argjson skip_b200 "$SKIP_B200" \
+            --argjson skip_rocm "$SKIP_ROCM" --arg h100 "$H100" '{include: [
               .include[]
               | select(($pr | not) or .pr != false)
               | select(($skip_b200 | not) or .runner != "linux.dgx.b200")
               | select(($pr and $skip_rocm and .backend == "triton" and (.["runtime-version"] | startswith("rocm"))) | not)
+              | select(($pr and .backend == "triton" and (
+                  (.alias == "h100-distributed" and ($h100 == "single" or $h100 == "none")) or
+                  (.alias == "h100" and $h100 == "none")
+                )) | not)
               | if .shards then . as $job | range(.shards) as $i
                   | ($job + {"shard-index": $i, "shard-count": $job.shards} | del(.shards))
                 else . end
@@ -458,6 +485,7 @@ jobs:
           python -c "import torch; assert torch.backends.mps.is_available(), 'MPS not available'"
 
       - name: Run Tests
+        id: run-tests
         run: |
           set -e -o pipefail
           source .venv/bin/activate
@@ -505,7 +533,7 @@ jobs:
           MARK=""
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
             TEST_PATH="test/test_examples_dist.py"
-            EXTRA_FLAGS="-rs"
+            EXTRA_FLAGS="-rfs --color=no"
           elif [[ "${{ matrix.alias }}" == "tpu" ]]; then
             TEST_PATH="."
             EXTRA_FLAGS="--ignore=test/test_examples_dist.py --ignore=test/test_remote_copy.py"
@@ -553,8 +581,16 @@ jobs:
           if [[ "$PARALLEL" != "-n0" && "${{ matrix.alias }}" == "b200" ]]; then
             PARALLEL="-n8"
           fi
-          # For distributed tests, fail if any test is skipped, failed, or has an error
-          SKIP_CHECK=$([[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]] && echo "! grep -qE '(SKIPPED|FAILED|ERROR)'" || echo "cat > /dev/null")
+          # Match only uncolored pytest skip summaries, never warnings.
+          # Check both distributed suites inside the pipeline. With pipefail,
+          # a skipped test fails the step even when pytest exits successfully.
+          check_test_output() {
+            if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
+              awk '/^SKIPPED \[[0-9]+\]/ { skipped = 1 } { print; fflush() } END { exit skipped }'
+            else
+              cat
+            fi
+          }
           if [[ "${{ matrix.alias }}" == *xpu* ]]; then
             export TRITON_XPU_GEN_NATIVE_CODE=1
           fi
@@ -613,7 +649,7 @@ jobs:
             # timeout report can be lost with xdist's captured worker output.
             EXTRA_FLAGS="$EXTRA_FLAGS -o faulthandler_timeout=120 --durations=20"
           fi
-          pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS $TEST_PATH | tee >(eval $SKIP_CHECK)
+          pytest $PARALLEL -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS $TEST_PATH | check_test_output
           # JAX and TorchTPU initialize the TPU runtime differently. Run the
           # physical remote-copy suites in fresh, sequential pytest processes.
           if [[ "${{ matrix.alias }}" == "tpu" ]]; then
@@ -623,7 +659,7 @@ jobs:
           # Each remote-copy test launches one process per GPU, so run this class
           # serially rather than assigning its tests to concurrent xdist workers.
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
-            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | tee >(eval $SKIP_CHECK)
+            pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | check_test_output
           fi
 
   test-notebooks:

@@ -16,6 +16,7 @@ from ...._compiler.cute.block_scaled_config import BALANCED_MAX_BATCHES
 from ...._compiler.cute.block_scaled_config import K_PREFIX_K_LIMIT
 from ...._compiler.cute.block_scaled_config import MXFP8_PIPELINE_STAGES
 from ...._compiler.cute.block_scaled_config import NVFP4_MAX_STAGES
+from ...._compiler.cute.block_scaled_config import RHS_BATCH_LIMITS
 from ...._compiler.cute.block_scaled_config import WIDE_TILE_N
 from ...._compiler.cute.block_scaled_config import direct_scale_threads
 from ...._compiler.cute.block_scaled_config import dual_b_second_accumulator_fits
@@ -91,7 +92,15 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     group_k = 32 if plan_format in ("mxfp8", "mxfp4") else 16
     row_bytes = ctx.plan_int("k") if plan_format == "mxfp8" else ctx.plan_int("k") // 2
     if "retain_rhs" in plan and not (
-        plan["retain_rhs"] is True
+        (
+            plan["retain_rhs"] is True
+            or (
+                type(plan["retain_rhs"]) is int
+                and plan["retain_rhs"] in RHS_BATCH_LIMITS
+                and "pooled" not in plan
+                and "row_prefix_idx" in plan
+            )
+        )
         and "block_scaled_batch_size" in plan
         and plan.get("fused") is not None
         and (plan.get("format", "nvfp4") == "nvfp4" or batched_mxfp8)

@@ -132,7 +132,9 @@ from .cute_mma_dag import _is_call
 from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
 from .cute_mma_dag import mma_dag_ctas_per_sm
+from .cute_mma_dag import padded_fragment_rows
 from .cute_mma_dag import staged_store_reason
+from .cute_mma_dag import tensor_memory_folded_pass_reason
 from .cute_mma_dag_codegen import emit_mma_dag_module_statements
 from .cute_mma_dag_codegen import mma_dag_alias_plan
 from .cute_mma_dag_emitter_base import _RUNTIME
@@ -494,6 +496,11 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     target = env.config_spec.target_device_capability
     if target is None or target[0] != 10:
         return None
+    if tensor_memory_folded_pass_reason(program) is not None:
+        # A folded tile's row limit that a pass would drop: the planner
+        # declines every config (``plan_mma_dag``), so the mode is no
+        # choice of the search, its seeds or a config that names tiles alone.
+        return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
         # with a fused epilogue) runs on the warp emitter: neither
@@ -533,10 +540,8 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     from .cute_mma_dag import cluster_split_axis
     from .cute_mma_dag import padded_row_axes
 
-    if any(
-        program.axes[index].configured is None
-        for index in padded_row_axes(program) & program.tiled_axes()
-    ):
+    fragment_rows = padded_fragment_rows(program)
+    if (padded_row_axes(program) & program.tiled_axes()) - fragment_rows:
         # A padded row (a K of 49 on a 64-wide row) stays with the warp
         # emitter, whose staging guards the elements past the extent
         # (``in_bounds``). The tensor-memory renderers keep whole tiles: their
@@ -544,7 +549,12 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # cannot fetch) in a loop over N tiles loads every column up to 63,
         #     md_lo = _helion_mma_dag.ldg_bf16_as_f32(md_base + cutlass.Int64(md_spr_t0_0) * 98 + cutlass.Int64(md_spc_t0_0) * 4, nc=True)
         # reading the next row's elements into columns 49-63 and, from the
-        # last row, past the tensor.
+        # last row, past the tensor.  The padded rows the config sizes (the
+        # query rows of a head group that is not a power of two) are dead
+        # past their extent (``Tcgen05MmaDagEmitter.row_limits_guard``): no
+        # box writes them, so they must meet no other row
+        # (``padded_fragment_rows``: not a dot's K, which would sum what
+        # shared memory held there).
         return None
     vector_steps = (*program.reduces, *program.vec_ops, *program.vec_stores)
     split = cluster_split_axis(program)
@@ -1161,6 +1171,36 @@ def _ladder_for(facts: CuteMmaDagFacts, index: int) -> tuple[int, ...]:
     return TCGEN05_N_LADDER
 
 
+def _configured_ladder(facts: CuteMmaDagFacts, block_id: int) -> tuple[int, ...]:
+    """The sizes of configured block ``block_id`` within its range at which
+    every fragment rdim it sizes is a tile of that rdim's ladder
+    (``_ladder_for``), in the first such rdim's ladder order: a ``q_block``
+    of 16 or 32 for rows of ``4 * q_block``, 4, 8, 2 or 1 pages for columns
+    of ``16 * pages``.  Empty where no size does (a decode bucket's
+    ``q_block`` of one)."""
+    low, high = next(
+        (low, high) for block, low, high in facts.configured_ranges if block == block_id
+    )
+    rdims = [
+        index
+        for index, axis in enumerate(facts.axes)
+        if axis.configured is not None
+        and axis.configured[0] == block_id
+        and any(index in frag for frag in facts.frags)
+    ]
+    if not rdims:
+        return ()
+    ladders = [_ladder_for(facts, index) for index in rdims]
+    ranked: list[tuple[int, int]] = []
+    for size in (1 << shift for shift in range(12)):
+        if not low <= size <= high:
+            continue
+        tiles = [facts.block_size(index, {block_id: size}) for index in rdims]
+        if all(tile in ladder for tile, ladder in zip(tiles, ladders, strict=True)):
+            ranked.append((ladders[0].index(cast("int", tiles[0])), size))
+    return tuple(size for _rank, size in sorted(ranked))
+
+
 def _tunable_axes(facts: CuteMmaDagFacts) -> list[tuple[int, AxisFacts]]:
     """The axes a tcgen05 seed / repair chooses sizes for: the root and
     loop tiles and the cluster-split axis's per-CTA slice."""
@@ -1188,8 +1228,11 @@ def tcgen05_repair(
 ) -> tuple[dict[int, int], int, int] | None:
     """A legal tcgen05 ``(sizes, warps, stages)`` near the request: fewer
     stages first, then the other warp count, then the tunable tiles from
-    the ladders (None: nothing legal)."""
+    the ladders (None: nothing legal).  The blocks the configured rdims
+    are multiples of walk the sizes that put their fragment rdims on the
+    ladders (``_configured_ladder``), after the requested size."""
     from .cute_mma_dag import mma_dag_config_reason
+    from .cute_mma_dag import mma_dag_configured_repair_sizes
 
     tc = facts.tcgen05
     if tc is None:
@@ -1202,6 +1245,8 @@ def tcgen05_repair(
             current[axis.block_id] = value
         else:
             current[axis.block_id] = axis.extent if index == facts.split_axis else 64
+    configured = mma_dag_configured_repair_sizes(facts, sizes)
+    current.update(configured)
     warps_now = warps if warps in TCGEN05_WARP_CHOICES else TCGEN05_DEFAULT_WARPS
     stages_now = stages if stages in MMA_DAG_STAGE_CHOICES else TCGEN05_DEFAULT_STAGES
     assert type(warps_now) is int and type(stages_now) is int
@@ -1210,9 +1255,14 @@ def tcgen05_repair(
     ] or [1]
     ladders = [
         (current[axis.block_id], *_ladder_for(facts, index)) for index, axis in tunable
+    ] + [
+        tuple(dict.fromkeys((size, *_configured_ladder(facts, block_id))))
+        for block_id, size in configured.items()
     ]
-    for choice in itertools.product(*ladders):
+    for full_choice in itertools.product(*ladders):
+        choice = full_choice[: len(tunable)]
         candidate = dict(current)
+        candidate.update(zip(configured, full_choice[len(tunable) :], strict=True))
         for (_index, axis), tile in zip(tunable, choice, strict=True):
             if axis.extent % tile:
                 break
@@ -1821,10 +1871,13 @@ class TmaSpec(_TmaMap):
     group_parts: tuple[tuple[int, int, int], ...] = ()
     groups: int = 1
     group_rows: int = 0
+    # The bytes the boxes of a slab deliver where they fill fewer rows than
+    # the slab holds (a padded folded tile, ``mapped_box``); 0: the slab.
+    box_bytes: int = 0
 
     @property
     def bytes(self) -> int:
-        return self.slabs * self.slab_bytes
+        return self.slabs * (self.box_bytes or self.slab_bytes)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2809,6 +2862,17 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         }
         self.overlaid_keys = set()
         self.overlaid_tiles = set()
+        # Padded rows no live value meets (``value_bounds``): not the rows
+        # of a vector that a reduction sums into a scalar
+        # (``emit_scalar_reduce`` reads every row of its family).
+        vec_slots, vec_leaves = self.program.vec_slots, self.program.vec_leaves
+        summed = {
+            axis.index
+            for reduce in self.program.reduces
+            if reduce.vec is not None
+            and (axis := vec_slots[vec_leaves[reduce.vec]].axis) is not None
+        }
+        self.dead_rows = padded_fragment_rows(self.program) - summed
         # This mode renders its passes element by element.
         self.pairs = False
         self.packable_memo = {}
@@ -3722,6 +3786,54 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             and bool(self.pass_limits(load))
         )
 
+    def value_bounds(self, node: Node, coords: Coords) -> str | None:
+        """``MmaDagEmitterBase.value_bounds`` without the padded rows that
+        fragments run along (``padded_fragment_rows``: the query rows of a
+        head group that is not a power of two past its ``G * q_block``).
+        Such a row meets no other row -- no dot contracts over it, no
+        reduction runs along it, no fragment has it as its columns -- and
+        nothing stores it, so the fill of its elements ahead of a reduction
+        or a dot (a select per score of every iteration) changes no live
+        value.  A row vector that a reduction sums into a scalar keeps its
+        fill (``dead_rows``).  (The warp mode keeps the fill.)"""
+        terms = []
+        for position in range(len(_shape(node))):
+            axis = self.axis_of_dim(node, position)
+            if (
+                axis is not None
+                and self.plan.ragged(axis)
+                and axis.index not in self.dead_rows
+            ):
+                terms.append(self.in_bounds(axis, coords[position]))
+        return " and ".join(terms) if terms else None
+
+    def row_extent(self, access: Access) -> int | None:
+        """The rows of row-mapped ``access`` that exist at most, where its
+        tile holds more (``padded_folded_rows``: 96 rows of a head group of
+        three at 32 tokens, on a 128-row tile); None: any row may exist."""
+        rows = access.dims[0]
+        if self.plan.size(rows) == rows.extent:
+            return None
+        return rows.extent
+
+    def row_limits_guard(
+        self, access: Access, row: str, values: dict[int, str] | None = None
+    ) -> str | None:
+        """``MmaDagEmitterBase.row_limits_guard``, with the rows of a padded
+        folded tile past its parts' rows (``row_extent``) dead as well: no
+        box fills them, nothing reads them into an output and no store
+        writes them."""
+        guard = super().row_limits_guard(access, row, values)
+        extent = self.row_extent(access)
+        if extent is None:
+            return guard
+        if row.isdigit():
+            if int(row) < extent:
+                return guard
+            return "False"
+        bound = f"({row} < {extent})"
+        return bound if guard is None else f"{bound} and {guard}"
+
     def pass_limits(self, load: Access) -> tuple[RowLimit, ...]:
         """The row limits of a row-mapped load that a pass over its landed
         tile has to apply (the region renderer's boxes apply some
@@ -3749,7 +3861,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         that sit in such a row (a whole row is zero under any swizzle)."""
         load = tile.operand.load
         assert load is not None
-        whole = self.row_limits_guard(load, str(tile.rows - 1))
+        whole = self.row_limits_guard(
+            load, str((self.row_extent(load) or tile.rows) - 1)
+        )
         assert whole is not None
         cpr = tile.chunks_per_row
         zero = "cutlass.Uint32(0)"

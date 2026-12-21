@@ -1159,9 +1159,9 @@ def _node_ast(state: CodegenState, node: object) -> ast.AST | None:
 
 
 def _first_lane(state: CodegenState, index: object, index_ast: ast.AST) -> ast.AST:
-    """An index vector's first lane: the scalar base of an ``iota + base``
-    computed in this graph (as ``TensorDescriptorIndexingStrategy``), else the
-    minimum of its lanes."""
+    """An index vector's first lane: the scalar base of an ``iota + base``,
+    computed in this graph or captured from an enclosing one (as
+    ``TensorDescriptorIndexingStrategy``), else the minimum of its lanes."""
     value = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
     info = (
         _contiguous_integer_tensor_index(value, index)

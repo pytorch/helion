@@ -46,7 +46,6 @@ from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
-from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
@@ -57,6 +56,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
+from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
@@ -66,10 +66,12 @@ from helion._testing.paged_attention_batch import PARTIAL_FULL_TILES
 from helion._testing.paged_attention_batch import POOL_SIZE_SPECIALIZED
 from helion._testing.paged_attention_batch import TABLE_SIZE_SPECIALIZED
 from helion._testing.paged_attention_batch import example_variant
+from helion._testing.paged_attention_batch import fused_projection_query
 from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import one_element_table_batch
 from helion._testing.paged_attention_batch import one_page_pool_batch
 from helion._testing.paged_attention_batch import paged_batch
+from helion._testing.paged_attention_batch import shared_page_batch
 import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
@@ -804,6 +806,42 @@ class TestExamples(RefEagerTestBase, TestCase):
             indexing="block_ptr",
         )
 
+    def test_softmax_two_pass_leading_empty_tiles(self):
+        x = torch.full((11, 515), -torch.inf, device=DEVICE)
+        x[1, -1] = -7.0
+        x[2, 128:] = 0.0
+        x[3, 512:] = torch.arange(3, device=DEVICE)
+        x[4, 0] = 5.0
+        x[5, 128] = torch.inf
+        x[6, 0] = torch.nan
+        x[6, -1] = 1.0
+        x[7] = torch.randn(515, device=DEVICE)
+        x[8] = 0
+        x[8, 0] = torch.finfo(x.dtype).max
+        x[9] = torch.finfo(x.dtype).min
+        x[10, -1] = torch.finfo(x.dtype).min
+        two_pass = import_example("softmax").softmax_two_pass
+        cases = [(two_pass, True), (import_example("aot_example").row_softmax, False)]
+        if x.device.type == "xpu":
+            # XPU fast math can change NaN/Inf propagation. Check the
+            # undefined rows with precise math too, and keep the fast
+            # path under test for every row with a finite distribution.
+            cases.append((two_pass, False))
+        expected = x.softmax(1)
+        for fn, fast in cases:
+            with self.subTest(kernel=fn.fn.__name__, fast_math=fast):
+                kernel = helion.kernel(
+                    fn.fn, config=helion.Config(block_sizes=[4, 128]), fast_math=fast
+                )
+                actual = kernel(x)
+                if x.device.type == "xpu" and fast:
+                    # Select by input, independently of the kernel result.
+                    # Rows 0, 5 and 6 contain all -inf, +inf and NaN.
+                    rows = [1, 2, 3, 4, 7, 8, 9, 10]
+                    torch.testing.assert_close(actual[rows], expected[rows])
+                else:
+                    torch.testing.assert_close(actual, expected, equal_nan=True)
+
     def test_softmax_two_pass(self):
         args = (torch.randn([512, 512], device=DEVICE, dtype=torch.float32),)
         check_example(
@@ -1142,6 +1180,24 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=1e-2,
         )
 
+    @onlyBackends(["triton"])
+    @skipIfRefEager("checks the padded feature dimension in compiled code")
+    def test_rms_norm_bwd_unpadded_mean(self):
+        x = torch.randn(128, 96, device=DEVICE, requires_grad=True)
+        weight = torch.randn(96, device=DEVICE, requires_grad=True)
+        grad = torch.randn_like(x)
+        torch.nn.functional.rms_norm(x, [96], weight, 1e-5).backward(grad)
+        inv_rms = torch.rsqrt(x.detach().square().mean(-1, keepdim=True) + 1e-5)
+        check_example(
+            "rms_norm",
+            (grad, x.detach(), weight.detach(), inv_rms),
+            (x.grad, weight.grad),
+            fn_name="rms_norm_bwd",
+            block_sizes=[32, 1],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
     @skipIfNotTriton("RMSNormFunction launches rms_norm_bwd_partials on Triton")
     def test_rms_norm_bwd_partials(self):
         """The backward that RMSNormFunction launches on Triton: the partial
@@ -1425,12 +1481,19 @@ class TestExamples(RefEagerTestBase, TestCase):
         ),
         reserved_pages: int = 0,
         mod: typing.Any = None,
+        table_columns: int | None = None,
+        fused_query: bool = False,
+        heads: tuple[int, int] = (8, 2),
         **config: object,
     ):
         """The example (or ``mod``, a variant of it) on a small mixed batch
         -- decodes with context, a prefill longer than a query tile, ragged
         prefills (one of sixteen query rows, one of twenty) and a sequence
-        shorter than a page -- at one config instead of its listed ones."""
+        shorter than a page -- at one config instead of its listed ones.
+        With ``table_columns`` the block table is the slice of a table of
+        that many columns; with ``fused_query`` the queries are a view of a
+        fused projection (``fused_projection_query``); ``heads`` are the
+        query and KV head counts (64-wide heads)."""
         if mod is None:
             mod = import_path(EXAMPLES_DIR / "paged_attention.py")
         kernel = mod.paged_attention_kernel
@@ -1440,13 +1503,27 @@ class TestExamples(RefEagerTestBase, TestCase):
         kernel.configs = [helion.Config(block_sizes=blocks, **config)]
         args = paged_batch(
             *lens,
-            num_heads=8,
-            num_kv_heads=2,
+            num_heads=heads[0],
+            num_kv_heads=heads[1],
             head_dim=64,
             dtype=HALF_DTYPE,
             device=DEVICE,
             reserved_pages=reserved_pages,
         )
+        if table_columns is not None:
+            table = args[3]
+            assert isinstance(table, torch.Tensor)
+            # The slice takes every column but the last, those past a
+            # sequence's pages naming page 0.  Flattened and read at the
+            # wider table's row stride, it would give sequence s its entries
+            # s columns further on: inside the flattened slice, which has
+            # room for that shift, and on that padding.
+            assert table.size(0) + table.size(1) <= table_columns
+            wide = table.new_zeros(table.size(0), table_columns)
+            wide[:, : table.size(1)] = table
+            args = (*args[:3], wide[:, : table_columns - 1], *args[4:])
+        if fused_query:
+            args = fused_projection_query(args, 2)
         result = mod.paged_attention(*args)
         expected = mod.paged_attention_reference(*args)
         torch.testing.assert_close(
@@ -1455,16 +1532,171 @@ class TestExamples(RefEagerTestBase, TestCase):
         bound = kernel.bind(kernel_arguments(mod, args))
         return bound, bound.config_spec.normalized_config(kernel.configs[0])
 
+    def _check_one_binding_per_bucket(
+        self, batches: list[tuple[object, ...]], **config: object
+    ) -> helion.Config:
+        """The example at one config on ``batches``, calls of one
+        ``(q_block_padded_size, num_seqs_padded)`` bucket at other sizes:
+        each matches the reference, and one binding with one compiled
+        launcher serves them all.  Returns the config as that binding
+        normalizes it."""
+        from helion.runtime.cute import launcher
+
+        mod = import_path(EXAMPLES_DIR / "paged_attention.py")
+        kernel = mod.paged_attention_kernel
+        kernel.reset()
+        self.addCleanup(kernel.reset)
+        self.addCleanup(setattr, kernel, "configs", kernel.configs)
+        kernel.configs = [helion.Config(**config)]
+        with patch.object(
+            launcher, "_create_cute_wrapper", wraps=launcher._create_cute_wrapper
+        ) as wrappers:
+            for args in batches:
+                torch.testing.assert_close(
+                    mod.paged_attention(*args).float(),
+                    mod.paged_attention_reference(*args).float(),
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+        self.assertEqual(len(kernel._bound_kernels), 1)
+        self.assertEqual(wrappers.call_count, 1)
+        (bound,) = kernel._bound_kernels.values()
+        return bound.config_spec.normalized_config(kernel.configs[0])
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_one_binding_per_bucket(self):
+        # Decodes at sizes of other residues: four and three tokens, pools
+        # of twelve, one and fifteen pages.  The warp mode's launcher takes
+        # the tensors' layouts at run time.
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        self._check_one_binding_per_bucket(
+            [
+                paged_batch([1] * 4, [40, 37, 20, 50], **batch),
+                shared_page_batch([1] * 3, [5, 16, 9], **batch),
+                paged_batch([1] * 4, [100, 3, 17, 70], **batch),
+            ],
+            block_sizes=[1, 4, 4],
+            cute_mma_dag="warp",
+        )
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_tensor_memory_one_binding_per_bucket(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # Prefills of at most sixteen tokens in sixteen-token tiles (64
+        # fragment rows), one of them over a pool of one page.
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        self._check_one_binding_per_bucket(
+            [
+                paged_batch([16, 9], [40, 60], **batch),
+                shared_page_batch([12, 16], [16, 16], **batch),
+                paged_batch([3, 11], [200, 11], **batch),
+            ],
+            block_sizes=[16, 2, 2],
+            cute_mma_dag="tcgen05",
+        )
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_fused_projection_query(self):
+        # The queries as a view of a fused query-key-value projection: a
+        # token stride of twelve heads, not eight, with NaN in the key and
+        # value parts.  On cute the warp mode reads q's rows at that stride
+        # on the mixed batch; the decodes on cute are those of
+        # test_paged_attention_fused_projection_query_one_binding_per_bucket.
+        _bound, config = self._check_paged_attention([4, 2, 2], fused_query=True)
+        if _get_backend() == "cute":
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+            return
+        decodes = ([1] * 4, [40, 37, 20, 50])
+        self._check_paged_attention([1, 4, 4], lens=decodes, fused_query=True)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_fused_projection_query_one_binding_per_bucket(self):
+        # Decodes of one bucket with the queries of a fused projection: the
+        # binding keys q's strides, not its sizes, and the tiles alone
+        # normalize to the warp mode.
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        config = self._check_one_binding_per_bucket(
+            [
+                fused_projection_query(
+                    paged_batch([1] * 4, [40, 37, 20, 50], **batch), 2
+                ),
+                fused_projection_query(paged_batch([1] * 3, [100, 3, 17], **batch), 2),
+            ],
+            block_sizes=[1, 4, 4],
+        )
+        self.assertEqual(config.config["cute_mma_dag"], "warp")
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory_fused_projection_query(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # The tensor map of the queries of a fused projection takes their
+        # token stride at the launch: the mixed batch, and prefills of one
+        # bucket on one binding.
+        _bound, config = self._check_paged_attention([16, 2, 2], fused_query=True)
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        batch = {"dtype": HALF_DTYPE, "device": DEVICE, **heads}
+        self._check_one_binding_per_bucket(
+            [
+                fused_projection_query(paged_batch([16, 9], [40, 60], **batch), 2),
+                fused_projection_query(paged_batch([3, 11], [200, 11], **batch), 2),
+            ],
+            block_sizes=[16, 2, 2],
+            cute_mma_dag="tcgen05",
+        )
+
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("the example's reductions over hl.arange need the compiler")
     def test_paged_attention(self):
         # Four query rows a token: a tile of four tokens.  On cute the folded
         # rows are the MMA dataflow owner's (sixteen-row fragments here).
         # Page 0 is no sequence's and holds NaN; the padding of the block
-        # table names it, and its keys and values reach no output.
-        _bound, config = self._check_paged_attention([4, 2, 2], reserved_pages=1)
+        # table names it, and its keys and values reach no output.  The
+        # table is a column slice of a wider one, as an engine that keeps a
+        # column for each page of the longest sequence it admits passes the
+        # columns a batch uses: its rows do not follow each other, and the
+        # wrapper copies it.
+        _bound, config = self._check_paged_attention(
+            [4, 2, 2], reserved_pages=1, table_columns=64
+        )
         if _get_backend() == "cute":
             self.assertEqual(config.config["cute_mma_dag"], "warp")
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("checks the wrapper's arguments; runs no kernel")
+    def test_paged_attention_block_table_arguments(self):
+        # The kernel reads page slot j of sequence s at s * stride + j of the
+        # flattened table.  A contiguous table reaches it uncopied, with its
+        # own row stride; a column slice of a wider table, as its rows back
+        # to back, with the slice's width.
+        mod = import_path(EXAMPLES_DIR / "paged_attention.py")
+        heads = {"num_heads": 8, "num_kv_heads": 2, "head_dim": 64}
+        args = paged_batch([1, 1], [40, 20], device=DEVICE, **heads)
+        table, flat, stride = args[3], *kernel_arguments(mod, args)[3:5]
+        assert isinstance(table, torch.Tensor) and isinstance(flat, torch.Tensor)
+        self.assertEqual((flat.data_ptr(), stride), (table.data_ptr(), table.size(1)))
+        wide = table.new_zeros(table.size(0), 64)
+        wide[:, : table.size(1)] = table
+        sliced = (*args[:3], wide[:, : table.size(1)], *args[4:])
+        flat, stride = kernel_arguments(mod, sliced)[3:5]
+        assert isinstance(flat, torch.Tensor)
+        self.assertEqual(stride, table.size(1))
+        self.assertTrue(torch.equal(flat.view(-1, stride), table))
 
     # TileIR's assembler rejects the kernel at sixteen tokens a tile
     # ("tileiras failed with error code 5 ... failed to compile Tile IR
@@ -1654,6 +1886,62 @@ class TestExamples(RefEagerTestBase, TestCase):
         _bound, config = self._check_paged_attention([4, 2, 2], loop_orders=[[1, 0]])
         self.assertEqual(config.config["cute_mma_dag"], "warp")
         self.assertEqual(config.config["loop_orders"], [[1, 0]])
+
+    # Triton cannot lower a head group that is not a power of two: the
+    # example's hl.tile(..., block_size=[1, num_queries_per_kv]) indexes its
+    # head tile with a tl.arange over the block size of three, and
+    # tl.arange needs a power-of-two range.
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_head_group_of_three(self):
+        # Twelve query heads over four KV heads: three query rows a token.
+        # The warp mode pads the rows to a power of two, the extra rows
+        # dead: four tokens are 12 of 16 rows, sixteen tokens 48 of 64.
+        # With page 0 holding NaN; and a batch of decodes, one token a tile.
+        for blocks in ([4, 2, 2], [16, 4, 4]):
+            _bound, config = self._check_paged_attention(
+                blocks, reserved_pages=1, heads=(12, 4), cute_mma_dag="warp"
+            )
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+        decodes = ([1] * 9, [40, 37, 20, 50, 1, 16, 17, 33, 300])
+        self._check_paged_attention(
+            [1, 4, 4], lens=decodes, reserved_pages=1, heads=(12, 4)
+        )
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_head_group_of_seven(self):
+        # 28 query heads over four KV heads: seven query rows a token, 14
+        # of 16 rows at two tokens a tile and 112 of 128 at sixteen.
+        for blocks in ([2, 1, 1], [16, 2, 2]):
+            _bound, config = self._check_paged_attention(
+                blocks, reserved_pages=1, heads=(28, 4), cute_mma_dag="warp"
+            )
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+        decodes = ([1] * 5, [40, 37, 20, 50, 300])
+        self._check_paged_attention([1, 2, 8], lens=decodes, heads=(28, 4))
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_tensor_memory_head_groups(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # Head groups of three and seven on tensor memory: the query rows
+        # are one box in the first rows of the tile, the rows past it dead
+        # (96 and 48 rows of a group of three at 32 and 16 tokens, 112 of a
+        # group of seven at 16), with page 0 holding NaN.
+        for heads, blocks in (((12, 4), [32, 2, 2]), ((12, 4), [16, 4, 4])):
+            _bound, config = self._check_paged_attention(
+                blocks, reserved_pages=1, heads=heads
+            )
+            self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        _bound, config = self._check_paged_attention(
+            [16, 2, 2], reserved_pages=1, heads=(28, 4), cute_mma_dag_lookahead="off"
+        )
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")
@@ -2290,6 +2578,47 @@ class TestExamples(RefEagerTestBase, TestCase):
         """Regression test: large batch, small dim."""
         self._run_layernorm_bwd(batch_size=1152 * 1000, dim=16, seed=1)
 
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("large reduction tests the compiled partial sums")
+    def test_layernorm_bwd_mixed_bias_dtype(self):
+        # The FP32 bias gradient of 65536 overflows the FP16 weight dtype.
+        mod = import_example("layer_norm")
+        m, n = 65536, 16
+        x = torch.zeros((m, n), device=DEVICE, dtype=torch.float16)
+        weight = torch.ones_like(x[0])
+        args = (
+            torch.ones_like(x),
+            x,
+            torch.zeros(m, device=DEVICE),
+            torch.ones(m, device=DEVICE),
+            weight,
+            True,
+            torch.float32,
+        )
+        kernels = [mod.layer_norm_bwd]
+        if _get_backend() == "triton":
+            kernels.append(mod.layer_norm_bwd_one_sum)
+        for kernel in kernels:
+            with self.subTest(kernel=kernel.name):
+                dx, dw, db = output_only(kernel, args, block_sizes=[64, 16])
+                torch.testing.assert_close(dx, x)
+                torch.testing.assert_close(dw, torch.zeros_like(weight))
+                torch.testing.assert_close(
+                    db, torch.full((n,), float(m), device=DEVICE)
+                )
+                reverse = (
+                    args[0][:64],
+                    x[:64],
+                    args[2][:64],
+                    args[3][:64],
+                    weight.float(),
+                    True,
+                    torch.float16,
+                )
+                _, dw, db = output_only(kernel, reverse, block_sizes=[64, 16])
+                self.assertEqual(dw.dtype, torch.float32)
+                torch.testing.assert_close(db, torch.full_like(weight, 64))
+
     @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
     @skipIfA10G("accuracy check fails on A10G GPUs")
     def test_layernorm_bwd_one_sum(self):
@@ -2398,7 +2727,7 @@ class TestExamples(RefEagerTestBase, TestCase):
     @skipIfNotTriton("LayerNormFunction launches layer_norm_bwd_one_sum on Triton")
     def test_layernorm_function_bias_of_another_dtype(self):
         """LayerNormFunction below 16 MiB, with a HALF_DTYPE weight and an
-        FP32 bias: the bias gradient comes in FP32, at column sums of 65536,
+        FP32 bias: the bias gradient comes in FP32, at column sums of -65536,
         which HALF_DTYPE would round (float16 to infinity)."""
         mod = import_example("layer_norm")
         m, n = 65536, 16
@@ -2424,9 +2753,15 @@ class TestExamples(RefEagerTestBase, TestCase):
                 configured(mod.layer_norm_bwd_one_sum, block_sizes=[64, 16]),
             ),
         ):
-            mod.layer_norm(x, [n], weight, bias, 1e-5).backward(torch.ones_like(x))
+            result = mod.layer_norm(x, [n], weight, bias, 1e-5)
+            result.backward(torch._neg_view(torch.ones_like(x)))
+            grad = torch.ones_like(x, requires_grad=True)
+            result = mod.layer_norm(x, [n], weight, bias, 1e-5)
+            (db,) = torch.autograd.grad(result, bias, grad, create_graph=True)
+            (dgrad,) = torch.autograd.grad(db.sum(), grad)
+            torch.testing.assert_close(dgrad, torch.ones_like(grad))
         self.assertEqual(bias.grad.dtype, torch.float32)
-        torch.testing.assert_close(bias.grad, torch.full_like(bias, float(m)))
+        torch.testing.assert_close(bias.grad, torch.full_like(bias, -float(m)))
 
     def test_softmax_bwd(self):
         m, n = 2048, 2048
@@ -2579,10 +2914,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @xfailIfPallas("JAX tracer error with dynamic shapes")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
-    @skipIfCute(
-        "checks the tiled kernel's float32 statistics and -inf guard; the CuTe "
-        "backend's jagged_softmax_kernel is the rows-only kernel"
-    )
     def test_jagged_softmax_bfloat16_and_infinities(self):
         # Row 0: feature 0 starts with a block of -inf (no NaN may come of
         # it). Row 1: 8192 zeros, whose sum a bfloat16 accumulator stops
@@ -2598,10 +2929,32 @@ class TestExamples(RefEagerTestBase, TestCase):
             (x_data, x_offsets),
             expected,
             fn_name="jagged_softmax_kernel",
-            block_sizes=[2, 16, 16],
+            block_sizes=[2, 2, 16, 16] if _get_backend() == "cute" else [2, 16, 16],
             atol=1e-6,
             rtol=2e-2,
         )
+
+    @onlyBackends(["cute", "triton"])
+    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    def test_jagged_integer_sum_and_softmax(self):
+        values = torch.ones((16, 8), device=DEVICE, dtype=torch.int32)
+        offsets = torch.tensor([0, 16], device=DEVICE)
+        cute = _get_backend() == "cute"
+        check_example(
+            "jagged_sum",
+            (values, offsets),
+            torch.full_like(values[:1], 16),
+            fn_name="jagged_sum_kernel",
+            block_sizes=[1, 8, 8] if cute else [8, 8],
+            rtol=0,
+            atol=0,
+        )
+        with self.assertRaisesRegex(AssertionError, "floating-point"):
+            output_only(
+                import_example("jagged_softmax").jagged_softmax_kernel,
+                (values, offsets),
+                block_sizes=[1, 8, 8, 8] if cute else [8, 8, 8],
+            )
 
     @skipIfRefEager("checks the decomposition cache; runs no kernel")
     def test_core_silu_decomposition_does_not_outlive_its_patch(self):
@@ -2655,6 +3008,13 @@ class TestExamples(RefEagerTestBase, TestCase):
             dtype=torch.bfloat16,
             device=DEVICE,
         )
+
+        # Make each sequence's first diagonal term exceed the tolerance.
+        # Its first query can attend only to itself.
+        starts = seq_offsets[:-1]
+        q[starts, 0] = 8
+        k[starts, 0] = 8
+        v[starts, 0] = 1
 
         # The kernel expects: max_seq_len, alpha, q, k, v, seq_offsets
         alpha = 1.0 / v.size(2) ** 2
@@ -2869,6 +3229,45 @@ class TestExamples(RefEagerTestBase, TestCase):
             expected,
             fn_name="grouped_gemm_jagged_persistent",
         )
+
+    @onlyBackends(["triton"])
+    @skipUnlessTensorDescriptor("TensorDescriptor support is required")
+    def test_grouped_gemm_jagged_persistent_tensor_descriptor_uneven_groups(self):
+        # Uneven and empty groups with tiles spanning group boundaries and
+        # partial N tiles under device tensor descriptors with L2 swizzling.
+        # The group of 160 rows has five row tiles: a full swizzle group of
+        # four and a second one of the one that is left.
+        torch.manual_seed(0)
+        K, N = 64, 80
+        sizes = [33, 0, 160, 31]
+        dtype = torch.bfloat16
+        group_A = [
+            torch.randn(m, K, device=DEVICE, dtype=dtype).contiguous() for m in sizes
+        ]
+        B_shared = torch.randn(K, N, device=DEVICE, dtype=dtype).contiguous()
+        starts = [0]
+        for m in sizes:
+            starts.append(starts[-1] + m)
+        group_offsets = torch.tensor(starts, device=DEVICE, dtype=torch.int32)
+        A_packed = torch.cat(group_A, dim=0).contiguous()
+        expected = torch.cat([a @ B_shared for a in group_A], dim=0)
+
+        mod = import_example("grouped_gemm")
+        with patch.object(
+            mod.grouped_gemm_jagged_persistent.settings, "static_shapes", True
+        ):
+            code = check_example(
+                "grouped_gemm",
+                (A_packed, B_shared, group_offsets),
+                expected,
+                fn_name="grouped_gemm_jagged_persistent",
+                indexing="tensor_descriptor",
+                block_sizes=[32, 32, 32],
+                group_m=4,
+            )
+        if not self._in_ref_eager_mode:
+            self.assertEqual(code.count(_compat.get_tensor_descriptor_fn_name()), 3)
+            self.assertIn("out_desc.store(", code)
 
     @onlyBackends(["triton"])
     def test_grouped_gemm_jagged_persistent_round_robin(self):
@@ -3492,6 +3891,32 @@ class TestExamples(RefEagerTestBase, TestCase):
             block_sizes=[16, 8, 16],
         )
 
+    @onlyBackends(["cute", "triton"])
+    @skipIfFn(
+        lambda: _get_backend() == "cute" and in_ref_eager_mode(),
+        "hl.jagged_tile does not support ref mode yet",
+    )
+    def test_jagged_half_subtotals_cancel_without_overflow(self):
+        # Each sequence tile overflows fp16. The complete row sums to zero.
+        values = torch.full((16, 8), 16384, device=DEVICE, dtype=torch.float16)
+        values[8:] = -16384
+        offsets = torch.tensor([0, 16], device=DEVICE)
+        counts = torch.tensor([8], device=DEVICE, dtype=torch.int32)
+        blocks = [1, 8, 8] if _get_backend() == "cute" else [8, 8]
+        for name, args in (
+            ("jagged_sum", (values, offsets)),
+            ("jagged_mean", (values, offsets, counts, 8)),
+        ):
+            check_example(
+                name,
+                args,
+                torch.zeros_like(values[:1]),
+                fn_name=f"{name}_kernel",
+                block_sizes=blocks,
+                rtol=0,
+                atol=0,
+            )
+
     # Checks the tiled kernels' own accumulator dtypes, which every backend but
     # CuTe (it runs the rows-only kernels) inherits; float64 and int64 values
     # are out of the other backends' way.
@@ -3971,10 +4396,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @xfailIfPallas("JAX tracer error")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
-    @skipIfCute(
-        "checks the autotuned kernel's float32 statistics; the CuTe backend's "
-        "jagged_layer_norm_kernel keeps the values' dtype"
-    )
     def test_jagged_layer_norm_dtypes(self):
         # The mean and variance of float16 values accumulate in float32, each
         # block cast before its sum: the last row's block of eight 16384s adds
@@ -4008,6 +4429,21 @@ class TestExamples(RefEagerTestBase, TestCase):
                 (x_data.to(torch.int32), x_offsets, 1e-6),
                 block_sizes=[4, 8, 8, 8, 8, 8, 8],
             )
+
+    @onlyBackends(["cute", "triton"])
+    @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
+    def test_jagged_layer_norm_keeps_double_precision(self):
+        values = torch.tensor([[2**30, 2**30 + 2]], dtype=torch.float64, device=DEVICE)
+        offsets = torch.tensor([0, 1], device=DEVICE)
+        check_example(
+            "jagged_layer_norm",
+            (values, offsets, 1e-6),
+            torch.nn.functional.layer_norm(values, (2,), eps=1e-6),
+            fn_name="jagged_layer_norm_kernel",
+            block_sizes=[1, 2, 1, 2, 1, 2, 1],
+            rtol=1e-6,
+            atol=1e-6,
+        )
 
     @skipIfFn(
         lambda: _get_backend() != "cute",

@@ -210,6 +210,21 @@ class TritonBackend(Backend):
     def name(self) -> str:
         return "triton"
 
+    def joins_factory_extents(self, host_function: HostFunction) -> bool:
+        # A full slice and a factory of the same width must share both
+        # the mask and the logical extent. In particular, means and
+        # variances divide by the live width, even in a rolled reduction.
+        # Language operations used by the call checks import this backend.
+        from ..factory_extents import factory_extent_calls
+        from ..factory_extents import single_grid
+
+        # TileIR shares the padded Triton front end. Leave other
+        # derived backends on their existing reduction layouts.
+        if type(self) not in (TritonBackend, TileIRBackend):
+            return False
+        root = single_grid(host_function)
+        return root is not None and factory_extent_calls(root, statistics=True)
+
     def supports_parallel_render(self) -> bool:
         # The built-in Triton code generation reads only the device facts the
         # render pool captures. A subclass says so for its own: Gluon and
@@ -276,6 +291,9 @@ class TritonBackend(Backend):
 
     @property
     def lowers_integer_powers(self) -> bool:
+        return True
+
+    def tracks_statement_owners(self) -> bool:
         return True
 
     @property

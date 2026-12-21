@@ -58,6 +58,7 @@ from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
 from .._argument_device import _follows_current_device
 from .._compat import shape_env_size_hint
+from .._compat import supports_torch_compile_fusion
 from .._compat import target_device_capability
 from .._compile_time import measure
 from .._compiler.ast_extension import unparse
@@ -104,6 +105,7 @@ from .._dist_utils import kernel_uses_symm_mem
 from .._logging import LazyString
 from .._utils import _read_cell
 from .._utils import counters
+from .._utils import eval_guard_source
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import next_power_of_2
 from ..autotuner.base_search import _AutotunableKernel
@@ -232,9 +234,54 @@ _INT32_INDEX_LIMIT = torch.iinfo(torch.int32).max
 _CUSTOM_KEY_UNSET = object()
 _OPAQUE_BINDING_CACHE_SIZE = 16
 _FRESH_SELECTION_CACHE_SIZE = 16
-# The prepared calls a Kernel keeps (``Kernel._prepared_calls``): a call that
-# matches none of them tries each guard before its dispatch.
-_PREPARED_CALL_CACHE_SIZE = 8
+# The fast keys a Kernel keeps in its dispatch cache (``Kernel._dispatch_cache``),
+# and the fast-key prefixes whose schemas it memoizes
+# (``Kernel._fast_dispatch_schemas``); past it, one leaves for each one
+# stored (the dispatch cache's only where ``_dispatch_cache_is_bounded``).
+# A call of a shape that no kept key has binds again, and in eager mode
+# finds its binding in ``Kernel._bound_kernels``.
+_DISPATCH_CACHE_SIZE = 1024
+
+
+def _dispatch_cache_is_bounded(backend: str) -> bool:
+    """Whether a Kernel of ``backend`` drops keys from its dispatch cache
+    past ``_DISPATCH_CACHE_SIZE``.  Not where ``torch.compile`` traces its
+    calls inline, on a PyTorch build without Helion's fusion entrypoints
+    and a backend whose launch Dynamo traces (as
+    ``torch_compile_captures_kernel_hop`` decides): under that capture the
+    dispatch cache is a call's only warm path, and a miss takes an isolated
+    bind, which the trace cannot follow, so a shape warmed in eager mode
+    keeps its key there, as it did before the bound."""
+    return (
+        supports_torch_compile_fusion()
+        or not get_backend(backend).dynamo_captures_kernel_launch
+    )
+
+
+# The prepared calls a Kernel keeps (``Kernel._prepared_calls``), how many of
+# the most recently used of them it tries in turn (``Kernel._prepared_front``,
+# as it tried each one it kept when it kept eight), and how many of one size
+# hint it keeps (``Kernel._prepared_hint``).  Only a call that the whole
+# front refuses reads its hint and tries the others of that hint
+# (``Kernel._prepared_index``, which files the back): one that matches none
+# tries at most ``_PREPARED_CALL_FRONT_SIZE`` + ``_PREPARED_CALL_BUCKET_SIZE``
+# guards before its dispatch, however many shapes the kernel keeps.
+_PREPARED_CALL_CACHE_SIZE = 64
+_PREPARED_CALL_FRONT_SIZE = 8
+_PREPARED_CALL_BUCKET_SIZE = 8
+# Whether a tensor is wrapped by a functorch transform (``torch.vmap``,
+# ``torch.func.grad``), and a tensor's element count read without its
+# instance's attributes (``_holds_nested_tensor``, ``Kernel._prepared_hint``).
+_is_functorch_wrapped = torch._C._functorch.is_functorch_wrapped_tensor
+_TENSOR_NUMEL = torch.Tensor.numel
+# The types that ``_holds_nested_tensor`` and ``Kernel._prepared_hint``
+# compare by identity, one name each (a type is not hashed or asked: its
+# metaclass can define both).
+_TENSOR_TYPE = torch.Tensor
+_PARAMETER_TYPE = torch.nn.Parameter
+_FUNCTION_TYPE = types.FunctionType
+# The argument types that a prepared call's hint reads (``Kernel._prepared_hint``).
+_PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
 
 _HostSemanticInputNormalization = tuple[tuple[int, str, int, int], ...]
 
@@ -2208,7 +2255,7 @@ def _make_prepared_arg_guard(
             namespace["_resolved_argument_device"] = _resolved_argument_device
             namespace["argument_device"] = _resolved_argument_device(args)
             checks.append("_resolved_argument_device(args) == argument_device")
-    return eval(f"lambda args: {' and '.join(checks)}", namespace)
+    return eval_guard_source(f"lambda args: {' and '.join(checks)}", namespace)
 
 
 def _prepared_cxx_tensor_check(
@@ -2236,6 +2283,109 @@ def _prepared_cxx_tensor_check(
     return guards.check
 
 
+def _holds_nested_tensor(args: Sequence[Any]) -> bool:
+    """Whether a nested tensor, or a tensor that a functorch transform
+    wraps, is among ``args``, in a list, a tuple or a dict among them, or
+    in the closure cells or the defaults of a function among them, at any
+    depth: wherever a prepared argument guard reads a tensor
+    (``_make_prepared_arg_guard``), and so wherever its C++ check can.  A
+    batched nested tensor, which ``torch.vmap`` over a nested tensor
+    passes (and which can be kept after it returns), is not nested by
+    ``is_nested`` but is wrapped.  Any wrapped tensor sends the call to its
+    dispatch, which costs it at most a hit of the back.  Each container and
+    function is walked once, so an argument that holds itself ends the
+    walk.  It runs no code of the arguments' types (exact types, compared
+    by identity), and no ``cast`` call: a call that the back serves pays
+    for it, as does one that the back's prepared calls of its hint refuse
+    (``Kernel.__call__`` walks only where the back has prepared calls of
+    the call's hint).  A function's ``__closure__``, ``__defaults__`` and
+    ``__kwdefaults__`` can hold a subclass of tuple or of dict, whose
+    methods would be such code: one held there is not read, and the answer
+    is True, so that the call goes to its dispatch, which reads it."""
+    deep: list[Any] | None = None
+    for value in args:
+        value_type = type(value)
+        if value_type is _TENSOR_TYPE or value_type is _PARAMETER_TYPE:
+            if value.is_nested or _is_functorch_wrapped(value):
+                return True
+        elif (
+            value_type is list
+            or value_type is tuple
+            or value_type is dict
+            or value_type is _FUNCTION_TYPE
+        ):
+            if deep is None:
+                deep = [value]
+            else:
+                deep.append(value)
+    if deep is None:
+        return False
+    walked: set[int] = set()
+    while deep:
+        value = deep.pop()
+        value_type = type(value)
+        if value_type is _TENSOR_TYPE or value_type is _PARAMETER_TYPE:
+            if value.is_nested or _is_functorch_wrapped(value):
+                return True
+        elif id(value) in walked:
+            continue
+        elif value_type is list or value_type is tuple:
+            walked.add(id(value))
+            deep.extend(value)
+        elif value_type is dict:
+            walked.add(id(value))
+            deep.extend(value.values())
+        elif value_type is _FUNCTION_TYPE:
+            walked.add(id(value))
+            closure = value.__closure__
+            if type(closure) is tuple:
+                for cell in closure:
+                    filled, contents = _read_cell(cell)
+                    if filled:
+                        deep.append(contents)
+            elif closure is not None:
+                return True
+            defaults = value.__defaults__
+            if type(defaults) is tuple:
+                deep.extend(defaults)
+            elif defaults is not None:
+                return True
+            kwdefaults = value.__kwdefaults__
+            if type(kwdefaults) is dict:
+                deep.extend(kwdefaults.values())
+            elif kwdefaults is not None:
+                return True
+    return False
+
+
+def _tuple_without(
+    items: tuple[_PreparedCall, ...], item: _PreparedCall
+) -> tuple[_PreparedCall, ...]:
+    """``items`` without ``item`` (by identity: a prepared call has no
+    ``__eq__``)."""
+    position = items.index(item)
+    return items[:position] + items[position + 1 :]
+
+
+def _file_prepared_call(
+    index: dict[Hashable, tuple[_PreparedCall, ...]], prepared: _PreparedCall
+) -> None:
+    """File ``prepared``, which goes to the head of the back, at the head of
+    its bucket of ``Kernel._prepared_index``."""
+    index[prepared.hint] = (prepared, *index.get(prepared.hint, ()))
+
+
+def _unfile_prepared_call(
+    index: dict[Hashable, tuple[_PreparedCall, ...]], prepared: _PreparedCall
+) -> None:
+    """Take ``prepared``, which leaves the back, out of its bucket of
+    ``Kernel._prepared_index``, and the bucket out of the index once empty."""
+    if rest := _tuple_without(index[prepared.hint], prepared):
+        index[prepared.hint] = rest
+    else:
+        del index[prepared.hint]
+
+
 class _PreparedCall:
     """Monomorphic eager-call guard for a compiled ``BoundKernel``.
 
@@ -2255,6 +2405,7 @@ class _PreparedCall:
         "_reset_generation",
         "_specialization_generation",
         "bound",
+        "hint",
     )
 
     def __init__(
@@ -2277,6 +2428,9 @@ class _PreparedCall:
         self._specialization_generation = bound.kernel._specialization_generation
         self._reset_generation = bound.kernel._reset_generation
         self.bound = bound
+        # Where ``Kernel._prepared_index`` files it: the ``Kernel._prepared_hint``
+        # of ``args``, set by the kernel that prepares it.
+        self.hint: Hashable = None
 
     @classmethod
     def build(
@@ -2701,20 +2855,42 @@ class Kernel(Generic[_R]):
         # Fast dispatch cache: maps a cheap, fine-grained argument key (exact
         # dtype/shape/stride/device per tensor) directly to a BoundKernel,
         # skipping the full specialization-key machinery on repeat calls.
+        # Where ``_dispatch_cache_is_bounded``, the ``_DISPATCH_CACHE_SIZE``
+        # keys used last stay: a store, or a hit of ``__call__``'s dispatch
+        # path under ``_bind_lock``, moves its key to the end.  Nothing else
+        # moves one: not a call that a prepared call serves, the lock-free
+        # hit of a kernel with ``key=``, or a hit under ``torch.compile``
+        # capture.  Elsewhere every key stays and none moves.
         self._dispatch_cache: dict[Hashable, BoundKernel] = {}
         # Fast-key prefix -> the schema it resolves to (``_FastDispatchSchema``),
         # so repeat ``_fast_dispatch_key`` calls skip the base specialization
         # key and the extractors exact metadata implies.  Entries are valid for
         # one ``_specialization_generation``; every generation bump drops them.
+        # The ``_DISPATCH_CACHE_SIZE`` prefixes stored last stay (a hit moves
+        # none: the memo is read without a lock).
         self._fast_dispatch_schemas: dict[
             tuple[Hashable, ...], _FastDispatchSchema
         ] = {}
         # The prepared calls of the latest specializations, the most recently
-        # used first (``_prepared_call``): a kernel called with several
+        # used first (``_prepared_calls``): a kernel called with several
         # specializations in turn (a backward's two matmuls) finds each one's
-        # without building a guard again.  Replaced, never mutated, and only
-        # under ``_bind_lock``, so the eager fast path reads it without one.
-        self._prepared_calls: tuple[_PreparedCall, ...] = ()
+        # without building a guard again.  The first
+        # ``_PREPARED_CALL_FRONT_SIZE`` of them are the front, the rest the
+        # back, which holds any only behind a full front; each is in one of
+        # the two, once.  Each tuple is replaced, never mutated, and only
+        # under ``_bind_lock``, so the eager fast path reads them without one.
+        self._prepared_front: tuple[_PreparedCall, ...] = ()
+        self._prepared_back: tuple[_PreparedCall, ...] = ()
+        # The back by hint (``_prepared_hint``): each bucket holds the back's
+        # prepared calls of its hint in the back's order, the most recently
+        # used first, and no bucket is empty.  Updated in place under
+        # ``_bind_lock``, before the tuples; the eager fast path reads it
+        # without one.
+        self._prepared_index: dict[Hashable, tuple[_PreparedCall, ...]] = {}
+        # The argument positions whose element counts the hint holds: those
+        # of the plain tensors of the first prepared call, set once, under
+        # ``_bind_lock``, before its hint is read.
+        self._prepared_hint_positions: tuple[int, ...] | None = None
         # Signature -> its published extractor list.  Writers either fill a
         # slot that has had no list or bump ``_specialization_generation``,
         # and a published list is replaced, never mutated in place: memoized
@@ -3118,34 +3294,140 @@ class Kernel(Generic[_R]):
         return self._kernel_source
 
     @property
+    def _prepared_calls(self) -> tuple[_PreparedCall, ...]:
+        """The kept prepared calls, the most recently used first: the front,
+        then the back (read under ``_bind_lock``, or where no other thread
+        changes them)."""
+        return self._prepared_front + self._prepared_back
+
+    @property
     def _prepared_call(self) -> _PreparedCall | None:
         """The most recently used prepared call (``_prepared_calls``)."""
-        prepared_calls = self._prepared_calls
-        return prepared_calls[0] if prepared_calls else None
+        front = self._prepared_front
+        return front[0] if front else None
 
     @_prepared_call.setter
     def _prepared_call(self, prepared: _PreparedCall | None) -> None:
-        """Publish ``prepared`` before the others; None drops them all."""
+        """Publish ``prepared`` at the head of the front (under
+        ``_bind_lock``); None drops them all.  The front's last goes to the
+        head of the back past ``_PREPARED_CALL_FRONT_SIZE``.  The least
+        recently used leave past ``_PREPARED_CALL_CACHE_SIZE`` (the back's
+        last), and past ``_PREPARED_CALL_BUCKET_SIZE`` of ``prepared``'s
+        hint (the last of its bucket, or of the front where the back has
+        none of it): one at most, as both bounds held before.  Only the
+        buckets that change are filed again."""
         if prepared is None:
-            self._prepared_calls = ()
+            self._prepared_index = {}
+            self._prepared_back = ()
+            self._prepared_front = ()
             return
-        others = [other for other in self._prepared_calls if other is not prepared]
-        self._prepared_calls = (prepared, *others[: _PREPARED_CALL_CACHE_SIZE - 1])
+        front = self._prepared_front
+        back = self._prepared_back
+        index = self._prepared_index
+        hint = prepared.hint
+        # A prepared call has no ``__eq__``: ``in`` (and ``index`` in
+        # ``_tuple_without``) find the object itself.  One published again
+        # moves to the head.
+        if prepared in front:
+            front = _tuple_without(front, prepared)
+        elif prepared in back:
+            back = _tuple_without(back, prepared)
+            _unfile_prepared_call(index, prepared)
+        filed = index.get(hint, ())
+        if (
+            len(filed) + sum(other.hint == hint for other in front)
+            >= _PREPARED_CALL_BUCKET_SIZE
+        ):
+            if filed:
+                victim = filed[-1]
+                back = _tuple_without(back, victim)
+                _unfile_prepared_call(index, victim)
+            else:
+                victim = next(other for other in reversed(front) if other.hint == hint)
+                front = _tuple_without(front, victim)
+        front = (prepared, *front)
+        if len(front) > _PREPARED_CALL_FRONT_SIZE:
+            demoted = front[-1]
+            front = front[:-1]
+            back = (demoted, *back)
+            _file_prepared_call(index, demoted)
+        if len(front) + len(back) > _PREPARED_CALL_CACHE_SIZE:
+            if back:
+                victim = back[-1]
+                back = back[:-1]
+                _unfile_prepared_call(index, victim)
+            else:
+                # Fewer kept than the front holds (a smaller bound).
+                front = front[:-1]
+        self._prepared_back = back
+        self._prepared_front = front
+
+    def _prepared_hint(self, args: tuple[object, ...]) -> Hashable:
+        """Where ``_prepared_index`` files a prepared call of ``args``, and
+        where a call of ``args`` that the front refused looks for one: the
+        element counts of its arguments at ``_prepared_hint_positions``
+        (``torch.Tensor.numel``, which an instance attribute does not
+        replace), or None where one of them is not a plain tensor (or is
+        missing).  A call can only match a prepared call of its own hint: a
+        prepared guard pins the number of arguments, the exact type of each
+        and the shape of each tensor.  The hint is a lookup aid only (calls of
+        other shapes with the same counts share one); a prepared call found
+        under it still has to pass ``matches``.  (Counts, not shapes: half
+        the cost, a ``torch.Size`` apiece to build and hash.)
+
+        A strided nested tensor is exactly ``torch.Tensor`` and has an
+        element count, so the hint reads it as any tensor.  A call that the
+        front refused tries the back only when it holds no nested tensor
+        (``_holds_nested_tensor``, which ``__call__`` walks once the bucket
+        of the call's hint is not empty): a prepared guard whose Python
+        checks such a call passes reads its sizes and strides in dynamo's
+        C++ ``TensorGuards``, whose error on the strides ends the process.
+        It goes on to its dispatch, which refuses it with a
+        ``RuntimeError``, as it did when the eight prepared calls of the
+        front were all that a Kernel kept.  (The front's own guards still
+        read it.)  ``torch.vmap`` over a nested tensor passes a batched
+        nested tensor, which can be kept after the transform returns:
+        exactly ``torch.Tensor``, not nested by ``is_nested``, of the count
+        0, and the C++ check's error on its sizes ends the process as well.
+        The walk finds it as a tensor that a functorch transform wraps, and
+        such a call goes on to its dispatch, which raises.  A prepared call
+        is filed by its counts without a walk: building its guard reads in
+        Python the sizes of each tensor that the guard checks, which raises
+        for a nested tensor and a batched one, and the build returns None,
+        so no prepared call of a call that holds one where its guard reads
+        is published."""
+        positions = self._prepared_hint_positions
+        if positions is None:
+            return None
+        counts = []
+        try:
+            for position in positions:
+                arg: Any = args[position]
+                # By identity, as ``_fast_dispatch_key`` compares: a type
+                # whose metaclass has an ``__eq__`` is not asked.
+                arg_type = type(arg)
+                if arg_type is not _TENSOR_TYPE and arg_type is not _PARAMETER_TYPE:
+                    return None
+                counts.append(_TENSOR_NUMEL(arg))
+        except IndexError:
+            return None
+        return tuple(counts)
 
     def _promote_prepared_call(self, prepared: _PreparedCall) -> None:
-        """Move ``prepared``, which a call just took, before the others, so
-        the calls of the latest specializations stay (``_prepared_calls``).
-        Only while ``_bind_lock`` is free: a call never waits on another
-        thread's compile, and an invalidation holding the lock is not undone
-        (a dropped prepared call is not published again)."""
+        """Move ``prepared``, which a call just took in the front, to its
+        head, so the calls of the latest specializations stay
+        (``_prepared_calls``).  Only while ``_bind_lock`` is free: a call
+        never waits on another thread's compile, and an invalidation holding
+        the lock is not undone (a dropped prepared call is not published
+        again)."""
         lock = self._bind_lock
         if not lock.acquire(blocking=False):
             return
         try:
-            prepared_calls = self._prepared_calls
+            prepared_calls = self._prepared_front
             if prepared in prepared_calls:
                 index = prepared_calls.index(prepared)
-                self._prepared_calls = (
+                self._prepared_front = (
                     prepared,
                     *prepared_calls[:index],
                     *prepared_calls[index + 1 :],
@@ -3153,11 +3435,45 @@ class Kernel(Generic[_R]):
         finally:
             lock.release()
 
+    def _promote_back_prepared_call(self, prepared: _PreparedCall) -> None:
+        """Move ``prepared``, which a call just took in the back, to the
+        head of the front, whose last goes to the head of the back, as
+        ``_promote_prepared_call`` does within the front.  One that another
+        call moved to the front, or an invalidation dropped, meanwhile is
+        not in the back: nothing moves."""
+        lock = self._bind_lock
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            back = self._prepared_back
+            try:
+                position = back.index(prepared)
+            except ValueError:
+                return
+            front = self._prepared_front
+            demoted = front[-1]
+            index = self._prepared_index
+            _file_prepared_call(index, demoted)
+            self._prepared_back = (demoted, *back[:position], *back[position + 1 :])
+            self._prepared_front = (prepared, *front[:-1])
+            _unfile_prepared_call(index, prepared)
+        finally:
+            lock.release()
+
     def _drop_prepared_calls_of(self, bound: BoundKernel) -> None:
-        """Drop the prepared calls that run ``bound`` (under ``_bind_lock``)."""
-        self._prepared_calls = tuple(
+        """Drop the prepared calls that run ``bound`` (under ``_bind_lock``);
+        the others keep their order, the back's first moving up to fill the
+        front, and the index files the new back."""
+        kept = tuple(
             prepared for prepared in self._prepared_calls if prepared.bound is not bound
         )
+        back = kept[_PREPARED_CALL_FRONT_SIZE:]
+        index: dict[Hashable, tuple[_PreparedCall, ...]] = {}
+        for prepared in reversed(back):
+            _file_prepared_call(index, prepared)
+        self._prepared_index = index
+        self._prepared_back = back
+        self._prepared_front = kept[:_PREPARED_CALL_FRONT_SIZE]
 
     def _validate_structural_policy(self) -> None:
         # Legacy kernels retain their existing mutable Settings behavior. An
@@ -3395,9 +3711,13 @@ class Kernel(Generic[_R]):
         ]
         if not incompatible:
             # Tensor-property snapshots must still describe this exact trace;
-            # unused scalar guards may safely remain in the extended schema.
+            # unused scalar guards may safely remain in the extended schema,
+            # and so may the tensor-property ones that say so (the snapshot
+            # leaves them out: ``_record_runtime_input_specialization_results``).
             if any(
-                specialization.reusable_tensor_properties and key not in specializations
+                specialization.reusable_tensor_properties
+                and not specialization.optional_in_schema
+                and key not in specializations
                 for key, specialization in descriptors.items()
                 if specialization is not None
             ):
@@ -4483,7 +4803,26 @@ class Kernel(Generic[_R]):
         schema = _FastDispatchSchema(
             generation, base_key_settings, extra_fns, extras, per_call, prefix
         )
-        self._fast_dispatch_schemas[prefix] = schema
+        schemas = self._fast_dispatch_schemas
+        # A prefix stored again moves to the end.
+        schemas.pop(prefix, None)
+        schemas[prefix] = schema
+        while len(schemas) > _DISPATCH_CACHE_SIZE:
+            # The prefix stored longest ago leaves.  The memo is written
+            # without a lock: where another thread's store or drop comes
+            # between the two steps, the next store trims what is left.
+            # (A drop can be the in-place clear of
+            # ``_retain_opaque_binding``, which leaves no prefix to read.)
+            try:
+                del schemas[next(iter(schemas))]
+            except RecursionError:
+                # Hashing that prefix again does not end at this depth of
+                # the stack: the memo is emptied, which hashes nothing, so
+                # that it stays bounded (its prefixes resolve again).
+                schemas.clear()
+                break
+            except (KeyError, RuntimeError, StopIteration):
+                break
         if schema.full_key is not None:
             return schema.full_key
         return (*prefix, extras)
@@ -4593,6 +4932,15 @@ class Kernel(Generic[_R]):
                     extra_guards=fast_entry.extra_guards,
                     is_distributed=is_distributed,
                 )
+                if prepared is not None:
+                    if self._prepared_hint_positions is None:
+                        # By identity, as ``_prepared_hint`` compares.
+                        self._prepared_hint_positions = tuple(
+                            position
+                            for position, arg in enumerate(args)
+                            if any(type(arg) is plain for plain in _PLAIN_TENSOR_TYPES)
+                        )
+                    prepared.hint = self._prepared_hint(args)
                 keyed_direct_dispatch = False
             else:
                 prepared = None
@@ -5589,7 +5937,7 @@ class Kernel(Generic[_R]):
             args = self.normalize_args(*args, **kwargs)
         is_compiling = torch.compiler.is_compiling()
         if not is_compiling:
-            prepared_calls = self._prepared_calls
+            prepared_calls = self._prepared_front
             for prepared in prepared_calls:
                 if (
                     prepared.matches(self, args)
@@ -5598,6 +5946,22 @@ class Kernel(Generic[_R]):
                     if prepared is not prepared_calls[0]:
                         self._promote_prepared_call(prepared)
                     return run(*args)
+            if self._prepared_back:
+                # The front refused the call: the back's prepared calls of
+                # its hint, the only ones of the back it can match, unless
+                # it holds a nested tensor or one that a functorch transform
+                # wraps (``_prepared_hint``).  Walked only when there are
+                # some, so that a call of a new shape does not pay for the
+                # walk.
+                bucket = self._prepared_index.get(self._prepared_hint(args), ())
+                if bucket and not _holds_nested_tensor(args):
+                    for prepared in bucket:
+                        if (
+                            prepared.matches(self, args)
+                            and (run := prepared.bound._run) is not None
+                        ):
+                            self._promote_back_prepared_call(prepared)
+                            return run(*args)
         default_codes_hold = True
         if len(args) < self._num_params:
             if len(args) < self._keyed_default_args:
@@ -5696,8 +6060,18 @@ class Kernel(Generic[_R]):
                     # path state while the mapping is still current; the same
                     # lock protects specialization-driven invalidation.
                     with self._bind_lock:
+                        cache = self._dispatch_cache
                         try:
-                            current = self._dispatch_cache.get(fast_key) is bound
+                            current = cache.get(fast_key) is bound
+                            if current and _dispatch_cache_is_bounded(
+                                self.settings.backend
+                            ):
+                                # A hit moves its key to the end: the cache
+                                # drops the key used longest ago.  (Not
+                                # where it drops none: between the two steps
+                                # the key is missing for a lock-free reader,
+                                # such as a capture on another thread.)
+                                cache[fast_key] = cache.pop(fast_key)
                         except RecursionError as error:
                             raise self._endless_read(error) from error
                         if current and bound._run is run:
@@ -5767,14 +6141,31 @@ class Kernel(Generic[_R]):
                         fast_entry,
                     )
                     if entry is not None:
+                        cache = self._dispatch_cache
+                        bounded = _dispatch_cache_is_bounded(self.settings.backend)
                         try:
-                            self._dispatch_cache[fast_key] = bound
+                            if bounded:
+                                # A key stored again moves to the end (as
+                                # a hit's does, only where keys are dropped).
+                                cache.pop(fast_key, None)
+                            cache[fast_key] = bound
                         except RecursionError:
                             # The kernel has run, and publication is
                             # optional: a key whose store among the keys
                             # of earlier calls does not end is not
                             # published, and the next call binds.
                             return result
+                        if bounded and len(cache) > _DISPATCH_CACHE_SIZE:
+                            # The key used longest ago leaves.
+                            try:
+                                del cache[next(iter(cache))]
+                            except RecursionError:
+                                # Hashing that key again does not end at
+                                # this depth of the stack (the kernel has
+                                # run): the cache is emptied, which hashes
+                                # nothing, so that it stays bounded; its
+                                # keys' calls bind again.
+                                cache.clear()
                         if entry[0] is not None:
                             self._prepared_call = entry[0]
                         if entry[1]:
@@ -7851,6 +8242,14 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             if isinstance(extractor, _RuntimeInputSpecializationExtractor)
             and extractor.specialization_key is not None
             and extractor.reusable_tensor_properties
+            # A published specialization this trace does not register keys
+            # the binding unread (``RuntimeInputSpecialization
+            # .optional_in_schema``).
+            and (
+                extractor.specialization_key in expected_keys
+                or extractor.specialization is None
+                or not extractor.specialization.optional_in_schema
+            )
         }
         if observed.keys() != expected_keys:
             return False

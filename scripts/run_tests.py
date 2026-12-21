@@ -68,6 +68,7 @@ import importlib.util
 import inspect
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import signal
@@ -258,6 +259,21 @@ def lane_env(
     return env
 
 
+def _faulthandler_timeout() -> int:
+    # The watchdog can segfault in dump_frame while another thread changes
+    # its stack. Limit the workaround to the platform where we reproduced it.
+    # pytest-timeout still enforces the deadline, though xdist can hide its
+    # output when there is no earlier dump.
+    if (
+        sys.implementation.name == "cpython"
+        and sys.version_info[:2] == (3, 12)
+        and sys.platform == "linux"
+        and platform.machine().lower() in ("aarch64", "arm64")
+    ):
+        return 0
+    return 120
+
+
 def pytest_argv(
     junit: Path,
     marker: str,
@@ -285,7 +301,7 @@ def pytest_argv(
         "-rf",
         *(timeout_args if not overrides_last else []),
         "-o",
-        "faulthandler_timeout=120",
+        f"faulthandler_timeout={_faulthandler_timeout()}",
         "-o",
         "junit_duration_report=total",
     ]

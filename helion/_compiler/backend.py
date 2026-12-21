@@ -1026,9 +1026,8 @@ class Backend(abc.ABC):
         with the next power of two of ``n``.  An op between that tensor and a
         full slice of ``n`` elements then pins the slice's dim to the power
         of two, and the reductions over the pinned values take a second dim
-        of that size: the one axis has two block ids.  A backend whose lanes
-        need no power-of-two extent may give such a kernel one dim for the
-        axis instead, as a power-of-two ``n`` has.  The default keeps the
+        of that size. A backend can give the axis one dim for both uses,
+        retaining a mask for any padding lanes. The default keeps the
         padded literal.
         """
         return False
@@ -1114,6 +1113,18 @@ class Backend(abc.ABC):
     def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
         """Check a cached winner's optional local runtime dependencies on this host."""
         return True
+
+    def refuses_cached_config(self, spec: ConfigSpec, config: Config) -> bool:
+        """Whether this backend refuses an entry of a local or remote autotune
+        cache, which the cache then takes as a miss and tunes again
+        (``AutotuneCacheBase._get_usable_config``), or of an AOT cache's
+        collected tuning data, whose shape the collect mode then tunes
+        again.  The default keeps every entry: ``set_config`` reports one
+        that it refuses.  The AOT evaluate and compile modes do not ask:
+        the evaluate mode replaces a config that this binding refuses
+        through its own check (``AOTAutotuneCache._binds_here``), and the
+        compile mode holds a slot to its config."""
+        return False
 
     def standalone_config(
         self, spec: ConfigSpec, config: Config, *, stored: bool = False
@@ -2870,8 +2881,11 @@ class Backend(abc.ABC):
 
     def tracks_statement_owners(self) -> bool:
         """Whether ``GenerateAST`` records, per owning fx node, the statements
-        a lowering emitted (``_statements_by_owner_node_id``): the bookkeeping
-        a backend's root rewrites consult.  ``False`` by default."""
+        a lowering emitted (``_statements_by_owner_node_id``) and the result
+        it returned: the bookkeeping a backend's root rewrites consult, and
+        what names a value of an enclosing graph for a tensor descriptor's
+        origin or bound (``indexing_strategy._resolve_node_ast``).  ``False``
+        by default."""
         return False
 
     def tile_begin_expr(self, codegen: GenerateAST, block_idx: int) -> str | None:

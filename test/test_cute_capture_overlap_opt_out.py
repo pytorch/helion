@@ -739,9 +739,13 @@ def test_opt_out_reaches_the_source_a_handoff_exports(
     exported: list[helion.Config] = []
 
     def confirm(
-        session: object, extra: helion.Config | None = None
+        session: object,
+        extra: helion.Config | None = None,
+        *,
+        trial_faults: object | None = None,
     ) -> tuple[handoff.HandoffCandidate, ...]:
-        # Nothing is timed without a GPU: the returned config is confirmed.
+        # A cache hit ran no trials and has no new faults to pass along.
+        assert trial_faults is None
         assert extra is not None
         return (handoff.HandoffCandidate(extra, None, (1.0,), 1.0, 0.0),)
 
@@ -897,14 +901,15 @@ def test_opt_out_reaches_aot_tuning_data(
                 (code,) = exported.pop()
                 assert ("capture_pdl_contract" in code) is (expected == POLICY)
             assert not exported
-    # The tuning data itself is as it was collected, and so is the
-    # heuristic's answer, which every kernel of the process shares: the one
-    # ``get()`` keeps for the heuristic's path or, in compile mode, for the
-    # bytes that it and the exports read.
+    # The overrides must leave both the collected data and the configs
+    # returned by the loaded heuristic unchanged for the next call.
     assert _policy(tuned) == POLICY
-    shared = list(AOTAutotuneCache._heuristic_results.values())
-    assert len(shared) == (1 if mode in ("evaluate", "compile") else 0)
-    assert all(_policy(cast("helion.Config", config)) == POLICY for config in shared)
+    module = AOTAutotuneCache._heuristic_modules.get(tmp_path / "heuristic.py")
+    if mode in ("evaluate", "compile"):
+        assert module is not None
+        assert _policy(helion.Config(**module.CONFIGS[0])) == POLICY
+    else:
+        assert module is None
     name = _bound().kernel.name
     assert [_policy(c) for c in collected._get_all_configs_for_kernel(name)] == [POLICY]
 

@@ -1587,11 +1587,34 @@ class DeviceIR:
 
     def semantic_debug_str(self) -> str:
         """Render graph operations without layout-dependent FX metadata."""
-        return "\n\n".join(
-            f"{type(graph_info).__name__} {graph_info.name}\n"
-            f"{graph_info.graph.python_code('self').src}"
-            for graph_info in self.graphs
-        )
+        # Unit tests may call semantic_debug_str() outside `with self.env:`.
+        env = CompileEnvironment.current() if CompileEnvironment.has_current() else None
+        parts: list[str] = []
+        for graph_info in self.graphs:
+            names = {node: f"%{i}" for i, node in enumerate(graph_info.graph.nodes)}
+            lines = [f"{type(graph_info).__name__} {graph_info.name}"]
+            for node in graph_info.graph.nodes:
+                if (
+                    env is not None
+                    and node.target is _tracing_ops._get_symnode
+                    and isinstance(
+                        val := node.meta.get("val"), proxy_tensor.py_sym_types
+                    )
+                ):
+                    args: object = (env.sympy_debug(val._sympy_()),)
+                else:
+                    args = torch.fx.node.map_arg(node.args, names.__getitem__)
+                kwargs = torch.fx.node.map_arg(node.kwargs, names.__getitem__)
+                target = (
+                    node.target
+                    if isinstance(node.target, str)
+                    else torch.fx.node._get_qualified_name(node.target)
+                )
+                lines.append(
+                    f"{names[node]} = {node.op}[{target}]({args!r}, {kwargs!r})"
+                )
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
 
     def add_graph(
         self,
@@ -5603,8 +5626,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     with func, device_ir, compile_lock:
         env = CompileEnvironment.current()
         env.renew_pinned_subscript_extents()
-        if env.backend.joins_factory_extents(func):
-            env.renew_factory_pinned_extents()
+        env.renew_factory_pinned_extents()
         visitor = WalkHostAST(device_ir)
         for stmt in func.body:
             visitor.visit(stmt)

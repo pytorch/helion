@@ -65,6 +65,7 @@ import torch
 
 from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
+from . import target_facts
 from .cute_mma_dag import AXIS_LEAD
 from .cute_mma_dag import AXIS_LOOP
 from .cute_mma_dag import AXIS_RDIM
@@ -1081,6 +1082,32 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         """The running iteration count of TMA ring loop ``loop`` (across its
         re-entries: slot and barrier phase follow it)."""
         return f"md_cnt{loop}"
+
+    def fit_tma_barriers(self) -> None:
+        """Leave the ring tiles to their cp.async packets where the TMA
+        rings' mbarriers would not fit beside the plan's buffer: one 8-byte
+        barrier per stage of each loop with tensor-map tiles, as many again
+        under the mbarrier slot release, allocated beside ``md_smem``
+        (``render``), which the admission and the plan count without them.
+        The capacity is the one the kernel's final check holds it to
+        (``smem_footprint.check_smem_budget``).  The buffer's layout is the
+        same either way (``plan_tma`` takes the offsets the plan laid
+        out)."""
+        if not self.tma_tx:
+            return
+        capacity = target_facts.max_smem_per_block(
+            self.env.device, self.env.config_spec.target_device_capability
+        )
+        barriers = sum(
+            8 * self.plan.stages * (2 if self.slot_release_ring(loop) else 1)
+            for loop in self.tma_tx
+        )
+        if self.smem_bytes + barriers <= capacity:
+            return
+        self.tma_tiles.clear()
+        self.tma_maps.clear()
+        self.tma_tx.clear()
+        self.slot_release_memo.clear()
 
     def slot_release_ring(self, index: int) -> bool:
         """Whether loop ``index``'s TMA ring hands its slots back through
@@ -2859,6 +2886,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
 
     def render(self) -> str:
         self.plan_tma()
+        self.fit_tma_barriers()
         self.plan_tma_stores()
         for dot in self.program.dots:
             role = self.plan.bound_masks.get(dot.node)

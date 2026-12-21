@@ -87,6 +87,7 @@ from ..indexing_strategy import BlockedSubscriptIndexing
 from ..indexing_strategy import TensorDescriptorIndexingStrategy
 from ..indexing_strategy import concrete_extents
 from ..indexing_strategy import in_warp_specialized_loop
+from ..indexing_strategy import masks_contiguous_index_lanes
 from ..indexing_strategy import whole_box_descriptor
 from ..tile_dependency import TILE_ACCESS_META
 from . import gluon_ops
@@ -1100,6 +1101,10 @@ class RingLowering:
         if (group := self._group(node, tensor)) is None or not strategy.is_supported(
             state, tensor, subscript
         ):
+            return None
+        if masks_contiguous_index_lanes(state, tensor, subscript, for_store=False):
+            # A slot holds a whole box, with the tensor's data in the lanes
+            # that the pointer path masks: the plain load keeps them at 0.
             return None
         indexing = BlockedSubscriptIndexing.create(
             state, tensor, subscript, for_descriptor=True

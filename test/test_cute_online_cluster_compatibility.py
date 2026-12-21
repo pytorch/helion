@@ -16,8 +16,6 @@ import numpy as np
 import pytest
 import torch
 
-from test._cute_kernels import softmax_two_pass_kernel
-
 import helion
 from helion._compiler.cute.cluster_online_pair import fuse_cluster_online_pair
 from helion._compiler.cute.duplicate_reduction_carries import (
@@ -27,6 +25,7 @@ from helion._compiler.cute.hoist_warp_reduce import validate_cluster_reduce_plac
 from helion._compiler.tile_strategy import NDTileStrategy
 from helion._testing import cpu_render_target
 from helion._testing.cute_cluster_pair_kernels import softmax_shifted_by_max_of_negated
+from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
 from helion._testing.cute_cluster_pair_kernels import (
     softmax_with_scalar_from_write_sweep,
 )

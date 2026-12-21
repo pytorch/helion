@@ -201,6 +201,29 @@ def _provider(
     return provider, compiled, warnings
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_baseline_backs_off_before_launching_an_earlier_fault(alias: bool) -> None:
+    reference = {"block_sizes": [64]}
+    spec = _Spec(reference, reference)
+    ran = []
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: ran.append(config) or True
+    )
+    faults = benchmark_provider_module._FaultedKernels()
+    if alias:
+        faults.sources.add("fault")
+        spec.backend.generated_source_hash = lambda _fn: (
+            "fault" if compiled[-1].block_sizes == [64] else "other"
+        )
+    else:
+        faults.configs.add(helion.Config(**reference))
+    provider._faulted = faults.next_stage()
+    output, _args = provider._compute_reference_baseline()
+    assert torch.equal(output, torch.ones(4))
+    assert [c.block_sizes for c in ran] == [[32]]
+    assert [c.block_sizes for c in compiled] == ([[64], [32]] if alias else [[32]])
+
+
 def test_the_execution_default_produces_the_baseline_when_promoted() -> None:
     # The fast candidates share the promoted default's arithmetic: its output
     # is the baseline, once the conservative reference (run second) agrees.
@@ -472,15 +495,18 @@ def test_a_refused_launch_frees_its_arguments_before_the_next_attempt_clones(
         for number in (1, 2)
     ]
     provider._sampled_baseline_configs = lambda count, tried: sampled  # pyrefly: ignore[bad-assignment]
-    alive = _clones_alive_at_each_clone(monkeypatch, provider)
+    alive = _clones_alive_at_each_clone(
+        monkeypatch, provider._compute_reference_baseline
+    )
     assert alive == [0] * _REFUSED_ATTEMPTS[refused]
     assert len(compiled) == _REFUSED_ATTEMPTS[refused]
 
 
 def _clones_alive_at_each_clone(
-    monkeypatch: pytest.MonkeyPatch, provider: LocalBenchmarkProvider
+    monkeypatch: pytest.MonkeyPatch,
+    compute: Callable[[], object],
 ) -> list[int]:
-    """Compute ``provider``'s reference baseline with automatic collection
+    """Compute a baseline with automatic collection
     off: for each ``_clone_args`` of an attempt, how many tensors that the
     earlier attempts cloned are still alive."""
     clones: list[weakref.ref[torch.Tensor]] = []
@@ -500,7 +526,7 @@ def _clones_alive_at_each_clone(
     gc.collect()
     gc.disable()
     try:
-        provider._compute_reference_baseline()
+        compute()
     finally:
         if collecting:
             gc.enable()
@@ -534,11 +560,21 @@ def test_a_shrink_retry_frees_the_failed_attempts_arguments_before_it_clones(
         monkeypatch.setattr(
             benchmark_provider_module, "synchronize_device", synchronize
         )
-    alive = _clones_alive_at_each_clone(monkeypatch, provider)
+    alive = _clones_alive_at_each_clone(
+        monkeypatch, provider._compute_reference_baseline
+    )
     assert alive == [0] * (4 if failing == "run" else 2)
 
 
-def test_a_failed_attempt_drops_the_tracebacks_it_was_raised_from() -> None:
+@dataclasses.dataclass(frozen=True)
+class _FrozenLaunchError(RuntimeError):
+    reason: str
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a_failed_attempt_drops_the_tracebacks_it_was_raised_from(
+    explicit: bool,
+) -> None:
     # A launcher's refusal is an InvalidConfig raised from the launcher's own
     # error, and that error's frames hold the attempt's arguments and outputs
     # as well: each attempt that backs off drops both tracebacks.  An error
@@ -552,11 +588,13 @@ def test_a_failed_attempt_drops_the_tracebacks_it_was_raised_from() -> None:
         if config.config["block_sizes"][0] == 1:
             return True
         try:
-            raise RuntimeError("the launcher's error")
+            raise _FrozenLaunchError("the launcher's error")
         except RuntimeError as error:
             refusal = helion.exc.InvalidConfig("a launch that cannot run")
             raised.extend((error, refusal))
-            raise refusal from error
+            if explicit:
+                raise refusal from error
+            raise refusal from None
 
     provider, _compiled, _warnings = _provider(spec, runs)
     try:
@@ -567,6 +605,146 @@ def test_a_failed_attempt_drops_the_tracebacks_it_was_raised_from() -> None:
         assert handled.__traceback__ is not None
     assert len(raised) == 6
     assert all(error.__traceback__ is None for error in raised)
+
+
+def test_shrinking_frees_cyclic_clones_and_implicit_exception_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    provider, _, _ = _provider(spec, lambda config: True)
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+    provider.args = (record.tensor, record.callback)
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> Any:
+        def run(x: torch.Tensor, callback: Callable[[], _Record]) -> torch.Tensor:
+            assert callback().tensor is x
+            if config.block_sizes == [1]:
+                return x + 1
+            try:
+                raise RuntimeError("launch failed")
+            except RuntimeError:
+                raise helion.exc.InvalidConfig("retry") from None
+
+        return run
+
+    provider.kernel.compile_config = compile_config
+    assert _clones_alive_at_each_clone(
+        monkeypatch, provider._compute_reference_baseline
+    ) == [0, 0, 0, 0]
+
+
+def test_registered_cyclic_pytree_releases_the_failed_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Box:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.tensor = tensor
+            self.link = self
+
+        def flatten(self) -> tuple[list[torch.Tensor], None]:
+            return [self.tensor], None
+
+    register_pytree_node(Box, Box.flatten, lambda values, ctx: Box(values[0]))
+    try:
+        spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+        provider, _, _ = _provider(spec, lambda config: True)
+        tensor = torch.zeros(4)
+        provider.args = (tensor, Box(tensor))
+
+        def compile_config(config: helion.Config, allow_print: bool = False) -> Any:
+            def run(x: torch.Tensor, box: Box) -> torch.Tensor:
+                assert box.tensor is x
+                if config.block_sizes == [8]:
+                    raise helion.exc.InvalidConfig("retry")
+                return x + 1
+
+            return run
+
+        provider.kernel.compile_config = compile_config
+        assert _clones_alive_at_each_clone(
+            monkeypatch, provider._compute_reference_baseline
+        ) == [0, 0]
+    finally:
+        _deregister_pytree_node(Box)
+
+
+def test_successful_mutation_frees_the_first_cyclic_clone() -> None:
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    provider, _, _ = _provider(spec, lambda config: True)
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+    provider.args = (record.tensor, record.callback)
+    refs = []
+
+    def mutate(x: torch.Tensor, callback: Callable[[], _Record]) -> torch.Tensor:
+        refs.append(weakref.ref(x))
+        assert callback().tensor is x
+        x.add_(1)
+        return x + 1
+
+    provider.settings.autotune_baseline_fn = mutate
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        output, indices, post = provider._compute_baseline()
+        assert indices == [0, 1]
+        assert post is not None and post[0] is post[1]().tensor
+        assert torch.equal(post[0], torch.ones(4))
+        assert torch.equal(output, torch.full((4,), 2.0))
+        assert refs[0]() is None
+    finally:
+        if collecting:
+            gc.enable()
+
+
+@pytest.mark.parametrize("reference_runs", [False, True])
+def test_consistency_check_releases_the_reference_before_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch, reference_runs: bool
+) -> None:
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "mma"}
+    )
+    provider, _, _ = _provider(
+        spec, lambda c: reference_runs or c.config["mode"] == "mma"
+    )
+    provider.settings.autotune_baseline_fn = None
+    if reference_runs:
+        record = _Record(torch.zeros(4))
+        record.callback = lambda: record
+        provider.args = (record.tensor, record.callback)
+        provider.kernel.compile_config = lambda *args, **kwargs: (
+            lambda x, callback: x + 1
+        )
+    else:
+        spec.backend.classify_autotune_exception = lambda error: "raise"
+    # Comparing needs the promoted copy alive, but only that one belongs
+    # beside the post-mutation snapshot.
+    assert _clones_alive_at_each_clone(monkeypatch, provider._compute_baseline) == [
+        0,
+        1,
+        1,
+    ]
+
+
+def test_shape_matched_retry_releases_the_failed_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    provider, _, _ = _provider(spec, lambda c: c.block_sizes == [4])
+    provider._last_baseline_config = None
+    provider._baseline_output = torch.ones(4)
+    provider._baseline_precompile_args = None
+    provider._baseline_post_args = None
+    provider.mutated_arg_indices = []
+    first, second = helion.Config(block_sizes=[8]), helion.Config(block_sizes=[4])
+    provider._shape_matched_baseline_templates = lambda config: [first, second]
+
+    def compute() -> None:
+        ok, output = provider._compute_shape_matched_baseline(first, (4,))
+        assert ok
+
+    assert _clones_alive_at_each_clone(monkeypatch, compute) == [0, 0]
 
 
 def test_the_sampled_baseline_configs_try_the_compiler_seeds_first() -> None:
@@ -1258,7 +1436,9 @@ def test_a_sample_a_peer_rank_failed_frees_its_arguments_before_the_next_clones(
     monkeypatch.setattr(
         benchmark_provider_module, "all_gather_object", all_gather_object
     )
-    alive = _clones_alive_at_each_clone(monkeypatch, provider)
+    alive = _clones_alive_at_each_clone(
+        monkeypatch, provider._compute_reference_baseline
+    )
     assert alive == [0, 0]
     assert len(compiled) == _MAX_REFERENCE_BASELINE_ATTEMPTS + 2
 
@@ -1763,7 +1943,7 @@ def _pool_provider(
     *,
     pool: bool = True,
     compiled: list[int] | None = None,
-    args: tuple[torch.Tensor, ...] | None = None,
+    args: tuple[object, ...] | None = None,
     classify: Callable[[Exception], str] = lambda error: "raise",
     refused: int = 0,
     **settings: Any,
@@ -1791,7 +1971,8 @@ def _pool_provider(
         if compiled is not None:
             compiled.append(size)
 
-        def run(x: torch.Tensor) -> torch.Tensor:
+        def run(x: torch.Tensor, *callbacks: Callable[[], _Record]) -> torch.Tensor:
+            assert all(callback().tensor is x for callback in callbacks)
             ran.append(size)
             return x + size
 
@@ -2523,6 +2704,86 @@ def _timed_out_precompile(**kwargs: Any) -> PrecompileFuture:
     return future
 
 
+@pytest.mark.parametrize("mode", ["fork", "spawn"])
+def test_precompile_releases_cyclic_copies_before_shrink_and_run(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+
+    def create(**kwargs: Any) -> PrecompileFuture:
+        if kwargs["config"].block_sizes == [8]:
+            return _timed_out_precompile(**kwargs)
+        return _skip_precompile(**kwargs)
+
+    monkeypatch.setattr(PrecompileFuture, "create", staticmethod(create))
+    monkeypatch.setattr(LocalBenchmarkProvider, "_save_kernel_args", lambda *args: None)
+
+    def compute() -> None:
+        provider, ran, _log = _pool_provider(
+            spec, args=(record.tensor, record.callback), autotune_precompile=mode
+        )
+        try:
+            assert ran == [4]
+        finally:
+            provider.cleanup()
+
+    alive = _clones_alive_at_each_clone(monkeypatch, compute)
+    # A fork clones per precompile, a spawn writes the arguments once.
+    # The run's clone stays alive while taking the final snapshot.
+    assert alive == ([0, 0, 0, 1] if mode == "fork" else [0, 0, 1])
+
+
+def test_failed_spawn_save_releases_the_shape_matched_copy(tmp_path: Path) -> None:
+    config = helion.Config(block_sizes=[8])
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+    spec = _Spec(config.config, config.config)
+    provider, _, _ = _pool_provider(
+        spec, args=(record.tensor, record.callback), autotune_precompile=None
+    )
+    provider.settings.autotune_precompile = "spawn"
+    provider._precompile_args_path = provider._precompile_baseline_path = str(
+        tmp_path / "args.pt"
+    )
+    provider._subprocess_benchmark_enabled = lambda: True
+    provider._shape_matched_baseline_templates = lambda cfg: [cfg]
+    refs = []
+
+    def no_space(args: Any, path: str) -> None:
+        refs.append(weakref.ref(args[0]))
+        raise OSError(errno.ENOSPC, "no space")
+
+    provider._save_kernel_args = no_space
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        assert (
+            provider._compute_shape_matched_baseline_in_worker(
+                config, (8,), str(tmp_path / "out.pt")
+            )
+            is False
+        )
+        assert refs[0]() is None
+    finally:
+        if collecting:
+            gc.enable()
+        provider.cleanup()
+
+
+def test_fork_preparation_preserves_the_callers_exception() -> None:
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    try:
+        raise LookupError("caller")
+    except LookupError as handled:
+        provider, _, _ = _pool_provider(spec, autotune_precompile="fork")
+        try:
+            assert handled.__traceback__ is not None
+        finally:
+            provider.cleanup()
+
+
 def test_a_reference_past_the_deadline_at_every_block_size_tries_no_samples() -> None:
     # Every block size of the reference compiled past the deadline: a
     # sampled config is no likelier to compile in time, and each would wait
@@ -2601,6 +2862,35 @@ def test_a_kernel_that_writes_no_argument_keeps_no_copy_of_them() -> None:
         assert provider._baseline_post_args is None
     finally:
         provider.cleanup()
+
+
+def test_a_read_only_cyclic_baseline_leaves_no_clone_after_construction() -> None:
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+    refs = []
+
+    def read(x: torch.Tensor, callback: Callable[[], _Record]) -> torch.Tensor:
+        refs.append(weakref.ref(x))
+        assert x is callback().tensor
+        return x + 1
+
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        provider, _, _ = _pool_provider(
+            _Spec({"block_sizes": [8]}, {"block_sizes": [8]}),
+            args=(record.tensor, record.callback),
+            pool=False,
+            autotune_baseline_fn=read,
+        )
+        try:
+            assert provider._baseline_post_args is None
+            assert refs[0]() is None
+        finally:
+            provider.cleanup()
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def test_a_spawned_baseline_precompile_loads_the_arguments_as_cloned() -> None:

@@ -5472,6 +5472,205 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
         self.assertEqual(metrics.num_isolated_rebenchmark_exceptions, 0)
         self.assertEqual(metrics.num_compile_failures, 1)
 
+    def test_helion_error_of_a_worker_job_arrives_with_its_type(self) -> None:
+        """A ``helion.exc`` error that a candidate's timing job raises in the
+        worker (the CuTe launcher's SASS check refusing a cubin before its
+        first launch, a config that code generation declines) crosses the
+        pipe with its type and is handled as that same error raised in this
+        process: before the compile phase a compile failure in the debug
+        log, after it a job that raised. It is no worker failure that the
+        parent could not restore."""
+        config = Config(block_sizes=[8], indexing="pointer")
+        make_errors: tuple[Callable[[], Exception], ...] = (
+            lambda: exc.CuteSassCheckFailed(
+                "_helion_kernel",
+                "hinted_cp_async",
+                "hinted_cp_async: LDGSTS.E.BYPASS.128 [R19+UR12], desc[UR13]"
+                "[R12.64] keeps a uniform register in its shared address beside "
+                "the cache-policy descriptor",
+            ),
+            lambda: exc.BackendUnsupported("cute", "no lowering of this config"),
+            lambda: exc.InvalidConfig("the config needs too much shared memory"),
+        )
+
+        def provider_with_worker() -> LocalBenchmarkProvider:
+            provider = self._provider_with_fakes()
+            provider.settings = Settings(
+                autotune_benchmark_subprocess=True,
+                autotune_accuracy_check=False,
+                # (the warning a job that raised past its compile gets)
+                autotune_ignore_errors=False,
+            )
+            provider._precompile_args_path = "args.pt"
+            provider.mutated_arg_indices = ()
+            provider._compile_failure_values = None
+            return provider
+
+        def restored(
+            error: Exception, reports: tuple[_PhaseReport, ...]
+        ) -> LocalBenchmarkProvider:
+            """The provider after the worker's loop sent ``reports`` and then
+            the failure of a job that raised ``error``, through a pipe."""
+            provider = provider_with_worker()
+            worker = BenchmarkWorker()
+            process = Mock(pid=123)
+            process.is_alive.return_value = True
+            parent_connection, child_connection = mp.Pipe(duplex=True)
+            worker._process = process
+            worker._parent_connection = parent_connection
+            provider._benchmark_worker = worker
+            try:
+                for report in reports:
+                    child_connection.send(report)
+                child_connection.send(
+                    benchmark_worker_module._WorkerFailure.capture(error)
+                )
+                with (
+                    patch(
+                        "helion.autotuner.benchmark_provider._serialize_compiled_fn",
+                        return_value=SerializedCompiledFunction("call", "", None, None),
+                    ),
+                    patch.object(
+                        provider,
+                        "_subprocess_benchmark_uses_wall_clock",
+                        return_value=False,
+                    ),
+                    patch.object(provider, "_probe_long_kernel", return_value=False),
+                    # (a kill would signal pid 123's process group)
+                    patch(
+                        "helion.autotuner.benchmark_worker.signal_process_tree"
+                    ) as signal_tree,
+                    patch(
+                        "helion.autotuner.benchmark_worker._wait_for_exit",
+                        return_value=True,
+                    ),
+                ):
+                    result = provider._benchmark_function_subprocess(
+                        config, cast("CompiledConfig", object())
+                    )
+                # (``poll`` first: ``recv`` waits forever for a job never sent)
+                self.assertTrue(child_connection.poll(0))
+                self.assertIsInstance(child_connection.recv(), BenchmarkJob)
+            finally:
+                parent_connection.close()
+                child_connection.close()
+            self.assertEqual(result, math.inf)
+            signal_tree.assert_not_called()
+            self.assertIs(worker._process, process)
+            return provider
+
+        def raised_here(error: Exception, phase: str | None) -> LocalBenchmarkProvider:
+            """The provider after ``error`` was raised in this process, as
+            ``BenchmarkWorker.run`` re-raises a job's error with its phase."""
+            provider = provider_with_worker()
+            _set_job_phase(error, phase)
+            with patch.object(
+                provider, "_run_subprocess_benchmark_job", side_effect=[error]
+            ):
+                result = provider._benchmark_function_subprocess(
+                    config, cast("CompiledConfig", object())
+                )
+            self.assertEqual(result, math.inf)
+            return provider
+
+        def outcome(provider: LocalBenchmarkProvider) -> tuple[object, ...]:
+            log = cast("Mock", provider.log)
+            counters = {
+                name: value
+                for name, value in dataclasses.asdict(
+                    provider._autotune_metrics
+                ).items()
+                if name.startswith("num_")
+            }
+            return (
+                log.warning.call_args_list,
+                log.debug.call_args_list,
+                counters,
+                provider._compile_failure_values,
+            )
+
+        for make_error in make_errors:
+            for phase in (None, PHASE_COMPILED):
+                error = make_error()
+                with self.subTest(error=type(error).__name__, phase=phase):
+                    reports = () if phase is None else (_PhaseReport(phase),)
+                    provider = restored(error, reports)
+                    message = (
+                        f"Benchmark subprocess raised for {config!r}: "
+                        f"{type(error).__name__}: {error}"
+                    )
+                    log = cast("Mock", provider.log)
+                    if phase is None:
+                        log.warning.assert_not_called()
+                        log.debug.assert_called_once_with(message)
+                    else:
+                        log.warning.assert_called_once_with(message)
+                    metrics = provider._autotune_metrics
+                    self.assertEqual(metrics.num_compile_failures, 1)
+                    self.assertEqual(metrics.num_worker_failures, 0)
+                    self.assertEqual(metrics.num_worker_job_exceptions, len(reports))
+                    values = provider._compile_failure_values
+                    assert values is not None
+                    ((key, (count, first)),) = values.items()
+                    self.assertEqual((key, count), (("indexing", "pointer"), 1))
+                    self.assertTrue(first.startswith(f"{type(error).__name__}: "))
+                    self.assertEqual(
+                        outcome(provider), outcome(raised_here(make_error(), phase))
+                    )
+
+    def test_unrecoverable_error_of_a_worker_accuracy_check_skips_the_candidate(
+        self,
+    ) -> None:
+        """A ``TritonUnrecoverableRuntimeError`` that a candidate's accuracy
+        check raised in the worker arrives with its type, but the CUDA
+        context it poisoned was the worker's, which was retired: the
+        candidate is skipped and the search goes on, as when the parent could
+        not restore that error. Raised in this process, it ends the search."""
+        reason = "CUDA error: an illegal memory access was encountered"
+        config = Config(block_sizes=[8])
+        fn = cast("CompiledConfig", object())
+
+        def unrecoverable() -> exc.TritonUnrecoverableRuntimeError:
+            return exc.TritonUnrecoverableRuntimeError(
+                reason=reason,
+                decorator="@helion.kernel(config=...)",
+                error=f"RuntimeError: {reason}",
+                isolation="the search ran in a benchmark worker",
+            )
+
+        def check(error: Exception) -> tuple[LocalBenchmarkProvider, float | None]:
+            provider = self._provider_with_fakes()
+            provider.kernel = Mock()
+            provider.kernel.format_kernel_decorator.return_value = "@helion.kernel(...)"
+            provider.args = ()
+            with (
+                patch.object(
+                    provider, "_run_subprocess_benchmark_job", side_effect=[1.5]
+                ),
+                patch.object(
+                    provider, "_run_subprocess_accuracy_check_job", side_effect=[error]
+                ),
+            ):
+                return provider, provider._benchmark_function_subprocess(config, fn)
+
+        failure = benchmark_worker_module._WorkerFailure.capture(unrecoverable())
+        self.assertTrue(failure.sticky)
+        restored = failure.restore()
+        self.assertIs(type(restored), exc.TritonUnrecoverableRuntimeError)
+        provider, result = check(restored)
+        self.assertEqual(result, math.inf)
+        provider.log.warning.assert_called_once_with(
+            "Skipping config that triggered an unrecoverable runtime error in the "
+            "accuracy check subprocess: TritonUnrecoverableRuntimeError: "
+            f"{failure.message}\n  Config: @helion.kernel(...)"
+        )
+        metrics = provider._autotune_metrics
+        self.assertEqual(metrics.num_compile_failures, 1)
+        self.assertEqual(metrics.num_worker_failures, 0)
+
+        with self.assertRaises(exc.TritonUnrecoverableRuntimeError):
+            check(unrecoverable())
+
     def test_isolated_timings_stop_at_the_budget_only_where_asked(self) -> None:
         """A verification's re-timings are not cut by the autotune budget:
         ``benchmark_isolated`` does not ask the budget hook.  Inside
@@ -5985,7 +6184,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
         self.assertEqual(retained.status, "ok")
         self.assertEqual(measured.perfs, [0.8, 0.75])
 
-    def test_non_cute_isolated_runtime_error_keeps_existing_inf_behavior(self) -> None:
+    def test_retimed_error_cannot_reach_in_process_final_verification(self) -> None:
         class FakeProvider:
             def __init__(self) -> None:
                 self.mutated_arg_indices: list[int] = []
@@ -5993,8 +6192,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             def benchmark_isolated(self, fns, **kwargs):
                 return [IsolatedBenchmarkFailure("error"), 0.75]
 
-            def invalidate_effective_source_hash(self, source_hash: str) -> None:
-                raise AssertionError("non-CuTe source must not be quarantined")
+            invalidate_effective_source_hash = Mock()
 
         search = object.__new__(PatternSearch)
         search.log = Mock(trace_enabled=False)
@@ -6005,12 +6203,16 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             env=SimpleNamespace(process_group_name=None)
         )
         search.config_spec = SimpleNamespace(
+            backend=SimpleNamespace(
+                generated_source_hash=lambda fn: "unsafe" if fn is failed.fn else None,
+                collapses_generated_source_aliases=lambda config_spec: False,
+            ),
             backend_name="triton",
             cute_flash_search_enabled=False,
         )
         failed = PopulationMember(
             fn=lambda: None,
-            perfs=[1.0],
+            perfs=[0.5, 1.0],
             flat_values=[],
             config=Config(num_warps=4),
             status="ok",
@@ -6023,10 +6225,31 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             status="ok",
         )
 
+        search.best_perf_so_far = 0.5
+        search.population = [failed, measured]
+        search._benchmarked_members = {}
+        search._pinned_finalist_members = {}
+        search._pinned_finalist_configs = {failed.config}
+        search.final_selection = None
+        search._autotune_budget_start = None
+        search._record_benchmarked_member(failed)
+        search._record_benchmarked_member(measured)
+        snapshot = search._pinned_finalist_members[failed.config]
+        self.assertIsNot(snapshot, failed)
+
         search.rebenchmark([failed, measured], desc="verify")
 
-        self.assertEqual(failed.perfs, [1.0, math.inf])
-        self.assertEqual(failed.status, "ok")
+        for member in (snapshot, failed):
+            self.assertEqual(member.perfs, [math.inf])
+            self.assertEqual(member.status, "error")
+            self.assertEqual(search._finalist_history_perf(member), math.inf)
+        self.assertEqual(search.best_perf_so_far, 0.75)
+        FakeProvider.invalidate_effective_source_hash.assert_called_once_with("unsafe")
+        with patch.object(search, "rebenchmark") as verify:
+            self.assertEqual(
+                search.final_rebenchmark_best(measured).config, measured.config
+            )
+            verify.assert_not_called()
         self.assertEqual(measured.perfs, [0.8, 0.75])
 
 

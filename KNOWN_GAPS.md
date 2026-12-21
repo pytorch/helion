@@ -4827,17 +4827,19 @@ these labelled lines.
   factory whose shape is fully static (`hl.zeros([3])`, `hl.full`,
   `torch.zeros`), by a load through a literal `hl.arange` of such a
   length, or by a slice of that length in a kernel that holds such a
-  range; its size queries and the reductions over it. Not, on CuTe, the
-  `numel()`, `size()`, `shape` and reductions of a factory tensor that a
-  serial row nest joins to its full slices (the last paragraph of "What
-  is wrong"); its `len()` stays. The atomics and indexed stores through
+  range, including its size queries and reductions. CuTe serial row nests
+  and single grids on Triton or TileIR with a mean, variance or standard
+  deviation can join a static width to a full slice under the conditions
+  below. CuTe's join leaves `len()` unchanged. On Triton and TileIR,
+  reading the factory's size prevents the join. The atomics and indexed
+  stores through
   such lanes are `triton-padded-factory-shapes-reach-indexed-effects`.
 - What is wrong: such an extent is held in the next power of two lanes,
   and while device code is traced the value is created with that many
   elements: `_PadTensorFactoryMode` (`helion/_compiler/tensor_utils.py`)
-  pads a fully static factory shape to plain numbers (an extent that CuTe
-  joins excepted, below), and a load through a literal range makes its
-  result through such a factory. From then on the value is a tensor of
+  pads a fully static factory shape to plain numbers (except for
+  joined extents on CuTe, Triton and TileIR). A load through a literal range
+  makes its result through such a factory. From then on the value is a tensor of
   four elements where eager has three, and its type does not say that the
   fourth lane is no element. Inside
   `for row in hl.tile(x.size(0)):`, with `x` six rows of eight columns:
@@ -4908,9 +4910,12 @@ these labelled lines.
   of five columns and `v = hl.zeros([5], dtype=x.dtype)` in the outer
   loop, the row loop's `out[mb, :] = x[mb, :] + v[None, :] + v.numel()`
   gives `x + 5` on the thread model, as do `v.size(0)` and `v.shape[0]`,
-  and the sum of a `torch.zeros([5]) + 1.0` gives 5.0; Triton, which
-  joins nothing, gives `x + 8` and 8.0. `len(v)` gives 8 on both. With a
-  helper call in the nest, a `while` loop for its rows, no op between
+  and the sum of a `torch.zeros([5]) + 1.0` gives 5.0. Triton gives
+  `x + 8` and 8.0 in this example. Its join requires a mean, variance or
+  standard deviation in the grid (see
+  `mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size`).
+  `len(v)` gives 8 on both. With a helper call in the nest, a `while`
+  loop for its rows, no op between
   the tensor and the slice, or one loop in place of the two, nothing is
   joined and CuTe gives `x + 8` and 8.0 as well; a tensor of three
   elements beside eight columns, as in the forms above, meets no slice
@@ -4919,8 +4924,9 @@ these labelled lines.
 - Why deferred: the three forms have one fix: the factory types such an
   extent by the reduction dim of its size (`padded_extent_dim`), which
   has the extent and a mask, as it does for the padded dim of
-  `hl.zeros([tile, 400])` and for an extent that CuTe joins. A prototype
-  of that one line of `_PadTensorFactoryMode` makes the forms right on
+  `hl.zeros([tile, 400])` and for extents that CuTe, Triton or TileIR join.
+  A prototype of that one line of `_PadTensorFactoryMode` makes the
+  forms right on
   Triton's CPU interpreter (`len(v)` is refused) and form 3 right on the
   CuTe thread model. Of 2,622 kernels that select from, reduce or store
   through a value fed by a padded range it turns 661 wrong ones and 21
@@ -7683,41 +7689,6 @@ these labelled lines.
 - Pinned by: none for the remaining program case. The generated source
   reproducer above shows the collision.
 
-## pytest-faulthandler-dump-crashes-concurrent-linear-examples
-
-- Area: the CuTe GPU test lane on aarch64, CPython 3.12.16+meta,
-  pytest 9.2.0, PyTorch 2.17.0.dev20261204+cu132 and a GB300.
-- What is wrong: two pytest workers can exit with SIGSEGV while emitting
-  a Python thread dump. On the original four-worker run both traces
-  stopped partway through printing a frame. The two affected tests can
-  also pass on their own. On pristine main, run the four neighboring
-  examples together:
-
-  ```sh
-  python scripts/run_tests.py --backend cute --lane gpu \
-    test/test_examples.py::TestExamples::test_linear_retention \
-    test/test_examples.py::TestExamples::test_linear_mamba2_ssd \
-    test/test_examples.py::TestExamples::test_linear_delta_rule \
-    test/test_examples.py::TestExamples::test_linear_gated_delta_rule \
-    -- -n 4 -vv
-  ```
-
-  At the standard 120-second diagnostic dump, both delta-rule workers
-  crashed and the retention and Mamba examples passed. Both isolated
-  reruns passed. Running the same four tests with only the diagnostic
-  timer changed (`-o faulthandler_timeout=600` in the pytest arguments)
-  passed all four in 2m39s. Their existing assertion checks and
-  per-example 600-second failure timeouts remained in effect.
-- Since: reproduced on pristine `b1244f4e1`. The runner and the four
-  examples are identical in `64b6f8405`.
-- Why deferred: isolating the native fault during Python frame dumping
-  requires debugging the interpreter and its interaction with the
-  runtime. Moving the shared runner's diagnostic timer changes hang
-  reporting for all backends. The packet lowering leaves that mechanism
-  unchanged.
-- Pinned by: the four existing tests above, when run concurrently on the
-  affected build. Their isolated numerical checks pass.
-
 ## second-holder-reads-the-rebound-value
 
 - Area: code generation for the merge behind a loop or branch (`_phi` in
@@ -9329,21 +9300,6 @@ these labelled lines.
   represents the two operators, on every backend.
 - Pinned by: none.
 
-## aot-heuristic-result-ignores-stride
-
-- Area: result caching for an unversioned model in static AOT compile mode.
-- What is wrong: set `key_demo(x) = int(x.stride(0) == 2)` with config
-  slots `block_sizes=[16]` and `[32]`. Compile `torch.arange(7)`, then
-  `torch.arange(14)[::2]` with the same kernel and model.
-  The selected results are 16 and 16, although the second input's key is
-  1 and its slot specifies 32. The saved result is looked up by extracted
-  shape features before the model's selector sees the new stride.
-- Since: reproduced on main at `854fbf8ce`.
-- Why deferred: choosing an appropriate cache identity for model-defined keys,
-  or reevaluating the key before reuse, changes selection and cache behavior
-  for existing models beyond the compiler/export path being integrated.
-- Pinned by: none.
-
 ## aot-heuristic-discovery-reads-the-first-gpu
 
 - Area: heuristic discovery for AOT kernels (`helion.aot_kernel`, every
@@ -9902,6 +9858,14 @@ these labelled lines.
   Reference mode does not follow: it stores the elements in range only, and
   a load returns the edge element.
 
+  Explicit coordinates on a size-one input can also disagree. For a
+  four-lane `hl.arange(4)`, Triton and ordinary CuTe can broadcast the
+  only element. CuTe computed fragments and masked eager loads check
+  physical bounds. Computed-fragment stores also check physical bounds.
+  Bare tile loads in eager mode broadcast the singleton to each live
+  lane and apply the per-lane mask, as compiled tile loads do. Triton
+  and eager already differed on singleton loads at `362b7b182`.
+
   CuTe also checks an index as the kernel's index type holds it, after the
   arithmetic that made it. Under the default 32-bit index type a flat index
   far outside a tensor wraps and can land on elements the tensor holds: the
@@ -9963,7 +9927,9 @@ these labelled lines.
   load and store of every backend, whose generated code and timing change.
 - Pinned by: reference mode's side only (no test holds the compiled store),
   in
-  `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`;
+  `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`
+  and `test_singleton_tile_load_does_not_expand_explicit_coordinates`
+  in the same class;
   the placed worklist's rows in
   `test/test_cute_grouped_row_placement.py::test_placed_rows_are_the_rows_of_the_source`;
   the wrapped flat index in
@@ -11273,28 +11239,61 @@ these labelled lines.
   weights, of
   `test/test_examples.py::TestExamples::test_linear_monkeypatch_delta_rule`.
 
-## softmax-two-pass-inf-tiles
+## cute-fast-math-softmax-overflows-the-scaled-maximum
 
-- Area: `examples/softmax.py`, `softmax_two_pass`: a property of its
-  statements, at a config whose column block is smaller than the row.
-- What is wrong: a row whose leading column tiles hold only `-inf` comes
-  back NaN where `torch.softmax` returns zeros and a one. In such a tile
-  `mi_next` is `-inf`, and both `torch.exp(mi - mi_next)` and
-  `torch.exp(values - mi_next[:, None])` take the exponential of
-  `-inf - -inf`. A row of 64 elements that is `-inf` up to its last element
-  is NaN with a column block of 32 and right with one of 64 (the kernel's
-  statements in reference mode).
-- Since: on `main` when this entry was added.
-- Why deferred: passes of the CuTe backend match this recurrence by its
-  statements and are specified to keep its NaN
-  (`helion/_compiler/cute/online_to_3pass.py`: "leading all--inf logical
-  tiles must still poison the denominator"). A guard in the example changes
-  what they match, and has to be timed on the softmax benchmarks.
-- Pinned by: the NaN that the rewrite of that pass keeps after a leading
-  tile of `-inf`, in
-  `test/test_cute_online_to_3pass_guards.py::test_first_logical_tile_not_a_lane_subgroup_controls_poison`
-  and
-  `test/test_cute_online_to_3pass_guards.py::test_global_max_and_sum_cannot_replace_first_tile_statistic`.
+- Area: CuTe with `fast_math=True`, when
+  `hoist_loop_invariant_recip._hoist_invariant_scaled_subs_in_for`
+  scales an invariant maximum before subtracting it in an exponential,
+  or `cluster_online_pair` scales each thread block's local maximum.
+- What is wrong: on a B200 the following row of equal finite values gives
+  all NaNs. PyTorch and the same kernel with `fast_math=False` give 1/64.
+
+  ```python
+  from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
+
+  x = torch.full((8, 64), torch.finfo(torch.float32).min, device="cuda")
+  k = helion.kernel(softmax_two_pass_kernel.fn, backend="cute", fast_math=True,
+                    config=helion.Config(block_sizes=[4, 32]))
+  y = k(x)
+  ```
+
+  In both the sum and output sweeps the kernel computes
+  `scaled = mi * 1.4426950408889634` in float32. This overflows to
+  `-inf` even though `x - mi` is exactly zero. The resulting
+  `exp2(fma(x, log2(e), -scaled))` overflows and normalization fails.
+  No lane-pair fusion is needed
+  (compare `cute-online-pair-sums-lanes-in-their-own-frames`).
+
+  This unguarded kernel can also overflow with a global maximum of
+  zero. Use its `.fn` above with static shapes, an 8 x 32768 bfloat16
+  input whose first half of each row holds the finite minimum and
+  whose second half holds zeros, and this config:
+
+  ```python
+  helion.Config(block_sizes=[1, 32768], num_threads=[0, 256],
+                cute_vector_widths=[1, 8], cute_lane_layouts=["blocked", "strided"],
+                cute_cluster_n=2)
+  ```
+
+  The cluster pair scales the first block's local maximum to `-inf`
+  and rescales its infinite sum by zero. All 262144 elements were NaN
+  on a B200 at `aba75086d` with the then-unguarded example. The guarded
+  example keeps the center relative to the global maximum and agrees
+  with PyTorch on this input.
+- Since: reproduced on `main` at `ab8b7aabb` without a leading tile of
+  infinities. The guarded rewrite of `examples/softmax.py` now scales
+  after subtraction. The unguarded form and kernels that do not take
+  the guarded rewrite can still distribute the scale.
+- Why deferred: changing distribution of the scale changes generated
+  code, rounding and timing in other fast-math kernels, including the
+  lane and cluster reductions that recognize the distributed product.
+  Turning off fast math throughout this example slowed both backends.
+- Pinned by: the scale hoist in
+  `test/test_cute_hoist_loop_invariant_recip.py::TestCuteFMAScaleHoist::test_fma_scale_hoist_above_consume`
+  and `test_fma_scale_hoist_in_reduce_v_loop`. The unguarded cluster
+  pair is checked in `test/test_cute_cluster_fma_pair.py` by
+  `test_cluster_fma_frames_fresh_pointers_and_mutated_graphs`.
+  No test requires NaNs here.
 
 ## cute-online-pair-sums-lanes-in-their-own-frames
 
@@ -11798,34 +11797,14 @@ these labelled lines.
   Which of the two `autotune_multi` should do is the user's decision.
 - Pinned by: none.
 
-## ref-eager-singleton-tile-load
-
-- Area: Eager indexing and Triton and CuTe loads of a statically known
-  size-one axis, including CuTe computed fragments.
-- What is wrong: With `x = torch.ones(1)` and `hl.tile(4, block_size=4)`,
-  the compiled bare-tile load broadcasts across all four live lanes and
-  sums to 4. Eager mode slices the tensor and sums to 1. An explicit
-  all-true lane mask gives the same discrepancy. With an explicit coordinate
-  tensor such as `hl.arange(4)`, Triton and ordinary CuTe can still broadcast
-  a singleton, whereas computed fragments and masked eager loads check
-  physical bounds. Computed-fragment tile stores also check physical bounds.
-- Since: Triton and eager already differed on main at `362b7b182`.
-  Ordinary CuTe already broadcast these loads. Computed CuTe fragments
-  now use the same rule when the input extent is provably one.
-- Why deferred: Matching the documented compiled load requires changing
-  eager tile slicing and explicit-mask evaluation together. It would
-  change the ref-mode results of existing programs; the user asked to
-  keep the documented compiled rule and track the eager change separately.
-- Pinned by: `test_singleton_tile_broadcast_feeds_fragment_sum_and_scan`
-  and `test_masked_singleton_tile_applies_each_lane_mask` in
-  `test/test_cute_fragment_value_codegen.py` check the compiled rule.
-  No test requires the eager discrepancy.
-
 ## ref-eager-block-sized-accumulator-beside-a-clipped-tile
 
 - Area: ref-eager mode (`HELION_INTERPRET=1`, `helion.RefMode.EAGER`), every
-  backend: an element-wise op between a tensor sized by a registered block
-  size and the tile of a loop over that block size.
+  backend: combining a tensor sized by a registered block or by
+  `tile.block_size` with a value holding only the tile's live lanes,
+  including masked and unmasked loads. This affects element-wise
+  operations and consumers that require equal lengths on a shared
+  axis, including `torch.stack` and `torch.cat`.
 - What is wrong: in ref mode `hl.register_block_size(n)` is the whole extent
   `n`, while a tile of `hl.tile(0, end, block_size=block)` stops at `end`.
   `RefModeTorchFunctionMode._handle_binary_op` adds such operands over
@@ -11848,6 +11827,37 @@ these labelled lines.
   non-singleton dimension 1`, and with `lengths = [1, 16, 0, 16]` the row of
   length 1 broadcasts its one element across the accumulator and sums to 16
   times its value. Compiled code computes the masked sums.
+
+  The same happens in a one-lane tail with a fixed block size. For
+  `x = torch.ones(5)` and `out = torch.empty_like(x)`:
+
+  ```python
+  for t in hl.tile(5, block_size=4):
+      lane = hl.arange(t.block_size)
+      out[t] = (x[t] * (lane + 1)).sum()
+  ```
+
+  The last element is 10 instead of 1, reproduced at `ab8b7aabb`.
+  A masked read `hl.load(x, [t], extra_mask=t.begin + lane < 5)`
+  now also has the one live lane. A block-wide mask used to give
+  that read four elements, the last three zero, making the product
+  sum to 1 by cancellation. Keeping such zeros in the load gives
+  `v.amin()` of 0 instead of 1 at the same revision. Accumulators
+  such as `hl.zeros([t.block_size])` also trigger the broadcast.
+
+  Where the operation needs equal lengths, it raises. With the same
+  loop, `out = torch.empty(2, 5)` and `v = x[t]`, either of
+
+  ```python
+  out[:, t] = torch.stack((v, lane.float()))
+  out[:, t] = torch.cat((v[None, :], lane[None, :].float()), dim=0)
+  ```
+
+  raises for lengths 1 and 4 on the last tile, measured at `aba75086d`.
+  The masked read above now does too. It used to stack or concatenate
+  four elements and let the store drop the last three. A reshape of
+  the live value to the tile can fail for the same reason
+  (`ref-eager-partial-tile-size-sums-padding`).
 - Since: reproduced on `main` at `4c10a917f`.
 - Why deferred: ref mode infers tiling from tensor shapes, and a tile
   clipped to one element is indistinguishable from a broadcast dimension.
@@ -11865,57 +11875,8 @@ these labelled lines.
   row, so that the loaded block has the accumulator's extent in ref mode
   too, and `test_jagged_sum` and `test_jagged_mean` run in ref-eager mode
   on Triton, the backend of CI's ref-eager lane. Under CuTe they skip in
-  ref-eager mode: CuTe takes the rows-only kernels
-  (cute-jagged-example-kernels-statistics), whose `hl.jagged_tile` has no
-  ref mode yet.
-
-## cute-jagged-example-kernels-statistics
-
-- Area: the kernels that `examples/jagged_sum.py`, `jagged_mean.py`,
-  `jagged_softmax.py` and `jagged_layer_norm.py` export under
-  `HELION_BACKEND=cute`, the rows-only kernels as `main` has them; every
-  other backend takes the examples' tiled kernels, which keep float32
-  statistics and guard the softmax shift.
-- What is wrong: their statistics keep the values' dtype, and the softmax
-  shifts by its running maximum while that is still `-inf`. Measured on
-  `main` at `0c822514a` with the Triton backend on an MI350 (the defects
-  are in the kernels' statements, which CuTe compiles as well):
-  - sum and mean of one float16 row of eight 16384s then eight -16384s,
-    sequence tiles of 8: NaN for each feature, where the sum and mean are
-    0 (each tile's subtotal overflows float16);
-  - softmax, sequence tiles of 16: a feature whose first tile is sixteen
-    `-inf` and then a 0 comes out 17 NaN (`exp(-inf - -inf)`), where it is
-    sixteen zeros and a one; 8192 bfloat16 zeros give probabilities
-    summing to 2 (the bfloat16 running sum stops at 4096);
-  - layer_norm of float16 values fails to bind
-    (`ControlFlowTensorMismatch: ... dtype torch.float16 !=
-    torch.float32`); of the float64 row `2**30`, `2**30 + 2`: -0.9999995
-    twice (the values are rounded to float32 before the mean is
-    subtracted), where it is -1 and 1.
-- Since: on `main` when this entry was added.
-- Why deferred: a fix alters the code CuTe generates, and its results and
-  timing, for kernels that compile and pass on CuTe today (in `main`'s CuTe
-  lanes), so judging it takes the CuTe CPU and B200 lanes and a B200
-  timing, with the CuTe DSL and an NVIDIA GPU. CuTe's code generation has
-  paths written against these kernels and checked on them: the flat gather
-  sink and affine jagged codegen (`test/test_cute_flat_gather_sink.py`,
-  `test/test_cute_affine_jagged_codegen.py`), the nested-row seeds and
-  lane-loop reductions of jagged_layer_norm
-  (`test/test_cute_nested_row_seeds.py`,
-  `test/test_cute_lane_loop_reduce_two_pass.py`) and the nested-reduction
-  flattening, which for statistics named by a `torch.promote_types` prelude
-  assignment needs a resolution of that name in `flatten_nested_reductions`
-  as well. The tiled kernels are no alternative there: CuTe does not lower
-  the max of a row tile sized by the `rows_per_tile` tunable, and the
-  autotuned jagged_layer_norm takes CuTe's automatic structural policy,
-  which changes its loops. What a fix can build on: on CI's CuTe B200 job,
-  the tiled jagged_layer_norm's float32 statistics passed
-  `test_jagged_layer_norm_dtypes` (float16 values); on CuTe the kernel
-  would also need `autotune_effort="none"` and either that resolution in
-  `flatten_nested_reductions` or flattening tests that no longer use the
-  example.
-- Pinned by: none. `test_jagged_softmax_bfloat16_and_infinities` and
-  `test_jagged_layer_norm_dtypes` check the tiled kernels and skip on CuTe.
+  ref-eager mode because CuTe's rows-only kernels use `hl.jagged_tile`,
+  which has no ref mode yet.
 
 ## cute-fragment-captures-across-reused-tile-blocks
 
@@ -13094,9 +13055,23 @@ these labelled lines.
   `cute_segmented_matmul_tiling=True` alone; the setting is off by
   default): a kernel of one of its two source shapes whose offsets are
   wider than its row indices, int64 offsets under the default 32-bit index
-  type, and hold a start below zero whose low 32 bits are a row. Every CuTe
-  config of such a kernel compiles the rewritten host function, the generic
-  lowering and the device worklist alike.
+  type, and hold a start below zero whose low 32 bits are a row. The rows
+  of the first shape, the per-group tile loop, are a tile's index, which
+  CuTe counts in at least 32 bits. Those of the second, the hand-rolled
+  persistent worklist, are an `hl.arange`, of the kernel's `index_dtype`:
+  its int32 offsets are wider as well under an `index_dtype` narrower than
+  32 bits (`torch.int16`: a start below zero whose low 16 bits are a row).
+  Of the second shape that is the strided form alone
+  (`for t in hl.grid(num_tiles)` under `if t * num_sms + w < num_tiles`,
+  in the row- or column-fastest order, with its tile counts written by `//`
+  in the loop). The worklist's other forms (a stepped `hl.grid`, the
+  L2-grouped order, `helion.cdiv` or `torch.clamp` in the schedule, a
+  `group_m` tunable or a tile count in the prelude) and a kernel of either
+  shape whose prelude calls `helion.cdiv` are not rewritten for offsets
+  wider than their rows (`segmented_matmul._admits_offsets_width`) and keep
+  the generic lowering. Every CuTe config of a kernel that is rewritten
+  compiles the rewritten host function, the generic lowering and the device
+  worklist alike.
 - What is wrong: the source adds a group's start to the indices of its row
   tile, in the indices' type, so a 64-bit start meets 32-bit row indices as
   its low 32 bits.
@@ -13130,7 +13105,12 @@ these labelled lines.
   start beyond the row indices' type that is not negative keeps its rows,
   since the rewritten function narrows it behind the clamp as the source
   narrows it (`2**32 + 5` is row 5 in both), and for offsets inside the row
-  indices' type the two name the same rows.
+  indices' type the two name the same rows. The strided worklist loses a
+  row the same way where its `hl.arange` rows are narrower than int32
+  offsets: under `index_dtype=torch.int16`, with the int32 offsets
+  `[-65536, -65535]` over 64 by 64 operands on a B200, its rewritten kernel
+  stores no row, and with the setting off the generic lowering stores
+  row 0.
 - Since: on `main` when this entry was added.
 - Why deferred: narrowing in front of the clamps is no change of the
   normalization alone. The device worklist proves its layout by matching
@@ -13150,6 +13130,11 @@ these labelled lines.
   by side) and
   `test_emitted_device_metadata_preserves_clipped_signed_ranges` (the
   worklist's table for the rewritten clamps), both in
+  `test/test_cute_shared_rhs_grouped.py`. The forms that are not rewritten
+  for such offsets, beside the strided worklist that is:
+  `test_offsets_wider_than_the_row_indices` in
+  `test/test_cute_grouped_persistent_admission.py` and
+  `test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows` in
   `test/test_cute_shared_rhs_grouped.py`.
 
 ## index-type-chosen-from-element-count
@@ -14035,44 +14020,6 @@ these labelled lines.
   reproducer) and
   `test_poison_cached_device_memory_beside_an_expandable_segment` in
   `test/test_autotuner_accuracy.py`.
-
-## autotune-baseline-keeps-clones-past-their-use
-
-- Area: the accuracy baseline of an autotune
-  (`helion/autotuner/benchmark_provider.py`,
-  `helion/autotuner/kernel_args.py`), every backend. The cost is device
-  memory: copies of the kernel's arguments that are alive when the next
-  one is allocated, up to one for each failed attempt, or until the next
-  collection.
-- What is wrong: The baseline runs each attempt on a clone of the kernel's
-  arguments and keeps some clones past their use. With automatic collection
-  off and the fake provider of
-  `test/test_benchmark_provider_reference_baseline.py`, count the earlier
-  clones that are alive at each `_clone_args` of a reference config that
-  fails at block sizes 8, 4 and 2 and runs at 1. A run that raises its
-  error inside an `except` block, without `from`, gives 0, 1, 2, 3: the
-  error keeps the one it handled, whose traceback holds the attempt's
-  frames, and `_drop_tracebacks` follows `__cause__` only. Arguments with a
-  cycle of their own, a dataclass record and a callback that closes over
-  it, give 0, 1 for a config that fails at 8 and runs at 4: the shrink
-  retry leaves the failed clone to the collector, which device allocations
-  do not start. After a successful baseline the first clone of such an
-  argument that the kernel mutates is left to it likewise, beside
-  `baseline_post_args`. One more holder outlives the baseline. `source =
-  torch.arange(4); list(_input_tree_leaves((source, 1))); del source`
-  leaves the tensor alive, because the nested generator `walk` refers to
-  itself and keeps the graph it read; `_compute_baseline` reads the
-  baseline's clone with it for the mutation check.
-- Since: on `main` when the entry was added; each count reproduced at
-  `a5e5b3a09`.
-- Why deferred: The holders sit in the attempt loop and in a tree helper
-  that four callers share, and each fix needs a test with automatic
-  collection off. Before Python 3.11 an `except` block keeps the traceback
-  of the exception it handles until it ends, so what that traceback
-  reaches is freed only after the block; CI does not run Python 3.10. A
-  fix that began with the shrink retry alone grew by a holder in each
-  review round: it is a project of its own.
-- Pinned by: none.
 
 ## autotune-copies-split-storages-over-one-allocation
 
@@ -15631,7 +15578,8 @@ these labelled lines.
 - Area: reference mode (`HELION_INTERPRET=1`, every backend): a tile given
   as a size to `expand`, `view`, `reshape` or a torch factory
   (`torch.zeros`, `torch.ones`, `torch.full`, `new_zeros` and the like) in
-  the last, partial tile of its loop. helion.inductor emits such a kernel
+  the last, partial tile of its loop, including sizes constructed with
+  `torch.Size([tile])` through `RefTile.__index__`. helion.inductor emits such a kernel
   for a value broadcast over the runs of a reduction (`over_tile_r()`).
 - What is wrong: ref mode gives a tile in those size arguments its block
   size (`convert_size_arg`, through
@@ -15662,6 +15610,19 @@ these labelled lines.
   size of the tensor (4) must match the existing size (3) at non-singleton
   dimension 0", forms that compiled code takes. Measured on `main` at
   354f13853 and at a5e5b3a09.
+
+  The keyword spelling `torch.ones(size=[tile])` (also `torch.zeros` and
+  `torch.full`) explicitly declines a partial tile given directly in
+  the size, as does `torch.reshape(input=x, shape=(tile, -1))` with its
+  input passed by keyword. The positional conversion would silently
+  include padding.
+
+  With `size=torch.Size([tile])` the tile is already gone before the
+  factory call. `RefTile.__index__` supplies its block size as an int.
+  With three lanes in a block of four, `torch.ones(size=torch.Size([tile])).sum()`
+  returns four in eager mode and three on Triton and CuTe (B200).
+  The positional form already returned four at `aba75086d`, where the
+  keyword form failed for all sizes.
 
   At an index tensor, a store or an atomic (`helion/language/atomic_ops.py`,
   `_ref_broadcast`; `helion/runtime/ref_mode.py`, `_handle_setitem`) of a
@@ -15709,11 +15670,19 @@ these labelled lines.
   elements) turns `x[tile][:, None].expand(tile, 8).reshape(tile, -1)`
   from an error into rows sorted wrongly (sums of 6, 10, 14 for 8, 16, 24),
   and `x[row][:, None].expand(row, col).view(row, col)` with a live row and
-  a padded column still raises, measured. A fix has to carry each tile
+  a padded column still raises, measured. Using live lengths throughout
+  those size arguments also breaks working code that mixes a tile with
+  its block size. With three live lanes of four,
+  `torch.ones([tile]).reshape(tile.block_size)` then raises for a
+  three-element input, and `torch.ones([tile, 1]) + torch.ones([tile.block_size, 2])`
+  raises for sizes three and four. A fix has to carry each tile
   axis's extent through the factories, the size arguments and the binary
   ops alike: a redesign of ref mode's tile sizes, with a pass over the
   ref-eager suite.
-- Pinned by: none. `test/test_inductor_backend.py::TestInductorBackend::
+- Pinned by: `test/test_ref_eager.py::TestRefEagerMisc::test_factories_take_size_by_keyword`
+  and `test_keyword_reshape_refuses_a_partial_tile` in the same class
+  check the refusal of partial tiles by keyword.
+  `test/test_inductor_backend.py::TestInductorBackend::
   test_reduction_runs_count_a_broadcast_value`, which reaches it through
   helion.inductor, skips ref mode.
 
@@ -17337,78 +17306,39 @@ these labelled lines.
 
 ## retimed-device-fault-stays-a-finalist
 
-- Area: the final selection of every search but the CuTe flash search, on
-  every backend; the CuTe flash search quarantines such a config, and so
-  does the ROCm search's probe of its best initial config's graph replays
-  in the worker (`PopulationBasedSearch._settle_on_graph_replays`), and so
-  does a seed-only initial population that settling its timer leaves
-  without a reading, for its seeds that ran, before it takes the random
-  fallback (`PopulationBasedSearch.benchmark_initial_population`).
-- What is wrong: a re-timing in the benchmark worker that leaves a sticky
-  device error (an illegal memory access) gives the member an infinite
-  reading and leaves its benchmark status as it was
-  (`_resolve_isolated_rebenchmark_results`), but the final-selection
-  history ranks a config by its lowest finite reading
-  (`_finalist_history_perf`, `_member_low_water_perf`), in the snapshots
-  it refreshes after a re-timing too
-  (`_refresh_benchmarked_members_after_rebenchmark`). The config can stay
-  a finalist, and Triton's single-pass
-  final verification (quick effort, or
-  `HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0`), which interleaves its
-  finalists in the autotuning process, launches it there again, where the
-  same fault leaves the caller's device context unusable.
-  `best_perf_so_far` also keeps the faulted config's reading.
-- Since: on `main` when the entry was added.
-- Why deferred: the history ranks by low-water readings and keeps a failed
-  duplicate's last successful snapshot by design; dropping a config whose
-  re-timing faulted takes the
-  quarantine of the CuTe flash search's verified history (its member, its
-  snapshots, its source aliases,
-  `_invalidate_cute_flash_rebenchmark_failures`) to every search, which
-  changes which configs reach the final selection on every backend.
-- Pinned by: none.
+- Area: callable aliases across a hybrid search's stages or best-of-K
+  trials, on a backend without a generated source hash, where the
+  compiled callable does not support weak references.
+- What is wrong: after an isolated remeasurement reports a device fault,
+  a different config which produces exactly the same callable can be
+  timed again in a fresh search. For example, use a custom provider
+  with `generated_source_hash(fn)` returning `None` and one shared
+  callable like this one:
 
-## jagged-hstu-attention-drops-the-diagonal
+  ```python
+  class Entry:
+      __slots__ = ("kernel",)
 
-- Area: `examples/jagged_hstu_attn.py`, `_helion_jagged_attention_kernel`,
-  on every backend; and the `ragged_attention` benchmark of
-  `benchmarks/run.py`, which is to time it.
-- What is wrong: the kernel's causal mask, `tile_q.index.unsqueeze(1) >
-  tile_kv.index.unsqueeze(0)`, drops the diagonal, which the example's
-  `reference_jagged_hstu_kernel_pytorch` (`torch.tril(..., diagonal=0)`)
-  and TritonBench's HSTU kernels (`offs_m == offs_n` or `offs_n < offs_m`)
-  keep. With `q` and `k` all 4, `v` all 1, one head of dimension 16, alpha
-  1/256 and sequences of 4 and 2 tokens (`max_seq_len` 4), the reference's
-  rows are 0.18, 0.37, 0.55, 0.73, 0.18, 0.37 and the kernel's 0, 0.18,
-  0.37, 0.55, 0, 0.18 (Triton backend, default config, an MI350, at
-  `4c10a917f`). With the random inputs of `test_jagged_hstu_attn` (head
-  dimension 32, `max_seq_len` 64) a score is about 4e-5 (√32 · 1/32² ·
-  1/2 · 1/64: alpha 1/d², the SiLU's slope near 0, scale 1/max_seq_len),
-  far below the test's tolerance of 1e-2, so it does not see the missing
-  term. The benchmark does not reach the kernel or its accuracy check yet:
-  the TritonBench that Benchmark CI pins calls
-  `ragged_attention_tritonbench` with an eighth argument, the input's
-  sequence sparsity, and every shape fails with "takes 7 positional
-  arguments but 8 were given".
-- Since: on `main` when this entry was added.
-- Why deferred: the CuTe backend's flash-gated lowering of this kernel is
-  built and tested for the strict mask: `test/test_cute_flash_gated.py`
-  checks the KV bound that "the strict causal term" gives in the generated
-  code and the column bitmasks of `row > col`, and its references keep
-  `r > c` (`_causal_keep`), noting that the example's reference keeps the
-  diagonal and the kernel does not; `test/test_cute_flash_gated_row_mma.py`
-  uses the same reference. Keeping the diagonal changes that generated code
-  and those tests, which take the CuTe DSL to generate and a Blackwell GPU
-  to run, and has to be timed on the CuTe benchmarks of this kernel. The
-  benchmark's wrapper waits for that fix (accepting the sparsity argument
-  is a one-line change): fixed alone, it would make the benchmark time the
-  kernel as it is.
-- Pinned by: `test/test_cute_flash_gated.py::test_hstu_selects_gated_body_at_fused_tiles`
-  (the `flash_kv_end` bound and the bitmask of `row > col`),
-  `test_gated_hstu_matches_reference_at_jagged_lengths`,
-  `test_gated_exact_math_matches_reference_on_gpu` and
-  `test/test_cute_flash_gated_row_mma.py` (references with
-  `_causal_keep`).
+      def __call__(self, *args):
+          return self.kernel(*args)
+  ```
+
+  Have the first best-of-K trial report an isolated error for block
+  32 running that object and the next trial compile block 64 to the
+  same object. Block 32 is excluded. Block 64 does not match the
+  shared record and can run. A repeated device fault in the caller
+  can leave its device context unusable. This is a simulated case.
+  Ordinary Python functions, aliases with a source hash, and repeated
+  configs are now recognized across searches. Within one search even
+  this callable is recognized by identity.
+- Since: on `main` at `aba75086d`, independent trials shared no fault
+  record, even for identical configs.
+- Why deferred: retaining a strong reference across trials prevents
+  the trial's compiled kernels and device allocations from being
+  released. An object ID on its own can be reused. The backend or
+  provider would need to supply a durable identity for such a callable.
+- Pinned by: none. `test_trial_faults_share_aliases_without_retaining_callables`
+  in `test/test_autotuner_rebenchmark.py` checks the weak-reference case.
 
 ## torch-compile-loses-the-leaves-of-container-arguments
 
@@ -17513,102 +17443,54 @@ these labelled lines.
 
 ## mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size
 
-- Area: the dims of full slices beside device-loop factory tensors, on the
-  Triton backend. Type propagation pads a factory tensor of a static size
-  to the next power of two (`tensor_utils._PadTensorFactoryMode`), and an
-  op between that tensor and a full slice of the same extent pins the
-  slice's dim to the power of two.
-  `CompileEnvironment.renew_factory_pinned_extents` gives the slice a dim
-  of its own extent again only where `Backend.joins_factory_extents` asks
-  for it, which CuTe does for serial row nests and Triton never does.
-  `torch.mean`, `torch.var` and `torch.var_mean` over the pinned dim then
-  divide by the power of two. Pallas does not pad factory tensors; Metal
-  was not checked. `examples/rms_norm.py`'s `rms_norm_bwd` has the form.
-- What is wrong: with `x` of [64, 96] and `w` of [96],
+- Area: Triton and TileIR full slices pinned to a static factory's padded width.
+  The built-in Triton and TileIR backends restore the logical dimension for a
+  static width in a single top-level grid with a mean, variance or
+  standard deviation when `factory_extent_calls` in
+  `helion/_compiler/factory_extents.py` admits the operations and shapes.
+  This covers `examples/rms_norm.py`'s `rms_norm_bwd`. The remaining
+  cases include dynamic widths, multiple grids, explicit ranges,
+  matmuls, unrecognized calls, multiple static axes larger than one in
+  a device value or across a call's outputs, and device size queries
+  (including `getattr` and `len`). Gluon retains its previous layout.
+  Metal and FlyDSL were not tested. Pallas does not pad factories.
+  CuTe uses its own serial row rule and rejected the single-loop mean
+  and variance below without the range on B200 (reduction nested in a
+  different lane owner).
+- What is wrong: for static float32 inputs `x` of 64 by 96 ones and `w`
+  of 96 zeros, `block_sizes=[8]`, the following returns 0.75 on B200.
 
   ```python
-  n = hl.specialize(w.size(0))
+  out = torch.empty_like(x)
   for mb in hl.tile(x.size(0)):
-      acc = w.new_zeros(n)
-      x_m = x[mb, :]
-      out[mb, :] = x_m * x_m.mean(-1)[:, None] + acc[None, :]
+      acc = w.new_zeros(96)
+      values = x[mb, :]
+      out[mb, :] = (
+          values * values.mean(-1)[:, None] + acc[None, :]
+          + w[hl.arange(96)][None, :]
+      )
   ```
 
-  divides the mean by 128 (Triton backend, default config, code generated
-  on CPU) and is off by up to 0.28 against eager (FP32 `torch.randn`
-  inputs after `torch.manual_seed(0)`, Triton interpreter on CPU). The
-  variance forms are off by more: by 1.3 for
-  `out[mb, :] = x_m * torch.var(x_m, -1, unbiased=False)[:, None] + acc[None, :]`
-  and by 1.6 for `v, m = torch.var_mean(x_m, -1, unbiased=False)` with
-  `out[mb, :] = x_m * (v + m)[:, None] + acc[None, :]`, both with the
-  correction 0. Without the `+ acc[None, :]` (the tensor allocated and
-  stored on its own) the mean is right; `x.new_zeros(x.size(1))` without
-  `hl.specialize` pins the dim as well. The lowering's count of the
-  reduced elements (`_reduced_dim_extent` in
-  `helion/_compiler/inductor_lowering_extra.py`) receives the integer 128
-  for the joined forms and the unpadded dim's symbol for the other.
-  `rms_norm_bwd` adds into `weight.new_zeros(weight_shape)`
-  (`grad_w_m += ...`) beside
-  `(w_m * do_m * x_m).mean(-1)`, so on Triton its `grad_x` is wrong for a
-  hidden size that is no power of two while its weight gradient is right:
-  max-abs 0.22 against eager at (1000, 96) with the default config and 0.21
-  at (1024, 1100) with `block_sizes=[32, 1]` (the same inputs and
-  interpreter), with weight-gradient errors below 2e-5. The Triton tests of
-  `rms_norm_bwd` (`test/test_examples.py`, `test_rms_norm_bwd`, 2048
-  columns) and the `rms_norm-bwd` benchmark's hidden sizes are powers of
-  two. CuTe gives this kernel's slices their own extent
-  (`test/test_cute_resident_row_widths.py` renders it at 6144 columns
-  without an extent of 8192).
-- Since: on `main` (`4c10a917f`) when this entry was added.
-- Why deferred: by the time the reductions are lowered the joined dim is
-  the literal 128, which the lowering cannot tell from a dim of 128
-  elements: the reduction dim whose block-size entry records the extent
-  96 is tied to it only by the value 128 (as
-  `renew_factory_pinned_extents` finds it), so the count of the reduced
-  elements cannot be corrected in the lowering alone. The extent has to be
-  kept per dim when type propagation joins the slice with the padded
-  tensor, which is what giving Triton's full slices their own extent as
-  CuTe does amounts to (`renew_factory_pinned_extents` behind
-  `joins_factory_extents`). That changes the generated code of every
-  Triton kernel with a padded factory tensor beside a full slice,
-  including those that compute right today because no mean or variance
-  reads the dim (such as `layer_norm_bwd`, which divides its sums by `n`
-  itself), so judging it takes measurements of its own: the second
-  meaning of too large in `AGENTS.md` (Fix What You Find).
-  `rms_norm_bwd` stays as written, since the CuTe, Metal and
-  pretuned-kernel tests and benchmarks compile it. On Triton
-  `RMSNormFunction` launches `rms_norm_bwd_partials`, which divides the
-  row sum by N and so does not reach the defect; it launches
-  `rms_norm_bwd` on the other backends, and on Triton under
-  torch.compile.
-- Pinned by: none.
-
-## layer-norm-bwd-returns-the-bias-gradient-in-the-weights-dtype
-
-- Area: `examples/layer_norm.py`'s `layer_norm_bwd` called directly, on
-  every backend. `LayerNormFunction` does not reach it: for a bias of
-  another dtype than the weight's it asks its backward kernel for no bias
-  gradient and takes the column sums of `grad_out` itself, and
-  `layer_norm_bwd_sum_partials` takes the bias's dtype.
-- What is wrong: the kernel receives the weight but not the bias, and
-  returns the bias gradient in the weight's dtype
-  (`grad_bias_blocks.sum(0).to(weight.dtype)`), so for a bias of another
-  dtype the gradient is rounded to the weight's: with FP16 `x` of
-  [65536, 16] and weight of [16] and an all-ones FP16 output gradient,
-  `layer_norm_bwd(dy, x, mean, rstd, weight, True)` returns an FP16 bias
-  gradient of `inf` where each column sums to 65536, which an FP32 bias
-  would hold (default config, Triton interpreter on CPU, origin/main).
-- Since: on `main` (`4c10a917f`) when this entry was added.
-- Why deferred: the fix gives `layer_norm_bwd` the bias or its dtype, a
-  new argument and another host sum, in a kernel whose signature and host
-  sums the CuTe backend's host partial sums
-  (`test/test_cute_host_partial_sums.py`), the CuTe pretuned kernel
-  `pretuned_kernels/layer_norm_bwd_cute` and the Metal benchmark read, so
-  it alters the generated code of programs that work today in backends
-  this change does not otherwise touch, and judging it takes their
-  hardware: the second meaning of too large in `AGENTS.md` (Fix What You
-  Find).
-- Pinned by: none.
+  The mean divides by 128. Without the last term it divides by 96
+  and the result is 1. With a dynamic width, `acc = x.new_zeros(96)`
+  and no range, the result is 0.75 for the same data. A variance over
+  the padded dimension can also include padding in its squared deviations.
+- Since: reproduced without a range on `main` at `4c10a917f`.
+- Why deferred: an unconditional join breaks existing programs and
+  saved configs. For example, change the store above to
+  `values + acc[None, :] + w[hl.arange(96)].mean()`. The saved
+  `reduction_loops=[None]` is rejected with "expected 0, got 1".
+  A factory with two axes of width 24 loses the same slot. A branch
+  on the factory size can become an unsupported dynamic condition.
+  A general fix needs per-axis logical sizes through shape queries,
+  helper calls and indexing, while preserving dynamic guards and
+  mapping each old loop position to its original axis across grids.
+  The measured regressions and the other uses of padded sizes are
+  described in `padded-static-extent-typed-as-its-lane-count`.
+- Pinned by: the range and repeated-axis config tests and the derived
+  shape test in `test/test_reductions.py` protect the working cases.
+  `test_row_statistics_beside_a_padded_factory` and the RMSNorm backward
+  test in `test/test_examples.py` cover the corrected statistics.
 
 ## fp8-conversions-before-triton-3-9
 
@@ -17775,3 +17657,106 @@ these labelled lines.
   needs separate numerical and device checks for the scan axis, tile
   boundaries and accumulation dtypes on each supported backend.
 - Pinned by: none.
+
+## nested-tensor-ends-the-process-in-a-prepared-guard
+
+- Area: the prepared argument guard (`_make_prepared_arg_guard`,
+  `helion/runtime/kernel.py`) of the prepared calls that a kernel call
+  tries first (`Kernel._prepared_front`) and of a `BoundKernel`'s direct
+  prepared call (`_direct_prepared_call`), on every backend that prepares
+  calls (Pallas does not). Reached by a strided nested tensor, and by the
+  batched nested tensor that `torch.vmap` over a nested tensor passes,
+  also one kept after the transform returns, where such a guard checks a
+  plain tensor: as an argument, or inside an argument whose contents the
+  guard reads (a list was measured).
+- What is wrong: both tensors are exactly `torch.Tensor`, and the batched
+  one is not nested by `is_nested`, so they pass the Python checks of a
+  guard such as `add_one`'s below. (On Triton the guard of a kernel with
+  two or more input tensors also checks their storages, and
+  `untyped_storage()` raises for the batched tensor: that guard refuses
+  it in Python.) The guard's last check, dynamo's `TensorGuards` C++
+  check (`cxx_tensor_check`), compares each tensor's Python type and
+  their distinctness, then reads its sizes and strides, before its
+  dispatch keys, dtype and device; it has no Python exception boundary,
+  so the `c10::Error` of those reads ends the process with exit status
+  134.
+
+  ```python
+  add_one(torch.randn(64, device="cuda"))  # prepares the call
+  add_one(torch.nested.nested_tensor(
+      [torch.randn(24, device="cuda"), torch.randn(40, device="cuda")]))
+  # "NestedTensorImpl doesn't support strides"
+  torch.vmap(add_one)(torch.nested.nested_tensor(...))
+  # "sizes() is not supported for batched nested tensors"
+  ```
+
+  Measured on `main` at ab8b7aabb, Triton and CuTe, on a B200: a kernel
+  call, a direct `BoundKernel` call, a list argument, a call inside
+  `torch.vmap` and a call with a kept batched tensor each end the process.
+  A call that the front refuses walks its arguments for such a tensor
+  before it tries the other prepared calls (`_holds_nested_tensor`) and
+  goes to its dispatch, which raises a `RuntimeError`. The walk reads
+  `is_nested`, which an active `TorchFunctionMode` answers: a mode that
+  answers it falsely while it forwards the rest lets a nested tensor
+  reach those guards as well.
+- Since: on `main` when the entry was added.
+- Why deferred: a check in the guard costs every call of every kernel,
+  while the cause is elsewhere. Reading `<path>.shape is not None` for
+  each tensor that the C++ check covers, before it, raises a translated
+  error for both tensors, which the guard takes as a refusal; but every
+  guard a call tries pays the reads. Host time a call on one B200, with
+  1/2/4/8 shapes in rotation (median of 8 interleaved rounds): a 1-D add
+  +0.12/+0.45/+0.80/+1.52 us (base 13.6-18.5 us), a scalar axpy
+  +0.30/+0.48/+0.82/+1.83 us (base 13.9-19.1 us), paged attention
+  +0.61/+1.31/+2.44/+4.88 us (base 27.7-38.1 us, +12.8 % at eight
+  shapes). Reading `is_nested` alone costs less (paged attention +2.93 us
+  at eight shapes) and misses the batched tensor. The cause is that
+  dynamo's `TensorGuards` check has no Python exception boundary: an
+  error raised there as a Python exception would be a refusal, at no
+  cost to the calls it accepts.
+- Pinned by: none for the front and the direct call, which end the
+  process; `test/test_prepared_call.py`,
+  `test_nested_tensor_behind_the_front_goes_to_its_dispatch` (slow) and
+  `test_nested_call_tries_only_the_bucket_it_walked_for` hold the walk
+  behind the front.
+
+## triton-fixed-tile-block-not-a-power-of-two
+
+- Area: the Triton backend, a tile loop whose fixed block size is not a
+  power of two (`hl.tile(n, block_size=3)`), among them
+  `examples/paged_attention.py` at a head group that is not a power of two
+  (`hl.tile([num_q_blocks, num_heads], block_size=[1, num_queries_per_kv])`
+  at 24 query heads over 8 KV heads, 40 over 8, 12 over 2 or 28 over 4).
+- What is wrong: such a kernel does not compile. The tile's index renders
+  as `tl.arange(0, _BLOCK_SIZE_k)` (`TritonBackend.arange_expr`) with
+  `_BLOCK_SIZE_k = tl.constexpr(3)`, and Triton refuses the range:
+
+  ```python
+  @helion.kernel(autotune_effort="none")
+  def add_one(x):
+      out = torch.empty_like(x)
+      for tile in hl.tile(x.size(0), block_size=3):
+          out[tile] = x[tile] + 1
+      return out
+
+  add_one(torch.randn(12, device="cuda"))
+  ```
+
+  `CompilationError: arange's range must be a power of 2`. On `main` at
+  "[autotuner] Give each render worker a supervisor that owns its process
+  group (#5409)", on a B200: this kernel, the same body over
+  `hl.tile([m, n], block_size=[1, 3])`, and the paged attention example at
+  24/8 heads with `block_sizes=[1, 1, 1]` all fail so. (`hl.arange(3)` is
+  padded to `tl.arange(0, 4)` under a mask and compiles; the CuTe
+  backend's lowerings take such a tile.)
+- Since: on `main` when the entry was added.
+- Why deferred: the index of such a tile would have to run over the next
+  power of two with a mask of the lanes past the block size, which every
+  access, reduction, view and dot over the tile then carries as it
+  carries the mask of a partial last tile. The paged example flattens
+  such a tile through a view into the `G * q_block` rows of its dots, and
+  the padded rows inside that view would have to be kept out of its
+  masks, row reductions and dots: a lowering of padded rows through views
+  and dots that the Triton backend does not have, judged on its own.
+- Pinned by: none (the head-group tests in `test/test_examples.py` run on
+  CuTe only).

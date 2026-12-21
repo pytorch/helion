@@ -146,6 +146,10 @@ class CuteEnvState:
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
     # The proved BF16-KV pool attention (``bf16_kv_attention``), set by the expose pass.
     bf16_kv_attention_match: Bf16KvAttentionMatch | None = None
+    # The whole kernel is an MMA dataflow program over a runtime extent that
+    # only its owner lowers (``ir_passes.key_runtime_owner_pass``), decided
+    # before the binding's key is read.
+    runtime_owner_only: bool = False
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
         default_factory=list
@@ -161,6 +165,9 @@ class CuteEnvState:
     # ``CuteBackend.autotune`` empties it), for the search that ends without
     # a config (``runtime_hooks.register_outgrown_reduction_extents``).
     searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
+    # The online softmax rewrite made a guarded center loop-invariant.
+    # Scale the difference only after subtracting that center.
+    guarded_online_softmax: bool = False
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     active_merged_phase_sync: MergedPhaseSyncPlan | None = None
@@ -240,6 +247,19 @@ class CuteEnvState:
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
+
+    @property
+    def owner_replaces_fragments(self) -> bool:
+        """Whether a whole-root owner lowers every config of this binding
+        over a runtime extent, so that no computed-fragment root runs and no
+        fragment fact (the exact input metadata) keys the binding: a proved
+        BF16-KV attention of runtime length (``plan_bf16_kv_attention``), or
+        an MMA dataflow program only its owner lowers
+        (``runtime_owner_only``)."""
+        attention = self.bf16_kv_attention_match
+        return (attention is not None and attention.lq is None) or (
+            self.runtime_owner_only
+        )
 
 
 @dataclasses.dataclass

@@ -1082,6 +1082,37 @@ def test_cli_pick_claim_say_release(board, capsys):
 # run_tests
 
 
+@pytest.mark.parametrize(
+    ("implementation", "version", "system", "machine", "dump_timeout"),
+    [
+        ("cpython", (3, 12), "linux", "aarch64", 0),
+        ("cpython", (3, 12), "linux", "arm64", 0),
+        ("cpython", (3, 12), "linux", "x86_64", 120),
+        ("cpython", (3, 13), "linux", "aarch64", 120),
+        ("cpython", (3, 12), "darwin", "arm64", 120),
+        ("pypy", (3, 12), "linux", "aarch64", 120),
+    ],
+)
+def test_timed_traceback_keeps_test_deadline(
+    monkeypatch, tmp_path, implementation, version, system, machine, dump_timeout
+):
+    monkeypatch.setattr(
+        run_tests,
+        "sys",
+        types.SimpleNamespace(
+            implementation=types.SimpleNamespace(name=implementation),
+            version_info=(*version, 16, "final", 0),
+            platform=system,
+            executable=sys.executable,
+        ),
+    )
+    monkeypatch.setattr(run_tests.platform, "machine", lambda: machine)
+    argv = run_tests.pytest_argv(tmp_path / "out.xml", "", [], [], serial=False)
+    assert f"faulthandler_timeout={dump_timeout}" in argv
+    assert f"--timeout={run_tests.TEST_TIMEOUT}" in argv
+    assert "--timeout-method=thread" in argv
+
+
 def test_lane_markers_match_the_ci_workflow():
     workflow = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text()
     assert f'MARK="{run_tests.GPU_LANE_MARK}"' in workflow
@@ -1127,6 +1158,65 @@ def _workflow_step_run(step_id: str) -> str:
                     return textwrap.dedent("\n".join(body))
             break
     raise AssertionError(f"step id {step_id!r} with a block run script not found")
+
+
+def test_ci_distributed_job_rejects_skips(tmp_path: Path) -> None:
+    # Exercise the workflow's pipefail behavior with a successful pytest
+    # process that reports a skip in either of its two invocations.
+    activate = tmp_path / ".venv/bin/activate"
+    activate.parent.mkdir(parents=True)
+    activate.write_text(
+        """pytest() {
+    echo "$*"
+    if [[ "$*" == *"$TARGET"* ]]; then
+        echo "$RESULT"
+        return "$STATUS"
+    fi
+    echo 'warning: SKIPPED is also a word in some warnings'
+    echo '8 passed'
+}
+"""
+    )
+
+    def run(
+        alias: str, target: str, status: int = 0
+    ) -> subprocess.CompletedProcess[str]:
+        script = (
+            _workflow_step_run("run-tests")
+            .replace(
+                "${{ contains(matrix.alias, 'distributed') }}",
+                json.dumps("distributed" in alias),
+            )
+            .replace("${{ github.event_name }}", "pull_request")
+            .replace("${{ matrix.alias }}", alias)
+            .replace("${{ matrix.backend }}", "triton")
+        )
+        script = re.sub(r"\$\{\{ matrix\.[a-z-]+ \}\}", "", script)
+        assert "${{" not in script
+        return subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "TARGET": target,
+                "RESULT": "1 failed" if status else "SKIPPED [1] missing peer",
+                "STATUS": str(status),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for target in ("test_examples_dist.py", "TestRemoteCopyGPU"):
+        result = run("h100-distributed", target)
+        assert result.returncode != 0 and "SKIPPED" in result.stdout
+    success = run("h100-distributed", "unmatched")
+    assert success.returncode == 0 and success.stdout.count("8 passed") == 2
+    # Pytest only prints the individual SKIPPED lines with skip reporting.
+    assert success.stdout.split().count("-rfs") == 2
+    assert success.stdout.split().count("--color=no") == 2
+    assert run("h100-distributed", "TestRemoteCopyGPU", 1).returncode != 0
+    assert run("h100", "--ignore=test/test_examples_dist.py").returncode == 0
 
 
 def _run_ci_changes_step(
@@ -1273,14 +1363,21 @@ def test_ci_workflow_b200_skip_matches_real_backend_paths(tmp_path):
             "run-tests": "true",
             "skip-b200": "true",
             "skip-rocm": "false",
+            "h100": "all",
         }, group
 
 
 def test_ci_workflow_change_filter_edge_cases(tmp_path):
-    run_all = {"run-tests": "true", "skip-b200": "false", "skip-rocm": "false"}
+    run_all = {
+        "run-tests": "true",
+        "skip-b200": "false",
+        "skip-rocm": "false",
+        "h100": "all",
+    }
     skip_all = run_all | {"run-tests": "false"}
     skip_b200 = run_all | {"skip-b200": "true"}
-    skip_rocm = run_all | {"skip-rocm": "true"}
+    single_h100 = run_all | {"h100": "single"}
+    cute_only = single_h100 | {"skip-rocm": "true"}
 
     cases: list[tuple[str, list[dict[str, str]], dict[str, str]]] = [
         (
@@ -1338,7 +1435,38 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
                 {"filename": "test/test_cute_flash_bwd_render.expected_cute"},
                 {"filename": "docs/index.md"},
             ],
-            skip_rocm,
+            cute_only,
+        ),
+        (
+            "gb300-presets-and-cute",
+            [
+                {"filename": "pretuned_kernels/README.md"},
+                {"filename": "pretuned_kernels/dist_moe/_dist_moe_ref_mxfp8.py"},
+                {
+                    "filename": "pretuned_kernels/dist_moe/_helion_aot_dist_moe_cuda_sm103.py"
+                },
+                {
+                    "filename": "pretuned_kernels/dist_moe/bindings/helion_mxfp8_batched.json"
+                },
+                {"filename": "pretuned_kernels/dist_moe/dist_moe.py"},
+                {"filename": "helion/_compiler/cute/block_scaled_config.py"},
+                {"filename": "test/test_cute_dist_moe_pretuned.py"},
+            ],
+            single_h100,
+        ),
+        (
+            "gb300-tables-and-cute-tests",
+            [
+                {"filename": "pretuned_kernels/README.md"},
+                {
+                    "filename": "pretuned_kernels/dist_moe/_helion_aot_dist_moe_cuda_sm103.py"
+                },
+                {
+                    "filename": "pretuned_kernels/dist_moe/bindings/helion_mxfp8_batched.json"
+                },
+                {"filename": "test/test_cute_dist_moe_pretuned.py"},
+            ],
+            run_all | {"h100": "none"},
         ),
         (
             "rename-within-cute",
@@ -1348,7 +1476,7 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
                     "previous_filename": "helion/_compiler/cute/old.py",
                 }
             ],
-            skip_rocm,
+            cute_only,
         ),
         (
             "rename-runtime-into-cute",
@@ -1452,6 +1580,13 @@ def test_ci_workflow_change_filter_edge_cases(tmp_path):
         "helion/_testing/cute_flash.py",
         "test/conftest.py",
         "test/test_cuteness.py",
+        "test/test_remote_copy.py",
+        "test/test_examples_dist.py",
+        "examples/distributed/all_gather_matmul.py",
+        "helion/_compiler/triton/distributed_ops.py",
+        "pretuned_kernels/dist_moe/kernels/helion_grouped.py",
+        "pretuned_kernels/dist_moe/_helion_aot_dist_moe_cuda_sm90.py",
+        "pretuned_kernels/run.py",
         ".github/matrix.json",
         "docs/api/backend_api.md",
     ):
@@ -1525,7 +1660,7 @@ def test_ci_workflow_hip_sensitive_cute_modules_keep_rocm(tmp_path: Path) -> Non
 @pytest.mark.skipif(
     shutil.which("jq") is None, reason="the Actions matrix step uses jq"
 )
-def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
+def test_ci_workflow_cute_only_triton_matrix(tmp_path: Path) -> None:
     def matrix(path: str, event: str = "pull_request") -> list[dict]:
         flags, _ = _run_ci_changes_step(
             tmp_path, [{"filename": path}], event_name=event
@@ -1559,9 +1694,11 @@ def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
     ]
     flags, _ = _run_ci_changes_step(tmp_path, paths)
     assert flags["skip-rocm"] == "true"
+    assert flags["h100"] == "none"
     paths[0]["previous_filename"] = "helion/runtime/shared\nmodule.py"
     flags, _ = _run_ci_changes_step(tmp_path, paths)
     assert flags["skip-rocm"] == "false"
+    assert flags["h100"] == "all"
 
     cute_path = "helion/_compiler/cute/analysis/conditional_regions.py"
     shared_path = "helion/_compiler/fragment_call.py"
@@ -1571,11 +1708,23 @@ def test_ci_workflow_cute_only_rocm_matrix(tmp_path: Path) -> None:
         for j in full
         if j["runtime-version"].startswith("rocm") and j["backend"] == "triton"
     ]
-    assert rocm
-    assert matrix(cute_path) == [j for j in full if j not in rocm]
+    h100 = [
+        j
+        for j in full
+        if j["backend"] == "triton" and j["alias"] in ("h100", "h100-distributed")
+    ]
+    assert rocm and {j["alias"] for j in h100} == {"h100", "h100-distributed"}
+    distributed = [j for j in h100 if j["alias"] == "h100-distributed"]
+    assert matrix(cute_path) == [j for j in full if j not in rocm + distributed]
+    assert matrix("test/test_cute_lowerings.py") == [
+        j for j in full if j not in rocm + h100
+    ]
+    preset = "pretuned_kernels/dist_moe/bindings/helion_swiglu.json"
+    assert matrix(preset) == [j for j in full if j not in h100]
     push = matrix(cute_path, "push")
-    assert all(job in push for job in rocm)
-    assert push == matrix(shared_path, "push")
+    assert all(job in push for job in rocm + h100)
+    assert any(job.get("triton-package") == "fbtriton" for job in push)
+    assert push == matrix(shared_path, "push") == matrix(preset, "push")
 
 
 def _marker(argv: list[str]) -> str:

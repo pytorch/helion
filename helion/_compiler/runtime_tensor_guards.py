@@ -20,6 +20,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._subclasses import FakeTensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
+from .._utils import exec_guard_source
 from .compile_environment import RuntimeInputSpecialization
 from .compile_environment import _is_supported_tensor_input_source
 from .compile_environment import _replay_tensor_input_source
@@ -167,8 +168,7 @@ def _tensor_storage_disjoint_prepared_guard(
         )
         conditions.append(predicate if disjoint else f"not {predicate}")
     lines.append(f"    return {' and '.join(conditions) or 'True'}")
-    exec("\n".join(lines), namespace)
-    return cast("Callable[[Sequence[object]], bool]", namespace["guard"])
+    return exec_guard_source("\n".join(lines), namespace, "guard")
 
 
 def _tensor_alias_sources(env: CompileEnvironment) -> tuple[Source, ...]:

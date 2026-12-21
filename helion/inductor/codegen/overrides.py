@@ -15,6 +15,7 @@ from torch._inductor.virtualized import V
 
 from .. import config as helion_config
 from ..support import UPCAST_TO_FP32
+from ..support import emulate_half_erf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -89,6 +90,34 @@ def rounds_narrow_casts() -> bool:
 class HelionOverrides(OpOverrides):
     """Inductor ops as Helion device code, i.e. torch ops on tiles. The ops that
     are a single torch function are added from TORCH_FUNCTIONS below."""
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def erf(x: CSEVariable) -> str:
+        # CuTe's libdevice rounds erf(±0.0014820098876953125) to an
+        # FP32 midpoint between adjacent FP16 values. The next cast goes
+        # one ULP past CUDA 13.0 eager. For that FP16 operation compute in
+        # FP64 and round directly to half, then restore the compute type.
+        # A user of the unrounded value must still see the FP32 operation.
+        if (
+            emulate_half_erf()
+            and x.dtype == torch.float32
+            and cast("HelionKernel", V.kernel).rounded_values.get(x.name)
+            == torch.float16
+            and (node := V.interpreter.current_node) is not None
+            and node.target == "erf"
+            and node.users
+            and all(
+                user.target == "to_dtype"
+                and user.args[2] == torch.float16
+                and user.kwargs.get("use_compute_types") is False
+                for user in node.users
+            )
+        ):
+            return (
+                f"torch.erf({x}.to(torch.float64)).to(torch.float16).to(torch.float32)"
+            )
+        return f"torch.erf({x})"
 
     @staticmethod
     def constant(value: bool | float, dtype: torch.dtype) -> str:
@@ -226,7 +255,7 @@ TORCH_FUNCTIONS = {
         "minimum", "maximum", "logical_and", "logical_or", "logical_not",
         "logical_xor", "relu", "abs", "sign", "signbit", "isinf", "isnan", "reciprocal",
         "sqrt", "rsqrt", "pow", "exp", "exp2", "expm1", "log", "log1p", "log2", "log10",
-        "sigmoid", "erf", "erfc", "erfinv", "lgamma", "i0", "sin", "cos", "tan", "sinh",
+        "sigmoid", "erfc", "erfinv", "lgamma", "i0", "sin", "cos", "tan", "sinh",
         "cosh", "tanh", "asin", "acos", "atan", "asinh", "acosh", "atanh", "atan2",
         "floor", "ceil", "trunc", "round", "copysign", "hypot", "nextafter", "fmod",
         "remainder", "bitwise_left_shift", "bitwise_right_shift",

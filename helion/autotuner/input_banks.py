@@ -24,24 +24,11 @@ if TYPE_CHECKING:
 class InputBankError(exc.InvalidAPIUsage):
     """A requested benchmark context cannot be honored; do not rank it as a config."""
 
-    def __reduce__(self) -> tuple[object, ...]:
-        # args already contains the formatted message and worker source location.
-        # Unpickling must not run InvalidAPIUsage's formatting a second time.
-        return _restore_input_bank_error, (type(self), self.args), self.__dict__
-
 
 class InputBankMemoryError(InputBankError):
     """The bank allocation budget is exhausted before accepting a timing sample."""
 
     message = "{0}"
-
-
-def _restore_input_bank_error(
-    error_type: type[InputBankError], args: tuple[object, ...]
-) -> InputBankError:
-    error = RuntimeError.__new__(error_type)
-    RuntimeError.__init__(error, *args)
-    return error
 
 
 def check_input_bank_mode(

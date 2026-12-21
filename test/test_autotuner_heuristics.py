@@ -122,6 +122,9 @@ from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import
     CuteRolledClusterPacketHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteEvictFirstRowsHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteFlooredPacketRowHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
@@ -4586,6 +4589,7 @@ class TestHeuristicRegistry(TestCase):
         self.assertNotIn(CuteLaneSplitCtaRowHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteColumnPerSmHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteFlooredPacketRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteEvictFirstRowsHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteTileVecUnmaskedHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteLowGridClusterHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteTileVecStoredHeuristic, CUTE_HEURISTICS)

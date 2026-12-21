@@ -17,7 +17,6 @@ from test.test_cute_flash_gated import _extrema_gate_kernel
 from test.test_cute_flash_gated import _gated_markers
 from test.test_cute_flash_gated import _hstu_args
 from test.test_cute_flash_gated import _hstu_module
-from test.test_cute_flash_gated import _jagged_inputs
 from test.test_cute_flash_gated import _poisoned_output_kernel
 from test.test_cute_flash_gated import _sigmoid_gate_kernel
 from test.test_cute_flash_gated import _with_fast_math
@@ -30,6 +29,7 @@ from helion._testing.cute_flash import APPROX_GATE_DIVISION
 from helion._testing.cute_flash import PLAIN_GATE_DIVISION
 from helion._testing.cute_flash import compile_and_run
 from helion._testing.cute_flash import gated_attention_match
+from helion._testing.cute_flash_gated import _jagged_inputs
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only

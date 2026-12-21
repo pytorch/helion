@@ -895,24 +895,29 @@ def _unload_compiled_fn(fn: CompiledConfig) -> None:
         sys.modules.pop(module_name, None)
 
 
-def _detach_error(error: BaseException) -> None:
+def _detach_error(error: BaseException, outer: BaseException | None) -> None:
     """Drop what ``error`` keeps alive of the code that raised it: the
     tracebacks along its chain, whose frames hold the host code's tensors,
     and an ``_ExtractedLaunchArgs`` in it, which holds the launch's
-    arguments (a bind error raised while handling one)."""
+    arguments (a bind error raised while handling one). Follow explicit
+    causes and implicit contexts, even those hidden by ``from None``, but
+    stop at the error the caller was handling before the attempt."""
     seen: set[int] = set()
     pending: list[BaseException] = [error]
     while pending:
         node = pending.pop()
-        if id(node) in seen:
+        if node is outer or id(node) in seen:
             continue
         seen.add(id(node))
-        node.__traceback__ = None
+        # An exception can be a frozen dataclass. Avoid its __setattr__.
+        BaseException.with_traceback(node, None)
         if isinstance(node.__cause__, _ExtractedLaunchArgs):
-            node.__cause__ = None
+            BaseException.__setattr__(node, "__cause__", None)
         if isinstance(node.__context__, _ExtractedLaunchArgs):
-            node.__context__ = None
-        pending += [link for link in (node.__cause__, node.__context__) if link]
+            BaseException.__setattr__(node, "__context__", None)
+        pending += [
+            link for link in (node.__cause__, node.__context__) if link is not None
+        ]
 
 
 def _write_error_result(
@@ -1258,6 +1263,7 @@ class PrecompileFuture:
             )
             process.daemon = True
         else:
+            outer = sys.exc_info()[1]
             try:
                 precompiler = _prepare_precompiler_for_fork(
                     fn, args, config, ctx.kernel
@@ -1279,7 +1285,7 @@ class PrecompileFuture:
                             SUPPRESSED_TRITON_CODE_MSG,
                             exc_info=True,
                         )
-                _detach_error(e)
+                _detach_error(e, outer)
                 if match_unrecoverable_runtime_error(e):
                     raise
                 if (
