@@ -15206,6 +15206,12 @@ class TestTritonReductionHeuristic(TestCase):
         # for the warps of 4096 elements, not of 256.
         seed = self._meta_seed(softmax, (64, 16, 256))
         self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([None], 8))
+        # Eight rows of 262144 are 2**21 elements, past the 2**20 of a Triton
+        # tensor. The search offers no chunk below 8, but a config may hold one.
+        seed = self._meta_seed(row_sums, (2, 16, 262144))
+        self.assertEqual(seed["reduction_loops"], [4])
+        seed = self._meta_seed(row_sums, (2, 16, 524288))
+        self.assertEqual(seed["reduction_loops"], [2])
         # Two full slices of one extent share one reduction dim, which does not
         # roll: the seed has no chunk to choose and keeps the whole tile.
         seed = self._meta_seed(softmax, (16, 512, 512))
@@ -15268,6 +15274,34 @@ class TestTritonReductionHeuristic(TestCase):
                 2 * 4 * loops[1] * blocks[1],
                 TritonReductionHeuristic.NORMAL_LIVE_BUDGET,
             )
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_kept_axis_fits_the_budget_beside_a_root_past_it(self) -> None:
+        # The last root holds two tiles of 1 MiB whatever the chunks. The 512
+        # kept rows of the copy are within their default chunk, the whole axis,
+        # so nothing held them to the budget but the peak, which that root
+        # sets: they grew to 2 MiB, and int8 rows to 2**21 elements a tile.
+        def three_roots(
+            x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty_like(y)
+            other = torch.empty_like(z)
+            for tile_m in hl.tile(x.size(0)):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=1):
+                dst[tile_k, :, :] = y[tile_k, :, :]
+            for tile_i, tile_j in hl.tile(
+                [z.size(0), z.size(1)], block_size=[256, 1024]
+            ):
+                other[tile_i, tile_j] = z[tile_i, tile_j] * 2
+            return sums, dst, other
+
+        seed = self._meta_seed(three_roots, (1024, 128), (2, 512, 4096), (256, 1024))
+        # One fp32 tile of 8 rows of 4096 is 128 KiB.
+        self.assertEqual(seed["reduction_loops"], [None, 8])
 
     @pytest.mark.cpu_only
     @onlyBackends(["triton"])

@@ -11754,7 +11754,7 @@ these labelled lines.
   reduction seed (`TritonReductionHeuristic`) is the autotune-off default
   and sizes such an axis, three forms: a kernel that
   `DeviceIRAnalysis.kernel_resizes_copied_axes` does not pass; a tile that
-  is past the limit at a chunk of 8; and, with dynamic shapes, a later
+  is past the limit at a chunk of 2; and, with dynamic shapes, a later
   call of a binding with wider rows than the call that seeded it.
 - What is wrong: the default keeps such an axis whole up to 4096 elements,
   whatever the other dims of its tile hold, and Triton refuses a tensor of
@@ -11776,9 +11776,8 @@ these labelled lines.
   - A second store beside the first, `flags[tile, :] = 1.0` into another
     allocation: the live tiles do not show the region of a constant store,
     so the seed keeps the default chunk.
-  - `x` of 2 x 16 x 262144: the seed's least chunk is 8, and 8 rows are
-    2**21 elements. At `reduction_loops [4]` the kernel compiles and is
-    right.
+  - `x` of 2 x 16 x 1048576: the seed rolls the axis at 2, the least
+    chunk a config holds, and 2 rows are 2**21 elements.
   - Dynamic shapes, a first call with `x` of 8 x 512 x 16 and a second
     with 8 x 512 x 4096: the seed of the first call, which keeps the 512
     rows whole, serves the second.
@@ -11800,11 +11799,10 @@ these labelled lines.
     `rolled-sweep-interleaves-overlapping-views` waits for, and for a
     constant or broadcast store, a prefetch or an atomic, live tiles that
     record their regions.
-  - A chunk below 8 is outside the search space: the fragment of a
-    reduction loop starts at 8 (`ReductionLoopSpec._flat_fragment`), and
-    `ConfigGeneration.flatten` refuses a seed that holds 4 ("Invalid value
-    for reduction loop 8 <= 4 <= 16"). Lowering it changes the search
-    space of every kernel with a rolled reduction, on every backend.
+  - Rows of more than 2**19 elements take a chunk of 1, which no config
+    holds (`ReductionLoopSpec._normalize` raises it to 8, and the looped
+    reduction rejects a block of 1), or a roll of the reduced axis, for
+    which the roller gives the kernel no slot beside the kept one.
   - A seed is sized for the extents of the call that binds it. Sizing it
     for every later call takes a bound on the other dims of the tile, or
     a binding keyed on them, which splits the bindings of kernels that

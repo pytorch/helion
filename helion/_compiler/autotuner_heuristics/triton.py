@@ -5355,6 +5355,29 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         return peak_bytes
 
     @classmethod
+    def _reduction_widest_tile_numel(
+        cls,
+        env: CompileEnvironment,
+        candidate: _ReductionCandidate,
+        spanning: int,
+    ) -> int:
+        """Return the most elements that one live tile over the axis
+        ``spanning`` holds."""
+        kf = env.config_spec.reduction_kernel_fact
+        assert kf is not None
+        block_of = cls._reduction_candidate_block_map(env, candidate)
+        return max(
+            (
+                TritonH100MatmulHeuristic._resolve_tile_bytes(tile, block_of)
+                // max(1, tile.itemsize)
+                for step in kf.live_tile_steps
+                for tile in step
+                if tile.kind != "global" and spanning in tile.dim_block_ids
+            ),
+            default=0,
+        )
+
+    @classmethod
     def _reduction_launch_waves(
         cls,
         env: CompileEnvironment,
@@ -5931,6 +5954,22 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 copied[block_id] = value
             return make_candidate(candidate_blocks, widths, copied)
 
+        # The search offers no chunk below 8, but a config may hold 4 or 2
+        # (``ReductionLoopSpec._normalize``), and a tile that is past the
+        # backend's element limit at 8 needs one to compile.
+        max_numel = env.backend.max_tensor_numel
+        for block_id in sorted(copied_extents):
+            while (
+                max_numel is not None
+                and candidate.rolled_width(block_id) > 2
+                and cls._reduction_widest_tile_numel(env, candidate, block_id)
+                > max_numel
+            ):
+                candidate = with_axis(
+                    candidate, block_id, candidate.rolled_width(block_id) // 2
+                )
+            reduction_floors[block_id] = candidate.rolled_width(block_id)
+
         # The copied axes that are grown against their own tiles (below).
         sized_alone: set[int] = set()
 
@@ -5947,10 +5986,16 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             while current < maximum:
                 value = min(maximum, current * 2)
                 trial = with_axis(candidate, block_id, value)
-                if block_id in sized_alone:
+                if block_id in copied_extents:
+                    # A copied axis answers for the steps that span it, and
+                    # not for a peak that another root sets: grown up to
+                    # that, its tile could pass the element limit.
                     fits = (
                         cls._reduction_peak_live_bytes(
-                            env, trial, spanning=block_id, part="over"
+                            env,
+                            trial,
+                            spanning=block_id,
+                            part="over" if block_id in sized_alone else "all",
                         )
                         <= cls.NORMAL_LIVE_BUDGET
                     )
@@ -5981,10 +6026,10 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             if block_id not in fixed_reduction_ids:
                 grow(block_id, reduction_maximums[block_id])
         # A step whose other tiles reach the budget is past it whatever the
-        # chunk of a copied axis, and every wider chunk raises its peak: grown
-        # against the step, the axis would stay at its floor, 512 trips for a
-        # 4096-wide copy. Such an axis is sized by its own tiles, and
-        # ``wide_copies_fit`` holds it to its default chunk.
+        # chunk of a copied axis: grown against the step, the axis would stay
+        # at its floor, 512 trips for a 4096-wide copy. Such an axis is sized
+        # by its own tiles, and ``wide_copies_fit`` holds it to its default
+        # chunk.
         sized_alone.update(
             block_id
             for block_id in copied_extents
