@@ -5326,11 +5326,11 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         env: CompileEnvironment,
         candidate: _ReductionCandidate,
         spanning: int | None = None,
-        beside: bool = False,
+        part: Literal["all", "over", "beside"] = "all",
     ) -> int:
         """Return peak register-live bytes across the complete timeline, or
         across the steps with a tile that spans the axis ``spanning``: of all
-        their tiles, or with ``beside`` of those that do not span it."""
+        their tiles, of those ``over`` the axis, or of those ``beside`` it."""
         kf = env.config_spec.reduction_kernel_fact
         assert kf is not None
         block_of = cls._reduction_candidate_block_map(env, candidate)
@@ -5338,9 +5338,12 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         for step in kf.live_tile_steps:
             tiles = [tile for tile in step if tile.kind != "global"]
             if spanning is not None:
-                if not any(spanning in tile.dim_block_ids for tile in tiles):
+                over = [tile for tile in tiles if spanning in tile.dim_block_ids]
+                if not over:
                     continue
-                if beside:
+                if part == "over":
+                    tiles = over
+                elif part == "beside":
                     tiles = [
                         tile for tile in tiles if spanning not in tile.dim_block_ids
                     ]
@@ -5867,14 +5870,22 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             copied_extents[block_id] = loop.size_hint
             copied_widths[block_id] = min(8, full_width)
             reduction_floors[block_id] = copied_widths[block_id]
-            # A symbolic extent is seeded from the hint of the first call, and
-            # the seed serves every later size: a whole axis (None) is then as
-            # wide as that call's extent. Where the default bounds the chunk,
-            # the widest chunk short of the hinted extent keeps it bounded.
-            bounded = default_chunk is not None and not isinstance(
-                env.block_sizes[block_id].size, int
+            # A chunk past the default is sized for the extents of this call.
+            # Where an extent of a tile over the axis is symbolic (its own, or
+            # that of another untiled axis), the seed serves later calls with
+            # other extents, so the chunk stays within the default.
+            symbolic = any(
+                other is not None
+                and other not in slot_of
+                and not isinstance(env.block_sizes[other].size, int)
+                for step in kf.live_tile_steps
+                for tile in step
+                if block_id in tile.dim_block_ids
+                for other in (block_id, *tile.dim_block_ids)
             )
-            reduction_maximums[block_id] = full_width // 2 if bounded else full_width
+            reduction_maximums[block_id] = (
+                default_widths[block_id] if symbolic else full_width
+            )
         raw_rolled_extents = raw_reduction_extents | copied_extents
 
         def wide_copies_fit(current: _ReductionCandidate) -> bool:
@@ -5920,6 +5931,9 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 copied[block_id] = value
             return make_candidate(candidate_blocks, widths, copied)
 
+        # The copied axes that are grown against their own tiles (below).
+        sized_alone: set[int] = set()
+
         def grow(
             block_id: int,
             maximum: int,
@@ -5933,15 +5947,21 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             while current < maximum:
                 value = min(maximum, current * 2)
                 trial = with_axis(candidate, block_id, value)
-                current_peak = cls._reduction_peak_live_bytes(env, candidate)
-                trial_peak = cls._reduction_peak_live_bytes(env, trial)
-                if not (
-                    trial_peak <= cls.NORMAL_LIVE_BUDGET
-                    or (
+                if block_id in sized_alone:
+                    fits = (
+                        cls._reduction_peak_live_bytes(
+                            env, trial, spanning=block_id, part="over"
+                        )
+                        <= cls.NORMAL_LIVE_BUDGET
+                    )
+                else:
+                    current_peak = cls._reduction_peak_live_bytes(env, candidate)
+                    trial_peak = cls._reduction_peak_live_bytes(env, trial)
+                    fits = trial_peak <= cls.NORMAL_LIVE_BUDGET or (
                         current_peak > cls.NORMAL_LIVE_BUDGET
                         and trial_peak <= current_peak
                     )
-                ) or not wide_copies_fit(trial):
+                if not fits or not wide_copies_fit(trial):
                     break
                 candidate = trial
                 current = value
@@ -5960,27 +5980,19 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         for block_id in sorted(descriptors_by_block, key=reduction_order_key):
             if block_id not in fixed_reduction_ids:
                 grow(block_id, reduction_maximums[block_id])
-        # A step whose other tiles are past the budget stays past it whatever
-        # the chunk of a copied axis: a smaller chunk relieves nothing there
-        # and adds iterations. Such an axis keeps its default chunk.
-        for block_id in sorted(copied_extents):
-            if (
-                cls._reduction_peak_live_bytes(
-                    env, candidate, spanning=block_id, beside=True
-                )
-                > cls.NORMAL_LIVE_BUDGET
-            ):
-                del copied_extents[block_id], raw_rolled_extents[block_id]
-                del reduction_floors[block_id], reduction_maximums[block_id]
-                candidate = make_candidate(
-                    list(candidate.block_sizes),
-                    dict(candidate.reduction_widths),
-                    {
-                        copied_id: width
-                        for copied_id, width in candidate.copied_widths
-                        if copied_id != block_id
-                    },
-                )
+        # A step whose other tiles reach the budget is past it whatever the
+        # chunk of a copied axis, and every wider chunk raises its peak: grown
+        # against the step, the axis would stay at its floor, 512 trips for a
+        # 4096-wide copy. Such an axis is sized by its own tiles, and
+        # ``wide_copies_fit`` holds it to its default chunk.
+        sized_alone.update(
+            block_id
+            for block_id in copied_extents
+            if cls._reduction_peak_live_bytes(
+                env, candidate, spanning=block_id, part="beside"
+            )
+            >= cls.NORMAL_LIVE_BUDGET
+        )
         for block_id in sorted(copied_extents):
             grow(block_id, reduction_maximums[block_id])
 

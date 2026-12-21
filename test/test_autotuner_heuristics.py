@@ -15428,11 +15428,9 @@ class TestTritonReductionHeuristic(TestCase):
     @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
-    def test_symbolic_copied_axis_keeps_a_bounded_chunk(self) -> None:
-        # Two rows of 8192 fit the budget whole. With dynamic shapes the seed
-        # of this call serves every later size, and a whole row is as wide as
-        # the call's: 2**21 elements would not compile. The default bounds the
-        # chunk of such an axis, and so does the seed.
+    def test_symbolic_extent_holds_the_copied_chunk_to_its_default(self) -> None:
+        # With dynamic shapes the seed of this call serves every later size, so
+        # a chunk sized for this call's extents does not pass the default one.
         def into_allocation(
             x: torch.Tensor, y: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -15444,23 +15442,42 @@ class TestTritonReductionHeuristic(TestCase):
                 dst[tile_k, :] = y[tile_k, :] * 2
             return sums, dst
 
+        def row_sums(x: torch.Tensor) -> torch.Tensor:
+            a, b, _ = x.shape
+            out = torch.empty([a, b], device=x.device, dtype=x.dtype)
+            for tile in hl.tile(a):
+                out[tile, :] = x[tile, :, :].sum(-1)
+            return out
+
+        # Two rows of 8192 fit the budget whole, and whole a row is as wide as
+        # the call's: 2**21 elements of a later call would not compile.
         seed = self._meta_seed(into_allocation, (1024, 128), (2, 8192))
         self.assertEqual(seed["reduction_loops"], [None, None])
         seed = self._meta_seed(
             into_allocation, (1024, 128), (2, 8192), static_shapes=False
         )
         self.assertEqual(seed["reduction_loops"], [None, 4096])
+        # 16384 rows of 2 elements fit the budget. A later call with rows of
+        # 128 elements would load 2**21 at that chunk.
+        seed = self._meta_seed(row_sums, (8, 32768, 2))
+        self.assertEqual(seed["reduction_loops"], [16384])
+        seed = self._meta_seed(row_sums, (8, 32768, 2), static_shapes=False)
+        self.assertEqual(seed["reduction_loops"], [4096])
+        # A chunk below the default is as safe at a later size.
+        seed = self._meta_seed(row_sums, (8, 512, 4096), static_shapes=False)
+        self.assertEqual(seed["reduction_loops"], [8])
 
     @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
-    def test_copied_axis_beside_tiles_past_the_budget_keeps_the_default_chunk(
+    def test_copied_axis_beside_tiles_past_the_budget_is_sized_by_its_own(
         self,
     ) -> None:
         # The 65536-wide row of ``x`` is 256 KiB, is not rolled, and is live
-        # with the row of ``y``: no chunk of ``y`` brings the step within the
-        # budget. At the floor of 8 the copy took 512 trips and the kernel 18
-        # times as long on a B200.
+        # with the row of ``y``: the step is past the budget whatever the chunk
+        # of ``y``, and every wider chunk raises its peak. Grown against the
+        # step, the chunk stayed at its floor of 8: 512 trips for the copy, and
+        # 18 times the time on a B200. The tiles of ``y`` alone fit the budget.
         def scale_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             out = torch.empty_like(y)
             for tile in hl.tile(x.size(0)):
@@ -15479,10 +15496,24 @@ class TestTritonReductionHeuristic(TestCase):
                 dst[tile, :] = wide * 2
             return out, dst
 
+        def row_sums_beside_a_row(x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+            a, b, _ = x.shape
+            out = torch.empty([a, b], device=x.device, dtype=x.dtype)
+            for tile in hl.tile(a):
+                rows = x[tile, :, :]
+                wide = z[tile, :].sum(-1)
+                out[tile, :] = rows.sum(-1) + wide[:, None]
+            return out
+
         seed = self._meta_seed(scale_rows, (1024, 65536), (1024, 4096))
         self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([None], 32))
+        # Such an axis does not pass its default chunk, here 4096 of 8192.
         seed = self._meta_seed(normalize_beside_copy, (64, 32768), (64, 8192))
         self.assertEqual((seed["reduction_loops"], seed["num_warps"]), ([4096], 32))
+        # Its own tiles still bound it: whole, the 512 kept rows of 4096 would
+        # be 2**21 elements, which Triton refuses.
+        seed = self._meta_seed(row_sums_beside_a_row, (8, 512, 4096), (8, 65536))
+        self.assertEqual(seed["reduction_loops"], [8])
         # A row of ``x`` within the budget leaves the copy its share of it.
         seed = self._meta_seed(scale_rows, (1024, 32768), (1024, 65536))
         self.assertEqual(seed["reduction_loops"], [16384])
