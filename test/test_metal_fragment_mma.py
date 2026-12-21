@@ -1540,6 +1540,125 @@ class TestFragmentMixedFloats(unittest.TestCase):
 
 
 @_requires_mps
+class TestFragmentNativeDtypeAndFoldSplit(unittest.TestCase):
+    """Non-natural 8x8 16-bit operand fragments (``metal_fragment_native_dtype``)
+    and K-split additive folded tile products on the Apple GPU against float64."""
+
+    def test_native_dtype_half_and_bfloat(self) -> None:
+        """Few-row computed-rhs matmuls in half and bfloat with
+        ``metal_fragment_native_dtype=True`` emit 16-bit 8x8 fragments in
+        fragment-by-fragment order and match float64."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def deq_mm(x: torch.Tensor, w: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    deq = w[tile_n, tile_k].to(x.dtype) * sc[tile_n, None]
+                    acc = torch.addmm(acc, x[tile_m, tile_k], deq.T)
+                out[tile_m, tile_n] = acc
+            return out
+
+        torch.manual_seed(0)
+        for dtype, msl_t in ((torch.float16, "half"), (torch.bfloat16, "bfloat")):
+            with self.subTest(dtype=dtype), fragment_atom(False):
+                x = torch.randn(8, 256, device=DEVICE).to(dtype)
+                w = torch.randint(-8, 8, (64, 256), dtype=torch.int8, device=DEVICE)
+                sc = (torch.rand(64, device=DEVICE) * 0.5 + 0.1).to(dtype)
+                ref = x.cpu().double() @ (
+                    (w.cpu().to(dtype) * sc.cpu()[:, None]).double().T
+                )
+                cfg = fragment_config(
+                    [8, 32, 64],
+                    num_warps=2,
+                    metal_fragment_native_dtype=True,
+                )
+                out, msl = _run(deq_mm, (x, w, sc), cfg)
+                self.assertIn(f"simdgroup_matrix<{msl_t}, 8, 8> _frag_a[", msl)
+                self.assertIn(f"simdgroup_matrix<{msl_t}, 8, 8> _frag_b0[", msl)
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-4 * ref.abs().max().item(), rtol=0
+                )
+
+    def test_additive_fold_k_split(self) -> None:
+        """Per-group affine 4-bit quantized linear written as an additive
+        folded ``hl.dot`` over exact FP16 codes and activations, split across
+        4 SIMD groups with ``metal_fragment_native_dtype=True``: matches
+        float64 on random weights, non-zero seed, and overflowing-bias zero
+        groups (sc=8192, off=-8, q=8)."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def affine_fold(
+            xq: torch.Tensor,
+            s: torch.Tensor,
+            xsum: torch.Tensor,
+            w16: torch.Tensor,
+            sc: torch.Tensor,
+            off: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = xq.size()
+            n = w16.size(0)
+            gs = k // sc.size(0)
+            out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.full([tile_m, tile_n], 0.25, dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    word = w16[tile_n, tile_k.index // 4].to(torch.int32)
+                    q = ((word >> ((tile_k.index % 4) * 4)[None, :]) & 0xF).to(
+                        torch.float16
+                    )
+                    d = hl.dot(xq[tile_m, tile_k], q.T, out_dtype=torch.float32)
+                    g = tile_k.begin // gs
+                    scg = sc[g, tile_n].to(torch.float32)
+                    bias = off[g, tile_n].to(torch.float32) * scg
+                    xs = xsum[tile_m, tile_k.begin // 128]
+                    acc = acc + (d * scg[None, :] + xs[:, None] * bias[None, :])
+                out[tile_m, tile_n] = acc * s[tile_m][:, None]
+            return out
+
+        m, n, k, gs = 8, 64, 512, 256
+        g = torch.Generator().manual_seed(0)
+        groups = k // gs
+        codes = torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=g)
+        sc = (torch.rand(groups, n, generator=g) * 0.004 + 0.001).half()
+        off = (-torch.rand(groups, n, generator=g) * 15).half()
+        # Include an accepted zero group whose off * sc (-65536) overflows FP16.
+        codes[0, : gs // 2] = 0x88
+        sc[0, 0] = 8192.0
+        off[0, 0] = -8.0
+        q = torch.stack((codes & 15, codes >> 4), -1).reshape(n, groups, gs)
+        w = (
+            (q.double() + off.T[..., None].double()) * sc.T[..., None].double()
+        ).flatten(1)
+        xq = torch.randint(-127, 128, (m, k), generator=g).half()
+        s = torch.rand(m, generator=g) * 0.02 + 0.005
+        xsum = xq.float().reshape(m, k // 128, 128).sum(-1).contiguous()
+        ref = (xq.double() @ w.T + 0.25) * s.double()[:, None]
+
+        with fragment_atom(False):
+            cfg = fragment_config(
+                [8, 32, 128],
+                num_warps=4,
+                metal_fragment_native_dtype=True,
+            )
+            out, msl = _run(
+                affine_fold,
+                tuple(
+                    t.to(DEVICE)
+                    for t in (xq, s, xsum, codes.view(torch.int16), sc, off)
+                ),
+                cfg,
+            )
+            self.assertIn("simdgroup_matrix<half, 8, 8> _frag_a[", msl)
+            self.assertIn("simdgroup_matrix<half, 8, 8> _frag_b0[", msl)
+            self.assertIn("_frag_split[", msl)
+            torch.testing.assert_close(out.cpu().double(), ref, atol=1e-5, rtol=1e-5)
+
+
+@_requires_mps
 @unittest.skipUnless(
     sys.platform == "darwin"
     and torch.backends.mps.is_available()

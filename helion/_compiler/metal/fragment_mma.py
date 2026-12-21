@@ -118,6 +118,7 @@ from .mpp_matmul import Graphs
 from .mpp_matmul import MppGroup
 from .mpp_matmul import MppPlan
 from .mpp_matmul import View
+from .mpp_matmul import _few_rows
 from .mpp_matmul import assigned_names
 from .mpp_matmul import call_name
 from .mpp_matmul import current_plan
@@ -142,6 +143,7 @@ from .operand_elements import OperandRecomputable
 from .operand_elements import clamp_past_end
 from .operand_elements import element_body
 from .operand_elements import emit_split_adds
+from .operand_elements import is_additive_fold
 from .operand_elements import keyword
 from .operand_elements import offset_fact
 from .operand_elements import parse_expr
@@ -446,13 +448,18 @@ def nax_available() -> bool:
     return CompileEnvironment.current().device.type == "mps" and fast_half_inputs()
 
 
+def same_16bit_operands(group: MppGroup) -> bool:
+    """Whether ``group``'s two operands share ``float16`` or ``bfloat16``."""
+    return group.lhs.dtype == group.rhs.dtype and group.lhs.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    )
+
+
 def nax_operands(groups: Iterable[MppGroup]) -> bool:
     """Whether each of ``groups`` has operands both half or both bfloat,
     the cooperative tensors' types the 16x16 atom runs fast."""
-    return all(
-        g.lhs.dtype == g.rhs.dtype and g.lhs.dtype in (torch.float16, torch.bfloat16)
-        for g in groups
-    )
+    return all(same_16bit_operands(g) for g in groups)
 
 
 def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
@@ -749,7 +756,9 @@ def column_loops(plan: MppPlan) -> frozenset[int]:
     origins = HostFunction.current().expr_to_origin
     loops: set[int] = set()
     for group in plan.by_matmul.values():
-        if not group.levels:
+        if not group.levels and not (
+            group.fold is not None and is_additive_fold(group.fold)
+        ):
             continue
         for operand in (group.lhs, group.rhs):
             if operand.view is None:
@@ -1259,28 +1268,26 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
     operand fragments' element type.  A chained side reads its source's
     fragments a K step at a time, in order, and a tile side loads them so
     (:func:`tile_side`); such a run's operand fragments hold the operands'
-    own type (half or bfloat) when both operands have it; any other run
-    keeps the order :func:`emit_fragment_run` describes and float
-    fragments.  Operands of two float dtypes (``mpp_matmul._check_dtypes``)
-    take float fragments, which hold either operand's values exactly, so
-    each product and the float accumulation are those of a mixed MMA.  A
-    16x16 atom's run takes K in order, so a lane's four adjacent elements
-    of a fragment that run along K are adjacent K positions (two apart over
-    a K held as two parts whose lanes build their own B elements, whose
-    order ``FragmentAtom.side_decls``' ``kperm`` permutes, :func:`_kperm`),
-    and holds the operands' type (:func:`nax_refusal`),
-    the cooperative tensors' input type, which their values take exactly."""
+    own type (half or bfloat) when both operands have it.  Any other 8x8 run
+    keeps the K order :func:`emit_fragment_run` describes and float fragments
+    by default, or holds matching half or bfloat operands in their own
+    16-bit fragment type under ``metal_fragment_native_dtype``.  Operands of
+    two float dtypes (``mpp_matmul._check_dtypes``) take float fragments,
+    which hold either operand's values exactly, so each product and the float
+    accumulation are those of a mixed MMA.  A 16x16 atom's run takes K in
+    order, so a lane's four adjacent elements of a fragment that run along K
+    are adjacent K positions (two apart over a K held as two parts whose
+    lanes build their own B elements, whose order
+    ``FragmentAtom.side_decls``' ``kperm`` permutes, :func:`_kperm`), and
+    holds the operands' type (:func:`nax_refusal`), the cooperative tensors'
+    input type, which their values take exactly."""
     natural = (
         atom.nax
         or any(o.elements is not None for o in (group.lhs, group.rhs))
         or any(tile_side(group, side) for side in (0, 1))
     )
     element = "float"
-    if (
-        natural
-        and group.lhs.dtype == group.rhs.dtype
-        and group.lhs.dtype in (torch.float16, torch.bfloat16)
-    ):
+    if (natural or current_plan().native_fragment_dtype) and same_16bit_operands(group):
         element = CompileEnvironment.current().backend.dtype_str(group.lhs.dtype)
     return natural, element
 
@@ -1535,13 +1542,22 @@ def _chain_name(
     return code.args[0].id
 
 
+def _loop_owner(group: MppGroup) -> object:
+    """The K loop node ``group`` accumulates in (its fold's for a folded
+    per-tile product)."""
+    if group.levels:
+        return group.levels[0].owner
+    assert group.fold is not None
+    return group.fold.levels[0].owner
+
+
 def _loop_fragments(cg: GenerateAST, group: MppGroup) -> int:
     """The accumulator fragments of the fragment groups of ``group``'s K
     loop, its own included: what a split's combine adds."""
-    loop = group.levels[0].owner
+    loop = _loop_owner(group)
     total = 0
     for other in current_plan().by_matmul.values():
-        if other.levels[0].owner is loop:
+        if _loop_owner(other) is loop:
             m, n, _ = static_tile(cg, (other.m_block, other.n_block, other.k_block))
             m, n = op_dims(other, m, n, cg)
             total += (m // 8) * (n // 8)
@@ -4658,12 +4674,19 @@ def emit_split_combine(
     the loop's ``runs`` update) into the first's (``emit_split_adds``): a
     lane's two elements of each 8x8 fragment, or each of its elements of
     the 16x16 atom's accumulator, then refilled with 0."""
+    fold_by_gid = {
+        state.coop_group[name][0]: name
+        for name in state.coop_fold
+        if name in state.coop_group
+    }
     fragments: list[str] = []
     for run in runs:
         assert isinstance(run.iter, ast.Call)
         acc = run.iter.args[0]
         assert isinstance(acc, ast.Name)
         root = state.coop[acc.id]
+        if root in state.coop_group:
+            root = fold_by_gid.get(state.coop_group[root][0], root)
         rows, cols, _ = _grid(state, root)
         # The 16x16 atom's accumulator is a lane's elements, two per unit.
         held = [f"{root}[{i}]" for i in range((1 + state.nax) * rows * cols)]
@@ -4719,13 +4742,23 @@ def fragment_acc_keywords(
     ``by_fragment=True`` for a few-row group (``_Operand.few_rows``)."""
     atom = plan_atom(cg)
     grid = fragment_grid(group, m, n, k, atom)
-    # A few-row group's runs order their MMAs fragment by fragment
-    # (:func:`_emit_by_fragment`): the case that order was measured in.  A
-    # transposed group whose activation is already a float32 view keeps the
-    # step order, though the overlap the order buys doesn't depend on it.
-    by_fragment = ", by_fragment=True" if group.lhs.few_rows else ""
-    rows, cols, flipped = grid
     plan = current_plan()
+    # A few-row group's runs order their MMAs fragment by fragment
+    # (:func:`_emit_by_fragment`): the case that order was measured in, and
+    # under ``metal_fragment_native_dtype`` on the 8x8 atom for native 16-bit
+    # few-row views beside a computed rhs too.  A transposed group whose
+    # activation is already a float32 view keeps the step order, though the
+    # overlap the order buys doesn't depend on it.
+    native_few_rows = (
+        not atom.nax
+        and plan.native_fragment_dtype
+        and transposed(group)
+        and group.lhs.view is not None
+        and same_16bit_operands(group)
+        and _few_rows(group.lhs.view)
+    )
+    by_fragment = ", by_fragment=True" if group.lhs.few_rows or native_few_rows else ""
+    rows, cols, flipped = grid
     return (
         f", fragment={(rows, cols, flipped, plan.row_split, int(atom.nax))!r}"
         f"{by_fragment}"

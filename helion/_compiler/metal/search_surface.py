@@ -82,6 +82,16 @@ METAL_FRAGMENT_STAGE = "metal_fragment_stage"
 #: off, the default, as before the key.
 METAL_FRAGMENT_SHARE = "metal_fragment_share"
 
+#: Whether an 8x8 fragment run whose operands share a 16-bit float dtype
+#: (``float16`` or ``bfloat16``) keeps that dtype in its operand fragments
+#: (``simdgroup_matrix<half/bfloat, 8, 8>``) and uses fragment-by-fragment MMA
+#: order on few-row transposed views (``fragment_mma.run_form``) even when the
+#: run is neither chained nor staged: halves fragment register footprint and
+#: matches the operands' dtype without changing precision (the accumulator
+#: stays ``float32``).  Off, the default, keeps ``simdgroup_float8x8`` on
+#: non-natural 8x8 runs, as before the key.
+METAL_FRAGMENT_NATIVE_DTYPE = "metal_fragment_native_dtype"
+
 #: How an ``hl.barrier()`` between two roots orders them where each phase-1
 #: tile reads only its own tile's phase-0 results (``tile_completion.py``):
 #: ``"per_tile"``, the default, runs a tile's phase-1 task in the phase-0
@@ -284,6 +294,10 @@ class MetalKernelFacts:
     #: (``fragment_mma.nax_refusal``): the GPU runs it and each group's
     #: operands are both half or both bfloat, so the tiles decide.
     fragment_nax: bool = False
+    #: Whether a fragment matmul has matching 16-bit float operands
+    #: (``float16`` or ``bfloat16``) on a non-chained run, which
+    #: ``metal_fragment_native_dtype`` can hold in 16-bit 8x8 fragments.
+    fragment_native_dtype: bool = False
     #: The tunable tiles of each device loop, the grid's first (empty when it
     #: has none), when the kernel's matmuls lower on MPP's cooperative ops or
     #: on fragments, whose launches take whole SIMD groups (:func:`fit_threads`),
@@ -402,6 +416,11 @@ def metal_fragment_stage(config: Mapping[str, object]) -> bool:
 def metal_fragment_share(config: Mapping[str, object]) -> bool:
     """The config's ``metal_fragment_share``, False when it has none."""
     return config.get(METAL_FRAGMENT_SHARE, False) is True
+
+
+def metal_fragment_native_dtype(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_fragment_native_dtype``, False when it has none."""
+    return config.get(METAL_FRAGMENT_NATIVE_DTYPE, False) is True
 
 
 def metal_fragment_row_split(config: Mapping[str, object]) -> int:
@@ -1104,6 +1123,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_ROW_SPLIT,
             METAL_FRAGMENT_STAGE,
             METAL_FRAGMENT_SHARE,
+            METAL_FRAGMENT_NATIVE_DTYPE,
             METAL_BARRIER,
             METAL_LANE_WALK,
             METAL_MPP_STAGE_NIBBLES,
@@ -1124,7 +1144,9 @@ class MetalSearchSurface(BackendSearchSurface):
         fragment grids' rows; ``metal_fragment_stage`` where a fragment
         operand is a device view a threadgroup tile can hold;
         ``metal_fragment_share`` where every matmul's computed rhs can be
-        shared on the 16x16 atom; ``metal_barrier`` where an
+        shared on the 16x16 atom; ``metal_fragment_native_dtype`` where a
+        non-chained fragment matmul's operands share float16 or bfloat16;
+        ``metal_barrier`` where an
         ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
         a reduction's row is wider than its threads and narrow enough to
         walk in lanes (:func:`lane_walk_blocks`); ``metal_blocked_slices``
@@ -1181,6 +1203,8 @@ class MetalSearchSurface(BackendSearchSurface):
             # On the 16x16 atom only (``fragment_mma._share_tile``), and where
             # SIMD groups can split the rows.
             fields[METAL_FRAGMENT_SHARE] = EnumFragment((False, True))
+        if facts.fragment_native_dtype:
+            fields[METAL_FRAGMENT_NATIVE_DTYPE] = EnumFragment((False, True))
         return fields
 
     def flatten_missing_field_default(
@@ -1231,6 +1255,8 @@ class MetalSearchSurface(BackendSearchSurface):
             config.config.pop(METAL_FRAGMENT_STAGE, None)
         if not metal_fragment_share(config.config):
             config.config.pop(METAL_FRAGMENT_SHARE, None)
+        if not metal_fragment_native_dtype(config.config):
+            config.config.pop(METAL_FRAGMENT_NATIVE_DTYPE, None)
         stages = config.config.get("range_num_stages", [])
         assert isinstance(stages, list)
         if not any(stages):
@@ -1321,7 +1347,9 @@ class MetalSearchSurface(BackendSearchSurface):
         with and without loading its K loops' operands a tile ahead where it
         can (``range_num_stages`` slots), on one SIMD group per threadgroup
         and, where its K loops split, on :data:`SPLIT_SEED` SIMD groups
-        splitting them.  The scalar contraction needs no seed: the search
+        splitting them, plus ``metal_fragment_native_dtype=True`` seeds on
+        non-NAX kernels with matching 16-bit fragment operands.  The scalar
+        contraction needs no seed: the search
         draws it from ``metal_matmul`` as it draws the others.
 
         A slow kernel's budget can cut the initial population after a few
@@ -1363,6 +1391,15 @@ class MetalSearchSurface(BackendSearchSurface):
             seeds.append(
                 Config(metal_matmul="fragment", num_warps=1, metal_fragment_hoist=True)
             )
+        if facts.fragment_native_dtype and not facts.fragment_nax:
+            for num_warps in splits:
+                seeds.append(
+                    Config(
+                        metal_matmul="fragment",
+                        num_warps=num_warps,
+                        metal_fragment_native_dtype=True,
+                    )
+                )
         return [*seeds, *lane_walk]
 
     def _lane_walk_seed(self, config_spec: ConfigSpec) -> list[Config]:
@@ -1436,6 +1473,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_HOIST,
             METAL_FRAGMENT_STAGE,
             METAL_FRAGMENT_SHARE,
+            METAL_FRAGMENT_NATIVE_DTYPE,
             METAL_LANE_WALK,
             METAL_FLAT_THREADGROUP,
             METAL_BLOCKED_SLICES,
@@ -1465,6 +1503,7 @@ class MetalSearchSurface(BackendSearchSurface):
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
             config.pop(METAL_FRAGMENT_SHARE, None)
+            config.pop(METAL_FRAGMENT_NATIVE_DTYPE, None)
         if metal_matmul(config) == "fragment" and (
             "num_warps" not in config
             or (fix_invalid and not kernel_facts(config_spec).fragment_splits)

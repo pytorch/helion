@@ -197,7 +197,7 @@ _BASE_VALID_KEYS = """
     load_eviction_policies loop_orders matrix_instr_nonkdim maxnreg
     metal_atomic_combine metal_barrier
     metal_blocked_slices metal_flat_threadgroup metal_fragment_hoist
-    metal_fragment_row_split
+    metal_fragment_native_dtype metal_fragment_row_split
     metal_fragment_share metal_fragment_stage
     metal_lane_walk metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles
     metal_tabulate_max_entries metal_tile_stash num_ctas num_sm_multiplier num_stages
@@ -422,7 +422,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_warp_fp32_redux cute_fragment_compact_rows cute_warp_row_dot cute_warp_row_reductions cute_unroll_warp_row_sweeps cute_cooperative_selection_merge cute_spare_warp_row_prefetch cute_single_row_publication cute_parallel_row_sum cute_packed_row_publication cute_cooperative_row_norm cute_early_indexed_input cute_wide_packet_hints cute_warp_mma_warps host_tensor_descriptors
     load_cache_modifiers matrix_instr_nonkdim metal_atomic_combine metal_barrier
     metal_blocked_slices
-    metal_flat_threadgroup metal_fragment_hoist metal_fragment_row_split
+    metal_flat_threadgroup metal_fragment_hoist metal_fragment_native_dtype
+    metal_fragment_row_split
     metal_fragment_share
     metal_fragment_stage metal_lane_walk
     metal_matmul metal_mpp_stage_buffers metal_mpp_stage_nibbles metal_tabulate_max_entries
