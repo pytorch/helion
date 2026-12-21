@@ -70,8 +70,10 @@ def test_rows_past_m_read_the_last_row() -> None:
     assert "xs[((_clamped_indices_0 * 2) + " in msl
     assert "sx[_clamped_indices_0]" in msl
     assert "_g0mk" not in msl
-    # The store still writes only where M's mask holds.
-    assert "_rs_k[_er] = (mask_0);" in msl
+    # The store still writes only where M's mask holds, and stepped kernels
+    # skip _RunStore vec4 coalescing.
+    assert "if (mask_0) {\n            out[" in msl
+    assert "_rs_o" not in msl
     assert "auto mask_0 = ((tid[0] < 8) && (indices_0 < 508));" in msl
     for rows, config in ((512, STEPPED), (508, VIEW)):
         code, msl = render_code_and_msl(w4a8_rows, w4a8_rows_args(rows), config)

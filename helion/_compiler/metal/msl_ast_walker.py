@@ -125,6 +125,10 @@ class EmitState:
     _enclosing: list[set[str]] = dataclasses.field(default_factory=list)
     #: Each MPP cooperative tensor's name, or a reference alias's, to its root.
     coop: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: MPP group ids whose runs step K in registers (``_emit_step_run``): their
+    #: epilogue stores skip ``_RunStore`` vec4 coalescing, which raises register
+    #: pressure on the stepped register-file budget.
+    stepped_gids: set[int] = dataclasses.field(default_factory=set)
     #: Each cooperative root's MPP group id and its lhs, rhs and acc element
     #: types.
     coop_group: dict[str, tuple[int, tuple[str, str, str]]] = dataclasses.field(
@@ -132,6 +136,12 @@ class EmitState:
     )
     #: Each cooperative root's M and N blocks.
     coop_tile: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    #: Each grid-run cooperative root's ``(sg_m, sg_n)`` SIMD-group grid.
+    coop_grid_dims: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    #: Grid-run roots where some SIMD groups can lie wholly past M's live rows:
+    #: maps root to a SIMD-group-uniform MSL condition so idle SIMD groups skip
+    #: step/element loops while still participating in threadgroup staging.
+    coop_idle_sg: dict[str, str] = dataclasses.field(default_factory=dict)
     #: The cooperative roots whose descriptor rounds a size-1 dim up.
     coop_rounded: set[str] = dataclasses.field(default_factory=set)
     #: The folds' roots (``mpp_matmul._plan_fold``): their update loops read
@@ -939,6 +949,30 @@ def _emit_stmts(
             )
 
 
+def _idle_sg_cond(
+    m0: str,
+    block_m: int,
+    grid_m: int,
+    atom_m: int,
+    dead_rows: tuple[str, int] | None,
+) -> str | None:
+    """SIMD-group-uniform condition keeping active SIMD groups of a grid run,
+    or None when every SIMD group can hold live rows.
+
+    A SIMD group whose row origin lies past ``block_m`` (a sub-grid rounded
+    tile) or past ``dead_rows``'s static M end ``end`` (when ``end`` leaves at
+    least one full ``atom_m`` sub-tile wholly past the last tile's live rows)
+    skips its step and element loops while still joining threadgroup staging."""
+    tile_m = grid_m * atom_m
+    if block_m < tile_m:
+        return f"{m0} < {block_m}"
+    if dead_rows is not None:
+        offset, end = dead_rows
+        if end > 0 and 0 < end % tile_m <= (grid_m - 1) * atom_m:
+            return f"({offset}) + ({m0}) < {end}"
+    return None
+
+
 def _emit_coop_acc(
     name: str, call: ast.Call, parts: list[str], pad: str, state: EmitState
 ) -> None:
@@ -963,9 +997,12 @@ def _emit_coop_acc(
     )
     seed = ast.literal_eval(call.args[ACC_SEED])
     sub_tiles = next((k.value for k in call.keywords if k.arg == "grid"), None)
-    # A grid run's op covers its sub-tile, and its sub-tiles the whole tile
-    # (``mpp_registers._grid_run``): none of its elements lies past the block.
-    if (block_m, block_n) != (tm, tn) and sub_tiles is None:
+    grid_dims = ast.literal_eval(sub_tiles) if sub_tiles is not None else None
+    # A grid run's op covers its sub-tile, and its sub-tiles cover
+    # ``(grid_m * tm, grid_n * tn)``; when the block is smaller (partial-M
+    # stepped tiles), clip elements past the block.
+    covered = (tm, tn) if grid_dims is None else (grid_dims[0] * tm, grid_dims[1] * tn)
+    if (block_m, block_n) != covered:
         state.coop_rounded.add(name)
     state.coop_tile[name] = (block_m, block_n)
     state.coop_dims[name] = (tm, tn)
@@ -989,15 +1026,23 @@ def _emit_coop_acc(
         mode,
     )
     lhs, rhs, acc_dtype = dest_op.left, dest_op.right, dest_op.acc
+    rows_kw = next((k.value for k in call.keywords if k.arg == "rows"), None)
+    dead_rows: tuple[str, int] | None = None
+    if rows_kw is not None:
+        _, _, offset, end = ast.literal_eval(rows_kw)
+        dead_rows = (offset, end)
     atom = register_atom(call)
     if atom is not None:
         # An op on register operands (``mpp_registers``): one SIMD group's,
         # its destination typed by its cooperative and device inputs.
         state.register_atoms[name] = atom
-        if sub_tiles is not None:
-            state.coop_grid[name] = grid_origins(
-                state, gid, ast.literal_eval(sub_tiles), atom
-            )
+        if grid_dims is not None:
+            origins = grid_origins(state, gid, grid_dims, atom)
+            state.coop_grid[name] = origins
+            state.coop_grid_dims[name] = grid_dims
+            idle = _idle_sg_cond(origins[0], block_m, grid_dims[0], tm, dead_rows)
+            if idle is not None:
+                state.coop_idle_sg[name] = idle
         parts.extend(
             [
                 f"{pad}{atom.op_type()} _mpp_op_{gid};",
@@ -1079,10 +1124,8 @@ def _emit_coop_acc(
     state.coop_group[name] = (gid, dtypes)
     if any(k.arg == "fold" for k in call.keywords):
         state.coop_fold.add(name)
-    rows = next((k.value for k in call.keywords if k.arg == "rows"), None)
-    if rows is not None:
-        _, _, offset, end = ast.literal_eval(rows)
-        state.coop_rows[name] = (offset, end)
+    if dead_rows is not None:
+        state.coop_rows[name] = dead_rows
 
 
 def _emit_coop_materialize(
@@ -1306,6 +1349,7 @@ class _NibbleStage:
         narrow: bool = False,
         quotients: dict[str, tuple[str, int]] | None = None,
         nx: str = "_nx",
+        centered: bool = False,
     ) -> None:
         self.args, self.tile_dims, self.blocks, self.outer = (
             args,
@@ -1315,6 +1359,7 @@ class _NibbleStage:
         )
         self.views, self.whole, self.var = views, whole, var
         self.narrow = narrow
+        self.centered = centered
         #: The kernel's 32-bit quotients (``EmitState.quotients``), which the
         #: prefetch computes again at the next tile's offset as the body does.
         self.quotients = quotients or {}
@@ -1413,6 +1458,7 @@ class _NibbleStage:
             if self.narrow
             else f"{v}_src + (long)_r * {v}_row + (long)(_c * 16u)"
         )
+        zero = "0x88888888u" if self.centered else "0u"
         if all(self.whole):
             # A whole tile (``mpp_matmul.whole_dims``) has every chunk inside
             # the view, so a chunk whose base isn't 16-byte aligned reads its
@@ -1434,15 +1480,29 @@ class _NibbleStage:
             if self.versioned:
                 read = _both_versions(read, [f"    {dst} = *(device const uint4*)_p;"])
             return [
-                f"{dst} = uint4(0u);",
+                f"{dst} = uint4({zero});",
                 f"if ({v}_ok) {{",
                 f"    device const uchar* _p = {at};",
                 *read,
                 "}",
             ]
+        if self.centered:
+            byte_fill = [
+                f"            if (_k0 + 2 * _b + 1 >= {v}_k) _v = (_v & 15u) | 0x80u;",
+                "            const uint _sh = 8u * (_b % 4);",
+                (
+                    f"            {dst}[_b / 4] = "
+                    f"({dst}[_b / 4] & ~(0xffu << _sh)) | (_v << _sh);"
+                ),
+            ]
+        else:
+            byte_fill = [
+                f"            if (_k0 + 2 * _b + 1 >= {v}_k) _v &= 15u;",
+                f"            {dst}[_b / 4] |= _v << (8 * (_b % 4));",
+            ]
         return [
             "const int _k0 = (int)(_c * 32u);",
-            f"{dst} = uint4(0u);",
+            f"{dst} = uint4({zero});",
             f"if ({v}_ok && (int)_r < {v}_n && _k0 < {v}_k) {{",
             f"    device const uchar* _p = {at};",
             f"    if ({v}_vec && _k0 + 32 <= {v}_k) {{",
@@ -1451,8 +1511,7 @@ class _NibbleStage:
             "        for (int _b = 0; _b < 16; _b++) {",
             f"            if (_k0 + 2 * _b >= {v}_k) break;",
             "            uint _v = (uint)_p[_b];",
-            f"            if (_k0 + 2 * _b + 1 >= {v}_k) _v &= 15u;",
-            f"            {dst}[_b / 4] |= _v << (8 * (_b % 4));",
+            *byte_fill,
             "        }",
             "    }",
             "}",
@@ -1462,8 +1521,9 @@ class _NibbleStage:
         """Write chunk ``(_r, _c)``'s bytes ``src`` into ``tile``."""
         if self.permute:
             at = "_cl" if self.halves else "_c"
+            unpacked = f"{src}" if self.centered else f"{src} ^ 0x88888888u"
             return [
-                f"const uint4 _u = {src} ^ 0x88888888u;",
+                f"const uint4 _u = {unpacked};",
                 (
                     "threadgroup uint4* _d = reinterpret_cast<threadgroup uint4*>("
                     f"&{tile}[(_r * {self.pitch}u + {at} * 32u) / 4u]);"
@@ -1478,6 +1538,7 @@ class _NibbleStage:
                     f"&{tile}[(_r * {self.pitch}u + _c * 16u) / 4u]) = {src};"
                 )
             ]
+        shift = "" if self.centered else " ^ 0x08080808u"
         return [
             f"const uint4 _lo = {src} & 0x0f0f0f0fu;",
             f"const uint4 _hi = ({src} >> 4) & 0x0f0f0f0fu;",
@@ -1489,8 +1550,8 @@ class _NibbleStage:
                 "uint4 _e1 = ((_lo >> 16) & 0xffu) | ((_hi >> 8) & 0xff00u) | "
                 "((_lo >> 8) & 0xff0000u) | (_hi & 0xff000000u);"
             ),
-            "_e0 = ((_e0 ^ 0x08080808u) + 0x78787878u) ^ 0x80808080u;",
-            "_e1 = ((_e1 ^ 0x08080808u) + 0x78787878u) ^ 0x80808080u;",
+            f"_e0 = ((_e0{shift}) + 0x78787878u) ^ 0x80808080u;",
+            f"_e1 = ((_e1{shift}) + 0x78787878u) ^ 0x80808080u;",
             (
                 "threadgroup uint4* _d = reinterpret_cast<threadgroup uint4*>("
                 f"&{tile}[(_r * {self.pitch}u + _c * 32u) / 4u]);"
@@ -1706,6 +1767,9 @@ def _nibble_run(call: ast.Call, state: EmitState) -> _NibbleRun | None:
     assert isinstance(outers, ast.List)
     outer = outers.elts[i]
     assert isinstance(outer, ast.List)
+    centered = any(
+        k.arg == "centered" and bool(ast.literal_eval(k.value)) for k in call.keywords
+    )
     stage = _NibbleStage(
         call.args[2 + 9 * i : 11 + 9 * i],
         state.fresh(("_mpp_a", "_mpp_b")[i]),
@@ -1721,6 +1785,7 @@ def _nibble_run(call: ast.Call, state: EmitState) -> _NibbleRun | None:
         narrow=form == 3 and state.index32,
         quotients=state.quotients,
         nx=state.fresh("_nx"),
+        centered=centered,
     )
     return _NibbleRun(i, _ast_expr_to_msl(tile_name), stage, buffers, form)
 
@@ -1977,6 +2042,7 @@ def _carry_step_words(
         gid = state.coop_group[root][0]
         m0 = state.coop_grid[root][0]
         dead_rows = state.coop_rows.get(root)
+        idle_sg = state.coop_idle_sg.get(root)
     else:
         acc = next(
             (
@@ -1999,13 +2065,16 @@ def _carry_step_words(
         if acc is None or atom is None or grid is None:
             return []
         gid = int(ast.literal_eval(acc.args[0]))
-        m0 = grid_origins(state, gid, ast.literal_eval(grid), atom)[0]
+        grid_dims = ast.literal_eval(grid)
+        m0 = grid_origins(state, gid, grid_dims, atom)[0]
+        block_m = int(ast.literal_eval(acc.args[ACC_SEED - 2]))
         rows_kw = next((k.value for k in acc.keywords if k.arg == "rows"), None)
         dead_rows = (
             None
             if rows_kw is None
             else cast("tuple[str, int]", tuple(ast.literal_eval(rows_kw)[2:]))
         )
+        idle_sg = _idle_sg_cond(m0, block_m, grid_dims[0], atom.m, dead_rows)
     view = _step_view(call)
     loop_var = pipe.loop[0]
     # The view's every argument but K's origin and extent, and its outer
@@ -2032,6 +2101,8 @@ def _carry_step_words(
         subs,
         dead_rows=dead_rows,
     )
+    if idle_sg is not None:
+        gather.live.append(idle_sg)
     pipe.gather = True
     first = gather.versions(lambda al: gather.load("w", "0", al))
     declared = [*gather.declare("w")]
@@ -2469,8 +2540,10 @@ def _emit_step_run(
     assert isinstance(src, ast.Name) and src.id in state.coop
     root = state.coop[src.id]
     gid, _ = state.coop_group[root]
+    state.stepped_gids.add(gid)
     atom = state.register_atoms[root]
-    m0 = state.coop_grid[root][0]
+    m0, n0 = state.coop_grid[root]
+    _, grid_n = state.coop_grid_dims[root]
     assert nibble.side == 1
     view = _step_view(call)
     if not view[4][1]:
@@ -2480,6 +2553,9 @@ def _emit_step_run(
         )
     p = state.fresh(f"_g{gid}")
     gather = _StepGather(state, atom, *view, m0, p, dead_rows=state.coop_rows.get(root))
+    idle_sg = state.coop_idle_sg.get(root)
+    if idle_sg is not None:
+        gather.live.append(idle_sg)
     stage, tile = nibble.stage, nibble.tile
     pipe = state.nibble_pipes.get(tile)
     # The loop carries the words across its K tiles (:func:`_carry_step_words`):
@@ -2488,6 +2564,7 @@ def _emit_step_run(
     carried = pipe is not None and pipe.gather
     op = f"_mpp_op_{gid}"
     pitch, columns = stage.pitch, atom.n
+    n_off = f" + ({n0}) * {pitch}" if grid_n > 1 else ""
     b_type = (
         f"tensor<threadgroup int8_t, extents<int32_t, {STEP_K}, {columns}>, "
         "tensor_inline>"
@@ -2515,7 +2592,7 @@ def _emit_step_run(
                 *gather.load("n", f"{p}kn", aligned),
                 *gather.fill(f"{p}c", "w"),
                 (
-                    f"auto {p}b = {b_type}((threadgroup int8_t*)({tile_at}) + "
+                    f"auto {p}b = {b_type}((threadgroup int8_t*)({tile_at}){n_off} + "
                     f"{p}st * {STEP_K}, extents<int32_t, {STEP_K}, {columns}>(), "
                     f"metal::array<int32_t, 2>({{1, {pitch}}}));"
                 ),
@@ -3072,7 +3149,9 @@ def _emit_for(
     state.versioning = saved_versioning
     state.unroll_whole = saved_whole
     if tests and any(line.strip() == _PLAIN for line in lines):
-        parts.append(f"{pad}if ({' && '.join(tests)}) {{")
+        # Hinting the aligned copy hot keeps register allocation focused on it
+        # without dropping the unaligned fallback (1-2% on M5 Max at 508 rows).
+        parts.append(f"{pad}if (__builtin_expect({' && '.join(tests)}, 1)) {{")
         for aligned in (True, False):
             parts.append(f"{pad}    {header}")
             parts += [f"    {line}" for line in top + tile_top]
@@ -3310,6 +3389,8 @@ def _run_store(
         and ptr.left.id in state.tensor_types
     ):
         return None
+    if not fragment and state.coop_group[root][0] in state.stepped_gids:
+        return None
     if not fragment and _element_slots(root, state) % _STORE_RUN:
         return None
     mask = call.args[2] if len(call.args) >= 3 else None
@@ -3410,6 +3491,9 @@ def _unrolled_elements(
         # cover the unrolled slots whole.
         slots = str(_element_slots(root, state))
     lines = [f"{pad}{{", f"{pad}constexpr ushort _mpp_slots = {slots};"]
+    idle_sg = state.coop_idle_sg.get(root)
+    if idle_sg is not None:
+        lines[0] = f"{pad}if ({idle_sg}) {{"
     if runs is not None:
         # The unrolled slots a run at a time: each slot's statements in a
         # block of their own, which its skip leaves, then the run's store;

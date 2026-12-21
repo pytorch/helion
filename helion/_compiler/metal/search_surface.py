@@ -131,6 +131,10 @@ METAL_LANE_WALK = "metal_lane_walk"
 #: doesn't fit (:func:`steps_fit`) takes 1 instead.
 METAL_MPP_STAGE_NIBBLES = "metal_mpp_stage_nibbles"
 METAL_MPP_STAGE_NIBBLES_CHOICES = (0, 1, 2, 3)
+#: Valid ``metal_mpp_stage_nibbles`` values for centered unsigned 4-bit codes
+#: ``(nib - 8)``: form 2 stages raw packed bytes for hardware two's-complement
+#: ``int4b_format``, which cannot represent centered unsigned codes.
+METAL_MPP_STAGE_NIBBLES_CENTERED_CHOICES = (0, 1, 3)
 #: ``metal_mpp_stage_nibbles=3``'s op: each SIMD group's 16 rows, by a K step
 #: of 32 codes; the tile's columns are the op's N, 32 or 64, the widths it
 #: was validated at.
@@ -342,6 +346,15 @@ class MetalKernelFacts:
     #: (``mpp_matmul.nibble_stageable``): ``(m, n, k)`` blocks of each
     #: (``nibble_stage_heuristic``).
     nibble_matmuls: tuple[tuple[int, int, int], ...] = ()
+    #: For each entry of ``nibble_matmuls``: ``(m_extent, n_extent,
+    #: rows_unobserved)`` with static extents (None when dynamic), so
+    #: :func:`steps_fit` and ``nibble_stage_heuristic`` compute the exact op
+    #: dims codegen does (:func:`step_op_dims`).
+    nibble_extents: tuple[tuple[int | None, int | None, bool], ...] = ()
+    #: Whether every nibble-stageable matmul reads centered unsigned 4-bit codes
+    #: ``(nib - 8)`` rather than two's-complement ``((nib ^ 8) - 8)``, where
+    #: form 2 (raw bytes) can stage none of them.
+    nibble_centered: bool = False
     #: The reduction dims codegen can walk in lanes when they stay persistent
     #: (``MetalBackend.create_reduction_strategy``): a static extent, which
     #: fixes the lanes at codegen, and, beside other reduction dims (a padded
@@ -447,18 +460,77 @@ def metal_mpp_stage_nibbles(config: Mapping[str, object]) -> int:
     return value
 
 
+def _nibble_choices(config_spec: ConfigSpec) -> tuple[int, ...]:
+    """Allowed ``metal_mpp_stage_nibbles`` values for ``config_spec``."""
+    return (
+        METAL_MPP_STAGE_NIBBLES_CENTERED_CHOICES
+        if kernel_facts(config_spec).nibble_centered
+        else METAL_MPP_STAGE_NIBBLES_CHOICES
+    )
+
+
+def step_op_dims(
+    block_m: int,
+    block_n: int,
+    m_extent: int | None,
+    n_extent: int | None,
+    unobserved: bool,
+) -> tuple[int, int, bool]:
+    """The ``(op_m, op_n, single_m_tile)`` a stepped 4-bit op sees at codegen
+    (matching ``mpp_matmul.op_dims`` with ``edge=8``) from tile sizes and
+    static extents (None when dynamic)."""
+    m = op_dim(block_m, m_extent if unobserved else None, 8)
+    n = op_dim(block_n, n_extent if unobserved else None, 8)
+    if m % 16 and n % 16:
+        if m != block_m:
+            m += 8
+        elif n != block_n:
+            n += 8
+    single_m = m_extent is not None and m_extent <= block_m
+    return m, n, single_m
+
+
+def step_grid(
+    m: int, n: int, groups: int, *, single_m_tile: bool = False
+) -> tuple[int, int, int] | None:
+    """The ``(sg_m, sg_n, atom_n)`` SIMD-group grid of a stepped 4-bit op
+    (``metal_mpp_stage_nibbles=3``) over an ``m x n`` tile on ``groups`` SIMD
+    groups, or None when no grid fits.
+
+    The tile's column count ``n`` and each op's ``atom_n`` must lie in
+    :data:`STEP_COLUMNS`.  Prefer splitting N across two SIMD groups
+    (``sg_n = 2``) when it fits the tile's rows, so fewer SIMD groups sit idle
+    on small M; allow a partial M grid (``m < STEP_ROWS * sg_m``) only when
+    one tile covers the whole M dimension (``single_m_tile``).
+    """
+    if m <= 0 or groups <= 0 or n not in STEP_COLUMNS:
+        return None
+    for sg_n in (2, 1):
+        if groups % sg_n or n % sg_n:
+            continue
+        atom_n = n // sg_n
+        if atom_n not in STEP_COLUMNS:
+            continue
+        sg_m = groups // sg_n
+        cap = STEP_ROWS * sg_m
+        if m == cap or (single_m_tile and m < cap):
+            return (sg_m, sg_n, atom_n)
+    return None
+
+
 def steps_fit(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
     """Whether ``metal_mpp_stage_nibbles=3`` fits *config*'s tile of every
-    matmul with a 4-bit operand (``MetalKernelFacts.nibble_matmuls``): rows
-    of :data:`STEP_ROWS` per SIMD group, columns of :data:`STEP_COLUMNS`,
-    and K blocks of whole :data:`STEP_HALF`-code halves, as far as the
-    config's block sizes say; a block of the kernel's own fixed size, which
-    the config doesn't hold, codegen checks (``mpp_matmul._acc_expr``)."""
+    matmul with a 4-bit operand (``MetalKernelFacts.nibble_matmuls``): a
+    SIMD-group grid (:func:`step_grid`) of :data:`STEP_ROWS` rows and
+    :data:`STEP_COLUMNS` columns per op, and K blocks of whole
+    :data:`STEP_HALF`-code halves, as far as the config's block sizes say; a
+    block of the kernel's own fixed size, which the config doesn't hold,
+    codegen checks (``mpp_matmul._acc_expr``)."""
     sizes = config.get("block_sizes")
     if not (isinstance(sizes, (list, tuple)) and all(type(v) is int for v in sizes)):
         return True
     # Threads of the config's own lay the tile out over other SIMD groups than
-    # num_warps: codegen checks the rows it gets (``mpp_matmul._acc_expr``),
+    # num_warps: codegen checks the grid it gets (``mpp_matmul._acc_expr``),
     # while N and K are checked here at any thread count.
     threads = config.get("num_threads")
     own_threads = isinstance(threads, (list, tuple)) and any(threads)
@@ -472,14 +544,39 @@ def steps_fit(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
             return None
         return sizes[index]
 
-    for m, n, k in kernel_facts(config_spec).nibble_matmuls:
+    facts = kernel_facts(config_spec)
+    extents = facts.nibble_extents or ((None, None, False),) * len(facts.nibble_matmuls)
+    for (m, n, k), (m_ext, n_ext, unobs) in zip(
+        facts.nibble_matmuls, extents, strict=True
+    ):
         rows, columns, codes = size(m), size(n), size(k)
-        if not own_threads and isinstance(rows, int) and rows != STEP_ROWS * warps:
-            return False
-        if isinstance(columns, int) and columns not in STEP_COLUMNS:
-            return False
         if isinstance(codes, int) and codes % STEP_HALF:
             return False
+        if isinstance(rows, int) and isinstance(columns, int):
+            eff_m, eff_n, single_m = step_op_dims(rows, columns, m_ext, n_ext, unobs)
+            if eff_n not in STEP_COLUMNS:
+                return False
+            if (
+                not own_threads
+                and step_grid(eff_m, eff_n, warps, single_m_tile=single_m) is None
+            ):
+                return False
+        elif isinstance(columns, int):
+            eff_n = op_dim(columns, n_ext if unobs else None, 8)
+            n_cands = (
+                (eff_n, eff_n + 8) if eff_n != columns and eff_n % 16 else (eff_n,)
+            )
+            if not any(c in STEP_COLUMNS for c in n_cands):
+                return False
+        elif not own_threads and isinstance(rows, int):
+            fits_any = False
+            for col in STEP_COLUMNS:
+                eff_m, eff_n, single_m = step_op_dims(rows, col, m_ext, n_ext, unobs)
+                if step_grid(eff_m, eff_n, warps, single_m_tile=single_m) is not None:
+                    fits_any = True
+                    break
+            if not fits_any:
+                return False
     return True
 
 
@@ -1170,9 +1267,7 @@ class MetalSearchSurface(BackendSearchSurface):
         if kernel_facts(config_spec).tile_stash:
             fields[METAL_TILE_STASH] = EnumFragment((False, True))
         if kernel_facts(config_spec).nibble_matmuls:
-            fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(
-                METAL_MPP_STAGE_NIBBLES_CHOICES
-            )
+            fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(_nibble_choices(config_spec))
             fields[METAL_MPP_STAGE_BUFFERS] = EnumFragment(
                 METAL_MPP_STAGE_BUFFERS_CHOICES
             )
@@ -1493,6 +1588,18 @@ class MetalSearchSurface(BackendSearchSurface):
         # caches as one that never named them.
         if metal_matmul(config) != "mpp":
             config.pop(METAL_MPP_STAGE_NIBBLES, None)
+        elif (
+            kernel_facts(config_spec).nibble_centered
+            and config.get(METAL_MPP_STAGE_NIBBLES) == 2
+        ):
+            if fix_invalid:
+                config[METAL_MPP_STAGE_NIBBLES] = 1
+            elif config.get(METAL_MATMUL) == "mpp":
+                raise InvalidConfig(
+                    f"{METAL_MPP_STAGE_NIBBLES} must be one of "
+                    f"{METAL_MPP_STAGE_NIBBLES_CENTERED_CHOICES} for centered "
+                    "4-bit codes, got 2"
+                )
         if not metal_mpp_stage_nibbles(config):
             config.pop(METAL_MPP_STAGE_BUFFERS, None)
         if metal_matmul(config) != "fragment":
