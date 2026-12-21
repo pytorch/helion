@@ -77,12 +77,12 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass(frozen=True)
 class TritonSearchFacts:
-    """What ``TritonBackend.register_search_surface`` found in a kernel
-    (``ConfigSpec.backend_facts``)."""
+    """Triton search dimensions discovered at bind time (``ConfigSpec.backend_facts``)."""
 
-    reduction_split_plan: ReductionSplitPlan
+    reduction_split_plan: ReductionSplitPlan | None = None
     """The row reduction ``reduction_splits`` can split
     (``reduction_split.analyze_reduction_split``)."""
+    dot_subtile_sizes: tuple[int, ...] = ()
 
 
 @functools.cache
@@ -1797,7 +1797,13 @@ class TritonBackend(Backend):
         spec = CompileEnvironment.current().config_spec
         if not spec.matmul_facts:
             return
-        analyze_dot_pairs(func, device_ir)
+        widths = analyze_dot_pairs(func, device_ir)
+        if widths:
+            facts = spec.backend_facts
+            if facts is None:
+                facts = TritonSearchFacts()
+            assert isinstance(facts, TritonSearchFacts)
+            spec.backend_facts = dataclasses.replace(facts, dot_subtile_sizes=widths)
 
     def rewrite_codegen_graphs(self, device_ir: DeviceIR, config: Config) -> None:
         if self.name != "triton" or config.dot_subtile_size is None:

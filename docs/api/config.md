@@ -331,6 +331,10 @@ Partitioning also skips dots whose explicit `out_dtype` differs from the
 accumulator dtype, preserving rounding before accumulation.
 Kernels with tile dependencies between top-level loops stay unsplit.
 
+The autotuner only searches this option for eligible kernels. It considers
+the unsplit version and widths of at least 32 that produce 2 to 8 pieces for
+at least one dot pair. This does not change the untuned default.
+
 ### Memory and Caching
 
 ```{eval-rst}

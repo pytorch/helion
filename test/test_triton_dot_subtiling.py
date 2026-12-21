@@ -25,6 +25,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -735,7 +736,7 @@ def _direct_o1_with_stack_store(
 class TestTritonDotSubtilingCPU(TestCase):
     """Target-agnostic codegen and ConfigSpec tests (run without a GPU)."""
 
-    def test_target_agnostic_cuda_render(self):
+    def test_target_agnostic_cuda_render_and_search(self):
         with cpu_render_target():
             bk_dir = cpu_bind(
                 helion.kernel(_direct_o2_mlp.fn, static_shapes=True),
@@ -752,9 +753,26 @@ class TestTritonDotSubtilingCPU(TestCase):
             self.assertEqual(facts[0].split_extent, 256)
             self.assertEqual(facts[0].split_axis, 1)
 
+            cgen = ConfigGeneration(bk_dir.config_spec)
+            widths = next(
+                dim.values
+                for dim in bk_dir.config_spec.iter_search_dimensions()
+                if dim.name == "dot_subtile_size"
+            )
+            self.assertEqual(widths, [None, 32, 64, 128])
             default_cfg = bk_dir.config_spec.default_config()
             self.assertIsNone(default_cfg.dot_subtile_size)
             self.assertNotIn("dot_subtile_size", default_cfg.config)
+            roundtrip = cgen.unflatten(cgen.flatten(default_cfg))
+            self.assertNotIn("dot_subtile_size", roundtrip.config)
+            for width in (32, 64, 128):
+                split = helion.Config.from_dict(
+                    {**default_cfg.config, "dot_subtile_size": width}
+                )
+                self.assertEqual(
+                    cgen.unflatten(cgen.flatten(split)).dot_subtile_size, width
+                )
+
             code_unsplit = bk_dir.to_triton_code(default_cfg)
             self.assertEqual(code_unsplit.count("tl.dot("), 2)
             _assert_all_rdim_args_used(self, code_unsplit)
@@ -851,7 +869,7 @@ class TestTritonDotSubtilingCPU(TestCase):
                 )
             self.assertEqual(bk._descriptor_memory_ops(split), frozenset({5}))
 
-    def test_explicit_width_limits(self):
+    def test_explicit_width_outside_search(self):
         with cpu_render_target():
             bk = cpu_bind(
                 helion.kernel(_direct_o2_mlp.fn, static_shapes=True),
@@ -861,6 +879,12 @@ class TestTritonDotSubtilingCPU(TestCase):
                     torch.empty(4, 512, 128, dtype=torch.bfloat16),
                 ),
             )
+            widths = next(
+                dim.values
+                for dim in bk.config_spec.iter_search_dimensions()
+                if dim.name == "dot_subtile_size"
+            )
+            self.assertEqual(widths, [None, 64, 128, 256])
             # Sixteen pieces are legal when requested explicitly, but not 32.
             for width, dots in ((32, 32), (16, 2)):
                 code = bk.to_triton_code(

@@ -64,6 +64,7 @@ from ._loop_partition import ForLoopCarrySlotInterface
 from ._loop_partition import analyze_for_loop_carry_slot
 from ._loop_partition import iter_for_loop_carry_slots
 from ._loop_partition import split_for_loop_carry_slot
+from .search_surface import search_subtile_sizes
 from .state import triton_env_state
 
 if TYPE_CHECKING:
@@ -119,7 +120,9 @@ def _split_extent(
         return None
     widths = legal_subtile_sizes(full_d)
     if requested is None:
-        if not widths:
+        # Bind only candidates with a searchable width. An explicit config
+        # can then select any legal width for the pair.
+        if not search_subtile_sizes(full_d, widths):
             return None
     elif requested not in widths:
         return None
@@ -1157,7 +1160,9 @@ def _rewrite_loop_carried_dot_pairs(
 # ---------------------------------------------------------------------------
 
 
-def analyze_dot_pairs(func: HostFunction | None, device_ir: DeviceIR) -> None:
+def analyze_dot_pairs(
+    func: HostFunction | None, device_ir: DeviceIR
+) -> tuple[int, ...] | None:
     """Read-only bind-time discovery of eligible dot pairs on Triton.
 
     Pre-allocates private non-rollable subtile reduction dimensions and records
@@ -1174,6 +1179,7 @@ def analyze_dot_pairs(func: HostFunction | None, device_ir: DeviceIR) -> None:
     if dependencies is not None and dependencies.edges:
         return None
 
+    search_sizes: set[int] = set()
     claimed_dots: set[torch.fx.Node] = set()
     reserved_rdim_ids: set[int] = set()
     state = triton_env_state(env)
@@ -1186,6 +1192,7 @@ def analyze_dot_pairs(func: HostFunction | None, device_ir: DeviceIR) -> None:
         orig_dims: Sequence[object],
     ) -> None:
         widths = legal_subtile_sizes(full_d)
+        search_sizes.update(search_subtile_sizes(full_d, widths))
         for dim in orig_dims:
             _collect_dim_rdim_id(env, dim, reserved_rdim_ids)
         for width in widths:
@@ -1271,8 +1278,11 @@ def analyze_dot_pairs(func: HostFunction | None, device_ir: DeviceIR) -> None:
                 orig_dims=orig_dims_dir,
             )
 
+    if not search_sizes:
+        return None
     state.dot_subtile_reserved_rdim_ids.update(reserved_rdim_ids)
     log.debug("Found Triton dot pair candidates: %s", state.dot_pair_facts)
+    return tuple(sorted(search_sizes))
 
 
 def apply_dot_subtiling(
