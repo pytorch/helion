@@ -868,7 +868,7 @@ class AccuracyCheck:
     # Bump whenever a behavior reachable from ``assert_close`` changes: cached
     # autotune results are keyed by it, and the loose cache key holds no hash
     # of Helion's source.
-    VERSION: ClassVar[int] = 4
+    VERSION: ClassVar[int] = 5
 
     def __post_init__(self) -> None:
         for name in ("atol", "rtol"):
@@ -988,10 +988,8 @@ def _compute_rms(t: torch.Tensor, chunk_size: int) -> float:
         total, count = _finite_sum_of_squares(flat.to(torch.float32))
         return math.sqrt(total / count) if count else 0.0
     chunk_size = _accuracy_chunk_size(t, chunk_size)
-    # Accumulate in float64 so large-magnitude outputs cannot overflow the
-    # sum of squares. MPS has no float64; use float32 there — an overflow to
-    # inf makes the RMS non-finite, and the caller then keeps the unscaled
-    # atol floor.
+    # Accumulate in float64 to avoid overflow for float32 and narrower
+    # inputs. MPS has no float64, so it accumulates in float32.
     acc_dtype = torch.float32 if t.device.type in ("mps", "tpu") else torch.float64
     total = 0.0
     count = 0
@@ -1001,6 +999,21 @@ def _compute_rms(t: torch.Tensor, chunk_size: int) -> float:
         )
         total += chunk_total
         count += chunk_count
+    if math.isinf(total) and t.dtype == torch.float64:
+        # A finite value such as 1e200 can overflow when squared. Retry
+        # only on overflow so finite sums keep their original rounding.
+        # Map the peak into [2, 4) with a power of two. Even for the largest
+        # float64 the multiplier is then normal (2**-1022).
+        peak = _compute_peak(flat, chunk_size)
+        scale = math.ldexp(1.0, 2 - math.frexp(peak)[1])
+        total = 0.0
+        for start in range(0, flat.numel(), chunk_size):
+            chunk_total, _ = _finite_sum_of_squares(
+                flat[start : start + chunk_size] * scale
+            )
+            total += chunk_total
+        # Rounding must not push the result past the largest finite value.
+        return min(peak, math.sqrt(total / count) / scale)
     return math.sqrt(total / count) if count else 0.0
 
 
@@ -1034,9 +1047,8 @@ def _scaled_atol(
     """``atol`` scaled by the expected tensor's scale (see ``assert_close``)."""
     if atol_scale == "rms":
         rms = _chunked_rms(expected, chunk_size)
-        # The RMS skips non-finite baseline elements; it can still overflow
-        # on MPS (float32 accumulation), and that must not disable the gate:
-        # keep the unscaled floor in that case.
+        # On MPS and TPU the float32 sum can still overflow. Keep
+        # the unscaled floor in that case.
         if math.isfinite(rms):
             return atol * max(1.0, rms)
     elif atol_scale == "peak":
