@@ -1438,6 +1438,88 @@ these labelled lines.
   (a number at the clamped indices: a store that is right through them
   and one that is wrong). No test holds the other wrong results.
 
+## cuda-global-fp32-atomic-add-flushes-subnormals
+
+- Area: CUDA global memory fp32 atomic adds on CuTe and Triton, including
+  Helion Inductor's accumulating fp32 index_put.
+- What is wrong: a global fp32 atomic add flushes subnormal inputs and
+  results to zero. On B200, both backends returned 127 zeros for this
+  program. Eager CUDA and the same addition in fp64 gave 2**-127 in each
+  row.
+
+  ```python
+  import torch
+  import helion.inductor
+
+  def add(x, i, v):
+      return x.index_put((i,), v, accumulate=True)
+
+  x = torch.zeros(127, device="cuda", dtype=torch.float32)
+  i = torch.arange(254, device="cuda") % 127
+  v = x.new_full((254,), 2.0**-128)
+  for backend in ("cute", "triton"):
+      options = {
+          "cuda_backend": "helion",
+          "helion.backend": backend,
+          "helion.autotune_effort": "none",
+          "assert_indirect_indexing": False,
+      }
+      y = torch.compile(add, fullgraph=True, options=options)(x, i, v)
+      print(y[0], add(x, i, v)[0])
+  ```
+
+- Since: on main when this entry was added.
+- Why deferred: widening fp32 index_put to fp64 changes ordinary fp32
+  results even with identical contributions. On B200, adding seven fp32
+  copies of 0.1 to zero gave 0.7000000476837158 in eager, CuTe and Triton.
+  In a trial with fp64 accumulation it gave 0.699999988079071, changing
+  the result of comparison with 0.7 at every element. Preserving both
+  gradual underflow and fp32 rounding needs a different atomic, for
+  example a compare-and-swap loop in both backends, with its own handling
+  of contention and vector operations.
+- Pinned by: none.
+
+## narrow-indexed-sums-round-at-each-atomic
+
+- Area: CUDA Helion Inductor index_put and index_put_ with accumulation
+  in bf16 or fp16, on CuTe and Triton, when the lowering uses direct
+  narrow atomics. This includes sparse updates. Other calls that the
+  lowering passes through are affected only if they reach such atomics.
+- What is wrong: a narrow destination rounds after every update. On B200
+  the following gave 256 at element zero with both backends. Eager gave
+  288. With fp16 and 2048 in place of 256 the results were 2048 and 2080.
+
+  ```python
+  import torch
+  import helion.inductor
+
+  def add(x, i, v):
+      return x.index_put((i,), v, accumulate=True)
+
+  x = torch.full((1000,), 256, device="cuda", dtype=torch.bfloat16)
+  i = torch.zeros(33, device="cuda", dtype=torch.int64)
+  v = x.new_ones(33)
+  for backend in ("cute", "triton"):
+      options = {
+          "cuda_backend": "helion",
+          "helion.backend": backend,
+          "helion.autotune_effort": "none",
+          "assert_indirect_indexing": False,
+      }
+      y = torch.compile(add, fullgraph=True, options=options)(x, i, v)
+      print(y[0], add(x, i, v)[0])
+  ```
+
+- Since: on main when this entry was added.
+- Why deferred: wide accumulation for sparse updates would allocate and
+  copy the entire table for a handful of writes. A bounded solution needs
+  to group contributions by destination. Symbolic sizes require either
+  a bound or a runtime choice of algorithm. Overlapping mutations need
+  grouping by storage offset, as two logical rows can alias. Indices on a
+  different device need the original device transfer and checks before
+  grouping. Calls that fall back to eager do not use these atomics.
+- Pinned by: none.
+
 ## atomic-number-operand-outside-the-targets-dtype
 
 - Area: an atomic on an integer tensor whose operand is a Python number

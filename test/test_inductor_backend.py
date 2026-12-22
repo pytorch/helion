@@ -28,6 +28,7 @@ from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import needs_fallback_due_to_atomic_add_limitations
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 import torch.nn.functional as F
@@ -498,6 +499,98 @@ class InductorBackendTestCase(TestCase):
             self.assertTrue(sources)
             self.assertNotRegex(self.code, r"extern_kernels\.\w*mm\w*\(")
         return sources
+
+    def check_index_put_accumulator(self, backend):
+        def add(x, i, v):
+            return x.index_put((i % x.size(0),), v, accumulate=True)
+
+        # The spacing above 256 in bf16 and 2048 in fp16 is two. Rounding
+        # at every atomic leaves even 33 additions of one at the start.
+        with config.patch(assert_indirect_indexing=False):
+            for dtype, start in ((torch.float16, 2048), (torch.bfloat16, 256)):
+                if needs_fallback_due_to_atomic_add_limitations(dtype):
+                    continue
+                x = torch.full((31, 7), start, device=DEVICE, dtype=dtype).t()
+                i = torch.arange(33, device=DEVICE) * 7
+                v = torch.ones(31, 33, device=DEVICE, dtype=dtype).t()
+                self.compile(add, x, i, v, backend=backend, tol=0)
+                self.assertIn("hl.atomic_add(", self.code)
+
+            # Rounding after each fp32 addition gives 0.7000000476837158.
+            # Rounding just the fp64 sum gives 0.699999988079071 and
+            # flips every comparison. Each update is the same, so their
+            # arrival order cannot affect this test.
+            def compare(x, i, v):
+                y = x.index_put((i,), v, accumulate=True)
+                return y, y == 0.7
+
+            torch._dynamo.reset()
+            self.compile(
+                compare,
+                torch.zeros(31, device=DEVICE, dtype=torch.float32),
+                torch.arange(31, device=DEVICE).repeat(7),
+                torch.full((217,), 0.1, device=DEVICE, dtype=torch.float32),
+                expected=(
+                    torch.full((31,), 0.7000000476837158, device=DEVICE),
+                    torch.zeros(31, device=DEVICE, dtype=torch.bool),
+                ),
+                backend=backend,
+                tol=0,
+            )
+            self.assertNotIn("torch.float64", self.code)
+
+            if needs_fallback_due_to_atomic_add_limitations(torch.bfloat16):
+                return
+            torch._dynamo.reset()
+            tiny = torch.full((254,), 2.0**-128, device=DEVICE, dtype=torch.bfloat16)
+            self.compile(
+                add,
+                torch.zeros_like(tiny[:127]),
+                torch.arange(254, device=DEVICE),
+                tiny,
+                expected=torch.full_like(tiny[:127], 2.0**-127),
+                backend=backend,
+                tol=0,
+            )
+
+            self.assertIn("torch.float64", self.code)
+
+            def fused(x, i, v):
+                return x.index_put((i,), v + 2.0**-8, accumulate=True)
+
+            # Each contribution rounds to one. Rounding only after the
+            # sum gives 290, as 289 + 33/256 is above the midpoint.
+            self.compile(
+                fused,
+                torch.full((3,), 256, device=DEVICE, dtype=torch.bfloat16),
+                torch.arange(99, device=DEVICE) % 3,
+                torch.ones(99, device=DEVICE, dtype=torch.bfloat16),
+                expected=torch.full((3,), 288, device=DEVICE, dtype=torch.bfloat16),
+                backend=backend,
+                tol=0,
+            )
+
+        def inplace(x, i, v):
+            x[1:].index_put_((i // 2,), v, accumulate=True)
+            return x, x.float().square()
+
+        with config.patch(assert_indirect_indexing=False):
+            x = torch.full((8, 3, 13), 256, device=DEVICE, dtype=torch.bfloat16)
+            i = torch.arange(33, device=DEVICE) % 2
+            v = torch.ones(33, 3, 13, device=DEVICE, dtype=x.dtype)
+            expected = x.clone()
+            expected[1] = 288
+            self.compile(
+                inplace,
+                x,
+                i,
+                v,
+                backend=backend,
+                tol=0,
+                expected=(expected, expected.float().square()),
+            )
+            self.assertEqual(x, expected)
+            self.assertEqual(self.result[0].data_ptr(), x.data_ptr())
 
     def stock_inductor(self, fn, *args):
         """`fn`'s output from stock Inductor (cuda_backend "triton"). It reseeds
@@ -3946,6 +4039,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             )
         self.assertIn("in1[tmp1 + ", source)
 
+    def test_index_put_accumulator(self):
+        self.check_index_put_accumulator("cute")
+
     def test_gather_atomic_add(self):
         def scatter(idx, grad):
             out = torch.zeros(32, grad.size(1), device=DEVICE, dtype=torch.float32)
@@ -5808,6 +5904,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         x = torch.randn(8, 3, 16, 12, device=DEVICE, dtype=torch.bfloat16)
         self.compile(unbind_pad, x)
         self.assertIn("followed=True)", self.code)
+
+    def test_index_put_accumulator(self):
+        self.check_index_put_accumulator("triton")
 
     def test_gather_atomic_add(self):
         # Indirect atomic_add into a 2-D buffer uses gather_subscript() to

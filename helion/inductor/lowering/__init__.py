@@ -29,13 +29,15 @@ from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
 from .transposed_pads import PAD
 from .transposed_pads import lowering_of_pads
+from .wide_index_put import INDEX_PUT
+from .wide_index_put import lowering_of_index_put
 
 __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 
 def register_lowerings() -> None:
-    """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS, of aten.constant_pad_nd, of
+    """Replace user_lowerings entries for aten.index_put, aten.index_put_,
+    aten.scatter_add, each reduction of REDUCTIONS, aten.constant_pad_nd,
     prims.convert_element_type, of prepare_softmax_online and of
     aten.div.Tensor with the lowering that wraps it, once: registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
@@ -46,6 +48,7 @@ def register_lowerings() -> None:
     it; a division by an online softmax's sum multiplies by its
     reciprocal."""
     for op, wrap in [
+        *((op, functools.partial(lowering_of_index_put, op)) for op in INDEX_PUT),
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),

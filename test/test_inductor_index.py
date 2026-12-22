@@ -14,6 +14,7 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import InputBuffer
+from torch._inductor.utils import needs_fallback_due_to_atomic_add_limitations
 from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import V
 import torch.nn.functional as F
@@ -36,6 +37,8 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import fake_cuda
+from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import inductor_names_z0
 from helion._testing.inductor_cpu import symbolic_size
@@ -1418,6 +1421,65 @@ class TestUnrollRuns(TestCase):
         self.assertIn("tmp14 = tmp9.reshape([tile_y, 1])", source)
         self.assertIn("2352*(hl.arange(rdim) // 49)", source)
         self.assertNotIn("tile_q", source)
+
+
+class TestIndexPutAccumulator(TestCase):
+    def check_index_put(self, code: str, dtype: torch.dtype, *, dense: bool) -> str:
+        # Query Inductor on the same fake device as helion_output_code.
+        # On ROCm a bf16 update stays an aten.index_put_ call.
+        with fake_cuda():
+            fallback = needs_fallback_due_to_atomic_add_limitations(dtype)
+        if fallback:
+            self.assertIn("aten.index_put_(", code)
+            self.assertNotIn("hl.atomic_add(", code)
+        else:
+            self.assertIn("hl.atomic_add(", code)
+        wide = torch.float64 if dtype == torch.bfloat16 else torch.float32
+        scratch = f"(17, 31), (31, 1), {wide})"
+        self.assertEqual(scratch in code, dense and not fallback)
+        if dense and not fallback:
+            self.assertIn(f".to({dtype})", code)
+        return scratch
+
+    def test_index_put_accumulator_inplace(self):
+        def add(x, i, v):
+            x.index_put_((i,), v, accumulate=True)
+            return x, x.float().square().to(x.dtype)
+
+        x = cuda_tensor(17, 31, dtype=torch.bfloat16)
+        with config.patch(assert_indirect_indexing=False):
+            for n in (7, 103):
+                code = helion_output_code(
+                    add,
+                    x,
+                    cuda_tensor(n, dtype=torch.int64),
+                    cuda_tensor(n, 31, dtype=torch.bfloat16),
+                )
+                self.check_index_put(code, x.dtype, dense=n > 17)
+
+    def test_index_put_accumulator(self):
+        def add(x, i, v):
+            return x.index_put((i // 2,), v, accumulate=True)
+
+        def assign(x, i, v):
+            return x.index_put((i,), v)
+
+        with config.patch(assert_indirect_indexing=False):
+            for dtype in (torch.bfloat16, torch.float16):
+                x = cuda_tensor(17, 31, dtype=dtype)
+                i = cuda_tensor(103, dtype=torch.int64)
+                v = cuda_tensor(103, 31, dtype=dtype)
+                code = helion_output_code(add, x, i, v)
+                scratch = self.check_index_put(code, dtype, dense=True)
+                for other in (
+                    helion_output_code(assign, x, i, v),
+                    helion_output_code(add, x, i[:3], v[:3]),
+                    helion_output_code(add, x, i, v, emulate_precision_casts=True),
+                    helion_output_code(
+                        add, x, cuda_tensor(1, dtype=torch.int64), v[:1]
+                    ),
+                ):
+                    self.assertNotIn(scratch, other)
 
 
 class TestGatherSubscript(TestCase):
