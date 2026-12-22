@@ -57,6 +57,7 @@ from .._argument_device import _canonicalize_argument_device
 from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
 from .._argument_device import _follows_current_device
+from .._compat import requires_torch_version
 from .._compat import shape_env_size_hint
 from .._compat import supports_torch_compile_fusion
 from .._compat import target_device_capability
@@ -799,6 +800,7 @@ def _input_tensor_metadata(
 # ``__dict__`` of the C base class of ``torch.Tensor``.  That class cannot be
 # assigned to, where ``torch.Tensor.stride`` is whatever the caller has
 # assigned to ``torch.Tensor``, also before this module was imported.
+_tensor_dim = torch._C.TensorBase.__dict__["dim"]
 _tensor_size = torch._C.TensorBase.__dict__["size"]
 _tensor_stride = torch._C.TensorBase.__dict__["stride"]
 _tensor_layout = torch._C.TensorBase.__dict__["layout"].__get__
@@ -1977,11 +1979,9 @@ def _make_prepared_arg_guard(
     # (``_input_tensor_aliases``), or both are empty, so they overlap nothing.
     # Checked after the structural checks (``_append_tensor_alias_checks``).
     identity_checks: list[tuple[str, bool]] = []
-    # Tensors whose dtype / device / shape / stride one C++ guard (dynamo's
-    # ``TensorGuards``) checks in front of the Python checks: ~0.1 us per
-    # tensor against ~0.5 us for the four attribute comparisons.  A
-    # ``Parameter`` is one of them: the guard pins each argument's exact
-    # type, and a Parameter reads its metadata as the tensor it wraps does.
+    # Dynamo checks these tensors' dtype, device, shape and stride after
+    # the structural and alias checks. This includes Parameters: the guard
+    # pins the exact type and they read metadata like plain tensors.
     cxx_tensor_paths: list[tuple[str, torch.Tensor]] = []
     # The function arguments whose cells are being guarded, the outermost
     # first (``_FunctionWalk``).
@@ -2204,6 +2204,17 @@ def _make_prepared_arg_guard(
         # Break the recursive closure cycle so its temporary C++ guard inputs
         # are released even when cyclic GC is disabled or traversal raises.
         append_checks = cast("Any", None)
+    if cxx_tensor_paths:
+        # A rotation of shapes tries several prepared calls. Reject a
+        # different element count before storage alias and metadata checks.
+        # Leave the full check in place for equal counts and for modes
+        # that could intercept numel.
+        prefix, first_tensor = cxx_tensor_paths[0]
+        namespace["numel"] = _TENSOR_NUMEL
+        with torch._C.DisableTorchFunction():
+            namespace["first_count"] = _TENSOR_NUMEL(first_tensor)
+        namespace["function_mode"] = torch._C._is_torch_function_mode_enabled
+        checks.append(f"(function_mode() or numel({prefix}) == first_count)")
     _append_tensor_alias_checks(
         kernel, checks, namespace, tensor_paths, identity_checks
     )
@@ -2222,7 +2233,7 @@ def _make_prepared_arg_guard(
             # closure cell exists only once the checks before it have held
             # (a shorter list, a builtin in a function's place), and the
             # chain short-circuits before reading it.
-            checks.append(f"cxx_tensor_check({paths})")
+            checks.append(f"cxx_tensor_check(({paths},))")
         else:
             for prefix, value in cxx_tensor_paths:
                 token = next(counter)
@@ -2260,27 +2271,70 @@ def _make_prepared_arg_guard(
 
 def _prepared_cxx_tensor_check(
     tensors: Sequence[torch.Tensor],
-) -> Callable[..., bool] | None:
-    """One C++ check of every tensor's exact type (``torch.Tensor`` or
-    ``Parameter``), dtype, device, requires_grad, dispatch keys, sizes and
-    strides against these tensors' (dynamo's ``TensorGuards``), or None when
-    the guard is unavailable or does not accept them (the Python checks then
-    stand alone)."""
+) -> Callable[[tuple[torch.Tensor, ...]], bool] | None:
+    """Check all tensors with Dynamo's TensorCheck behind a pybind boundary.
+
+    TensorGuards.check reads sizes and strides without translating C++
+    exceptions. Even an exact Tensor can throw on those reads (nested
+    tensors or custom strides), aborting the process. RootGuardManager
+    propagates the exception to matches(), which falls back to dispatch.
+    _append_tensor_alias_checks already checks argument identity.
+    """
     try:
-        from torch._C._dynamo.guards import TensorGuards
+        from torch._C._dynamo.guards import RootGuardManager
+        from torch._dynamo.guards import GuardManagerType
     except ImportError:  # pragma: no cover - older torch
         return None
+
     try:
-        guards = TensorGuards(
-            *tensors,
-            dynamic_dims_sizes=cast("Any", [list(t.shape) for t in tensors]),
-            dynamic_dims_strides=cast("Any", [list(t.stride()) for t in tensors]),
-        )
-        if not guards.check(*tensors):
+        root = RootGuardManager()
+        takes_user_stack = requires_torch_version("2.11")
+        for i, tensor in enumerate(tensors):
+            name = f"t{i}"
+            item = root.tuple_getitem_manager(
+                i, name, tensor, GuardManagerType.GUARD_MANAGER
+            )
+            # Read the same metadata as the dispatch key, including
+            # overrides. Fall back to Python if the actual layout differs.
+            sizes = list(tensor.shape)
+            strides = list(tensor.stride())
+            # TENSOR_MATCH interprets an empty list as "read the real
+            # metadata". A mode could have reported a scalar for a vector.
+            with torch._C.DisableTorchFunction():
+                ndim = _tensor_dim(tensor)
+            if len(sizes) != ndim or len(strides) != ndim:
+                return None
+            args: list[Any] = [tensor, sizes, strides, name, []]
+            if takes_user_stack:
+                args.append(None)
+            args.extend((type(tensor), _dispatch_keys(tensor)))
+            item.add_tensor_match_guard(*args)
+
+        native_check = root.check
+        restores_state = requires_torch_version("2.17")
+        busy = threading.Lock()
+
+        def check(values: tuple[torch.Tensor, ...]) -> bool:
+            # Reading custom strides can run Python that re-enters this
+            # same guard. Never wait on the manager's nonrecursive mutex.
+            # A concurrent or recursive check can use normal dispatch.
+            if not busy.acquire(False):
+                return False
+            try:
+                if restores_state:
+                    return native_check(values)
+                # Before pytorch/pytorch#198264 an exception in an accessor
+                # could leave torch function disabled.
+                with torch._C.DisableTorchFunction():
+                    return native_check(values)
+            finally:
+                busy.release()
+
+        if not check(tuple(tensors)):
             return None
+        return check
     except Exception:
         return None
-    return guards.check
 
 
 def _holds_nested_tensor(args: Sequence[Any]) -> bool:
@@ -3379,23 +3433,12 @@ class Kernel(Generic[_R]):
         element count, so the hint reads it as any tensor.  A call that the
         front refused tries the back only when it holds no nested tensor
         (``_holds_nested_tensor``, which ``__call__`` walks once the bucket
-        of the call's hint is not empty): a prepared guard whose Python
-        checks such a call passes reads its sizes and strides in dynamo's
-        C++ ``TensorGuards``, whose error on the strides ends the process.
-        It goes on to its dispatch, which refuses it with a
-        ``RuntimeError``, as it did when the eight prepared calls of the
-        front were all that a Kernel kept.  (The front's own guards still
-        read it.)  ``torch.vmap`` over a nested tensor passes a batched
-        nested tensor, which can be kept after the transform returns:
-        exactly ``torch.Tensor``, not nested by ``is_nested``, of the count
-        0, and the C++ check's error on its sizes ends the process as well.
-        The walk finds it as a tensor that a functorch transform wraps, and
-        such a call goes on to its dispatch, which raises.  A prepared call
-        is filed by its counts without a walk: building its guard reads in
-        Python the sizes of each tensor that the guard checks, which raises
-        for a nested tensor and a batched one, and the build returns None,
-        so no prepared call of a call that holds one where its guard reads
-        is published."""
+        of the call's hint is not empty). A batched nested tensor has
+        count zero and is identified by its functorch wrapper. The walk
+        avoids trying a whole bucket of calls that cannot accept these
+        tensors. A metadata error in any individual guard propagates to
+        Python through Dynamo's guard manager and counts as a miss, even
+        for calls in the front and direct calls of a bound kernel."""
         positions = self._prepared_hint_positions
         if positions is None:
             return None

@@ -34,6 +34,7 @@ from helion._testing.binding_observation import (
     observe_compiled_binding as _compile_observer,
 )
 from helion._testing.binding_observation import scalar_additions as _offset
+from helion._testing.binding_observation import tensor_that_dispatches_its_strides
 from helion.autotuner import BooleanFragment
 from helion.autotuner import LocalAutotuneCache
 from helion.autotuner.base_search import BaseSearch
@@ -3810,7 +3811,7 @@ def test_closure_tensors_are_in_the_exact_metadata():
     sized = torch.empty(9)
     sized.size = lambda: torch.Size((3,))
     restrided = _RestridedParameter(torch.empty(11))
-    dispatched = _tensor_that_dispatches_its_strides(13)
+    dispatched = tensor_that_dispatches_its_strides(13)
     assert _input_tensor_metadata(
         (
             y,
@@ -3841,29 +3842,6 @@ class _Derived(torch.Tensor):
 class _RestridedParameter(torch.nn.Parameter):
     def stride(self, *args):
         return (2,)
-
-
-class _DispatchesItsStrides(torch.Tensor):
-    @classmethod
-    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
-        return (1,)
-
-
-def _tensor_that_dispatches_its_strides(elements):
-    """A tensor of the class ``torch.Tensor`` that asks Python for its
-    strides: made of a class with a ``__torch_dispatch__`` and strides of
-    its own, and assigned the class ``torch.Tensor`` afterwards, it keeps
-    the dispatch key of the tensor that it was made as.  Asked for its
-    strides it calls a torch dispatch mode, and raises where none is on
-    the stack."""
-    tensor = torch.Tensor._make_wrapper_subclass(
-        _DispatchesItsStrides,
-        (elements,),
-        dtype=torch.float32,
-        dispatch_sizes_strides_policy="strides",
-    )
-    tensor.__class__ = torch.Tensor
-    return tensor
 
 
 def _sparse_csr():
@@ -4040,7 +4018,7 @@ def test_exact_metadata_runs_no_code_of_a_captured_tensor(route):
     elif route == "metaclass":
         captured = torch.zeros(4).as_subclass(Posing)
     elif route == "dispatch_key":
-        captured = _tensor_that_dispatches_its_strides(4)
+        captured = tensor_that_dispatches_its_strides(4)
     else:
         captured = torch.zeros(4)
         if route == "instance_attribute":

@@ -314,7 +314,7 @@ assert axpb._prepared_call is without_b, axpb._prepared_calls
 
 # Inside torch.vmap over a nested tensor the argument is a batched nested
 # tensor: exactly torch.Tensor, not nested by is_nested, of the count 0, and
-# its sizes end the process in the C++ check.  A call that holds one does not
+# its sizes throw in Dynamo. A call that holds one does not
 # reach the prepared call of an empty tensor in the back.
 @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
 def scale(x: torch.Tensor, k: hl.constexpr) -> torch.Tensor:
@@ -358,6 +358,81 @@ assert scale._prepared_calls == kept
 # Outside the transform the empty tensor's call takes it.
 torch.testing.assert_close(scale(x0, 3), x0 * 3)
 assert scale._prepared_call is of_x0, scale._prepared_calls
+
+# Exercise the front and a direct call too, without another argument
+# that would reject the call before its tensor metadata is read.
+def empty_nested():
+    return torch.nested.nested_tensor([x0, x0])
+
+
+assert empty_nested().numel() == x0.numel()
+bound = scale.bind((x0, 3))
+bound(x0, 3)
+assert bound._direct_prepared_call is not None
+for entry in (scale, bound):
+    for value in (empty_nested(), saved[0]):
+        try:
+            entry(value, 3)
+        except RuntimeError as error:
+            assert "NestedTensorImpl" in str(error) or "batched nested" in str(error), error
+        else:
+            raise AssertionError("a nested tensor was accepted")
+    try:
+        torch.vmap(lambda z: entry(z, 3))(nested())
+    except RuntimeError as error:
+        assert "batched nested" in str(error), error
+    else:
+        raise AssertionError("a batched nested tensor was accepted")
+
+
+class HideNested(torch.overrides.TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func == torch.Tensor.is_nested.__get__:
+            return False
+        if func == torch.Tensor.shape.__get__:
+            return torch.Size([0])
+        return func(*args, **(kwargs or {}))
+
+
+value = empty_nested()
+with HideNested():
+    assert not value.is_nested and value.shape == (0,)
+    assert not of_x0.matches(scale, (value, 3))
+    assert not of_x0.matches(scale, (saved[0], 3))
+    assert not value.is_nested and value.shape == (0,)
+
+# A list member can also be the first tensor checked.
+guard = kernel_module._make_prepared_arg_guard(scale, ([x0], 3))
+try:
+    assert not guard(([value], 3))
+except RuntimeError as error:
+    assert "NestedTensorImpl" in str(error), error
+# Replacing the Python shape property cannot hide a failing native read.
+from unittest.mock import patch
+from helion._testing.binding_observation import tensor_that_dispatches_its_strides
+
+with patch.object(torch.Tensor, "shape", property(lambda self: torch.Size([0]))):
+    assert not of_x0.matches(scale, (value, 3))
+# A passing size check alone cannot protect the native stride read.
+custom = tensor_that_dispatches_its_strides(0)
+assert custom.shape == (0,)
+assert not of_x0.matches(scale, (custom, 3))
+assert of_x0.matches(scale, (x0, 3))
+
+
+class Reenter(torch.utils._python_dispatch.TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten.sym_stride.default:
+            assert not of_x0.matches(scale, (x0, 3))
+            return (1,)
+        return func(*args, **(kwargs or {}))
+
+
+with Reenter():
+    assert not of_x0.matches(scale, (custom, 3))
+custom.__torch_dispatch__ = Reenter().__torch_dispatch__
+assert not of_x0.matches(scale, (custom, 3))
+assert of_x0.matches(scale, (x0, 3))
 print("SURVIVED")
 """
 
@@ -1693,7 +1768,7 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         self.assertIn([alias], add_bias._specialize_extra.values())  # type: ignore[attr-defined]
 
     def test_storage_offset_guard_fact_stays_on_prepared_hits(self) -> None:
-        """Neither ``TensorGuards`` nor the Python argument checks pin a
+        """Neither Dynamo's tensor checks nor the Python argument checks pin a
         storage offset, so a guard fact over one is re-checked on every
         prepared hit."""
 
@@ -2563,12 +2638,38 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
             kernel._prepared_call = None  # type: ignore[attr-defined]
             check((), (), {})
 
+    def test_prepared_guard_keeps_the_rank_used_for_dispatch(self) -> None:
+        class Scalar(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func in (torch.Tensor.shape.__get__, torch.Tensor.size):
+                    return torch.Size([])
+                if func is torch.Tensor.stride:
+                    return ()
+                return func(*args, **(kwargs or {}))
+
+        kernel = _make_add_one()
+        x = torch.empty(64, device=DEVICE)
+        with Scalar():
+            guard = kernel_module._make_prepared_arg_guard(kernel, (x,))
+        self.assertFalse(guard((x,)))
+
+    def test_prepared_guard_keeps_the_stride_used_for_dispatch(self) -> None:
+        class HideStride(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.stride:
+                    return (1,) if len(args) == 1 else 1
+                return func(*args, **(kwargs or {}))
+
+        kernel = _make_add_one()
+        kernel(torch.ones(64, device=DEVICE))
+        with HideStride():
+            # The contiguous binding must not be cached for stride two.
+            kernel(torch.zeros(128, device=DEVICE)[::2])
+        view = torch.arange(128.0, device=DEVICE)[::2]
+        torch.testing.assert_close(kernel(view), view + 1)
+
     def test_prepared_guard_checks_tensors_after_the_other_arguments(self) -> None:
-        """The C++ check of the tensors (dynamo's ``TensorGuards``) comes
-        after the Python checks of the arguments, so that a call that
-        another argument refuses never reaches it: for a strided nested
-        tensor it throws a C++ error that ends the process.  An argument of
-        another type in a tensor's place is refused without an error."""
+        """Dynamo checks metadata only after all structural checks pass."""
         x = torch.randn(64, device=DEVICE)
         y = torch.randn(64, device=DEVICE)
         guard = kernel_module._make_prepared_arg_guard(_make_dynamic_add(), (x, y))
@@ -2602,7 +2703,7 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
                 _make_dynamic_axpy(), (x, y, 2.0, 3)
             )
         checks = build.call_args.args[0].removeprefix("lambda args: ").split(" and ")
-        self.assertEqual(checks[-1], "cxx_tensor_check(args[0], args[1])")
+        self.assertEqual(checks[-1], "cxx_tensor_check((args[0], args[1],))")
         self.assertEqual(
             [check for check in checks if "cxx_tensor_check" in check], checks[-1:]
         )
@@ -2612,22 +2713,10 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
 
     @pytest.mark.slow  # starts a fresh interpreter
     def test_nested_tensor_behind_the_front_goes_to_its_dispatch(self) -> None:
-        """A strided nested tensor is exactly ``torch.Tensor`` and has an
-        element count.  A call that holds one, as an argument or in a list,
-        and that the front refuses in Python, does not try the back
-        (``Kernel._prepared_hint``): it goes to its dispatch, which refuses
-        it with a ``RuntimeError``.  It does not reach the C++ check of a
-        prepared call of its hint in the back, whose Python checks it
-        passes, and which would end the process: one of its element counts,
-        or one filed under the hint None, as a call that passes None for an
-        optional tensor is.  The argument guard of that prepared call
-        refuses calls whose other arguments differ before its C++ check
-        reads a nested tensor's strides.  A call that holds the batched
-        nested tensor that ``torch.vmap`` over a nested tensor passes,
-        inside the transform or kept after it, does not reach the prepared
-        call of its count (0) in the back either, whose C++ check would
-        read its sizes.  (In a fresh interpreter, which such an error
-        ends.)"""
+        """Exercise the prepared front, back and direct calls with nested
+        tensors, including vmap wrappers retained after the transform and
+        arguments in a list. A regression can terminate the process, so run
+        these cases in a fresh interpreter."""
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "nested_tensor_behind_the_front.py"
             script.write_text(_NESTED_TENSOR_BEHIND_THE_FRONT)
@@ -2648,9 +2737,7 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         use that read.  A call that holds a nested tensor and found the
         bucket empty, so did not walk, tries no prepared call that another
         thread files meanwhile: it goes to its dispatch, which refuses it in
-        Python.  (The prepared call filed meanwhile is a stand-in: a real
-        one whose Python checks the call passes would end the process in its
-        C++ check.)"""
+        Python. The stand-in records any attempt to use the later entry."""
         dynamic_axpy = _make_dynamic_axpy()
         with patch.object(kernel_module, "_PREPARED_CALL_FRONT_SIZE", 2):
             for n in (8, 16, 24):
