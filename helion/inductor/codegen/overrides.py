@@ -254,8 +254,8 @@ TORCH_FUNCTIONS = {
     **{name: f"torch.{name}" for name in [
         "minimum", "maximum", "logical_and", "logical_or", "logical_not",
         "logical_xor", "relu", "abs", "sign", "signbit", "isinf", "isnan", "reciprocal",
-        "sqrt", "rsqrt", "pow", "exp", "exp2", "expm1", "log", "log1p", "log2", "log10",
-        "sigmoid", "erfc", "erfinv", "lgamma", "i0", "sin", "cos", "tan", "sinh",
+        "sqrt", "rsqrt", "square", "pow", "exp", "exp2", "expm1", "log", "log1p", "log2",
+        "log10", "sigmoid", "erfc", "erfinv", "lgamma", "i0", "sin", "cos", "tan", "sinh",
         "cosh", "tanh", "asin", "acos", "atan", "asinh", "acosh", "atanh", "atan2",
         "floor", "ceil", "trunc", "round", "copysign", "hypot", "nextafter", "fmod",
         "remainder", "bitwise_left_shift", "bitwise_right_shift",

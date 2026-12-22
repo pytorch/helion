@@ -1996,6 +1996,22 @@ class TestMatmulPlan(TestCase):
         self.assertFalse(transposes(152, a_strides=(4096 * 4096, 1, 4096)))
 
 
+class TestTwoStepVariance(TestCase):
+    def test_square_of_deviations(self):
+        # x.square() decomposes to x * x before lowering. A short rdim
+        # instead exercises Inductor's own square op in var_mean_sum_:
+        # tmp8 = torch.square(tmp7), formerly "Unsupported: square".
+        def fn(x):
+            return torch.var_mean(x, -1, correction=0)
+
+        x = cuda_tensor(3, 17, dtype=torch.bfloat16).t()
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                (source,) = helion_sources(fn, x, backend=backend)
+                self.assertIn("torch.square(", source)
+                self.assertIn(".to(torch.float32)", source)
+
+
 class TestWelfordMerges(TestCase):
     def test_looped_var_mean_carries_its_merges(self):
         # A var_mean over a contiguous rdim that loops (persistent reductions

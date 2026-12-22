@@ -16272,6 +16272,38 @@ these labelled lines.
   `TestPallas.test_fori_loop_nested_same_tensor_scratch_miscompiles`
   (`@unittest.expectedFailure`).
 
+## inductor-var-mean-nonfinite-mean
+
+- Area: the mean returned by `torch.var_mean` on CUDA, in stock Inductor
+  and helion.inductor (Triton and CuTe). Both Inductor's two-step
+  variance and a persistent Welford reduction can use a sum for the mean.
+- What is wrong: on B200 with PyTorch 2.17.0.dev20261201, the mean of
+  an rdim containing an infinity and finite values can be inf where
+  eager returns NaN. For example, with the default reduction settings:
+
+  ```python
+  def stats(x):
+      return torch.var_mean(x, -1, correction=0)
+
+  x = torch.ones(4, 16, device="cuda")
+  for i in range(3):
+      x[i, i] = float("inf")
+  ```
+
+  The first three means are NaN in eager and inf with either compiled
+  backend. The first three variances are NaN in all three. For an rdim
+  of 3 instead of 16, eager gives [NaN, inf, NaN] for those means and
+  stock Inductor gives [inf, inf, inf], as does helion.inductor once
+  the two-step variance's `square` compiles.
+- Since: reproduced for rdims of 16 and 17 on main at `148b6d980` with
+  both Helion backends, and for all three sizes with stock Inductor.
+- Why deferred: matching eager requires its Welford reduction order.
+  In particular, returning NaN for every infinite mean would get the
+  second mean wrong at an rdim of 3. Replicating eager's assignment of
+  elements to threads and its merges would replace the reduction strategy
+  for working kernels and change finite results and performance.
+- Pinned by: none.
+
 ## inductor-div-by-constant-reciprocal
 
 - Area: helion.inductor on every backend, and stock Inductor alike: a

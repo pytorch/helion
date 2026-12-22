@@ -786,6 +786,15 @@ class InductorBackendTestCase(TestCase):
         )
         self.assertIn("torch.amax(", source)
 
+    def check_two_step_variance(self, backend):
+        def fn(x):
+            return torch.var_mean(x, -1, correction=0)
+
+        x = torch.randn(17, 5, 3, device=DEVICE)
+        self.compile(fn, x, tol=1e-5, backend=backend)
+        y = torch.randn(2, 37, device=DEVICE, dtype=torch.bfloat16).t()
+        self.compile(fn, y, expected=fn(y), tol=0, backend=backend)
+
     def check_pow(self, backend):
         """Floating-point ops.pow lowers to torch.pow(a, b) with scalar operands
         promoted to 0-d tensors, covering scalar bases (sinusoidal positional
@@ -2942,6 +2951,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # the CuTe backend.
         self.check_softmax_reciprocal("cute")
 
+    def test_two_step_variance(self):
+        self.check_two_step_variance("cute")
+
     def test_pow(self):
         self.check_pow("cute")
 
@@ -4856,6 +4868,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the Triton backend.
         self.check_softmax_reciprocal("triton")
+
+    def test_two_step_variance(self):
+        self.check_two_step_variance("triton")
 
     def test_pow(self):
         self.check_pow("triton")
