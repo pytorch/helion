@@ -129,14 +129,15 @@ def backend_ops(backend: str) -> OrderedSet[str]:
     NotImplementedError; unsupported() names it instead: "Unsupported: lgamma".
     index_expr, value_expr and masked are HelionKernel code (hl.load, tile
     indices) rather than torch calls, rand is hl.rand(...), which CuTe
-    compiles though its op overrides have no rand, and randint64 a helper of
-    torch ops (HelionKernel.randint64())."""
+    compiles though its op overrides have no rand, and randn and randint64
+    call helpers in rng.py."""
     cls = type(get_backend(backend).inductor_op_overrides())
     torch_calls = OrderedSet(
         name
         for name in vars(HelionOverrides)
         if name in vars(OpsHandler)
-        and name not in ("index_expr", "value_expr", "masked", "rand", "randint64")
+        and name
+        not in ("index_expr", "value_expr", "masked", "rand", "randn", "randint64")
     )
     return HELION_OPS - OrderedSet(
         name for name in torch_calls if getattr(cls, name) is getattr(OpsHandler, name)
@@ -162,7 +163,7 @@ def supported(backend: str) -> OrderedSet[str]:
 
 def unsupported(node: SchedulerNode) -> list[str]:
     """What `node` uses that HelionKernel does not support: a dynamic shape, its
-    op and reduction names that supported() lacks, e.g. randn_like's "randn",
+    op and reduction names that supported() lacks, e.g. "xor_sum",
     the numerics modes that are on (numerics_modes()), a CPU scalar input, a
     dynamic index, a direct index with a Where and an arg reduction over
     several dims."""

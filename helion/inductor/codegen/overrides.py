@@ -200,6 +200,11 @@ class HelionOverrides(OpOverrides):
 
     @staticmethod
     # pyrefly: ignore [bad-override]
+    def randn(seed: CSEVariable, offset: CSEVariable) -> str:
+        return cast("HelionKernel", V.kernel).randn(seed, offset)
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def randint64(
         seed: CSEVariable, offset: CSEVariable, low: CSEVariable, high: CSEVariable
     ) -> str:

@@ -1136,10 +1136,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.has_fp32_dot = False
         # The 16-bit dtypes of the dots' operands (split_k_reduction).
         self.half_dot_dtypes: OrderedSet[torch.dtype] = OrderedSet()
-        # Whether the kernel draws random numbers; see rand(), and whether it
-        # draws random integers (randint64()).
+        # hl.rand needs CuTe's word0 stream. The other draws inline helpers
+        # from rng.py that address the Philox words directly.
         self.uses_rand = False
-        self.uses_randint = False
+        self.extra_imports: OrderedSet[str] = OrderedSet()
         # Whether store() wrote the parts of a complex output (codegen_kernel()
         # then asks ptxas for -O2).
         self.stores_complex_parts = False
@@ -2678,11 +2678,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if self.uses_rand and helion_config.backend == "cute":
             after_fast_math.append('cute_rng_stream="word0"')
         imports, settings = _kernel_header(
-            extra_imports=(
-                ["from helion.inductor.codegen.rng import randint64"]
-                if self.uses_randint
-                else ()
-            ),
+            extra_imports=list(self.extra_imports),
             before_fast_math=before_fast_math,
             after_fast_math=after_fast_math,
         )
@@ -4028,6 +4024,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             f"hl.rand([], seed={seed}, offsets={offset}.to(torch.int64) & 0xFFFFFFFF)"
         )
 
+    def randn(self, seed: CSEVariable, offset: CSEVariable) -> str:
+        self.extra_imports.add("from helion.inductor.codegen.rng import randn")
+        return f"randn({seed}, {offset})"
+
     def randint64(
         self,
         seed: CSEVariable,
@@ -4054,7 +4054,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # the node's codegen, would log "Error in codegen" before the error.
             self.unsupported_ops.add("randint64")
             return "0"
-        self.uses_randint = True
+        self.extra_imports.add("from helion.inductor.codegen.rng import randint64")
         return f"randint64({seed}, {offset}, {lo}, {hi})"
 
     def reduction_accumulator(
