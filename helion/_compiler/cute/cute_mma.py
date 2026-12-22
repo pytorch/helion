@@ -7747,7 +7747,11 @@ def _analyze_mma_operands(
         ):
             fn_load, fn_source, _fn_perm, fn_k_bid, fn_info = fn_res
             k_size = int(fn_source.size(fn_info.rhs_k_stride_dim))
-            logical_fake = fn_source.reshape(fn_info.total_n, k_size).T
+            logical_fake = (
+                fn_source
+                if fn_info.rhs_k_stride_dim == 0
+                else fn_source.reshape(fn_info.total_n, k_size).T
+            )
             rhs = _MmaOperandInfo(
                 load=fn_load,
                 terminal=rhs_node,
@@ -9526,8 +9530,8 @@ def analyze_cute_mma_node(
     only the register-MMA family lowers such an operand, so the tcgen05
     callers keep the default and never see one.
 
-    ``config`` supplies the active kernel config for the per-config
-    ``tcgen05_swap_ab`` option when ``analyze_cute_mma_node`` runs before
+    ``config`` supplies the active kernel config for row-store ownership and
+    ``tcgen05_swap_ab`` when ``analyze_cute_mma_node`` runs before
     ``DeviceFunction`` enters its context (loop/strategy detection); when
     omitted, the active ``DeviceFunction.current().config`` is consulted if
     present.
@@ -10071,7 +10075,8 @@ def analyze_cute_mma_node(
         grouped_dual_b_chains=grouped_dual_b_chains,
         side_k_reduction=side_k_reduction,
     )
-    tcgen05 = CompileEnvironment.current().config_spec.tcgen05
+    env = CompileEnvironment.current()
+    tcgen05 = env.config_spec.tcgen05
     graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
     if node.name in tcgen05.swap_ab_nodes and _tcgen05_swap_ab_admissible(
         candidate,
@@ -10082,7 +10087,10 @@ def analyze_cute_mma_node(
         ),
     ):
         return _tcgen05_swapped_candidate(candidate)
-    if node.name == tcgen05.swap_ab_option_node:
+    full_row_store = staged_epilogue is not None and any(
+        s.kind == "row" for s in staged_epilogue.stores
+    )
+    if full_row_store or node.name == tcgen05.swap_ab_option_node:
         active_config = config
         if active_config is None:
             from ..device_function import DeviceFunction
@@ -10092,7 +10100,20 @@ def analyze_cute_mma_node(
                 active_config = DeviceFunction.current().config
             except NoCurrentFunction:
                 active_config = None
-        if active_config is not None and active_config.get(SWAP_AB_KEY) is True:
+        if full_row_store and active_config is not None:
+            # Keep sums[i] = sum(acc, 1) with the scalar dot when a 64-row
+            # CTA needs lane ownership or either operand needs scalar loads.
+            # Otherwise the staged reduction crosses the scalar lane loop.
+            tiles = facts._matmul_config_tiles(
+                tcgen05, cast("dict[str, object]", active_config)
+            )
+            if (
+                (tiles is not None and tiles[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M)
+                or not _tcgen05_tma_operand_is_aligned(env, operands.lhs)
+                or not _tcgen05_tma_operand_is_aligned(env, operands.rhs)
+            ):
+                return None
+        elif active_config is not None and active_config.get(SWAP_AB_KEY) is True:
             if not (
                 _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list)
                 or (

@@ -73,6 +73,15 @@ _RED_OP_MAP: dict[str, str] = {
 }
 
 
+def _reduction_result(node: torch.fx.Node, value: str) -> str:
+    # v.sum(1).float() rounds the completed sum to v.dtype first.
+    # Without this, 31 BF16 ones and 1/32 give 31.03125 instead of 31.
+    dtype = node.meta["val"].dtype
+    if dtype == torch.float32:
+        return value
+    return f"cutlass.Float32({_cutlass_dtype(dtype)}({value}))"
+
+
 def _stage1b_dtype(plan: Tcgen05StagedEpilogue, node: torch.fx.Node) -> torch.dtype:
     dag = plan.stage1b_dag
     if dag is not None and node in dag.output_specs:
@@ -1192,7 +1201,7 @@ def codegen_tcgen05_staged_epilogue(
                 grp_lines.append(
                     f"{rv} = {rv} * cutlass.Float32({float_literal(1.0 / g_elem)})"
                 )
-            red_bound[r.node] = rv
+            red_bound[r.node] = _reduction_result(r.node, rv)
         if plan.stage1b_dag is not None:
             s1b_bound = emit_fx_dag(
                 plan.stage1b_dag,
@@ -1842,7 +1851,7 @@ def codegen_tcgen05_staged_epilogue(
                     pathb_lines.append(
                         f"{red_vars[i]} = {red_vars[i]} * cutlass.Float32({float_literal(1.0 / mean_w)})"
                     )
-            row_red_bound[r.node] = red_vars[i]
+            row_red_bound[r.node] = _reduction_result(r.node, red_vars[i])
 
         if plan.stage1b_dag is not None:
             s1b_bound = emit_fx_dag(
@@ -1855,11 +1864,17 @@ def codegen_tcgen05_staged_epilogue(
         else:
             s1b_bound = row_red_bound
 
-        # Emit partial_row and top-k stores.
+        # Emit full-row, partial-row and top-k stores.
         for st in plan.stores:
-            if st.kind == "partial_row":
+            if st.kind in ("row", "partial_row"):
                 tname = df.tensor_arg(st.tensor).name
                 val_v = _scalar_store_value(plan, st, s1b_bound)
+                if st.kind == "row":
+                    assert strip_count == 1
+                    pathb_lines.append(
+                        f"if {store_row_guard}:\n    {tname}[{row_var}] = {val_v}"
+                    )
+                    continue
                 if strip_count > 1:
                     col_expr = f"({n_off} // cutlass.Int32({logical_strip_n}) + cutlass.Int32(_st_strip))"
                     st_cols = int(st.tensor.shape[1])
