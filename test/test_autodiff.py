@@ -458,6 +458,247 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         self.assertRegex(helion_code, r"cur_carry_\d+ = carry_\d+\[:, :\]")
         self.assertNotRegex(helion_code, r"\bcarry_\d+\[:, :\] = ")
 
+    def test_scan_load_keeps_its_trailing_none(self):
+        # `c[tile_k, None]` stands in the combine function as `c` with its
+        # new axis, so `c` meets the rows of `x`, not its columns.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            k, m = x.shape
+            out = torch.empty([m], dtype=torch.float32, device=x.device)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = acc + (x[tile_k, tile_m] * c[tile_k, None]).sum(0)
+                out[tile_m] = acc
+            return out
+
+        self._check_backward(
+            kernel,
+            lambda x, c: (x * c[:, None]).sum(0),
+            2,
+            grad_shape=(32,),
+            inputs_fn=lambda: [
+                torch.randn(64, 32, device=DEVICE),
+                torch.randn(64, device=DEVICE),
+            ],
+        )
+
+    def test_scan_load_keeps_its_leading_none(self):
+        # Behind the `None` of `w[None, tile_k]`, the scanned tile indexes
+        # dim 0 of `w`, not dim 1.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            out = torch.empty([m], dtype=torch.float32, device=x.device)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = acc + (x[tile_m, tile_k] * w[None, tile_k]).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        self._check_backward(
+            kernel,
+            lambda x, w: (x * w).sum(-1),
+            2,
+            grad_shape=(8,),
+            inputs_fn=lambda: [
+                torch.randn(8, 64, device=DEVICE),
+                torch.randn(64, device=DEVICE),
+            ],
+        )
+
+    def test_load_drops_a_unit_dim_of_an_integer_index(self):
+        # `x[tile, 0, None]` is of [tile, 1]: the integer drops the unit dim
+        # that the `None` puts back.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            (m, _) = x.shape
+            out = torch.empty_like(x)
+            for tile in hl.tile(m):
+                out[tile, :] = x[tile, 0, None].square()
+            return out
+
+        self._check_backward(kernel, torch.square, 1, shape=(8, 1))
+
+    def test_leading_none_is_no_permutation(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = (
+                    x[None, tile_m, tile_n].squeeze(0) * y[tile_m, tile_n]
+                )
+            return out
+
+        self._check_backward(kernel, operator.mul, 2, shape=(8, 16))
+
+    def test_root_store_drops_the_axis_of_its_none(self):
+        # The `None` of the load and the one of the store stand for one axis.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n, None] = 2 * x[tile_m, tile_n, None]
+            return out
+
+        self._check_backward(kernel, lambda x: 2 * x, 1, shape=(8, 16))
+
+    def test_root_store_after_a_scan_drops_the_axis_of_its_none(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            out = torch.empty([m], dtype=torch.float32, device=x.device)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = acc + (x[tile_m, tile_k] * w[tile_k]).sum(-1)
+                out[None, tile_m] = acc[None, :]
+            return out
+
+        self._check_backward(
+            kernel,
+            lambda x, w: (x * w).sum(-1),
+            2,
+            grad_shape=(8,),
+            inputs_fn=lambda: [
+                torch.randn(8, 64, device=DEVICE),
+                torch.randn(64, device=DEVICE),
+            ],
+        )
+
+    def test_store_of_a_lower_rank_value_drops_the_axes_of_its_nones(self):
+        # The value broadcasts to the store's region from the right, so
+        # neither None stands for one of its dims.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel()):
+                hl.store(out, [None, None, tile], 2 * x[tile])
+            return out
+
+        self._check_backward(kernel, lambda x: 2 * x, 1, shape=(64,))
+
+    def test_store_of_a_scalar_keeps_the_tensor_dims(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, scale: float) -> torch.Tensor:
+            temp = torch.empty_like(x)
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel()):
+                temp[tile] = scale
+                hl.store(temp, [None, tile], scale)
+                out[tile] = x[tile] * temp[tile]
+            return out
+
+        x = torch.randn(64, device=DEVICE)
+        kernel(x, 1.5)
+        grad_out = torch.randn_like(x)
+        grad_x = helion.experimental.backward(kernel, grad_out, x, 1.5)
+        torch.testing.assert_close(grad_x, 1.5 * grad_out)
+
+    def test_load_of_a_stored_tensor_keeps_its_none(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = y.shape
+            temp = torch.empty_like(x)
+            out = torch.empty_like(y)
+            for tile_m in hl.tile(m):
+                temp[tile_m] = 2 * x[tile_m]
+                out[tile_m, :] = temp[tile_m, None] * y[tile_m, :]
+            return out
+
+        self._check_backward(
+            kernel,
+            lambda x, y: (2 * x)[:, None] * y,
+            2,
+            grad_shape=(8, 12),
+            inputs_fn=lambda: [
+                torch.randn(8, device=DEVICE),
+                torch.randn(8, 12, device=DEVICE),
+            ],
+        )
+
+    def test_store_with_an_integer_index_is_refused(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            (n,) = x.shape
+            out = torch.zeros([4, n], dtype=x.dtype, device=x.device)
+            for tile_n in hl.tile(n):
+                out[3, tile_n] = x[tile_n] * 2
+            return out
+
+        x = torch.randn(12, device=DEVICE)
+        kernel(x)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "store to 'out' with an integer index"
+        ):
+            helion.experimental.backward(kernel, torch.randn(4, 12, device=DEVICE), x)
+
+    def test_scan_store_drops_the_axis_of_its_none(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            m, k = x.shape
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                for tile_k in hl.tile(k):
+                    out[tile_m, tile_k, None] = 2 * x[tile_m, tile_k, None]
+            return out
+
+        self._check_backward(kernel, lambda x: 2 * x, 1, shape=(8, 64))
+
+    def test_load_with_an_integer_index_is_refused(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = x[tile_m, tile_n] * t[3, tile_n]
+            return out
+
+        x = torch.randn(4, 12, device=DEVICE)
+        t = torch.randn(4, 12, device=DEVICE)
+        kernel(x, t)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "integer index 3 into dim 0"
+        ):
+            helion.experimental.backward(kernel, torch.randn_like(x), x, t)
+
+    def test_load_with_an_integer_argument_as_index_is_refused(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, t: torch.Tensor, i: int) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = x[tile_m, tile_n] * t[i, tile_n]
+            return out
+
+        x = torch.randn(4, 12, device=DEVICE)
+        t = torch.randn(4, 12, device=DEVICE)
+        kernel(x, t, 3)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "integer index 3 into dim 0"
+        ):
+            helion.experimental.backward(kernel, torch.randn_like(x), x, t, 3)
+
+    def test_a_stored_scalar_reads_back_through_a_none(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, scale: float) -> torch.Tensor:
+            m, _ = x.shape
+            temp = torch.empty(m, dtype=x.dtype, device=x.device)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                temp[tile_m] = scale
+                out[tile_m, :] = x[tile_m, :] * temp[tile_m, None]
+            return out
+
+        x = torch.randn(8, 12, device=DEVICE)
+        kernel(x, 1.5)
+        grad_out = torch.randn_like(x)
+        grad_x = helion.experimental.backward(kernel, grad_out, x, 1.5)
+        torch.testing.assert_close(grad_x, 1.5 * grad_out)
+
     def test_single_loop_matmul(self):
         # A matmul fused into a *single* tile loop (the weight `w` is loaded
         # fully). Its backward must tile only `m`, keep `w` whole, and accumulate

@@ -101,7 +101,6 @@ from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import CodegenState
 from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
-from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
 from .inductor_lowering_extra import HOST_SCALAR_CHECKS
 from .inductor_lowering_extra import INTEGER_POWER_SCALAR
@@ -5669,33 +5668,8 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
         # After the backend's rewrites: a native plan they prove may ignore the setting.
         warn_fast_math_unused(fast_math_ops)
-        # The placeholders of a nested graph stand for its arguments one for
-        # one (``placeholder_to_outer_arg``).  A graph that has other
-        # placeholders too names no outer node here, and neither does a
-        # graph of a ``while`` loop, whose arguments are the loop's state.
-        outer_nodes: dict[torch.fx.Node, torch.fx.Node] = {}
-        nested_graphs: dict[torch.fx.Node, list[torch.fx.Graph]] = {}
-        graphs_by_id = {graph.graph_id: graph.graph for graph in device_ir.graphs}
         for graph in device_ir.graphs:
-            for node in graph.graph.nodes:
-                if (
-                    _tracing_ops.is_for_loop_target(node.target)
-                    or node.target is _tracing_ops._if
-                ):
-                    # Only with every graph that the node runs: a node whose
-                    # graphs are not all found is not entered.
-                    child_ids = control_flow_child_graph_ids(node)
-                    if child_ids and all(i in graphs_by_id for i in child_ids):
-                        nested_graphs[node] = [graphs_by_id[i] for i in child_ids]
-            if isinstance(graph, NodeArgsGraphInfo) and not isinstance(
-                graph, (WhileConditionGraphInfo, WhileLoopGraphInfo)
-            ):
-                placeholders = graph.graph.find_nodes(op="placeholder")
-                if len(placeholders) == len(graph.node_args):
-                    outer_nodes.update(zip(placeholders, graph.node_args, strict=True))
-        with outer_nodes_of_placeholders(outer_nodes, nested_graphs):
-            for graph in device_ir.graphs:
-                prepare_graph_lowerings(graph.graph)
+            prepare_graph_lowerings(graph.graph)
         settle_host_scalar_checks(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)
         pin_unflattened_loops(device_ir)

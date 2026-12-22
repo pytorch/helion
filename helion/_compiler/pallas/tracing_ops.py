@@ -2615,8 +2615,8 @@ def _apply_pre_broadcast_transform(
     wider-dimensioned sibling), appends a trailing PRE_BROADCAST_SIZE (128)
     dimension to their scratch shapes, and rewrites the FX graph so that:
 
-    - The subscript[..., None] unsqueezes become identity (the trailing dim
-      is already present in the scratch).
+    - The subscript[..., None] unsqueezes lose their trailing None (the
+      trailing dim is already present in the scratch).
     - A _pre_broadcast_tile op is inserted where the 128-wide value needs to
       match a consumer. Wider dimensions are tiled in 128-element groups;
       narrower dimensions read the required prefix.
@@ -2962,16 +2962,27 @@ def _tile_pre_broadcast_inputs(
         consumer.args = tuple(args)
 
 
+def _take_pre_broadcast_axis_from_base(node: torch.fx.Node) -> None:
+    """Drop the trailing ``None`` of the subscript ``node``: it stands for the
+    pre-broadcast dim, which the base now has as its last. The value keeps
+    every other dim, the axes of the subscript's other ``None``s included."""
+    base, idx = node.args
+    assert isinstance(idx, (list, tuple))
+    node.args = (base, list(idx[:-1]))
+    val = node.meta["val"]
+    node.meta["val"] = val.new_empty([*val.shape[:-1], PRE_BROADCAST_SIZE])
+
+
 def _rewrite_outer_subscripts_for_pre_broadcast(
     for_loop_node: torch.fx.Node | None,
     candidates: dict[int, torch.fx.Node],
     config: Config,
 ) -> None:
-    """Rewrite outer-scope subscript[..., None] to identity for pre-broadcast results.
+    """Drop the trailing None of outer-scope subscript[..., None] of pre-broadcast results.
 
     After pre-broadcast, loop-carried values read from scratch have an extra
     trailing PRE_BROADCAST_SIZE dim. The outer graph's subscript(val, [..., None])
-    would add yet another dim. Instead, rewrite to identity slicing.
+    would add yet another dim. Instead, drop that None.
     """
     from torch._inductor.virtualized import V
 
@@ -3000,7 +3011,8 @@ def _rewrite_outer_subscripts_for_pre_broadcast(
                     phi_user.name for phi_user in user.users
                 )
 
-    # Rewrite subscript[:, :, None] → [:, :] for pre-broadcast outer nodes
+    # Drop the trailing None of subscripts of pre-broadcast outer nodes:
+    # [:, :, None] → [:, :], [:, None, :, None] → [:, None, :]
     reshaped: list[torch.fx.Node] = []
     reshaped_bases: set[str] = set()
     outer_graph = for_loop_node.graph
@@ -3016,8 +3028,6 @@ def _rewrite_outer_subscripts_for_pre_broadcast(
             and len(idx) > 0
             and idx[-1] is None
         ):
-            new_idx = [i for i in idx if i is not None]
-            node.args = (base, new_idx)
             base_val = base.meta.get("val", None)
             if isinstance(base_val, torch.Tensor):
                 if base.name not in reshaped_bases:
@@ -3025,10 +3035,8 @@ def _rewrite_outer_subscripts_for_pre_broadcast(
                     base.meta["val"] = new_val
                     reshaped_bases.add(base.name)
                     reshaped.append(base)
-                node.meta["val"] = base.meta["val"].new_empty(
-                    list(base.meta["val"].shape)
-                )
-                reshaped.append(node)
+            _take_pre_broadcast_axis_from_base(node)
+            reshaped.append(node)
 
     # Insert _pre_broadcast_tile where pre-broadcast outer nodes feed wider-dim ops.
     # First, propagate pre-broadcast status transitively through indirect consumers.
@@ -3113,7 +3121,7 @@ def _annotate_pre_broadcast(
     """FX graph rewrite for pre-broadcast optimization.
 
     Appends PRE_BROADCAST_SIZE to pre-broadcast node meta shapes, rewrites
-    subscript unsqueezes to identity, inserts _pre_broadcast_tile for
+    the trailing None out of subscript unsqueezes, inserts _pre_broadcast_tile for
     wider-dim consumers, inserts unsqueezes for lower-rank non-pre-broadcast
     values feeding pre-broadcast ops, and re-prepares lowerings for all
     affected nodes.
@@ -3144,10 +3152,10 @@ def _annotate_pre_broadcast(
         node.meta["val"] = new_val
         reshaped_nodes.append(node)
 
-    # --- Step 2: rewrite subscript(base, [:, :, None]) → subscript(base, [:, :]) ---
-    # The subscript was an unsqueeze from 2D→3D. Now the base is already 3D,
-    # so we change it to an identity slice. Also update the subscript's meta
-    # shape from [a,b,1] to [a,b,PRE_BROADCAST_SIZE] to match the base.
+    # --- Step 2: drop the trailing None of subscript(base, [..., None]) ---
+    # That None added the dim the base now has as its last, so the subscript
+    # keeps its other entries ([:, :, None] → [:, :], [:, None, :, None] →
+    # [:, None, :]) and its meta's last dim becomes PRE_BROADCAST_SIZE.
     for node in list(graph.nodes):
         if node.op != "call_function" or node.target is not _subscript_op:
             continue
@@ -3162,11 +3170,7 @@ def _annotate_pre_broadcast(
             and len(idx) > 0
             and idx[-1] is None
         ):
-            new_idx = [i for i in idx if i is not None]
-            node.args = (base, new_idx)
-            base_val = _node_val(base)
-            if base_val is not None:
-                node.meta["val"] = base_val.new_empty(list(base_val.shape))
+            _take_pre_broadcast_axis_from_base(node)
 
     # --- Step 3: insert _pre_broadcast_tile where pre-broadcast values feed wider-dim ops ---
     for node in list(graph.nodes):
@@ -3175,9 +3179,11 @@ def _annotate_pre_broadcast(
         )
 
     # --- Step 4: insert unsqueeze for lower-rank non-pre-broadcast values ---
-    # Reductions produce rank R-1. Pre-broadcast nodes now have rank R+1
+    # Reductions produce rank R-1. The nodes Step 1 widened now have rank R+1
     # (with trailing 128). We unsqueeze to [..., 1] so JAX broadcast works:
-    # [..., 128] op [..., 1].
+    # [..., 128] op [..., 1]. A Step-2 subscript keeps the rank it was traced
+    # with, so its peers broadcast with it as traced.
+    widened = set(reshaped_nodes)
     for node in list(graph.nodes):
         if node.op != "call_function" or node.name in pre_broadcast_nodes:
             continue
@@ -3189,15 +3195,11 @@ def _annotate_pre_broadcast(
         needs_unsqueeze = False
         for u in node.users:
             u_val = _node_val(u)
-            if (
-                u.name in pre_broadcast_nodes
-                and u_val is not None
-                and len(u_val.shape) > node_rank
-            ):
+            if u in widened and u_val is not None and len(u_val.shape) > node_rank:
                 needs_unsqueeze = True
                 break
             for ua in u.args:
-                if isinstance(ua, torch.fx.Node) and ua.name in pre_broadcast_nodes:
+                if isinstance(ua, torch.fx.Node) and ua in widened:
                     ua_val = _node_val(ua)
                     if ua_val is not None and len(ua_val.shape) > node_rank:
                         needs_unsqueeze = True
@@ -3216,9 +3218,8 @@ def _annotate_pre_broadcast(
         for user in list(node.users):
             if user is unsq:
                 continue
-            if user.name in pre_broadcast_nodes or any(
-                isinstance(ua, torch.fx.Node) and ua.name in pre_broadcast_nodes
-                for ua in user.args
+            if user in widened or any(
+                isinstance(ua, torch.fx.Node) and ua in widened for ua in user.args
             ):
                 user.replace_input_with(node, unsq)
 

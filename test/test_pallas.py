@@ -8054,6 +8054,108 @@ class TestPallas(TestCase):
         ).to(device=DEVICE)
         torch.testing.assert_close(result, ref, rtol=1e-2, atol=1e-2)
 
+    def test_pre_broadcast_keeps_the_new_axis_before_the_last(self) -> None:
+        # Only the trailing None of `running[:, None, :, None]` stands for the
+        # pre-broadcast dim; the one before it is an axis of the value.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def kernel(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            b, h, n = x.shape
+            inside = torch.empty([b, 2, h, 128], dtype=x.dtype, device=x.device)
+            after = torch.empty([b, 2, h, 128], dtype=x.dtype, device=x.device)
+            for tile_b in hl.tile(b):
+                running = hl.full([tile_b, h], float("-inf"), dtype=torch.float32)
+                acc = hl.zeros([tile_b, 2, h, 128], dtype=torch.float32)
+                for tile_n in hl.tile(n, block_size=128):
+                    blk = x[tile_b, :, tile_n]
+                    running = torch.maximum(running, blk.amax(-1))
+                    shifted = blk - running[:, :, None]
+                    acc = acc + running[:, None, :, None] + shifted[:, None, :, :]
+                inside[tile_b, :, :, :] = acc
+                after[tile_b, :, :, :] = acc + running[:, None, :, None]
+            return inside, after
+
+        x = torch.randn(8, 2, 256, device=DEVICE)
+        _code, (inside, after) = code_and_output(
+            kernel,
+            (x,),
+            block_sizes=[8],
+            pallas_loop_type="emit_pipeline",
+            pallas_pre_broadcast=True,
+        )
+        xc = x.cpu()
+        running = torch.full([8, 2], float("-inf"))
+        acc = torch.zeros([8, 2, 2, 128])
+        for start in range(0, 256, 128):
+            blk = xc[:, :, start : start + 128]
+            running = torch.maximum(running, blk.amax(-1))
+            shifted = blk - running[:, :, None]
+            acc = acc + running[:, None, :, None] + shifted[:, None, :, :]
+        torch.testing.assert_close(inside.cpu(), acc)
+        torch.testing.assert_close(after.cpu(), acc + running[:, None, :, None])
+
+    def test_pre_broadcast_peer_keeps_its_traced_rank(self) -> None:
+        # `w` broadcasts with `running[:, None, :, None]` as traced: it is no
+        # lower-rank value of a pre-broadcast op to unsqueeze.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            b, h, n = x.shape
+            out = torch.empty([b, 4, h, 128], dtype=x.dtype, device=x.device)
+            for tile_b in hl.tile(b):
+                running = hl.full([tile_b, h], float("-inf"), dtype=torch.float32)
+                acc = hl.zeros([tile_b, 4, h, 128], dtype=torch.float32)
+                for tile_n in hl.tile(n, block_size=128):
+                    running = torch.maximum(running, x[tile_b, :, tile_n].amax(-1))
+                    acc = acc + running[:, None, :, None] * w[:, :, :]
+                out[tile_b, :, :, :] = acc
+            return out
+
+        x = torch.randn(8, 2, 256, device=DEVICE)
+        w = torch.randn(4, 2, 128, device=DEVICE)
+        _code, result = code_and_output(
+            kernel,
+            (x, w),
+            block_sizes=[8],
+            pallas_loop_type="emit_pipeline",
+            pallas_pre_broadcast=True,
+        )
+        xc, wc = x.cpu(), w.cpu()
+        running = torch.maximum(xc[:, :, :128].amax(-1), xc[:, :, 128:].amax(-1))
+        first = xc[:, :, :128].amax(-1)
+        ref = first[:, None, :, None] * wc + running[:, None, :, None] * wc
+        torch.testing.assert_close(result.cpu(), ref)
+
+    def test_pre_broadcast_keeps_the_dim_of_a_range_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            b, h, n = x.shape
+            out = torch.empty([b, h, 128], dtype=x.dtype, device=x.device)
+            for tile_b in hl.tile(b):
+                running = hl.full([tile_b, h], float("-inf"), dtype=torch.float32)
+                acc = hl.zeros([tile_b, h, 128], dtype=torch.float32)
+                for tile_n in hl.tile(n, block_size=128):
+                    blk = x[tile_b, :, tile_n]
+                    running = torch.maximum(running, blk.amax(-1))
+                    acc = acc + (blk - running[:, :, None])
+                out[tile_b, :, :] = acc + running[:, hl.arange(2), None]
+            return out
+
+        x = torch.randn(8, 2, 256, device=DEVICE)
+        _code, result = code_and_output(
+            kernel,
+            (x,),
+            block_sizes=[8],
+            pallas_loop_type="emit_pipeline",
+            pallas_pre_broadcast=True,
+        )
+        xc = x.cpu()
+        running = torch.full([8, 2], float("-inf"))
+        acc = torch.zeros([8, 2, 128])
+        for start in range(0, 256, 128):
+            blk = xc[:, :, start : start + 128]
+            running = torch.maximum(running, blk.amax(-1))
+            acc = acc + (blk - running[:, :, None])
+        torch.testing.assert_close(result.cpu(), acc + running[:, :, None])
+
     def test_grouped_emit_pipeline_output_correctness(self) -> None:
         """Grouped stages slice pipelined output buffers by compute tile."""
 

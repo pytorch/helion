@@ -1034,11 +1034,12 @@ def _operand_dims_in_code(node: torch.fx.Node, arg: torch.fx.Node) -> list[int] 
     are the last dims, as PyTorch aligns them.
 
     An Inductor lowering subscripts such an operand
-    (``InductorLowering.input_asts``, whose test and call these are): a dim
-    goes to a dim of the value with its block or its size
-    (``TileStrategyDispatch.broadcast_expand_dims``), which need not be the
-    one at its place from the end.  Other lowerings pass the operand as it
-    is, and Triton aligns it at the last dims.
+    (``InductorLowering.input_asts``, whose test and call these are): it
+    lies at the last dims where PyTorch's broadcasting fits it, and
+    otherwise a dim goes to a dim of the value with its block or its size
+    (``broadcast_positions``), which need not be the one at its place from
+    the end.  Other lowerings pass the operand as it is, and Triton aligns
+    it at the last dims.
     """
     from .inductor_lowering import InductorLowering
     from .inductor_lowering import to_symint
@@ -1108,15 +1109,14 @@ def _lanes_in_code(
     they went.
 
     One thing lays lanes out otherwise than the type: a pointwise operand
-    of fewer dims lies where the lowering puts it
-    (``_operand_dims_in_code``).  Both operands of ``a[:, None] * 6 + a``
-    can lie along the first dim, and the second dim of the sum, six
-    elements by its type, is then one lane of the code.  The lanes pass
-    through a subscript of ``None`` and full slices, a pointwise op,
-    ``permute``, ``unsqueeze``, a value that a loop or branch body captures
-    and one that a loop or branch gives.  Any other node has the lanes of
-    its type where each of its inputs has, and unknown ones otherwise; so
-    has a captured value that cannot be followed.
+    of fewer dims that PyTorch's broadcasting does not fit lies where the
+    lowering puts it (``_operand_dims_in_code``): ``b[tile0, :]`` added to
+    ``a[tile0, tile1, :]`` lies along the first and the last dim, not the
+    last two.  The lanes pass through a subscript of ``None`` and full
+    slices, a pointwise op, ``permute``, ``unsqueeze``, a value that a loop
+    or branch body captures and one that a loop or branch gives.  Any other
+    node has the lanes of its type where each of its inputs has, and
+    unknown ones otherwise; so has a captured value that cannot be followed.
     """
     if not isinstance(node, torch.fx.Node):
         return None

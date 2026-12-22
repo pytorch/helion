@@ -13,6 +13,7 @@ from .. import exc
 from .._utils import next_power_of_2
 from . import active_blocks
 from .ast_extension import expr_from_string
+from .broadcast_placement import broadcast_positions
 from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_sympy_expr
 from .compile_environment import _to_sympy
@@ -1859,62 +1860,13 @@ class TileStrategyDispatch:
         if len(input_shape) == 0 or len(input_shape) == len(output_shape):
             return []
 
-        env = CompileEnvironment.current()
-        src_compacted = self.compact_shape(input_shape)
-        dst_compacted = self.compact_shape(output_shape)
-
-        # Map each source compacted dim to a destination compacted dim.
-        src_to_dst: list[int] = []
-        used_dst: set[int] = set()
-        for src_dim in src_compacted:
-            match: int | None = None
-            src_bids = [env.canonical_block_id(bid) for bid in src_dim.block_ids]
-            if src_bids:
-                # Tile dim: match by canonical block_id
-                for dst_i, dst_dim in enumerate(dst_compacted):
-                    if dst_i in used_dst:
-                        continue
-                    dst_bids = [
-                        env.canonical_block_id(bid) for bid in dst_dim.block_ids
-                    ]
-                    if src_bids == dst_bids:
-                        match = dst_i
-                        break
-            else:
-                # Non-tile dim: match by size using known_equal on the
-                # original (non-compacted) shape elements.
-                for dst_i, dst_dim in enumerate(dst_compacted):
-                    if dst_i in used_dst:
-                        continue
-                    if dst_dim.block_ids:
-                        continue
-                    if len(src_dim.user_indices) == len(dst_dim.user_indices):
-                        if all(
-                            env.known_equal(input_shape[si], output_shape[di])
-                            for si, di in zip(
-                                src_dim.user_indices,
-                                dst_dim.user_indices,
-                                strict=True,
-                            )
-                        ):
-                            match = dst_i
-                            break
-            if match is None:
-                # Fallback: right-align unmatched non-tile dims
-                for dst_i in range(len(dst_compacted) - 1, -1, -1):
-                    if dst_i not in used_dst:
-                        match = dst_i
-                        break
-            assert match is not None, (
-                f"Cannot map input dim (block_ids={src_dim.block_ids}, "
-                f"size={src_dim.size_str}) into output shape {output_shape} "
-                f"from input shape {input_shape}"
-            )
-            src_to_dst.append(match)
-            used_dst.add(match)
-
-        keep = set(src_to_dst)
-        result = [":" if i in keep else "None" for i in range(len(dst_compacted))]
+        positions = set(
+            broadcast_positions(CompileEnvironment.current(), input_shape, output_shape)
+        )
+        result = [
+            ":" if positions.intersection(dim.user_indices) else "None"
+            for dim in self.compact_shape(output_shape)
+        ]
         if all(r == ":" for r in result):
             return []
         return result

@@ -1943,13 +1943,15 @@ def rebound_block_dims(
     reads the element at the same *position*.  A pointwise operand of another
     rank is placed as a PointwiseLowering reads it (``pointwise_placement``).
     A lower-rank one is placed as ``TileDispatch.broadcast_expand_dims``
-    places it: every source dim is matched to a result dim, a tile dim to the
-    one with its canonical block id, a non-tile dim to an unused non-tile dim
-    of equal size or else the last unused dim, and the source dims then
-    occupy the matched positions *in order* (the expansion only inserts
-    ``None``, it never permutes), so ``b[tile1, tile0]`` meets a
-    ``[tile0, tile1, tile2]`` result positionally while ``b[tile1]`` is its
-    middle-dim broadcast.  A higher-rank one is the input of a reduction over
+    places it (``broadcast_positions``): at the result's last dims where
+    PyTorch's broadcasting fits it, and otherwise every source dim is
+    matched to a result dim, a tile dim to the one with its canonical block
+    id, a non-tile dim to an unused non-tile dim of equal size or else the
+    last unused dim, and the source dims then occupy the matched positions
+    *in order* (the expansion only inserts ``None``, it never permutes), so
+    ``b[tile1, tile0]`` meets a ``[tile0, tile1, tile2]`` result
+    positionally while ``b[tile1]`` is its middle-dim broadcast.  A
+    higher-rank one is the input of a reduction over
     extent-1 dims, which inductor lowers element-wise; it meets the result
     without the reduced dims (``size1_reduction_positions``).
 
@@ -1970,9 +1972,8 @@ def rebound_block_dims(
     ]
     positions = operand_positions(
         env,
-        value,
+        value.shape,
         consumer_sizes,
-        consumer_block_ids,
         pointwise_placement=pointwise_placement,
     )
     rebound: list[tuple[int, int, int]] = []
