@@ -141,7 +141,9 @@ def paged_request(
       the logits written at SGLang's dense row ``b * window + t``, the dead lanes'
       (``t >= window``) logits not stored. 0: the queries' rows are the logits'.
     """
-    assert heads == 32
+    # (DeepGEMM's epilogue sums head h = 4 k + m over k, then the 4 m in pairs: heads
+    # past the real ones, DeepGEMM's zero padding to 32, add nothing)
+    assert heads % 4 == 0
     groups = (window + group - 1) // group
     stride = lanes or window
     pend = p0 + steps
@@ -164,7 +166,7 @@ def paged_request(
         if q_scale is not None:
             qs = hl.load(q_scale, [rg, slice(None)])
             gw = gw * weight_scale * qs
-        weights.append(gw.reshape(group, 8, 4)[None, :, :, :])
+        weights.append(gw.reshape(group, heads // 4, 4)[None, :, :, :])
     # off the pages' chain: the physical pages two steps ahead
     ids = [hl.load(page_table, [row, p0])]
     for k in hl.static_range(1, 2 * step_pages):
@@ -218,7 +220,7 @@ def paged_page(
         s = dots[g]
         for j in hl.static_range(step_pages):
             pos = (pg + j) * page + hl.arange(page)
-            r = (s[j] + torch.abs(s[j])).reshape(page, group, 8, 4)
+            r = (s[j] + torch.abs(s[j])).reshape(page, group, weights[g].size(2), 4)
             c = torch.sum(r * weights[g], dim=2)
             pair = torch.sum(c.reshape(page, group, 2, 2), dim=2)
             out = torch.sum(pair, dim=2) * 0.5 * scales[j][:, None]
