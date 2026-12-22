@@ -73,6 +73,7 @@ from .benchmark_job import KernelTimerProbeJob
 from .benchmark_job import ShapeMatchedBaselineJob
 from .benchmark_job import ShapeMatchedBaselineResult
 from .benchmark_job import _cuda_device_of
+from .benchmark_job import _load_uncached_baseline_output
 from .benchmark_job import merge_shape_matched_baseline
 from .benchmark_job import (
     release_phase_benchmark_cache as _worker_release_phase_benchmark_cache,
@@ -3125,6 +3126,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 error = self._save_kernel_args(self._baseline_post_args, post_args_path)
                 if error is None:
                     self._precompile_baseline_post_args_path = post_args_path
+                    # For kernel(x, y, out) -> None the snapshot holds all
+                    # three tensors, including the inputs (a wrong write
+                    # to one must fail the check). The worker reads its
+                    # own copy from the file. Return this one's storage
+                    # to the device before the worker loads the arguments.
+                    # Shape-matched baselines share this tree. Keep custom
+                    # objects too: a local check may need their originals.
+                    if (
+                        self.kernel.env.device.type == "cuda"
+                        and not self._output_shape_block_indices
+                        and not self._baseline_args_may_cycle
+                    ):
+                        self._baseline_post_args = None
+                        torch.cuda.empty_cache()
                 else:
                     self._benchmark_in_process(error)
         if self._benchmark_prelude is not None:
@@ -3976,7 +3991,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         # For distributed kernel, group_name may also be a argument.
                         # torch.testing.assert_close does not handle str argument.
                         # Filter needed.
-                        assert baseline_post_args is not None
+                        if baseline_post_args is None:
+                            # A wrapper that cannot run in the worker falls
+                            # back here. Restore once, owned by this provider:
+                            # a process-wide cache outlives cleanup().
+                            path = self._precompile_baseline_post_args_path
+                            assert path is not None
+                            baseline_post_args = cast(
+                                "Sequence[object]", _load_uncached_baseline_output(path)
+                            )
+                            self._baseline_post_args = baseline_post_args
                         _assert_close(
                             args,
                             baseline_post_args,
