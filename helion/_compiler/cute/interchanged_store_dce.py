@@ -19,6 +19,7 @@ from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import exposed_reads
 from ._ast_pass_utils import tensor_roots_may_alias
+from .dtypes import CUTLASS_DTYPE_NAME
 from .fuse_two_pass_loads import _is_store_call
 from .fuse_two_pass_loads import _store_tensor_roots
 from .fuse_two_pass_loads import _tensor_arg_roots
@@ -134,6 +135,20 @@ def _known_statements(statements: list[ast.stmt]) -> bool:
         ):
             return False
         if isinstance(statement, ast.Pass) or _single_store(statement) is not None:
+            continue
+        # A shape query like hl.zeros([tile_y, 640]).size(1) can leave
+        # a standalone cutlass.Float32(0.0) in the lane-loop prefix.
+        # It has no effects. Rejecting it keeps both copies of the store
+        # and makes interchange fail. Only accept literal conversions:
+        # cutlass.Float32(f()) could still hide a memory access.
+        if (
+            isinstance(statement, ast.Expr)
+            and isinstance(call := statement.value, ast.Call)
+            and call_path_str(call.func) in CUTLASS_DTYPE_NAME.values()
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Constant)
+            and not call.keywords
+        ):
             continue
         if _is_lane_reduce_marker_assign(statement) is not None:
             continue
