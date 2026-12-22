@@ -39,6 +39,7 @@ class TestTensorPrefetchPossible(TestCase):
         ``allocator``."""
         env = SimpleNamespace(
             ptx_capability=(10, 0),
+            config_spec=SimpleNamespace(tensor_descriptor_supported=True),
             static_kernel_tensor_extent=lambda n: n,
             known_stride=lambda t, d: t.stride(d) if stride_known else None,
             known_equal=operator.eq,
@@ -47,9 +48,6 @@ class TestTensorPrefetchPossible(TestCase):
         )
         with (
             mock.patch.object(CompileEnvironment, "current", return_value=env),
-            mock.patch.object(
-                memory_ops, "supports_tensor_descriptor", return_value=True
-            ),
             mock.patch.object(
                 torch.cuda.memory, "get_allocator_backend", return_value=allocator
             ),

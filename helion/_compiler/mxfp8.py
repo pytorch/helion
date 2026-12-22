@@ -28,7 +28,6 @@ import torch
 
 from .._compat import is_hip
 from .._compat import supports_host_tensor_descriptor
-from .._compat import supports_tensor_descriptor
 from ..language import _tracing_ops
 from ..language import memory_ops
 from ..language import tile_ops
@@ -336,7 +335,7 @@ def native_packed_mxfp8_target(env: CompileEnvironment) -> bool:
         and not is_hip()
         and capability is not None
         and capability[0] == 10
-        and supports_tensor_descriptor()
+        and env.config_spec.tensor_descriptor_supported
         and supports_host_tensor_descriptor()
     )
 

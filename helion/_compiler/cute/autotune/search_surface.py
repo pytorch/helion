@@ -9363,21 +9363,7 @@ class CuteSearchSurface(BackendSearchSurface):
         legacy = self.default_target_device_capability
         if getattr(legacy, "__func__", None) is not _BUILTIN_CURRENT_CAPABILITY:
             return legacy()
-        try:
-            return _compat.target_device_capability(device)
-        except AssertionError as error:
-            # Torch's get_device_properties rejects a missing visible ordinal
-            # with this assertion. A real driver/initialization error must
-            # still reach the caller. Successful (cached) queries do no extra
-            # device discovery, and the failed query cannot populate the cache.
-            if (
-                device.type == "cuda"
-                and device.index is not None
-                and error.args == ("Invalid device id",)
-                and device.index >= torch.cuda.device_count()
-            ):
-                return None
-            raise
+        return _compat.config_device_capability(device)
 
     def fields(
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None

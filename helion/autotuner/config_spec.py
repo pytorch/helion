@@ -26,6 +26,7 @@ import torch.distributed as dist
 
 from .._compat import _regs_per_block
 from .._compat import amd_base_arch
+from .._compat import config_device_capability
 from .._compat import device_num_sm
 from .._compat import get_triton_version
 from .._compat import is_amd_cdna_device
@@ -68,6 +69,7 @@ from .config_fragment import PermutationFragment
 from .config_fragment import PowerOfTwoFragment
 from .config_fragment import _fragment_domain_fields
 from .config_fragment import assert_integer_power_of_two
+from .search_surface import EMPTY_SEARCH_SURFACE
 import helion
 
 if TYPE_CHECKING:
@@ -1458,6 +1460,21 @@ class ConfigSpec:
                 target_device_capability,
             )
 
+        # Keep descriptor lowering and all indexing menus on the same
+        # target, even if the current GPU changes between bind and render.
+        # A direct spec's backend may not otherwise need a capability.
+        if (
+            target_device_capability is _TARGET_DEVICE_CAPABILITY_UNSET
+            and self.target_device_capability is None
+            and device is not None
+            and device.type == "cuda"
+            and self.search_surface is EMPTY_SEARCH_SURFACE
+        ):
+            self.target_device_capability = config_device_capability(device)
+        self.tensor_descriptor_supported = supports_tensor_descriptor(
+            self.target_device_capability, device
+        )
+
         # XCD count for the *compile* device, captured once so xcd_remap's
         # support/search/normalize decisions match the device used in codegen
         # (rather than the current device).  1 disables/no-ops xcd_remap.
@@ -2526,7 +2543,7 @@ class ConfigSpec:
     def _should_keep_epilogue_subtile_for_autotune(self) -> bool:
         if self.epilogue_subtile_autotune_choices is None:
             return False
-        return supports_tensor_descriptor()
+        return self.tensor_descriptor_supported
 
     def fix_epilogue_subtile_store_indexing(self, config: dict[str, object]) -> None:
         """Force subtiled store indexing to tensor_descriptor for correctness."""
@@ -2572,7 +2589,8 @@ class ConfigSpec:
 
         if arch >= (10, 0):
             arch_enabled = (
-                self.epilogue_subtile_candidate_enabled and supports_tensor_descriptor()
+                self.epilogue_subtile_candidate_enabled
+                and self.tensor_descriptor_supported
             )
         else:
             arch_enabled = False
@@ -2591,7 +2609,7 @@ class ConfigSpec:
             self.epilogue_subtile_autotune_choices = EPILOGUE_SUBTILE_DEFAULT_CHOICES
 
     def valid_indexing_types(self) -> tuple[IndexingLiteral, ...]:
-        if supports_tensor_descriptor():
+        if self.tensor_descriptor_supported:
             return ("pointer", "tensor_descriptor")
         if not self.backend.supports_block_ptr_indexing():
             return ("pointer",)
@@ -2599,7 +2617,7 @@ class ConfigSpec:
 
     def valid_atomic_indexing_types(self) -> tuple[IndexingLiteral, ...]:
         """Atomic ops only support pointer and tensor_descriptor (no block_ptr)."""
-        if supports_tensor_descriptor():
+        if self.tensor_descriptor_supported:
             return ("pointer", "tensor_descriptor")
         return ("pointer",)
 

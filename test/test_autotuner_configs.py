@@ -28,6 +28,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import onlyBackends
+from helion._testing import patch_target_facts
 from helion._testing import skipIfCute
 from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
@@ -54,6 +55,7 @@ from helion.language import loops
 class TestAutotunerConfigs(AutotunerTestCase):
     @_pin_sm90
     @patch.object(_compat, "_supports_host_tensor_descriptor", lambda: False)
+    @patch_target_facts(capability=(9, 0))
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: True)
     @patch.object(_compat, "_min_dot_size", lambda *args: (16, 16, 16))
     @patch.object(_compat, "_supports_maxnreg", lambda: True)
@@ -76,6 +78,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
     )
     @patch.object(_compat, "_supports_maxnreg", lambda: True)
     @patch.object(_compat, "_supports_host_tensor_descriptor", lambda: False)
+    @patch_target_facts(capability=(9, 0))
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: True)
     @patch.object(loops, "_supports_warp_specialize", lambda: True)
     @patch("torch.version.hip", None)
@@ -103,6 +106,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
     )
     @patch.object(_compat, "_supports_maxnreg", lambda: True)
     @patch.object(_compat, "_supports_host_tensor_descriptor", lambda: False)
+    @patch_target_facts(capability=(9, 0))
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: True)
     @patch.object(loops, "_supports_warp_specialize", lambda: True)
     @patch("torch.version.hip", None)
@@ -150,6 +154,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
 
     @_pin_sm90
     @patch.object(_compat, "_supports_host_tensor_descriptor", lambda: False)
+    @patch_target_facts(capability=(9, 0))
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: True)
     @patch.object(_compat, "_min_dot_size", lambda *args: (16, 16, 16))
     @patch.object(_compat, "_supports_maxnreg", lambda: True)
@@ -171,6 +176,7 @@ class TestAutotunerConfigs(AutotunerTestCase):
         self.assertExpectedJournal("\n".join(map(repr, configs)))
 
     @patch.object(_compat, "_supports_host_tensor_descriptor", lambda: False)
+    @patch_target_facts(capability=(9, 0))
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: True)
     @skipIfCute("overrides the Triton-only 'indexing' config key")
     def test_config_generation_overrides(self):
