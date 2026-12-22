@@ -6389,7 +6389,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   layout dtype except for a narrower signed type. In that case only
   the arithmetic in the bound type can differ. A guarded worklist
   output or a plan naming `device_layout_dtype` requires the bound
-  type for the guarded reads.
+  type for the guarded reads. Every device worklist on an SM107 bind
+  that supports physical K128 fusion names it, fused or not.
 - What is wrong: the kernel loads each entry of the layout by the width of
   the launch's type, as a signed number, and converts it to the type of
   the bind before the source's arithmetic runs (`cutlass.Int32(load)` in

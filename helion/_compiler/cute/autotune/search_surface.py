@@ -9347,6 +9347,7 @@ def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
     state = spec.tcgen05
     if (
         not state.grouped_tma_policy_sites
+        or surface.grouped_k128_seed_only(state)
         or not state.search_enabled
         or spec.cute_topk_search_enabled
         or not spec.supports_config_key("load_eviction_policies")

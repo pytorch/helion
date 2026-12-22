@@ -6,6 +6,9 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.autotuner_heuristics import compiler_seed_configs
+from helion._compiler.cute import cute_mma
+from helion._compiler.host_function import HostFunction
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
@@ -13,16 +16,177 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import tcgen05_mma_support
 from helion._testing.cute_codegen import tcgen05_target
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
 from helion._testing.cute_grouped_gemm import _unsupported_k_loop
+from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64
 from helion._testing.cute_grouped_gemm import grouped_ab_k_args
 from helion._testing.cute_grouped_gemm import grouped_ab_k_config
 from helion._testing.cute_grouped_gemm import grouped_d_shift_args
 from helion._testing.cute_grouped_gemm import grouped_d_shift_config
+from helion._testing.cute_launcher import MARSHALLED_STEPS
+from helion._testing.cute_launcher import marshalled_launch
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
+from helion.runtime.cute.launch_descriptor import CuteLaunchDescriptor
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _sm107_offset_gemm(
+    *,
+    n: int = 1536,
+    k: int = 2048,
+    dtype: torch.dtype = torch.bfloat16,
+    offset_dtype: torch.dtype = torch.int32,
+    shift: int = 0,
+    offset_stride: int = 1,
+    smem: int = 232448,
+    capability: tuple[int, int] = (10, 7),
+):
+    rows = 2048
+    args = (
+        torch.empty(rows * k + shift, dtype=dtype)[shift:].reshape(rows, k),
+        torch.empty((16, n, k), dtype=dtype),
+        (torch.arange(17, dtype=offset_dtype) * 128).repeat_interleave(offset_stride)[
+            ::offset_stride
+        ],
+    )
+    with cpu_render_target(
+        capability=capability,
+        num_sm=212,
+        fake_device_sm_count=212,
+        smem_capacity_bytes=smem,
+        mma_support=tcgen05_mma_support(),
+    ):
+        bound = fresh_grouped_offsets_k64(torch.int32)._bind_isolated(args)
+        # A direct call, as tests and tools make, ranks the bind's seeds
+        # with no host function current.
+        host = bound.host_function
+        assert host is not None and not HostFunction.has_current()
+        direct = compiler_seed_configs(bound.env, host.device_ir)
+        spec = bound.config_spec
+        assert direct == spec.compiler_seed_configs
+        default = spec.default_config()
+        if default.get("tcgen05_grouped_mode") != "worklist_nm":
+            return spec, []
+        code = bound.to_code(default)
+        assert code == bound.to_code(grouped_ab_k_config(1))
+        generation = spec.create_config_generation()
+        pair = generation.transfer_seed(default)
+        assert pair is not None and pair in generation.seed_flat_config_pairs()
+        assert bound.to_code(pair[1]) == code
+        plans = [wrapper_plans(code)]
+        if n == 1536 and k == 2048:
+            # A search can change either coordinate without losing the
+            # device worklist. Check the launcher for those schedules too.
+            fields = generation._key_to_flat_indices
+            (tile_k,), _ = fields["tcgen05_grouped_ab_tile_k"]
+            (cluster_m,), _ = fields["tcgen05_cluster_m"]
+            for tile, cluster in ((None, 1), (None, 2), (128, 2)):
+                flat = list(pair[0])
+                flat[tile_k], flat[cluster_m] = tile, cluster
+                config = generation.unflatten(flat)
+                assert config.get("tcgen05_grouped_mode") == "worklist_nm"
+                assert config.get("tcgen05_grouped_ab_tile_k") == tile
+                assert config.get("tcgen05_cluster_m") == cluster
+                plans.append(wrapper_plans(bound.to_code(config)))
+        return spec, plans
+
+
+@pytest.fixture(scope="module")
+def sm107_offset_example():
+    return _sm107_offset_gemm()
+
+
+@pytest.mark.parametrize("n,k", [(1536, 2048), (1024, 512)])
+def test_sm107_offset_worklist_default(sm107_offset_example, n: int, k: int) -> None:
+    spec, _ = (
+        sm107_offset_example if (n, k) == (1536, 2048) else _sm107_offset_gemm(n=n, k=k)
+    )
+    default = spec.default_config()
+    assert default.get("tcgen05_grouped_mode") == "worklist_nm"
+    assert default.get("tcgen05_cluster_m") == 1
+    assert default.get("tcgen05_grouped_ab_tile_k") == 128
+    assert default.block_sizes == [256, 128, 64]
+    assert spec.autotune_reference_config().get("tcgen05_grouped_mode") is None
+    assert spec.compiler_default_config in spec.compiler_seed_configs
+
+
+def test_sm107_offset_worklist_holds_layout_dtype(
+    sm107_offset_example,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, schedules = sm107_offset_example
+    assert len(schedules) == 4
+    launch = marshalled_launch(monkeypatch)
+    offsets = torch.arange(17, dtype=torch.int32) * 128
+    for plans in schedules:
+        ((position, dtype),) = CuteLaunchDescriptor.of(plans).held_layouts
+        assert dtype == "torch.int32"
+        prefix = (None,) * position
+        assert launch(plans, (*prefix, offsets)) == MARSHALLED_STEPS
+        with pytest.raises(BackendUnsupported, match="compiled for torch.int32"):
+            launch(plans, (*prefix, offsets.long()))
+
+
+def test_sm107_offset_worklist_shared_search_fields(sm107_offset_example) -> None:
+    compact, _ = sm107_offset_example
+    strided, _ = _sm107_offset_gemm(offset_stride=2)
+    assert compact.compiler_default_config is not None
+    assert strided.compiler_default_config is None
+    assert compact.structural_fingerprint() == strided.structural_fingerprint()
+    for spec in (compact, strided):
+        generation = spec.create_config_generation()
+        assert (
+            generation.unflatten(generation.default_flat()).get("tcgen05_grouped_mode")
+            is None
+        )
+        for key in ("tcgen05_grouped_mode", "tcgen05_grouped_worklist_source_m_tile"):
+            assert spec._flat_fields()[key].search_choices == (None,)
+
+
+def _assert_sm107_offset_worklist_declined(**options) -> None:
+    spec, _ = _sm107_offset_gemm(**options)
+    assert spec.default_config().get("tcgen05_grouped_mode") is None
+    assert not any(
+        c.get("tcgen05_grouped_mode") == "worklist_nm"
+        for c in spec.compiler_seed_configs
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"dtype": torch.float16},
+        {"n": 1440},
+        {"k": 192},
+        {"shift": 1},
+        {"offset_dtype": torch.int64},
+        {"offset_stride": 2},
+        {"smem": 65536},
+        {"capability": (10, 6)},
+    ],
+)
+def test_sm107_offset_worklist_declines_unsupported_inputs(options) -> None:
+    _assert_sm107_offset_worklist_declined(**options)
+
+
+def test_sm107_offset_worklist_declines_refused_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The planner refuses physical K128 under a forced non-tcgen05 MMA, and
+    # the launch refuses a tensor on another device than the offsets. The
+    # generic default compiles in both cases, so keep it.
+    with monkeypatch.context() as forced:
+        forced.setenv("HELION_CUTE_MMA_IMPL", "universal")
+        _assert_sm107_offset_worklist_declined()
+    with monkeypatch.context() as elsewhere:
+        # (``test_cute_operand_row_view`` covers the fact on a second device)
+        elsewhere.setattr(
+            cute_mma, "_row_view_tensors_on_one_device", lambda env, host: False
+        )
+        _assert_sm107_offset_worklist_declined()
 
 
 @pytest.mark.parametrize("variant", [1, 2, 3, 5])
