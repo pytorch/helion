@@ -2443,6 +2443,61 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
     )
 
 
+MISTRAL5_FLASH_MKS = (
+    "m5f_gdp_tp4",
+    "m5f_attn_front_tp4",
+    "m5f_attn_out_tp4",
+    "m5f_moe_tail_tp4",
+)
+
+
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("name", MISTRAL5_FLASH_MKS)
+def test_mistral5_flash_megakernels_check_on_one_gpu(name: str) -> None:
+    # Each check compares the MK with its torch reference at 1/2/4/8 requests.
+    # SIM_WORLD=4: one rank runs rank 0's shard of the TP4 layer.
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("needs an SM100-family GPU (B200 or GB300)")
+    directory = PRETUNED_KERNELS_DIR / "megakernels" / "mistral5_flash_tp4"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc-per-node=1",
+            str(directory / f"{name}.py"),
+            "--check",
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(PRETUNED_KERNELS_DIR.parent),
+            "NVSHMEM_DISABLE_CUDA_VMM": "1",
+            "SIM_WORLD": "4",
+        },
+        check=True,
+    )
+
+
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("name", MISTRAL5_FLASH_MKS)
+def test_mistral5_flash_megakernels_check_on_four_ranks(name: str) -> None:
+    # The same checks on four ranks (every rank's shard, the all-reduces).
+    _run_on_four_ranks(
+        name,
+        "--check",
+        directory=PRETUNED_KERNELS_DIR / "megakernels" / "mistral5_flash_tp4",
+    )
+
+
 @pytest.mark.slow
 @skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
 @skipIfNotTriton("the gluon tests run in the triton lane")
