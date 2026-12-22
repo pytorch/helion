@@ -2790,6 +2790,27 @@ class TestMixOrderPartialsSum(TestCase):
             any(" * " in s and "torch.sum" in s for s in sources if s != pair)
         )
 
+    def test_mix_order_pointwise_reuse(self):
+        # A strided input, a contiguous temporary and a full-sized output.
+        # CuTe can replay the load in a second pass. Triton reads it once.
+        def fn(x, a):
+            y = x + a.cumsum(-1)
+            return x.sum((0, 1)), y + y.sum(-1, keepdim=True)
+
+        x = cuda_tensor(8, 1024, 641, dtype=torch.bfloat16)
+        a = cuda_tensor(8, 1024, 1282, dtype=torch.bfloat16)[:, :, ::2]
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                (source,) = helion_sources(
+                    fn,
+                    x,
+                    a,
+                    backend=backend,
+                    **{"triton.mix_order_reduction": True, "inplace_buffers": True},
+                )
+                self.assertIn("ws[0, tile_y, :]", source)
+                self.assertEqual("in_out0" in source, backend == "triton")
+
     def test_unsearched_kernels_keep_torch_sum(self):
         # Unsearched (autotune effort none), or on a PyTorch whose mix-order
         # codegen asks no kernel for its finishes, the wrapper keeps torch.sum.
