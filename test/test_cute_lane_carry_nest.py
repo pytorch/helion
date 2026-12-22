@@ -305,6 +305,7 @@ def test_a_producer_both_passes_need_is_copied_for_the_consume_pass() -> None:
     assert not shared, shared
 
 
+@pytest.mark.usefixtures("cute_compile_env")
 def test_a_hand_back_that_reads_the_reduction_runs_in_the_consume_pass() -> None:
     """A hand-back whose value is computed from the reduction cannot run in the
     accumulate pass ahead of finalization, so it stays in the consume pass as a
@@ -352,6 +353,7 @@ def test_a_hand_back_that_reads_the_reduction_runs_in_the_consume_pass() -> None
     ],
     ids=["rebound-input", "reduced-carry"],
 )
+@pytest.mark.usefixtures("cute_compile_env")
 def test_a_carry_that_rebinds_a_reductions_input_is_no_accumulate_statement(
     anchor: str, rebinding: str | None
 ) -> None:
@@ -699,6 +701,7 @@ def _mutated(old: str, new: str) -> str:
         ),
     ],
 )
+@pytest.mark.usefixtures("cute_compile_env")
 def test_a_nest_one_condition_short_is_declined(source: str, reason: str) -> None:
     with pytest.raises(exc.BackendUnsupported, match=_SUFFIX) as declined:
         _interchange(source)
@@ -736,6 +739,7 @@ def test_a_prefix_name_bound_ahead_of_its_readers_keeps_the_nest() -> None:
     np.testing.assert_array_equal(buffers["column"].values, 3.0 * values.sum(0))
 
 
+@pytest.mark.usefixtures("cute_compile_env")
 def test_tensors_without_an_alias_proof_decline_the_nest() -> None:
     with pytest.raises(
         exc.BackendUnsupported, match="a load may read a tensor the nest writes"
@@ -1055,6 +1059,7 @@ def _trip_mutated(old: str, new: str) -> str:
         ),
     ],
 )
+@pytest.mark.usefixtures("cute_compile_env")
 def test_a_tile_one_condition_short_keeps_its_lane_loop(
     source: str, reason: str
 ) -> None:
@@ -1092,6 +1097,7 @@ def test_a_tile_one_condition_short_keeps_its_lane_loop(
         ),
     ],
 )
+@pytest.mark.usefixtures("cute_compile_env")
 def test_rows_per_trip_keep_the_single_nests_conditions(
     source: str, reason: str
 ) -> None:
@@ -2977,6 +2983,7 @@ def test_shape_metadata_reshape_and_dead_zeros_prefix_keep_single_nest() -> None
     assert "_lane0" in code, code
 
 
+@pytest.mark.usefixtures("cute_compile_env")
 def test_dead_pure_prefix_expr_allowed_but_impure_prefix_expr_declined() -> None:
     """A dead pure ``cutlass.Float32(0.0)`` in the lane prefix is ignored by
     ``_lane_carry_nest``, while an unknown standalone call still fails."""
@@ -3147,6 +3154,7 @@ def test_serial_mixed_radix_injectivity_proof(
     )
 
 
+@pytest.mark.usefixtures("cute_compile_env")
 def test_mixed_radix_transposed_store_and_loop_width_invalidation() -> None:
     """3-D transposed mixed-radix stores with lane offset (e.g. ``56*(u%56) +
     3136*(u//3136) + (u//56)%56`` scaled by row stride 80 + lane) prove
