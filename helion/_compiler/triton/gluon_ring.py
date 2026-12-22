@@ -3119,11 +3119,13 @@ class RingLowering:
                 names = dict(zip(old, (_acc(ring)[0], full, empty, tile), strict=True))
                 claim = cast("ast.Assign", roles["claim"])
                 target = cast("ast.Name", claim.targets[0]).id
-                block[block.index(claim)] = statement_from_string(
+                grouped = statement_from_string(
                     f"{target} = {gluon_ops.ALIAS}.acc_claim({_acc(ring)[0]}, {empty}, {tile})"
                     if i == 0
                     else f"{target} = {gluon_ops.ALIAS}.acc_slot({_acc(ring)[0]}, {tile})"
                 )
+                grouped._plan = claim._plan  # pyrefly: ignore [missing-attribute]
+                block[block.index(claim)] = grouped
                 take = cast("ast.Call", _op(roles["take"], "take"))
                 _acc_load(take, [_name(n) for n in (_acc(ring)[0], empty, tile, ready)])
                 for role in ("commit", "tile"):
@@ -3777,7 +3779,8 @@ class RingLowering:
             if isinstance(st, ast.Assign) and tail.slot in _stored_names([st])
         )
         var = cast("ast.Name", loop.target).id
-        acquire = cast("ast.Call", _op(loop.body[at], "acquire"))
+        acquire = _op(loop.body[at], "acquire")
+        assert acquire is not None
         (mma,) = [
             c
             for st in ast.walk(loop)
