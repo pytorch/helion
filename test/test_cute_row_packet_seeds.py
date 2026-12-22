@@ -1271,6 +1271,7 @@ def _streamed_row(
     op: str,
     rows: int,
     *,
+    width: int = 4096,
     capability: tuple[int, int] = (10, 7),
     offset: int = 0,
     weight_offset: int = 0,
@@ -1289,20 +1290,33 @@ def _streamed_row(
         ignore_warnings=[helion.exc.FastMathUnused],
     )
     dtype = torch.bfloat16 if rms else torch.float32
-    x = torch.empty(rows * 4096 + offset, dtype=dtype)[offset:].view(rows, 4096)
+    x = torch.empty(rows * width + offset, dtype=dtype)[offset:].view(rows, width)
     args = (
-        (x, torch.empty(4096 + weight_offset, dtype=dtype)[weight_offset:])
+        (x, torch.empty(width + weight_offset, dtype=dtype)[weight_offset:])
         if rms
         else (x,)
     )
     return cpu_bind(kernel, args, capability=capability)
 
 
-@pytest.mark.parametrize("op", ["rms", "softmax"])
-def test_sm107_streamed_row_default_keeps_the_reference_scalar(op: str) -> None:
+@pytest.mark.parametrize(
+    ("op", "width", "threads", "chunk"),
+    [
+        ("rms", 2048, 64, 2048),
+        ("rms", 4096, 64, 2048),
+        ("rms", 8192, 128, 2048),
+        ("softmax", 2048, 64, 2048),
+        ("softmax", 4096, 128, 4096),
+        ("softmax", 8192, 128, 4096),
+    ],
+)
+def test_sm107_streamed_row_default_keeps_the_reference_scalar(
+    op: str, width: int, threads: int, chunk: int
+) -> None:
     # Different heights from the measured rows, still larger than L2.
     rms = op == "rms"
-    bound = _streamed_row(op, 49152 if rms else 24576)
+    rows = (49152 if rms else 24576) * 4096 // width
+    bound = _streamed_row(op, rows, width=width)
     spec = bound.config_spec
     default = spec.default_config()
     promoted = spec.compiler_default_config
@@ -1313,18 +1327,31 @@ def test_sm107_streamed_row_default_keeps_the_reference_scalar(op: str) -> None:
                 sibling.get("cute_vector_widths") is not promoted["cute_vector_widths"]
             )
     assert default.block_sizes == [1]
-    assert default.config["num_threads"] == [1, 64 if rms else 128]
+    assert default.config["num_threads"] == [1, threads]
     assert default.config["cute_vector_widths"] == [16 if rms else 4, 1]
     assert default.config["cute_lane_layouts"] == ["strided", "blocked"]
-    assert default.config["reduction_loops"] == [2048 if rms else 4096]
+    assert default.config["reduction_loops"] == [chunk]
     assert default.config["cute_reduction_reloads"] == [
         "register" if rms else "register_prefetch"
     ]
     assert default.config["cute_independent_reduction"]
     assert default.config["cute_replicated_reduction"]
+    if rms:
+        assert default.config["cute_lane_unroll"] == (1 if width == 8192 else 2)
+        assert default.config["cute_wide_packet_hints"]
+        assert default.config["load_eviction_policies"] == [
+            "l2_last",
+            "",
+            "l2_last",
+            "",
+            "",
+        ]
+    else:
+        assert default.config["cute_warp_fp32_redux"]
+        assert default.config["load_eviction_policies"] == ["l2_last", "", "", ""]
     reference = spec.autotune_reference_config()
     assert reference.config["cute_vector_widths"] == [1, 1]
-    assert reference.config["reduction_loops"] == [1024]
+    assert reference.config["reduction_loops"] == [4096 if width == 8192 else 1024]
     assert "_cute_load_l2_evict_last" in bound.to_code(default)
 
 
@@ -1342,8 +1369,15 @@ def test_sm107_streamed_row_default_requires_aligned_large_rows(
     assert bound.config_spec.compiler_default_config is None
 
 
-def test_sm107_streamed_row_declines_misaligned_weight() -> None:
-    bound = _streamed_row("rms", 49152, weight_offset=1)
+@pytest.mark.parametrize("width", [2048, 4096, 8192])
+def test_sm107_streamed_row_declines_misaligned_weight(width: int) -> None:
+    bound = _streamed_row("rms", 49152, width=width, weight_offset=1)
+    assert bound.config_spec.compiler_default_config is None
+
+
+@pytest.mark.parametrize("op", ["rms", "softmax"])
+def test_sm107_streamed_row_declines_an_unmeasured_width(op: str) -> None:
+    bound = _streamed_row(op, 32768, width=6144)
     assert bound.config_spec.compiler_default_config is None
 
 
