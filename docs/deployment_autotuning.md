@@ -1441,6 +1441,11 @@ launch the runner separately for each target, setting
 If no file is found, the cache falls back to the kernel's default
 config and prints a one-time warning naming the AOT runner.
 
+A hand-written table for a static kernel without a structural policy
+can return `None` for an input it has no entry for. Helion runs the
+default configuration without the missing-file warning. In compile
+mode that input adds no standalone variant.
+
 ### Pretuning a kernel for new hardware
 
 A heuristic file is specific to one device kind + compute capability —
