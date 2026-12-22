@@ -17,7 +17,6 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_grouped_gemm import _grouped_fp32_output
-from helion._testing.far_tensors import apart
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 
@@ -334,20 +333,24 @@ def test_seed_builder_that_raises_leaves_the_tile_closed() -> None:
 
 
 def test_fp32_output_with_a_tensor_out_of_reach_keeps_its_list() -> None:
-    """A bind with a tensor out of the reach of its row indices keeps the
+    """An explicit Int32 bind with rows outside its reach keeps the
     worklist plan it had (the generic lowering would address the tensor
     outside its storage): 256 rows that lie 2**24 elements apart are not
     compact, so the planner refuses the promoted default, and the bind's
     seeds are the ones the families ranked, the two that the footprint
     refuses among them."""
+    meta = torch.device("meta")
     args = (
-        # (a packed input that reports rows 2**24 elements apart)
-        apart(torch.empty((256, 512), dtype=torch.bfloat16), 1 << 24, 1),
-        torch.empty((8, 512, 512), dtype=torch.bfloat16),
-        torch.arange(9, dtype=torch.int64) * 32,
+        torch.empty_strided(
+            (256, 512), (1 << 24, 1), dtype=torch.bfloat16, device=meta
+        ),
+        torch.empty((8, 512, 512), dtype=torch.bfloat16, device=meta),
+        torch.arange(9, dtype=torch.int64, device=meta) * 32,
     )
+    kernel = with_index_type(_grouped_fp32_output)
     with _target(), mock_cuda_unavailable():
-        bound = cpu_bind(_grouped_fp32_output, args)
+        bound = cpu_bind(kernel, args)
+        assert bound.env.index_dtype == torch.int32
         spec = bound.config_spec
         seeds = spec.compiler_seed_configs
         assert sum(_refused_at_normalization(spec, seed) for seed in seeds) == 2
@@ -360,7 +363,7 @@ def test_fp32_output_with_a_tensor_out_of_reach_keeps_its_list() -> None:
             "_grouped_worklist_families_within_footprint",
             lambda spec, families, preferred: (list(families), preferred),
         ):
-            ranked = cpu_bind(_grouped_fp32_output, args).config_spec
+            ranked = cpu_bind(kernel, args).config_spec
         assert ranked.compiler_seed_configs == seeds
         assert ranked.default_config() == default
 

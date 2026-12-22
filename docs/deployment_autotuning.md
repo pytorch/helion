@@ -978,10 +978,12 @@ determines when to re-benchmark. Options include:
 
 - **`static_shapes=False`:** switch to bucketed dynamic shapes. Helion
   reuses results as long as tensor dtypes and device types stay constant.
-  Shape changes only trigger a re-selection when a dimension size crosses
-  the buckets `{0, 1, ≥2}`. Helion also tracks whether any tensor exceeds the
-  `torch.int32` indexing limit (more than ``2**31 - 1`` elements) and will
-  automatically regenerate code with 64-bit indexing in that case. Use this
+  A change of dimension bucket `{0, 1, ≥2}` triggers a new selection.
+  Helion checks the argument pytree and unregistered dataclass fields.
+  It regenerates code with 64-bit indexing when a tensor's element count,
+  a dimension or the offset from the first to the last element of a strided
+  view exceeds ``2**31 - 1``. Pallas checks sizes
+  alone because its launcher makes inputs contiguous. Use this
   mode when you need one compiled kernel to handle many input sizes, and pin
   ``@helion.kernel(..., index_dtype=torch.int64)`` if large tensors are the norm
   so you avoid an extra specialization boundary.

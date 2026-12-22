@@ -50,6 +50,7 @@ from .._compiler.output_code_utils import host_functions_read
 from .._compiler.output_code_utils import imports_helion
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
+from ..runtime.kernel import _index_tensors
 from ..runtime.kernel import _tensor_index_class
 
 if TYPE_CHECKING:
@@ -777,6 +778,7 @@ def generate_standalone_file(
     dynamic_groups: list[tuple[tuple[object, ...], list[int]]] | None = None,
     index_limit: int | None = None,
     expected_width: int | None = None,
+    use_strides: bool = True,
     specialized_input_facts: SpecializedInputFacts = (),
     runtime_guards: tuple[RuntimeGuard, ...] = (),
     runtime_guard_plans: tuple[tuple[RuntimeGuard, ...], ...] | None = None,
@@ -801,6 +803,8 @@ def generate_standalone_file(
         dispatch_keys: Optional static call keys parallel to *triton_codes*.
         tensor_descriptor_guards: Include tensor-descriptor runtime predicates in
             static dispatch keys.
+        use_strides: Include argument strides in an ordinary dynamic width
+            guard when the device uses the input layout as given.
         expected_width: Bound index width class for a dynamic artifact with one
             compiled binding. Reject incompatible calls before invoking the child.
         specialized_input_facts: Binding-time literals and tensor metadata that an
@@ -1106,7 +1110,8 @@ def generate_standalone_file(
             parts.extend(
                 [
                     f"def {guard_name}():",
-                    "    from builtins import RuntimeError, ValueError, any, bool, int, isinstance, max, next, tuple",
+                    "    from builtins import RuntimeError, ValueError, any, bool, getattr, int, isinstance, max, next, sum, tuple, type, zip",
+                    "    import dataclasses",
                     "    import inspect",
                     "    import torch",
                     f"    signatures = tuple(inspect.signature(child) for child in ({children},))",
@@ -1117,6 +1122,7 @@ def generate_standalone_file(
             if expected_width is not None:
                 parts.extend(
                     [
+                        textwrap.indent(inspect.getsource(_index_tensors), "    "),
                         textwrap.indent(inspect.getsource(_tensor_index_class), "    "),
                         textwrap.indent(
                             inspect.getsource(_dynamic_tensor_width_key), "    "
@@ -1173,8 +1179,8 @@ def generate_standalone_file(
             if expected_width is not None:
                 parts.extend(
                     [
-                        "        tensors = torch.utils._pytree.tree_leaves(tuple(bound.arguments.values()))",
-                        f"        width = max((_dynamic_tensor_width_key(x, {index_limit!r}) for x in tensors if isinstance(x, torch.Tensor)), default=0)",
+                        "        tensors = _index_tensors(tuple(bound.arguments.values()))",
+                        f"        width = max((_dynamic_tensor_width_key(x, {index_limit!r}, use_strides={use_strides!r}) for x in tensors), default=0)",
                         f"        if width > {expected_width}:",
                         '            raise ValueError("No standalone variant for the requested index width")',
                     ]

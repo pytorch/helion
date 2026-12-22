@@ -13284,16 +13284,14 @@ these labelled lines.
 ## index-type-chosen-from-element-count
 
 - Area: the index type of a kernel and the address arithmetic the lowerings
-  write in it; measured on CuTe and on Triton. Two mechanisms. The automatic
-  type (no `index_dtype` given) is chosen from the element counts of the
-  arguments: `_tensor_index_class` in `helion/runtime/kernel.py` counts a
-  tensor's elements, and both the bind's choice (`_resolve_index_widths`) and
-  the binding key of a kernel without static shapes
-  (`_dynamic_tensor_width_key`) ask it. Reached by a tensor argument that is a
-  view of few elements spaced far apart in a large storage, and by a kernel
-  that allocates a tensor of more elements than any argument has. The other
-  mechanism is CuTe's alone: under `index_dtype=torch.uint32` an offset of
-  2**31 or more is added to a tensor's pointer as a negative number.
+  write in it. Automatic indexing picks a width from the element counts,
+  dimension sizes and strides of the tensors in the argument pytree and
+  unregistered dataclass fields. This misses tensors in closure cells.
+  A kernel can also allocate a larger tensor itself. An explicit
+  `index_dtype` keeps its requested width for strided inputs, including
+  those whose last element offset exceeds the type's maximum. CuTe also
+  treats large unsigned offsets as signed. Under `index_dtype=torch.uint32`
+  an offset of 2**31 or more is added to a tensor's pointer as a negative number.
   The ordinary CuTe exchange for compressed split panels widens its scalar
   tensor addresses before multiplying by the physical strides. It verifies
   the input and output layouts at launch and declines synthetic K lane folds.
@@ -13303,12 +13301,12 @@ these labelled lines.
   state the limit (`cute_mma.launch_index_reach`), and a launch with a
   tensor whose last element lies past it is refused
   (`launcher._validate_index_reach`).
-- What is wrong: a view with few elements whose last element lies past
-  2**31 - 1 elements from its first gets 32-bit indices, because the index
-  type is chosen from the element count, and the generated code multiplies an
-  index by the view's stride in that type.
+- What is wrong: under an explicit `index_dtype=torch.int32`, the product
+  of a row and its stride can overflow. The resulting offset can point
+  outside the tensor's storage.
 
   ```python
+  @helion.kernel(index_dtype=torch.int32)
   def add_one(x, out):
       for tile in hl.tile(x.size(0)):
           out[tile] = x[tile] + 1
@@ -13319,8 +13317,9 @@ these labelled lines.
   out = torch.zeros(2100, dtype=torch.int8)
   ```
 
-  Bound on `(x, out)`, the kernel takes int32 indices
-  (`_tensor_index_class(x, 2**31 - 1)` is 0). Measured on a CPU, no device:
+  Automatic indexing now takes int64 for this view. With explicit int32,
+  `_tensor_index_class(x, 2**31 - 1)` is still 0. The original measurements
+  on a CPU, before automatic indexing widened this case, were:
   - CuTe, with and without static shapes: the code loads
     `(x.iterator + cutlass.Int32(indices_0) * cutlass.Int32(x.layout.stride[0]))`.
     Run for every thread by `helion._testing.cute_thread_simulator`, the
@@ -13345,7 +13344,22 @@ these labelled lines.
   and the contiguous copy of the view. So does the far view itself under
   `index_dtype=torch.int64`, without static shapes.
 
-  The same choice misses a tensor that the kernel allocates: the type is
+  Automatic indexing also misses a tensor in a callable's closure.
+  For example, in
+  `test/test_binding_guard_schema.py`, bind `_row_sum_plus_callable` with
+  dynamic shapes on a (5, 64) tensor and `_rows_of(table)`:
+
+  ```python
+  table = torch.empty_strided((5,), (2**29,), device="meta")
+  ```
+
+  The closure reads `table[rows]`. On row 4 the offset is 2**31. The
+  binding chooses int32 and CuTe emits
+  `cutlass.Int32(indices_0) * cutlass.Int32(addend_of_closure_0.layout.stride[0])`.
+  Triton also binds this case with int32. Checked the generated source
+  on CPU, on main and with automatic stride checks.
+
+  Automatic indexing misses a tensor that the kernel allocates. The type is
   chosen from the arguments (`_resolve_index_widths(settings, args)`), before
   the kernel's own tensors exist.
 
@@ -13368,8 +13382,7 @@ these labelled lines.
   with static shapes refuses the kernel with `IndexOffsetOutOfRangeForInt32`,
   as above.
 
-  The second mechanism is not the choice's, and no change of the choice
-  reaches it. Under `index_dtype=torch.uint32` a kernel takes tensors of up
+  Under `index_dtype=torch.uint32` a kernel takes tensors of up
   to 2**32 - 1 elements (`_resolve_index_widths` compares an argument's
   element count with the type's maximum), and CuTe extends a uint32 offset to
   the address as a signed number. For `add_one` on the view above, whose last
@@ -13386,31 +13399,25 @@ these labelled lines.
 - Since: on `main` when the entry was added.
 - Why deferred: the second of the three meanings of too large in
   `AGENTS.md` (Fix What You Find) for the far view and for the unsigned
-  offset, and the first for the tensor that the kernel allocates.
+  offset, and the first for the tensor that the kernel allocates and
+  the closure cells.
 
-  The far view. Each way to close its two holes (CuTe; Triton without
-  static shapes) alters the generated code, the results or the timing of
-  programs that work today, in code that the change which added this entry
-  does not touch (`helion/runtime/kernel.py`,
-  `helion/_compiler/indexing_strategy.py` and the address arithmetic of the
-  backends), and is judged by a measurement of its own on devices, for one
-  the cost of a 64-bit multiply in every address under both backends:
-  - Choosing the type from the offset of the last element is a change of
-    `_tensor_index_class`, which serves the choice
-    (`_resolve_index_widths`), the key (`_dynamic_tensor_width_key`) and
-    the standalone AOT files (they link it by source). It turns the refusal
-    that Triton's kernels with static shapes get today into a 64-bit
-    kernel, and it changes the code of the program that pins the refusal:
-    with tensor descriptors that program keeps 32-bit indices and widens
-    the one product (`tl.cast(indices_0[:, None], tl.int64) * 536870912`).
-  - Widening the product in generated code makes every address of every
-    kernel without static shapes a 64-bit multiply, on both backends; its
-    cost is measured on devices.
-  - Checking the span on the host at each call is new work on the call path
-    of every such kernel.
-  - A refusal for CuTe alone is a new check at the CuTe bind, since its
-    lowerings write their offsets in many places: a bind that succeeds today
-    would raise.
+  Covering closure cells needs a common walk for the binder, its dynamic
+  key and standalone guards. A walk of every closure cell would ask for
+  strides even where the function is unused,
+  running caller code that can resize an already keyed input. Reading
+  through the tensor base class instead need not give the strides the
+  trace sees (`exact-metadata-does-not-ask-a-captured-tensor-through-caller-code`).
+
+  An explicit int32 may be deliberate. For instance Triton can use
+  32-bit descriptor coordinates and widen just the pointer fallback
+  (`tl.cast(indices_0[:, None], tl.int64) * 536870912`). Refusing the bind
+  based on span alone would reject those valid programs. CuTe worklist
+  stores can also widen just the offsets (`_Rows.element`). With dynamic
+  shapes, Triton may see only a symbolic span. Forcing wide products
+  for all such pointer accesses or checking their span at every launch
+  calls for separate device measurements. CuTe emits those products
+  in multiple lowering paths, as for unsigned offsets below.
 
   The tensor that the kernel allocates: the first meaning, a change of the
   order in which a bind is made and not a local correction. The tensor has
@@ -13435,7 +13442,7 @@ these labelled lines.
   A limit of 2**31 - 1 for uint32 at the bind refuses kernels that bind
   today, on every backend. Judging either takes a tensor of 2**31 elements
   or more on a device.
-- Pinned by: Triton's refusal under static shapes, in
+- Pinned by: Triton's refusal with explicit int32 under static shapes in
   `test/test_tensor_descriptor_codegen.py::test_descriptor_fallback_widens_before_multiplying_a_large_stride`
   (a meta tensor of 512 elements with a row stride of 2**29); no test holds
   the overflow, the kernel's own tensor or the unsigned offset.

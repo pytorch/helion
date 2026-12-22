@@ -10916,12 +10916,11 @@ def _index_reach_limit(env: CompileEnvironment) -> int | None:
 
     Except for a guarded compressed-split exchange, which widens the
     physical strides to Int64, the ordinary scalar lowering addresses an
-    element by products in the row indices' type (``_cute_scalar_pointer_expr``), and the
-    index type is chosen from the elements each argument has
-    (``_resolve_index_widths``): not from how far apart they lie (a view of
-    few elements in a large storage is addressed outside it), and not from a
-    tensor the kernel allocates, which can have more elements than any
-    argument. The reach is the signed range of that type's width, for
+    element by products in the row indices' type (``_cute_scalar_pointer_expr``).
+    Automatic indexing accounts for the sizes and strides of arguments.
+    Explicitly narrow row indices may still miss a view's last element,
+    and either choice may miss a larger tensor the kernel allocates.
+    The reach is the signed range of that type's width, for
     unsigned row indices too: the DSL adds an offset to a pointer as a signed
     number (under uint32 row indices the PTX extends the product by
     ``cvt.s64.s32``, as under int32). KNOWN_GAPS.md records the three under

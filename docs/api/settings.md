@@ -97,8 +97,12 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 .. autoattribute:: Settings.index_dtype
 
    The data type used for index variables in generated code. By default Helion uses
-   ``torch.int64`` when an input tensor's element count or any individual dimension
-   exceeds ``torch.iinfo(torch.int32).max``. An empty tensor's dimensions still count:
+   ``torch.int64`` when an input tensor's element count, any dimension, or the
+   element offset from the first element to the last of a strided view exceeds
+   ``torch.iinfo(torch.int32).max``. Pallas launches contiguous copies, so
+   its choice ignores the source strides. This check walks the argument pytree
+   and the fields of unregistered dataclasses. Use explicit ``torch.int64`` for
+   large tensors in closure cells. An empty tensor's dimensions still count:
    its size can supply an independent grid axis. An explicitly narrow index type
    still rejects excess elements, but an empty input keeps the selected storage
    index type and can supply a wider grid coordinate. Override via ``HELION_INDEX_DTYPE=<dtype>``
@@ -690,7 +694,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; 
 | ``HELION_BACKEND`` | ``backend`` | Code generation backend (default ``triton``). Set before defining kernels; an explicit ``backend=`` wins. CuTe is recommended on B200/B300 and requires CUDA 13+ PyTorch and the CuTe dependencies. See {doc}`../backends` for supported values, status and requirements. |
 | ``TRITON_F32_DEFAULT`` | ``dot_precision`` | Sets default floating-point precision for Triton dot products (``"tf32"``, ``"tf32x3"``, ``"ieee"``). This variable does not apply to the Pallas backend. |
 | ``JAX_DEFAULT_MATMUL_PRECISION`` | ``dot_precision`` | Accepts JAX matmul precision values for Pallas dot products (``"default"``, ``"high"``, ``"highest"``, etc., mapped to Helion ``DotPrecision``). On TPU these values emit Pallas default precision. This variable does not apply to the Triton backend. |
-| ``HELION_INDEX_DTYPE`` | ``index_dtype`` | Choose the index dtype (accepts any ``torch.<dtype>`` name, e.g. ``int64``), or set to ``auto``/unset to allow Helion to pick ``int32`` vs ``int64`` based on input sizes. |
+| ``HELION_INDEX_DTYPE`` | ``index_dtype`` | Choose the index dtype (accepts any ``torch.<dtype>`` name, e.g. ``int64``), or set to ``auto``/unset to allow Helion to pick ``int32`` vs ``int64`` based on input sizes and strides. |
 | ``HELION_STATIC_SHAPES`` | ``static_shapes`` | Set to ``0``/``false`` to disable global static shape specialization. |
 | ``HELION_FAST_MATH`` | ``fast_math`` | Set to ``1`` to enable fast math approximations (Helion-level and Inductor-level). May reduce numerical precision and change NaN/Inf behavior. |
 | ``HELION_FP_CONTRACTION`` | ``fp_contraction`` | Set to ``0`` to round every float product and sum on its own: no FMA contraction (Triton ``enable_fp_fusion=False``, CuTe libNVVM ``-fma=0``, Metal ``#pragma clang fp contract(off)``). Default ``1``. |

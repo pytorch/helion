@@ -12,6 +12,7 @@ import builtins
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import csv
+from dataclasses import dataclass
 from functools import partial
 import importlib.util
 import inspect
@@ -1022,11 +1023,14 @@ def _stub_export_cache(
     cache._get_heuristic_config = lambda _args, snapshot=None: Config(block_sizes=[16])
     cache._find_heuristic_file = lambda: heuristic_path
     cache.kernel = _BoundKernelStub(
-        settings=SimpleNamespace(static_shapes=static, index_dtype=None),
+        settings=SimpleNamespace(
+            static_shapes=static, index_dtype=None, backend="triton"
+        ),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
             index_dtype=torch.int32,
             wide_empty_grid=False,
+            backend=get_backend("triton"),
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
@@ -1711,6 +1715,60 @@ def test_dynamic_width_guard_preserves_keyword_heuristics(
         assert pick(x) == pick(x=x) == expected
 
 
+@pytest.mark.parametrize("name", ["sum", "zip", "getattr", "type", "dataclasses"])
+def test_dynamic_width_guard_checks_strided_views(tmp_path: Path, name: str) -> None:
+    @dataclass
+    class Payload:
+        tensors: list[torch.Tensor]
+
+    # The kernel's name can shadow a builtin or module used by the guard.
+    path = generate_standalone_file(
+        name, [f"def {name}(x): return 1\n"], "", tmp_path, expected_width=0
+    )
+    pick = runpy.run_path(str(path))[name]
+    meta = torch.device("meta")
+    near = torch.empty_strided((2, 2), (2**31 - 2, 1), device=meta)
+    far = torch.empty_strided((2, 2), (2**31 - 1, 1), device=meta)
+    assert pick(near) == pick(Payload([near])) == 1
+    with pytest.raises(ValueError, match="requested index width"):
+        pick(far)
+    with pytest.raises(ValueError, match="requested index width"):
+        pick(Payload([far]))
+
+
+@skipIfRefEager("checks the compiled index type")
+def test_dynamic_width_guard_on_contiguous_launch_inputs(tmp_path: Path) -> None:
+    @helion.kernel(
+        backend="pallas",
+        pallas_interpret=True,
+        debug_dtype_asserts=False,
+        index_dtype=None,
+        static_shapes=False,
+    )
+    def copy_view(x, out):
+        for row in hl.tile(x.size(0)):
+            out[row] = x[row]
+
+    meta = torch.device("meta")
+    far = torch.empty_strided((257,), (2**24,), device=meta)
+    dense = torch.empty(far.shape, device=meta)
+    bound = cpu_bind(copy_view, (far, dense))
+    assert bound.env.index_dtype == torch.int32
+    assert copy_view._specialization_key(far) == copy_view._specialization_key(dense)
+    path = generate_standalone_file(
+        "copy_view",
+        ["def copy_view(x, out): return 1\n"],
+        "",
+        tmp_path,
+        expected_width=0,
+        use_strides=bound.env.backend.indexes_strided_inputs,
+    )
+    pick = runpy.run_path(str(path))["copy_view"]
+    assert pick(far, dense) == 1
+    with pytest.raises(ValueError, match="requested index width"):
+        pick(torch.empty(2**31, device=meta), dense)
+
+
 def test_ordinary_selector_keeps_its_imports_and_builtins(tmp_path: Path) -> None:
     # Neither child imports torch, and the public name shadows the model's int.
     path = generate_standalone_file(
@@ -1992,11 +2050,14 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
     cache.data_dir = tmp_path
     cache.hardware_id = "test-hardware"
     cache.kernel = BoundKernelStub(
-        settings=SimpleNamespace(static_shapes=False, index_dtype=None),
+        settings=SimpleNamespace(
+            static_shapes=False, index_dtype=None, backend="triton"
+        ),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
             index_dtype=torch.int32,
             wide_empty_grid=False,
+            backend=get_backend("triton"),
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
