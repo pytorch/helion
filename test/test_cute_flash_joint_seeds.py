@@ -11,6 +11,9 @@ import helion
 from helion._compiler.cute import cute_flash as flash
 from helion._compiler.cute.autotune.flash_surface import _cute_flash_autotune_fragments
 from helion._testing import cpu_render_target
+from helion._testing import import_example
+from helion._testing import patch_cute_mma_support
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_flash import causal_stateful_spec as _spec
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -155,3 +158,52 @@ def test_cache_identity_changes_without_layout_or_default_changes() -> None:
 def test_detector_proof_remains_required() -> None:
     spec = _spec(128, 32, torch.float16, proof=False)
     assert spec.autotune_seed_configs() == _old_seeds(spec)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("minor", [0, 7])
+def test_sm107_flash_lead_survives_transfer(causal: bool, minor: int) -> None:
+    attention = import_example("attention")
+    kernel = attention.causal_attention_output if causal else attention.attention_output
+    # A different full-tile length from the measured 4096-token sequence.
+    args = tuple(torch.empty(4, 16, 6144, 128, dtype=torch.bfloat16) for _ in range(3))
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, minor)).config_spec
+        assert spec.cute_flash_search_enabled
+        assert spec.default_config().config[flash.FLASH_ROWMAX_KEY] == "software"
+        if minor == 0:
+            assert not spec.autotuner_lead_seeds
+            return
+        (lead,) = spec.autotuner_lead_seeds
+        assert lead in spec.compiler_seed_configs
+        generation = spec.create_config_generation()
+        pair = generation.transfer_seed(lead)
+        assert pair is not None
+        assert pair in generation.seed_flat_config_pairs()
+        values = pair[1].config
+        assert values[flash.FLASH_PERSISTENT_KEY] is causal
+        if causal:
+            assert values[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4"
+            assert values[flash.FLASH_KV_STAGE_KEY] == 3
+            assert values[flash.FLASH_ROWMAX_KEY] == "tmem"
+            assert values[flash.FLASH_PERSISTENT_LOOP_KEY] == "clc"
+            assert values[flash.FLASH_EXP2_PACKET_KEY] == (
+                "causal_hd128_resident3_013_prefetch2_xu_early_acquire"
+            )
+        else:
+            assert values[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4_2cta"
+            assert values[flash.FLASH_KV_STAGE_KEY] == 6
+            assert values[flash.FLASH_ROWMAX_KEY] == "software"
+            assert values[flash.FLASH_SOFTMAX_LOWERING_KEY] == "resident_value_graph"
+
+
+@pytest.mark.parametrize("head_dim,dtype", [(64, torch.bfloat16), (128, torch.float16)])
+def test_sm107_flash_lead_requires_bf16_head_dim_128(
+    head_dim: int, dtype: torch.dtype
+) -> None:
+    kernel = import_example("attention").attention_output
+    args = tuple(torch.empty(4, 16, 6144, head_dim, dtype=dtype) for _ in range(3))
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7)).config_spec
+        assert spec.cute_flash_search_enabled
+        assert not spec.autotuner_lead_seeds

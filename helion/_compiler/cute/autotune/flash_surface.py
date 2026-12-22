@@ -63,6 +63,9 @@ from ..cute_flash_bwd_row_mma import FlashBwdRowFacts
 from ..cute_flash_bwd_row_mma import flash_bwd_row_legalize
 from ..cute_flash_bwd_row_mma import flash_bwd_row_search_grid
 from ..flash_facts import FlashEnv
+from ..flash_knobs import (
+    _FLASH_CAUSAL_HD128_RESIDENT3_013_PREFETCH2_XU_EARLY_ACQUIRE_EXP2_PACKET,
+)
 from ..flash_knobs import FLASH_BWD_AUX_SMEM_KEY
 from ..flash_knobs import FLASH_BWD_DS_TMEM_KEY
 from ..flash_knobs import FLASH_BWD_KV_STAGE_KEY
@@ -1437,6 +1440,60 @@ def cute_flash_seed_configs(config_spec: ConfigSpec) -> list[Config]:
         target_device_capability=config_spec.target_device_capability,
     )
     return _legalize_cute_flash_compiler_seeds(config_spec, flash_seeds)
+
+
+def sm107_flash_lead(spec: ConfigSpec, seeds: Sequence[Config]) -> Config | None:
+    """Try one measured SM107 schedule early in a short search.
+
+    On BF16 attention at head width 128, the dense two-CTA resident body
+    was fastest with a flat launch and software maxima. Causal attention
+    favored hardware maxima with a three-stage ring on the CLC body.
+    Derive each from an existing seed so a surface that lacks its parent
+    keeps its original seeds. The autotune-off default stays unchanged.
+    """
+    if spec.target_device_capability != (10, 7) or not spec.cute_flash_search_enabled:
+        return None
+    facts = spec.flash_facts
+    if (
+        facts.dtype != torch.bfloat16
+        or facts.head_dim != 128
+        or facts.head_dim_v is not None
+        or facts.kv_group != 1
+        or not facts.fast_math
+        or not facts.tmem_rowmax_compatible
+        or facts.has_list_walk
+        or facts.has_kv_tile_pruning
+        or facts.has_row_epilogue
+    ):
+        return None
+    parent: dict[str, object]
+    changes: dict[str, object]
+    if facts.is_causal and facts.standard_causal_output:
+        parent = {
+            FLASH_PIPELINE_FAMILY_KEY: "fa4",
+            FLASH_PERSISTENT_LOOP_KEY: "clc",
+            FLASH_EXP2_PACKET_KEY: _FLASH_CAUSAL_HD128_RESIDENT3_013_PREFETCH2_XU_EARLY_ACQUIRE_EXP2_PACKET,
+        }
+        changes = {FLASH_KV_STAGE_KEY: 3, FLASH_ROWMAX_KEY: "tmem"}
+    elif not facts.is_causal and facts.standard_dense_output:
+        parent = {
+            FLASH_PIPELINE_FAMILY_KEY: "fa4_2cta",
+            FLASH_SOFTMAX_LOWERING_KEY: "resident_value_graph",
+            FLASH_KV_STAGE_KEY: 6,
+        }
+        changes = {FLASH_PERSISTENT_KEY: False, FLASH_ROWMAX_KEY: "software"}
+    else:
+        return None
+    for seed in seeds:
+        if not all(seed.get(k) == v for k, v in parent.items()):
+            continue
+        try:
+            candidate = spec.normalized_config(seed.config | changes)
+        except (InvalidConfig, BackendUnsupported):
+            continue
+        if all(candidate.get(k) == v for k, v in (parent | changes).items()):
+            return candidate
+    return None
 
 
 def prepare_config_generation_overrides(
