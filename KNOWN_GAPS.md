@@ -16484,35 +16484,6 @@ these labelled lines.
   work today with tensors PyTorch allocated.
 - Pinned by: none.
 
-## inductor-compute-cast-skips-emulated-rounding
-
-- Area: helion.inductor's casts under `emulate_precision_casts`, Triton and
-  CuTe kernels.
-- What is wrong: a cast to bf16 or fp16 that computes in float32
-  (`ops.to_dtype(x, dtype)` with compute types) widens a float32 `x`
-  without rounding it to the narrow dtype, as stock Triton does
-  (`triton_compute_type()`). The mode's round trips in the IR round the
-  low-precision pointwise ops, but a lowering that ends with such a cast and
-  no barrier leaves its result unrounded for a consumer fused after it:
-  `quantized_decomposed.dequantize_per_channel(..., out_dtype=torch.bfloat16)`
-  (`torch/_inductor/lowering.py`, its final `ops.to_dtype(val, out_dtype)`),
-  then `.sum(dim=-1)`. For a 64 x 128 int8 input whose rows start
-  `[1, 2, -3]` and are zero otherwise, per-row scale `1.00390625`, zero
-  point 0, axis 0, the three values round in bf16 to 1, 2 and -3.015625, so
-  eager's row sum is -0.015625; the unrounded float32 values sum to 0.
-  Derived from reading Inductor's lowerings; not yet run on a CUDA device.
-  Metal rounds every such cast (`rounds_narrow_casts()` in
-  `helion/inductor/codegen/overrides.py`), as stock Inductor's
-  `MetalOverrides.to_dtype()` does.
-- Since: on `main` when the entry was added (helion.inductor took the mode
-  on Triton and CuTe with "[inductor] Honor emulate_precision_casts as stock
-  Inductor does").
-- Why deferred: rounding every compute-typed narrow cast on Triton and CuTe
-  changes their generated code and results under the mode, against stock
-  Triton's, which only CUDA measurements can judge; the change that found
-  the gap is about Metal.
-- Pinned by: none.
-
 ## overlapping-captures-leave-the-streams-on-a-capture
 
 - Area: the autotuner's `capture_output` (`helion/autotuner/logger.py`),

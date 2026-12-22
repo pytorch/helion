@@ -67,7 +67,7 @@ def variable(dtype: torch.dtype) -> CSEVariable:
 def test_compute_cast_rounds_before_rewidening(dtype: torch.dtype) -> None:
     # There is no preceding explicit downcast: the input lives in FP32. Metal
     # rounds the cast under emulate_precision_casts or not, as stock MPS does;
-    # other backends widen it unrounded.
+    # other backends round it only with precision emulation enabled.
     value = variable(torch.float32)
     with mps_kernel():
         for emulate in (True, False):
@@ -81,7 +81,9 @@ def test_compute_cast_rounds_before_rewidening(dtype: torch.dtype) -> None:
             == f"value.to({dtype})"
         )
         with helion_config.patch(backend="triton"):
-            assert not rounds_narrow_casts()
+            for emulate in (True, False):
+                with config.patch(emulate_precision_casts=emulate):
+                    assert rounds_narrow_casts() == emulate
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

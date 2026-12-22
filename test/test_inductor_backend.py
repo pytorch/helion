@@ -1102,6 +1102,24 @@ class InductorBackendTestCase(TestCase):
                     worse = (helion_ulps > stock_ulps).sum().item()
                     self.assertEqual(worse, 0, name)
 
+    def check_emulated_dequantize_sum(self, backend):
+        # Both the product and its sum fit FP32 exactly. Rounding each
+        # product to BF16 before summing leaves a nonzero residual.
+        def fn(x, scales, zeros):
+            dequantized = torch.ops.quantized_decomposed.dequantize_per_channel.default(
+                x, scales, zeros, 0, -128, 127, torch.int8, out_dtype=torch.bfloat16
+            )
+            return dequantized.sum(dim=-1)
+
+        x = torch.zeros(64, 128, dtype=torch.int8, device=DEVICE)
+        x[:, :3] = torch.tensor([1, 2, -3], dtype=x.dtype, device=DEVICE)
+        scales = torch.full((64,), 1.00390625, device=DEVICE)
+        zeros = torch.zeros(64, dtype=torch.int32, device=DEVICE)
+        expected = fn(x, scales, zeros)
+        self.assertEqual(expected, torch.full_like(expected, -0.015625))
+        result, _ = self.under_emulation(fn, x, scales, zeros, backend=backend)
+        self.assertEqual(result, expected, atol=0, rtol=0)
+
     def check_emulated_reductions(self, backend):
         """Reductions under the mode: their sums run in another order than
         eager's and stock's, so neither is matched bit for bit; their error
@@ -2909,6 +2927,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_emulated_batch_invariance(self):
         self.check_emulated_batch_invariance("cute")
+
+    def test_emulated_dequantize_sum(self):
+        self.check_emulated_dequantize_sum("cute")
 
     def test_emulated_reductions(self):
         self.check_emulated_reductions("cute")
@@ -4838,6 +4859,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
     def test_emulated_batch_invariance(self):
         self.check_emulated_batch_invariance("triton")
+
+    def test_emulated_dequantize_sum(self):
+        self.check_emulated_dequantize_sum("triton")
 
     def test_emulated_reductions(self):
         self.check_emulated_reductions("triton")
