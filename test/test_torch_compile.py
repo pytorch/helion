@@ -3455,26 +3455,34 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                     )
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
-    def test_dynamic_shapes_compound_output_exprs(self):
-        """Compound symbolic output shapes/strides (e.g. 2 * m, 2 * m * n) must
-        stay symbolic under dynamic=True rather than collapsing to size hints."""
+    @parametrize("ndim", (2, 3))
+    def test_dynamic_shapes_compound_output_exprs(self, ndim):
+        """Compound output sizes and strides must stay symbolic."""
+        if ndim == 3 and not requires_torch_version("2.16"):
+            self.skipTest("make_fx needs pytorch/pytorch#202428 for stride 2*m*n")
 
         @helion.kernel(autotune_effort="none", static_shapes=False)
-        def k_double_mid(x: torch.Tensor) -> torch.Tensor:
+        def double_2d(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty((m, 2 * n))
+            for i, j in hl.tile(out.shape):
+                out[i, j] = x[i, j.index % n]
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def double_3d(x: torch.Tensor) -> torch.Tensor:
             b, m, n = x.shape
-            out = torch.empty([b, 2 * m, n], dtype=x.dtype, device=x.device)
-            for bi, mi, ni in hl.tile([b, m, n]):
-                out[bi, mi, ni] = x[bi, mi, ni]
-                out[bi, mi + m, ni] = x[bi, mi, ni]
+            out = x.new_empty((b, m, 2 * n))
+            for k, i, j in hl.tile(out.shape):
+                out[k, i, j] = x[k, i, j.index % n]
             return out
 
         torch._dynamo.reset()
-        fn = torch.compile(
-            lambda x: k_double_mid(x) + 1.0, fullgraph=True, dynamic=True
-        )
+        kernel = double_2d if ndim == 2 else double_3d
+        fn = torch.compile(lambda x: kernel(x) + 1.0, fullgraph=True, dynamic=True)
         for shape in ((4, 8, 12), (6, 10, 16)):
-            x = torch.randn(shape, device=DEVICE)
-            torch.testing.assert_close(fn(x), torch.cat([x, x], dim=1) + 1.0)
+            x = torch.randn(shape[-ndim:], device=DEVICE)
+            torch.testing.assert_close(fn(x), torch.cat([x, x], dim=-1) + 1.0)
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_specialize(self):
