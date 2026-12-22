@@ -5187,21 +5187,34 @@ class CompileEnvironment:
         (``Ne(u0, 1)`` where it broadcasts a dim): Helion takes a symbolic
         size to be that, and its code is the same at a block of one. A
         guard from any other frame has to hold with every tile's block at
-        one as well: ``tile.block_size > 1``, which Helion evaluates for the
-        kernel, does not, and neither does ``b.block_size + t.block_size >
-        2`` beside a block ``b`` of one."""
+        one or more and with any value of what else it reads, which no size
+        bounds: ``tile.block_size > 1``, which Helion evaluates for the
+        kernel, does not; neither does ``b.block_size + t.block_size > 2``
+        beside a block ``b`` of one, nor ``tile.block_size + n > 1`` with an
+        int argument ``n``."""
         symbols = _to_sympy(self.block_sizes[block_id].var).free_symbols
-        at_least_one: dict[sympy.Expr, ValueRanges] = {
-            typing.cast("sympy.Expr", symbol): ValueRanges(1, int_oo)
+        tile_symbols = {
+            symbol
             for info in self.block_sizes
             if info.is_tile
             for symbol in _to_sympy(info.var).free_symbols
         }
-        return not symbols or any(
-            not symbols.isdisjoint(guard.expr.free_symbols)
-            and not _holds_for_sizes(
-                guard.expr, None if _recorded_by_torch(guard) else at_least_one
+
+        def holds(guard: ShapeGuard) -> bool:
+            if _recorded_by_torch(guard):
+                return _holds_for_sizes(guard.expr)
+            return _holds_for_sizes(
+                guard.expr,
+                {
+                    typing.cast("sympy.Expr", symbol): ValueRanges(
+                        1 if symbol in tile_symbols else -int_oo, int_oo
+                    )
+                    for symbol in guard.expr.free_symbols
+                },
             )
+
+        return not symbols or any(
+            not symbols.isdisjoint(guard.expr.free_symbols) and not holds(guard)
             for guard in self.shape_env.guards
         )
 

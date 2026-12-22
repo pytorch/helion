@@ -7127,6 +7127,17 @@ class TestPointwiseGatheredSlab(TestCase):
                 out[tile_t, :] = x[tile_t, :] + ((tile_t.block_size > 1) + 1)
             return out
 
+        # An int argument is no size: nothing bounds it from below, and with
+        # -2 the test holds at the floor's 4 rows and not at one.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_a_test_beside_an_int_argument(
+            x: torch.Tensor, n: int
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + ((tile_t.block_size + n > 1) + 1)
+            return out
+
         # True at the floor's ``[1, 4]`` and not at ``[1, 1]``; ``tile_b``'s
         # block is 1 at both.
         @helion.kernel(backend="triton", static_shapes=True)
@@ -7304,6 +7315,12 @@ class TestPointwiseGatheredSlab(TestCase):
                 rows_plus_a_test_of_two_block_sizes,
                 (fp32(2, 16, 768),),
                 [1, 4],
+            ),
+            (
+                "a block size and an int argument in a test",
+                rows_plus_a_test_beside_an_int_argument,
+                (fp32(16, 768), -2),
+                [4],
             ),
             ("a block size as a size", rows_plus_the_block_size, (fp32(16, 768),), [1]),
             (
