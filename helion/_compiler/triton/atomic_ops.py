@@ -33,6 +33,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import mask_without_leading_ones
 from ..indexing_strategy import operand_without_leading_ones
 from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
 
@@ -142,10 +143,12 @@ def _codegen_common(
             epilogue_subtile_group_id
         ]
     strategy = device_fn.get_atomic_indexing_strategy(indexing_idx)
-    extra_mask = (
-        state.ast_args[-1] if atomic_extra_mask(state.proxy_args) is not None else None
-    )
+    # (The mask as hl.store takes it: without the dims of one element ahead of
+    # the region's.)
+    mask = atomic_extra_mask(state.proxy_args)
+    extra_mask = state.ast_args[-1] if mask is not None else None
     assert isinstance(extra_mask, (type(None), ast.AST))
+    extra_mask = mask_without_leading_ones(state, extra_mask, mask, target, index)
     return _sync_after_acquire(
         state,
         strategy.codegen_atomic(

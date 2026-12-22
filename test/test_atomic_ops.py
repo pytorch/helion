@@ -16494,6 +16494,14 @@ def _masked_add_2d(
     return out
 
 
+@helion.kernel(static_shapes=True)
+def _masked_add_leading_one(out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(out.size(0)):
+        values = x[tile]
+        hl.atomic_add(out, [tile], values, extra_mask=(values > 0)[None, :])
+    return out
+
+
 _MASKED_OPS = {
     "add": torch.add,
     "xchg": lambda old, value: value,
@@ -16567,6 +16575,15 @@ class TestMaskedAtomics(RefEagerTestBase, TestCase):
                     _masked_add_2d, (out, x, keep), block_sizes=[32, 32]
                 )
                 torch.testing.assert_close(result, torch.where(keep, x, 0.0))
+
+    def test_masked_atomic_drops_the_masks_leading_ones(self) -> None:
+        """A mask with dims of one element ahead of the atomic's region masks
+        it as hl.store's would (``mask_without_leading_ones``)."""
+        x = torch.randn(96, device=DEVICE)
+        _, result = code_and_output(
+            _masked_add_leading_one, (torch.zeros_like(x), x), block_sizes=[32]
+        )
+        torch.testing.assert_close(result, torch.where(x > 0, x, 0.0))
 
     @skipIfRefEager("checks generated code")
     @skipIfTileIR("TileIR has no tensor-descriptor atomics")
