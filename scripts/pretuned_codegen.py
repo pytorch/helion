@@ -1487,15 +1487,11 @@ def render_target(hardware: str) -> Iterator[None]:
         if importlib.util.find_spec("cutlass") is not None:
             from cutlass.cutlass_dsl import CuTeDSL
 
-            # The MMA atoms of the device are those that the installed DSL
-            # builds for the device's target: its probes, run for that
-            # target. The DSL caches its environment at import and asks the
-            # device for a target that is not set, so the target goes into
-            # the cached field (as helion._testing.cute_codegen.cpu_target
-            # sets it).
-            stack.enter_context(
-                patch.object(CuTeDSL._get_dsl().envar, "_arch", model.arch)
-            )
+            # CUTLASS 4.4 stores arch directly. Newer versions use a property
+            # whose getter can probe CUDA. Patch the stored value in both.
+            env = CuTeDSL._get_dsl().envar
+            field = "arch" if "arch" in vars(env) else "_arch"
+            stack.enter_context(patch.object(env, field, model.arch))
             warp = mma_support._probe_warp_f16bf16()
             tcgen05 = mma_support._probe_tcgen05_f16bf16()
             atoms = default_cute_mma_support(
@@ -1909,7 +1905,17 @@ def render_kernel(
 def cmd_render_kernel(args: argparse.Namespace) -> int:
     tree = Path(args.tree).resolve()
     sys.path.insert(0, str(tree))
-    render_kernel(tree, read_launches(Path(args.record)), Path(args.out))
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        render_kernel(tree, read_launches(Path(args.record)), out)
+    except Exception as error:
+        # Native modules can print shutdown diagnostics after the traceback.
+        # Preserve the exception separately and keep the full log.
+        (out / "error.txt").write_text(
+            _failure(tree, error)[0], encoding="utf-8", errors="backslashreplace"
+        )
+        raise
     return 0
 
 
@@ -1934,6 +1940,8 @@ def render_tree(
         command = [python, __file__, "_render-kernel", str(tree), str(record)]
         command += [str(target)]
         target.mkdir(parents=True, exist_ok=True)
+        error_path = target / "error.txt"
+        error_path.unlink(missing_ok=True)
         reason = None
         with (target / "render.log").open("w") as log:
             try:
@@ -1950,8 +1958,18 @@ def render_tree(
                 reason = f"no result after {_RENDER_TIMEOUT} seconds"
         index_path = target / "index.json"
         if reason is None and (result.returncode != 0 or not index_path.is_file()):
-            tail = (target / "render.log").read_text().splitlines()[-1:]
-            reason = tail[0] if tail else f"exit status {result.returncode}"
+            if error_path.is_file():
+                reason = error_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
+            if not reason:
+                tail = (
+                    (target / "render.log")
+                    .read_text(errors="replace")
+                    .rstrip()
+                    .splitlines()[-1:]
+                )
+                reason = tail[0] if tail else f"exit status {result.returncode}"
         if reason is not None:
             announce(f"  {tree.name}: {name}: render failed: {reason}")
             return name, {"kernel": name, "error": reason, "launches": []}

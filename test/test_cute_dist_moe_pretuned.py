@@ -75,18 +75,27 @@ SLOW = {
 }
 
 
+PUBLISHERS = {"_quant_mx_route_words", "_quant_nv_routes_into_wire"}
+
+
+def _render_group(row: presets.Binding) -> tuple[str, bool]:
+    """Render one local and one peer layout of each publisher on PRs."""
+    return row.name, row.kernel in PUBLISHERS and row.args[-1]["t"] == "tensor"
+
+
 def _cases() -> list[object]:
     """Every binding of every file.  The pull-request tier binds one binding
-    per kernel and file, the one with the least argument storage; the others
+    per kernel, publication mode and file, the one with the least storage; the others
     and the kernels of ``SLOW`` run in the slow tier."""
     cases = []
     for compute, table in TABLES.items():
-        first: dict[str, object] = {}
+        first: dict[tuple[str, bool], presets.Binding] = {}
         for row in table.rows:
-            if row.name not in first or row.nbytes < first[row.name].nbytes:
-                first[row.name] = row
+            group = _render_group(row)
+            if group not in first or row.nbytes < first[group].nbytes:
+                first[group] = row
         for row in table.rows:
-            quick = first[row.name] is row and row.name not in SLOW
+            quick = first[_render_group(row)] is row and row.name not in SLOW
             cases.append(
                 pytest.param(
                     compute,
@@ -367,6 +376,22 @@ def test_clamped_mxfp8_nan_blocks(kernel: str) -> None:
     codes = sf[:, ref._scale_indices(128, q.size(-1) // 32, sf.device)]
     assert (codes[..., :2] == 255).all()
     assert (codes[..., 2:] == scale).all()
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "kernel", ["_quant_mx_route_words", "_quant_nv_routes_into_wire"]
+)
+def test_published_peer_routes_match_the_local_copy(kernel: str) -> None:
+    """Check both ID copies, both counts and the packed rows against eager."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the recorded GB300 binding")
+    row = next(
+        r
+        for r in ROWS
+        if r.kernel == kernel and "/smoke/" in r.cell and r.args[-1]["t"] == "tensor"
+    )
+    entry.check(row)
 
 
 @pytest.mark.cuda
@@ -667,6 +692,25 @@ def test_unsupported_preset_arguments_are_misses() -> None:
     torch.testing.assert_close(torch.vmap(check_wrapped)(counts), counts)
 
 
+@pytest.mark.parametrize("kernel", sorted(PUBLISHERS))
+def test_original_publisher_arguments_keep_their_preset(kernel: str) -> None:
+    """The benchmark entry also accepts calls without the two peer destinations."""
+    row = next(r for r in ROWS if r.kernel == kernel and r.args[-1]["t"] == "none")
+    args = bindings.Arguments(row, "cpu").values
+    launch = Mock()
+    with (
+        patch.object(
+            presets,
+            "heuristic",
+            return_value=Mock(binding_dist_moe=TABLES["sm103"].find),
+        ),
+        patch.object(presets, "kernel_of", return_value=launch) as select,
+    ):
+        entry.pretuned(row.name)(*args[:-2])
+    select.assert_called_once_with(row)
+    launch.assert_called_once_with(*args)
+
+
 def test_a_call_on_a_cpu_has_no_stored_binding() -> None:
     row = next(row for row in ROWS if row.name == "helion_grouped._project_mma")
     arguments = bindings.Arguments(row, "cpu")
@@ -701,8 +745,7 @@ def test_the_check_compares_bits_and_the_bytes_outside_the_fields() -> None:
     assert not entry._inside(memory, torch.zeros(2, dtype=torch.bfloat16))
 
 
-# Each stored binding has its own program and config. _cases selects one
-# fast binding per kernel for the pull-request tier.
+# Each binding has its own program. The PR tier covers both publication modes.
 @pytest.mark.parametrize(("compute", "row"), _cases())
 def test_a_stored_binding_binds_with_its_config(compute: str, row: object) -> None:
     arguments = bindings.Arguments(row, "cpu")
