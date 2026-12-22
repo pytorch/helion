@@ -11,6 +11,7 @@ from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 import helion
 from helion._compiler.cute.fuse_native_s2f6 import fuse_native_s2f6
+from helion._compiler.cute.native_s2f6_contract import NATIVE_S2F6_TARGETS
 from helion._compiler.cute.pure_lane_packets import is_pure_scalar_assembly
 from helion._compiler.device_ir import _get_custom_decomp_table
 from helion._testing import cpu_render_target
@@ -123,15 +124,42 @@ def test_unproved_recipe_or_observable_storage_is_unchanged(decomposed, mutation
     assert str(graph) == original
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 7)])
 @forbid_cuda_work()
-def test_normal_pipeline_emits_native_decode_without_cuda():
+def test_normal_pipeline_emits_native_decode_without_cuda(capability):
     args = (torch.empty(64, dtype=torch.int8), torch.empty(64, dtype=torch.uint8))
     with cpu_render_target():
-        bound = cpu_bind(decode_kernel, args)
+        bound = cpu_bind(decode_kernel, args, capability=capability)
         assert bound.config_spec.pointwise_facts
         code = bound.to_code(helion.Config(block_sizes=[64]))
     assert "cvt.rn.satfinite.scaled::n2::ue8m0.bf16x2.s2f6x2" in code
     assert "selp.b32 decoded, 0x7fc0, decoded, exceptional;" in code
+
+
+@forbid_cuda_work()
+def test_sm107_keeps_the_portable_decode_for_other_consumers():
+    # Paged transport has its own target contract. A broadcast and an
+    # in-kernel reduction likewise do not qualify for the standalone path.
+    assert (10, 7) not in NATIVE_S2F6_TARGETS
+    args = (
+        torch.empty((32, 128), dtype=torch.int8),
+        torch.empty((32, 1), dtype=torch.uint8),
+    )
+    with cpu_render_target():
+        for kernel, config in (
+            (
+                grouped_decode_kernel,
+                helion.Config(block_sizes=[4, 32], num_threads=[4, 32]),
+            ),
+            (
+                grouped_decode_sum,
+                helion.Config(
+                    block_sizes=[4], num_threads=[4, 32], reduction_loops=[64]
+                ),
+            ),
+        ):
+            bound = cpu_bind(kernel, args, capability=(10, 7))
+            assert "scaled::n2::ue8m0" not in bound.to_code(config)
 
 
 @forbid_cuda_work()
