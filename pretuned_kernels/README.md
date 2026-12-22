@@ -66,6 +66,7 @@ pretuned_kernels/
 ├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
+├── matmul_cute/                      # GB300 BF16 matrix multiplication from examples/matmul.py
 ├── bmm_cute/                         # GB300 BF16 batch matrix multiplication from examples/bmm.py
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
@@ -139,7 +140,8 @@ discovery files.
 | `int4_int8_gemm_cute` | Prefill linears `(M, N, K)` at M 4096 / 1024, 4-bit weights with a scale and an FP16 offset per 256 K values, per-token INT8 activations (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` of the dequantized operands |
 | `int4_int8_gate_up_cute` | The fused gate/up projection `(M, F, K)` of the same formats, with the SiLU-and-mul epilogue (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` then `F.silu(gate) * up` |
 | `bf16_kv_prefill_attention_cute` | Prefill chunks of 4096 rows of one sequence over a BF16 KV pool in the batched-sequence layout (32 q / 2 kv heads, D 128): a sliding layer (window 2048 over a 6143-row ring) at kv_end 4096 and 8192, a global layer (a 16384-row history) at kv_end 4096, 8192 and 16384 (RTX 50-series CuTe only) | PyTorch SDPA (flash or memory-efficient with the bottom-right causal mask where the mask is causal only, memory-efficient with a boolean mask built once where the window cuts keys) + compiled flex attention, over the visible keys gathered once outside the timed region, each checked against the fp32 reference |
-| `bmm_cute` | GB300 BF16 batch of 16 matrix products, M=512, N=768, K=1024, with contiguous or transposed right operands | PyTorch and Inductor |
+| `matmul_cute` | Four [GB300 BF16 dense products](matmul_cute/matmul_cute.py), including a transposed right input | PyTorch, Inductor and Quack when installed |
+| `bmm_cute` | Four [GB300 BF16 batched products](bmm_cute/bmm_cute.py), including both 16-way layouts | PyTorch, Inductor and Quack when installed |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |

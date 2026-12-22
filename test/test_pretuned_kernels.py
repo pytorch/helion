@@ -44,6 +44,7 @@ from helion._testing import DEVICE
 from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import TestCase
 from helion._testing import import_example
+from helion._testing import import_path
 from helion._testing import is_cuda
 from helion._testing import is_rocm
 from helion._testing import onlyBackends
@@ -468,24 +469,58 @@ def test_sum_cute_selects_only_measured_inputs() -> None:
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
-def test_bmm_cute_selects_the_two_measured_layouts() -> None:
-    name = "bmm_cute"
+@pytest.mark.parametrize("name", ["bmm_cute", "matmul_cute"])
+def test_matrix_presets_select_only_the_measured_layouts(name: str) -> None:
     module = _import_pretuned_kernel_module(name)
-    assert module.bmm_cute.fn is import_example("bmm").bmm.fn
+    example = name.removesuffix("_cute")
+    assert getattr(module, name).fn is getattr(import_example(example), example).fn
     runner = _import_pretuned_runner()
-    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
-    select = _import_pretuned_heuristic(name, "sm103").autotune_bmm_cute
-    a = torch.empty(16, 512, 1024, dtype=torch.bfloat16)
-    b = torch.empty(16, 1024, 768, dtype=a.dtype)
-    assert select(a, b)["tcgen05_warp_spec_ab_load_warps"] == 2
-    assert select(a, b.mT.contiguous().mT)["tcgen05_warp_spec_ab_load_warps"] == 1
-    assert select(a[:8], b[:8]) is None
-    assert (
-        select(a, torch.empty_strided(b.shape, (1024 * 769, 769, 1), dtype=a.dtype))
-        is None
-    )
+    assert runner.KERNELS.count(name) == 1 and runner._supported_hardware(name) == {
+        "gb300"
+    }
+    table = _import_pretuned_heuristic(name, "sm103")
+    select = getattr(table, f"autotune_{name}")
+    assert set(module.CASES) == set(table._CONFIGS)
+    for shape, layout in module.CASES:
+        *batch, m, n, k = shape
+        a = torch.empty(*batch, m, k, dtype=torch.bfloat16)
+        rhs = (k, n) if layout == "NN" else (n, k)
+        weight = torch.empty(*batch, *rhs, dtype=a.dtype)
+        b = weight if layout == "NN" else weight.mT
+        assert select(a, b) == table._CONFIGS[shape, layout]
+        strided = torch.empty(*batch, k, 2 * n, dtype=a.dtype)[..., ::2]
+        assert select(a, strided) is None
+        assert select(a[..., :-1, :], b) is None
+        assert select(a, b[..., :-1, :]) is None
+        if not batch:
+            assert select(a, b, lambda acc, tile: acc + 1) is None
     misaligned = torch.empty(a.numel() + 1, dtype=a.dtype)[1:].view_as(a)
     assert select(misaligned, b) is None
+    assert (
+        select(a, torch.empty_strided(b.shape, b.stride(), dtype=torch.float16)) is None
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_matmul_preset_uses_the_example_beside_the_table(tmp_path: Path) -> None:
+    # A copied example has its own identity epilogue, even when the package
+    # installation also contains a copy of matmul.py.
+    example = tmp_path / "examples/matmul.py"
+    table = (
+        tmp_path / "pretuned_kernels/matmul_cute/_helion_aot_matmul_cute_cuda_sm103.py"
+    )
+    for file in (example, table):
+        file.parent.mkdir(parents=True)
+        file.write_bytes(
+            (PRETUNED_KERNELS_DIR.parent / file.relative_to(tmp_path)).read_bytes()
+        )
+    with patch.dict(sys.modules):
+        for file in (example, table):
+            sys.modules.pop(f"{import_path.__module__}.{file.stem}", None)
+        default = import_path(example).matmul.signature.parameters["epilogue"].default
+        a = torch.empty(4096, 4096, dtype=torch.bfloat16)
+        assert import_path(table).autotune_matmul_cute(a, a, default) is not None
 
 
 def _norm_bwd_arguments(
@@ -3189,22 +3224,42 @@ class TestPretunedCuteCodegen(TestCase):
         module = _import_pretuned_kernel_module(name)
         module.correctness_check()
 
-    def test_bmm_cute(self) -> None:
+    def _check_matrix_presets(self, name: str, *, remaining: bool) -> None:
         _require_table_gpu(self, "sm103")
-        module = _import_pretuned_kernel_module("bmm_cute")
-        module.bmm_cute.reset()
+        module = _import_pretuned_kernel_module(name)
+        kernel = getattr(module, name)
+        kernel.reset()
+        smoke = (
+            ((16, 512, 768, 1024), "NN")
+            if name == "bmm_cute"
+            else next(iter(module.CASES))
+        )
+        cases = tuple(case for case in module.CASES if (case != smoke) == remaining)
+        self.assertTrue(cases)
         with patch.object(
             module._example_kernel,
             "default_autotuner_fn",
-            side_effect=AssertionError("a measured BMM layout searched"),
+            side_effect=AssertionError(f"a measured {name} input searched"),
         ):
-            module.correctness_check()
-        select = _import_pretuned_heuristic("bmm_cute", "sm103").autotune_bmm_cute
-        for layout, bound in zip(
-            module._LAYOUTS, module.bmm_cute._bound_kernels.values(), strict=True
-        ):
-            expected = helion.Config.from_dict(select(*module._inputs(layout)))
-            self.assertEqual(bound._config, expected)
+            module.correctness_check(cases)
+        table = _import_pretuned_heuristic(name, "sm103")
+        # Default arguments can give one binding more than one cache key.
+        for case in cases:
+            bound = kernel.bind(module._bench.inputs(case))
+            self.assertEqual(
+                bound._config, helion.Config.from_dict(table._CONFIGS[case])
+            )
+
+    def test_bmm_cute(self) -> None:
+        self._check_matrix_presets("bmm_cute", remaining=False)
+
+    def test_matmul_cute(self) -> None:
+        self._check_matrix_presets("matmul_cute", remaining=False)
+
+    @pytest.mark.slow
+    def test_remaining_matrix_presets(self) -> None:
+        for name in ("bmm_cute", "matmul_cute"):
+            self._check_matrix_presets(name, remaining=True)
 
     def test_projection_rotary(self) -> None:
         self._run_tcgen05_fragment_epilogue_correctness("projection_rotary")
