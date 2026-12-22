@@ -2864,6 +2864,86 @@ def test_a_kernel_that_writes_no_argument_keeps_no_copy_of_them() -> None:
         provider.cleanup()
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_worker_snapshot_is_restored_only_for_a_local_check(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+        torch.add(x, y, out=out)
+
+    x = torch.ones(3, 17, dtype=dtype).t()
+    y = torch.ones(3, dtype=dtype)
+    out = torch.zeros_like(x)
+    provider, _, _ = _pool_provider(
+        _Spec({"block_sizes": [8]}, {"block_sizes": [8]}),
+        args=(x, y, out),
+        pool=False,
+        autotune_baseline_fn=write,
+    )
+    try:
+        provider.settings.autotune_accuracy_check = True
+        # Exercise the CUDA provider's lifetime on CPU tensors.
+        provider.kernel.env.device = torch.device("cuda")
+        assert list(provider.mutated_arg_indices) == [2]
+        assert provider._baseline_post_args is not None
+        copies = [weakref.ref(arg) for arg in provider._baseline_post_args]
+        with (
+            patch.object(provider, "_subprocess_benchmark_enabled", return_value=True),
+            patch.object(torch.cuda, "empty_cache") as release,
+        ):
+            provider.setup()
+        release.assert_called_once()
+        assert all(ref() is None for ref in copies)
+        assert provider._precompile_baseline_post_args_path is not None
+
+        config = helion.Config(block_sizes=[8])
+        args = (x, y, x + y)
+        monkeypatch.setenv("CHECK_INPUT_ACCURACY", "0")
+        assert provider._validate_against_baseline(config, None, args)
+        assert provider._baseline_post_args is None
+        monkeypatch.setenv("CHECK_INPUT_ACCURACY", "1")
+        assert provider._validate_against_baseline(config, None, args)
+        restored = provider._baseline_post_args
+        assert restored is not None
+        restored_ref = weakref.ref(restored[2])
+        del restored
+        for changed in (args[0], args[2]):
+            changed[-1, -1] += 1
+            assert not provider._validate_against_baseline(config, None, args)
+            changed[-1, -1] -= 1
+        assert provider._baseline_post_args is not None
+        assert provider._baseline_post_args[2] is restored_ref()
+    finally:
+        provider.cleanup()
+    # Collect the failed comparisons' traceback cycles. A process-wide
+    # loader cache would still hold the snapshot.
+    gc.collect()
+    assert restored_ref() is None
+
+
+def test_worker_snapshot_shared_by_shape_matched_baselines_stays_local() -> None:
+    def write(x: torch.Tensor) -> None:
+        x.add_(1)
+
+    provider, _, _ = _pool_provider(
+        _Spec({"block_sizes": [8]}, {"block_sizes": [8]}),
+        pool=False,
+        autotune_baseline_fn=write,
+    )
+    try:
+        provider.settings.autotune_accuracy_check = True
+        provider.kernel.env.device = torch.device("cuda")
+        provider._output_shape_block_indices = (0,)
+        snapshot = provider._baseline_post_args
+        assert snapshot is not None
+        with patch.object(provider, "_subprocess_benchmark_enabled", return_value=True):
+            provider.setup()
+        assert provider._precompile_baseline_post_args_path is not None
+        assert provider._baseline_post_args is snapshot
+    finally:
+        provider.cleanup()
+
+
 def test_a_read_only_cyclic_baseline_leaves_no_clone_after_construction() -> None:
     record = _Record(torch.zeros(4))
     record.callback = lambda: record
