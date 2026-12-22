@@ -54,7 +54,7 @@ from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..config_keys import GRID_INIT_KEY
 from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
 from ..config_keys import REUSE_INDEXED_INPUT_KEY
-from ..flash_surface import sm107_flash_lead
+from ..flash_surface import sm107_flash_leads
 from ..fragment_knobs import CuteFragmentAtomicAggregationHeuristic
 from ..fragment_knobs import CuteFragmentAtomicConsumerFusionHeuristic
 from ..fragment_knobs import CuteFragmentBatchedLoadsHeuristic
@@ -1077,10 +1077,9 @@ def postprocess_seed_configs(
             configs[1:], key=lambda seed: seed.config.get(PIPELINE_KEY) != COMPANION
         )
     if CuteFlashAttentionHeuristic.name in env.config_spec.autotuner_heuristics:
-        flash_lead = sm107_flash_lead(env.config_spec, configs)
-        if flash_lead is not None:
-            configs.append(flash_lead)
-            env.config_spec.autotuner_lead_seeds.append(flash_lead)
+        flash_leads = sm107_flash_leads(env.config_spec, configs)
+        configs.extend(flash_leads)
+        env.config_spec.autotuner_lead_seeds.extend(flash_leads)
     if env.config_spec.compiler_default_config is None:
         streamed = CutePointwiseVecHeuristic.streamed_binary_default(env, device_ir)
         if streamed is None:
