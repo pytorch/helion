@@ -1679,7 +1679,7 @@ def infer_output_spec(
             isinstance(val, _SYM_SCALAR_TYPES)
             and val.node.shape_env is helion_shape_env
         ):
-            expr = val.node.expr
+            expr = cast("sympy.Expr", val.node.expr)
             mapped = sym_remap.get(expr)
             if mapped is not None:
                 return mapped
