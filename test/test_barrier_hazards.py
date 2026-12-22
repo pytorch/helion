@@ -153,6 +153,73 @@ def _stores_the_halves_of_a_row(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def _stores_the_even_and_odd_columns(x: torch.Tensor) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        even = hl.arange(64) * 2
+        x[tile_m, even] = x.new_ones([tile_m, 64])
+        x[tile_m, even + 1] = x.new_zeros([tile_m, 64])
+    return x
+
+
+def _stores_the_halves_an_if_picks(x: torch.Tensor, neox: bool) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        # A rotary embedding's pairs: the row's halves, or its even and odd
+        # columns.  Apart in each branch, though not across them.
+        if neox:
+            first = hl.arange(64)
+            second = first + 64
+        else:
+            first = hl.arange(64) * 2
+            second = first + 1
+        x[tile_m, first] = x.new_ones([tile_m, 64])
+        x[tile_m, second] = x.new_zeros([tile_m, 64])
+    return x
+
+
+def _stores_columns_an_if_may_overlap(x: torch.Tensor, neox: bool) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        if neox:
+            first = hl.arange(64)
+            second = first + 64
+        else:
+            # Even columns twice: column 2 is in both.
+            first = hl.arange(64) * 2
+            second = first + 2
+        x[tile_m, first] = x.new_ones([tile_m, 64])
+        x[tile_m, second] = x.new_zeros([tile_m, 64])
+    return x
+
+
+def _stores_offsets_one_branch_moves(x: torch.Tensor, neox: bool) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        # ``first`` is reassigned in the if branch alone, so its phi takes the
+        # else value first; the two offsets are equal in each branch.
+        first = hl.arange(64)
+        if neox:
+            first = hl.arange(64) + 64
+            second = hl.arange(64) + 64
+        else:
+            second = hl.arange(64)
+        x[tile_m, first] = x.new_ones([tile_m, 64])
+        x[tile_m, second] = x.new_zeros([tile_m, 64])
+    return x
+
+
+def _stores_odd_columns_past_a_clip(x: torch.Tensor) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(0)):
+        # ``even - 1`` runs from -1, which the mask cuts: odd columns, as
+        # ``even + 1`` stores.
+        even = hl.arange(64) * 2
+        hl.store(
+            x,
+            [tile_m, even - 1],
+            x.new_ones([tile_m, 64]),
+            extra_mask=(even > 0)[None, :],
+        )
+        x[tile_m, even + 1] = x.new_zeros([tile_m, 64])
+    return x
+
+
 def _reads_what_the_last_iteration_stored(
     x: torch.Tensor, scratch: torch.Tensor
 ) -> torch.Tensor:
@@ -899,6 +966,8 @@ def _pair() -> tuple[torch.Tensor, torch.Tensor]:
 
 # The arguments of the kernels that take other than one 32 x 128 tensor.
 _ARGS: dict[object, tuple[object, ...]] = {
+    _stores_the_halves_an_if_picks: (torch.randn(32, 128), True),
+    _stores_columns_an_if_may_overlap: (torch.randn(32, 128), True),
     _gathers_and_updates: (torch.randn(64), torch.randint(0, 64, [32])),
     _transposes_its_own_tile: (torch.randn(64, 64),),
     _packed_load_after_a_store: (torch.randn(128).bfloat16(), torch.randint(0, 8, [8])),
@@ -1043,6 +1112,22 @@ def _tma_code(fn: object, indexing: list[str], **config: object) -> str:
         ),
         # An index the device's integers wrap, a remainder inside a quotient.
         (_reads_where_its_index_wraps, "tl.store(x", "tl.load(x", ()),
+        # Offsets an ``if`` picks that meet in one branch, in either order of
+        # the phi's operands, and a strided run whose clipped start the mask
+        # cuts.
+        (
+            _stores_columns_an_if_may_overlap,
+            "tl.store(x",
+            "tl.store(x",
+            (torch.randn(32, 128), True),
+        ),
+        (
+            _stores_offsets_one_branch_moves,
+            "tl.store(x",
+            "tl.store(x",
+            (torch.randn(32, 128), True),
+        ),
+        (_stores_odd_columns_past_a_clip, "tl.store(x", "tl.store(x", ()),
         (_reads_a_digit_inside_a_quotient, "tl.store(x", "tl.load(x", ()),
         (_reads_a_wrapped_index_widened, "tl.store(x", "tl.load(x", ()),
         (
@@ -1326,6 +1411,10 @@ def test_a_torch_laid_out_allocation_takes_no_barrier(
         _stores_the_halves_of_a_row,
         _stores_two_slots,
         _doubles_one_half_into_the_other,
+        # Runs of one stride from starts it does not divide, and offsets an
+        # ``if`` picks that never meet in either branch.
+        _stores_the_even_and_odd_columns,
+        _stores_the_halves_an_if_picks,
         # A zero-stride slot, a shared symbolic offset, a tile's begin in a
         # loop from 0, and a block at each tile's begin.
         _stores_slots_through_a_zero_stride,

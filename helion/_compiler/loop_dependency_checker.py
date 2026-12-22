@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import copy
 import functools
+import itertools
 from itertools import starmap
 from typing import TYPE_CHECKING
 from typing import Literal
@@ -19,6 +20,7 @@ from .fx_side_effects import is_impure_node
 from .tile_dependency import Unsupported
 from .tile_dependency import _holds
 from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import index_branch_ifs
 from .tile_dependency import index_ranges
 from .tile_dependency import kernel_evaluator
 
@@ -834,6 +836,10 @@ class _Pending:
         )
 
 
+# An assignment of a branch to each of some ``if``s (``_Evaluator.branches``).
+_Branches = tuple[tuple[Node, int], ...]
+
+
 class _Proofs:
     """What a walk over ``graphs`` proves about their accesses, memoized: the
     walk compares each access with every pending one, again in each pass of
@@ -853,7 +859,8 @@ class _Proofs:
                 )
         self.graphs = graphs
         self._evaluator: _Evaluator | None = None
-        self._dims: dict[Node, tuple[Range, ...] | None] = {}
+        self._branch_evaluators: dict[_Branches, _Evaluator] = {}
+        self._dims: dict[tuple[Node, _Branches], tuple[Range, ...] | None] = {}
         self._apart: dict[tuple[_Access, _Access], bool] = {}
 
     def varying(self, loop: tuple[int, ...]) -> set[int] | None:
@@ -868,32 +875,44 @@ class _Proofs:
             self._apart[earlier, later] = _apart(earlier, later, self)
         return self._apart[earlier, later]
 
-    def evaluator(self) -> _Evaluator:
+    def evaluator(self, branches: _Branches = ()) -> _Evaluator:
         """The kernel's index evaluator (``kernel_evaluator``), each
         loop's coordinate also copied for an earlier iteration (``_primed``)
-        and the distance to it (``_distance``)."""
+        and the distance to it (``_distance``); with ``branches``, one that
+        takes each phi of their ``if``s from the branch given
+        (``_Evaluator.branches``)."""
         if self._evaluator is None:
             self._evaluator = kernel_evaluator(
                 self.graphs, lambda axis: (axis, _primed(axis), _distance(axis))
             )
-        return self._evaluator
+        if not branches:
+            return self._evaluator
+        if branches not in self._branch_evaluators:
+            evaluator = kernel_evaluator(
+                self.graphs, lambda axis: (axis, _primed(axis), _distance(axis))
+            )
+            evaluator.branches = dict(branches)
+            self._branch_evaluators[branches] = evaluator
+        return self._branch_evaluators[branches]
 
-    def dims(self, node: Node) -> tuple[Range, ...] | None:
+    def dims(self, node: Node, branches: _Branches = ()) -> tuple[Range, ...] | None:
         """Per dimension of the tensor the memory op ``node`` indexes, the
         indices one iteration touches (``index_ranges``; None for
-        an index the rules do not model)."""
+        an index the rules do not model), under ``branches``."""
         from .compile_environment import _to_sympy
 
-        if node not in self._dims:
+        if (node, branches) not in self._dims:
             sizes = [
                 _to_sympy(size)
                 for size in cast("Node", node.args[0]).meta["val"].size()
             ]
             try:
-                self._dims[node] = tuple(index_ranges(self.evaluator(), node, sizes)[1])
+                self._dims[node, branches] = tuple(
+                    index_ranges(self.evaluator(branches), node, sizes)[1]
+                )
             except Unsupported:
-                self._dims[node] = None
-        return self._dims[node]
+                self._dims[node, branches] = None
+        return self._dims[node, branches]
 
 
 def _reaches(storage: int, storages: set[int]) -> bool:
@@ -1133,10 +1152,32 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
         not isinstance(fake, torch.Tensor)
         or fake is not second.args[0].meta.get("val")
         or not _non_overlapping(target)
-        or (one := proofs.dims(first)) is None
-        or (other := proofs.dims(second)) is None
     ):
         return False
+    # An index that takes a value an ``if`` picks is one expression in each
+    # branch: apart only when apart in every one.
+    for first_branches, second_branches in _branch_pairs(earlier, later):
+        one = proofs.dims(first, first_branches)
+        other = proofs.dims(second, second_branches)
+        if (
+            one is None
+            or other is None
+            or not _footprints_apart(earlier, one, other, fake, proofs, varying)
+        ):
+            return False
+    return True
+
+
+def _footprints_apart(
+    earlier: _Access,
+    one: tuple[Range, ...],
+    other: tuple[Range, ...],
+    fake: torch.Tensor,
+    proofs: _Proofs,
+    varying: set[int] | None,
+) -> bool:
+    """``_apart`` for the footprints ``one`` of ``earlier`` and ``other`` of
+    the later access."""
     pairs = [
         (a, b)
         for a, b, size in zip(one, other, fake.size(), strict=True)
@@ -1174,6 +1215,56 @@ def accesses_apart(first: Node, second: Node) -> bool:
     """Whether two accesses of one iteration (or task) touch no element in
     common (``_apart``)."""
     return _apart(_Access(first, "write", 0), _Access(second, "write", 0), _Proofs([]))
+
+
+# The most ``if``s an access's index may take values of for ``_branch_pairs``
+# to try each assignment of branches (2 ** n per access); past it the index
+# stays unmodeled, as it was without.
+_MAX_BRANCH_IFS = 3
+
+
+def _branch_assignments(ifs: Sequence[Node]) -> list[_Branches]:
+    """Every assignment of a branch (0 the if branch, 1 the else branch) to
+    each of ``ifs``, in the order of the ifs' names (a cache key of
+    ``_Proofs.dims``)."""
+    ordered = sorted(ifs, key=lambda node: node.name)
+    return [
+        tuple(zip(ordered, sides, strict=True))
+        for sides in itertools.product((0, 1), repeat=len(ordered))
+    ]
+
+
+def _branch_pairs(
+    earlier: _Access, later: _Access
+) -> list[tuple[_Branches, _Branches]]:
+    """The assignments of branches (``_Evaluator.branches``) under which two
+    accesses' indices are evaluated together: each ``if`` whose value either
+    index takes (``index_branch_ifs``) runs one branch, the same for both
+    in one iteration; an earlier iteration (``stale``) may have run the other,
+    so then each pairs with each.  ``[((), ())]`` for indices that take the
+    value of no ``if`` (or of too many): no assignment."""
+    first_ifs = index_branch_ifs(earlier.node)
+    second_ifs = index_branch_ifs(later.node)
+    if not first_ifs and not second_ifs:
+        return [((), ())]
+    if len(first_ifs) > _MAX_BRANCH_IFS or len(second_ifs) > _MAX_BRANCH_IFS:
+        return [((), ())]  # unmodeled: the phis stay unsupported
+    if earlier.stale:
+        return [
+            (one, other)
+            for one in _branch_assignments(first_ifs)
+            for other in _branch_assignments(second_ifs)
+        ]
+    joint = [*first_ifs, *(node for node in second_ifs if node not in first_ifs)]
+    if len(joint) > _MAX_BRANCH_IFS:
+        return [((), ())]
+    return [
+        (
+            tuple(item for item in branches if item[0] in first_ifs),
+            tuple(item for item in branches if item[0] in second_ifs),
+        )
+        for branches in _branch_assignments(joint)
+    ]
 
 
 def _primed(block_id: int) -> int:
@@ -1229,12 +1320,30 @@ def _earlier(
 
 def _disjoint(first: Range, second: Range, domain: CoordinateDomain) -> bool:
     """Whether two footprint ranges never meet at any point of ``domain``:
-    one ends before the other begins."""
-    return any(
+    one ends before the other begins, or both step by one stride from
+    starts that differ by a constant it does not divide (the even and the odd
+    lanes of a pair)."""
+    if any(
         # pyrefly: ignore [unsupported-operation]
         _holds(high.lo - low.end, domain)
         for low, high in ((first, second), (second, first))
-    )
+    ):
+        return True
+    step = first.step
+    if (
+        step <= 1
+        or second.step != step
+        or first.kind != "exact"
+        or second.kind != "exact"
+        or first.wraps is not None
+        or second.wraps is not None
+    ):
+        return False
+    # An exact run of stride ``step`` holds every value congruent to its
+    # start modulo ``step`` and no other (``Range``).
+    # pyrefly: ignore [unsupported-operation]
+    offset = sympy.expand(second.lo - first.lo)
+    return bool(offset.is_Integer) and int(offset) % step != 0
 
 
 def graph_accesses(
